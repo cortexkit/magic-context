@@ -227,6 +227,27 @@ impl Session {
         settings: &Settings,
         cut: Option<(u64, &str)>,
     ) -> Result<View, String> {
+        self.first_move_view(settings, cut, None)
+    }
+
+    pub(crate) fn prepare_move_view(
+        &mut self,
+        settings: &Settings,
+        cut: Option<(u64, &str)>,
+        summaries: Vec<crate::context_db::StoredCompartment>,
+        stretches: &[crate::summary::stretch::HistoryStretch],
+    ) -> Result<View, String> {
+        self.summaries.replace(summaries);
+        self.app_projection.summaries_dirty = true;
+        self.first_move_view(settings, cut, Some(stretches))
+    }
+
+    fn first_move_view(
+        &mut self,
+        settings: &Settings,
+        cut: Option<(u64, &str)>,
+        stretches: Option<&[crate::summary::stretch::HistoryStretch]>,
+    ) -> Result<View, String> {
         let covered = self.last_summary_ordinal().zip(self.last_summary_end());
         let cut = cut.and_then(|cut| {
             covered.as_ref().map(|(ordinal, mid)| {
@@ -238,7 +259,11 @@ impl Session {
             })
         });
         self.fold_due = true;
-        let mut ops = self.render_head(settings);
+        let mut ops = if stretches.is_some() {
+            self.render_head_with_stretches(settings, false, stretches)
+        } else {
+            self.render_head(settings)
+        };
         if self.next_baseline.is_none() || !ops.iter().any(head::is_head) {
             return Err(
                 "history_head_unavailable: cannot render the moved session's history head".into(),
@@ -491,7 +516,13 @@ impl Session {
             "execute"
         }
         .into();
+        // A flush without a baseline keeps the head as shown; there was no
+        // render to bracket or database input to check a second time.
+        let renders_head = self.features.summarizer && (!flush || self.baseline.is_some());
         let (mut history, cut) = self.history_ops(settings, flush);
+        if renders_head && !self.check_move_after_head() {
+            return (None, 0);
+        }
         let latched = self.emergency_latched;
         let (sealed, freed) =
             self.build_lanes(settings, over_limit, prefix_changes, &history, cut, cause);

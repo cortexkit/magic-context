@@ -134,6 +134,64 @@ fn local_move_setup_unmoved_and_incoming_use_one_keyed_lookup() {
 }
 
 #[test]
+fn moving_records_hold_both_names_at_startup_and_setup() {
+    let mut db = fixture();
+    let (a, b) = (chat(0), chat(1));
+    let mut moving = fence(&a, &b);
+    moving["state"] = "moving".into();
+    for session in [&a, &b] {
+        db.execute(
+            "INSERT INTO schema_migrations_meta VALUES (?1,?2)",
+            params![key(session), moving.to_string()],
+        )
+        .unwrap();
+    }
+    let gate = Gate::default();
+    gate.load_local_moves(&db).unwrap();
+    let at_setup = Gate::default();
+    at_setup.learn_setup_moves(SetupMoves::read(&mut db, &b).unwrap());
+    for gate in [&gate, &at_setup] {
+        for session in [&a, &b] {
+            let hold = gate.check(session).unwrap_err();
+            assert_eq!(hold.code, SESSION_MOVING);
+        }
+    }
+    for session in [&a, &b] {
+        db.execute(
+            "UPDATE schema_migrations_meta SET value=?2 WHERE key=?1",
+            params![key(session), fence(&a, &b).to_string()],
+        )
+        .unwrap();
+    }
+    at_setup.learn_setup_moves(SetupMoves::read(&mut db, &b).unwrap());
+    assert!(at_setup.check(&b).is_ok());
+    assert_eq!(at_setup.check(&a).unwrap_err().code, SESSION_MOVED);
+}
+
+#[test]
+fn skipped_earlier_name_is_held_by_the_destinations_setup() {
+    let mut db = fixture();
+    let (a, b, c) = (chat(0), chat(1), chat(2));
+    let gate = Gate::default();
+    assert!(gate.check(&a).is_ok());
+    let mut current = fence(&b, &c);
+    current["previous_move"] = fence(&a, &b);
+    db.execute(
+        "INSERT INTO schema_migrations_meta VALUES (?1,?2)",
+        params![key(&c), current.to_string()],
+    )
+    .unwrap();
+    gate.learn_setup_moves(SetupMoves::read(&mut db, &c).unwrap());
+    assert!(gate.check(&c).is_ok());
+    for previous in [a, b] {
+        assert_eq!(
+            gate.check(&previous).unwrap_err().detail,
+            Some(json!({"moved_to":c}))
+        );
+    }
+}
+
+#[test]
 fn local_move_reads_use_the_metadata_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");

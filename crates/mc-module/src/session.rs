@@ -57,6 +57,8 @@ const LOST_VIEW_OFFERS: u32 = 2;
 
 #[derive(Clone)]
 pub struct Session {
+    live_move_gate: Option<Arc<crate::agent_data::gate::Gate>>,
+    build_move_hold: Option<crate::agent_data::Gated>,
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
     app: crate::app_read::SessionState,

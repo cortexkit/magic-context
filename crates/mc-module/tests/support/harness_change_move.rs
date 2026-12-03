@@ -7,6 +7,83 @@ use serde_json::{json, Value};
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
 const PROJECT: &str = "git:synthetic-move";
 
+#[tokio::test]
+async fn review2_old_name_used_in_the_window() {
+    let dir = scratch("local-move-fence-window");
+    let old_config = app_config("app-source", "mock");
+    let old_key = old_config.session.clone();
+    let target_config = app_config("app-target", "claude-code");
+    let mut source = start_full(old_config, Settings::default(), Some(dir.clone())).await;
+    source
+        .play(&[
+            user("Start the chat."),
+            answer(),
+            user("Continue the chat."),
+            answer(),
+        ])
+        .await;
+    assert_clean(&source);
+    seed_app_rows(&dir);
+    let serving = source.provider().module();
+    let req = app_request(&old_key, &target_config, app_rows(4, true, true), 5);
+    let conn = Connection::open(dir.join("context.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_test_final_fence BEFORE INSERT ON schema_migrations_meta
+        WHEN CASE WHEN json_valid(NEW.value) THEN json_extract(NEW.value,'$.state')='moved' END
+        BEGIN SELECT RAISE(FAIL,'final fence temporarily unavailable'); END;",
+    )
+    .unwrap();
+    let attempt = || {
+        let db = ContextDb::open_for_move(&dir.join("context.db")).unwrap();
+        let store = Store::open_for_move(&dir.join("sessions.db")).unwrap();
+        move_in(db, &store, &Settings::default().into(), &req)
+    };
+    assert!(attempt().unwrap_err().starts_with("move_incomplete:"));
+    for session in [old_key.clone(), target_config.session.clone()] {
+        let route = Route {
+            session,
+            project: None,
+            workdir: None,
+            agent_id: None,
+        };
+        let setup = SetupRequest::new(
+            "head",
+            target_config.model.clone(),
+            target_config.context_window,
+            target_config.output_reserve,
+            target_config.rules.clone(),
+            Vec::new(),
+            1,
+        );
+        let result = serving.setup(route, setup);
+        assert!(
+            matches!(result,Err(mc_module::module::ModuleError::Gated(ref hold)) if hold.code=="session_moving"),
+            "{result:?}"
+        );
+    }
+    // The old worker had already queued index work before it was held.
+    conn.execute_batch(
+        "DROP TRIGGER reject_test_final_fence;
+        INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
+        VALUES ('app-source','msg00004',4,'assistant','late index work');",
+    )
+    .unwrap();
+    let resumed = attempt().unwrap();
+    assert!(!resumed.source_advanced);
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM message_history_fts WHERE session_id='app-source'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        serde_json::to_vec(&resumed).unwrap(),
+        serde_json::to_vec(&attempt().unwrap()).unwrap()
+    );
+}
+
 fn run(dir: &std::path::Path, request: &MoveRequest) -> Moved {
     let db = ContextDb::open_for_move(&dir.join("context.db")).unwrap();
     let store = Store::open_for_move(&dir.join("sessions.db")).unwrap();

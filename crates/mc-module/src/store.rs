@@ -873,6 +873,19 @@ impl Store {
     }
 
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.save_with_wait(key, state, None)
+    }
+
+    pub(crate) fn save_for_move(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.save_with_wait(key, state, Some(Duration::from_secs(5)))
+    }
+
+    fn save_with_wait(
+        &self,
+        key: &SessionRef,
+        state: &Durable,
+        wait: Option<Duration>,
+    ) -> Result<(), String> {
         let _timing = crate::notice_cost_timing::span("store.save");
         let mut saved = self.last_saved.lock().expect("last saved session state");
         if saved
@@ -897,9 +910,19 @@ impl Store {
             crate::store_text::encode(state, &mut next_cache)
         };
         let mut connection = self.lock();
-        let transaction = connection
-            .transaction()
-            .map_err(|error| error.to_string())?;
+        if let Some(wait) = wait {
+            connection
+                .busy_timeout(wait)
+                .map_err(|error| error.to_string())?;
+        }
+        // A deferred transaction can first read the text refs and then
+        // fail to upgrade that snapshot without honoring SQLite's busy wait.
+        let transaction = if wait.is_some() {
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        } else {
+            connection.transaction()
+        }
+        .map_err(|error| error.to_string())?;
         for (id, text) in texts {
             transaction
                 .execute(

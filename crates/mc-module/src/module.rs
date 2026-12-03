@@ -165,7 +165,10 @@ enum Job {
     },
     Setup(Route, SetupRequest, preset::Features),
     Notice(NoticeRequest),
-    Ride(RideRequest, oneshot::Sender<Option<View>>),
+    Ride(
+        RideRequest,
+        oneshot::Sender<Result<Option<View>, ModuleError>>,
+    ),
     Tool {
         route: Route,
         name: String,
@@ -1037,8 +1040,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             self.send(session, Job::Ride(request, reply))?;
         }
         match tokio::time::timeout(deadline, answer).await {
-            Ok(Ok(Some(view))) => Ok(RideAnswer::View { view }),
-            Ok(Ok(None)) | Err(_) => Ok(RideAnswer::Nothing),
+            Ok(Ok(Ok(Some(view)))) => Ok(RideAnswer::View { view }),
+            Ok(Ok(Ok(None))) | Err(_) => Ok(RideAnswer::Nothing),
+            Ok(Ok(Err(error))) => Err(error),
             Ok(Err(_)) => Err(ModuleError::Stopped),
         }
     }
@@ -2403,6 +2407,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         _ => {
                             let mut fresh =
                                 Session::new(&route, &request, features, inner.db.clone());
+                            fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
                             fresh.set_store(inner.store.clone());
                             fresh.load_summaries();
                             if let Some(durable) = inner
@@ -2494,6 +2499,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 .as_mut()
                                 .and_then(|session| session.ride(settings, &ride))
                         };
+                        if let Some(hold) = session.as_mut().and_then(Session::take_build_move_hold)
+                        {
+                            let _ = reply.send(Err(ModuleError::Gated(hold)));
+                            continue;
+                        }
                         // Saved before the answer leaves, as for a pushed
                         // view: the runner may hold it from here on.
                         let mut save_failed = false;
@@ -2518,7 +2528,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                         }
                         let delivered_version = view.as_ref().map(|v| v.version);
-                        if let Err(Some(view)) = reply.send(view) {
+                        if let Err(Ok(Some(view))) = reply.send(Ok(view)) {
                             if let Some(session) = session.as_mut() {
                                 session.ride_undelivered(view.version);
                             }
@@ -2890,7 +2900,7 @@ fn hold(
         }
         Job::Stretch(_) | Job::StretchOrdinaryEnded => None,
         Job::Ride(_, reply) => {
-            let _ = reply.send(None);
+            let _ = reply.send(Ok(None));
             None
         }
         Job::Command { reply, .. } => {
@@ -3156,7 +3166,7 @@ fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
             unread.push_back(job);
         }
         Job::Ride(_, reply) => {
-            let _ = reply.send(None);
+            let _ = reply.send(Ok(None));
         }
         Job::Tool { reply, .. } => {
             let _ = reply.send(Err(ModuleError::Tool(

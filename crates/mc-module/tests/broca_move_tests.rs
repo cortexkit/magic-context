@@ -583,7 +583,7 @@ fn runner_second_move_refuses_an_unfinished_incoming_chat() {
     let mut fixture = Fixture::new("opencode2");
     let state = Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
     state.execute_batch("CREATE TRIGGER fail_destination BEFORE INSERT ON sessions WHEN NEW.harness='broca' BEGIN SELECT RAISE(FAIL,'destination unavailable'); END;").unwrap();
-    assert!(fixture.run().unwrap_err().starts_with("state_save_failed:"));
+    assert!(fixture.run().unwrap_err().starts_with("move_incomplete:"));
     fixture.request = second_same_id_move(&fixture, "fresh-return-session");
     fixture.refuses_unchanged("incoming_move_unfinished:");
 }
@@ -616,16 +616,19 @@ fn runner_move_resumes_after_the_destination_state_save_fails() {
     let state = Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
     state.execute_batch("CREATE TRIGGER fail_destination BEFORE INSERT ON sessions WHEN NEW.harness='broca' BEGIN SELECT RAISE(FAIL,'destination unavailable'); END;").unwrap();
     let refused = fixture.run().unwrap_err();
-    assert!(refused.starts_with("state_save_failed:"), "{refused}");
+    assert!(
+        refused.starts_with("move_incomplete:") && refused.contains("state_save_failed:"),
+        "{refused}"
+    );
     assert_eq!(
         fixture.scalar::<i64>("SELECT count(*) FROM compartments WHERE harness='broca'"),
         2
     );
     assert_eq!(
-        fixture.scalar::<i64>(
-            "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE 'mode3_move:broca:%'"
+        fixture.scalar::<String>(
+            "SELECT json_extract(value,'$.state') FROM schema_migrations_meta WHERE key LIKE 'mode3_move:broca:%'"
         ),
-        0
+        "moving"
     );
     state
         .execute_batch("DROP TRIGGER fail_destination")

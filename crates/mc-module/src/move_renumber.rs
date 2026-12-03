@@ -820,6 +820,65 @@ impl Numbering {
         self.changes_ids || !self.merged.is_empty()
     }
 
+    pub(crate) fn preview_summary(
+        &self,
+        summary: &mut crate::context_db::StoredCompartment,
+    ) -> Result<(), String> {
+        let (first, last) = self
+            .range(summary.start_message, summary.end_message)
+            .ok_or("history_head_unavailable: summary has no mapped range")?;
+        summary.start_message_id = self
+            .endpoint(summary.start_message, first, &summary.start_message_id)
+            .ok_or("history_head_unavailable: summary start has no mapped entry")?
+            .to_owned();
+        summary.end_message_id = self
+            .endpoint(summary.end_message, last, &summary.end_message_id)
+            .ok_or("history_head_unavailable: summary end has no mapped entry")?
+            .to_owned();
+        (summary.start_message, summary.end_message) = (first, last);
+        Ok(())
+    }
+
+    pub(crate) fn preview_stretch(
+        &self,
+        stretch: &mut crate::summary::stretch::HistoryStretch,
+        before: &[crate::context_db::StoredCompartment],
+        after: &[crate::context_db::StoredCompartment],
+    ) -> Result<(), String> {
+        if !self.runner_numbers_change() {
+            return Ok(());
+        }
+        let range = self
+            .range(stretch.first_message, stretch.last_message)
+            .ok_or("history_head_unavailable: a valid stretch has no mapped range")?;
+        let start = before.partition_point(|summary| summary.sequence < stretch.first_sequence);
+        let end = before.partition_point(|summary| summary.sequence <= stretch.last_sequence);
+        if (stretch.first_message, stretch.last_message) != range
+            || before[start..end]
+                .iter()
+                .zip(&after[start..end])
+                .any(|(before, after)| {
+                    (before.start_message, before.end_message)
+                        != (after.start_message, after.end_message)
+                })
+        {
+            (stretch.first_message, stretch.last_message) = range;
+            stretch.input_fingerprint = crate::summary::stretch::fingerprint(
+                &crate::summary::stretch::writer_input(&after[start..end]),
+            );
+        }
+        Ok(())
+    }
+
+    fn runner_numbers_change(&self) -> bool {
+        self.source_ordinals.as_ref().is_some_and(|sources| {
+            sources.iter().any(|(&ordinal, &index)| {
+                let row = &self.by_plugin[index];
+                row.first != Some(ordinal as u64) || row.through != Some(ordinal as u64)
+            })
+        })
+    }
+
     fn merged_range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
         let entries = self.merged.iter().filter_map(|(&ordinal, &entry)| {
             (start <= ordinal && ordinal <= end).then_some(entry as i64)
@@ -1249,15 +1308,7 @@ impl Rewrite<'_> {
     }
 
     fn renumbers_runner(&self) -> bool {
-        self.numbering
-            .source_ordinals
-            .as_ref()
-            .is_some_and(|sources| {
-                sources.iter().any(|(&ordinal, &index)| {
-                    let row = &self.numbering.by_plugin[index];
-                    row.first != Some(ordinal as u64) || row.through != Some(ordinal as u64)
-                })
-            })
+        self.numbering.runner_numbers_change()
     }
 
     fn obstacle(&self, code: &str, count: u64, error: Failure) -> Step {
@@ -1998,6 +2049,7 @@ impl Rewrite<'_> {
                 .map(|n| n as i64)
                 .filter(|ordinal| kept.insert(*ordinal))
             {
+                self.plan.note_moved_time(ordinal, time);
                 self.plan.execute(
                     "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
                      VALUES (?1, ?2, ?3, ?4)",

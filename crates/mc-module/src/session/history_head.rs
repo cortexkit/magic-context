@@ -4,7 +4,20 @@ use super::*;
 use crate::summary::stretch::print::Run;
 use cortexkit_role_compaction::read::Role;
 
+#[cfg(test)]
+type AfterHeadRead = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_MOVE_HEAD_READ: std::cell::RefCell<Option<AfterHeadRead>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn after_move_head_read(hook: impl FnOnce() + 'static) {
+        AFTER_MOVE_HEAD_READ.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+    }
+
     /// The history head, and the cut when the newest summary's last message
     /// is still in the transcript. Only presets with a summarizer have a
     /// head. A due fold renders `m[0]` again from everything current.
@@ -120,6 +133,15 @@ impl Session {
     }
 
     fn render_head_for(&mut self, settings: &Settings, flush: bool) -> Vec<EditOp> {
+        self.render_head_with_stretches(settings, flush, None)
+    }
+
+    pub(super) fn render_head_with_stretches(
+        &mut self,
+        settings: &Settings,
+        flush: bool,
+        prepared_stretches: Option<&[crate::summary::stretch::HistoryStretch]>,
+    ) -> Vec<EditOp> {
         let _timing = crate::notice_cost_timing::span("head.render");
         self.release_summary_bodies();
         // A manual flush refreshes only the delta. A missing baseline waits
@@ -135,18 +157,55 @@ impl Session {
         // profile, as the standalone plugin's does. The user profile is the
         // person's, read whatever the session's project.
         let mut rows = Vec::new();
-        if let (Some(db), true) = (&self.db, shape.memory_enabled) {
+        if let Some(db) = self.db.clone() {
             let project = self.project.as_ref().map(|project| project.id.as_str());
             // The session's workspace is Entorhinal's, from its memory context.
             let workspace_id = self
                 .memory_context
                 .as_ref()
                 .and_then(|context| context.workspace_id.as_deref());
-            match db.with_connection(|conn| {
-                crate::head_memories::read_rows(conn, project, workspace_id, now)
-            }) {
-                Ok(read) => rows = read,
-                Err(error) => return self.head_as_shown(&format!("reading memories: {error}")),
+            if let Some(gate) = &self.live_move_gate {
+                let key = self.key.clone();
+                let inputs = db.with_connection(|conn| {
+                    let tx = conn.transaction().map_err(|error| error.to_string())?;
+                    let moves = crate::agent_data::gate::SetupMoves::read_in(&tx, &key)?;
+                    gate.learn_setup_moves(moves);
+                    match gate.check(&key) {
+                        Err(hold) => Ok::<_, String>(Err(hold)),
+                        Ok(()) => {
+                            let rows = if shape.memory_enabled {
+                                crate::head_memories::read_rows(&tx, project, workspace_id, now)
+                                    .map_err(|error| error.to_string())?
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(Ok(rows))
+                        }
+                    }
+                });
+                match inputs {
+                    Ok(Ok(read)) => rows = read,
+                    Ok(Err(hold)) => {
+                        self.build_move_hold = Some(hold);
+                        return Vec::new();
+                    }
+                    Err(error) => {
+                        return self
+                            .head_as_shown(&format!("reading the history head inputs: {error}"))
+                    }
+                }
+                #[cfg(test)]
+                AFTER_MOVE_HEAD_READ
+                    .with_borrow_mut(Option::take)
+                    .into_iter()
+                    .for_each(|hook| hook());
+            } else if shape.memory_enabled {
+                match db.with_connection(|conn| {
+                    crate::head_memories::read_rows(conn, project, workspace_id, now)
+                }) {
+                    Ok(read) => rows = read,
+                    Err(error) => return self.head_as_shown(&format!("reading memories: {error}")),
+                }
             }
         }
         let classes = self
@@ -198,12 +257,18 @@ impl Session {
         // it was folded with, as in the plugin.
         let mut drawn: Option<Option<crate::mural::Mural>> = None;
         let mut folded = |summaries: &mut [StoredCompartment]| -> Result<Baseline, String> {
-            let stretches = self
-                .summary_store()
-                .map(|(db, harness, session)| db.history_stretches(harness, session))
-                .transpose()?
-                .unwrap_or_default();
-            self.date_summaries(summaries);
+            let stretches = match prepared_stretches {
+                Some(stretches) => std::borrow::Cow::Borrowed(stretches),
+                None => std::borrow::Cow::Owned(
+                    self.summary_store()
+                        .map(|(db, harness, session)| db.history_stretches(harness, session))
+                        .transpose()?
+                        .unwrap_or_default(),
+                ),
+            };
+            if prepared_stretches.is_none() {
+                self.date_summaries(summaries);
+            }
             let docs = self
                 .project
                 .as_ref()
@@ -281,7 +346,11 @@ impl Session {
             self.summary_store(),
             &model_key,
             fold_inputs.counter,
-            |rows| self.date_summaries(rows),
+            |rows| {
+                if prepared_stretches.is_none() {
+                    self.date_summaries(rows);
+                }
+            },
         ) {
             Ok(newer) => newer,
             Err(unread) => return self.head_as_shown_for(unread),
@@ -318,7 +387,11 @@ impl Session {
                 self.summary_store(),
                 &model_key,
                 fold_inputs.counter,
-                |rows| self.date_summaries(rows),
+                |rows| {
+                    if prepared_stretches.is_none() {
+                        self.date_summaries(rows);
+                    }
+                },
             ) {
                 Ok(newer) => newer,
                 Err(unread) => return self.head_as_shown_for(unread),
@@ -362,6 +435,30 @@ impl Session {
             self.note_stretch_check();
         }
         ops
+    }
+
+    /// Do not offer a view if a move landed between the renderer's input
+    /// reads. Keep both key lookups outside the CPU-heavy render itself.
+    pub(super) fn check_move_after_head(&mut self) -> bool {
+        let (Some(db), Some(gate)) = (&self.db, &self.live_move_gate) else {
+            return true;
+        };
+        if self.build_move_hold.is_some() {
+            return false;
+        }
+        let read =
+            db.with_connection(|conn| crate::agent_data::gate::SetupMoves::read(conn, &self.key));
+        let Ok(moves) = read else {
+            return false;
+        };
+        gate.learn_setup_moves(moves);
+        match gate.check(&self.key) {
+            Ok(()) => true,
+            Err(hold) => {
+                self.build_move_hold = Some(hold);
+                false
+            }
+        }
     }
 
     #[cfg(test)]

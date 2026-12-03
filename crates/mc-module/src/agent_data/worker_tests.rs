@@ -222,13 +222,19 @@ async fn local_move_destination_setup_releases_all_source_workers() {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_context(false)
+    }
+
+    fn with_context(with_context: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let context = with_context
+            .then(|| ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
         let journal = Arc::new(Journal::in_memory());
         let module = Module::with_journal(
             Client,
             Settings::default(),
-            None,
+            context,
             Some(store),
             journal.clone(),
             false,
@@ -353,6 +359,106 @@ fn rules() -> ProviderRules {
     ProviderRules::new(SignedParts::None, EditCost::Suffix)
 }
 
+#[tokio::test]
+async fn last_destination_setup_drops_an_old_worker_even_when_the_middle_name_was_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    ContextDb::create_for_tests(&path).unwrap();
+    let module = local_module(&path);
+    let (a, c) = local_routes();
+    let b = SessionRef::new(&a.session.runner, "claude-code", "middle");
+    assert_eq!(local_setup(&module, &a), Ok(SetupAnswer::Ready));
+    module.idle(&a.session).await.unwrap();
+    let record = |source: &SessionRef, destination: &SessionRef| {
+        json!({
+            "state":"moved","runner":destination.runner,"harness":destination.harness,"session":destination.session,
+            "source_harness":source.harness,"source_session":source.session,"source_runner_entries":true,
+        })
+    };
+    let mut final_fence = record(&b, &c.session);
+    final_fence["previous_move"] = record(&a.session, &b);
+    let conn = rusqlite::Connection::open(path).unwrap();
+    for (name, fence) in [
+        (&a.session, record(&a.session, &b)),
+        (&b, final_fence.clone()),
+        (&c.session, final_fence),
+    ] {
+        conn.execute(
+            "INSERT INTO schema_migrations_meta VALUES (?1,?2)",
+            rusqlite::params![
+                crate::move_in::fence_key(&name.harness, &name.session),
+                fence.to_string()
+            ],
+        )
+        .unwrap();
+    }
+    assert!(module.admit(&a.session).is_ok());
+    assert_eq!(local_setup(&module, &c), Ok(SetupAnswer::Ready));
+    let Err(ModuleError::Gated(hold)) = module.admit(&a.session) else {
+        panic!("the skipped old name still admits jobs");
+    };
+    assert_eq!(hold.detail, Some(json!({"moved_to":c.session})));
+    assert_no_local_setup(&module, &a.session);
+}
+
+#[tokio::test]
+async fn running_worker_refuses_to_publish_when_move_starts_between_head_reads() {
+    assert_live_rebuild_is_held(true).await;
+}
+
+#[tokio::test]
+async fn running_worker_stops_at_the_first_read_if_the_chat_is_already_moving() {
+    assert_live_rebuild_is_held(false).await;
+}
+
+async fn assert_live_rebuild_is_held(start_during_read: bool) {
+    use cortexkit_role_compaction::view::AppliedView;
+    let f = Fixture::with_context(true);
+    assert_eq!(f.setup(), Ok(SetupAnswer::Ready));
+    f.module.idle(&f.key).await.unwrap();
+    let store = f.module.inner.store.as_ref().unwrap();
+    let before = store.load(&f.key).unwrap();
+    let offered = before.unconfirmed.last().unwrap().view.clone();
+    let mut ride = f.ride();
+    ride.applied_view = Some(AppliedView::new(offered.version, offered.checksum));
+    let path = f._dir.path().join("context.db");
+    let old = f.key.clone();
+    let new = SessionRef::new(&old.runner, "claude-code", "new-destination");
+    let start = move || {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let record = json!({"state":"moving","runner":new.runner,"harness":new.harness,"session":new.session,
+            "source_harness":old.harness,"source_session":old.session});
+        for key in [&old, &new] {
+            conn.execute(
+                "INSERT INTO schema_migrations_meta VALUES (?1,?2)",
+                rusqlite::params![
+                    crate::move_in::fence_key(&key.harness, &key.session),
+                    record.to_string()
+                ],
+            )
+            .unwrap();
+        }
+    };
+    if start_during_read {
+        crate::session::Session::after_move_head_read(start);
+    } else {
+        start();
+        crate::session::Session::after_move_head_read(|| {
+            panic!("a moving chat must not reach the renderer")
+        });
+    }
+    let refused = f.module.ride(&f.key, ride).await;
+    assert!(
+        matches!(refused,Err(ModuleError::Gated(ref hold)) if hold.code==SESSION_MOVING),
+        "{refused:?}"
+    );
+    assert_eq!(store.load(&f.key).unwrap().version, before.version);
+    assert!(
+        matches!(f.module.admit(&f.key),Err(ModuleError::Gated(hold)) if hold.code==SESSION_MOVING)
+    );
+    crate::session::Session::after_move_head_read(|| {});
+}
+
 fn moving(result: Result<impl std::fmt::Debug, ModuleError>) -> String {
     match result {
         Err(ModuleError::Gated(gated)) => {
@@ -411,7 +517,7 @@ async fn a_frozen_worker_holds_setup_and_notices_in_order_and_runs_them_when_let
 
     // Idle runs while the session is held, so the barrier answers.
     f.module.idle(&f.key).await.unwrap();
-    assert!(ride_answer.await.unwrap().is_none());
+    assert!(ride_answer.await.unwrap().unwrap().is_none());
     assert_eq!(moving(tool_answer.await.unwrap()), SESSION_MOVING);
     assert_eq!(pre_user_answer.await.unwrap(), Addition::default());
     // The Setup and notices are held: no session was built, saved or

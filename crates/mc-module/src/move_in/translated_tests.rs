@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "guarded_tests.rs"]
+mod guarded_tests;
 use crate::store::Durable;
 use serde_json::{json, Value};
 
@@ -693,10 +696,10 @@ fn runner_move_does_not_rekey_a_deleted_stretch_rowid_reused_by_another_chat() {
     fixture.stretch(1, 1, 1, 2, true);
     fixture.stretch(2, 2, 3, 80, false);
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("renumber/history_stretches/discard"));
-    assert_eq!(
-        fixture.run(&request(FORWARD)).unwrap_err(),
-        "simulated process exit after commit"
-    );
+    assert!(fixture
+        .run(&request(FORWARD))
+        .unwrap_err()
+        .starts_with(MOVE_INCOMPLETE));
     let conn = fixture.context();
     conn.execute_batch(
         "INSERT INTO history_stretches(rowid,session_id,harness,stretch_index,first_sequence,last_sequence,first_message,last_message,members,input_tokens,input_fingerprint,created_at)
@@ -711,10 +714,10 @@ fn runner_move_does_not_rekey_a_deleted_stretch_rowid_reused_by_another_chat() {
 fn runner_move_binds_resumption_to_the_source_ids() {
     let fixture = Fixture::new();
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
-    assert_eq!(
-        fixture.run(&request(FORWARD)).unwrap_err(),
-        "simulated process exit after commit"
-    );
+    assert!(fixture
+        .run(&request(FORWARD))
+        .unwrap_err()
+        .starts_with(MOVE_INCOMPLETE));
     fixture.refuses_unchanged(&request(REFUSE), "renumber_conflict:");
     fixture.run(&request(FORWARD)).unwrap();
 }
@@ -761,20 +764,26 @@ fn runner_move_rehearsal_checks_restart_records_and_other_coordinate_tables() {
     conn.execute_batch("DELETE FROM notes").unwrap();
 
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
-    assert_eq!(
-        fixture.run(&req).unwrap_err(),
-        "simulated process exit after commit"
-    );
+    assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
     conn.execute(
         "UPDATE schema_migrations_meta SET value=json_set(value,'$.next',10000) WHERE key=?1",
         [runner::progress_key("opencode2", SOURCE)],
     )
     .unwrap();
-    fixture.refuses_unchanged(&req, "move_progress_invalid: cursor is past its batches");
+    let before = fixture.bytes();
+    let db = ContextDb::open_for_move(&fixture.path("context.db")).unwrap();
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    let report = crate::move_in::inspect_runner_list(&db, &store, &req).unwrap();
+    assert!(report.details[0].starts_with("move_progress_invalid: cursor is past its batches"));
+    assert!(fixture
+        .run(&req)
+        .unwrap_err()
+        .contains("move_progress_invalid: cursor is past its batches"));
+    assert!(fixture.bytes() == before);
 }
 
 #[test]
-fn runner_move_refuses_another_move_into_a_destination_with_only_staged_writes() {
+fn runner_move_discards_another_sources_abandoned_stage_for_the_destination() {
     let fixture = Fixture::new();
     fixture.context().execute_batch("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
       SELECT 'other-source',harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at FROM compartments WHERE session_id='oc-synthetic'").unwrap();
@@ -785,7 +794,22 @@ fn runner_move_refuses_another_move_into_a_destination_with_only_staged_writes()
     );
     let mut req = request(FORWARD);
     req.source_session = Some("other-source".into());
-    fixture.refuses_unchanged(&req, "incoming_move_unfinished:");
+    fixture.run(&req).unwrap();
+    assert!(crate::move_batches::record(
+        &fixture.context(),
+        &runner::progress_key("opencode2", SOURCE)
+    )
+    .unwrap()
+    .is_none());
+    let source_count: i64 = fixture
+        .context()
+        .query_row(
+            "SELECT count(*) FROM compartments WHERE session_id='oc-synthetic'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(source_count, 2);
 }
 
 #[test]
@@ -1091,17 +1115,40 @@ fn assert_runner_move_resumes_write_boundaries(reverse: bool, shard: usize) {
         CRASH_AFTER.with_borrow_mut(|crash| *crash = Some(boundary));
         let result = fixture.run(&req);
         CRASH_AFTER.with_borrow_mut(|crash| *crash = None);
-        assert_eq!(
-            result.unwrap_err(),
-            "simulated process exit after commit",
-            "boundary {boundary}"
+        let error = result.unwrap_err();
+        assert!(
+            error.ends_with("simulated process exit after commit"),
+            "boundary {boundary}: {error}"
         );
+        let (harness, source) = (
+            req.source_harness.as_deref().unwrap(),
+            req.source_session.as_deref().unwrap(),
+        );
+        let old_key = fence_key(harness, source);
+        let target_key = fence_key(&req.session.harness, &req.session.session);
+        let conn = fixture.context();
+        let old = crate::move_batches::record(&conn, &old_key).unwrap();
+        let target = crate::move_batches::record(&conn, &target_key).unwrap();
+        if error.starts_with(MOVE_INCOMPLETE) {
+            let old = old.unwrap();
+            assert_eq!(old["state"], "moving");
+            assert_eq!(old["prepared"]["reply"], reply);
+            assert_eq!(target.unwrap()["state"], "moving");
+        } else if let Some(target) = target {
+            assert_eq!(target["state"], "moved");
+            assert!(old.unwrap().get("prepared").is_none());
+        } else if let Some(old) = old {
+            assert_ne!(old["state"], "moving");
+            assert!(old.get("prepared").is_none());
+        }
+        drop(conn);
         let resumed = fixture.run(&req);
         let key = fence_key(&req.session.harness, &req.session.session);
         let fenced = crate::move_batches::record(&fixture.context(), &key).unwrap();
         assert!(fenced.is_some(), "boundary {boundary}, retry: {resumed:?}");
         let moved = resumed.unwrap_or_else(|error| panic!("boundary {boundary}: {error}"));
         assert_eq!(serde_json::to_value(moved).unwrap(), reply);
+        assert!(fixture.fence(harness, source).get("prepared").is_none());
         for (db, rows) in images(&fixture).iter().enumerate() {
             for ((table, actual), (expected_table, expected)) in
                 rows.iter().zip(&expected_images[db])

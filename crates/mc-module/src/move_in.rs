@@ -154,7 +154,15 @@ pub struct Moved {
     /// Fact blocks folded into an earlier block of the same publication.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub consolidated_blocks: u64,
+    /// Nonderived rows left behind by a worker while the move was in flight.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub late_source_rows: std::collections::BTreeMap<String, u64>,
+    /// Some late row names a source message absent from the move list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_advanced: bool,
 }
+
+pub const MOVE_INCOMPLETE: &str = "move_incomplete:";
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -420,6 +428,8 @@ pub fn move_in(
         source_state_kept: None,
         fallback_ranges: 0,
         consolidated_blocks: 0,
+        late_source_rows: Default::default(),
+        source_advanced: false,
     })
 }
 

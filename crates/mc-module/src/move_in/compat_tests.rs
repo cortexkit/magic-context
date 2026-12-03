@@ -75,7 +75,7 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
         "MC_CAPTURE_MOVE_COMPAT",
         include_str!("../../testdata/harness-change-move/same-id-bytes.sha256"),
         [
-            ("context.db", read(&context)),
+            ("context.db rows", canonical_context(&context)),
             (
                 "sessions.db without move_reply",
                 std::fs::read(without_receipt).unwrap(),
@@ -85,6 +85,40 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
             ("fence", serde_json::to_vec::<Value>(&fence).unwrap()),
         ],
     );
+}
+
+fn canonical_context(path: &std::path::Path) -> Vec<u8> {
+    let conn = Connection::open(path).unwrap();
+    let mut list = conn
+        .prepare("SELECT name FROM pragma_table_list WHERE schema='main' ORDER BY name")
+        .unwrap();
+    let tables: Vec<String> = list
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut image = Vec::new();
+    for table in tables {
+        // Pin both the inventory and the full physical column list. A new
+        // table or column changes this hash even when it contains no data.
+        let name = crate::move_batches::quoted(&table);
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {name}")).unwrap();
+        let columns = stmt.column_count();
+        let names = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
+        let mut rows = stmt
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|values| format!("{values:?}"))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.sort_unstable();
+        image.push((table, names, rows));
+    }
+    serde_json::to_vec(&image).unwrap()
 }
 
 fn read(path: &std::path::Path) -> Vec<u8> {

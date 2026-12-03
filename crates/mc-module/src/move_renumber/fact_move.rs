@@ -1,11 +1,10 @@
-use super::{Failure, Rewrite, Step, PARKED_ORDINAL};
+use super::{Rewrite, Step, PARKED_ORDINAL};
 use rusqlite::params;
 use std::collections::BTreeMap;
 
 struct Block {
     id: i64,
     original: (i64, i64),
-    fallback: bool,
     role: String,
     parts: Vec<String>,
 }
@@ -24,7 +23,6 @@ impl Rewrite<'_> {
                 Block {
                     id: row.get(0)?,
                     original: (row.get(2)?, row.get(3)?),
-                    fallback: false,
                     role: row.get(4)?,
                     parts: serde_json::from_str::<Vec<String>>(&parts)
                         .ok()
@@ -35,17 +33,13 @@ impl Rewrite<'_> {
         })?;
         let mut groups = BTreeMap::<_, Vec<Block>>::new();
         for row in rows {
-            let (publication, mut block) = row?;
-            let (range, fallback) = self.evidence_range(block.original.0, block.original.1);
-            block.fallback = fallback;
+            let (publication, block) = row?;
+            let (range, _) = self.evidence_range(block.original.0, block.original.1);
             groups.entry((publication, range)).or_default().push(block);
         }
         let mut survivors = Vec::new();
         self.plan.phase("renumber/memory_fact_blocks/consolidate");
-        for ((publication, range), group) in groups {
-            if group.iter().filter(|block| !block.fallback).count() > 1 {
-                return Err(Failure(format!("fact_block_mapping_collision: two ranges of publication {publication} independently map to {}..{}", range.0, range.1)));
-            }
+        for ((_, range), group) in groups {
             let mut rows = group.into_iter();
             let mut kept = rows.next().expect("group has a fact block");
             let mut consolidated = false;

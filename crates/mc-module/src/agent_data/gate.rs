@@ -93,6 +93,7 @@ enum Kind {
 /// chain and does not hold the destination, even if it changed runners.
 #[derive(Debug)]
 enum LocalMove {
+    Moving { to: SessionRef },
     Away { next: String, warned: AtomicBool },
     In(SessionRef),
 }
@@ -102,7 +103,7 @@ fn chat_name(key: &str) -> Option<(&str, &str)> {
 }
 
 fn destination(record: &Value) -> Option<SessionRef> {
-    if record["state"] != "moved" {
+    if !matches!(record["state"].as_str(), Some("moving" | "moved")) {
         return None;
     }
     Some(SessionRef::new(
@@ -120,7 +121,11 @@ impl SetupMoves {
     /// move cannot land halfway through the lookup.
     pub(crate) fn read(conn: &mut rusqlite::Connection, at: &SessionRef) -> Result<Self, String> {
         let tx = conn.transaction().map_err(|error| error.to_string())?;
-        Self::lookup(at, |key| crate::move_batches::record(&tx, key))
+        Self::read_in(&tx, at)
+    }
+
+    pub(crate) fn read_in(conn: &rusqlite::Connection, at: &SessionRef) -> Result<Self, String> {
+        Self::lookup(at, |key| crate::move_batches::record(conn, key))
     }
 
     fn lookup(
@@ -139,6 +144,7 @@ impl SetupMoves {
                 Err(_) => break,
             };
             let next = destination(&record)
+                .filter(|_| record["state"] == "moved")
                 .filter(|to| at.harness != to.harness || at.session != to.session);
             records.push((at, record));
             let Some(next) = next else { break };
@@ -183,10 +189,31 @@ impl Index {
         away
     }
 
+    fn learn_moving(&mut self, key: String, to: SessionRef) -> bool {
+        if matches!(
+            self.local.get(&key),
+            Some(LocalMove::Away { .. } | LocalMove::Moving { .. })
+        ) {
+            return false;
+        }
+        self.local.insert(key, LocalMove::Moving { to });
+        true
+    }
+
     fn local_refusal(&self, harness: &str, session: &str) -> Result<(), Gated> {
         let key = fence_key(harness, session);
-        let Some(LocalMove::Away { next, warned }) = self.local.get(&key) else {
-            return Ok(());
+        let moving = |to: &SessionRef| {
+            Gated {
+            code: SESSION_MOVING,
+            cut: None,
+            message: format!("Chat {harness}/{session} is moving to {}/{} on this computer; retry after the move finishes.", to.harness, to.session),
+            detail: Some(json!({"moving_to": to})),
+        }
+        };
+        let (next, warned) = match self.local.get(&key) {
+            Some(LocalMove::Away { next, warned }) => (next, warned),
+            Some(LocalMove::Moving { to }) => return Err(moving(to)),
+            _ => return Ok(()),
         };
         let mut next = next;
         for _ in 0..16 {
@@ -203,6 +230,7 @@ impl Index {
                     });
                 }
                 Some(LocalMove::Away { next: later, .. }) => next = later,
+                Some(LocalMove::Moving { to }) => return Err(moving(to)),
                 None => break,
             }
         }
@@ -275,7 +303,7 @@ impl Gate {
                         .map(move |hold| (hold.harness.clone(), session.clone()))
                 })
                 .chain(index.local.iter().filter_map(|(key, entry)| match entry {
-                    LocalMove::Away { .. } => {
+                    LocalMove::Away { .. } | LocalMove::Moving { .. } => {
                         chat_name(key).map(|(harness, session)| (harness.into(), session.into()))
                     }
                     LocalMove::In(_) => None,
@@ -367,12 +395,18 @@ impl Gate {
             let Ok(text) = row.get::<_, String>(1) else {
                 continue;
             };
-            if let Some(to) = serde_json::from_str(&text)
-                .ok()
-                .as_ref()
-                .and_then(destination)
-            {
-                if chat_name(&key).is_some() && index.learn(key, to) {
+            let record: Value = match serde_json::from_str(&text) {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
+            if let Some(to) = destination(&record) {
+                let learned = chat_name(&key).is_some()
+                    && if record["state"] == "moving" {
+                        index.learn_moving(key, to)
+                    } else {
+                        index.learn(key, to)
+                    };
+                if learned {
                     self.any.store(true, Ordering::Release);
                 }
             }
@@ -393,16 +427,33 @@ impl Gate {
             let Some(to) = destination(&record) else {
                 continue;
             };
-            if index.learn(fence_key(&at.harness, &at.session), to.clone()) {
-                held.push(at);
-            } else if at.harness == to.harness && at.session == to.session {
-                if let (Some(harness), Some(session)) = (
-                    record["source_harness"].as_str(),
-                    record["source_session"].as_str(),
-                ) {
-                    if index.learn(fence_key(harness, session), to) {
-                        held.push(SessionRef::new(&at.runner, harness, session));
+            let own = fence_key(&at.harness, &at.session);
+            if record["state"] == "moving" {
+                for name in [Some(to.clone()), source(&record, &at.runner)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if index.learn_moving(fence_key(&name.harness, &name.session), to.clone()) {
+                        held.push(name);
                     }
+                }
+                continue;
+            }
+            if index.learn(own, to.clone()) {
+                held.push(at.clone());
+            }
+            // The final destination carries the whole chain. Teach skipped
+            // predecessors without extra database reads or opening old workers.
+            if at.harness == to.harness && at.session == to.session {
+                let mut earlier = &record;
+                for _ in 0..16 {
+                    let Some(name) = source(earlier, &at.runner) else {
+                        break;
+                    };
+                    if index.learn(fence_key(&name.harness, &name.session), to.clone()) {
+                        held.push(name);
+                    }
+                    earlier = &earlier["previous_move"];
                 }
             }
         }
@@ -448,7 +499,7 @@ impl Gate {
             || index
                 .local
                 .values()
-                .any(|entry| matches!(entry, LocalMove::Away { .. }));
+                .any(|entry| matches!(entry, LocalMove::Away { .. } | LocalMove::Moving { .. }));
         self.any.store(any, Ordering::Release);
     }
 
@@ -459,6 +510,14 @@ impl Gate {
         index.holds.clear();
         self.any.store(true, Ordering::Release);
     }
+}
+
+fn source(record: &Value, runner: &str) -> Option<SessionRef> {
+    Some(SessionRef::new(
+        runner,
+        record["source_harness"].as_str()?,
+        record["source_session"].as_str()?,
+    ))
 }
 
 #[cfg(test)]

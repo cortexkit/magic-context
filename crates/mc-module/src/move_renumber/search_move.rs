@@ -114,9 +114,11 @@ impl Rewrite<'_> {
         }
         self.plan.phase("renumber/message_fts_rowid_map/insert");
         for (entry, id) in survivors {
+            let time = mapped.get(&id).copied().flatten();
+            self.plan.note_moved_time(entry as i64, time);
             self.plan.execute(
                 "INSERT INTO message_fts_rowid_map (session_id,message_ordinal,fts_rowid,message_time_ms) VALUES (?1,?2,?3,?4)",
-                params![session, entry as i64, id, mapped.get(&id).copied().flatten()],
+                params![session, entry as i64, id, time],
             )?;
         }
         self.translated_search_source((harness, session), joined)?;

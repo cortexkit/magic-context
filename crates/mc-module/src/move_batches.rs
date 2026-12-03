@@ -12,10 +12,19 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 
 mod checkpoints;
 mod fts;
+
+#[cfg(test)]
+type BeforeMoveStart = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_MOVE_START: RefCell<Option<BeforeMoveStart>> = const { RefCell::new(None) };
+}
 /// How long one write transaction of the mover keeps adding work; the
 /// install's lock measurement reports it beside its transactions.
 #[cfg(all(test, feature = "context-db-timing"))]
@@ -196,9 +205,22 @@ struct Batch {
 pub(crate) struct Plan {
     phase: RefCell<String>,
     batches: RefCell<Vec<Batch>>,
+    moved_times: RefCell<std::collections::BTreeMap<i64, u64>>,
 }
 
 impl Plan {
+    pub(crate) fn note_moved_time(&self, ordinal: i64, time: Option<i64>) {
+        if let Some(time) = time.filter(|time| *time > 0) {
+            self.moved_times.borrow_mut().insert(ordinal, time as u64);
+        }
+    }
+
+    pub(crate) fn moved_times(
+        &self,
+    ) -> impl std::ops::Deref<Target = std::collections::BTreeMap<i64, u64>> + '_ {
+        self.moved_times.borrow()
+    }
+
     pub(crate) fn phase(&self, phase: &str) {
         *self.phase.borrow_mut() = phase.into();
     }
@@ -245,13 +267,39 @@ impl Plan {
         self,
         conn: &mut Connection,
         key: &str,
+        record: Value,
+    ) -> Result<(), String> {
+        self.stage_inner(conn, key, record, None)
+    }
+
+    pub(crate) fn stage_guarded(
+        self,
+        conn: &mut Connection,
+        key: &str,
+        record: Value,
+        activate: &Activate<'_>,
+    ) -> Result<(), String> {
+        self.stage_inner(conn, key, record, Some(activate))
+    }
+
+    fn stage_inner(
+        self,
+        conn: &mut Connection,
+        key: &str,
         mut record: Value,
+        activate: Option<&Activate<'_>>,
     ) -> Result<(), String> {
         let batches = self.batches.into_inner();
         let total = batches.len();
         record["state"] = "staging".into();
         record["batches"] = batches.len().into();
         record["next"] = 0.into();
+        if activate.is_some() {
+            let token: String = conn
+                .query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            record["stage_token"] = token.into();
+        }
         // A corrected list may need fewer batches than an interrupted stage.
         // Its old suffix must not survive the new plan's completion.
         let obsolete = if crate::move_batches::record(conn, key)?
@@ -278,7 +326,12 @@ impl Plan {
         // An incomplete staging pass has changed no session rows and can be
         // rebuilt. Publish 'applying' only after every batch is durable.
         let mut writer = checkpoints::Writer::new(conn)?;
-        writer.transaction("stage/start", |tx| save(tx, key, &record))?;
+        writer.transaction("stage/start", |tx| {
+            if activate.is_some() && crate::move_batches::record(tx, key)?.is_some() {
+                return Err("move_plan_changed: another mover is using this plan key".into());
+            }
+            save(tx, key, &record)
+        })?;
         for key in obsolete {
             writer.transaction("stage/discard", |tx| {
                 tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
@@ -289,18 +342,25 @@ impl Plan {
         let mut source = batches.into_iter().enumerate();
         let mut pending = std::collections::VecDeque::new();
         let mut staged = 0;
+        let mut checksum = Sha256::new();
         while staged < total {
             let limit = writer.limit("stage/batch");
             while pending.len() < limit {
                 let Some((index, batch)) = source.next() else {
                     break;
                 };
-                pending.push_back((
-                    index,
-                    serde_json::to_string(&batch).map_err(|e| e.to_string())?,
-                ));
+                let body = serde_json::to_string(&batch).map_err(|e| e.to_string())?;
+                if activate.is_some() {
+                    hash_frame(&mut checksum, body.as_bytes());
+                }
+                pending.push_back((index, body));
             }
             staged += writer.grouped("stage/batch", |tx| {
+                if activate.is_some()
+                    && crate::move_batches::record(tx, key)?.as_ref() != Some(&record)
+                {
+                    return Err("move_plan_changed: another mover replaced this staged plan".into());
+                }
                 let started = std::time::Instant::now();
                 let mut count = 0;
                 while count < limit && (count == 0 || write_window_open(started)) {
@@ -317,12 +377,123 @@ impl Plan {
                 Ok(count)
             })?;
         }
+        let staged_record = record.clone();
         record["state"] = "applying".into();
-        writer.transaction("stage/ready", |tx| save(tx, key, &record))?;
+        record
+            .as_object_mut()
+            .expect("move progress is an object")
+            .remove("stage_token");
+        let expected = checksum.finalize();
+        #[cfg(test)]
+        if activate.is_some() {
+            if let Some(hook) = BEFORE_MOVE_START.with_borrow_mut(Option::take) {
+                hook();
+            }
+        }
+        let activated = writer.transaction("stage/ready", |tx| {
+            if let Some(activate) = activate {
+                if crate::move_batches::record(tx, key)?.as_ref() != Some(&staged_record)
+                    || staged_checksum(tx, key, total)? != expected
+                {
+                    return Err(
+                        "move_plan_changed: the staged plan does not match this request".into(),
+                    );
+                }
+                activate(tx)?;
+            }
+            save(tx, key, &record)
+        });
+        if let Err(error) = activated {
+            drop(writer);
+            if activate.is_some() {
+                discard_staging(conn, key, Some(&staged_record))?;
+            }
+            return Err(error);
+        }
         writer.finish()?;
         drop(writer);
         resume(conn, key)?;
         Ok(())
+    }
+}
+
+type Activate<'a> = dyn Fn(&Connection) -> Result<(), String> + 'a;
+
+fn staged_checksum(
+    conn: &Connection,
+    key: &str,
+    total: usize,
+) -> Result<sha2::digest::Output<Sha256>, String> {
+    let first = batch_key(key, 0);
+    let last = batch_key(key, total);
+    let mut statement = conn
+        .prepare(
+            "SELECT key,value FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1) ORDER BY key",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(params![first, last])
+        .map_err(|error| error.to_string())?;
+    let mut hash = Sha256::new();
+    let mut index = 0;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let name = row
+            .get_ref(0)
+            .map_err(|error| error.to_string())?
+            .as_str()
+            .map_err(|error| error.to_string())?;
+        if name != batch_key(key, index) {
+            return Err("move_plan_changed: a staged batch is missing".into());
+        }
+        let body = row.get_ref(1).map_err(|error| error.to_string())?;
+        hash_frame(
+            &mut hash,
+            body.as_str().map_err(|error| error.to_string())?.as_bytes(),
+        );
+        index += 1;
+    }
+    if index != total {
+        return Err("move_plan_changed: the staged batch count is wrong".into());
+    }
+    Ok(hash.finalize())
+}
+
+pub(crate) fn hash_frame(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+/// Staging never changes chat rows. Discard only the incomplete plan we
+/// observed, and never an applying plan another mover has since started.
+pub(crate) fn discard_staging(
+    conn: &mut Connection,
+    key: &str,
+    expected: Option<&Value>,
+) -> Result<(), String> {
+    let Some(prior) = record(conn, key)?.filter(|prior| prior["state"] == "staging") else {
+        return Ok(());
+    };
+    if expected.is_some_and(|expected| expected != &prior) {
+        return Ok(());
+    }
+    let start = batch_key(key, 0);
+    let end = batch_key(key, prior["batches"].as_u64().unwrap_or(0) as usize);
+    loop {
+        let more = transaction(conn, "stage/discard", |tx| {
+            if record(tx, key)?.as_ref() != Some(&prior) {
+                return Ok(false);
+            }
+            let deleted = tx.execute("DELETE FROM schema_migrations_meta WHERE key IN (
+                SELECT key FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1) ORDER BY key LIMIT 32)",params![start,end]).map_err(|error| error.to_string())?;
+            if deleted == 0 {
+                tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(deleted != 0)
+        })?;
+        if !more {
+            return Ok(());
+        }
     }
 }
 

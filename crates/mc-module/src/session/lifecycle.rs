@@ -20,6 +20,8 @@ impl Session {
         db: Option<Arc<ContextDb>>,
     ) -> Self {
         Self {
+            live_move_gate: None,
+            build_move_hold: None,
             command_answers: Default::default(),
             wrapup_target: None,
             app: Default::default(),
@@ -152,6 +154,14 @@ impl Session {
             late_statements: 0,
             runner_reads: RunnerReads::default(),
         }
+    }
+
+    pub(crate) fn use_live_move_gate(&mut self, gate: Arc<crate::agent_data::gate::Gate>) {
+        self.live_move_gate = Some(gate);
+    }
+
+    pub(crate) fn take_build_move_hold(&mut self) -> Option<crate::agent_data::Gated> {
+        self.build_move_hold.take()
     }
 
     /// Save the session's state here before each view it hands over.

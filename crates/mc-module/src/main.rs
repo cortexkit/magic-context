@@ -58,6 +58,17 @@ impl fmt::Debug for CliPathRefusal {
 
 impl Error for CliPathRefusal {}
 
+#[derive(Debug)]
+struct IncompleteMove(String);
+
+impl fmt::Display for IncompleteMove {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for IncompleteMove {}
+
 fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     // Before any command starts a thread or a runtime (see
     // `mc_module::thread_protection`). Commands that only print run after it
@@ -89,7 +100,19 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
         return Ok(mc_module::doctor::run(&args.collect::<Vec<_>>()));
     }
-    run_module_cli(started).map(|()| ExitCode::SUCCESS)
+    match run_module_cli(started) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) => match error.downcast_ref::<IncompleteMove>() {
+            Some(incomplete) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"code":"move_incomplete", "message":incomplete.0, "detail":{"rerun":true}})
+                );
+                Ok(ExitCode::FAILURE)
+            }
+            None => Err(error),
+        },
+    }
 }
 
 fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
@@ -459,7 +482,13 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
     // applied, or the defaults.
     #[cfg(feature = "managed-settings")]
     let settings = settings.managed_offline(&data_dir(&context_path));
-    let moved = mc_module::move_in::move_in(db, &store, &Config::Files(settings), &request)?;
+    let moved = mc_module::move_in::move_in(db, &store, &Config::Files(settings), &request)
+        .map_err(|error| -> Box<dyn Error + Send + Sync> {
+            match error.strip_prefix(mc_module::move_in::MOVE_INCOMPLETE) {
+                Some(message) => Box::new(IncompleteMove(message.trim_start().into())),
+                None => error.into(),
+            }
+        })?;
     println!("{}", serde_json::to_string(&moved)?);
     Ok(())
 }

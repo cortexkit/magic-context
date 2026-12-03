@@ -69,6 +69,23 @@ fn completed_name_change_repeats_identical_stdout_and_leaves_files_untouched() {
     unchanged(dir.path(), &before);
 }
 
+#[test]
+fn guarded_command_reports_committed_incomplete_move_in_json() {
+    let dir = fixture();
+    let list = include_str!("../testdata/harness-change-move/forward.json");
+    let conn = Connection::open(dir.path().join("sessions.db")).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let reply = invoke(dir.path(), list);
+    assert!(!reply.status.success());
+    assert!(reply.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(reply.stderr).unwrap(),
+        include_str!("../testdata/harness-change-move-samples-v1/move-incomplete.json")
+    );
+    conn.execute_batch("ROLLBACK").unwrap();
+    assert!(invoke(dir.path(), list).status.success());
+}
+
 fn images(dir: &Path) -> Vec<Option<Vec<u8>>> {
     [
         "context.db",

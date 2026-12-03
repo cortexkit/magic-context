@@ -164,10 +164,7 @@ fn probe_g2_unmapped_search_row_after_backfill() {
         assert!(report.details.is_empty(), "{:?}", report.details);
         assert_eq!(report.unmapped_search_rows, 2);
         CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("runner/state_save"));
-        assert_eq!(
-            fx.run(&req).unwrap_err(),
-            "simulated process exit after commit"
-        );
+        assert!(fx.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
         let first = fx
             .run(&req)
             .expect("an index row without a map must not strand the move");
