@@ -48,9 +48,11 @@ import {
     drainProjectEmbeddingIdentityMaintenance,
     drainStaleEmbeddingIdentitiesForProject,
     embedSessionCompartmentChunks,
+    embedShadowTextForProject,
     embedTextForProject,
     embedUnembeddedCompartmentChunksForProject,
     embedUnembeddedMemoriesForProject,
+    enqueueShadowEmbeddingItems,
     flushShadowEmbeddingBacklog,
     getEmbeddingCoverageStatus,
     getProjectEmbeddingSnapshot,
@@ -117,6 +119,76 @@ function localConfig(model: string, maxInputTokens?: number): EmbeddingConfig {
         provider: "local",
         model,
         ...(maxInputTokens !== undefined ? { max_input_tokens: maxInputTokens } : {}),
+    };
+}
+
+function installSynapseEpochFixture() {
+    const model = "gte-modernbert-base-f16";
+    const fingerprint = "fp-epoch-change";
+    const requests: Array<{ method: string; requiredEpoch: number }> = [];
+    const providers: SynapseEmbeddingProvider[] = [];
+    let servedEpoch = 1;
+    _setTestProviderFactoryForProject((config) => {
+        const { synapse_table_epoch: tableEpoch } = config as { synapse_table_epoch: number };
+        const provider = new SynapseEmbeddingProvider({
+            connectionFile: "fixture",
+            projectRoot: "/repo",
+            session: "test:epoch-change",
+            model,
+            fingerprint,
+            tableEpoch,
+            descriptor: { lane: model, max_tokens: 512, max_tokens_source: "catalog", warm: true },
+            clientFactory: async () => ({
+                async call<Response>(_module: string, method: string, params?: unknown) {
+                    type Item = { id: string; text: string };
+                    const request = params as Item & { items: Item[]; required_epoch: number };
+                    if (method !== "embed.batch" && method !== "embed.query") {
+                        throw new Error(`unexpected method ${method}`);
+                    }
+                    requests.push({ method, requiredEpoch: request.required_epoch });
+                    const items = method === "embed.batch" ? request.items : [request];
+                    return {
+                        fingerprint,
+                        table_epoch: servedEpoch,
+                        dims: 2,
+                        payload: {
+                            vectors: items.map(({ id, text }) => {
+                                const digest = createHash("sha256").update(text).digest("hex");
+                                return {
+                                    id,
+                                    vector: [servedEpoch, 1],
+                                    submitted_sha256: digest,
+                                    content_sha256: digest,
+                                };
+                            }),
+                            truncation_disclosures: items.map(() => ({
+                                submitted_tokens: 2,
+                                effective_tokens: 2,
+                                truncated: false,
+                            })),
+                        },
+                    } as Response;
+                },
+                close() {},
+            }),
+        });
+        providers.push(provider);
+        return provider;
+    });
+    return {
+        config: (epoch: number) =>
+            ({
+                provider: "synapse",
+                model,
+                synapse_fingerprint: fingerprint,
+                synapse_table_epoch: epoch,
+                synapse_dims: 2,
+            }) as unknown as EmbeddingConfig,
+        requests,
+        providers,
+        advanceEpoch: () => {
+            servedEpoch = 2;
+        },
     };
 }
 
@@ -2517,6 +2589,110 @@ describe("project embedding registry", () => {
         expect(outcome.status).toBe("aborted");
         expect(outcome.embedded).toBeGreaterThanOrEqual(2);
         expect(outcome.embedded).toBeLessThan(4);
+    });
+
+    it("uses the new shadow batch epoch without changing stored vector identity", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-batch-epoch";
+        const { config, requests, advanceEpoch } = installSynapseEpochFixture();
+        const first = registerProjectShadowEmbedding(db, project, config(1), "/repo")!;
+
+        async function embedMemory(content: string) {
+            const { id } = insertMemory(db, {
+                projectPath: project,
+                category: "CONSTRAINTS",
+                content,
+            });
+            enqueueShadowEmbeddingItems(project, "memory", [String(id)]);
+            await flushShadowEmbeddingBacklog(project);
+            return id;
+        }
+
+        const oldId = await embedMemory("old memory");
+        expect(loadAllEmbeddings(db, project, first.modelId).get(oldId)?.embedding).toEqual(
+            new Float32Array([1, 1]),
+        );
+
+        advanceEpoch();
+        const second = registerProjectShadowEmbedding(db, project, config(2), "/repo");
+        const newId = await embedMemory("new memory");
+
+        expect(requests).toEqual([
+            { method: "embed.batch", requiredEpoch: 1 },
+            { method: "embed.batch", requiredEpoch: 2 },
+        ]);
+        expect(second).toMatchObject({
+            providerIdentity: first.providerIdentity,
+            modelId: first.modelId,
+            chunkModelId: first.chunkModelId,
+        });
+        expect(getShadowEmbeddingMeasurementCohort(project)?.epoch).toBe(2);
+        const stored = loadAllEmbeddings(db, project, first.modelId);
+        expect(stored.get(oldId)?.embedding).toEqual(new Float32Array([1, 1]));
+        expect(stored.get(newId)?.embedding).toEqual(new Float32Array([2, 1]));
+    });
+
+    it("replaces an initialized shadow query provider when only the epoch changes", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-query-epoch";
+        const { config, requests, providers, advanceEpoch } = installSynapseEpochFixture();
+        registerProjectShadowEmbedding(db, project, config(1), "/repo");
+        expect(await embedShadowTextForProject(project, "before")).toEqual(
+            new Float32Array([1, 1]),
+        );
+        expect(providers[0]?.isLoaded()).toBe(true);
+
+        advanceEpoch();
+        registerProjectShadowEmbedding(db, project, config(2), "/repo");
+        const result = await embedShadowTextForProject(project, "after");
+
+        expect(requests).toEqual([
+            { method: "embed.query", requiredEpoch: 1 },
+            { method: "embed.query", requiredEpoch: 2 },
+        ]);
+        expect(result).toEqual(new Float32Array([2, 1]));
+        expect(providers).toHaveLength(2);
+        expect(providers[0]?.isLoaded()).toBe(false);
+        expect(providers[1]?.isLoaded()).toBe(true);
+    });
+
+    it("keeps primary epoch-based replacement separate from stored vector identity", async () => {
+        const db = useTempDb();
+        const project = "git:primary-epoch";
+        const { config, requests, providers, advanceEpoch } = installSynapseEpochFixture();
+        const register = (epoch: number) =>
+            registerProjectEmbedding(
+                db,
+                project,
+                config(epoch),
+                { memoryEnabled: true, gitCommitEnabled: false },
+                "/repo",
+            );
+        const first = register(1);
+        expect((await embedTextForProject(project, "before"))?.vector).toEqual(
+            new Float32Array([1, 1]),
+        );
+        expect(register(1).generation).toBe(first.generation);
+        expect((await embedTextForProject(project, "same epoch"))?.vector).toEqual(
+            new Float32Array([1, 1]),
+        );
+        expect(providers).toHaveLength(1);
+
+        advanceEpoch();
+        const second = register(2);
+        expect((await embedTextForProject(project, "after"))?.vector).toEqual(
+            new Float32Array([2, 1]),
+        );
+        expect(requests.map(({ requiredEpoch }) => requiredEpoch)).toEqual([1, 1, 2]);
+        expect(second.runtimeFingerprint).not.toBe(first.runtimeFingerprint);
+        expect(second.generation).toBeGreaterThan(first.generation);
+        expect(second).toMatchObject({
+            providerIdentity: first.providerIdentity,
+            modelId: first.modelId,
+            chunkModelId: first.chunkModelId,
+        });
+        expect(providers).toHaveLength(2);
+        expect(providers[0]?.isLoaded()).toBe(false);
     });
 
     it("getShadowBackfillStopReason returns drained after a successful shadow backfill", async () => {
