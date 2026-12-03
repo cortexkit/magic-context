@@ -27,6 +27,7 @@ import {
     _setShadowBackfillNowForTests,
     _setTestProviderFactoryForProject,
     embedUnembeddedCompartmentChunksForProject,
+    enqueueShadowEmbeddingItems,
     flushShadowEmbeddingBacklog,
     formatShadowBackfillStall,
     getEmbeddingCoverageStatus,
@@ -48,7 +49,9 @@ class FakeEmbeddingProvider implements EmbeddingProvider {
 
     constructor(
         modelId: string,
-        private readonly embedBatchImpl?: (texts: string[]) => Array<Float32Array | null>,
+        private readonly embedBatchImpl?: (
+            texts: string[],
+        ) => Array<Float32Array | null> | Promise<Array<Float32Array | null>>,
     ) {
         this.modelId = modelId;
     }
@@ -168,7 +171,10 @@ describe("shadow embedding historical backfill", () => {
     });
 
     function useFakeProviders(
-        embedBatchImpl?: (config: EmbeddingConfig, texts: string[]) => Array<Float32Array | null>,
+        embedBatchImpl?: (
+            config: EmbeddingConfig,
+            texts: string[],
+        ) => Array<Float32Array | null> | Promise<Array<Float32Array | null>>,
     ) {
         _setTestProviderFactoryForProject(
             (config) =>
@@ -194,6 +200,104 @@ describe("shadow embedding historical backfill", () => {
             saveEmbedding(db, memory.id, new Float32Array([i, 1]), modelId);
         }
     }
+
+    it("caps the waiting shadow queue and scans overflow in a stalled scope", async () => {
+        const db = useTempDb();
+        const stalled = "git:shadow-overflow-stalled";
+        const busy = "git:shadow-overflow-busy";
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const recoveredBatches: string[][] = [];
+        let now = Date.now();
+        let recover = false;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders(async (_config, texts) => {
+            if (!recover) return texts.map(() => null);
+            if (texts.includes("busy memory 0")) {
+                started.resolve();
+                await release.promise;
+            }
+            if (texts.some((text) => text.startsWith("historical memory"))) {
+                recoveredBatches.push(texts);
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        for (const project of [stalled, busy]) {
+            registerProjectEmbedding(
+                db,
+                project,
+                localConfig("model-primary"),
+                { memoryEnabled: true, gitCommitEnabled: false },
+                "/tmp/shadow-overflow",
+            );
+            if (project === stalled) seedPrimaryMemories(db, project, 2);
+            registerProjectShadowEmbedding(
+                db,
+                project,
+                synapseConfig("fp-overflow"),
+                "/tmp/shadow-overflow",
+            );
+        }
+        await flushShadowEmbeddingBacklog();
+        expect(listShadowBackfillStalls(db, stalled)).toMatchObject([{ scope: "memory" }]);
+        const deferred = Array.from(loadAllEmbeddings(db, stalled, primaryModelId(stalled)).keys());
+        recover = true;
+        now += 60 * 60 * 1000;
+
+        try {
+            for (let i = 0; i <= 64; i++) {
+                const memory = insertMemory(db, {
+                    projectPath: busy,
+                    category: "CONSTRAINTS",
+                    content: `busy memory ${i}`,
+                });
+                saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(busy));
+                enqueueShadowEmbeddingItems(busy, "memory", [String(memory.id)]);
+                if (i === 0) await started.promise;
+            }
+            for (const id of deferred) enqueueShadowEmbeddingItems(stalled, "memory", [String(id)]);
+        } finally {
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+        }
+
+        expect(recoveredBatches.map((batch) => [...batch].sort())).toEqual([
+            ["historical memory 0", "historical memory 1"],
+        ]);
+        expect(countShadowMemoryRows(db, busy, shadowModelId(busy))).toBe(65);
+        expect(countShadowMemoryRows(db, stalled, shadowModelId(stalled))).toBe(2);
+        expect(listShadowBackfillStalls(db, stalled)).toEqual([]);
+    });
+
+    it("takes a first item over the byte budget and recovers all IDs of a batch over the row limit", async () => {
+        useFakeProviders();
+        const db = useTempDb();
+        const project = "git:shadow-oversized-head";
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-oversized-head",
+        );
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-oversized-head"),
+            "/tmp/shadow-oversized-head",
+        );
+
+        seedPrimaryMemories(db, project, 66);
+        const ids = Array.from(loadAllEmbeddings(db, project, primaryModelId(project)).keys(), String);
+        const [first, ...rest] = ids;
+        enqueueShadowEmbeddingItems(project, "memory", [first.padStart(512 * 1024 + 1, "0")]);
+        await flushShadowEmbeddingBacklog(project);
+        expect(countShadowMemoryRows(db, project, shadowModelId(project))).toBe(1);
+
+        enqueueShadowEmbeddingItems(project, "memory", rest);
+        await flushShadowEmbeddingBacklog(project);
+        expect(countShadowMemoryRows(db, project, shadowModelId(project))).toBe(66);
+    });
 
     it("re-embeds the historical corpus under the new identity after a rotation, in bounded chunks", async () => {
         useFakeProviders();
