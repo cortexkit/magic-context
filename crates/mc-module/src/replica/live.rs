@@ -425,6 +425,8 @@ struct Reporter {
 
 impl Reporter {
     fn new(#[cfg(feature = "memory-replica")] health: Arc<super::health::Health>) -> Self {
+        #[cfg(feature = "memory-replica")]
+        health.set_failure(None);
         Self {
             phase: Phase::Starting,
             failing: None,
@@ -557,6 +559,15 @@ impl Reporter {
             self.health.set_failure(None);
         }
         ended
+    }
+}
+
+#[cfg(feature = "memory-replica")]
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        // The module keeps health after the task exits, but a failure
+        // belongs only to the run that observed it.
+        self.health.set_failure(None);
     }
 }
 
