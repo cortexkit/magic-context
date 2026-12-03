@@ -87,9 +87,19 @@ fn profile_read(event: TraceEvent<'_>) {
 }
 
 #[test]
-#[ignore = "move lock measurements at 30,000 and 300,000 messages"]
-fn move_stage_checksum_lock_measurement() {
-    for (changes_name, scale) in [(false, 1), (false, 10), (true, 1), (true, 10)] {
+#[ignore = "same-name move lock measurements at 30,000 and 300,000 messages"]
+fn same_name_move_stage_checksum_lock_measurement() {
+    measure_stage_checksum_lock(false);
+}
+
+#[test]
+#[ignore = "name-changing move lock measurements at 30,000 and 300,000 messages"]
+fn name_changing_move_stage_checksum_lock_measurement() {
+    measure_stage_checksum_lock(true);
+}
+
+fn measure_stage_checksum_lock(changes_name: bool) {
+    for scale in [1, 10] {
         let messages = MESSAGES * scale;
         let other_search = UNRELATED_SEARCH_ROWS * scale;
         let dir = tempfile::tempdir().unwrap();
@@ -100,6 +110,11 @@ fn move_stage_checksum_lock_measurement() {
         // A same-name move can read the harnessless search copy without
         // treating its own harness-scoped rows as a destination collision.
         seed_search_rows(&tx, messages, changes_name);
+        if changes_name {
+            // A name-changing move has to serve a complete first view at
+            // its destination. Seed summaries through its newest entry.
+            seed_summaries_through(&tx, messages / 100, messages);
+        }
         seed_other_search_after(&tx, other_search, messages);
         seed_memory(&tx, scale);
         tx.commit().unwrap();
@@ -416,9 +431,13 @@ fn seed_transcript(tx: &Connection) {
 }
 
 fn seed_summaries(tx: &Connection, count: i64) {
+    seed_summaries_through(tx, count, MESSAGES);
+}
+
+fn seed_summaries_through(tx: &Connection, count: i64, messages: i64) {
     for sequence in 1..=count {
-        let last = sequence * MESSAGES / count;
-        let first = (sequence - 1) * MESSAGES / count + 1;
+        let last = sequence * messages / count;
+        let first = (sequence - 1) * messages / count + 1;
         tx.execute(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,p2,created_at)
              VALUES ('moving-chat','opencode2',?1,?2,?3,?4,?5,'Summary',?6,?6,?6,1)",
