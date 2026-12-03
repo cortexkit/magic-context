@@ -201,9 +201,9 @@ fn metadata_write_sites_and_their_families_are_classified() {
         .iter()
         .filter_map(|file| {
             let n = writes
-                .find_iter(&production_source(&source_text(&file)))
+                .find_iter(&production_source(&source_text(file)))
                 .count();
-            (n > 0).then(|| (relative_name(root, &file), n))
+            (n > 0).then(|| (relative_name(root, file), n))
         })
         .collect::<BTreeMap<_, _>>();
     let expected = [
