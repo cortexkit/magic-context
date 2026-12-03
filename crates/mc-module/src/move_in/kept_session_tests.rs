@@ -90,6 +90,41 @@ fn review4_kept_session_refuses_unlisted_id_changes() {
 }
 
 #[test]
+fn kept_session_accepts_a_rename_known_only_to_the_shared_search_rows() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    conn.execute_batch(
+        "INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content)
+            VALUES (20,'oc-synthetic','oc-4',4,'user','legacy text');
+         INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
+            VALUES ('oc-synthetic',4,20,4);",
+    )
+    .unwrap();
+    let mut req = kept_session(same_id());
+    req.messages.as_mut().unwrap()[3].mid = "cc-4".into();
+    let shared = || {
+        [
+            "message_history_fts",
+            "message_fts_rowid_map",
+            "message_history_source",
+        ]
+        .map(|table| {
+            rows(
+                &conn,
+                &format!("SELECT rowid,* FROM {table} ORDER BY rowid"),
+                &[],
+            )
+        })
+    };
+    let before = shared();
+    let reply = fixture
+        .run(&req)
+        .expect("shared search rows without source metadata do not attest the id");
+    assert_eq!(shared(), before);
+    assert!(!reply.source_advanced && reply.late_source_rows.is_empty());
+}
+
+#[test]
 fn harness_only_keeps_search_and_map_rowids_including_a_late_replacement() {
     use cortexkit_role_compaction::{
         part::{Part, PartBody},

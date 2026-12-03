@@ -102,13 +102,15 @@ Finish an unfinished move with the build that started it before upgrading. A pro
 
 A harness change may keep the session id only when every message keeps its id and position, with nothing added, omitted, reordered, or merged. Otherwise use a new session id; `refuse-kept-session.json` shows a request that answers `session_id_kept` before changing the chat. When all ids and positions are unchanged, the full-text search rows, rowid map, and oversized-message markers are shared by both harness names and are left intact; only the harness-owned metadata needs to move.
 
-For a kept session id, the mover checks every stored search message id and each summary's first and last message ids against the list; it cannot detect a rename where the store holds no id, and it does not rewrite the shared search rows or their map.
+For a kept session id, the mover checks every message id the store's search metadata holds and each summary's first and last message ids against the list. An id stored only in a search row and its map is not checked, and the mover does not rewrite those shared rows.
 
 Final fences replace the provisional fences. They record `version`, `state`, `runner`, `harness`, `session` (the destination), `source_harness`, `source_session`, `source_runner_entries`, `tag_checkpoint` (the same high-water mark returned to the runner), `cut`, `view_version`, `view_checksum`, and `moved_at`. The source fence also records any late-row result so a retry can return it. An incoming runner move is a valid source for another move only after its fence commits and then only to a fresh destination. The next fence's `previous_move` is the whole overwritten incoming runner fence, including any earlier `previous_move`. A first runner move after import from the standalone Magic Context 0.49 plugin does not include that import's fence. The original source state in `sessions.db` stays where it was.
 
 A score selection written after planning can move with the revision it names; the prepared first view does not change to reflect work that arrived later.
 
 If the reply is lost after a name-changing move commits, resend the same source name, complete destination key (including runner), and message list. The mover returns the saved reply from the destination's session state, byte for byte and without writing. Once the runner loads and saves the destination state, or if the keys or list checksum differ, retry can answer `session_already_moved` instead. A same-name runner change retains the old response on retry; `move-in` can only succeed on that path when there is no context history to move.
+
+Run and retry same-name runner changes one at a time. If two invocations overlap, the second can overwrite state saved by the destination's Setup before it refuses the already-finished move.
 
 To rehearse on closed SQLite copies outside the module's live data directory, provide the directory holding `context.db` and `sessions.db`, both harness/session keys, and the complete request:
 
