@@ -1,0 +1,164 @@
+{
+  "context_window": 1000000,
+  "messages": [
+    {
+      "entry": 1,
+      "mid": "6f28e6bf69f75f7efdf179cde67c7a4887b91e9e789eeeaa88da99231ca80b89",
+      "source_entry": 1,
+      "source_mid": "msg_19e70448800000urce0000000000"
+    },
+    {
+      "entry": null,
+      "merged_into": 1,
+      "mid": "msg_19e70448801000urce0000000001",
+      "source_entry": 2,
+      "source_mid": "msg_19e70448801000urce0000000001"
+    },
+    {
+      "entry": 2,
+      "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f",
+      "source_entry": 3,
+      "source_mid": "msg_19e70448802000urce0000000002"
+    },
+    {
+      "entry": 3,
+      "mid": "e2b95acfd2e03436d50fa5911a08e06d0e685bad1fb6ef7f657c50b584f87131",
+      "source_entry": 4,
+      "source_mid": "msg_19e70448804000urce0000000004"
+    },
+    {
+      "entry": 4,
+      "mid": "cd60e52b526443e3da5f2a67791fc7f0412faadf036e4c20cff8c8bf33e25897",
+      "source_entry": 5,
+      "source_mid": "msg_19e70448805000urce0000000005"
+    },
+    {
+      "added": true,
+      "entry": 5,
+      "mid": "4e7020229c9f2df2dbaeb603376169cb26cda973ba02c89cd438deed32a53214",
+      "source_entry": null
+    },
+    {
+      "entry": 6,
+      "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.1",
+      "source_entry": 6,
+      "source_mid": "msg_19e70448806000urce0000000006"
+    },
+    {
+      "entry": 7,
+      "mid": "8e8b0263c0f850a862f4d45d9bee2190c777a1bf68558ccf7817c064084144d4",
+      "source_entry": 7,
+      "source_mid": "msg_19e70448808000urce0000000008"
+    },
+    {
+      "entry": 8,
+      "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.2",
+      "source_entry": 8,
+      "source_mid": "msg_19e70448809000urce0000000009"
+    },
+    {
+      "entry": 9,
+      "mid": "6cac59137d732618e371e8ca0e85243ccaca177346d612c4481f593255c25d22",
+      "source_entry": 9,
+      "source_mid": "msg_19e7044880b000urce0000000011"
+    },
+    {
+      "entry": 10,
+      "mid": "99501c05de38c43a6c95d724ddcd9b8f794c5c6594ff53307b23a4e49e1f0582",
+      "source_entry": 10,
+      "source_mid": "msg_19e7044880c000urce0000000012"
+    },
+    {
+      "entry": 11,
+      "mid": "6f28e6bf69f75f7efdf179cde67c7a4887b91e9e789eeeaa88da99231ca80b89.1",
+      "source_entry": 11,
+      "source_mid": "msg_19e7044880e000urce0000000014"
+    },
+    {
+      "entry": null,
+      "merged_into": 11,
+      "mid": "msg_19e7044880f000urce0000000015",
+      "source_entry": 12,
+      "source_mid": "msg_19e7044880f000urce0000000015"
+    },
+    {
+      "entry": 12,
+      "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.3",
+      "source_entry": 13,
+      "source_mid": "msg_19e70448810000urce0000000016"
+    },
+    {
+      "entry": 13,
+      "mid": "e2b95acfd2e03436d50fa5911a08e06d0e685bad1fb6ef7f657c50b584f87131.1",
+      "source_entry": 14,
+      "source_mid": "msg_19e70448812000urce0000000018"
+    },
+    {
+      "entry": 14,
+      "mid": "cd60e52b526443e3da5f2a67791fc7f0412faadf036e4c20cff8c8bf33e25897.1",
+      "source_entry": 15,
+      "source_mid": "msg_19e70448813000urce0000000019"
+    },
+    {
+      "added": true,
+      "entry": 15,
+      "mid": "4e7020229c9f2df2dbaeb603376169cb26cda973ba02c89cd438deed32a53214.1",
+      "source_entry": null
+    },
+    {
+      "entry": 16,
+      "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.4",
+      "source_entry": 16,
+      "source_mid": "msg_19e70448814000urce0000000020"
+    },
+    {
+      "entry": 17,
+      "mid": "8e8b0263c0f850a862f4d45d9bee2190c777a1bf68558ccf7817c064084144d4.1",
+      "source_entry": 17,
+      "source_mid": "msg_19e70448816000urce0000000022"
+    },
+    {
+      "entry": 18,
+      "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.5",
+      "source_entry": 18,
+      "source_mid": "msg_19e70448817000urce0000000023"
+    },
+    {
+      "entry": 19,
+      "mid": "6cac59137d732618e371e8ca0e85243ccaca177346d612c4481f593255c25d22.1",
+      "source_entry": 19,
+      "source_mid": "msg_19e70448819000urce0000000025"
+    },
+    {
+      "entry": 20,
+      "mid": "44c69a4e3379fc2cc1710e5513ac58ca28a48656b87662f3b27fc0f407d5d6c9",
+      "source_entry": 20,
+      "source_mid": "msg_19e7044881a000urce0000000026"
+    }
+  ],
+  "model": {
+    "model": "claude-haiku-5-5",
+    "provider": "anthropic"
+  },
+  "newest": {
+    "digest": "1adc9ffdab678749bccced348796300efebd8f28066bafdb87ad0e8207775dee",
+    "mid": "44c69a4e3379fc2cc1710e5513ac58ca28a48656b87662f3b27fc0f407d5d6c9",
+    "ordinal": 20
+  },
+  "now": 1796258401040,
+  "output_reserve": 128000,
+  "preset": "head",
+  "rules": {
+    "history_edit_cost": "suffix",
+    "signed_parts": "bound"
+  },
+  "session": {
+    "harness": "claude-code",
+    "runner": "thalamus-harness",
+    "session": "16192988-c24b-44df-b1da-c9264de7e6b8"
+  },
+  "source_harness": "opencode2",
+  "source_runner_entries": true,
+  "source_session": "ses_harness_move_source",
+  "tag_floor": 20
+}

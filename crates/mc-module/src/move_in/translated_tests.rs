@@ -1,5 +1,11 @@
 use super::*;
+use crate::store::Durable;
 use serde_json::{json, Value};
+
+#[path = "thalamus_fixture_tests.rs"]
+mod thalamus_fixture;
+#[path = "thalamus_tests.rs"]
+mod thalamus_tests;
 
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
 const REVERSE: &str = include_str!("../../testdata/harness-change-move/reverse.json");
@@ -35,7 +41,7 @@ impl Fixture {
             .unwrap()
             .save(
                 &SessionRef::new(RUNNER, "opencode2", SOURCE),
-                &crate::store::Durable {
+                &Durable {
                     version: 3,
                     preset: Some("head".into()),
                     ..Default::default()
