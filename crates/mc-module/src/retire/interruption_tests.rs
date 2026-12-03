@@ -239,6 +239,31 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_5() {
     retire_cut_shard(5).await;
 }
 
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_6() {
+    retire_cut_shard(6).await;
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_7() {
+    retire_cut_shard(7).await;
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_8() {
+    retire_cut_shard(8).await;
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_9() {
+    retire_cut_shard(9).await;
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_10() {
+    retire_cut_shard(10).await;
+}
+
 /// The explicit boundary after the last context.db commit and before the
 /// sessions.db clear, which a context commit hook cannot represent.
 #[tokio::test]

@@ -337,6 +337,31 @@ fn an_interrupted_delete_resumes_to_the_same_end_state_5() {
 }
 
 #[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_6() {
+    interrupted_delete_shard(6);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_7() {
+    interrupted_delete_shard(7);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_8() {
+    interrupted_delete_shard(8);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_9() {
+    interrupted_delete_shard(9);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_10() {
+    interrupted_delete_shard(10);
+}
+
+#[test]
 fn an_empty_chat_id_or_agent_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());

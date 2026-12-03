@@ -190,7 +190,7 @@ fn cut_after_each_commit(
 /// The number of shards a cut-at-every-commit test is split into, so that
 /// each shard runs well within the per-test time limit of the slowest CI
 /// runner.
-pub(crate) const SHARDS: usize = 5;
+pub(crate) const SHARDS: usize = 10;
 
 /// The cuts of shard `shard` (1-based) of [`SHARDS`], for a test whose cuts
 /// are numbered `1..=cuts`: consecutive ranges of nearly equal size that
@@ -305,4 +305,29 @@ fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same
 #[test]
 fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_5() {
     large_chat_shard(5);
+}
+
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_6() {
+    large_chat_shard(6);
+}
+
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_7() {
+    large_chat_shard(7);
+}
+
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_8() {
+    large_chat_shard(8);
+}
+
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_9() {
+    large_chat_shard(9);
+}
+
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_10() {
+    large_chat_shard(10);
 }
