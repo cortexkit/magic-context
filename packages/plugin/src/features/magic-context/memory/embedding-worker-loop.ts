@@ -3,6 +3,11 @@ import type { LocalEmbeddingNativeMemoryStats } from "./embedding-local";
 
 /** Sent by the client to ask the worker to finish its current inference and exit. */
 export type EmbeddingWorkerStopRequest = { stop: true };
+/**
+ * Sent by the client when a caller gave up on request `cancel`. The worker skips
+ * that request if it has not started, and starts no further batch of it if it is
+ * running. It never stops the worker, and an id the worker does not hold is ignored.
+ */
 export type EmbeddingWorkerCancelRequest = { cancel: number };
 
 /**
