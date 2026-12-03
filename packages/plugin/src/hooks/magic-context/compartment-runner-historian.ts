@@ -1031,6 +1031,12 @@ async function runFallbackHistorianPass(args: {
             accountingTask: isSessionModelLastResort ? "fallback-session" : "fallback",
         });
         if (!fallbackRun.ok || !fallbackRun.result) {
+            if (fallbackRun.refusal?.terminal)
+                return {
+                    ok: false,
+                    error: fallbackRun.error ?? fallbackRun.refusal.message,
+                    failureReason: fallbackRun.failureReason ?? "provider_error",
+                };
             lastError = fallbackRun.error ?? lastError;
             lastFailureReason = fallbackRun.failureReason ?? "provider_error";
             continue;

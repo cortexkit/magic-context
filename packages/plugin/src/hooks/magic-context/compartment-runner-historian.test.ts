@@ -13,7 +13,7 @@ import {
     resolveHiddenCompletionExecutor,
     runValidatedHistorianPass,
 } from "./compartment-runner-historian";
-import type { HiddenCompletionExecutor } from "./compartment-runner-types";
+import { type HiddenCompletionExecutor, HiddenCompletionRefusal } from "./compartment-runner-types";
 import { calibrationForModelKey, providerMass } from "./decision-calibration";
 import { PRODUCER_WINDOW_REFUSAL_MARGIN } from "./producer-window-guard";
 import { estimateTokens } from "./read-session-formatting";
@@ -400,6 +400,50 @@ test("a failed historian repair passes its repair prompt to fallback models", as
     expect(prompts[2]).toBe(prompts[1]);
     expect(result.ok).toBe(true);
     expect(result.compartments?.[0]?.content).toContain("Fallback repaired this.");
+});
+
+test("a terminal refusal stops the historian fallback chain", async () => {
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-terminal-fallback-"));
+    tempDirs.push(directory);
+    process.env.XDG_DATA_HOME = directory;
+    const db = openDatabase();
+    const attempted: string[] = [];
+    let attemptCount = 0;
+    const executor: HiddenCompletionExecutor = {
+        capabilities: { tools: false, harness: "opencode" },
+        open: async () => ({
+            id: `child-${attemptCount}`,
+            childSessionId: `child-${attemptCount}`,
+        }),
+        attempt: async (_handle, request) => {
+            const model = request.body?.model;
+            if (model) attempted.push(`${model.providerID}/${model.modelID}`);
+            attemptCount += 1;
+            if (attemptCount === 1) throw new Error("Historian provider error");
+            throw new HiddenCompletionRefusal("hidden_instance_disposed", "plugin disposed", true);
+        },
+        collect: async () => {
+            throw new Error("collect should not run");
+        },
+        close: async () => {},
+    };
+    const result = await runValidatedHistorianPass({
+        client: undefined,
+        hiddenCompletionExecutor: executor,
+        db,
+        parentSessionId: "parent-terminal-fallback",
+        sessionDirectory: directory,
+        prompt: "Messages 1-1:\n1: U: preserve this",
+        model: { model: "prov/primary" },
+        fallbackModels: [{ model: "prov/fallback-1" }, { model: "prov/fallback-2" }],
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "terminal-fallback",
+    });
+    expect(attempted).toEqual(["prov/primary", "prov/fallback-1"]);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("hidden_instance_disposed");
 });
 
 test("32k historian admits only the request that fits its advertised output reserve", async () => {
