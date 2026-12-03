@@ -1039,6 +1039,20 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             twoPass: deps.historianTwoPass,
             language: deps.language,
         });
+        // A plugin reload disposes the instance and cancels the run in flight.
+        // That says nothing about the model or the summary: no failure is
+        // counted, no backoff starts and the reserved range is released, so
+        // the reloaded instance summarizes it at its next ordinary trigger.
+        if (!validatedPass.ok && validatedPass.failureReason === "hidden_instance_disposed") {
+            telemetry.status = "noop";
+            telemetry.failureReason = validatedPass.failureReason;
+            retainDrainReservationForRetryThrottle = false;
+            sessionLog(
+                sessionId,
+                "historian run cancelled because the plugin instance was reloaded; the next trigger will retry it",
+            );
+            return;
+        }
         // A window refusal here comes from a fallback too small to hold even a
         // minimal prompt (every other chain model was fitted above). Treat it like
         // any other failed pass: count it, notify, and keep
