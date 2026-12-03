@@ -51,6 +51,36 @@ function fixture() {
 }
 
 describe("embedding worker loop", () => {
+    test("cancelling a running request finishes its current batch but starts no others", async () => {
+        const { events, batches, send, settle, posted } = fixture();
+        send({ id: 1, texts: ["a", "bb", "ccc", "dddd"] });
+        await settle();
+        expect(events).toEqual(["batch a,bb"]);
+
+        // Queue the message to arrive at the batch boundary, not during the inference promise.
+        setImmediate(() => send({ cancel: 1 }));
+        batches[0]!.finish();
+        await settle();
+        expect(batches).toHaveLength(1);
+        expect(posted).toEqual([{ id: 1, loaded: false }]);
+    });
+
+    test("cancels for unknown and finished ids do not affect later work", async () => {
+        const { events, batches, send, settle } = fixture();
+        send({ cancel: 1 });
+        send({ id: 1, texts: ["a"] });
+        await settle();
+        batches[0]!.finish();
+        await settle();
+
+        send({ cancel: 1 });
+        send({ id: 1, texts: ["bb"] });
+        await settle();
+        batches[1]!.finish();
+        await settle();
+        expect(events).toEqual(["batch a", "reply 1", "batch bb", "reply 1"]);
+    });
+
     test("a stop lets the running inference finish, starts nothing after it, then releases the model and exits", async () => {
         const { events, batches, send, settle, posted } = fixture();
         send({ id: 1, texts: ["a", "bb", "ccc", "dddd"] });
