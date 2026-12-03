@@ -490,7 +490,7 @@ pub(crate) fn forget_unknown_member(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// The key counting every write of a re-keying plan ([`crate::move_batches`]).
-const PLAN_EPOCH_KEY: &str = "retire_plan_epoch";
+pub(crate) const PLAN_EPOCH_KEY: &str = "retire_plan_epoch";
 
 /// Count one write of a re-keying plan, in the plan's own transaction. A
 /// retire reads the count before it looks for a chat's holders and again in
