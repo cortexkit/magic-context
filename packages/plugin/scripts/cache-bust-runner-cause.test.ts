@@ -40,13 +40,13 @@ function sampleRow(stepRef: string): RunnerFeedRow {
 }
 
 // The sample rows carry no cache_write, which the watcher needs before it
-// judges a step. Give each row counts large enough to wake, keeping every
-// fact and cause exactly as Astrocyte served them: a baseline reads the whole
-// prefix, and a rewrite reads nothing and writes it again.
+// judges a step. Give each row counts large enough to wake. The wire sample
+// sets warm_up on every row to exercise the decoder; here the rows represent
+// real steps, so clear the flag while keeping their cache facts and causes.
 function metered(row: RunnerFeedRow): RunnerFeedRow {
     const read = row.cache_read === 0 ? 0 : 100_000;
     const write = 100_000 - read;
-    return { ...row, cache_read: read, cache_write: write, prompt: read + write + (row.input ?? 0) };
+    return { ...row, warm_up: false, cache_read: read, cache_write: write, prompt: read + write + (row.input ?? 0) };
 }
 const meteredSample = () => sample.map(metered);
 
@@ -362,4 +362,95 @@ test("a step's facts survive a saved watcher state for the next step's compariso
     const old = JSON.parse(JSON.stringify(first.args.state));
     for (const head of Object.values(old.heads) as { last: { facts?: unknown } }[]) delete head.last.facts;
     expect(Object.values(parseRunnerMonitorState(old).heads)[0]!.last?.facts).toBeUndefined();
+});
+
+const HOUR = 60 * MINUTE;
+function idleReturn() {
+    const t = at(0);
+    const base = {
+        ...metered(sampleRow("baseline-1")), step_ref: "base", occurred_at_ms: t,
+        started_at_ms: t, finished_at_ms: t, cache_ttl_ms: HOUR,
+        cache_read: 351_278, prompt: 351_288,
+    };
+    const warm = {
+        ...base, step_ref: "warm", occurred_at_ms: t + 340 * MINUTE,
+        started_at_ms: t + 340 * MINUTE, finished_at_ms: t + 340 * MINUTE,
+        warm_up: true, prompt: undefined, cache_write: undefined,
+    };
+    const returned = {
+        ...base, step_ref: "return", occurred_at_ms: t + 6 * HOUR,
+        started_at_ms: t + 6 * HOUR, finished_at_ms: t + 6 * HOUR,
+        cache_read: 0, cache_write: 351_278, cause: "cache_expired",
+    };
+    return { base, warm, returned };
+}
+
+test("a reading keep-warm send disproves feed expiry and the changed system digest explains the rewrite", async () => {
+    const { base, warm, returned } = idleReturn();
+    const rows = [base, warm, { ...returned, system_digest: "system-v2" }];
+    const evidence = "cause=cache_expired (astrocyte) not accepted: a keep-warm send read 351278 tokens 20 min before this request, inside its 60 min lifetime; system digest changed; the keep-warm send's system digest also differs";
+    const s = await scan(rows);
+    expect(s.observations.get("return")).toMatchObject({ class: "plan_changed", evidence });
+    expect(s.logs).toContainEqual({
+        kind: "runner_cause_disagreement", session: SESSION, step: "return", harness: "pi",
+        at: returned.occurred_at_ms, cause: "cache_expired", astrocyteClass: "expired", logClass: "unexplained",
+    });
+    expect((await analyze(rows)).get("return")).toMatchObject({ class: "plan_changed", evidence });
+});
+
+test("a live warm touch leaves the log guess to explain a return with no changed facts", async () => {
+    const { base, warm, returned } = idleReturn();
+    const rows = [base, { ...warm, cache_ttl_ms: undefined }, returned];
+    const s = await scan(rows);
+    expect(s.observations.get("return")?.class).toBe("unexplained");
+    expect(s.observations.get("return")?.evidence).toContain("inside its 60 min lifetime; no model change");
+    const accepted = logLine(SESSION, returned.started_at_ms - 100, "view 7 accepted (4 edits, no cut)");
+    expect((await analyze(rows, [accepted])).get("return")).toMatchObject({ class: "view", viewVersion: 7 });
+});
+
+test("fallback facts use the warm row's lifetime instead of inferring expiry from the prior real step", async () => {
+    const { base, warm, returned } = idleReturn();
+    const rows = [{ ...base, cache_ttl_ms: 10 * MINUTE }, warm, { ...returned, cause: "unexplained" }];
+    expect((await scan(rows)).observations.get("return")).toMatchObject({ class: "unexplained" });
+    expect((await analyze(rows)).get("return")?.class).toBe("unexplained");
+});
+
+test("facts on a live return prefer scope, digests, signed floor, then view", async () => {
+    const { base, warm, returned } = idleReturn();
+    const cases = [
+        [{ account_ref: "f".repeat(64), tools_digest: "tools-v2", signed_floor: "floor-2", view_version: 2 }, "scope_changed", "account aaaaaaaa→ffffffff"],
+        [{ tools_digest: "tools-v2", signed_floor: "floor-2", view_version: 2 }, "plan_changed", "tools digest changed"],
+        [{ signed_floor: "floor-2", view_version: 2 }, "plan_changed", "signed floor floor-1→floor-2"],
+        [{ view_version: 2 }, "view", "view 1→2"],
+    ] as const;
+    for (const [changes, kind, evidence] of cases) {
+        const sameAsReturn = { ...warm, tools_digest: "tools-v2" };
+        const s = await scan([base, sameAsReturn, { ...returned, ...changes }]);
+        const observed = s.observations.get("return");
+        expect(observed?.class, evidence).toBe(kind);
+        expect(observed?.evidence).toContain(evidence);
+        expect(observed?.evidence).not.toContain("also differs");
+    }
+});
+
+test("stale or inapplicable keep-warm sends leave expiry evidence unchanged", async () => {
+    const { base, warm, returned } = idleReturn();
+    const t = base.finished_at_ms;
+    const stale = { ...warm, occurred_at_ms: t + HOUR, finished_at_ms: t + HOUR };
+    const cases = {
+        "no warm row": [base, returned],
+        "older than the lifetime": [base, stale, returned],
+        "expired by its own shorter lifetime": [base, { ...warm, cache_ttl_ms: 19 * MINUTE }, returned],
+        "no cache read": [base, { ...warm, cache_read: 0 }, returned],
+        "no finish time": [base, { ...warm, finished_at_ms: undefined }, returned],
+        "another session": [base, { ...warm, session: "other-synthetic-session" }, returned],
+        "another provider": [base, { ...warm, provider: "other-provider" }, returned],
+        "changed model": [base, { ...warm, model: "other-model" }, { ...returned, model: "other-model" }],
+    };
+    const evidence = "cause=cache_expired (astrocyte); 21600000ms from the previous request's finish to this one's start exceeds its cache lifetime 3600000ms";
+    for (const [label, rows] of Object.entries(cases)) {
+        expect((await scan(rows, [], [SESSION, "other-synthetic-session"])).observations.get("return"), label)
+            .toMatchObject({ class: "expired", evidence });
+        expect((await analyze(rows)).get("return"), label).toMatchObject({ class: "expired", evidence });
+    }
 });

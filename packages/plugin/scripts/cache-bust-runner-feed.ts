@@ -74,6 +74,39 @@ function parseChain({ cache_chain, ...row }: z.infer<typeof wireRow>): {
 export const runnerFeedRow = wireRow.transform((row) => parseChain(row).row);
 export type RunnerFeedRow = z.infer<typeof runnerFeedRow>;
 
+export const runnerWarmTouchSchema = z.object({
+    finished_at_ms: z.number().int().nonnegative(),
+    cache_read: z.number().int().positive(),
+    cache_ttl_ms: stepFactMembers.cache_ttl_ms,
+    tools_digest: stepFactMembers.tools_digest,
+    system_digest: stepFactMembers.system_digest,
+});
+export type RunnerWarmTouch = z.infer<typeof runnerWarmTouchSchema>;
+
+/**
+ * The newest keep-warm send of a session that read its cache. Such a send
+ * restarts the cache's lifetime, so expiry is judged from it. It is never a
+ * step: how many tokens the next real request should find cached is known
+ * only from the previous real request (its read plus its write), and a warm
+ * send's own counts say nothing about that.
+ */
+export function newestRunnerWarmTouch(
+    row: RunnerFeedRow,
+    previousModel: string | undefined,
+    touch: RunnerWarmTouch | undefined,
+): RunnerWarmTouch | undefined {
+    if (row.provider !== "anthropic" || !previousModel || row.model !== previousModel ||
+        !row.cache_read || row.finished_at_ms === undefined ||
+        (touch && touch.finished_at_ms >= row.finished_at_ms)) return touch;
+    return {
+        finished_at_ms: row.finished_at_ms,
+        cache_read: row.cache_read,
+        cache_ttl_ms: row.cache_ttl_ms,
+        tools_digest: row.tools_digest,
+        system_digest: row.system_digest,
+    };
+}
+
 /** A row's cache facts, or undefined when it carries none. */
 export function runnerStepFacts(row: RunnerFeedRow): RunnerStepFacts | undefined {
     const facts: Record<string, unknown> = {};
