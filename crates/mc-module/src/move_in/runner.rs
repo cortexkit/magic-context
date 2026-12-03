@@ -9,6 +9,14 @@ use std::cell::RefCell;
 
 mod snapshot;
 
+#[cfg(test)]
+type BeforeFinalFence = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<BeforeFinalFence>> = const { RefCell::new(None) };
+}
+
 const PROGRESS_PREFIX: &str = "mode3_runner_move:";
 pub(super) const TRIGGER_METADATA: &[&str] = &[
     "compartment_history_versions",
@@ -521,6 +529,10 @@ fn run(
     .map_err(|e| format!("state_save_failed: {e}"))?;
     #[cfg(test)]
     super::tests::after_commit("runner/state_save")?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_FINAL_FENCE.with_borrow_mut(Option::take) {
+        hook();
+    }
     let mut fence = json!({
         "version": 3, "session": target.session, "harness": target.harness,
         "runner": target.runner, "state": "moved", "source_runner_entries": true,
@@ -531,7 +543,7 @@ fn run(
     if let Some(previous_move) = previous_move {
         fence["previous_move"] = previous_move;
     }
-    let late = db.with_connection(|conn| {
+    let (late, finalized) = db.with_connection(|conn| {
         // The original plugin fence is deliberately not removed. Updating the
         // source-runner fence records its outgoing move and prevents a repeat.
         if !guarded {
@@ -554,6 +566,36 @@ fn run(
             )?;
         }
         move_batches::transaction(conn, "fence", |tx| {
+            if guarded {
+                if let Some(existing) = move_batches::record(tx, from_fence)?
+                    .filter(|record| record["state"] == "moved")
+                {
+                    // The first finisher removed the late search rows. A
+                    // second scan would lose the advancement it recorded.
+                    if [
+                        "runner",
+                        "harness",
+                        "session",
+                        "view_version",
+                        "view_checksum",
+                    ]
+                    .into_iter()
+                    .any(|key| existing[key] != fence[key])
+                    {
+                        return Err(
+                            "a different move recorded this source before finalization".into()
+                        );
+                    }
+                    let late = existing
+                        .get("late_source")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or_default();
+                    return Ok((late, false));
+                }
+            }
             let late = if guarded {
                 snapshot::clean_late_source(tx, (source, session_id), target, request)?
             } else {
@@ -571,12 +613,14 @@ fn run(
                 )
                 .map_err(|e| e.to_string())?;
             }
-            Ok(late)
+            Ok((late, true))
         })
     })?;
     if late.any() {
         late.attach(&mut reply);
-        tracing::warn!(session=session_id, rows=?reply.late_source_rows, advanced=reply.source_advanced, "ck-mc move-in: the old worker left rows while the chat was moving");
+        if finalized {
+            tracing::warn!(session=session_id, rows=?reply.late_source_rows, advanced=reply.source_advanced, "ck-mc move-in: the old worker left rows while the chat was moving");
+        }
     }
     if let Some(removed) = progress["removed_stale_stretches"].as_u64() {
         tracing::info!(

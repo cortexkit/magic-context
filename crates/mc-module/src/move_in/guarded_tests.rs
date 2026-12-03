@@ -384,6 +384,46 @@ fn low_rowid_rekeyed_to_the_source_is_reported_at_finish() {
 }
 
 #[test]
+fn second_finisher_returns_the_first_finishers_late_rows() {
+    use std::{cell::RefCell, rc::Rc};
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("runner/state_save"));
+    assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
+    fixture.context().execute_batch("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES ('oc-synthetic','opencode2','late note',1,1);
+        INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES ('oc-synthetic','unlisted',7,'user','late words');
+        INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms) VALUES ('oc-synthetic',7,last_insert_rowid(),1);").unwrap();
+    let first = Rc::new(RefCell::new(None));
+    let observed = Rc::clone(&first);
+    let context = fixture.path("context.db");
+    let state = fixture.path("sessions.db");
+    runner::BEFORE_FINAL_FENCE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let db = ContextDb::open_for_move(&context).unwrap();
+            let store = Store::open_for_move(&state).unwrap();
+            let response = move_in(
+                db,
+                &store,
+                &crate::pass::Settings::default().into(),
+                &request(FORWARD),
+            )
+            .unwrap();
+            *observed.borrow_mut() = Some(response);
+        }))
+    });
+    let second = fixture.run(&req).unwrap();
+    let first = first.borrow_mut().take().unwrap();
+    assert!(first.source_advanced);
+    assert_eq!(first.late_source_rows.get("notes"), Some(&1));
+    let expected = serde_json::to_vec(&first).unwrap();
+    assert_eq!(serde_json::to_vec(&second).unwrap(), expected);
+    assert_eq!(
+        serde_json::to_vec(&fixture.run(&req).unwrap()).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn first_write_verifies_the_saved_batch_contents() {
     let fixture = Fixture::new();
     let path = fixture.path("context.db");
