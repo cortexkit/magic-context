@@ -474,6 +474,51 @@ async fn pending_rule_five_issue_in_backoff_keeps_a_usable_socket() {
     assert_eq!(provider.calls(), ["issue", "renew", "renew", "issue"]);
 }
 
+async fn fallback_issue_respects_pause(error: CredentialError, pause: u64) {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let old = open_owner(&mut owner, &provider, ready).await.unwrap();
+    old.record_nats_refusal();
+    {
+        let mut script = provider.script.lock().unwrap();
+        script
+            .renewals
+            .extend(std::iter::repeat_n(answer("ckbus_new_reason"), 2));
+        script.issues.push_back(error.clone());
+    }
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, ready).await),
+        "ckbus_new_reason"
+    );
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, ready).await),
+        error.code()
+    );
+    tokio::time::advance(Duration::from_secs(pause - 1)).await;
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, ready).await),
+        "ckbus_issue_backoff"
+    );
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+    assert_eq!(
+        provider.calls(),
+        ["issue", "renew", "renew", "issue", "issue"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_issue_without_an_answer_retries_at_the_issue_pace() {
+    fallback_issue_respects_pause(CredentialError::Transport("timeout".into()), 5).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_issue_with_an_answer_waits_two_minutes_to_retry() {
+    fallback_issue_respects_pause(answer("ckbus_not_ready"), 120).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn socket_reconnecting_during_the_fallback_step_keeps_its_key() {
     let provider = credentials();

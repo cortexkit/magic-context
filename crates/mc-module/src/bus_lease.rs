@@ -321,6 +321,8 @@ impl LeaseOwner {
                 Ok(connected) => {
                     self.outage = None;
                     self.dial_pause = None;
+                    // Issuing a credential is not yet a recovery. Until a dial
+                    // works, keep the accumulated pause if issue is needed again.
                     self.issue_pause = Duration::ZERO;
                     self.next_issue = None;
                     return Ok(Some(connected));
@@ -583,17 +585,26 @@ impl LeaseOwner {
         let now = Instant::now();
         let pause = self.issue_pause.max(FIRST_ISSUE_PAUSE);
         self.issue_pause = (pause * 2).min(MAX_ISSUE_PAUSE);
-        if let Some(Issue::Unclassified(reason)) =
-            self.issue.as_ref().filter(|_| self.terminal.is_none())
-        {
+        self.next_issue = Some(now + pause);
+        let fallback =
+            matches!(self.issue, Some(Issue::Unclassified(_))) && self.terminal.is_none();
+        if let Some(Issue::Unclassified(reason)) = self.issue.as_ref().filter(|_| fallback) {
             tracing::warn!(%reason, "ck-mc: bus: issuing a fresh credential after an unresolved outage");
-            self.next_fallback = Some(now + UNKNOWN_GRACE);
-            self.next_issue = Some(now + UNKNOWN_GRACE);
-        } else {
-            self.next_issue = Some(now + pause);
         }
         self.reserve_terminal_attempt();
-        match route.issue().await {
+        let answer = route.issue().await;
+        if fallback
+            && answer
+                .as_ref()
+                .err()
+                .is_none_or(|error| refusal_class(error) != Some(RefusalClass::Transport))
+        {
+            // Only a reply uses the fallback interval. A transport failure
+            // leaves the ordinary issue pause reserved before the RPC.
+            self.next_fallback = Some(now + UNKNOWN_GRACE);
+            self.next_issue = self.next_fallback;
+        }
+        match answer {
             Ok(credential) => {
                 self.issue = None;
                 self.renew_pause = None;
