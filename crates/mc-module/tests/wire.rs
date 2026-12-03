@@ -5,7 +5,7 @@
 //! each waits on the other, and timing, since ck-mc handles notices while the
 //! runner's next request is already out.
 //!
-//! Needs two binaries the workspace does not build: the daemon
+//! Needs two binaries the workspace does not build: `ck-subc-under-test`
 //! (`MC_TEST_CK_SUBC_BIN`) and the mock runner (`MC_TEST_MOCK_RUNNER_BIN`).
 //! `scripts/wire-gate.sh` builds both and runs this suite. The tests are
 //! ignored by default; once run, a missing binary fails them.
@@ -30,6 +30,7 @@ use subc_protocol::{BindIdentity, RouteTarget, SUBC_LAUNCH_NONCE_ENV, SUBC_MODUL
 
 const PROVIDER: &str = "magic-context";
 const RUNNER: &str = "mock-runner";
+const OPERATOR_APP_HARNESS: &str = "mc-wire-operator-app";
 /// Read by a launched child to find its launch nonce; a test-launched module
 /// must not inherit one.
 const LAUNCH_NONCE_FD_ENV: &str = "SUBC_LAUNCH_NONCE_FD";
@@ -73,6 +74,52 @@ fn required_binary(env: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{env} must name the binary; scripts/wire-gate.sh sets it"));
     assert!(path.is_file(), "{env} names no file: {}", path.display());
     path
+}
+
+async fn call_app_read(
+    consumer: &SubcConsumer,
+    target: RouteTarget,
+    harness: &str,
+    session: &SessionRef,
+    section: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, subc_client_rs::CallError> {
+    consumer
+        .call(
+            target,
+            BindIdentity::new(harness, "operator"),
+            wire::encode(
+                "session_data.read",
+                &json!({"session":session, "section":section}),
+            ),
+            CallOptions {
+                timeout,
+                ..CallOptions::default()
+            },
+        )
+        .await
+}
+
+async fn assert_unstamped_app_read_refused(
+    consumer: &SubcConsumer,
+    target: RouteTarget,
+    session: &SessionRef,
+) {
+    let error = call_app_read(
+        consumer,
+        target,
+        "mc-wire-unstamped-app",
+        session,
+        "meta",
+        START_TIMEOUT,
+    )
+    .await
+    .expect_err("the unstamped app read must be refused at bind");
+    assert_eq!(
+        error.route_open_refusal().map(|body| body.code.as_str()),
+        Some("operator_carrier_required"),
+        "{error:?}"
+    );
 }
 
 /// A copy of `binary` named `ckdev-<name>`, so no test process looks like a
@@ -228,7 +275,11 @@ fn start_stack_with(
         &[],
         &root,
         data_home.unwrap_or(&private_data),
-        &[("SUBC_PORT", "0"), ("SUBC_CGROUP_PLACEMENT", "disabled")],
+        &[
+            ("SUBC_PORT", "0"),
+            ("SUBC_CGROUP_PLACEMENT", "disabled"),
+            ("SUBC_TEST_OPERATOR_APP_HARNESS", OPERATOR_APP_HARNESS),
+        ],
         "subc",
     )];
     let deadline = Instant::now() + START_TIMEOUT;
@@ -517,6 +568,24 @@ async fn a_head_summarizes_in_a_child_under_ck_mc_s_scope_over_the_real_wire() {
 #[ignore = "writes to an operator-supplied database copy; run scripts/rehearsal-run.sh in an isolated VM"]
 async fn rehearsal_a_head_on_a_real_store() {
     rehearsal::run().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the daemon and mock runner binaries; run through scripts/wire-gate.sh"]
+async fn app_reads_require_a_daemon_stamped_operator_app() {
+    let stack = start_stack();
+    let config = config("worker");
+    let session = config.session.clone();
+    let report = play(
+        &stack,
+        &PlayRequest {
+            config,
+            steps: vec![answer()],
+        },
+    )
+    .await;
+    assert!(report.refusals.is_empty(), "{:?}", report.refusals);
+    rehearsal::app_read(&stack, &session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

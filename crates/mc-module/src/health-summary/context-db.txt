@@ -1,0 +1,1 @@
+The memory store could not be opened, so agents work without memory and history. `ck doctor`

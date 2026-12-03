@@ -35,23 +35,24 @@ cortexkit-tokens = "0.2"
 # subc-core is the daemon itself. No workspace member depends on it, so Cargo
 # never locks it; the line is here on purpose, as the one place that pins the
 # daemon revision the integration tests build (scripts/cargo-lock-pins.py reads
-# it, and preflight fails without it). This revision matches daemon 0.39.0.
+# it, and preflight fails without it). This revision matches subc-daemon 0.56.3.
 # A build machine that accepts only git sources found in Cargo.lock refuses
 # the manifest because of this line: remove it in that run's working tree,
 # uncommitted, and never in a commit.
 # The vault client takes our SDK's SubcConsumer; the managed settings
 # loader uses the SDK's project-scoped config delivery.
-subc-protocol = "=0.37.11"
-subc-control = "=0.43.0"
-subc-transport = "=0.18.0"
-subc-client-rs = "=0.43.0"
-subc-config = "=0.1.12"
-subc-os = "=0.1.60"
+subc-protocol = "=0.39.0"
+subc-control = "=0.47.1"
+subc-transport = "=0.19.0"
+subc-client-rs = "=0.47.2"
+subc-config = "=0.1.13"
+subc-os = "=0.1.61"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
-# This release supports project settings and uses subc-control 0.43, as the SDK does.
-subc-daemon = { version = "=0.54.0", features = ["test-support"] }
-subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "90295ece040258c77ea1f1f1d727109c5eaab13f" }
+# Use the same protocol, control, and transport crates as the SDK so SDK
+# values can pass directly to the test daemon.
+subc-daemon = { version = "=0.56.3", features = ["test-support"] }
+subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "d15ee6aa72a32517ffb021e1a6b51ced184ede96" }
 
 
 # The compaction contract (compaction-provider/v2, compaction-runner/v1).
@@ -61,7 +62,7 @@ cortexkit-role-compaction = "=0.5.4"
 cortexkit-compaction-view = "=0.7.0"
 # session.send and run.result, which the compaction contract reuses.
 cortexkit-role-llm-runner = "=0.10.12"
-cortexkit-role-tool-provider = "=0.15.22"
+cortexkit-role-tool-provider = "=0.15.26"
 cortexkit-role-step-transform-provider = "=0.5.1"
 
 # Internal crates.

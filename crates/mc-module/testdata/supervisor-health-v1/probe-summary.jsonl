@@ -1,0 +1,2 @@
+{"op":"supervisor.health_probe","module_id":"bluebird"}
+{"op":"supervisor.health_probe","module_id":"bluebird","status":"degraded","detail":"queue_depth 12; workers 2","summary":"Replies are slow while the queue drains. Run `ck health bluebird`."}

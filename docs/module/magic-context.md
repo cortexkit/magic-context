@@ -1,0 +1,723 @@
+# Context and Memory Manager
+
+The Context and Memory Manager, Magic Context, keeps a long-running agent session inside the model's context window without losing its history, and gives agents a memory of your project that lasts across sessions and across your computers. It does this while keeping the provider's prompt cache stable, because on a long session the cached part of the prompt is most of the cost.
+
+## What it does
+
+**It keeps a session inside its window.** A session that runs for days produces far more text than a model can read at once. Magic Context decides what the model sees on each request:
+
+- The agent marks tool output and messages it no longer needs. Marked items leave the prompt at the next moment the prompt is being rebuilt anyway.
+- A background model summarizes older history into short summaries, each covering one stretch of work. Old summaries are themselves condensed as they age, so months of work stay readable in a few thousand tokens.
+- Near the limit it removes old tool output and reasoning in one step, and it refuses a request that is proven not to fit instead of sending it.
+
+Nothing is lost by any of this. The original text of a dropped or summarized message can be brought back by the agent at any time.
+
+**It protects the prompt cache.** Providers bill a cached prompt at a fraction of the price, but only while its beginning stays byte for byte the same. Magic Context therefore changes the prompt rarely and in batches: reductions wait for a rebuild that happens for another reason, and several changes land in one rebuild instead of several.
+
+**It remembers.** Agents save durable facts about a project (rules, architecture, constraints, configuration values, naming) as memories. Memories exist at four levels: for you on every project, for a workspace, for one project, and for one agent. They are shown to agents at the start of every session, and the ones that do not fit are searchable. Agents also keep notes: work they intend to return to, including notes that wait for a condition, such as a pull request being merged.
+
+**It searches everything.** One search covers memories, the full history of every session of the project, notes, stored answers to recurring questions, and, when switched on, the project's git commits. Search works by words and, with an embedding model, by meaning.
+
+**It maintains itself.** A set of scheduled background tasks, called the dreamer, keeps the memory true: it checks memories against the code, merges duplicates, retires what a newer memory replaced, learns from moments where you corrected an agent, and proposes updates to the project's architecture documents.
+
+| Task | Runs by default | What it does |
+| --- | --- | --- |
+| Map memories to files | daily, 02:00 | Finds the files each memory is about, so a later check knows what to read. |
+| Check recent memories | daily, 03:00 | Reads the code behind memories that are new or whose files changed, and corrects or retires the ones that are no longer true. |
+| Check all memories | Sundays, 04:00 | The weekly full check: every memory is read against the code, not only the recent ones. |
+| Tidy memories | Sundays, 04:00 | Merges memories that say the same thing and retires those a newer memory replaced. |
+| Tidy workspace memories | Sundays, 04:00 | The same tidy-up for the memories shared by every project of the workspace. |
+| Shorten memory cues | daily, 04:00 | Writes the short cue of each memory that the memory mural shows. |
+| Classify memories | daily, 06:00 | Sets each new memory's kind and importance, which decide where it appears in the prompt. |
+| Learn from corrections | daily, 05:00 | Reads the day's work for moments where the person corrected the agent, and proposes memories from them. |
+| Review notes about the person | daily, 03:00 | Checks what was noted about how the person works and keeps what recurs. |
+| Write primers | daily, 03:00 | Turns a question that keeps coming up into a stored answer. |
+| Refresh primers | daily, 03:00 | Checks stored answers against the project and rewrites the ones that are out of date. |
+| Maintain project documents | daily, 05:30 | Proposes updates to the project's architecture and structure documents when the code has moved on. |
+
+Times are in the computer's time zone. Every schedule except "Write primers" is a setting; an empty schedule switches a task off.
+
+**It shares memory between your computers.** When your computers are joined in one fleet, memories written on one appear on the others. Records travel sealed with the fleet's keys.
+
+**Who uses it.** The modules that run agent sessions ask Magic Context what each request should contain: the Model Runner for CortexKit's own agents, and the Third-Party Harnesses module for sessions in OpenCode, Pi and Claude Code. The desktop and phone apps read from it to show a session's context, your memories, notes and the dreamer's work, and send it your commands. Magic Context in turn uses the Local AI Engine for search by meaning, the Credential Vault for API keys, and the runners for its own model calls (summaries and background tasks), with the model chosen by AI Model Routing.
+
+## How to use it
+
+Magic Context starts with CortexKit and needs no setup. Every session a runner hosts is managed from its first message.
+
+**In a chat.** Three commands are available in any session that Magic Context manages:
+
+- `/ctx-status` shows context usage, what is waiting to be dropped, and how far summaries have progressed.
+- `/ctx-flush` applies everything that is waiting (drops, routine cleanup, new summaries) at the next request, in one rebuild.
+- `/ctx-wrapup` summarizes older history now and keeps the newest messages as they are: the newest 20, or the number you give.
+
+The apps offer the same three on a session.
+
+**What agents do with it.** Agents get these tools and use them without being asked:
+
+| Tool | What the agent uses it for |
+| --- | --- |
+| `ctx_reduce` | Mark an item as no longer needed for the work ahead. |
+| `ctx_expand` | Bring back original content that is no longer in the prompt. |
+| `ctx_search` | Search everything that ever happened in the project. |
+| `ctx_memory` | Save, update, merge or retire a durable fact about the project. |
+| `ctx_note` | Keep a note for work it intends to return to. |
+
+You can tell an agent to "remember that" or "take a note"; it uses the same tools.
+
+**In the apps.** The Magic Context place shows, for each project:
+
+- A session's context: what the next request contains, what was dropped or summarized, and why the cache was last rewritten.
+- Memories at every level. You can edit a memory, archive it (agents no longer see it), restore it, delete it for good, and undo one change from its history.
+- Observations about how you work, which you can save as a memory or dismiss.
+- Notes, which you can edit, dismiss or delete.
+- The dreamer: each task's schedule, its last runs and what each run did to each memory. You can run a task now, undo everything one run changed, and set a proposed document update aside.
+
+**Common tasks.**
+
+- *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
+- *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
+- *Choose which projects are maintained:* set [`/dreamer/projects`](#/dreamer/projects). A project outside the list shows no dreamer tasks.
+- *Search by meaning:* this is on when the Local AI Engine is installed. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
+- *Let the host manage context itself:* turn [`/compaction/enabled`](#/compaction/enabled) off. Memories, notes and search stay.
+- *Summaries in your language:* set [`/language`](#/language).
+
+**Coming from the Magic Context plugin (0.49).** The module uses the same store and upgrades it in place the first time it starts. After that upgrade the 0.49 plugin can no longer open the store; it says so on every turn instead of running without context management.
+
+## Features
+
+| Feature | macOS (Apple silicon) | Linux (x64, arm64) | Windows (x64, arm64) |
+| --- | --- | --- | --- |
+| Context management, summaries, memories, notes, search | yes | yes | yes |
+| Background maintenance (the dreamer) | yes | yes | yes |
+| Memory sharing between computers | yes | yes | yes |
+| `ck doctor` checks of the stores and of memory sharing | yes | yes | yes |
+| `ck doctor` check of file permissions, and `ck doctor --fix` for them | yes | yes | no |
+| Reads by the desktop app on the same computer | yes, for a development build you trusted | not yet | not yet |
+
+Some features depend on the session, not the platform:
+
+- **Kind of session.** A main agent gets everything above. A worker or reader that another agent started gets context management and search, but cannot write memories or notes.
+- **Model.** The memory mural, an image of the memories that did not fit as text, is sent only to models that read images. On models that sign their reasoning, Magic Context holds a change that would invalidate recent reasoning until it is safe.
+- **Provider limits on attachments.** When a provider states a limit on the number or size of images and documents in one request, Magic Context removes the oldest answered ones in one planned step before the limit is reached.
+
+## Security
+
+**What it can reach.**
+
+- *Your sessions.* The runner that hosts a session tells Magic Context about each new message, and Magic Context reads the messages it has not seen. It reads them to count, index, summarize and search them.
+- *Your project's files.* Background tasks read the project's code and git history, read-only, to check memories against it.
+- *Models.* Summaries and background tasks are model calls made through the runners, with the model chosen by AI Model Routing. Older chat text, memories and excerpts of code are sent to that model.
+- *The network.* Magic Context contacts no server by itself. Two settings can make it do so: an OpenAI-compatible embedding endpoint ([`/embedding/provider`](#/embedding/provider)) and a hosted reranker ([`/rerank_backend/provider`](#/rerank_backend/provider)). Search text and chat text go to those endpoints when you configure them. Only you can set them; a workspace or project setting cannot point them elsewhere or supply a key.
+
+**What it stores, and where.** Everything is on your computer, in Magic Context's data folder: `~/.local/share/cortexkit/magic-context/` on macOS and Linux (or under `$XDG_DATA_HOME`), `%LOCALAPPDATA%\cortexkit\magic-context\` on Windows.
+
+| File | Holds |
+| --- | --- |
+| `context.db` | Memories and their history, summaries, notes, the search index of chat messages, git commit index, dreamer runs. |
+| `sessions.db` | The state of each session Magic Context manages: what was marked, dropped and counted, and what the next request will contain. |
+| `agent-data/` | A journal and temporary files while a chat moves between computers or is archived. |
+| `logs/magic-context.<date>.log` | The module's log. |
+| `settings-view.json` | The settings currently applied. |
+
+The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
+
+**Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
+
+**What needs your approval.**
+
+- Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
+- A project's memory pack, which decides the memory categories and maintenance tasks for the project, is used only when it is trusted. A refused pack is reported by `ck doctor`; for that project memories are not saved and nightly tasks do not run.
+- A local app can read from Magic Context only when the daemon confirms it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.
+- Settings in a project or workspace cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
+
+**Known limits.**
+
+- Summaries are written by a model and can be wrong or incomplete. The original messages stay with the runner that hosts the session, and the agent can read them again.
+- With memory sharing on, every memory is shared with your other computers, including one marked sensitive.
+- Deleting a memory in the apps is permanent: its history, embeddings and search entries go with it.
+- A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
+
+## Settings
+
+Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The desktop app's Settings screen edits the same keys.
+
+A key that names models, such as the execute threshold, takes `default` for every model plus entries for a provider and model (`anthropic/claude-opus-5-5`) or a model alone.
+
+Several settings mention the *history head*: the block at the very start of the conversation in which Magic Context places the summaries of older history, the project's memories and its architecture documents.
+
+### `/execute_threshold_percentage`
+
+**Execute threshold.** Context usage, as a percentage of the usable window, at which Magic Context starts to shrink the prompt: `default` for every model, plus entries for provider/model or model keys.
+
+Default: `65` for every model. Set by: you, a workspace or a project.
+
+### `/execute_threshold_tokens`
+
+**Execute threshold in tokens.** Execute thresholds in tokens for the models a key names; one that applies wins over every percentage.
+
+Default: none. Set by: you, a workspace or a project.
+
+### `/keep_reasoning_tokens`
+
+**Kept reasoning tokens.** Reasoning tokens the newest assistant messages keep: `default`, provider/* and model keys.
+
+Default: `10000` for every model. Set by: you, a workspace or a project.
+
+### `/protected_tokens`
+
+**Protected tokens.** Tokens of the newest tool output the routine heuristics leave alone. Absent means auto: a size derived from the usable window.
+
+Default: not set. Set by: you, a workspace or a project.
+
+### `/protected_tools`
+
+**Protected tools.** Tools whose newest results are never dropped automatically, by tool name, with how many results each keeps; added to the built-in todowrite (1) and ctx_reduce (3).
+
+Default: none. Set by: you, a workspace or a project.
+
+### `/history_budget_percentage`
+
+**History budget.** The history head's budget, as a share of the window up to the execute threshold, 0.05 to 0.5.
+
+Default: `0.15`. Set by: you, a workspace or a project.
+
+### `/memory`
+
+**Memory.** Project memories.
+
+### `/memory/enabled`
+
+**Enable memory.** Project memories, primers and their search.
+
+Default: on. Set by: you, a workspace or a project.
+
+### `/memory/auto_promote`
+
+**Automatic memory promotion.** Facts a summary finds become project memories.
+
+Default: on. Set by: you, a workspace or a project.
+
+### `/memory/injection_budget_tokens`
+
+**Memory injection budget.** Project memories shown in the history head, in tokens, 500 to 20,000.
+
+Default: `4000`. Set by: you, a workspace or a project.
+
+### `/memory/auto_search`
+
+**Automatic memory search.** Memory hints on a person's message.
+
+### `/memory/auto_search/enabled`
+
+**Enable automatic search.** Add a memory hint to a person's message when a search finds something related.
+
+Default: on. Set by: you, a workspace or a project.
+
+### `/memory/auto_search/score_threshold`
+
+**Search score threshold.** The relevance a fragment needs to appear in the hint, 0.3 to 0.95.
+
+Default: `0.6`. Set by: you, a workspace or a project.
+
+### `/memory/auto_search/min_prompt_chars`
+
+**Minimum prompt length.** Shorter messages get no hint, 5 to 500 characters.
+
+Default: `20`. Set by: you, a workspace or a project.
+
+### `/memory/git_commit_indexing`
+
+**Commit indexing.** Commit search.
+
+### `/memory/git_commit_indexing/enabled`
+
+**Enable commit indexing.** Index the project's commits for search.
+
+Default: off. Set by: you, a workspace or a project.
+
+### `/memory/git_commit_indexing/since_days`
+
+**Commit indexing lookback.** How far back commits are indexed, 7 to 3,650 days.
+
+Default: `365`. Set by: you, a workspace or a project.
+
+### `/memory/git_commit_indexing/max_commits`
+
+**Maximum indexed commits.** Commits kept per project, oldest evicted first, 100 to 20,000.
+
+Default: `2000`. Set by: you, a workspace or a project.
+
+### `/mural`
+
+**Memory mural.** The memory mural.
+
+### `/mural/enabled`
+
+**Enable memory mural.** The history head carries an image of the project memories its memory budget left out, on models that read images.
+
+Default: off. Set by: you, a workspace or a project.
+
+### `/commit_cluster_trigger`
+
+**Summaries after commit clusters.** Summaries triggered by finished work.
+
+### `/commit_cluster_trigger/enabled`
+
+**Enable commit cluster summaries.** The summarizer runs, at any usage, once enough stretches of work ended in commits.
+
+Default: on. Set by: you, a workspace or a project.
+
+### `/commit_cluster_trigger/min_clusters`
+
+**Minimum commit clusters.** How many such stretches, at least 1.
+
+Default: `3`. Set by: you, a workspace or a project.
+
+### `/caveman_text_compression`
+
+**Text compression.** Older long text compressed by age.
+
+### `/caveman_text_compression/enabled`
+
+**Enable text compression.** Compress older long text, for sessions with a summarizer.
+
+Default: off. Set by: you, a workspace or a project.
+
+### `/caveman_text_compression/min_chars`
+
+**Minimum text length.** Shorter text stays as it is, 100 to 10,000 characters.
+
+Default: `500`. Set by: you, a workspace or a project.
+
+### `/language`
+
+**Summary language.** The language the summarizer writes its prose in, as a language code; empty writes English.
+
+Default: empty. Set by: you.
+
+### `/keep_subagents`
+
+**Keep summary sessions.** Keep a summary's child sessions for inspection instead of deleting them once their hold ends.
+
+Default: off. Set by: you.
+
+### `/compaction`
+
+**Context management.**
+
+### `/compaction/enabled`
+
+**Enable context management.** Magic Context manages the context window. Off, it keeps only memories, notes, search and expand, and leaves the context window to the host.
+
+Default: on. Set by: you.
+
+### `/clock_note`
+
+**Clock note interval.** How often an agent is told the time: "off", or a whole number of minutes or hours such as "30m" or "1h".
+
+Default: `"30m"`. Set by: you.
+
+### `/prompt_surface`
+
+**Prompt presets.** What the model is told about Magic Context.
+
+### `/prompt_surface/default`
+
+**Default prompt preset.** The wording every model gets unless a model key says otherwise.
+
+Default: `"full"`. Values: `full`, `light`. Set by: you, a workspace or a project.
+
+### `/prompt_surface/models`
+
+**Model prompt presets.** The wording for the models a provider/model or model key names.
+
+Default: none. Set by: you, a workspace or a project.
+
+### `/prompt_surface/tool_descriptions`
+
+**Tool description overrides.** Replacement descriptions for Magic Context's tools, by tool name.
+
+Default: none. Set by: you.
+
+### `/prompt_surface/guidance_override_path`
+
+**Guidance override file.** A file that replaces the built-in guidance section, relative to this settings file; it must hold exactly one "## Magic Context" heading. Empty keeps the built-in guidance.
+
+Default: empty. Set by: you.
+
+### `/prompt_surface/guidance_override_text`
+
+**Guidance override text.** Text that replaces the built-in guidance section when no override file is named; empty keeps the built-in guidance.
+
+Default: empty. Set by: you.
+
+### `/embedding`
+
+**Embeddings.** Embeddings for search by meaning.
+
+### `/embedding/provider`
+
+**Embedding provider.** Who embeds text: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
+
+Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you.
+
+### `/embedding/module`
+
+**Embedding module.** The Local AI Engine module that embedding calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
+
+Default: `"synapse"`. Set by: you.
+
+### `/embedding/endpoint`
+
+**Embedding endpoint.** The OpenAI-compatible endpoint's base URL.
+
+Default: empty. Set by: you.
+
+### `/embedding/model`
+
+**Embedding model.** The embedding model; empty uses the provider's default.
+
+Default: empty. Set by: you.
+
+### `/embedding/api_key`
+
+**Embedding API key.** The API key the embedding endpoint sends, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here.
+
+Default: not set. Set by: you.
+
+### `/embedding/input_type`
+
+**Document input type.** The endpoint's input_type for documents; empty sends none.
+
+Default: empty. Set by: you.
+
+### `/embedding/query_input_type`
+
+**Query input type.** The endpoint's input_type for queries; empty sends none.
+
+Default: empty. Set by: you.
+
+### `/embedding/query_instruction`
+
+**Query instruction.** The query instruction. Absent means auto: the wording the model family calls for.
+
+Default: not set. Set by: you.
+
+### `/embedding/document_prefix`
+
+**Document prefix.** The document prefix. Absent means auto: the prefix the model family calls for (empty text for none).
+
+Default: not set. Set by: you.
+
+### `/embedding/truncate`
+
+**Truncation mode.** The endpoint's truncate setting; empty sends none.
+
+Default: empty. Set by: you.
+
+### `/embedding/dimensions`
+
+**Embedding dimensions.** The vector width to ask for, 1 to 8,192; 0 keeps the model's own.
+
+Default: `0`. Set by: you.
+
+### `/embedding/max_input_tokens`
+
+**Maximum input tokens.** The most tokens one input may hold; 0 uses the provider's limit.
+
+Default: `0`. Set by: you.
+
+### `/rerank`
+
+**Search reranking.** Reranking an explicit prose search's best candidates.
+
+### `/rerank/enabled`
+
+**Enable search reranking.** Rerank explicit prose searches.
+
+Default: on. Set by: you, a workspace or a project.
+
+### `/rerank/timeout_ms`
+
+**Reranking timeout.** How long the hosted reranker may take, 50 to 15,000 ms.
+
+Default: `1500`. Set by: you.
+
+### `/rerank/top_n`
+
+**Reranking candidate count.** The most candidates sent, 1 to 20.
+
+Default: `20`. Set by: you.
+
+### `/rerank_backend`
+
+**Reranker backend.** Reranker destination and credentials. Only user settings can select where the reranker sends search text and any vault key.
+
+### `/rerank_backend/provider`
+
+**Reranker provider.** Who reranks: the Local AI Engine (`synapse`), or a hosted /rerank endpoint.
+
+Default: `"synapse"`. Values: `synapse`, `remote`. Set by: you.
+
+### `/rerank_backend/module`
+
+**Reranker module.** The Local AI Engine module that reranking calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
+
+Default: `"synapse"`. Set by: you.
+
+### `/rerank_backend/endpoint`
+
+**Reranker endpoint.** The hosted reranker's base URL.
+
+Default: empty. Set by: you.
+
+### `/rerank_backend/model`
+
+**Reranker model.** The hosted reranker's model.
+
+Default: empty. Set by: you.
+
+### `/rerank_backend/api_key`
+
+**Reranker API key.** The API key the hosted reranker sends, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here.
+
+Default: not set. Set by: you.
+
+### `/dreamer`
+
+**Background maintenance.** The dreamer's scheduled background tasks.
+
+### `/dreamer/enabled`
+
+**Enable background maintenance.** Run the dreamer's tasks.
+
+Default: on. Set by: you.
+
+### `/dreamer/max_tokens`
+
+**Maintenance token budget.** The most input and output tokens one task run may spend.
+
+Default: `20000000`. Set by: you.
+
+### `/dreamer/projects`
+
+**Maintenance projects.** The projects the dreamer runs for. Absent means every project with a session. To name them, set `{"kind": "listed", "projects": ["<project id>", …]}`.
+
+Default: not set. Set by: you.
+
+### `/dreamer/branches`
+
+**Other live branches.** Each project's live branches besides its default branch, by project id. Background maintenance never rewrites or archives a memory of a project with more than one live branch, since the memory may describe another line.
+
+Default: none. Set by: you.
+
+### `/dreamer/tasks`
+
+**Maintenance task schedules.** Each task's schedule.
+
+### `/dreamer/tasks/classify-memories`
+
+**Memory classification.** The classify-memories task.
+
+### `/dreamer/tasks/classify-memories/schedule`
+
+**Memory classification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 6 * * *"`. Set by: you.
+
+### `/dreamer/tasks/compress-cues`
+
+**Memory cue compression.** The compress-cues task.
+
+### `/dreamer/tasks/compress-cues/schedule`
+
+**Memory cue compression schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 4 * * *"`. Set by: you.
+
+### `/dreamer/tasks/curate`
+
+**Memory curation.** The curate task.
+
+### `/dreamer/tasks/curate/schedule`
+
+**Memory curation schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 4 * * 0"`. Set by: you.
+
+### `/dreamer/tasks/curate-workspace`
+
+**Workspace memory curation.** The curate-workspace task.
+
+### `/dreamer/tasks/curate-workspace/schedule`
+
+**Workspace memory curation schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 4 * * 0"`. Set by: you.
+
+### `/dreamer/tasks/lift-workspace`
+
+**Workspace memory promotion.** The lift-workspace task.
+
+### `/dreamer/tasks/lift-workspace/schedule`
+
+**Workspace memory promotion schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: empty. Set by: you.
+
+### `/dreamer/tasks/maintain-docs`
+
+**Documentation maintenance.** The maintain-docs task.
+
+### `/dreamer/tasks/maintain-docs/schedule`
+
+**Documentation maintenance schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"30 5 * * *"`. Set by: you.
+
+### `/dreamer/tasks/map-memories`
+
+**Memory file mapping.** The map-memories task.
+
+### `/dreamer/tasks/map-memories/schedule`
+
+**Memory file mapping schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 2 * * *"`. Set by: you.
+
+### `/dreamer/tasks/reflect-events`
+
+**Recurring mistake review.** The reflect-events task.
+
+### `/dreamer/tasks/reflect-events/schedule`
+
+**Recurring mistake review schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 5 * * *"`. Set by: you.
+
+### `/dreamer/tasks/refresh-primers`
+
+**Primer refresh.** The refresh-primers task.
+
+### `/dreamer/tasks/refresh-primers/schedule`
+
+**Primer refresh schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 3 * * *"`. Set by: you.
+
+### `/dreamer/tasks/review-user-memories`
+
+**User memory review.** The review-user-memories task.
+
+### `/dreamer/tasks/review-user-memories/schedule`
+
+**User memory review schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 3 * * *"`. Set by: you.
+
+### `/dreamer/tasks/verify`
+
+**Memory verification.** The verify task.
+
+### `/dreamer/tasks/verify/schedule`
+
+**Memory verification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 3 * * *"`. Set by: you.
+
+### `/dreamer/tasks/verify-broad`
+
+**Full memory verification.** The verify-broad task.
+
+### `/dreamer/tasks/verify-broad/schedule`
+
+**Full memory verification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+
+Default: `"0 4 * * 0"`. Set by: you.
+
+## Commands
+
+Magic Context adds no `ck` commands of its own. Its commands are run in a chat or from the apps.
+
+**On a session** (in the chat as `/ctx-…`, or in the apps):
+
+| Command | What it does |
+| --- | --- |
+| Context status (`/ctx-status`) | Shows context usage, queued drops and summary progress. |
+| Flush context (`/ctx-flush`) | Lands queued drops, routine cleanup and new context in one rebuild at the next request. |
+| Summarize history (`/ctx-wrapup`) | Summarizes older history with a model, keeping the newest N messages as they are (default 20). The original text stays recoverable; summaries appear on the next rebuild. |
+
+**On memories** (in the apps; the same five at each level: yours, a workspace's, a project's, an agent's):
+
+| Command | What it does |
+| --- | --- |
+| Edit memory | Changes a memory's text, category or importance. History keeps the old row, and undo restores it. |
+| Archive memories | Archives memories, so agents no longer see them. Restore brings them back. |
+| Restore memories | Brings archived memories back, so agents see them again. |
+| Delete memories | Deletes memories for good, with their history, embeddings and search entries. There is no undo. |
+| Undo a memory change | Restores a memory as it was before one revision in its history. |
+
+**On observations, the dreamer and notes** (in the apps):
+
+| Command | What it does |
+| --- | --- |
+| Save observation as memory | Saves an observation about you as a global memory in the category you pick. The review task skips it. |
+| Dismiss observations | Takes observations about you out of review without saving a memory. The review task never sees them. |
+| Run dreamer task now | Starts one of the project's dreamer tasks now, unless another task of the project is running. The run counts as the task's scheduled run. |
+| Undo dreamer run | Reverts every memory change a dreamer run made, as one undo. A memory changed again since the run is left as it is. |
+| Dismiss docs proposal | Sets the dreamer's proposed edits to the project's `ARCHITECTURE.md` and `STRUCTURE.md` aside, so they are not offered again. The documents stay as they are. |
+| Edit note | Replaces the text of one of the project's notes. |
+| Dismiss notes | Dismisses the project's notes, so agents stop seeing them. |
+| Delete notes | Deletes the project's notes for good. |
+
+**Going back to an older build.** When a new build upgrades the memory store, it ships a command that takes the store back one version, for the case that you must return to the build before it: `ck-mc rollback-context-<version> --db PATH [--check]`. `--check` verifies that the rollback is possible without changing the store's content. Stop every program that uses the store before you run it.
+
+## Troubleshooting
+
+**Start with `ck doctor`.** It inspects Magic Context's files without changing them. Most of its store checks need Magic Context to be stopped; while it runs, doctor says the stores are in use and reports what it can read from disk.
+
+| `ck doctor` says | What it means | What to do |
+| --- | --- | --- |
+| The context store is newer than this version of Magic Context can read. (Also for the session-state store.) | An older build was put back after a newer one upgraded the store. | Install the newer build again, or roll the store back with the newer build's rollback command. |
+| The context store must be opened by Magic Context 0.49 before it can be upgraded. | The store comes from a plugin version older than the last 0.49 release. | Start the newest 0.49 plugin once, then start the module. |
+| Magic Context will upgrade the context store the next time it starts. | Nothing is wrong. | Nothing. |
+| Magic Context could not read a store as SQLite. | A store file is damaged or is not a database. | Restore the data folder from a backup. |
+| Magic Context's stores are in use or were left open by its last run. | Magic Context is running, or it stopped without closing its stores. | Nothing to do. |
+| Magic Context cannot read its session-move journal and will refuse to serve sessions. | The record of chats moving between computers is damaged. | Restore the data folder from a backup. Do not delete the journal: it says which computer holds each moved chat. |
+| Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Run `ck doctor --fix`, which asks before each change. Where it says a change by hand is needed, remove group and other permissions yourself. |
+| Magic Context's backups and specimens take up more than 2 GB. | Backups, and copies of the stores kept for diagnosis ("specimens"), have piled up in the data folder. | Delete the ones you no longer need. |
+| Magic Context could not finish checking some of its files. | A file could not be read, or the check ran out of time. | Run it again; if it repeats, check the files' permissions. |
+| A memory pack state and reason, then "memories are not saved and nightly tasks do not run for this project". | The project's memory pack was refused. | See the session's state in the apps for the reason, and trust or correct the pack. |
+| The last hub check found no hub on this computer. | Memory sharing is on, but this computer has no hub. | Run `ck hub status`. If it shows no hub, run `ck upgrade` to set one up. |
+| Shared records skipped here because this computer's keys could not open them. | Another computer wrote records with keys this one does not have. | Nothing is lost: the records stay on the hub. |
+| Memory sharing has been held for more than an hour because a key is missing. | This computer is waiting for the fleet's current key. | Check that the other computers are reachable and the join has finished. |
+| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry that Agents and Projects keeps (the message names that module's program, Entorhinal). Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
+| Magic Context has changes queued for the other computers. | Changes wait to be sent. | Nothing, unless it stays for hours while the other computers are online. |
+
+**When Magic Context is unhealthy,** `ck` and the apps show one sentence:
+
+| Sentence | What to do |
+| --- | --- |
+| The memory store could not be opened, so agents work without memory and history. | Run `ck doctor`. |
+| The session store could not be opened, so chats are not kept inside their context window. | Run `ck doctor`. |
+| Memory sharing is paused: this computer's record of fleet joins disagrees with the registry. | Run `ck doctor`. |
+| The memory-sharing state could not be read from the memory store. | Run `ck doctor`. |
+| The message bus has been unreachable for over a minute, so memory sharing and background work wait. | Check that CortexKit's daemon is running. Work resumes by itself when the bus is back. |
+| Memory sharing has waited over an hour for this computer to catch up with the fleet's keys. | Check that your other computers are online. |
+| Memory sharing has waited over an hour for a hub move or fleet join to finish. | Finish or cancel the join. |
+| Running with default settings until the saved settings are approved. | Approve the saved settings. |
+| The memory-sharing status has not refreshed for 10 minutes; sharing may be stuck. | Restart Magic Context. If the sentence returns, report it with the log. |
+
+**Common problems.**
+
+- *An agent does not seem to know something it was told.* Search for it in the apps' memory list. If it is archived, restore it. If it was never saved, tell the agent to remember it. If no memory is saved for the project at all, run `ck doctor`: a refused memory pack stops saving.
+- *No dreamer tasks run for a project.* Background maintenance runs only for the projects in [`/dreamer/projects`](#/dreamer/projects), and only while [`/dreamer/enabled`](#/dreamer/enabled) is on.
+- *A dreamer task changed a memory wrongly.* Undo the run, or undo the one change in the memory's history.
+- *Search finds exact words but not related ones.* Search by meaning needs an embedding model: the Local AI Engine, or a hosted endpoint in [`/embedding/provider`](#/embedding/provider). With `off`, search is by words only.
+- *The session was compacted and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
+- *A request was refused as too large.* Magic Context refuses a request that is proven not to fit instead of sending it. Run `/ctx-flush`, or `/ctx-wrapup` to summarize older history, and send the message again.
+- *The cost of a session jumped once.* A rebuild rewrote the cached prompt. The session's context view in the apps says when and why.
+- *The 0.49 plugin says the store is too new.* The module upgraded the store, and the plugin cannot open it any more. Use the module.
+
+**The log** is in the data folder under `logs/`, one file per day. Include the lines around the time of the problem when you report it.

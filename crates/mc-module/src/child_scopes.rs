@@ -136,7 +136,12 @@ impl ScopePublisher for ModulePublisher {
             .scope_sync(generation, scopes)
             .await
             .map_err(|error| match error {
-                ScopeCallError::Refused { code, message } => ScopeError { code, message },
+                // The module's scope refusal carries only the code and message.
+                ScopeCallError::Refused {
+                    code,
+                    message,
+                    detail: _,
+                } => ScopeError { code, message },
                 other => ScopeError {
                     code: "child_scope_sync_failed".into(),
                     message: other.to_string(),

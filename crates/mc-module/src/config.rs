@@ -216,6 +216,18 @@ impl Config {
         }
     }
 
+    /// Read the machine switch and project list from the same user tier.
+    /// Turning the dreamer off does not change which projects the list covers.
+    pub(crate) fn dreamer_status(&self, project: &str) -> (bool, bool) {
+        let tier = self.loader().and_then(Loader::user_tier);
+        let user = tier.as_ref().map(UserTier::value);
+        let settings = crate::dreamer::engine::Settings {
+            projects: dreamer_projects(user.and_then(|user| user.get("dreamer"))),
+            ..Default::default()
+        };
+        (dreamer_enabled(user), settings.runs_for(project))
+    }
+
     /// The startup setting, before the first scheduled dreamer round reads it again.
     pub(crate) fn initial_dreamer_enabled(&self) -> bool {
         match self {
@@ -254,27 +266,16 @@ fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Sett
         return None;
     }
     let dreamer = user.and_then(|user| user.get("dreamer"));
-    let mut settings = crate::dreamer::engine::Settings::default();
+    let mut settings = crate::dreamer::engine::Settings {
+        projects: dreamer_projects(dreamer),
+        ..Default::default()
+    };
     if let Some(budget) = dreamer
         .and_then(|dreamer| dreamer.get("maxTokens"))
         .and_then(integer)
         .filter(|budget| *budget > 0)
     {
         settings.budget_tokens = budget;
-    }
-    // A list that can't be read limits the dreamer to no project: a setting
-    // that narrows where the dreamer runs must never widen it by mistake.
-    if let Some(projects) = dreamer.and_then(|dreamer| dreamer.get("projects")) {
-        let listed: Option<BTreeSet<String>> = projects.as_array().and_then(|projects| {
-            projects
-                .iter()
-                .map(|project| project.as_str().map(|id| id.trim().to_owned()))
-                .collect()
-        });
-        if listed.is_none() {
-            tracing::warn!("ck-mc: dreamer.projects is not a list of project ids; the dreamer runs for no project");
-        }
-        settings.projects = Some(listed.unwrap_or_default());
     }
     // A project's entry that can't be read is left out with a warning: the
     // project then has one line, as it had before the setting existed.
@@ -321,6 +322,23 @@ fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Sett
         }
     }
     Some(settings)
+}
+
+fn dreamer_projects(dreamer: Option<&Value>) -> Option<BTreeSet<String>> {
+    let projects = dreamer?.get("projects")?;
+    let listed = projects.as_array().and_then(|projects| {
+        projects
+            .iter()
+            .map(|project| project.as_str().map(|id| id.trim().to_owned()))
+            .collect()
+    });
+    // An unreadable list must not widen where the dreamer runs.
+    if listed.is_none() {
+        tracing::warn!(
+            "ck-mc: dreamer.projects is not a list of project ids; the dreamer runs for no project"
+        );
+    }
+    Some(listed.unwrap_or_default())
 }
 
 fn dreamer_enabled(user: Option<&Value>) -> bool {

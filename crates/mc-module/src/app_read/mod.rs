@@ -33,11 +33,6 @@ mod watch;
 pub(crate) use watch::Change;
 pub use watch::Subscription;
 
-/// Direct is deliberately admitted while the local operator apps are in
-/// development. Before release, replace this single admission with a check of
-/// the daemon's operator_app stamp identifying a person-operated app, not an
-/// agent or flow. Project or user configuration must not widen this authority.
-pub const DEVELOPMENT_ADMITS_DIRECT: bool = true;
 pub const ROLE: (&str, &str) = ("mc-app-read", "v1");
 pub(crate) const REPLY_BUDGET: usize = 512 * 1024;
 
@@ -1499,6 +1494,14 @@ pub(crate) fn without_v27_members(method: &str, result: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// The older status samples predate the project-list member.
+#[cfg(test)]
+pub(crate) fn without_dreamer_included(method: &str, result: &mut Value) {
+    if method == "dreamer.status" {
+        result.as_object_mut().unwrap().remove("included");
     }
 }
 

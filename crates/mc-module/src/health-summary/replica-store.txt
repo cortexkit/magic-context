@@ -1,0 +1,1 @@
+The memory-sharing state could not be read from the memory store. `ck doctor`

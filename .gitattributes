@@ -41,6 +41,7 @@ crates/mc-module/assets/tool_catalog_v1.json text eol=lf
 crates/mc-module/assets/settings-schema.json text eol=lf
 crates/mc-module/src/memory_profile/history.json text eol=lf
 crates/mc-module/doctor-manifest.json text eol=lf
+crates/mc-module/src/health-summary/*.txt text eol=lf
 
 # ck-mc embeds these shared calibration and schema inputs. Its parity tests
 # also read the reference seeds and the plugin's turn-two scoring SQL.

@@ -1,0 +1,1 @@
+Memory sharing is paused: this computer's record of fleet joins disagrees with the registry. `ck doctor`

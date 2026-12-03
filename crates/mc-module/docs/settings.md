@@ -24,7 +24,7 @@ The Settings page shows one sentence per setting. This file holds the longer exp
 
 ## `/embedding/module`
 
-**Embedding module.** The Synapse module embedding calls: a module id such as "synapse", or fed:<fingerprint>:<module id> for a module another paired computer serves.
+**Embedding module.** The Local AI Engine module that embedding calls: a module id such as "synapse", or fed:<fingerprint>:<module id> for a module another paired computer serves.
 
 ## `/embedding/query_instruction`
 
@@ -56,4 +56,4 @@ The Settings page shows one sentence per setting. This file holds the longer exp
 
 ## `/rerank_backend/module`
 
-**Reranker module.** The Synapse module reranking calls: a module id such as "synapse", or fed:<fingerprint>:<module id> for a module another paired computer serves.
+**Reranker module.** The Local AI Engine module that reranking calls: a module id such as "synapse", or fed:<fingerprint>:<module id> for a module another paired computer serves.

@@ -671,7 +671,7 @@
             "off"
           ],
           "title": "Embedding provider",
-          "description": "Who embeds text: a Synapse module, an OpenAI-compatible endpoint, or off (search by words only).",
+          "description": "Who embeds text: the Local AI Engine (synapse), an OpenAI-compatible endpoint, or off (search by words only).",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -681,7 +681,7 @@
           "type": "string",
           "default": "synapse",
           "title": "Embedding module",
-          "description": "The Synapse module that serves embeddings, on this computer or a paired one.",
+          "description": "The Local AI Engine module that serves embeddings, on this computer or a paired one.",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1076,7 +1076,7 @@
             "remote"
           ],
           "title": "Reranker provider",
-          "description": "Who reranks: a Synapse module, or a hosted /rerank endpoint.",
+          "description": "Who reranks: the Local AI Engine (synapse), or a hosted /rerank endpoint.",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1086,7 +1086,7 @@
           "type": "string",
           "default": "synapse",
           "title": "Reranker module",
-          "description": "The Synapse module that serves reranking, on this computer or a paired one.",
+          "description": "The Local AI Engine module that serves reranking, on this computer or a paired one.",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"

@@ -450,7 +450,17 @@ fn start_with_status(
     registry_wake: Arc<Notify>,
     hub_gate: Arc<HubGate>,
 ) -> ReplicaTask {
-    ReplicaTask::spawn(Live {
+    ReplicaTask::spawn(live_with_status(fake, db, wake, registry_wake, hub_gate))
+}
+
+fn live_with_status(
+    fake: &Arc<Fake>,
+    db: &Arc<ContextDb>,
+    wake: &Arc<Notify>,
+    registry_wake: Arc<Notify>,
+    hub_gate: Arc<HubGate>,
+) -> Live {
+    Live {
         connect: Arc::clone(fake) as Arc<dyn Connect>,
         db: Arc::clone(db),
         sealer: TestSealer::new(KEY, 1),
@@ -462,7 +472,7 @@ fn start_with_status(
         #[cfg(feature = "memory-replica")]
         health: Arc::new(super::health::Health::new(Arc::clone(&hub_gate))),
         hub_gate,
-    })
+    }
 }
 
 /// Another computer on the same stream, publishing through the hub
@@ -839,6 +849,77 @@ fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthRe
         replica: Some(health),
     }
     .report()
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn stopping_a_failing_task_clears_the_health_streak() {
+    let server = Server::new();
+    let fake = Fake::new(&server, vec![Refusal::NotGranted]);
+    let (db, _dir) = store();
+    let task = start(&fake, &db, &Arc::new(Notify::new()));
+    let health = Arc::clone(&task.health);
+    until(|| health.failure().is_some()).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(
+        health_report(health.clone()).metrics.unwrap()["replica_failing_seconds"]
+            .as_u64()
+            .unwrap()
+            >= 30
+    );
+
+    task.stop().await;
+    assert_eq!(
+        health_report(health.clone()).metrics.unwrap()["replica_failing_seconds"],
+        0
+    );
+    assert!(health.failure().is_none());
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn restarting_a_failed_task_starts_and_stays_healthy() {
+    use subc_client_rs::HealthStatus;
+
+    let server = Server::new();
+    let fake = Fake::new(&server, vec![Refusal::NotGranted]);
+    let (db, _dir) = store();
+    remember(&db, "Tabs, not spaces.");
+    let status = TestMoveStatus::new(false);
+    let gate = Arc::new(HubGate::new(status.clone()));
+    let registry_wake = Arc::new(Notify::new());
+    let live = || {
+        live_with_status(
+            &fake,
+            &db,
+            &Arc::new(Notify::new()),
+            registry_wake.clone(),
+            gate.clone(),
+        )
+    };
+    let first = ReplicaTask::spawn(live());
+    let health = Arc::clone(&first.health);
+    until(|| health.failure().is_some()).await;
+    first.stop().await;
+    tokio::time::advance(Duration::from_secs(3601)).await;
+
+    let next = ReplicaTask::spawn(Live {
+        health: health.clone(),
+        ..live()
+    });
+    until(|| status.reads() > 0).await;
+    assert!(!sent(&db), "the next run has only held its first round");
+    let report = health_report(health.clone());
+    assert_eq!(report.status, HealthStatus::Ok, "{:?}", report.detail);
+    assert_eq!(report.metrics.unwrap()["replica_failing_seconds"], 0);
+
+    status.installed.store(true, Ordering::SeqCst);
+    registry_wake.notify_one();
+    until(|| sent(&db)).await;
+    let report = health_report(health);
+    assert_eq!(report.status, HealthStatus::Ok, "{:?}", report.detail);
+    assert_eq!(report.metrics.unwrap()["replica_failing_seconds"], 0);
+    next.stop().await;
 }
 
 #[cfg(feature = "memory-replica")]

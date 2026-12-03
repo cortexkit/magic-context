@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use sha2::{Digest, Sha256};
 use subc_protocol::{peer::RouteBindPeer, session::ModuleControlRequest};
 
@@ -38,6 +39,35 @@ fn sampled_bind(sample: &str) -> RouteBindRequest {
     request
 }
 
+pub(super) fn with_desktop_stamp(request: RouteBindRequest) -> RouteBindRequest {
+    request.with_peer(serde_json::from_str(STAMPED).unwrap())
+}
+
+const REFUSAL_CODE: &str = "operator_carrier_required";
+const REFUSAL_MESSAGE: &str =
+    "Magic Context serves a local app only when the daemon confirms it is the CortexKit desktop app. On macOS, trust a development build with `ck app trust`.";
+
+fn targets() -> [RouteTarget; 2] {
+    [
+        sampled_bind(STAMPED).target,
+        RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        },
+    ]
+}
+
+fn handler(context: Option<crate::context_db::ContextDb>) -> Handler {
+    Handler::new(Module::new(
+        SubcRunnerClient::new(
+            PathBuf::from("unused-operator-app-connection"),
+            Arc::new(ChildScopes::new(crate::MODULE_ID)),
+        ),
+        crate::pass::Settings::default(),
+        context,
+        None,
+    ))
+}
+
 #[test]
 fn operator_app_samples_match_published_hashes() {
     let sums = format!(
@@ -64,11 +94,22 @@ fn manifest_requests_operator_app_stamp_in_both_modes() {
     }
 }
 
-#[test]
-fn direct_app_read_still_admits_an_unstamped_bind() {
-    let request = sampled_bind(UNSTAMPED);
-    assert!(request.peer.operator_app.is_none());
-    assert!(app_admission(&request).is_ok());
+#[tokio::test]
+async fn an_unstamped_direct_bind_is_refused_on_both_surfaces() {
+    let handler = handler(None);
+    for target in targets() {
+        let mut request = sampled_bind(UNSTAMPED);
+        request.target = target;
+        assert!(request.peer.operator_app.is_none());
+        let decision = handler.on_bind(&request).await;
+        assert_eq!(
+            format!("{decision:?}"),
+            format!("{:?}", BindDecision::reject(REFUSAL_CODE, REFUSAL_MESSAGE)),
+            "{:?}",
+            request.target
+        );
+        assert!(handler.app_bound.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -76,4 +117,76 @@ fn app_caller_records_the_app_from_the_bind_peer() {
     let request = sampled_bind(STAMPED);
     let caller = app_admission(&request).unwrap();
     assert_eq!(caller.operator_app.as_deref(), Some("alfonso-desktop"));
+}
+
+#[tokio::test]
+async fn a_desktop_stamped_direct_bind_is_admitted_on_both_surfaces() {
+    let handler = handler(None);
+    for target in targets() {
+        let mut request = sampled_bind(STAMPED);
+        request.target = target;
+        let decision = handler.on_bind(&request).await;
+        assert_eq!(
+            format!("{decision:?}"),
+            format!("{:?}", BindDecision::accept())
+        );
+        let routes = handler.app_bound.lock().unwrap();
+        let caller = &routes[&request.handle.channel];
+        assert_eq!(caller.operator_app.as_deref(), Some("alfonso-desktop"));
+        assert!(caller.allows_method("context.watch"));
+    }
+}
+
+#[test]
+fn a_stamp_for_another_app_is_refused() {
+    let mut request = sampled_bind(STAMPED);
+    request.peer.operator_app.as_mut().unwrap().app = "another-app".into();
+    let refusal = app_admission(&request).unwrap_err();
+    assert_eq!(refusal.code, REFUSAL_CODE);
+    assert_eq!(refusal.message, REFUSAL_MESSAGE);
+}
+
+#[tokio::test]
+async fn a_watch_without_admission_gets_the_same_refusal_as_a_read() {
+    let handler = handler(None);
+    let mut caller = app_admission(&sampled_bind(STAMPED)).unwrap();
+    caller.operator_app = None;
+    for (method, params) in [
+        (
+            "context.watch",
+            json!({"sessions": [crate::app_read::fixture_tests::head()]}),
+        ),
+        ("memories.stats", json!({"level": "global"})),
+    ] {
+        let body = serde_json::to_vec(&json!({"method":method, "params":params})).unwrap();
+        let Err(refusal) = handler.app_dispatch(&body, &caller).await else {
+            panic!("{method} was dispatched without admission");
+        };
+        assert_eq!(refusal.code, REFUSAL_CODE, "{method}");
+        assert_eq!(refusal.message, REFUSAL_MESSAGE);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_app_read_does_not_wait_for_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let handler = handler(Some(db));
+    // A read that reaches the replica stays pending until it can use the store.
+    let _resume = handler.module.app_read().gate_thread().await;
+    let mut caller = app_admission(&sampled_bind(STAMPED)).unwrap();
+    caller.operator_app = None;
+    let body = br#"{"method":"memories.stats","params":{"level":"global"}}"#;
+    let Some(Err(refusal)) = handler.app_dispatch(body, &caller).now_or_never() else {
+        panic!("expected refusal before dispatch to the store");
+    };
+    assert_eq!(refusal.code, REFUSAL_CODE);
+
+    // The same read from an admitted caller does reach the paused replica.
+    let admitted = app_admission(&sampled_bind(STAMPED)).unwrap();
+    assert!(handler
+        .app_dispatch(body, &admitted)
+        .now_or_never()
+        .is_none());
 }
