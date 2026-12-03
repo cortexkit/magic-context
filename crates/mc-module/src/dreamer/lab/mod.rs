@@ -27,6 +27,7 @@ use cortexkit_persona::{
     AgentContext, Demand, EnvContext, HarnessContext, ModelContext, OsName, RenderContext,
 };
 use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_llm_runner::service_tier::ServiceTier;
 use cortexkit_role_routing::select::SelectRequest;
 use cortexkit_role_tool_provider::catalog::{
     self, composition_digest, CatalogAnswer, CatalogRequest, SystemTextItem,
@@ -220,6 +221,7 @@ impl Start {
         // Keep the reservation until both the artifact writer and scope teardown finish.
         let permit = Arc::new(self.permit.take());
         let out = self.spec.out_dir.clone();
+        let service_tier_requested = self.spec.service_tier;
         let mut ids = self.spec.memory_ids.clone();
         let session_binding = json!({
             "root": self.spec.session_root(),
@@ -315,6 +317,9 @@ impl Start {
                 (stop, error)
             };
             let mut result = observed.result(stop, missing, error, start.elapsed().as_millis());
+            if let Some(tier) = service_tier_requested {
+                result["service_tier_requested"] = json!(tier);
+            }
             result["session_binding"] = session_binding;
             result["history_session_map"] = history_session_map;
             result["origins_outside_scope"] = json!(origins_outside_scope);
@@ -562,6 +567,8 @@ impl Lab {
         }
         let mut sidekick_catalog = None;
         let checkout_paths = if self.spec.tools.contains(&Tool::Sidekick) {
+            // Sidekick starts its own reader runs on a separate route; the
+            // service tier for the lab run is not part of the tool configuration.
             let default_root = self
                 .spec
                 .single_checkout()
@@ -681,6 +688,7 @@ impl Lab {
             reader_tools,
             tool_guidance_digests,
             sidekick_catalog,
+            service_tier: self.spec.service_tier,
             plan: PlanRun {
                 plan: plan.as_object().expect("lab plan object").clone(),
                 max_steps: self.spec.step_cap,
@@ -1088,6 +1096,7 @@ pub(super) struct Prepared {
     reader_tools: Vec<Value>,
     tool_guidance_digests: Option<Value>,
     sidekick_catalog: Option<SidekickCatalog>,
+    service_tier: Option<ServiceTier>,
     pub plan: PlanRun,
 }
 
@@ -1125,7 +1134,7 @@ impl Observed {
         lab_tools: &[Value],
     ) {
         self.child = Some(child.clone());
-        self.send = ObservedSend::default();
+        self.send = ObservedSend::for_dreamer_lab(prepared.service_tier);
         self.sidekick_catalog.clone_from(&prepared.sidekick_catalog);
         let mut request = json!({"system_text":prepared.system, "first_message":prepared.prompt,
             "lab_tools":lab_tools, "reader_tools_at_preflight":prepared.reader_tools});
@@ -1194,6 +1203,15 @@ impl Observed {
         if let Some(sidekick) = self.sidekick_catalog {
             result["sidekick_catalog_digest"] = json!(sidekick.digest);
             result["sidekick_guidance_bytes"] = json!(sidekick.guidance_bytes);
+        }
+        if let Some(tier) = self.send.lab_service_tier_applied() {
+            result["service_tier_applied"] = json!(tier);
+        }
+        if let Some(refusal) = self.send.lab_refusal() {
+            result["send_refusal"] = refusal.clone();
+            if !self.send.accepted {
+                result["steps"] = json!(0);
+            }
         }
         result
     }

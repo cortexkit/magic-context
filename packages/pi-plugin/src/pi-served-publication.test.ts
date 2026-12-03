@@ -1,17 +1,27 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	readReplayEnvelope,
 	updateReplayDocument,
 } from "@magic-context/core/features/magic-context/storage-replay-document";
+import { __test as decisionLog } from "@magic-context/core/features/magic-context/transform-decision-log";
 import * as persistence from "@magic-context/core/hooks/magic-context/lkg-persist";
+import {
+	clearLkgFenceProcessState,
+	invalidateCleanLkgRecoveryFence,
+	lkgRecoveryFencePath,
+	lkgRecoverySlotKey,
+	__test as recoveryFence,
+} from "@magic-context/core/hooks/magic-context/lkg-recovery-fence";
 import { checkLkgDurability } from "@magic-context/core/hooks/magic-context/lkg-served-marker";
 import {
 	dropSlot,
 	getInMemorySlot,
 	resetLkgSlotsForTest,
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import * as logger from "@magic-context/core/shared/logger";
+import * as storageMutex from "@magic-context/core/shared/storage-file-mutex";
 import { rejectSessionMetaCollectionWrites } from "../../plugin/src/features/magic-context/__tests__/session-meta-faults";
 import { patchSessionMeta } from "../../plugin/src/features/magic-context/__tests__/session-meta-fixture";
 import {
@@ -33,6 +43,7 @@ import { observePiPublicationForTest } from "./publication-observer-fixture.test
 import {
 	capturePiServedArray,
 	flushPiServedArrayLedger,
+	getPiLastServedArray,
 	getPiServedArrayLedgerPath,
 	getPiServedTagNumbers,
 	getPiServedTagNumbersPath,
@@ -327,6 +338,296 @@ test("a request the dispatch wrapper refuses after the handler returns stays unc
 		} finally {
 			clock.mockRestore();
 		}
+	});
+});
+
+async function latePublication(
+	db: ReturnType<typeof createTestDb>,
+	sessionId: string,
+	root: string,
+	fence:
+		| "clean"
+		| "dirty at entry"
+		| "dirty at commit"
+		| "dirty read start"
+		| "contended at cleanup",
+) {
+	const fake = createFakePi();
+	Object.assign(fake.pi, { appendEntry: () => {} });
+	registerPiContextHandler(fake.pi as never, { db });
+	const handler = fake.handlers.get("context");
+	if (!handler) throw new Error("context handler missing");
+	const notices: string[] = [];
+	let aborts = 0;
+	const pass = async (count: number) => {
+		const raw = Array.from({ length: count }, (_, i) =>
+			userMessage(`publication input ${i + 1}`, i + 1),
+		);
+		const ctx = {
+			...fakeContext(
+				sessionId,
+				root,
+				raw.map((_, i) => `entry-${i + 1}`),
+				raw,
+			),
+			abort: () => {
+				aborts++;
+			},
+			ui: {
+				notify: (message: string, level: string) => {
+					if (level === "error") notices.push(message);
+				},
+			},
+		};
+		return (await handler({ messages: raw } as never, ctx as never)) as {
+			messages: unknown[];
+		};
+	};
+	await pass(1);
+	const servedBefore = getPiLastServedArray(sessionId);
+	const prior = persistence.loadPersistedLkgSlot(db, sessionId);
+	if (!prior) throw new Error("first publication must have committed");
+	const path = lkgRecoveryFencePath(sessionId);
+	const readFence = () =>
+		existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+	if (fence === "dirty at entry")
+		invalidateCleanLkgRecoveryFence(sessionId, () => prior);
+	const before = readFence();
+	expect(before?.state).toBe(fence === "dirty at entry" ? "dirty" : undefined);
+	const originalSave = persistence.saveLkgSlotToDb;
+	const save = spyOn(persistence, "saveLkgSlotToDb").mockImplementation(
+		(...args) => {
+			// A rebuild may remove the old fence before publication. Seed it here to
+			// exercise the saver that must verify its commit under the dirty fence.
+			if (fence === "dirty at commit" || fence === "dirty read start") {
+				invalidateCleanLkgRecoveryFence(sessionId, () => prior);
+				args[4] = { ...args[4], rebuild: true };
+			}
+			return originalSave(...args);
+		},
+	);
+	let now = 0;
+	let mutexClockReads = 0;
+	let commits = 0;
+	let atCommit: ReturnType<typeof readFence>;
+	const resetObserver = recoveryFence.setObserver((phase) => {
+		if (phase === "committed") {
+			expect(db.inTransaction).toBe(false);
+			atCommit = readFence();
+			commits++;
+			if (fence !== "dirty read start") now = 38_002;
+		}
+	});
+	const clock = spyOn(performance, "now").mockImplementation(() => {
+		if (mutexClockReads > 0 && --mutexClockReads === 0) now += 1_000;
+		return now;
+	});
+	let readAttempts = 0;
+	const originalExec = db.exec.bind(db);
+	const exec = spyOn(db, "exec").mockImplementation((sql) => {
+		if (commits && sql === "BEGIN DEFERRED") {
+			readAttempts++;
+			if (fence === "dirty read start") now = 38_002;
+		}
+		return originalExec(sql);
+	});
+	let selectedSlots = 0;
+	const originalPrepare = db.prepare.bind(db);
+	const prepare = spyOn(db, "prepare").mockImplementation((sql) => {
+		if (commits && sql.startsWith("SELECT * FROM lkg_slots")) selectedSlots++;
+		return originalPrepare(sql);
+	});
+	const sessionLog = spyOn(logger, "sessionLog");
+	const lock = storageMutex.withStorageFileMutex;
+	let refusedMutexes = 0;
+	const mutex = spyOn(storageMutex, "withStorageFileMutex").mockImplementation(
+		(directory, work, timeout) => {
+			if (
+				fence === "contended at cleanup" &&
+				commits &&
+				directory === `${path}.locks`
+			) {
+				refusedMutexes++;
+				expect(timeout).toBeUndefined();
+				return lock(directory, () => {
+					// Let the inner lock set its deadline and then expire it when
+					// the inner lock sees the live ticket. No real wait is needed.
+					mutexClockReads = 2;
+					return lock(directory, work, timeout);
+				});
+			}
+			return lock(directory, work, timeout);
+		},
+	);
+	let diagnostics: string[] = [];
+	try {
+		await pass(2);
+		expect(selectedSlots).toBe(0);
+		diagnostics = sessionLog.mock.calls
+			.filter(([id]) => id === sessionId)
+			.map(
+				([, prefix, data]) =>
+					`${prefix}${data instanceof Error ? ` ${data.message}` : ""}`,
+			);
+	} finally {
+		resetObserver();
+		save.mockRestore();
+		clock.mockRestore();
+		exec.mockRestore();
+		prepare.mockRestore();
+		sessionLog.mockRestore();
+		mutex.mockRestore();
+	}
+	expect(commits).toBe(1);
+	expect(aborts).toBe(1);
+	expect(notices).toHaveLength(1);
+	expect(getInMemorySlot(sessionId)?.jsonPrefix ?? "").not.toContain("§2§");
+	expect(getPiLastServedArray(sessionId)).toBe(servedBefore);
+	expect(readPiCommittedServedNumbers(db, sessionId)).toEqual([1, 2]);
+	const committed = persistence.loadPersistedLkgSlot(db, sessionId);
+	if (!committed) throw new Error("late publication must have committed");
+	expect(committed.jsonPrefix).toContain("§2§ publication input 2");
+	const after = readFence();
+	const inMemoryAfter = getInMemorySlot(sessionId);
+	clearContextHandlerSession(sessionId);
+	resetLkgSlotsForTest();
+	clearLkgFenceProcessState(sessionId);
+	if (fence === "contended at cleanup") {
+		expect(refusedMutexes).toBe(1);
+		expect(notices[0]).toContain("elapsed=39002ms");
+		expect(after).toBeUndefined();
+		expect(inMemoryAfter?.jsonPrefix).toBe(prior.jsonPrefix);
+		const reopened = createTestDb(join(root, "context.db"));
+		try {
+			const coordinator = createPiLkgCoordinator(reopened);
+			const snapshot = coordinator.beginPass({
+				sessionId,
+				messages: [
+					userMessage("publication input 1", 1),
+					userMessage("publication input 2", 2),
+				],
+				entryIds: ["entry-1", "entry-2"],
+				modelKey: committed.modelKey,
+				providerKey: committed.providerKey,
+			});
+			expect(coordinator.recoveryFor(snapshot)).toEqual({});
+			const fallback = coordinator.replay(snapshot);
+			// A request saved but never handed to the provider is not the last
+			// good request after restart. The next pass rebuilds instead.
+			expect(fallback.ok).toBe(false);
+		} finally {
+			reopened.close();
+			resetLkgSlotsForTest();
+			createPiLkgCoordinator(db);
+		}
+		// Compare replay to a healthy repair from the same DB state, differing
+		// only by the recorded recovery obligation that the lock miss lost.
+		invalidateCleanLkgRecoveryFence(sessionId, () => committed);
+	}
+	const next = await pass(2);
+	const nextReason =
+		decisionLog.getPendingPi(sessionId)?.lkgFrozenReleaseReason;
+	expect(aborts).toBe(1);
+	expect(JSON.stringify(next.messages)).toBe(committed.jsonPrefix);
+	expect(readPiCommittedServedNumbers(db, sessionId)).toEqual([1, 2]);
+	expect(getPiLastServedArray(sessionId)).toBe(committed.jsonPrefix);
+	return {
+		atCommit,
+		after,
+		nextReason,
+		prior,
+		committed,
+		notice: notices[0],
+		diagnostics,
+		readAttempts,
+	};
+}
+
+test("late publication with a contended clean fence does not replay unsent bytes after restart", async () => {
+	await fixture(async (db, sessionId, root) => {
+		const { nextReason } = await latePublication(
+			db,
+			sessionId,
+			root,
+			"contended at cleanup",
+		);
+		expect(nextReason).toBe("lkg_restart_rebuild");
+	});
+});
+
+for (const fence of ["clean", "dirty at commit"] as const) {
+	test(`late publication refusal reports the saved request (${fence} fence)`, async () => {
+		await fixture(async (db, sessionId, root) => {
+			const { notice, diagnostics, readAttempts } = await latePublication(
+				db,
+				sessionId,
+				root,
+				fence,
+			);
+			const detail =
+				"stage=LKG/served publication elapsed=38002ms recovery=request saved; too late to hand over";
+			expect(notice).toBe(
+				`Magic Context could not safely prepare this turn; send your message again. ${detail}`,
+			);
+			expect(diagnostics).toContain(
+				"LKG/served publication: request saved; too late to hand over; elapsed=38002ms",
+			);
+			expect(
+				diagnostics.filter((line) =>
+					line.startsWith("LKG snapshot durable load"),
+				),
+			).toEqual([]);
+			expect(readAttempts).toBe(0);
+		});
+	});
+}
+
+for (const fence of ["clean", "dirty at entry"] as const) {
+	test(`late publication dirties the clean fence at the committed generation (${fence})`, async () => {
+		await fixture(async (db, sessionId, root) => {
+			const { atCommit, after, nextReason, committed, readAttempts } =
+				await latePublication(db, sessionId, root, fence);
+			expect(atCommit).toBeUndefined();
+			expect(nextReason).toBe("lkg_restart_rebuild");
+			expect(after).toMatchObject({
+				state: "dirty",
+				slotKey: lkgRecoverySlotKey(committed),
+			});
+			expect(readAttempts).toBe(0);
+		});
+	});
+}
+
+test("late publication does not certify an existing dirty fence without readback", async () => {
+	await fixture(async (db, sessionId, root) => {
+		const { atCommit, after, nextReason, prior, readAttempts } =
+			await latePublication(db, sessionId, root, "dirty at commit");
+		expect(atCommit).toMatchObject({
+			state: "dirty",
+			slotKey: lkgRecoverySlotKey(prior),
+		});
+		expect(after).toEqual(atCommit);
+		expect(nextReason).toBe("lkg_restart_rebuild");
+		expect(readAttempts).toBe(0);
+	});
+});
+
+test("late publication labels a read rejected by the SQLite outcome guard", async () => {
+	await fixture(async (db, sessionId, root) => {
+		const { diagnostics, readAttempts } = await latePublication(
+			db,
+			sessionId,
+			root,
+			"dirty read start",
+		);
+		expect(readAttempts).toBe(1);
+		expect(
+			diagnostics.filter((line) =>
+				line.startsWith("LKG snapshot durable load"),
+			),
+		).toEqual([
+			"LKG snapshot durable load denied by outcome clock: stage=LKG/served publication elapsed=38002ms recovery=not attempted",
+		]);
 	});
 });
 

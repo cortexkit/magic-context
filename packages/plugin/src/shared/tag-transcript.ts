@@ -1423,11 +1423,27 @@ function buildAggregateTarget(
         return any ? "truncated" : "absent";
     };
 
+    // Whether the host keeps this kept call's real arguments. Asks every call
+    // occurrence, so the host learns about each call it must send that way.
+    const keepsRealArgumentsWhenKept = (force?: boolean): boolean => {
+        let keeps = false;
+        for (const occ of occurrences) {
+            if (occ.kind === "tool_use" && occ.part.keepsRealArgumentsWhenKept?.(force) === true)
+                keeps = true;
+        }
+        return keeps;
+    };
+
     // Adapters without structural removal (or arcs that must keep their pair
     // beside native reasoning) cannot remove the call; drop() would keep it.
+    // Asked without recording a removal where the host can: a planner keeps
+    // the call when this says so, and a recorded removal would be replayed
+    // into the kept call's native history item.
     const cannotRemove = (): boolean => {
         if (requiresToolArcSkeleton) return true;
-        const authorization = occurrences.map((occ) => occ.part.canRemove?.());
+        const authorization = occurrences.map((occ) =>
+            occ.part.wouldRemove ? occ.part.wouldRemove() : occ.part.canRemove?.(),
+        );
         return !occurrences.every(
             (occ, index) => occ.part.remove && authorization[index] !== false,
         );
@@ -1441,7 +1457,11 @@ function buildAggregateTarget(
         measureReclaim(skeleton) {
             let beforeTools = 0;
             let afterTools = 0;
-            const authorization = occurrences.map((occ) => occ.part.canRemove?.());
+            // Measuring must not record a removal for a call the caller may
+            // leave in place; ask without recording where the host can.
+            const authorization = occurrences.map((occ) =>
+                occ.part.wouldRemove ? occ.part.wouldRemove() : occ.part.canRemove?.(),
+            );
             const removable =
                 !requiresToolArcSkeleton &&
                 occurrences.every(
@@ -1492,7 +1512,7 @@ function buildAggregateTarget(
             }
             return occurrences[0]?.part.getText() ?? null;
         },
-        drop(): "removed" | "truncated" | "absent" | "incomplete" {
+        drop(keepRealArguments?: boolean): "removed" | "truncated" | "absent" | "incomplete" {
             if (!complete()) return "incomplete";
             if (!requiresToolArcSkeleton) {
                 const authorization = occurrences.map((occ) => occ.part.canRemove?.());
@@ -1510,18 +1530,35 @@ function buildAggregateTarget(
                     // "truncated" tells callers to persist that mode
                     // (`skeleton_real`), so later passes serve the same bytes.
                     // (The sentinel fallback below keeps call and result in place,
-                    // so it needs no exception.)
-                    if (conversationEnd?.wouldStrand(occurrences)) return skeletonReal();
+                    // so it needs no exception.) The host is asked about the call
+                    // too, so a host that keeps real arguments for it sends the
+                    // same arguments in every copy of the call.
+                    if (conversationEnd?.wouldStrand(occurrences)) {
+                        keepsRealArgumentsWhenKept();
+                        return skeletonReal();
+                    }
                     let removed = false;
                     for (const occ of occurrences) removed = occ.part.remove?.() || removed;
                     if (removed) conversationEnd?.noteRemoved(occurrences);
                     return removed ? "removed" : "absent";
                 }
             }
-            // Adapters without structural removal retain paired sentinels. This
-            // writes a marker into the call's arguments, so only replays of
-            // existing `full` tags reach it: new drops check cannotRemove() and
-            // use skeletonReal(), and a HARD fold converts the existing ones.
+            // The call stays in place on this pass. When the host keeps its real
+            // arguments (on Pi: a removal of this pair was recorded on a pass
+            // whose model allowed it), this renders the bytes of a
+            // `skeleton_real` row: real arguments, `[dropped §N§]` result. The
+            // row stays `full`, so a later pass that can remove the call does.
+            if (keepsRealArgumentsWhenKept(keepRealArguments) || keepRealArguments)
+                return skeletonReal();
+            // Otherwise the call keeps its place with a `{"dropped": …}` marker
+            // in its arguments. That is the form such a row has had since it was
+            // dropped, and replaying it keeps the cached prompt's bytes: a `full`
+            // row that was never removed, which `/ctx-flush` leaves when it marks
+            // queued drops `full` without asking whether the call can be removed,
+            // and a `ctx_reduce` drop whose call was absent when it applied. A
+            // new drop planned by planNewToolDrop keeps a call it cannot remove
+            // as `skeleton_real` instead, and a HARD fold converts such a row to
+            // `skeleton_real` when its call cannot be removed.
             const sentinel = `[dropped \u00a7${tagId}\u00a7]`;
             let any = false;
             for (const occ of occurrences) {
@@ -1567,8 +1604,23 @@ function buildAggregateTarget(
             }
             return any ? "truncated" : "absent";
         },
-        // Open invocations still belong to the current turn; only complete arcs reclaim.
-        prepareDrop: () => !occurrences.some((occ) => occ.part.canRemove?.() === "defer"),
+        // Admission for a new drop of this arc: false while the host already
+        // knows it cannot decide the arc's removal (a removal answer of
+        // "defer"). Asked without recording anything where the host can, since
+        // the drop may keep the call in place; on Pi the answer does not
+        // foresee whether a later write of the record succeeds (prepareRemoval
+        // finds that out).
+        prepareDrop: () =>
+            !occurrences.some(
+                (occ) =>
+                    (occ.part.wouldRemove ? occ.part.wouldRemove() : occ.part.canRemove?.()) ===
+                    "defer",
+            ),
+        // Prepare this arc's removal: on Pi this records the removal decision,
+        // and refuses (false) when that record cannot be written. Call it only
+        // for an arc that will be removed: the record is replayed into the
+        // call's native history item on every later pass.
+        prepareRemoval: () => !occurrences.some((occ) => occ.part.canRemove?.() === "defer"),
         prepareReplayDrop: () => {
             if (complete() && !requiresToolArcSkeleton) {
                 for (const occ of occurrences) occ.part.canRemove?.();

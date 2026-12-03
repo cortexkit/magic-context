@@ -22,7 +22,11 @@ is absent for `chosen`.
 
 All [v25](../mc-app-read-samples-v25/README.md) JSON samples are copied
 byte-for-byte. The ten new samples come from app reads against seeded
-temporary stores. To regenerate the samples and sorted `SHA256SUMS`:
+temporary stores.
+
+On `facts.page`, `reason` is an open string: `stopped` means a session stop consumed the displayed retry attempt.
+
+To regenerate the samples and sorted `SHA256SUMS`:
 
 ```sh
 MC_REGENERATE_APP_READ_SAMPLES=1 cargo test --locked -p mc-module --lib app_read::tests::samples_v26 -- --exact

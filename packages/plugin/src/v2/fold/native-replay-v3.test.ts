@@ -10,7 +10,12 @@ import type { SessionContext, V2Message } from "../hooks/types";
 import type { StoreRow, V2StoreReader } from "../store-reader";
 import { type NativeFoldBudget, nativeFoldCache } from "./memory-cache";
 import { isAdmittedLocalCheckpoint, NativeFoldReplay } from "./native-replay";
-import { encodeAdmissionV3, IMPORTED_MC_SUMMARY, validAdmissionV3 } from "./native-replay-v3";
+import {
+    encodeAdmissionV3,
+    floorFor,
+    IMPORTED_MC_SUMMARY,
+    validAdmissionV3,
+} from "./native-replay-v3";
 import { foldDigest } from "./owner";
 import { CHECKPOINT_NOTE } from "./summary";
 
@@ -183,10 +188,15 @@ async function captureAfterSummary(native: "full" | "tail", toolBeforeFloor: boo
     ];
     const tail = [assistantWithTool("u5"), toolResult("u5"), message("u6")];
     const input = native === "full" ? [...before, ...tail] : tail;
-    await f.replay.capture(context([message(HEAD_IDS[0], summary), ...input]), input, {
-        id: "u4",
-        summary,
-    });
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], summary), ...input]),
+        input,
+        f.reader.hostIdentity(),
+        {
+            id: "u4",
+            summary,
+        },
+    );
     return f.logs.filter((line) => line.includes("capture unavailable"));
 }
 test("v3 capture keeps working when a tool result precedes the summary floor", async () => {
@@ -207,10 +217,15 @@ test("v3 capture drops a covered tool group across an id-less system below the f
         message("u3"),
     ];
 
-    await f.replay.capture(context([message(HEAD_IDS[0], summary), ...native]), native, {
-        id: "u2",
-        summary,
-    });
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], summary), ...native]),
+        native,
+        f.reader.hostIdentity(),
+        {
+            id: "u2",
+            summary,
+        },
+    );
 
     expect(f.logs.filter((line) => line.includes("capture unavailable"))).toEqual([]);
     expect(f.cache.rows("s", -1, Infinity).map((row) => row.id)).toEqual(["u3"]);
@@ -229,7 +244,11 @@ test("v3 capture keeps a retained tool result across an id-less baseline user me
         message("u2"),
     ];
 
-    await f.replay.capture(context([message(HEAD_IDS[0], summary), ...native]), native);
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], summary), ...native]),
+        native,
+        f.reader.hostIdentity(),
+    );
 
     expect(f.logs).toEqual([]);
     const rows = f.cache.rows("s", -1, Infinity);
@@ -284,6 +303,7 @@ for (const floor of ["summary", "start"] as const) {
                 await f.replay.capture(
                     served,
                     native,
+                    f.reader.hostIdentity(),
                     floor === "summary" ? { id: "u1", summary } : undefined,
                 );
                 expect(f.logs).toEqual([]);
@@ -317,9 +337,9 @@ test("v3 capture reads the served baseline a constant number of times and preser
     );
     try {
         // Initialize the replay floor, then count a capture independently of setup.
-        await f.replay.capture(draft, native);
+        await f.replay.capture(draft, native, f.reader.hostIdentity());
         baseline.mockClear();
-        await f.replay.capture(draft, native);
+        await f.replay.capture(draft, native, f.reader.hostIdentity());
         expect(baseline).toHaveBeenCalledTimes(3);
         expect(JSON.stringify(draft)).toBe(before);
         f.begin();
@@ -329,9 +349,11 @@ test("v3 capture reads the served baseline a constant number of times and preser
         const cut = f.finish();
         const cold = f.make();
         expect(await cold.admits("s", cut, f.reader)).toBe(true);
-        expect(JSON.stringify(await cold.restore("s", cut, "p/m", { bounded: true }))).toBe(
-            JSON.stringify(raw),
-        );
+        expect(
+            JSON.stringify(
+                await cold.restore("s", cut, "p/m", f.reader.hostIdentity(), { bounded: true }),
+            ),
+        ).toBe(JSON.stringify(raw));
     } finally {
         baseline.mockRestore();
     }
@@ -343,7 +365,11 @@ test("v3 warm capture reuses evicted identity stamps but reloads changed source 
     const sequences = spyOn(f.reader, "sequenceForId");
     const capture = () => {
         const raw = f.rows.map((row) => message(row.id, row.data.text as string));
-        return f.replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+        return f.replay.capture(
+            context([message(HEAD_IDS[0], "head"), ...raw]),
+            raw,
+            f.reader.hostIdentity(),
+        );
     };
     try {
         await capture();
@@ -387,7 +413,11 @@ test("v3 cold migrated replay never reads below the imported host checkpoint", a
     const raw = f.rows
         .filter((row) => row.seq > 31738)
         .map((row) => message(row.id, row.data.text as string));
-    await f.replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     expect(await f.replay.canFold("s", f.reader)).toBe(true);
     f.begin();
     expect(await f.replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
@@ -398,7 +428,9 @@ test("v3 cold migrated replay never reads below the imported host checkpoint", a
         const cold = f.make();
         f.loads.length = 0;
         expect(await cold.admits("s", cut, f.reader)).toBe(true);
-        const restored = await cold.restore("s", cut, "p/m", { bounded: true });
+        const restored = await cold.restore("s", cut, "p/m", f.reader.hostIdentity(), {
+            bounded: true,
+        });
         expect(restored?.length).toBe(262);
         expect(JSON.stringify(restored)).toBe(JSON.stringify(raw));
         expect(f.loads.every((load) => load.after >= 31737)).toBe(true);
@@ -426,7 +458,7 @@ test("v3 id-less effort and authored instruction carriers preserve bytes through
     const raw = [message("u1", "message 1"), rules, effort, message("u3", "message 3")];
     const served = context([message(HEAD_IDS[0], "head"), ...raw]);
     const before = JSON.stringify(served);
-    await f.replay.capture(served, raw);
+    await f.replay.capture(served, raw, f.reader.hostIdentity());
     expect(JSON.stringify(served)).toBe(before);
     expect(await f.replay.baseline("s")).toBe("head");
     expect(f.logs).toEqual([]);
@@ -437,7 +469,9 @@ test("v3 id-less effort and authored instruction carriers preserve bytes through
     const cut = f.finish();
     const cold = f.make();
     expect(await cold.admits("s", cut, f.reader)).toBe(true);
-    const restored = await cold.restore("s", cut, "p/m", { bounded: true });
+    const restored = await cold.restore("s", cut, "p/m", f.reader.hostIdentity(), {
+        bounded: true,
+    });
     expect(JSON.stringify(restored)).toBe(JSON.stringify(raw));
     const saved = JSON.stringify([...f.kv.values()]);
     expect(saved).not.toContain("authored rules");
@@ -449,7 +483,7 @@ test("v3 capture failures report one reason without interrupting the served draf
     const raw = [message("missing", "not a source row")];
     const served = context([message(HEAD_IDS[0], "head"), ...raw]);
     const before = JSON.stringify(served);
-    await f.replay.capture(served, raw);
+    await f.replay.capture(served, raw, f.reader.hostIdentity());
     expect(JSON.stringify(served)).toBe(before);
     expect(f.logs.filter((line) => line.includes("capture unavailable"))).toHaveLength(1);
     expect(f.logs.join("\n")).toContain("Native carrier has no source row coordinate");
@@ -511,6 +545,7 @@ for (const shape of ["large-tail", "opaque-control", "missing-head"] as const) {
         await f.replay.capture(
             served,
             [...tail, ...(shape === "opaque-control" ? [control] : [])],
+            f.reader.hostIdentity(),
             { id: "u6180", summary },
         );
         expect(await f.replay.canFold("s", f.reader)).toBe(true);
@@ -520,7 +555,9 @@ for (const shape of ["large-tail", "opaque-control", "missing-head"] as const) {
         const cold = f.make();
         expect(await cold.admits("s", cut, f.reader)).toBe(true);
         f.loads.length = 0;
-        const restored = await cold.restore("s", cut, "p/m", { bounded: true });
+        const restored = await cold.restore("s", cut, "p/m", f.reader.hostIdentity(), {
+            bounded: true,
+        });
         expect(restored?.filter((row) => row.role !== "system").map((row) => row.id)).toEqual(
             tail.map((row) => row.id),
         );
@@ -531,7 +568,11 @@ for (const shape of ["large-tail", "opaque-control", "missing-head"] as const) {
 test("the v2 admission reader never accepts a v3 record or nominates from it", async () => {
     const f = fixture();
     const raw = [message("u1", "message 1"), message("u2", "message 2")];
-    await f.replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     f.begin();
     expect(await f.replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
         true,
@@ -550,7 +591,11 @@ async function oldReceipt(f: ReturnType<typeof fixture>, summary = "head") {
     const raw = f.rows
         .filter((row) => row.type === "user")
         .map((row) => message(row.id, row.data.text as string));
-    await old.capture(context([message(HEAD_IDS[0], summary), ...raw]), raw);
+    await old.capture(
+        context([message(HEAD_IDS[0], summary), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     f.begin();
     expect(await old.supply({ draft: context([]), reader: f.reader, summary })).toBe(true);
     const cut = f.finish(summary);
@@ -576,9 +621,9 @@ test("a legacy start floor may follow a non-conversational row without skipping 
     expect(f.reader.earliestSequence("s")).toBe(first.seq);
     const cold = f.make();
     expect(await cold.admits("s", cut, f.reader)).toBe(true);
-    expect((await cold.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual(
-        raw.map(({ id }) => id),
-    );
+    expect(
+        (await cold.restore("s", cut, "p/m", f.reader.hostIdentity()))?.map(({ id }) => id),
+    ).toEqual(raw.map(({ id }) => id));
 });
 
 function cachedSummary(f: ReturnType<typeof fixture>, id: string) {
@@ -593,14 +638,23 @@ test("an unplaceable cached boundary is not evidence against a valid native floo
     cachedSummary(f, "u4");
     f.begin();
     const cut = f.finish();
-    expect((await f.replay.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual(["u5", "u6"]);
+    expect(
+        (await f.replay.restore("s", cut, "p/m", f.reader.hostIdentity()))?.map(({ id }) => id),
+    ).toEqual(["u5", "u6"]);
 
     // The store cannot resolve this boundary, but u4 and its validated floor
     // still exist. An unknown coordinate is not the same as an empty head.
     cachedSummary(f, "missing-cache-end");
     expect(await f.replay.restorationFloor("s", cut, f.reader)).toBe(4);
     expect(
-        (await f.replay.restoreRead("s", cut, { providerID: "p", id: "m" })).map(({ id }) => id),
+        (
+            await f.replay.restoreRead(
+                "s",
+                cut,
+                { providerID: "p", id: "m" },
+                f.reader.hostIdentity(),
+            )
+        ).map(({ id }) => id),
     ).toEqual(["u5", "u6"]);
 });
 
@@ -609,16 +663,15 @@ test("warm native restore reads rows absent from its stamps after coverage shrin
     cachedSummary(f, "u4");
     f.begin();
     const cut = f.finish();
-    expect((await f.replay.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual(["u5", "u6"]);
+    expect(
+        (await f.replay.restore("s", cut, "p/m", f.reader.hostIdentity()))?.map(({ id }) => id),
+    ).toEqual(["u5", "u6"]);
 
     // The cut and cache stay warm, but now the head covers only u1 and u2.
     cachedSummary(f, "u2");
-    expect((await f.replay.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual([
-        "u3",
-        "u4",
-        "u5",
-        "u6",
-    ]);
+    expect(
+        (await f.replay.restore("s", cut, "p/m", f.reader.hostIdentity()))?.map(({ id }) => id),
+    ).toEqual(["u3", "u4", "u5", "u6"]);
 });
 
 test("capture does not save a start floor when the first source row changed after restoration", async () => {
@@ -632,7 +685,13 @@ test("capture does not save a start floor when the first source row changed afte
     // The restore had already read u1, but the host now exposes a different
     // first row. Capture must not certify a floor for a row it did not restore.
     f.rows.unshift({ ...first, seq: first.seq - 1, id: "new-first-row" });
-    await f.replay.capture(context(restored), restored, undefined, first.id);
+    await f.replay.capture(
+        context(restored),
+        restored,
+        f.reader.hostIdentity(),
+        undefined,
+        first.id,
+    );
     expect(f.kv.has("native-fold-state/v3/s")).toBe(false);
     expect(f.logs.join("\n")).toContain("No usable host replay boundary");
 });
@@ -696,10 +755,11 @@ test("a V2 receipt upgrades once from exact summary coverage, not keepID alone",
         }),
     ).toBe(false);
     expect(await cold.admits("s", cut, f.reader)).toBe(true);
-    expect((await cold.restore("s", cut, "p/m", { bounded: true }))?.map((row) => row.id)).toEqual([
-        "u7",
-        "u8",
-    ]);
+    expect(
+        (await cold.restore("s", cut, "p/m", f.reader.hostIdentity(), { bounded: true }))?.map(
+            (row) => row.id,
+        ),
+    ).toEqual(["u7", "u8"]);
     expect(f.loads.every((load) => load.after >= 5)).toBe(true);
     expect(hard).toBe(0);
     expect(f.logs.filter((line) => line.includes("upgrade-state HARD"))).toHaveLength(1);
@@ -732,7 +792,9 @@ test("validated legacy source survives restart and the next fold without trustin
     const cold = f.make();
     expect(await cold.prepareLegacyUpgrade({ draft, cut, reader: f.reader })).toBe(false);
     expect(await cold.admits("s", cut, f.reader)).toBe(true);
-    expect(await cold.restore("s", cut, "p/m", { bounded: true })).toEqual(raw);
+    expect(await cold.restore("s", cut, "p/m", f.reader.hostIdentity(), { bounded: true })).toEqual(
+        raw,
+    );
     f.rows.push({
         id: "next",
         session_id: "s",
@@ -741,7 +803,11 @@ test("validated legacy source survives restart and the next fold without trustin
         data: { text: "new turn after fallback" },
     });
     const next = message("next", "new turn after fallback");
-    await cold.capture(context([message(HEAD_IDS[0], "head"), ...raw, next]), [...raw, next]);
+    await cold.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw, next]),
+        [...raw, next],
+        f.reader.hostIdentity(),
+    );
     expect(await cold.canFold("s", f.reader)).toBe(true);
     f.begin();
     expect(await cold.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(true);
@@ -749,7 +815,9 @@ test("validated legacy source survives restart and the next fold without trustin
     const restarted = f.make();
     expect(await restarted.admits("s", nextCut, f.reader)).toBe(true);
     expect(
-        (await restarted.restore("s", nextCut, "p/m", { bounded: true }))?.map((row) => row.id),
+        (
+            await restarted.restore("s", nextCut, "p/m", f.reader.hostIdentity(), { bounded: true })
+        )?.map((row) => row.id),
     ).toEqual(["u1", "u2", "u3", "next"]);
     expect(f.loads.every((load) => load.after >= 0)).toBe(true);
     expect(JSON.stringify(f.kv.get("native-fold/v2/s"))).toBe(bytes);
@@ -929,7 +997,9 @@ test("restoring host rows after a failed cache restore carries a blob-backed att
     const reads = withBlobAttachment(f, f.rows[1]!);
     f.begin();
     const cut = f.finish();
-    const messages = await f.make(2).restoreRead("s", cut, { providerID: "p", id: "m" });
+    const messages = await f
+        .make(2)
+        .restoreRead("s", cut, { providerID: "p", id: "m" }, f.reader.hostIdentity());
     expect(JSON.stringify(messages)).toContain(RESTORED_TEXT);
     expect(reads).toEqual([BLOB_HASH]);
 });
@@ -938,7 +1008,11 @@ test("a protocol-2 fold records a row newer than its capture with the attachment
     const f = fixture(2);
     const replay = f.make(2);
     const raw = f.rows.map((row) => message(row.id, row.data.text as string));
-    await replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+    await replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     const added: StoreRow = { id: "u3", seq: 3, session_id: "s", type: "user", data: {} };
     f.rows.push(added);
     const reads = withBlobAttachment(f, added);
@@ -1005,10 +1079,15 @@ test("a legacy-only full repair retries after interruption and persists only its
         cached_m0_last_baseline_end_message_id: "u6",
     });
     const tail = [message("u7", "message 7"), message("u8", "message 8")];
-    await retry.capture(context([message(HEAD_IDS[0], summary), ...tail]), tail, {
-        id: "u6",
-        summary,
-    });
+    await retry.capture(
+        context([message(HEAD_IDS[0], summary), ...tail]),
+        tail,
+        f.reader.hostIdentity(),
+        {
+            id: "u6",
+            summary,
+        },
+    );
     expect(await retry.commitLegacyUpgrade("s", true)).toBe(true);
     expect(f.logs.filter((line) => line.includes("upgrade-state HARD"))).toHaveLength(1);
     expect(f.logs.join("\n")).toMatch(/mode=source-repair rows_read=8 duration_ms=\d+ floor=u6:6/);
@@ -1026,7 +1105,9 @@ test("a legacy-only full repair retries after interruption and persists only its
     ).toBe(false);
     expect(await restarted.admits("s", cut, f.reader)).toBe(true);
     expect(
-        (await restarted.restore("s", cut, "p/m", { bounded: true }))?.map((row) => row.id),
+        (await restarted.restore("s", cut, "p/m", f.reader.hostIdentity(), { bounded: true }))?.map(
+            (row) => row.id,
+        ),
     ).toEqual(["u7", "u8"]);
     expect(f.loads.every((load) => load.after >= 5)).toBe(true);
     expect(hard).toBe(0);
@@ -1035,7 +1116,11 @@ test("a legacy-only full repair retries after interruption and persists only its
 test("an edited start row retains its proven coordinate and refreshes provenance only after the shared rebuild", async () => {
     const f = fixture(3);
     const raw = f.rows.map((row) => message(row.id, row.data.text as string));
-    await f.replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     f.begin();
     expect(await f.replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
         true,
@@ -1049,23 +1134,32 @@ test("an edited start row retains its proven coordinate and refreshes provenance
     expect(cold.needsHeadRebuild("s")).toBe(true);
     expect(await cold.restorationFloor("s", cut, f.reader)).toBe(0);
     expect(JSON.stringify(f.kv.get("native-fold/v3/s"))).toBe(before);
-    const current = await cold.restoreRead("s", cut, context([]).model);
+    const current = await cold.restoreRead("s", cut, context([]).model, f.reader.hostIdentity());
     expect(current[0]!.content[0]!.text).toBe("edited first source row");
-    await cold.capture(context([message(HEAD_IDS[0], "head"), ...current]), current);
+    await cold.capture(
+        context([message(HEAD_IDS[0], "head"), ...current]),
+        current,
+        f.reader.hostIdentity(),
+    );
     expect(JSON.stringify(f.kv.get("native-fold/v3/s"))).toBe(before);
     expect(await cold.commitEditedAdmission("s")).toBe(true);
     expect(cold.sourceChanged("s")).toBe(false);
     const restarted = f.make();
     expect(await restarted.admits("s", cut, f.reader)).toBe(true);
     expect(
-        (await restarted.restore("s", cut, "p/m", { bounded: true }))?.[0]?.content[0]?.text,
+        (await restarted.restore("s", cut, "p/m", f.reader.hostIdentity(), { bounded: true }))?.[0]
+            ?.content[0]?.text,
     ).toBe("edited first source row");
 });
 
 test("a missing or replaced start coordinate cannot be healed as a content edit", async () => {
     const f = fixture();
     const raw = f.rows.map((row) => message(row.id, row.data.text as string));
-    await f.replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     f.begin();
     expect(await f.replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
         true,
@@ -1084,7 +1178,11 @@ test("a missing or replaced start coordinate cannot be healed as a content edit"
 test("V3 readers and writers reject conversation fields at every metadata level", async () => {
     const f = fixture();
     const raw = f.rows.map((row) => message(row.id, row.data.text as string));
-    await f.replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     f.begin();
     expect(await f.replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
         true,
@@ -1140,7 +1238,11 @@ test("v3 admission binds the stored checkpoint note, and a restart takes the hea
     const head = "<session-history>frozen history head</session-history>";
     patchSessionMeta(f.db, "s", { cached_m0_bytes: Buffer.from(head) });
     const raw = f.rows.map((row) => message(row.id, row.data.text as string));
-    await f.replay.capture(context([message(HEAD_IDS[0], head), ...raw]), raw);
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], head), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
     f.begin();
     expect(
         await f.replay.supply({
@@ -1156,9 +1258,403 @@ test("v3 admission binds the stored checkpoint note, and a restart takes the hea
     const cold = f.make();
     expect(await cold.replayAdmission("s", cut, f.reader)).toBe("native");
     expect(await cold.admits("s", cut, f.reader)).toBe(true);
-    const restored = await cold.restore("s", cut, "p/m", { bounded: true });
+    const restored = await cold.restore("s", cut, "p/m", f.reader.hostIdentity(), {
+        bounded: true,
+    });
     expect(JSON.stringify(restored)).toBe(JSON.stringify(raw));
     // A restored checkpoint is never read back as the served history head.
     expect(await cold.baseline("s")).toBe(head);
     expect(JSON.stringify([...f.kv.values()])).not.toContain("frozen history head");
+});
+
+for (const withTail of [true, false]) {
+    test(`covering a checkpoint with a foreign saved admission and a pending upgrade commits only the upgrade (${withTail ? "tail" : "no tail"})`, async () => {
+        const f = fixture();
+        const { cut } = await oldReceipt(f);
+        const draft = context([message(cut.id, "host checkpoint")]);
+        expect(await f.replay.prepareLegacyUpgrade({ draft, cut, reader: f.reader })).toBe(true);
+        // Another writer saved a V3 admission for this checkpoint from a
+        // different host database file after the upgrade was staged.
+        const foreign = encodeAdmissionV3({
+            version: 3,
+            proof: {
+                sessionID: "s",
+                admissionID: cut.id,
+                sourceDigest: foldDigest("another-host-file"),
+                summaryDigest: foldDigest(cut.data.summary ?? ""),
+                historyDigest: foldDigest("[]"),
+            },
+            replay: {
+                floor: {
+                    kind: "host-checkpoint",
+                    id: cut.id,
+                    seq: cut.seq,
+                    after: cut.seq - 1,
+                    digest: foldDigest(JSON.stringify(cut)),
+                },
+                controls: [],
+                retiredInstructionIDs: ["foreign"],
+            },
+        });
+        f.kv.set("native-fold/v3/s", { payload: foreign, digest: foldDigest(foreign) });
+        if (!withTail) await f.replay.storage.forget("s");
+        await f.replay.checkpointCovered("s", cut.id, f.reader.hostIdentity());
+        expect(JSON.stringify(f.kv.get("native-fold/v3/s"))).toContain(foldDigest(foreign));
+        expect(await f.replay.commitLegacyUpgrade("s", true)).toBe(true);
+        const committed = JSON.parse((f.kv.get("native-fold/v3/s") as { payload: string }).payload);
+        expect(committed.proof.sourceDigest).toBe(foldDigest(f.reader.hostIdentity()));
+        // A staged upgrade never has a host-checkpoint floor, so covering the
+        // checkpoint has nothing to mark on it; the foreign fields stay out.
+        expect(committed.replay.floor.kind).not.toBe("host-checkpoint");
+        expect(committed.replay.retiredInstructionIDs ?? []).not.toContain("foreign");
+        expect(committed.replay.withoutRecentContext).toBeUndefined();
+        expect(committed.replay.upgrade).toMatchObject({ admissionID: cut.id });
+    });
+}
+
+// The in-memory capture state names the host database file it was read from.
+// Each test below changes the reader's identity (a backup moved over the path)
+// and checks that one memory reader drops the earlier file's state. They mock
+// the identity on one file, so they test the comparison logic only; the tests
+// in capture-source.test.ts use two real files and prove that the other file's
+// rows stay out of a request.
+const otherFile = (f: ReturnType<typeof fixture>) =>
+    spyOn(f.reader, "hostIdentity").mockReturnValue("replacement-host");
+const effort = {
+    role: "system",
+    content: [{ type: "effort", effort: "low", previous: "high" }],
+} as V2Message;
+
+test("a protocol-2 capture on another file starts its cached rows afresh", async () => {
+    const f = fixture(3);
+    const replay = f.make(2);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    expect(replay.storage.rows("s", -1, 10).map((row) => row.id)).toEqual(["u1", "u2", "u3"]);
+    const identity = otherFile(f);
+    try {
+        const tail = [raw[2]!];
+        await replay.capture(
+            context([message(HEAD_IDS[0], "head"), ...tail]),
+            tail,
+            "replacement-host",
+        );
+        expect(replay.storage.rows("s", -1, 10).map((row) => row.id)).toEqual(["u3"]);
+    } finally {
+        identity.mockRestore();
+    }
+});
+
+test("a protocol-2 supply on another file keeps none of the earlier file's cached rows", async () => {
+    const f = fixture(3);
+    const replay = f.make(2);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    const identity = otherFile(f);
+    try {
+        f.begin();
+        expect(await replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
+            true,
+        );
+        expect(replay.storage.rows("s", -1, 10)).toEqual([]);
+    } finally {
+        identity.mockRestore();
+    }
+});
+
+test("covering a checkpoint after a file exchange does not extend the earlier file's tail", async () => {
+    const f = fixture(2);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    expect(f.replay.storage.tail("s")).toBeDefined();
+    f.begin();
+    const cut = f.finish("head");
+    const identity = otherFile(f);
+    try {
+        const payload = encodeAdmissionV3({
+            version: 3,
+            proof: {
+                sessionID: "s",
+                admissionID: cut.id,
+                sourceDigest: foldDigest("replacement-host"),
+                summaryDigest: foldDigest("head"),
+                historyDigest: foldDigest("[]"),
+            },
+            replay: { floor: floorFor(cut, "host-checkpoint"), controls: [] },
+        });
+        f.kv.set("native-fold/v3/s", { payload, digest: foldDigest(payload) });
+        await f.replay.checkpointCovered("s", cut.id, "replacement-host");
+        const saved = f.kv.get("native-fold/v3/s") as { payload: string };
+        expect(JSON.parse(saved.payload).replay.withoutRecentContext).toBe(true);
+        expect(f.replay.storage.tail("s")).toBeUndefined();
+    } finally {
+        identity.mockRestore();
+    }
+});
+
+for (const forgotten of [false, true]) {
+    test(`a legacy upgrade commit ignores a replay retained from another file${forgotten ? " or from a file no longer recorded" : ""}`, async () => {
+        const f = fixture();
+        const { cut } = await oldReceipt(f);
+        const draft = context([message(cut.id, "host checkpoint")]);
+        expect(await f.replay.prepareLegacyUpgrade({ draft, cut, reader: f.reader })).toBe(true);
+        const identity = otherFile(f);
+        try {
+            // Another writer saved this checkpoint's admission from the new file
+            // after the upgrade was staged; admitting it retains its replay.
+            const payload = encodeAdmissionV3({
+                version: 3,
+                proof: {
+                    sessionID: "s",
+                    admissionID: cut.id,
+                    sourceDigest: foldDigest("replacement-host"),
+                    summaryDigest: foldDigest(cut.data.summary ?? ""),
+                    historyDigest: foldDigest("[]"),
+                },
+                replay: {
+                    floor: floorFor(f.rows[0]!, "start"),
+                    controls: [],
+                    retiredInstructionIDs: ["other-file"],
+                },
+            });
+            f.kv.set("native-fold/v3/s", { payload, digest: foldDigest(payload) });
+            await f.replay.admits("s", cut, f.reader);
+            expect(f.replay.storage.tail("s")?.data).toContain("other-file");
+            // An eviction between a write and its record leaves the file unknown.
+            if (forgotten)
+                (
+                    f.replay as unknown as { memorySources: Map<string, string> }
+                ).memorySources.delete("s");
+        } finally {
+            identity.mockRestore();
+        }
+        expect(await f.replay.commitLegacyUpgrade("s", true)).toBe(true);
+        const committed = JSON.parse((f.kv.get("native-fold/v3/s") as { payload: string }).payload);
+        expect(committed.proof.sourceDigest).toBe(foldDigest(f.reader.hostIdentity()));
+        expect(committed.replay.retiredInstructionIDs ?? []).not.toContain("other-file");
+        expect(committed.replay.upgrade).toMatchObject({ admissionID: cut.id });
+    });
+}
+
+test("an edited admission commit ignores a replay retained from another file", async () => {
+    const f = fixture(3);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    f.begin();
+    expect(await f.replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
+        true,
+    );
+    const cut = f.finish();
+    const before = JSON.stringify(f.kv.get("native-fold/v3/s"));
+    f.rows[0]!.data.text = "edited first source row";
+    const cold = f.make();
+    expect(await cold.admits("s", cut, f.reader)).toBe(false);
+    const identity = otherFile(f);
+    try {
+        // A capture of the new file retains a replay with an effort change.
+        const current = [...raw.slice(1), effort];
+        await cold.capture(
+            context([message(HEAD_IDS[0], "head"), ...current]),
+            current,
+            "replacement-host",
+            undefined,
+            "u1",
+        );
+        expect(cold.storage.tail("s")?.data).toContain("effort");
+    } finally {
+        identity.mockRestore();
+    }
+    expect(JSON.stringify(f.kv.get("native-fold/v3/s"))).toBe(before);
+    expect(await cold.commitEditedAdmission("s")).toBe(true);
+    const committed = JSON.parse((f.kv.get("native-fold/v3/s") as { payload: string }).payload);
+    expect(committed.replay.controls).toEqual([]);
+});
+
+test("admitting another file's checkpoint keeps none of the earlier file's cached rows", async () => {
+    const f = fixture(2);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    expect(f.replay.storage.rows("s", -1, 10).map((row) => row.id)).toEqual(["u1", "u2"]);
+    f.begin();
+    const cut = f.finish("head");
+    const identity = otherFile(f);
+    try {
+        const payload = encodeAdmissionV3({
+            version: 3,
+            proof: {
+                sessionID: "s",
+                admissionID: cut.id,
+                sourceDigest: foldDigest("replacement-host"),
+                summaryDigest: foldDigest("head"),
+                historyDigest: foldDigest("[]"),
+            },
+            replay: { floor: floorFor(f.rows[0]!, "start"), controls: [] },
+        });
+        f.kv.set("native-fold/v3/s", { payload, digest: foldDigest(payload) });
+        await f.replay.admits("s", cut, f.reader);
+        expect(f.replay.storage.rows("s", -1, 10)).toEqual([]);
+    } finally {
+        identity.mockRestore();
+    }
+});
+
+test("forgetting a session also forgets which file its memory came from", async () => {
+    const f = fixture(2);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await f.replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    await f.replay.forget("s");
+    const identity = otherFile(f);
+    try {
+        // Nothing is left to drop, so the new file's capture is not a replacement.
+        await f.replay.capture(
+            context([message(HEAD_IDS[0], "head"), ...raw]),
+            raw,
+            "replacement-host",
+        );
+        expect(f.logs.filter((line) => line.includes("capture skipped"))).toEqual([]);
+        expect(f.replay.storage.tail("s")).toBeDefined();
+    } finally {
+        identity.mockRestore();
+    }
+});
+
+test("a legacy upgrade does not join a blob payload from another file to its rows", async () => {
+    const f = fixture(4);
+    const hash = "e3".repeat(32);
+    f.rows[1] = {
+        ...f.rows[1]!,
+        data: {
+            text: "message 2",
+            files: [
+                {
+                    mime: "text/plain",
+                    source: { type: "inline" },
+                    name: "notes.txt",
+                    uri: `media:${hash}`,
+                },
+            ],
+        },
+    };
+    const reader = f.reader as unknown as {
+        mediaBlob(hash: string): string | null | undefined;
+        close(): void;
+    };
+    const read: string[] = [];
+    let closes = 0;
+    reader.mediaBlob = (requested) => {
+        read.push(requested);
+        return Buffer.from("hello").toString("base64");
+    };
+    reader.close = () => {
+        closes++;
+    };
+    const { cut } = await oldReceipt(f);
+    const draft = context([message(cut.id, "host checkpoint")]);
+    expect(await f.replay.prepareLegacyUpgrade({ draft, cut, reader: f.reader })).toBe(true);
+    read.length = 0;
+    closes = 0;
+    const identity = otherFile(f);
+    try {
+        expect(() => f.replay.legacyUpgradeInput("s", draft.model)).toThrow(
+            "Host database file changed during upgrade",
+        );
+    } finally {
+        identity.mockRestore();
+    }
+    expect(read).toEqual([]);
+    expect(closes).toBe(1);
+});
+
+test("a protocol-2 cached restore records its file so the next supply keeps the rows", async () => {
+    const f = fixture(3);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    const first = f.make(2);
+    await first.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    f.begin();
+    expect(await first.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
+        true,
+    );
+    const cut = f.finish("head");
+    // A cold owner rebuilds its cache from the host through restore alone.
+    const cold = f.make(2);
+    expect(await cold.restore("s", cut, "p/m", f.reader.hostIdentity())).toBeDefined();
+    expect(cold.storage.rows("s", -1, 10).map((row) => row.id)).toEqual(["u1", "u2", "u3"]);
+    f.begin();
+    expect(await cold.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(true);
+    expect(cold.storage.rows("s", -1, 10).map((row) => row.id)).toEqual(["u1", "u2", "u3"]);
+    expect(f.logs.filter((line) => line.includes("capture skipped"))).toEqual([]);
+});
+
+test("a protocol-2 supply records its file so the next one keeps its tail", async () => {
+    const f = fixture(3);
+    // A cold owner whose only cache write is the supply's own tail.
+    const replay = f.make(2);
+    f.begin();
+    expect(await replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
+        true,
+    );
+    expect(await replay.baseline("s")).toBe("head");
+    f.finish("head");
+    f.begin();
+    expect(await replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
+        true,
+    );
+    expect(await replay.baseline("s")).toBe("head");
+    expect(f.logs.filter((line) => line.includes("capture skipped"))).toEqual([]);
+});
+
+test("a protocol-2 restore for another file rebuilds from the store instead of the cache", async () => {
+    const f = fixture(3);
+    const replay = f.make(2);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    f.begin();
+    expect(await replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
+        true,
+    );
+    const cut = f.finish("head");
+    expect(await replay.restore("s", cut, "p/m", f.reader.hostIdentity())).toBeDefined();
+    const warmReads = f.loads.length;
+    expect(await replay.restore("s", cut, "p/m", f.reader.hostIdentity())).toBeDefined();
+    expect(f.loads.length).toBe(warmReads);
+    const identity = otherFile(f);
+    try {
+        expect(await replay.restore("s", cut, "p/m", "replacement-host")).toBeDefined();
+        expect(f.loads.length).toBeGreaterThan(warmReads);
+    } finally {
+        identity.mockRestore();
+    }
+    expect(f.logs.filter((line) => line.includes("capture skipped"))).toHaveLength(1);
 });

@@ -1216,6 +1216,7 @@ export function registerRpcHandlers(
         getDatabase?: () => Database | null;
         /** Optional read-only diagnosis supplied by the OpenCode 2 adapter. */
         readForkHistoryGap?: (db: Database, sessionId: string) => boolean;
+        readCheckpointInstructions?: (sessionId: string) => StatusDetail["checkpointInstructions"];
     },
 ): void {
     const { directory, config, liveSessionState } = args;
@@ -1369,6 +1370,8 @@ export function registerRpcHandlers(
             compactionEnabled,
         );
         if (showForkHistoryGap(db, sessionId)) detail.forkHistoryGap = true;
+        const checkpointInstructions = args.readCheckpointInstructions?.(sessionId);
+        if (checkpointInstructions?.tokens) detail.checkpointInstructions = checkpointInstructions;
         // Name the tasks this host cannot run. Only the RPC boundary knows which
         // completion transport the host supplies, and a user who never sees the
         // list has no way to tell a task that is unavailable here from one that
@@ -1533,7 +1536,9 @@ export function registerRpcHandlers(
         if (!compactionEnabled) return { ok: true, message: compactionOffRefusal("ctx-flush") };
         const db = readDatabase();
         if (!db) return { ok: false, error: "db unavailable" };
-        const message = executeFlush(db, sessionId, config.signed_thinking_hold === "on");
+        const message = executeFlush(db, sessionId, {
+            deferToTransform: config.signed_thinking_hold === "on",
+        });
         // The user asked for a full refresh, so signal all three one-shot sets:
         // rebuild <session-history>, re-read the system-prompt adjuncts, and force
         // the queued drops to materialize. That makes the next request a priced

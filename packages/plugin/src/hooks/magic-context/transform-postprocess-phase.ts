@@ -1995,6 +1995,7 @@ interface RunPostTransformPhaseArgs {
     structuralSentinelUpgradeFailed?: boolean;
     deferredHistoryWasPendingAtPassStart: boolean;
     compartmentInjectionRebuiltFromDb: boolean;
+    expectedAbsentCompartmentBoundary?: boolean;
     rebuiltHistoryFromInitialPrepare: boolean;
     historyRebuiltThisPass: boolean;
     canConsumeDeferredLate: boolean;
@@ -2029,6 +2030,7 @@ interface RunPostTransformPhaseArgs {
      * emergency drop then skips (the 95% block stays the backstop).
      */
     emergencyCeilingTokens?: number;
+    refusedInputTokens?: number;
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
     /** Save host-order IDs before tag replay or tool pruning can remove the message that marks the prefix-trimming boundary. */
     prefixTrimSourceOrder?: PrefixTrimSourceOrder;
@@ -2550,11 +2552,11 @@ export async function runPostTransformPhase(
     // (primary-only — it also forces m[0] materialization), the emergency tool
     // floor fires at the derived force band for BOTH primary AND subagent: it's the only tool
     // floor subagents have now that routine age-drops are gone. It's still a
-    // cache-busting-pass operation (selection persisted, defer passes replay),
-    // so it only runs when heuristics run (see shouldRunHeuristics) AND usage is
-    // ≥ the force-materialize threshold.
-    // A reading that only a local count put in the force band below 95% is not
-    // force-band pressure (`forceBandConfirmed`; see `pressureBands`).
+    // cache-busting-pass operation (selection persisted, defer passes replay).
+    // It runs with heuristics on confirmed force-band pressure or after a measured
+    // size refusal. Below 95%, a local count alone does not confirm the force band
+    // (see `forceRideWaitsOnLocalCount`).
+    const measuredSizeRefusal = !compactionOff && args.refusedInputTokens !== undefined;
     const bands = pressureBands({
         percentage: args.contextUsage.percentage,
         fromEstimate: args.contextUsageFromEstimate === true,
@@ -2562,6 +2564,7 @@ export async function runPostTransformPhase(
         compactionOff,
         fullFeatureMode: args.fullFeatureMode,
         schedulerDecision: args.schedulerDecision,
+        measuredSizeRefusal,
     });
     const {
         forceMaterialization,
@@ -3373,6 +3376,7 @@ export async function runPostTransformPhase(
             contextUsageFromEstimate: args.contextUsageFromEstimate === true,
             emergencyInputSample: () => getEmergencyInputSample(args.db, args.sessionId),
             forceTriggerPermitted: triggerPermissions.force,
+            measuredSizeRefusal,
             servedShapeRepair: servedShapeRepair.needsRebuild,
             rewritingSignedPrefix,
             foldBustsServedPrefix: foldBustsServedPrefixThisPass,
@@ -4238,6 +4242,9 @@ export async function runPostTransformPhase(
                                       passAlreadyPriced: rewriteAlreadyPriced,
                                       servedBeforePass: servedBeforeRemovals,
                                       sinceReading: tagsNewerThanReading,
+                                      ...(args.refusedInputTokens === undefined
+                                          ? {}
+                                          : { refusedInputTokens: args.refusedInputTokens }),
                                   }
                                 : undefined,
                         routine: routineCleanupApplied,
@@ -5713,7 +5720,10 @@ export async function runPostTransformPhase(
         if (args.pendingCompartmentInjection.compartmentEndMessageId === null) {
             const nextCount = (degradedCacheCountBySession.get(args.sessionId) ?? 0) + 1;
             degradedCacheCountBySession.set(args.sessionId, nextCount);
-            if (nextCount === DEGRADE_CACHE_WARNING_THRESHOLD) {
+            if (
+                nextCount === DEGRADE_CACHE_WARNING_THRESHOLD &&
+                !args.expectedAbsentCompartmentBoundary
+            ) {
                 sessionLog(
                     args.sessionId,
                     `WARNING: compartment injection cache has rebuilt with a degraded null boundary ${nextCount} consecutive times; investigate missing boundary messages`,

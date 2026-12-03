@@ -69,7 +69,7 @@ jobs:
         with:
           components: rustfmt
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - name: Build complete dists
         run: bash scripts/ci/preflight-build-complete-dists.sh
       - name: Check compiled contracts
@@ -141,7 +141,7 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - uses: ./.github/actions/restore-ci-dists
         id: dists
@@ -209,7 +209,7 @@ jobs:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file plugin shard
@@ -237,7 +237,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         with:
           bun-version: latest
-      - run: bun install --frozen-lockfile
+      - run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - uses: ./.github/actions/restore-ci-dists
       - name: Run full corpora and isolated timing checks once per mode
         env:
@@ -258,7 +258,7 @@ jobs:
         with:
           bun-version: latest
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file Pi shard
         env:
@@ -314,7 +314,7 @@ jobs:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # Frontend-only checks (no Rust/Tauri needed). The key gate is the test
       # step, which runs config-parity.test.ts — it fails the build if the
@@ -335,7 +335,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -355,7 +355,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -376,7 +376,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -399,7 +399,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - uses: ./.github/actions/restore-ci-dists
 
@@ -424,7 +424,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # Install opencode the same way the Docker image does — the host
       # suite spawns `opencode serve` from PATH.
@@ -484,7 +484,7 @@ jobs:
       # @earendil-works/pi-coding-agent, which is a workspace dep of
       # packages/pi-plugin. `bun install` brings it in.
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # pi-cross-harness.test.ts spawns BOTH a Pi runner and an OpenCode
       # serve to verify cross-harness memory sharing, so this job needs
@@ -522,7 +522,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
-        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2]
+        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2, 2.4.3]
     env:
       MC_E2E_OPENCODE2_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
@@ -537,7 +537,7 @@ jobs:
       # workspace dev dependency whose postinstall unpacks the platform binary
       # (trustedDependencies at the workspace root lets bun run it).
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # The conversion regression boots both generations and doctor probes the
       # v1 CLI on PATH; the v2 binary comes from the pinned workspace dependency.
@@ -581,7 +581,7 @@ jobs:
         with:
           bun-version: latest
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - name: Install the selected exact host
         run: bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "$MC_E2E_OPENCODE2_VERSION"
       - name: Guard the root completion exception
@@ -605,7 +605,7 @@ jobs:
       # resolves @oh-my-pi/pi-coding-agent (a workspace dev dependency) when
       # MC_E2E_HOST=omp.
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - name: Install opencode
         run: bash scripts/ci/e2e-host-omp-install-opencode.sh
@@ -681,7 +681,7 @@ jobs:
         run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh
       # Backend tests create schema fixtures through the sibling TypeScript packages.
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - name: Test dashboard Rust backend
         run: bash scripts/ci/rust-dashboard-test.sh
 

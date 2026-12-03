@@ -185,6 +185,10 @@ export class NativeFoldCache {
         const kept = this.nativeRows.get(sessionID);
         return ids.every((id) => kept?.has(id));
     }
+    /** Whether a tail or any row is cached for the session, without touching its recency. */
+    holdsState(sessionID: string): boolean {
+        return this.tails.has(sessionID) || (this.nativeRows.get(sessionID)?.size ?? 0) > 0;
+    }
     rows(sessionID: string, after: number, through: number): NativeRowRecord[] {
         if (this.retention.has(sessionID)) this.touch(sessionID);
         return [...(this.nativeRows.get(sessionID)?.values() ?? [])]

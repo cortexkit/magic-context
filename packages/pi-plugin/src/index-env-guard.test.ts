@@ -11,6 +11,7 @@ import { MAGIC_CONTEXT_PI_SUBAGENT_ENV } from "./subagent-runner";
 
 const originalEnv = {
 	MAGIC_CONTEXT_PI_SUBAGENT: process.env.MAGIC_CONTEXT_PI_SUBAGENT,
+	MAGIC_CONTEXT_TEST_DATA_DIR: process.env.MAGIC_CONTEXT_TEST_DATA_DIR,
 	XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
 	XDG_DATA_HOME: process.env.XDG_DATA_HOME,
 };
@@ -28,7 +29,9 @@ function isolateXdgEnv() {
 	const root = createTestTempDir("magic-context-pi-index-test-").dir;
 	tempRoots.push(root);
 	process.env.XDG_CONFIG_HOME = join(root, "config");
-	process.env.XDG_DATA_HOME = join(root, "data");
+	// An unrelated Pi/OMP process must not block migration of this test store.
+	process.env.MAGIC_CONTEXT_TEST_DATA_DIR = join(root, "data");
+	delete process.env.XDG_DATA_HOME;
 }
 
 function createCountingPi() {

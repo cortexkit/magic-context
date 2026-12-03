@@ -63,6 +63,7 @@ import { buildStatusDetail } from "../../plugin/rpc-handlers";
 import type { PluginContext } from "../../plugin/types";
 import type { ConfigParseFailure } from "../../shared/config-diagnostics";
 import { getErrorMessage } from "../../shared/error-message";
+import { recordHostSqliteRuntime } from "../../shared/host-sqlite-runtime";
 import { log } from "../../shared/logger";
 import { resolveHistorianModel } from "../../shared/model-resolution";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
@@ -1235,6 +1236,7 @@ export async function createMagicContextHookAsync(
         connectionFile: deps.config.subc?.connection_file,
     });
     forgetSessionIdentityDecision(launchKey);
+    if (database && isDatabasePersisted(database)) recordHostSqliteRuntime(database, "opencode");
     return createMagicContextHook({
         ...deps,
         launchIdentityDecision,

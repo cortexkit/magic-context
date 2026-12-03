@@ -13,8 +13,8 @@ export const TOKEN_BUDGET_FINALIZE_MESSAGE =
 export const TOKEN_BUDGET_TOOL_REFUSAL =
     "Out of token budget: no more tool calls. Output your result now.";
 
-/** Count only provider-reported prompt tokens. Output and reasoning do not replay
- * the accumulated context and must not be added to this cost guard. */
+/** Count prompt tokens only, estimated locally if usage is unavailable.
+ * Output and reasoning are not charges for the current request. */
 export interface DreamTokenBudgetState {
     readonly budget: number;
     readonly spent: number;

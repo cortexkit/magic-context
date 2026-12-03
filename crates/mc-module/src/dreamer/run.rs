@@ -589,7 +589,8 @@ async fn run_inner<C: RunnerClient + Router>(
                 Err(error) => {
                     report(Outcome::Failed, &reports).await;
                     return Err(TaskError::Failed {
-                        request_specific: request_refusal(&error),
+                        request_specific: lab.observed.send.lab_refusal().is_some()
+                            || request_refusal(&error),
                         error: error.to_string(),
                         usage: used,
                         unusable_reply,
@@ -745,6 +746,8 @@ async fn run_inner<C: RunnerClient + Router>(
                     error @ (SummaryError::Failed(_)
                     | SummaryError::RetryableSend { .. }
                     | SummaryError::PaidThenWait { .. }
+                    | SummaryError::StoppedBeforeSend
+                    | SummaryError::SessionStopped(_)
                     | SummaryError::RunFailed(_)),
                 ) => {
                     let suffix = format!(" (child {})", child.session.session);

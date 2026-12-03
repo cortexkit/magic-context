@@ -1,10 +1,67 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { sameProjectDirectory } from "../shared/project-directory-key";
-import type { HiddenChildHost, HiddenChildSetupBudget } from "./hidden-child-record";
+import {
+    errorText,
+    type HiddenChildHost,
+    type HiddenChildSetupBudget,
+} from "./hidden-child-record";
 
 const HOLDER_PREFIX = "ses_mc_bg_";
 const HOLDER_CANDIDATES = 3;
+const HOLDER_ARCHIVE_TIMEOUT_MS = 250;
+const archivingHolders = new Set<string>();
+let loggedArchiveFailure = false;
+
+type HolderArchive = {
+    update: NonNullable<HiddenChildHost["archiveHolder"]>;
+    log: (message: string) => void;
+};
+
+export function supportsHolderArchive(version: string | undefined): boolean {
+    // Older stable 2.x hosts silently ignore `archived`. An unrecognized or
+    // development build may have the fix, so let it try the call.
+    const release = version?.match(/^2\.(\d+)\.(\d+)$/);
+    return (
+        !release || Number(release[1]) > 4 || (Number(release[1]) === 4 && Number(release[2]) >= 3)
+    );
+}
+
+function archiveBackgroundHolder(id: string, archive: HolderArchive): void {
+    if (archivingHolders.has(id)) return;
+    archivingHolders.add(id);
+    // The row is cosmetic; the child must be able to start even if the host
+    // stalls on the update. Bound the attempt separately from child setup.
+    void (async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            await Promise.race([
+                Promise.resolve().then(() => archive.update({ sessionID: id, archived: true })),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(
+                        () =>
+                            reject(
+                                new Error(
+                                    `session.update timed out after ${HOLDER_ARCHIVE_TIMEOUT_MS}ms`,
+                                ),
+                            ),
+                        HOLDER_ARCHIVE_TIMEOUT_MS,
+                    );
+                }),
+            ]);
+        } catch (error) {
+            if (!loggedArchiveFailure) {
+                loggedArchiveFailure = true;
+                archive.log(
+                    `[magic-context] could not archive background holder ${id}: ${errorText(error)}`,
+                );
+            }
+        } finally {
+            clearTimeout(timer);
+            archivingHolders.delete(id);
+        }
+    })();
+}
 
 export function isHiddenRunHolder(id: string): boolean {
     return id.startsWith(HOLDER_PREFIX);
@@ -29,6 +86,7 @@ export async function hiddenRunPlacement(
     createHolder: NonNullable<HiddenChildHost["createHolder"]>,
     directory: string,
     budget?: HiddenChildSetupBudget,
+    archive?: HolderArchive,
 ): Promise<{ id: string; parentID: string }> {
     const work: HiddenChildSetupBudget["work"] = budget?.work ?? ((start) => start());
     budget?.setStage("checking the holder directory");
@@ -59,6 +117,7 @@ export async function hiddenRunPlacement(
             holder.metadata?.magic_context === "background-holder" &&
             matchesHiddenRunLocation(directory, holder.location?.directory)
         ) {
+            if (archive && holder.time?.archived == null) archiveBackgroundHolder(id, archive);
             return { id: `ses_aut_${randomUUID()}`, parentID: id };
         }
         displaced.push(id);

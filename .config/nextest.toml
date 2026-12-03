@@ -4,3 +4,70 @@ retries = 0
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[profile.ci-windows]
+inherits = "ci"
+status-level = "pass"
+failure-output = "immediate-final"
+success-output = "immediate"
+# Announce long-running tests every minute and stop them after ten minutes.
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[test-groups.windows-durable]
+max-threads = 1
+
+[[profile.ci-windows.overrides]]
+# Restart at each durable activation write boundary.
+filter = 'test(=module::agent_data_receiver_tests::crash_tests::a_crash_at_any_write_of_activate_is_finished_at_the_restart)'
+slow-timeout = { period = "60s", terminate-after = 25 }
+test-group = "windows-durable"
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Restart at each durable restore write boundary for a different lineage.
+filter = 'test(=module::agent_data_receiver_tests::archive_review::interleavings::r2_crash_at_every_write_of_an_other_lineage_activate)'
+slow-timeout = { period = "60s", terminate-after = 25 }
+test-group = "windows-durable"
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Compare generated requests with and without every omitted case.
+filter = 'test(=session::lifecycle_tests::omitted_twin_cases::omitted_generated_request_twins)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Restart the importer at each transaction boundary and verify recovery.
+filter = 'test(=move_in::tests::crash_resume_at_every_transaction_boundary)'
+slow-timeout = { period = "60s", terminate-after = 24 }
+test-group = "windows-durable"
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Compare indexed boundary and scan decisions against the unindexed evaluator.
+filter = 'test(=summary::due::tests::indexed_boundaries_and_scans_match_the_unindexed_evaluator)'
+slow-timeout = { period = "60s", terminate-after = 13 }
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Repeat legacy-project and join reads across every batch size.
+filter = 'test(=legacy_projects::pool_tests::all_batch_sizes_preserve_the_same_legacy_and_join_results)'
+slow-timeout = { period = "60s", terminate-after = 19 }
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Drive persistent replicas through randomized sequences and compare convergence.
+filter = 'test(=replica::fuzz_tests::a_few_random_runs_with_every_kind_of_step_converge)'
+test-group = "windows-durable"
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Serialize prepare and activation retries that repeatedly flush writes.
+filter = 'test(=module::agent_data_receiver_tests::crash_tests::a_crash_at_any_write_of_prepare_is_finished_by_its_repeat) | test(=module::agent_data_receiver_tests::crash_tests::a_crash_at_any_write_of_a_refused_prepare_is_undone_by_its_repeat)'
+test-group = "windows-durable"
+
+[[profile.ci-windows.overrides]]
+# These sweeps replay durable operations at each write point. Keep the
+# default timeout but don't run the sweeps against one another.
+filter = 'test(=module::agent_data_receiver_tests::archive_review::interleavings::r2_g3_interleave_at_every_point) | test(=module::agent_data_receiver_tests::archive_review::r3_review::r3_crash_at_every_write_of_a_plain_move_back_after_a_join) | test(=module::agent_data_receiver_tests::archive_review::audit_q2_crash_at_every_write_of_restore_activate_and_abort_rules)'
+test-group = "windows-durable"

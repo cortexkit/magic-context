@@ -20,6 +20,15 @@ beforeAll(async () => {
 			"pi-context-refusal.ts",
 		].map((file) => readFile(new URL(file, import.meta.url), "utf8")),
 	);
+	// The actual tracker participates in the lifetime of a context pass.
+	sources.unshift(
+		...(await Promise.all(
+			[
+				"../../plugin/src/shared/bounded-session-map.ts",
+				"../../plugin/src/hooks/magic-context/provider-refusal-count.ts",
+			].map((file) => readFile(new URL(file, import.meta.url), "utf8")),
+		)),
+	);
 	// Exercise the real reference-only evidence and session-cache factories in
 	// a private scope, without colliding with the other concatenated modules.
 	const foreignSource = (
@@ -123,6 +132,7 @@ interface Checkpoint {
 	retained_historical_events: number;
 	retained_budgets: number;
 	retained_snapshots: number;
+	retained_historical_frozen_requests: number;
 }
 
 interface LivenessResult {
@@ -133,7 +143,7 @@ interface LivenessResult {
 
 async function run(
 	runtime: "Node" | "Bun",
-	mode: "native" | "omp" | "side" | "retained-guards",
+	mode: "native" | "omp" | "side" | "retained-guards" | "frozen-requests",
 ): Promise<LivenessResult> {
 	const runner = new URL(
 		"__tests__/issue-681-liveness-runner.mjs",
@@ -190,3 +200,9 @@ for (const runtime of ["Node", "Bun"] as const) {
 			expect(point.retained_snapshots).toBe(0);
 	});
 }
+
+test("Pi releases superseded frozen refusal requests", async () => {
+	const result = await run("Node", "frozen-requests");
+	for (const point of result.checkpoints)
+		expect(point.retained_historical_frozen_requests).toBe(0);
+});

@@ -1,5 +1,5 @@
-//! The in-memory gate: which sessions a move holds, rebuilt from the journal
-//! after every change and at startup.
+//! The in-memory gate: which sessions a move holds, from the agent-data
+//! journal and the same-computer move fences.
 //!
 //! Every surface that serves a session asks [`Gate::check`] first: Setup,
 //! notices, rides, tool calls, `pre_user`, app reads and context reads, and
@@ -17,12 +17,24 @@ use cortexkit_role_compaction::wire::Refusal;
 use serde_json::{json, Value};
 
 use super::journal::{self, Contents, MovingState};
+use crate::move_in::{fence_key, FENCE_PREFIX};
+
+// The shared schema's primary key already supplies this index. Do not let
+// SQLite choose to scan unrelated metadata instead of seeking the range.
+const LOCAL_FENCE_RANGE: &str = "SELECT key, value FROM schema_migrations_meta
+    INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key>=?1 AND key<?2";
+
+fn end_of_fence_range() -> String {
+    // ';' immediately follows ':' under SQLite's binary collation. The
+    // explicit bounds let SQLite seek the index even with bound parameters.
+    format!("{};", FENCE_PREFIX.trim_end_matches(':'))
+}
 
 /// The refusal for a session a move holds on this machine: frozen at the
 /// source, staged or being installed at the receiver. Every session also
 /// gets it while the journal cannot be read.
 pub const SESSION_MOVING: &str = "session_moving";
-/// The refusal for a session released to another machine or an archive.
+/// The refusal for a session moved away or archived.
 pub const SESSION_MOVED: &str = "session_moved";
 
 /// Why a session is not served.
@@ -30,14 +42,15 @@ pub const SESSION_MOVED: &str = "session_moved";
 pub struct Gated {
     /// [`SESSION_MOVING`] or [`SESSION_MOVED`].
     pub code: &'static str,
-    /// The cut that holds the session; `None` only when the journal is
-    /// unreadable, so no cut is known.
+    /// The journal's identifier for an agent-data move, if known. Local
+    /// moves are not recorded in that journal.
     pub cut: Option<String>,
     pub message: String,
     /// `{"cut": ...}` for a moving session. For a moved one, `{"holder":
     /// ...}` naming the receiving computer's box id when the release named
     /// one, and `{}` when it named none. `{"archive": ...}` for an archived
-    /// session. Nothing for an unreadable journal.
+    /// session. `{"moved_to": ...}` for a local move with a known destination.
+    /// Nothing for an unreadable journal.
     pub detail: Option<Value>,
 }
 
@@ -76,6 +89,65 @@ enum Kind {
     Archived(ArchiveId),
 }
 
+/// An outgoing fence is a hold for all runners. An incoming fence ends a
+/// chain and does not hold the destination, even if it changed runners.
+#[derive(Debug)]
+enum LocalMove {
+    Away { next: String, warned: AtomicBool },
+    In(SessionRef),
+}
+
+fn chat_name(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix(FENCE_PREFIX)?.split_once(':')
+}
+
+fn destination(record: &Value) -> Option<SessionRef> {
+    if record["state"] != "moved" {
+        return None;
+    }
+    Some(SessionRef::new(
+        record["runner"].as_str()?,
+        record["harness"].as_str()?,
+        record["session"].as_str()?,
+    ))
+}
+
+pub(crate) struct SetupMoves(Vec<(SessionRef, Value)>);
+
+impl SetupMoves {
+    /// An ordinary or incoming Setup reads exactly one key. An outgoing
+    /// Setup follows the chain in the same SQLite snapshot, so a second
+    /// move cannot land halfway through the lookup.
+    pub(crate) fn read(conn: &mut rusqlite::Connection, at: &SessionRef) -> Result<Self, String> {
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        Self::lookup(at, |key| crate::move_batches::record(&tx, key))
+    }
+
+    fn lookup(
+        at: &SessionRef,
+        mut read: impl FnMut(&str) -> Result<Option<Value>, String>,
+    ) -> Result<Self, String> {
+        let mut records = Vec::new();
+        let mut at = at.clone();
+        for _ in 0..=16 {
+            let record = match read(&fence_key(&at.harness, &at.session)) {
+                Ok(Some(record)) => record,
+                Ok(None) => break,
+                Err(error) if records.is_empty() => return Err(error),
+                // A failed later read must not undo the outgoing hold we
+                // already found. Its chain is broken at the unreadable row.
+                Err(_) => break,
+            };
+            let next = destination(&record)
+                .filter(|to| at.harness != to.harness || at.session != to.session);
+            records.push((at, record));
+            let Some(next) = next else { break };
+            at = next;
+        }
+        Ok(Self(records))
+    }
+}
+
 #[derive(Debug, Default)]
 struct Index {
     /// Set when the journal could not be read: every session is refused,
@@ -83,12 +155,77 @@ struct Index {
     unreadable: Option<String>,
     /// By session id; a session id is shared by few (runner, harness) pairs.
     holds: HashMap<String, Vec<Hold>>,
+    /// Keyed exactly as in context.db. Only outgoing records count as holds.
+    local: HashMap<String, LocalMove>,
+}
+
+impl Index {
+    /// An outgoing record is final: move-in will not reuse either old name.
+    /// Keep a learned outgoing record if an overlapping Setup saw an older
+    /// incoming one. Return true only when this name first becomes held.
+    fn learn(&mut self, key: String, to: SessionRef) -> bool {
+        if matches!(self.local.get(&key), Some(LocalMove::Away { .. })) {
+            return false;
+        }
+        let next = fence_key(&to.harness, &to.session);
+        let away = key != next;
+        self.local.insert(
+            key,
+            if away {
+                LocalMove::Away {
+                    next,
+                    warned: AtomicBool::new(false),
+                }
+            } else {
+                LocalMove::In(to)
+            },
+        );
+        away
+    }
+
+    fn local_refusal(&self, harness: &str, session: &str) -> Result<(), Gated> {
+        let key = fence_key(harness, session);
+        let Some(LocalMove::Away { next, warned }) = self.local.get(&key) else {
+            return Ok(());
+        };
+        let mut next = next;
+        for _ in 0..16 {
+            match self.local.get(next) {
+                Some(LocalMove::In(to)) => {
+                    return Err(Gated {
+                        code: SESSION_MOVED,
+                        cut: None,
+                        message: format!(
+                            "Chat {harness}/{session} moved to {}/{} on this computer.",
+                            to.harness, to.session
+                        ),
+                        detail: Some(json!({"moved_to": to})),
+                    });
+                }
+                Some(LocalMove::Away { next: later, .. }) => next = later,
+                None => break,
+            }
+        }
+        if !warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                %harness,
+                %session,
+                "ck-mc: session: local move chain is broken or exceeds 16 hops; its destination is unknown"
+            );
+        }
+        Err(Gated {
+            code: SESSION_MOVED,
+            cut: None,
+            message: format!("Chat {harness}/{session} moved away on this computer."),
+            detail: Some(json!({})),
+        })
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Gate {
-    /// False while the journal was read and names no held session, so a
-    /// check is this one load and nothing else.
+    /// False while the journal is readable and neither it nor local moves
+    /// hold a session, so a check is this one load and nothing else.
     any: AtomicBool,
     index: RwLock<Index>,
 }
@@ -98,14 +235,21 @@ impl Gate {
     /// served. Runner surfaces (Setup, notices, rides, tool calls, hooks)
     /// name the full key.
     pub fn check(&self, key: &SessionRef) -> Result<(), Gated> {
-        self.check_with(&key.harness, &key.session, Some(&key.runner))
+        self.check_with(&key.harness, &key.session, Some(&key.runner), true)
+    }
+
+    /// Setup checks the journal before discovering local moves. A known
+    /// local hold must not prevent Setup from catching a newer move in its
+    /// chain; the full gate is checked after the keyed read.
+    pub(crate) fn check_journal(&self, key: &SessionRef) -> Result<(), Gated> {
+        self.check_with(&key.harness, &key.session, Some(&key.runner), false)
     }
 
     /// The same, for a read that names no runner or reads rows every runner
     /// shares: `context.db` keys a session's rows by harness and session id
     /// alone, so any entry with that harness and session id refuses it.
     pub fn check_any_runner(&self, harness: &str, session: &str) -> Result<(), Gated> {
-        self.check_with(harness, session, None)
+        self.check_with(harness, session, None, true)
     }
 
     /// The harness and session id of every session a move holds, for a
@@ -130,11 +274,23 @@ impl Gate {
                         .iter()
                         .map(move |hold| (hold.harness.clone(), session.clone()))
                 })
+                .chain(index.local.iter().filter_map(|(key, entry)| match entry {
+                    LocalMove::Away { .. } => {
+                        chat_name(key).map(|(harness, session)| (harness.into(), session.into()))
+                    }
+                    LocalMove::In(_) => None,
+                }))
                 .collect(),
         )
     }
 
-    fn check_with(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
+    fn check_with(
+        &self,
+        harness: &str,
+        session: &str,
+        runner: Option<&str>,
+        local: bool,
+    ) -> Result<(), Gated> {
         if !self.any.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -154,7 +310,11 @@ impl Gate {
                 hold.harness == harness && runner.is_none_or(|runner| hold.runner == runner)
             })
         }) else {
-            return Ok(());
+            return if local {
+                index.local_refusal(harness, session)
+            } else {
+                Ok(())
+            };
         };
         Err(match &hold.kind {
             Kind::Moving(state) => Gated {
@@ -195,6 +355,63 @@ impl Gate {
         })
     }
 
+    /// Read the move-fence key range once at startup. Incoming records are
+    /// needed to distinguish a chain's real destination from a missing row.
+    pub(crate) fn load_local_moves(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let mut query = conn.prepare(LOCAL_FENCE_RANGE)?;
+        let end = end_of_fence_range();
+        let mut rows = query.query([FENCE_PREFIX, &end])?;
+        let mut index = self.index.write().expect("agent-data gate");
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let Ok(text) = row.get::<_, String>(1) else {
+                continue;
+            };
+            if let Some(to) = serde_json::from_str(&text)
+                .ok()
+                .as_ref()
+                .and_then(destination)
+            {
+                if chat_name(&key).is_some() && index.learn(key, to) {
+                    self.any.store(true, Ordering::Release);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Learn the record read for Setup. A runner move writes its destination
+    /// under both names at once, so an incoming record can teach us its
+    /// source without another database read. Return the newly held name.
+    pub(crate) fn learn_setup_moves(&self, moves: SetupMoves) -> Vec<SessionRef> {
+        if moves.0.is_empty() {
+            return Vec::new();
+        }
+        let mut index = self.index.write().expect("agent-data gate");
+        let mut held = Vec::new();
+        for (at, record) in moves.0 {
+            let Some(to) = destination(&record) else {
+                continue;
+            };
+            if index.learn(fence_key(&at.harness, &at.session), to.clone()) {
+                held.push(at);
+            } else if at.harness == to.harness && at.session == to.session {
+                if let (Some(harness), Some(session)) = (
+                    record["source_harness"].as_str(),
+                    record["source_session"].as_str(),
+                ) {
+                    if index.learn(fence_key(harness, session), to) {
+                        held.push(SessionRef::new(&at.runner, harness, session));
+                    }
+                }
+            }
+        }
+        if !held.is_empty() {
+            self.any.store(true, Ordering::Release);
+        }
+        held
+    }
+
     /// Rebuild from the journal's contents. Called under the journal lock,
     /// after the change it reflects is durable.
     pub(super) fn rebuild(&self, contents: &Contents) {
@@ -224,20 +441,26 @@ impl Gate {
                 });
             }
         }
-        let any = !holds.is_empty();
-        *self.index.write().expect("agent-data gate") = Index {
-            unreadable: None,
-            holds,
-        };
+        let mut index = self.index.write().expect("agent-data gate");
+        index.unreadable = None;
+        index.holds = holds;
+        let any = !index.holds.is_empty()
+            || index
+                .local
+                .values()
+                .any(|entry| matches!(entry, LocalMove::Away { .. }));
         self.any.store(any, Ordering::Release);
     }
 
     /// Refuse every session: the journal could not be read.
     pub(super) fn refuse_all(&self, reason: String) {
-        *self.index.write().expect("agent-data gate") = Index {
-            unreadable: Some(reason),
-            holds: HashMap::new(),
-        };
+        let mut index = self.index.write().expect("agent-data gate");
+        index.unreadable = Some(reason);
+        index.holds.clear();
         self.any.store(true, Ordering::Release);
     }
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;

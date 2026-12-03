@@ -980,6 +980,9 @@ fn untouched() -> FactLedger {
     vec![("retryable".into(), 0, None), ("retryable".into(), 0, None)]
 }
 
+#[path = "turn_two_stop_tests.rs"]
+mod stop_tests;
+
 #[tokio::test]
 async fn each_paid_summary_request_has_one_distinct_usage_id() {
     use crate::summary::run::{
@@ -1501,7 +1504,7 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
         };
         assert!(matches!(
             resolver.check("decision", &check).await.unwrap(),
-            Err(Stopped::AccountWait(_))
+            Err(Stopped::AccountWait(_, false))
         ));
         let checks: i64 = db.with_connection(|conn| {
             conn.query_row("SELECT COUNT(*) FROM memory_check_attempts", [], |row| {
@@ -1574,8 +1577,10 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
             input: "Releases need two reviewers.".into(),
         };
         match resolver.check("decision", &check).await.unwrap() {
-            Err(Stopped::AccountWait(wait)) => assert_eq!(wait.send, SendKind::FactCheck),
-            Err(Stopped::Unknown) => panic!("an unknown outcome"),
+            Err(Stopped::AccountWait(wait, false)) => assert_eq!(wait.send, SendKind::FactCheck),
+            Err(Stopped::AccountWait(_, true)) => panic!("the check was not stopped"),
+            Err(Stopped::Unknown { .. }) => panic!("an unknown outcome"),
+            Err(Stopped::Session) => panic!("this check was not stopped"),
             Ok(verdict) => panic!("judged as {verdict:?}"),
         }
         let checks: i64 = db.with_connection(|conn| {

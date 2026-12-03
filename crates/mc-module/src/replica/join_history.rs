@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::join_status::{management_read, IdChange, Kind};
+use super::join_status::{management_read, Entry, IdChange};
 use crate::{context_db::ContextDb, legacy_projects::joins, transport::SharedConsumer};
 
 const OP: &str = "hub.join_history";
@@ -46,23 +46,38 @@ impl FinishedJoin {
 }
 
 fn strict_changes<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<IdChange>, D::Error> {
-    // The status read keeps its looser contract. A history may direct writes
-    // to the store, so its entries cannot silently ignore new fields.
+    // History can direct writes, so unlike status it cannot ignore new
+    // fields. Give the same entry type a strict Serde definition here.
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Change {
-        kind: Kind,
-        old_id: String,
-        new_id: String,
+    #[serde(
+        remote = "Entry",
+        tag = "kind",
+        rename_all = "snake_case",
+        deny_unknown_fields
+    )]
+    enum StrictEntry {
+        Project {
+            old_id: String,
+            new_id: String,
+        },
+        Agent {
+            old_id: String,
+            new_id: String,
+        },
+        AgentName {
+            agent_id: String,
+            old_name: String,
+            new_name: String,
+        },
     }
-    Ok(Vec::<Change>::deserialize(input)?
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Change(#[serde(with = "StrictEntry")] Entry);
+
+    Vec::<Change>::deserialize(input)?
         .into_iter()
-        .map(|change| IdChange {
-            kind: change.kind,
-            old_id: change.old_id,
-            new_id: change.new_id,
-        })
-        .collect())
+        .filter_map(|Change(entry)| entry.into_id_change().transpose())
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -80,7 +95,7 @@ struct History {
     joins: Vec<FinishedJoin>,
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Option<Vec<FinishedJoin>> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<Vec<FinishedJoin>> {
     let joins = serde_json::from_slice::<Reply>(bytes).ok()?.result.joins;
     let mut previous = 0;
     for join in &joins {

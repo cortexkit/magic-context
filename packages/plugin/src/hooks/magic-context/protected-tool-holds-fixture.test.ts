@@ -64,7 +64,7 @@ export async function checkProtectedToolHold(
                   } as never);
             if (spec.agent_self_stamp) {
                 expect(text).toBe(
-                    "1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
+                    "Nothing stamped: ctx_reduce calls are cleaned up automatically.",
                 );
                 expect(getPendingOps(db, sessionId)).toHaveLength(0);
                 expect(

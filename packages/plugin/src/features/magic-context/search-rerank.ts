@@ -2,6 +2,7 @@ import { SubcClient } from "@cortexkit/subc-client";
 import type { RerankConfig } from "../../config/schema/magic-context";
 import { getDefaultSubcConnectionFile } from "../../hooks/magic-context/module-transport";
 import { log } from "../../shared/logger";
+import { matchedSearchSnippet } from "../../shared/search-text";
 import type { Database } from "../../shared/sqlite";
 import { buildCanonicalChunkTextFromFts } from "./compartment-chunk-embedding";
 import type { SynapseClientLike } from "./memory/embedding-synapse";
@@ -119,9 +120,21 @@ export function truncateUtf8(text: string, bytes: number): string {
     while (end > 0 && end < buffer.length && (buffer[end] & 0xc0) === 0x80) end--;
     return buffer.subarray(0, end).toString("utf8");
 }
-export function candidateText(location: string, title: string, body: string): string {
+export function candidateText(
+    location: string,
+    title: string,
+    body: string,
+    historyQuery?: string,
+): string {
     const header = `${truncateUtf8(location.replaceAll("\n", " "), 200)}\n${truncateUtf8(title.replaceAll("\n", " "), 120)}\n`;
-    return header + truncateUtf8(body, DOCUMENT_BYTES - Buffer.byteLength(header));
+    const bodyBytes = DOCUMENT_BYTES - Buffer.byteLength(header);
+    // Keep complete bodies and semantic-only hits unchanged. A long history
+    // prefix can hide the very passage that made the candidate relevant.
+    const passage =
+        historyQuery && Buffer.byteLength(body) > bodyBytes
+            ? matchedSearchSnippet(body, historyQuery, bodyBytes) || body
+            : body;
+    return header + truncateUtf8(passage, bodyBytes);
 }
 
 export interface PinnedReranker {
@@ -459,6 +472,7 @@ export function candidateTexts(
     sessionId: string,
     projectPath: string,
     pool: UnifiedSearchResult[],
+    query?: string,
 ): string[] {
     return pool.map((hit) => {
         const id = searchResultKey(hit).split(":").slice(1).join(":");
@@ -532,7 +546,9 @@ export function candidateTexts(
                 break;
             }
         }
-        return candidateText(location, title, body);
+        const historyQuery =
+            hit.source === "message" || hit.source === "compartment" ? query : undefined;
+        return candidateText(location, title, body, historyQuery);
     });
 }
 

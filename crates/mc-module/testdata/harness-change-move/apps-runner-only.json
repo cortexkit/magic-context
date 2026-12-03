@@ -1,0 +1,658 @@
+{
+  "after_destination_setup": {
+    "destination": {
+      "context.head": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "context.states": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    },
+    "memories.get": {
+      "as_of_ms": 0,
+      "memory": {
+        "category": "swe:project-rules",
+        "content": "Sample memory",
+        "created_at": 1,
+        "first_seen_at": 1,
+        "history": [
+          {
+            "after": "Sample memory",
+            "at": 1,
+            "before": "Old sample memory",
+            "reason": "revised"
+          }
+        ],
+        "id": 1,
+        "last_seen_at": 1,
+        "level": "project",
+        "merged_from": [],
+        "owner": "git:synthetic-move",
+        "retrieval_count": 0,
+        "revision": 1,
+        "seen_count": 1,
+        "sensitive": false,
+        "shareable": false,
+        "source": {
+          "session": "app-source",
+          "type": "historian"
+        },
+        "status": "active",
+        "updated_at": 1
+      },
+      "op": "memories.get",
+      "schema": 1
+    },
+    "sessions.page": {
+      "as_of_ms": 0,
+      "op": "sessions.page",
+      "schema": 1,
+      "sessions": [
+        {
+          "last_activity_at": 1002000,
+          "preset": "head",
+          "session": {
+            "harness": "mock",
+            "runner": "mock-runner",
+            "session": "app-source"
+          }
+        },
+        {
+          "last_activity_at": 1000000,
+          "preset": "head",
+          "session": {
+            "harness": "mock",
+            "runner": "other-mock-runner",
+            "session": "app-source"
+          }
+        }
+      ]
+    },
+    "source": {
+      "context.head": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "context.states": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    }
+  },
+  "after_restart": {
+    "destination": {
+      "context.head": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "context.states": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    },
+    "memories.get": {
+      "as_of_ms": 0,
+      "memory": {
+        "category": "swe:project-rules",
+        "content": "Sample memory",
+        "created_at": 1,
+        "first_seen_at": 1,
+        "history": [
+          {
+            "after": "Sample memory",
+            "at": 1,
+            "before": "Old sample memory",
+            "reason": "revised"
+          }
+        ],
+        "id": 1,
+        "last_seen_at": 1,
+        "level": "project",
+        "merged_from": [],
+        "owner": "git:synthetic-move",
+        "retrieval_count": 0,
+        "revision": 1,
+        "seen_count": 1,
+        "sensitive": false,
+        "shareable": false,
+        "source": {
+          "session": "app-source",
+          "type": "historian"
+        },
+        "status": "active",
+        "updated_at": 1
+      },
+      "op": "memories.get",
+      "schema": 1
+    },
+    "sessions.page": {
+      "as_of_ms": 0,
+      "op": "sessions.page",
+      "schema": 1,
+      "sessions": [
+        {
+          "last_activity_at": 1002000,
+          "preset": "head",
+          "session": {
+            "harness": "mock",
+            "runner": "mock-runner",
+            "session": "app-source"
+          }
+        },
+        {
+          "last_activity_at": 1000000,
+          "preset": "head",
+          "session": {
+            "harness": "mock",
+            "runner": "other-mock-runner",
+            "session": "app-source"
+          }
+        }
+      ]
+    },
+    "source": {
+      "context.head": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "context.states": {
+        "code": "session_ambiguous",
+        "message": "More than one conversation matches the session."
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    }
+  },
+  "before": {
+    "destination": {
+      "context.head": {
+        "code": "session_runner_mismatch",
+        "detail": {
+          "runner": "mock-runner"
+        },
+        "message": "The session belongs to another runner."
+      },
+      "context.states": {
+        "code": "session_runner_mismatch",
+        "detail": {
+          "runner": "mock-runner"
+        },
+        "message": "The session belongs to another runner."
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    },
+    "memories.get": {
+      "as_of_ms": 0,
+      "memory": {
+        "category": "swe:project-rules",
+        "content": "Sample memory",
+        "created_at": 1,
+        "first_seen_at": 1,
+        "history": [
+          {
+            "after": "Sample memory",
+            "at": 1,
+            "before": "Old sample memory",
+            "reason": "revised"
+          }
+        ],
+        "id": 1,
+        "last_seen_at": 1,
+        "level": "project",
+        "merged_from": [],
+        "owner": "git:synthetic-move",
+        "retrieval_count": 0,
+        "revision": 1,
+        "seen_count": 1,
+        "sensitive": false,
+        "shareable": false,
+        "source": {
+          "session": "app-source",
+          "type": "historian"
+        },
+        "status": "active",
+        "updated_at": 1
+      },
+      "op": "memories.get",
+      "schema": 1
+    },
+    "sessions.page": {
+      "as_of_ms": 0,
+      "op": "sessions.page",
+      "schema": 1,
+      "sessions": [
+        {
+          "last_activity_at": 1002000,
+          "preset": "head",
+          "session": {
+            "harness": "mock",
+            "runner": "mock-runner",
+            "session": "app-source"
+          }
+        }
+      ]
+    },
+    "source": {
+      "context.head": {
+        "as_of": {
+          "applied": true,
+          "at_ms": 1002000,
+          "step_ref": "msg00004",
+          "view": 1
+        },
+        "managed": true,
+        "messages": [
+          {
+            "bytes": 35,
+            "sections": [
+              {
+                "bytes": 35,
+                "index": 0,
+                "items": [],
+                "kind": "history",
+                "tokens": 9
+              }
+            ],
+            "slot": "baseline",
+            "tokens": 9
+          },
+          {
+            "bytes": 90,
+            "empty": true,
+            "placeholder": "<session-history-since>(no new content since last materialization)</session-history-since>",
+            "sections": [],
+            "slot": "delta",
+            "tokens": 21
+          }
+        ]
+      },
+      "context.states": {
+        "as_of_ms": 0,
+        "compartments": [],
+        "messages": [
+          {
+            "compartment_id": null,
+            "dropped_parts": [],
+            "items": [
+              {
+                "kind": "text",
+                "origin": {
+                  "kind": "person"
+                },
+                "part_ref": {
+                  "part_key": "msg00001:p0"
+                },
+                "source": "counted",
+                "state": "live",
+                "tokens": 4
+              }
+            ],
+            "message_id": "msg00001",
+            "outside_reason": null,
+            "parts": {
+              "dropped": 0,
+              "stamped": 0,
+              "tagged": 1
+            },
+            "split": null,
+            "stamped_parts": [],
+            "state": "raw"
+          },
+          {
+            "compartment_id": null,
+            "dropped_parts": [],
+            "items": [
+              {
+                "kind": "text",
+                "part_ref": {
+                  "part_key": "msg00004:p0"
+                },
+                "source": "counted",
+                "state": "live",
+                "tokens": 2
+              }
+            ],
+            "message_id": "msg00004",
+            "outside_reason": null,
+            "parts": {
+              "dropped": 0,
+              "stamped": 0,
+              "tagged": 1
+            },
+            "split": null,
+            "stamped_parts": [],
+            "state": "raw"
+          }
+        ],
+        "moved_from_standalone": false,
+        "op": "context.states",
+        "schema": 1,
+        "state": "ready",
+        "version": "mca1:0863c8db91033f803efe74682fe6a39cf9c78942c33fae01aad21fc4f9186b7d"
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    }
+  },
+  "offline": {
+    "destination": {
+      "context.head": {
+        "code": "session_runner_mismatch",
+        "detail": {
+          "runner": "mock-runner"
+        },
+        "message": "The session belongs to another runner."
+      },
+      "context.states": {
+        "code": "session_runner_mismatch",
+        "detail": {
+          "runner": "mock-runner"
+        },
+        "message": "The session belongs to another runner."
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    },
+    "memories.get": {
+      "as_of_ms": 0,
+      "memory": {
+        "category": "swe:project-rules",
+        "content": "Sample memory",
+        "created_at": 1,
+        "first_seen_at": 1,
+        "history": [
+          {
+            "after": "Sample memory",
+            "at": 1,
+            "before": "Old sample memory",
+            "reason": "revised"
+          }
+        ],
+        "id": 1,
+        "last_seen_at": 1,
+        "level": "project",
+        "merged_from": [],
+        "owner": "git:synthetic-move",
+        "retrieval_count": 0,
+        "revision": 1,
+        "seen_count": 1,
+        "sensitive": false,
+        "shareable": false,
+        "source": {
+          "session": "app-source",
+          "type": "historian"
+        },
+        "status": "active",
+        "updated_at": 1
+      },
+      "op": "memories.get",
+      "schema": 1
+    },
+    "sessions.page": {
+      "as_of_ms": 0,
+      "op": "sessions.page",
+      "schema": 1,
+      "sessions": [
+        {
+          "last_activity_at": 1002000,
+          "preset": "head",
+          "session": {
+            "harness": "mock",
+            "runner": "mock-runner",
+            "session": "app-source"
+          }
+        }
+      ]
+    },
+    "source": {
+      "context.head": {
+        "as_of": {
+          "applied": true,
+          "at_ms": 1002000,
+          "step_ref": "msg00004",
+          "view": 1
+        },
+        "managed": true,
+        "messages": [
+          {
+            "bytes": 35,
+            "sections": [
+              {
+                "bytes": 35,
+                "index": 0,
+                "items": [],
+                "kind": "history",
+                "tokens": 9
+              }
+            ],
+            "slot": "baseline",
+            "tokens": 9
+          },
+          {
+            "bytes": 90,
+            "empty": true,
+            "placeholder": "<session-history-since>(no new content since last materialization)</session-history-since>",
+            "sections": [],
+            "slot": "delta",
+            "tokens": 21
+          }
+        ]
+      },
+      "context.states": {
+        "as_of_ms": 0,
+        "compartments": [],
+        "messages": [
+          {
+            "compartment_id": null,
+            "dropped_parts": [],
+            "items": [
+              {
+                "kind": "text",
+                "origin": {
+                  "kind": "person"
+                },
+                "part_ref": {
+                  "part_key": "msg00001:p0"
+                },
+                "source": "counted",
+                "state": "live",
+                "tokens": 4
+              }
+            ],
+            "message_id": "msg00001",
+            "outside_reason": null,
+            "parts": {
+              "dropped": 0,
+              "stamped": 0,
+              "tagged": 1
+            },
+            "split": null,
+            "stamped_parts": [],
+            "state": "raw"
+          },
+          {
+            "compartment_id": null,
+            "dropped_parts": [],
+            "items": [
+              {
+                "kind": "text",
+                "part_ref": {
+                  "part_key": "msg00004:p0"
+                },
+                "source": "counted",
+                "state": "live",
+                "tokens": 2
+              }
+            ],
+            "message_id": "msg00004",
+            "outside_reason": null,
+            "parts": {
+              "dropped": 0,
+              "stamped": 0,
+              "tagged": 1
+            },
+            "split": null,
+            "stamped_parts": [],
+            "state": "raw"
+          }
+        ],
+        "moved_from_standalone": false,
+        "op": "context.states",
+        "schema": 1,
+        "state": "ready",
+        "version": "mca1:0863c8db91033f803efe74682fe6a39cf9c78942c33fae01aad21fc4f9186b7d"
+      },
+      "notes.page": {
+        "as_of_ms": 0,
+        "notes": [
+          {
+            "content": "Sample note",
+            "created_at": 1,
+            "id": 1,
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
+            },
+            "status": "active",
+            "type": "session",
+            "updated_at": 1
+          }
+        ],
+        "op": "notes.page",
+        "schema": 1
+      }
+    }
+  }
+}

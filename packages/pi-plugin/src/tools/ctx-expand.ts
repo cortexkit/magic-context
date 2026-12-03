@@ -35,7 +35,10 @@ import {
 	renderMessageByOrdinal,
 	renderVerboseRange,
 } from "@magic-context/core/tools/ctx-expand/render";
-import { renderSearchArchive } from "@magic-context/core/tools/ctx-expand/search-archive";
+import {
+	renderSearchArchive,
+	unresolvedLiveTailRefusal,
+} from "@magic-context/core/tools/ctx-expand/search-archive";
 import { unwrapImitatedReducedArgs } from "@magic-context/core/tools/unwrap-imitated-reduced-args";
 import { type Static, Type } from "typebox";
 import {
@@ -43,7 +46,11 @@ import {
 	piRawOrdinalOffsetSource,
 	resolvePiOrdinalAlignmentForContext,
 } from "../pi-ordinal-alignment";
-import { readPiSessionMessages } from "../read-session-pi";
+import {
+	convertEntriesToRawMessagePage,
+	isUnreachablePiOrdinalSlot,
+	readPiSessionMessages,
+} from "../read-session-pi";
 import { piRecoveryAttachments } from "./expand-attachments";
 
 const ParamsSchema = Type.Object(
@@ -146,9 +153,8 @@ export function createCtxExpandTool(
 					});
 
 			try {
-				const attachments = piRecoveryAttachments(
-					ctx.sessionManager.getBranch(),
-				);
+				const branch = ctx.sessionManager.getBranch();
+				const attachments = piRecoveryAttachments(branch);
 				const mode = resolveCtxExpandMode(params, "positive");
 				if (mode.kind === "error") {
 					return err(mode.message);
@@ -207,27 +213,50 @@ export function createCtxExpandTool(
 				const { end, verbose } = mode;
 				const requestedStart = mode.start;
 
-				// Clamp to the last compartment boundary (parity with OpenCode +
-				// ctx_search): messages after it are the live tail already visible
-				// to the agent, so re-expanding them wastes output tokens. -1 = no
-				// compartments yet → nothing compacted, so don't clamp.
+				// Keep the historical clamp for ranges starting in summarized history.
+				// With no summary, keep reading the requested range as before.
 				const lastCompartmentEnd = getLastCompartmentEndMessage(
 					deps.db,
 					sessionId,
 				);
-				if (lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd) {
-					return ok(
-						`Range ${requestedStart}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`,
-					);
-				}
+				const refusal = unresolvedLiveTailRefusal(
+					deps.db,
+					sessionId,
+					requestedStart,
+					end,
+					lastCompartmentEnd,
+				);
+				if (refusal) return ok(refusal);
+				const liveTailAfter =
+					lastCompartmentEnd >= 0 && requestedStart > lastCompartmentEnd
+						? lastCompartmentEnd
+						: undefined;
 				const effectiveEnd =
-					lastCompartmentEnd >= 0 ? Math.min(end, lastCompartmentEnd) : end;
+					lastCompartmentEnd >= requestedStart
+						? Math.min(end, lastCompartmentEnd)
+						: end;
 				const archived = renderSearchArchive(
 					deps.db,
 					sessionId,
 					requestedStart,
 					effectiveEnd,
 					CTX_EXPAND_TOKEN_BUDGET,
+					false,
+					liveTailAfter === undefined
+						? undefined
+						: () =>
+								new Map(
+									convertEntriesToRawMessagePage(
+										branch,
+										requestedStart - 1,
+										effectiveEnd - requestedStart + 1,
+										effectiveEnd,
+										alignment.offset,
+									)
+										.filter((row) => !isUnreachablePiOrdinalSlot(row))
+										.map(({ id, ordinal }) => [id, ordinal]),
+								),
+					liveTailAfter,
 				);
 				if (archived) return ok(archived);
 				if (effectiveEnd <= lostThrough) {

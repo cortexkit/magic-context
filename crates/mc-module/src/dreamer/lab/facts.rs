@@ -54,13 +54,17 @@ impl Fact {
 impl fmt::Display for Fact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // A ref is model-written text; it must not start a new prompt line.
-        let reference = self.reference.replace('\r', "\\r").replace('\n', "\\n");
+        let reference = escape_line_breaks(&self.reference);
         write!(
             f,
             "{}: {}: {} ({})",
             self.when, self.subject, self.change, reference
         )
     }
+}
+
+pub(super) fn escape_line_breaks(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
 }
 
 fn one_line(text: &str, max: usize) -> bool {

@@ -1,5 +1,10 @@
 export const CTX_MEMORY_TOOL_NAME = "ctx_memory";
 export const CTX_MEMORY_LIST_TOOL_NAME = "ctx_memory_list";
+export const CTX_MEMORY_CURATE_TOOL_NAME = "ctx_memory_curate";
+export const DREAMER_ONLY_MEMORY_TOOL_NAMES = [
+    CTX_MEMORY_LIST_TOOL_NAME,
+    CTX_MEMORY_CURATE_TOOL_NAME,
+] as const;
 export const CTX_MEMORY_LIST_DESCRIPTION = "Browse active memories, optionally filter by category.";
 export const CTX_MEMORY_DESCRIPTION = `Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.
 

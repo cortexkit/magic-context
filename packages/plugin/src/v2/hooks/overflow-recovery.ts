@@ -14,6 +14,7 @@ import {
     noteServedRecoveryForOverflowHint,
     PROVIDER_OVERFLOW_NOTICE,
 } from "../../hooks/magic-context/provider-overflow-notice";
+import { isProviderSizeRefusal } from "../../hooks/magic-context/provider-refusal-count";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { pushLiveNotification } from "../../shared/rpc-notifications";
 import { hiddenTerminalError } from "./hidden-terminal-error";
@@ -59,6 +60,11 @@ export class V2OverflowRecovery {
             isHidden: (sessionID: string) => boolean;
             onInputTokens?: (sessionID: string, inputTokens: number, limit: number) => void;
             onOverflow?: (sessionID: string) => void;
+            onProviderRefused?: (
+                sessionID: string,
+                modelKey: string,
+                assistantMessageID?: string,
+            ) => void;
         },
     ) {}
 
@@ -118,14 +124,20 @@ export class V2OverflowRecovery {
             event.type === "session.step.failed" ? event.data?.error : hiddenTerminalError(event);
         if (error === undefined) return;
         const prior = this.requests.get(sessionID);
-        if (prior?.observed || isProviderRateLimit(error) || !detectOverflow(error).isOverflow)
+        const sizeRefusal = isProviderSizeRefusal(error);
+        if (
+            prior?.observed ||
+            isProviderRateLimit(error) ||
+            (!sizeRefusal && !detectOverflow(error).isOverflow)
+        )
             return;
         const messageID = event.data?.assistantMessageID;
         const step = readStep(sessionID, messageID);
         if (!step) return;
         // Execution errors have no step id. A later successful/in-flight assistant
         // is not evidence that the old failure belongs to that newer request.
-        if (!messageID && (!step?.error || !detectOverflow(step.error).isOverflow)) return;
+        const durable = !!messageID || (!!step.error && detectOverflow(step.error).isOverflow);
+        if (!durable && !isProviderSizeRefusal(step.error)) return;
         if (!prior && step.model)
             this.begin({
                 sessionID,
@@ -140,6 +152,7 @@ export class V2OverflowRecovery {
             error,
             model: step?.model ?? request.model,
             assistantMessageID: messageID ?? step?.id,
+            durable,
         });
     }
 
@@ -150,6 +163,8 @@ export class V2OverflowRecovery {
         error: unknown;
         status?: number;
         kind?: string;
+        durable?: boolean;
+        skipMeasured?: boolean;
     }): void {
         if (!this.requests.has(input.sessionID) && input.kind === "primary")
             this.begin({ ...input, kind: "primary" });
@@ -166,11 +181,22 @@ export class V2OverflowRecovery {
         )
             return;
         if (input.status === 429 || isProviderRateLimit(input.error)) return;
-        const detection = detectOverflow(input.error);
+        const reportedError =
+            typeof input.error === "string" && input.status !== undefined
+                ? {
+                      status: input.status,
+                      responseBody: input.error,
+                      data: { responseBody: input.error },
+                  }
+                : input.error;
+        const modelKey = `${input.model.providerID}/${input.model.id}`;
+        if (!this.deps.compactionOff && !input.skipMeasured && isProviderSizeRefusal(reportedError))
+            this.deps.onProviderRefused?.(input.sessionID, modelKey, input.assistantMessageID);
+        if (input.durable === false) return;
+        const detection = detectOverflow(reportedError);
         if (!detection.isOverflow) return;
         const db = this.deps.database();
         if (!db) return;
-        const modelKey = `${input.model.providerID}/${input.model.id}`;
         const reportedLimit = resolveOpenCodeOverflowLimit(
             detection,
             input.model.providerID,

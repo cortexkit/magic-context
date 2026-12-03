@@ -745,6 +745,13 @@ impl Session {
         mut result: Result<Option<run::Summarized>, run::SummaryError>,
         now_ms: i64,
     ) -> Option<run::Continuation> {
+        let stopped = match result {
+            Err(run::SummaryError::SessionStopped(error)) => {
+                result = Err(*error);
+                true
+            }
+            _ => false,
+        };
         match &mut result {
             Err(run::SummaryError::NeverRan(wait))
                 if wait.code == crate::summary::account_wait::ROUTING_NOT_READY =>
@@ -810,13 +817,15 @@ impl Session {
                         .map(|entry| entry.mid.clone());
                     self.account_refused_at(wait.clone(), emergency_at);
                 }
-                let error = error.to_string();
-                tracing::warn!(
-                    session = %self.key.session,
-                    %error,
-                    "ck-mc: session: summary failed"
-                );
-                self.record_summary_failure(error);
+                if stopped {
+                    // The reservation and backoff still protect the model,
+                    // but the person's stop is not recorded as a summary failure.
+                    self.drain.record_failure(self.clock());
+                } else {
+                    let error = error.to_string();
+                    tracing::warn!(session = %self.key.session, %error, "ck-mc: session: summary failed");
+                    self.record_summary_failure(error);
+                }
                 return None;
             }
         };

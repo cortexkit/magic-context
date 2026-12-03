@@ -28,7 +28,7 @@ async fn no_related_keeps_the_first_message_byte_for_byte() {
     ));
 }
 
-fn add_related_rows(fixture: &Fixture) {
+pub(super) fn add_related_rows(fixture: &Fixture) {
     let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
     conn.execute_batch(
         "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (1, 'Own', 1, 1), (2, 'Outside', 1, 1);
@@ -383,16 +383,21 @@ async fn newer_renders_after_twins_and_related_with_full_text_and_marks() {
     let request = fixture.output("request.json");
     let prompt = request["first_message"].as_str().unwrap();
     let expected = format!(
-        "{MEMORY_7}{}{}{NEWER_HEADING}\n{}",
+        "## Context note\n\nA fixed context note.\n\n{MEMORY_7}{}{}{NEWER_HEADING}\n{}{}{}\nCall `submit` with the verdicts. Git is available.",
         "Written at the same moment from the same work:\n#8 (in your set) swe:architecture: From the same work.\n\n",
         "Related memories:\n#3 swe:constraints (1970-01-02): The project's full note.\nThe second line stays.\n\n",
         concat!(
             "#2 (in your set) swe:architecture (1970-01-01): Second memory from the frozen fixture.\n",
             "#4 (workspace) swe:constraints (1970-01-03): The workspace's full note.\n\n",
-            "### Memory 2\n",
+        ),
+        MEMORY_2.replace("00:00:01+00:00", "00:00:01.001+00:00"),
+        concat!(
+            "### Memory 8\nCategory: swe:architecture\nCreated: 1970-01-01T00:00:01+00:00\n",
+            "Writer: summarizer\nImportance: unset\nLast confirmed: none\n",
+            "Linked files: none\n\nFrom the same work.\n\n",
         ),
     );
-    assert!(prompt.contains(&expected), "{prompt}");
+    assert_eq!(prompt, expected);
     assert_eq!(prompt.matches(NEWER_HEADING).count(), 1, "{prompt}");
 }
 

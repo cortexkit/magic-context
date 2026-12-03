@@ -1,0 +1,14 @@
+{
+  "source_runner_entries": true,
+  "tag_floor": 42,
+  "messages": [
+    {"source_entry": 1, "entry": 1, "mid": "2a04bc2acc02bcc383d534c929cd3d720a9bfb01c159639b7cf4a74f873ee69e", "source_mid": "msg_synthetic_question"},
+    {"source_entry": 2, "entry": 2, "mid": "bed4f86331f800f4da66005f33b0aee8b5d0a421565e634a8890c75cc05f30f7", "source_mid": "msg_synthetic_call"},
+    {"source_entry": null, "entry": 3, "mid": "e219696ed6de094e3a422bed056fc1964ba1cafe879498ca48d9552d2d23fdfd", "added": true},
+    {"source_entry": 3, "entry": 4, "mid": "8cc992222ec00cb466473666b573279c277707f92efe9d0c43e27c32886a4e17", "source_mid": "msg_synthetic_first_answer"},
+    {"source_entry": 4, "entry": null, "mid": "msg_synthetic_internal", "source_mid": "msg_synthetic_internal"},
+    {"source_entry": 5, "entry": 5, "mid": "1d566b14a915adffb031cf6e9a916c28874eea41e1f3dd7f63a71d2510ca8610", "source_mid": "msg_synthetic_follow_up"},
+    {"source_entry": 6, "entry": 6, "mid": "8cc992222ec00cb466473666b573279c277707f92efe9d0c43e27c32886a4e17.1", "source_mid": "msg_synthetic_newest"}
+  ],
+  "newest": {"mid": "8cc992222ec00cb466473666b573279c277707f92efe9d0c43e27c32886a4e17.1", "ordinal": 6}
+}

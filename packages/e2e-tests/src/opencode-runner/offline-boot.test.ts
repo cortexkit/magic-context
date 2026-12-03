@@ -6,7 +6,7 @@ const root = resolve(import.meta.dir, "../..");
 const helperPath = "src/opencode-runner/spawn";
 const helperName = "configureOfflineOpenCode1Boot";
 const onlineSites = new Map([
-    ["src/opencode2-runner/spawn.ts:options.cli ?? CLI", "OpenCode 2 loads local plugins without npm."],
+    ["src/opencode2-runner/spawn.ts:cli", "OpenCode 2 loads local plugins without npm."],
 ]);
 const opaqueNonHostSites = new Map([
     ["src/pi-runner/rpc-client.ts:invocation.command", "Pi or OMP RPC; the command and prefix come from resolvePiHostInvocation."],

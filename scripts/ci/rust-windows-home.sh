@@ -10,6 +10,11 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     shift
     executable=$(cygpath -u "$1")
     shift
+    # Archived tests read relative fixtures as if Cargo had run the executable.
+    if [[ -n ${MC_WINDOWS_TEST_CWD:-} && $(cygpath -am "$PWD") != "$MC_WINDOWS_TEST_CWD" ]]; then
+        printf 'Expected the test working directory %s, got %s.\n' "$MC_WINDOWS_TEST_CWD" "$PWD" >&2
+        exit 2
+    fi
     export HOME=${MC_WINDOWS_TEST_HOME:?missing disposable test home}
     export USERPROFILE=$HOME
     export XDG_DATA_HOME=$HOME/data XDG_CONFIG_HOME=$HOME/config

@@ -1,0 +1,41 @@
+{
+  "method": "compaction.setup",
+  "params": {
+    "context_window": 32768,
+    "detects": [
+      "model_change",
+      "media_over_limit"
+    ],
+    "model": {
+      "model": "example-model",
+      "provider": "example-provider"
+    },
+    "now": 1700000000000,
+    "output_reserve": 4096,
+    "preset": "example",
+    "rules": {
+      "history_edit_cost": "suffix",
+      "media": {
+        "count": {
+          "kinds": [
+            "document",
+            "image"
+          ],
+          "max": 30
+        },
+        "long_edge_above": [
+          {
+            "above": 10,
+            "px": 2048
+          },
+          {
+            "above": 20,
+            "px": 1024
+          }
+        ],
+        "request_bytes": 20000000
+      },
+      "signed_parts": "none"
+    }
+  }
+}

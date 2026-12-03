@@ -15,8 +15,8 @@ import {
 } from "../../src/opencode2-runner/spawn";
 
 /**
- * With Magic Context's compaction off, the host's own compaction must run for a
- * user session exactly as if Magic Context registered no compaction hook.
+ * With Magic Context's compaction off, OpenCode must summarize the user session
+ * and continue from its own checkpoint.
  *
  * Magic Context registers its compaction hook in every mode, because hidden
  * children need an answer even when compaction is off. For a user session in
@@ -35,7 +35,7 @@ test("with compaction off, the host's own compaction of a user session succeeds 
 		modelContextLimit: WINDOW,
 		magicContextConfig: {
 			compaction: { enabled: false },
-			memory: { enabled: false },
+			embedding: { provider: "off" },
 			historian: { disable: true },
 			dreamer: { disable: true },
 		},
@@ -102,9 +102,22 @@ test("with compaction off, the host's own compaction of a user session succeeds 
 		const idle = rows.filter((row) => row.type === "idle").at(-1);
 		expect(idle?.data.outcome).not.toBe("failed");
 
-		const after = host.mock.requests().slice(before).map((request) => JSON.stringify(request.body));
+		const requests = host.mock.requests().slice(before);
+		const after = requests.map((request) => JSON.stringify(request.body));
 		const summaryRequest = after.findIndex((body) => body.includes(TEMPLATE_PROMPT));
 		expect(summaryRequest).toBeGreaterThanOrEqual(0);
+		for (const [index, request] of requests.entries()) {
+			if (!after[index]!.includes(TEMPLATE_PROMPT)) continue;
+			const names = (request.body.tools as Array<{ name: string }>).map(({ name }) => name);
+			expect(names).toContain("ctx_memory_list");
+			expect(names).not.toContain("ctx_memory_curate");
+		}
+		const databases = inspectOpenFiles(host.pid!, host.root, host.env).filter((path) =>
+			/\.db(?:-(?:wal|shm))?$/.test(path),
+		);
+		expect(databases.length).toBeGreaterThan(0);
+		expect(databases.every((path) => path.startsWith(`${realpathSync(host.root)}/`))).toBe(true);
+		console.log(`[compaction-off] host pid=${host.pid} isolated databases=${JSON.stringify(databases)}`);
 		// The turn then reached the provider, opening with the host's checkpoint.
 		const continued = after.slice(summaryRequest + 1);
 		expect(continued.some((body) => body.includes("conversation-checkpoint") && body.includes("second turn"))).toBe(

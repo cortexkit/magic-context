@@ -130,7 +130,11 @@ export function sanitizePathString(value: string): string {
     sanitized = sanitized.replace(/\/home\/[^/]+\//g, "/home/<USER>/");
     sanitized = sanitized.replace(/C:\\Users\\[^\\]+\\/g, "C:\\Users\\<USER>\\");
     if (username) {
-        sanitized = sanitized.replace(new RegExp(escapeRegex(username), "g"), "<USER>");
+        const word = "[\\p{L}\\p{M}\\p{N}_]";
+        sanitized = sanitized.replace(
+            new RegExp(`(?<!${word})${escapeRegex(username)}(?!${word})`, "gu"),
+            "<USER>",
+        );
     }
     return sanitized;
 }

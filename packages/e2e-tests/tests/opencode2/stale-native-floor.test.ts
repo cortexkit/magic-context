@@ -25,7 +25,7 @@ async function withSession(label: string, testScenario: (s: Session, controls: {
     seedPartial(): Promise<void>;
     seedOldRevert(cutoff: number): Promise<void>;
     enforceWindow(): void;
-}) => Promise<void>, earlyCut = false): Promise<void> {
+}) => Promise<void>, earlyCut = false, turnText = TURN_TEXT): Promise<void> {
     const fixture = isolation();
     const logPath = join(fixture.root, `${label}.log`);
     fixture.env.MAGIC_CONTEXT_LOG_PATH = logPath;
@@ -70,7 +70,7 @@ async function withSession(label: string, testScenario: (s: Session, controls: {
         const s = { host, client, sessionId: session.id, logPath };
         assertStoreIsolation(host);
         for (let index = 0; index < 24; index++) {
-            await turn(s, `Turn ${index}: ${TURN_TEXT}`);
+            await turn(s, `Turn ${index}: ${turnText}`);
             if (index === 0 && earlyCut) await compact(s);
             if (index === 11 || index === 23) {
                 const count = state(s).summaries.length;
@@ -167,6 +167,63 @@ test("pressure after a partial rebuild leaves an unreached range larger than the
         }
     });
 }, 600_000);
+
+for (const padded of [true, false]) {
+test(padded
+    ? "a committed revert promptly republishes the surviving gap below the normal trigger"
+    : "a committed revert keeps its protected gap until ordinary conversation makes it eligible", async () => {
+    await withSession(padded ? "native-revert-gap" : "native-revert-waiting-gap", async (s) => {
+        const before = state(s);
+        const ranges = before.summaries.slice(1).map((removed, index) => {
+            const anchor = before.summaries[index]!;
+            const first = before.seq.get(anchor.endId)!;
+            const last = before.seq.get(removed.endId)!;
+            const targets = before.conversation.filter(row => row.type === "user" && row.seq > first && row.seq <= last);
+            const target = padded ? targets.at(-1) : targets[Math.min(4, targets.length - 1)];
+            const gap = before.conversation.filter(row => row.seq > first && row.seq < (target?.seq ?? first));
+            return { anchor, removed, target, gap };
+        }).sort((left, right) => right.gap.length - left.gap.length);
+        expect(ranges[0]?.gap.length).toBeGreaterThanOrEqual(4);
+        const { anchor, removed, target, gap } = ranges[0]!;
+        const suffix = padded ? "" : "-waiting";
+        const beforeRevert = await probe(s, `before-revert-gap${suffix}`);
+        expect(beforeRevert.heads).toContain(removed.title);
+
+        await revert(s, target!.id);
+        const from = log(s).length;
+        // Padding fills the protected tail in the immediate-admission case;
+        // the other case deliberately reopens the gap with a normal prompt.
+        const reopened = await probe(s, `reopened-revert-gap${suffix}`, padded ? ` ${"new work horizon ".repeat(7_000)}` : "");
+        expectRestoredHistory(reopened);
+        expect(reopened.heads).not.toContain(removed.title);
+        expect(reopened.accounted.some(row => row.placeholders > 0 && gap.some(message => message.id === row.id))).toBe(true);
+        if (!padded) {
+            expect(log(s).slice(from)).not.toContain("compartment trigger: firing");
+            const readMark = () => readRows<{id: string | null; checkedAt: number | null}>(
+                join(s.host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), `SELECT
+                json_extract(deferred_execute_state, '$.historyGapRecovery.id') AS id,
+                json_extract(deferred_execute_state, '$.historyGapRecovery.checkedAt') AS checkedAt
+                FROM session_meta WHERE session_id = ?`, s.sessionId)[0];
+            const mark = readMark();
+            expect(mark?.id).toEqual(expect.any(String));
+            expect(mark?.checkedAt).toEqual(expect.any(Number));
+            for (let index = 0; index < 14; index++) await turn(s, `Turn P${index}: ${"ordinary follow-up work ".repeat(260)}`);
+            expect(log(s).slice(from)).not.toContain("compartment trigger: firing");
+            expect(readMark()?.id).toBe(mark!.id);
+            await Bun.sleep(Math.max(0, mark!.checkedAt! + 60_100 - Date.now()));
+            await probe(s, "grown-revert-gap-waiting");
+        }
+        expect(log(s).slice(from)).toContain("compartment trigger: firing (reason=history_gap)");
+        const publish = await waitFor(() => state(s), current => current.summaries.some(row => row.startMessage === anchor.endMessage + 1 && current.seq.get(row.endId)! >= gap.at(-1)!.seq), "republication of the uncovered gap");
+        const republished = publish.summaries.find(row => row.startMessage === anchor.endMessage + 1)!;
+        await s.client.session.command({ sessionID: s.sessionId, name: "ctx-flush", text: "" });
+        const refreshed = await probe(s, `published-revert-gap${suffix}`);
+        expectRestoredHistory(refreshed);
+        expect(refreshed.heads).toContain(republished.title);
+        assertStoreIsolation(s.host);
+    }, true, "durable history ".repeat(420));
+}, 600_000);
+}
 
 test("a complete rebuild recovers a session refused before the update", async () => {
     await withSession("native-old-revert", async (s, controls) => {

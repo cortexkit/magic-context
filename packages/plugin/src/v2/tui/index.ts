@@ -3,7 +3,10 @@ import { COMPACTION_ENABLED_PATH } from "../../config/agent-disable";
 import { log } from "../../shared/logger";
 import { pluginPackageVersion } from "../../shared/plugin-package-version";
 import type { SidebarSnapshot, StatusDetail } from "../../shared/rpc-types";
-import { buildUnavailableStatusView } from "../../shared/status-view";
+import {
+    buildUnavailableStatusView,
+    checkpointInstructionStatusText,
+} from "../../shared/status-view";
 import { statusVersionNotice } from "../../shared/status-view-check";
 import { compactionOffSidebarRows, nativeCompactionContextLabel } from "../../tui/compaction-off";
 import {
@@ -103,6 +106,7 @@ export function statusText(
         | "configReloadFailure"
         | "lastTransformError"
         | "projectBindingWarning"
+        | "checkpointInstructions"
     >,
 ): string {
     const context =
@@ -120,6 +124,9 @@ export function statusText(
         `Compartments: ${detail.compartmentCount}`,
         `Memories: ${detail.memoryBlockCount} injected / ${detail.memoryCount} stored`,
         `Pending reductions: ${detail.pendingOpsCount}`,
+        ...(detail.checkpointInstructions?.tokens
+            ? [`Instructions: ${checkpointInstructionStatusText(detail.checkpointInstructions)}`]
+            : []),
         `Harness: opencode2`,
         ...(detail.configGeneration === undefined
             ? []

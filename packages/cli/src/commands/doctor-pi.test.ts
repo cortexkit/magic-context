@@ -3,6 +3,7 @@ import {
     existsSync,
     mkdirSync,
     readFileSync,
+    realpathSync,
     renameSync,
     rmSync,
     symlinkSync,
@@ -282,6 +283,56 @@ afterEach(() => {
 });
 
 describe("Pi doctor", () => {
+    it("checks the exact tokenizer for each real Pi extension entry even with embeddings off", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        writeFileSync(
+            join(root, ".config", "cortexkit", "magic-context.jsonc"),
+            JSON.stringify({ embedding: { provider: "off" } }),
+        );
+        const installed = join(agentDir, "npm", "node_modules", "@cortexkit", "pi-magic-context");
+        const linked = makeTempRoot("mc-pi-doctor-linked-entry-");
+        mkdirSync(installed, { recursive: true });
+        writeFileSync(
+            join(installed, "package.json"),
+            JSON.stringify({
+                name: "@cortexkit/pi-magic-context",
+                pi: { extensions: ["./linked/entry.mjs", "./healthy.mjs"] },
+            }),
+        );
+        const missingEntry = join(linked, "entry.mjs");
+        writeFileSync(missingEntry, "export {};");
+        symlinkSync(linked, join(installed, "linked"), "junction");
+        writeFileSync(join(installed, "healthy.mjs"), "export {};");
+        const tokenizer = join(installed, "node_modules", "ai-tokenizer");
+        mkdirSync(tokenizer, { recursive: true });
+        writeFileSync(
+            join(tokenizer, "package.json"),
+            JSON.stringify({
+                exports: { ".": "./index.cjs", "./encoding/claude": "./claude.cjs" },
+            }),
+        );
+        writeFileSync(join(tokenizer, "index.cjs"), "throw new Error('do not load the package');");
+        writeFileSync(
+            join(tokenizer, "claude.cjs"),
+            "throw new Error('do not load the encoding');",
+        );
+
+        const prompts = new MockPrompts();
+        expect(await runDoctor(baseOptions(root, cwd, prompts))).toBe(0);
+        const findings = prompts.messages.filter((line) => line.includes("Exact tokenizer"));
+        expect(findings).toHaveLength(1);
+        expect(findings[0]).toContain(
+            `warn:WARN Exact tokenizer is not reachable from ${realpathSync(missingEntry)}`,
+        );
+        expect(findings[0]).toContain("Token counts are approximate");
+        expect(findings[0]).toContain(
+            `Install the plugin's dependencies in ${realpathSync(linked)}`,
+        );
+    });
+
     it("parses v22 backfill flags", () => {
         expect(
             parseDoctorArgs([

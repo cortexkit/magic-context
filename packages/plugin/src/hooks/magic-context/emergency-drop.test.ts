@@ -105,6 +105,132 @@ describe("planEmergencyDrop — guards", () => {
     });
 });
 
+describe("emergency drop after a provider size refusal", () => {
+    const tools = Array.from({ length: 42 }, (_, i) =>
+        tag(i + 1, i % 2 ? "read" : "bash", 1, {
+            servedTokens: 5_850,
+            reclaimableTokens: 5_850,
+            sinceReading: i >= 20,
+        }),
+    );
+    const base = {
+        tags: tools,
+        floorTags: tools,
+        maxTag: tools.length,
+        protectedCutoff: 35,
+        currentTotalInputTokens: 368_415,
+        ceilingTokens: 29_250,
+        usagePercentage: 96,
+        priorInputSample: 365_000,
+        hasPriorDrop: true,
+    };
+    const fixed = 20_600;
+    const refusedInputTokens = fixed + tools.length * 5_850;
+    const remaining = (dropped: readonly number[]) =>
+        fixed + tools.filter((t) => !dropped.includes(t.tagNumber)).length * 5_850;
+
+    it("the rejected request count recovers the 45k session with a stale reading", () => {
+        expect(planEmergencyDrop(base).reason).toContain("already exceeds ceiling");
+        const recovery = { ...base, refusedInputTokens };
+        const plan = planEmergencyDrop(recovery);
+        expect(plan.shouldDrop).toBe(true);
+        expect(remaining(plan.tagNumbers)).toBeLessThan(45_000);
+    });
+
+    it("a refused request can reclaim when usage is missing", () => {
+        const recovery = { ...base, currentTotalInputTokens: 0, refusedInputTokens };
+        expect(planEmergencyDrop(recovery).shouldDrop).toBe(true);
+    });
+
+    it("when neither plan drops, the skip reason comes from the refused request", () => {
+        const recovery = {
+            ...base,
+            currentTotalInputTokens: 0,
+            refusedInputTokens: 35_000 + tools.length * 5_850,
+        };
+        expect(planEmergencyDrop(recovery)).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+        expect(planEmergencyDrop(recovery).reason).toContain("already exceeds ceiling");
+    });
+
+    it("a new refusal bypasses the pressure-episode latch", () => {
+        const latched = { ...base, usagePercentage: 90 };
+        expect(planEmergencyDrop(latched).reason).toContain("pressure-episode-latched");
+        const recovery = { ...latched, refusedInputTokens };
+        expect(remaining(planEmergencyDrop(recovery).tagNumbers)).toBeLessThan(45_000);
+    });
+
+    it("the refused count already includes results newer than the provider reading", () => {
+        const tools = [12_500, 12_500, 15_000].map((tokens, i) =>
+            tag(i + 1, "bash", 1, {
+                servedTokens: tokens,
+                reclaimableTokens: tokens,
+                sinceReading: i === 2,
+            }),
+        );
+        const recovery = {
+            ...base,
+            tags: tools,
+            floorTags: tools,
+            currentTotalInputTokens: 130_000,
+            ceilingTokens: 60_000,
+            refusedInputTokens: 44_000,
+        };
+        expect(planEmergencyDrop(recovery).tagNumbers).toEqual([1, 2]);
+    });
+
+    it("any refusal estimate preserves every released drop and cannot add output bytes", () => {
+        let cases = 0;
+        let extended = 0;
+        for (const usagePercentage of [0, 89, 95, 120]) {
+            for (const hasPriorDrop of [false, true]) {
+                for (const ceilingTokens of [0, 29_250, 130_000, 250_000]) {
+                    for (const currentTotalInputTokens of [
+                        0,
+                        80_000,
+                        refusedInputTokens,
+                        368_415,
+                    ]) {
+                        for (const removedThisPassTokens of [0, 50_000]) {
+                            const input = {
+                                ...base,
+                                usagePercentage,
+                                hasPriorDrop,
+                                ceilingTokens,
+                                currentTotalInputTokens,
+                                removedThisPassTokens,
+                            };
+                            const released = planEmergencyDrop(input);
+                            for (const estimate of [
+                                Number.NaN,
+                                -10,
+                                0,
+                                1,
+                                50_000,
+                                refusedInputTokens,
+                                999_999,
+                                Infinity,
+                            ]) {
+                                const recovery = { ...input, refusedInputTokens: estimate };
+                                const next = planEmergencyDrop(recovery);
+                                expect(
+                                    next.tagNumbers.slice(0, released.tagNumbers.length),
+                                ).toEqual(released.tagNumbers);
+                                expect(remaining(next.tagNumbers)).toBeLessThanOrEqual(
+                                    remaining(released.tagNumbers),
+                                );
+                                if (next.tagNumbers.length > released.tagNumbers.length) extended++;
+                                cases++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expect(cases).toBe(2048);
+        expect(extended).toBeGreaterThan(0);
+    });
+});
+
 describe("planEmergencyDrop — floorTags/tags split", () => {
     it("reclaims to the true target when substantial non-tool tail exists (audit repro)", () => {
         // Audit repro: 170k total, 130k ceiling, live tail = 60k active

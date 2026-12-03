@@ -1,4 +1,30 @@
 use super::*;
+use crate::move_in::tests::writer;
+
+fn assert_batch_pause(held: Duration, expected: Duration) {
+    let _clock = writer::fixed_clock(writer::Clock::Continue, 1);
+    writer::fix_pause_hold(held);
+    let mut conn = Connection::open_in_memory().unwrap();
+    let mut writer = Writer::new(&mut conn).unwrap();
+    writer.grouped("probe", |_| Ok(1)).unwrap();
+    assert_eq!(writer::recorded_pauses(), [expected]);
+    writer.finish().unwrap();
+}
+
+#[test]
+fn writer_pause_caps_a_fifteen_second_hold_at_one_second() {
+    assert_batch_pause(Duration::from_secs(15), Duration::from_secs(1));
+}
+
+#[test]
+fn writer_pause_matches_a_two_hundred_millisecond_hold() {
+    assert_batch_pause(Duration::from_millis(200), Duration::from_millis(200));
+}
+
+#[test]
+fn writer_pause_raises_a_one_millisecond_hold_to_five_milliseconds() {
+    assert_batch_pause(Duration::from_millis(1), Duration::from_millis(5));
+}
 
 #[test]
 fn frame_estimates_account_for_restart_and_unfinished_backfill() {

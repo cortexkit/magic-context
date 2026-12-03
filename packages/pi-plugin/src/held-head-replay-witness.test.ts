@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
+import { runR2Driver } from "./__tests__/r2-driver-child";
 
 // Retained read results exercise a long-lived saved prefix. Every returned
 // request must retain that record under signed thinking and fit the calibrated
 // window. The separate shrunken-window test exercises the held-replay guard.
 test("held-head witness: record hold and calibrated fit on every served request", () => {
-	const root = resolve(import.meta.dir, "../../..");
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		BUN_JSC_useOMGJIT: "0",
@@ -16,20 +15,16 @@ test("held-head witness: record hold and calibrated fit on every served request"
 		R2_SERVED_EVIDENCE: "1",
 	};
 	delete env.OPENCODE_DB;
-	const result = spawnSync(
-		process.execPath,
-		[
-			"test",
-			"--preload",
-			resolve(import.meta.dir, "__tests__/held-head-retained-tools.preload.ts"),
-			resolve(import.meta.dir, "issue-665-hold-review-r2.test.ts"),
-			"-t",
-			"Pi held driver seed 8:",
-			"--timeout",
-			"180000",
-		],
-		{ cwd: root, env, encoding: "utf8", timeout: 180000, windowsHide: true },
-	);
+	const result = runR2Driver({
+		preload: resolve(
+			import.meta.dir,
+			"__tests__/held-head-retained-tools.preload.ts",
+		),
+		testNamePattern: "Pi held driver seed 8:",
+		testTimeout: 180000,
+		env,
+		timeout: 180000,
+	});
 	expect(result.stderr).toContain("Pi held driver seed 8:");
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	const prefix = "PI_SERVED_WINDOW ";

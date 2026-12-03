@@ -76,9 +76,23 @@ function fixture(fileBacked = false) {
     const storage = nativeFoldCache(db);
     identity.close();
     const replay = new NativeFoldReplay(storage, open);
+    // The context pass hands capture the identity of the reader its draft came
+    // from; this fixture's draft stands for the file at `path` when capture runs.
+    const sourceIdentity = () => {
+        const reader = open();
+        try {
+            return reader.hostIdentity();
+        } finally {
+            reader.close();
+        }
+    };
     const native = [user("u1", "first user"), user("u2", "second user")];
     const capture = (messages = native) =>
-        replay.capture(draft([user(HEAD_IDS[0], summary), ...messages]), messages);
+        replay.capture(
+            draft([user(HEAD_IDS[0], summary), ...messages]),
+            messages,
+            sourceIdentity(),
+        );
     const supply = async (id = "cut", seq = 10) => {
         put(source, id, seq, "compaction", { status: "running" });
         const reader = open();
@@ -97,7 +111,19 @@ function fixture(fileBacked = false) {
             completed.close();
         }
     };
-    return { dir, path, source, db, open, storage, replay, native, capture, supply };
+    return {
+        dir,
+        path,
+        source,
+        db,
+        open,
+        storage,
+        replay,
+        native,
+        capture,
+        supply,
+        sourceIdentity,
+    };
 }
 
 test("re-review: reverting a hidden row stays reverted on the second replay", async () => {
@@ -108,17 +134,17 @@ test("re-review: reverting a hidden row stays reverted on the second replay", as
     );
     await f.capture([f.native[1]!, f.native[0]!]);
     const cut = await f.supply();
-    await f.replay.restore("s", cut, "p/m");
+    await f.replay.restore("s", cut, "p/m", f.sourceIdentity());
     f.source.prepare("DELETE FROM session_message WHERE id='u1'").run();
     // OpenCode announces a revert with its session.revert.committed event, which
     // invalidates the cached rows. Deleting the row with SQL alone sends no event.
     f.replay.onEvent({ type: "session.revert.committed", data: { sessionID: "s", to: "u1" } });
     const expected = [user("u2", "second user")];
-    expect(await f.replay.restore("s", cut, "p/m")).toEqual(expected);
+    expect(await f.replay.restore("s", cut, "p/m", f.sourceIdentity())).toEqual(expected);
     // Both another warm pass and an empty-cache restart must keep the row removed.
-    expect(await f.replay.restore("s", cut, "p/m")).toEqual(expected);
+    expect(await f.replay.restore("s", cut, "p/m", f.sourceIdentity())).toEqual(expected);
     const restart = new NativeFoldReplay(nativeFoldCache(f.db), f.open);
-    expect(await restart.restore("s", cut, "p/m")).toEqual(expected);
+    expect(await restart.restore("s", cut, "p/m", f.sourceIdentity())).toEqual(expected);
 });
 
 test("re-review: another capture cannot replace an admitted cut's native bytes", async () => {
@@ -128,8 +154,12 @@ test("re-review: another capture cannot replace an admitted cut's native bytes",
     // Independent plugin instances do not share a row cache, even with one context DB.
     const second = new NativeFoldReplay(nativeFoldCache(f.db), f.open);
     const different = [user("u1", "another hook's first user"), f.native[1]!];
-    await second.capture(draft([user(HEAD_IDS[0], summary), ...different]), different);
-    expect(await f.replay.restore("s", cut, "p/m")).toEqual(f.native);
+    await second.capture(
+        draft([user(HEAD_IDS[0], summary), ...different]),
+        different,
+        f.sourceIdentity(),
+    );
+    expect(await f.replay.restore("s", cut, "p/m", f.sourceIdentity())).toEqual(f.native);
 });
 
 // Unsupported: out-of-band direct database edits to hidden user rows have no public host update signal.
@@ -150,7 +180,7 @@ test("re-review: bounded replay does not load covered raw cache blobs", async ()
         calls.push(after);
         return rows(sid, after, through);
     };
-    expect(await f.replay.restore("s", cut, "p/m", { bounded: true })).toEqual([
+    expect(await f.replay.restore("s", cut, "p/m", f.sourceIdentity(), { bounded: true })).toEqual([
         user("u2", "second user"),
     ]);
     expect(calls).toEqual([1]);
@@ -164,7 +194,7 @@ test("re-review: busy optional capture does not reject an already servable draft
     const blocker = new Database(join(f.dir, "context.db"));
     try {
         blocker.exec("BEGIN IMMEDIATE");
-        const failure = await f.replay.capture(served, f.native).then(
+        const failure = await f.replay.capture(served, f.native, f.sourceIdentity()).then(
             () => null,
             (error: unknown) => error,
         );
@@ -216,9 +246,14 @@ test("re-review control: a cold copied host store has no owned admission", async
     try {
         const local = nativeFoldCache(f.db);
         expect(local.sourceID).not.toBe(f.storage.sourceID);
-        expect(await new NativeFoldReplay(local, () => reader).restore("s", cut, "p/m")).toEqual(
-            f.native,
-        );
+        expect(
+            await new NativeFoldReplay(local, () => reader).restore(
+                "s",
+                cut,
+                "p/m",
+                reader.hostIdentity(),
+            ),
+        ).toEqual(f.native);
     } finally {
         reader.close();
     }
@@ -238,7 +273,12 @@ test("re-review control: VACUUM retains raw rows and only replays the same autho
                 .map((row) => row.data.text),
         ).toEqual(["first user", "second user"]);
         const vacuumed = nativeFoldCache(f.db);
-        const restored = await new NativeFoldReplay(vacuumed, f.open).restore("s", cut, "p/m");
+        const restored = await new NativeFoldReplay(vacuumed, f.open).restore(
+            "s",
+            cut,
+            "p/m",
+            reader.hostIdentity(),
+        );
         expect(restored).toEqual(f.native);
     } finally {
         reader.close();

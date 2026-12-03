@@ -5,6 +5,11 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
+import {
+    markHistoryGapAfterCoverageChange,
+    readHistoryGapMark,
+    readSummaryCoverage,
+} from "../../features/magic-context/history-gap-recovery";
 import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     closeDatabase,
@@ -16,10 +21,15 @@ import {
     openDatabase,
     queuePendingOp,
 } from "../../features/magic-context/storage";
-import { recordOverflowDetected } from "../../features/magic-context/storage-meta-persisted";
+import {
+    incrementHistorianFailure,
+    recordHistorianDrainFailure,
+    recordOverflowDetected,
+    reserveProtectedTailDrainTokens,
+} from "../../features/magic-context/storage-meta-persisted";
 import type { SessionMeta } from "../../features/magic-context/types";
 import * as logger from "../../shared/logger";
-import { Database } from "../../shared/sqlite";
+import { Database, getSqliteDatabasePath } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { applyPendingOperations } from "./apply-operations";
@@ -34,11 +44,346 @@ import {
     createPendingDropEligibilityCache,
     pendingDropEligibilityKey,
 } from "./pending-drop-eligibility";
-import { resolveOpenCodeProtectedTailBoundary } from "./protected-tail-boundary";
+import { resolveOpenCodeProtectedTailBoundary, selectPerRunCap } from "./protected-tail-boundary";
 import { withRawMessageProvider } from "./read-session-chunk";
 import type { RawMessage } from "./read-session-raw";
 import type { TagTarget } from "./tag-messages";
 import { prewarmTagOwners } from "./tag-owner-warmup";
+
+function withHistoryGapTrigger(
+    run: (fixture: {
+        db: Database;
+        sessionId: string;
+        mark: (inspection?: { checkedAt: number; inspectedCount: number }) => void;
+        pending: () => boolean;
+        check: (length: number) => ReturnType<typeof checkCompartmentTrigger>;
+        fullInspections: () => number;
+    }) => void,
+    contextLimit = 25_000,
+    textRepetitions = 65,
+) {
+    useTempDataHome("history-gap-trigger-");
+    const db = openDatabase();
+    const sessionId = "history-gap-trigger";
+    seedTriggerPolicy(db, sessionId);
+    appendCompartments(db, sessionId, [
+        {
+            sequence: 0,
+            startMessage: 1,
+            endMessage: 2,
+            startMessageId: "m1",
+            endMessageId: "m2",
+            title: "Earlier",
+            content: "Earlier",
+        },
+    ]);
+    const mark = (inspection?: { checkedAt: number; inspectedCount: number }) => {
+        db.prepare(
+            "UPDATE session_meta SET deferred_execute_state = json_set(COALESCE(deferred_execute_state, '{}'), '$.historyGapRecovery', json(?)) WHERE session_id = ?",
+        ).run(JSON.stringify({ id: "test-gap", endOrdinal: 2, ...inspection }), sessionId);
+    };
+    const pending = () =>
+        !!db
+            .prepare(
+                "SELECT 1 FROM session_meta WHERE session_id = ? AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+            )
+            .get(sessionId);
+    for (let ordinal = 1; ordinal <= 80; ordinal++)
+        insertCoveredMessageTag(db, sessionId, `m${ordinal}`, ordinal, 300);
+    let fullInspections = 0;
+    const check = (length: number) => {
+        const messages = Array.from({ length }, (_, index) =>
+            rawTextMessage(
+                index + 1,
+                `m${index + 1}`,
+                index % 2 === 0 ? "user" : "assistant",
+                "details about the plan ".repeat(textRepetitions),
+            ),
+        );
+        const oldNodeEnv = process.env.NODE_ENV;
+        process.env.NODE_ENV = "production";
+        try {
+            return withRawMessageProvider(
+                sessionId,
+                {
+                    getMessageCount: () => length,
+                    readMessages: () => {
+                        fullInspections++;
+                        return messages;
+                    },
+                },
+                () =>
+                    checkCompartmentTrigger(
+                        db,
+                        sessionId,
+                        makeSessionMeta(sessionId, 1),
+                        { percentage: 1, inputTokens: 1000 },
+                        1,
+                        65,
+                        30_000,
+                        undefined,
+                        { enabled: false, min_clusters: 3 },
+                        [],
+                        contextLimit,
+                    ),
+            );
+        } finally {
+            if (oldNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = oldNodeEnv;
+        }
+    };
+    run({ db, sessionId, mark, pending, check, fullInspections: () => fullInspections });
+}
+
+it("keeps a gap while protected and starts recovery once later messages make it eligible", () => {
+    withHistoryGapTrigger(({ mark, pending, check }) => {
+        const now = Date.now();
+        const clock = spyOn(Date, "now").mockReturnValue(now);
+        try {
+            mark();
+            expect(check(80).shouldFire).toBe(false);
+            expect(pending()).toBe(true);
+            clock.mockReturnValue(now + 60_000);
+            const grown = check(300);
+            expect(grown.reason).toBe("history_gap");
+            expect(grown.boundarySnapshot?.offset).toBe(3);
+        } finally {
+            clock.mockRestore();
+        }
+    }, 200_000);
+});
+
+it("a waiting gap with one new message each second inspects at most ten times in ten minutes", () => {
+    withHistoryGapTrigger(
+        ({ mark, pending, check, fullInspections }) => {
+            const now = Date.now();
+            const clock = spyOn(Date, "now").mockReturnValue(now);
+            try {
+                mark();
+                for (let second = 0; second < 600; second++) {
+                    clock.mockReturnValue(now + second * 1000);
+                    expect(check(3 + second).shouldFire).toBe(false);
+                }
+                expect(fullInspections()).toBe(10);
+                expect(pending()).toBe(true);
+                clock.mockReturnValue(now + 660_000);
+                expect(check(602).shouldFire).toBe(false);
+                expect(fullInspections()).toBe(11);
+                clock.mockReturnValue(now + 720_000);
+                expect(check(602).shouldFire).toBe(false);
+                expect(fullInspections()).toBe(11);
+            } finally {
+                clock.mockRestore();
+            }
+        },
+        200_000,
+        1,
+    );
+});
+
+it("a coverage gap starts the historian below ordinary thresholds", () => {
+    withHistoryGapTrigger(({ mark, pending, check }) => {
+        expect(check(80).shouldFire).toBe(false);
+        mark();
+        const decision = check(80);
+        expect(decision.reason).toBe("history_gap");
+        expect(decision.boundarySnapshot?.offset).toBe(3);
+        expect(decision.boundarySnapshot?.protectedTailStart).toBeLessThan(80);
+        expect(pending()).toBe(true);
+    });
+});
+
+it("an unresolved last compartment still covers history for gap admission", () => {
+    withHistoryGapTrigger(({ db, sessionId, pending, check }) => {
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 1,
+                startMessage: 3,
+                endMessage: 6,
+                startMessageId: "m3",
+                endMessageId: "former-end",
+                title: "Stale",
+                content: "Still narrated",
+            },
+        ]);
+        db.transaction(() => {
+            const before = readSummaryCoverage(db, sessionId);
+            db.prepare(
+                "UPDATE compartments SET rebase_status = 'unresolved' WHERE session_id = ? AND sequence = 1",
+            ).run(sessionId);
+            markHistoryGapAfterCoverageChange(db, sessionId, before, true);
+        }).immediate();
+        expect(check(80).shouldFire).toBe(false);
+        expect(pending()).toBe(false);
+    });
+});
+
+it("discards a revived gap before it can inspect the tail or start a historian", () => {
+    withHistoryGapTrigger(({ db, sessionId, mark, pending, check, fullInspections }) => {
+        mark();
+        const retired = readHistoryGapMark(db, sessionId);
+        expect(retired?.endOrdinal).toBe(2);
+        const path = getSqliteDatabasePath(db);
+        if (!path) throw new Error("Expected a file-backed context store");
+        const sibling = new Database(path, { fileMustExist: true });
+        try {
+            appendCompartments(sibling, sessionId, [
+                {
+                    sequence: 1,
+                    startMessage: 3,
+                    endMessage: 5,
+                    startMessageId: "m3",
+                    endMessageId: "m5",
+                    title: "Recovered",
+                    content: "Recovered",
+                },
+            ]);
+            expect(pending()).toBe(false);
+            expect(check(80).shouldFire).toBe(false);
+            for (const alreadyInspected of [false, true]) {
+                const revived = alreadyInspected
+                    ? { ...retired, checkedAt: Date.now(), inspectedCount: 80 }
+                    : retired;
+                sibling
+                    .prepare(`UPDATE session_meta SET deferred_execute_state =
+                    json_set(COALESCE(deferred_execute_state, '{}'), '$.historyGapRecovery', json(?))
+                    WHERE session_id = ?`)
+                    .run(JSON.stringify(revived), sessionId);
+                expect(readHistoryGapMark(db, sessionId)?.id).toBe(retired?.id);
+                expect(check(80).shouldFire).toBe(false);
+                expect(fullInspections()).toBe(0);
+                expect(pending()).toBe(false);
+            }
+        } finally {
+            closeQuietly(sibling);
+        }
+    });
+});
+
+it("clears a coverage gap when no raw messages remain past the summary", () => {
+    withHistoryGapTrigger(({ mark, pending, check }) => {
+        mark();
+        expect(check(2).shouldFire).toBe(false);
+        expect(pending()).toBe(false);
+    });
+});
+
+it("the trigger clears a gap passed by a no-content boundary without inspecting", () => {
+    withHistoryGapTrigger(({ db, sessionId, mark, pending, check, fullInspections }) => {
+        mark();
+        appendCompartments(db, sessionId, [
+            {
+                sequence: 1,
+                startMessage: 3,
+                endMessage: 5,
+                startMessageId: "m3",
+                endMessageId: "m5",
+                title: "",
+                content: "",
+                episodeType: "filtered-noise",
+            },
+        ]);
+        expect(pending()).toBe(true);
+        expect(check(80).shouldFire).toBe(false);
+        expect(pending()).toBe(false);
+        expect(fullInspections()).toBe(0);
+    });
+});
+
+it("allows a gap inspection after the clock moves behind checkedAt", () => {
+    withHistoryGapTrigger(({ mark, check }) => {
+        const now = 1_800_000_000_000;
+        const clock = spyOn(Date, "now").mockReturnValue(now);
+        try {
+            mark({ checkedAt: now + 3600_000, inspectedCount: 10 });
+            expect(check(80).reason).toBe("history_gap");
+        } finally {
+            clock.mockRestore();
+        }
+    });
+});
+
+it("resets a waiting gap's inspected frontier when raw history shrinks", () => {
+    withHistoryGapTrigger(({ db, sessionId, mark, check, fullInspections }) => {
+        const now = 1_800_000_000_000;
+        const clock = spyOn(Date, "now").mockReturnValue(now);
+        try {
+            mark({ checkedAt: now - 120_000, inspectedCount: 80 });
+            expect(check(60).shouldFire).toBe(false);
+            expect(fullInspections()).toBe(0);
+            expect(readHistoryGapMark(db, sessionId)?.inspectedCount).toBe(60);
+            clock.mockReturnValue(now + 120_000);
+            expect(check(79).reason).toBe("history_gap");
+        } finally {
+            clock.mockRestore();
+        }
+    });
+});
+
+it("backs off a failed gap run across passes and retries after one minute", () => {
+    withHistoryGapTrigger(({ db, sessionId, mark, pending, check }) => {
+        mark();
+        const now = Date.now();
+        const clock = spyOn(Date, "now").mockReturnValue(now);
+        try {
+            expect(check(80).reason).toBe("history_gap");
+            incrementHistorianFailure(db, sessionId, "failed model response");
+            expect(check(80).shouldFire).toBe(false);
+            clock.mockReturnValue(now + 59_999);
+            expect(check(80).shouldFire).toBe(false);
+            expect(pending()).toBe(true);
+            clock.mockReturnValue(now + 60_000);
+            expect(check(81).reason).toBe("history_gap");
+        } finally {
+            clock.mockRestore();
+        }
+    });
+});
+
+for (const budget of [false, true]) {
+    it(`limits a permanently failing gap historian to two runs ${budget ? "with" : "without"} the drain budget`, () => {
+        withHistoryGapTrigger(({ db, sessionId, mark, pending, check }) => {
+            const start = 1_800_000_000_000;
+            const clock = spyOn(Date, "now").mockReturnValue(start);
+            let runs = 0;
+            try {
+                mark();
+                for (let second = 0; second < 1800; second++) {
+                    clock.mockReturnValue(start + second * 1000);
+                    const result = check(81 + second);
+                    if (result.reason !== "history_gap" || !result.boundarySnapshot) continue;
+                    const snapshot = result.boundarySnapshot;
+                    if (budget) {
+                        const reserved = reserveProtectedTailDrainTokens({
+                            db,
+                            sessionId,
+                            runId: `failed-gap-${second}`,
+                            trueRawTokens: snapshot.summaryRemovedEligibleTokens,
+                            usagePercentage: snapshot.usagePercentage,
+                            usable: Math.max(
+                                1,
+                                Math.round(
+                                    (snapshot.contextLimit * snapshot.executeThresholdPercentage) /
+                                        100,
+                                ),
+                            ),
+                            perRunCap: selectPerRunCap(snapshot),
+                            executeThresholdPercentage: snapshot.executeThresholdPercentage,
+                        });
+                        if (!reserved.ok) continue;
+                        recordHistorianDrainFailure(db, sessionId);
+                    }
+                    runs++;
+                    incrementHistorianFailure(db, sessionId, "model failed");
+                }
+                expect(runs).toBe(2);
+                expect(pending()).toBe(false);
+            } finally {
+                clock.mockRestore();
+            }
+        });
+    });
+}
 
 it("does not fire at 88.3% for a tiny capped head even when later eligible history is large", () => {
     useTempDataHome("compartment-trigger-capped-head-");

@@ -6,13 +6,12 @@
 #   SETUP_SMOKE    — fresh-install path via `magic-context doctor --harness pi --force`
 #   SESSION_SMOKE  — single-turn `pi --print --mode json` against aimock
 #
-# Both assertions check the shared SQLite DB at
-#   ~/.local/share/cortexkit/magic-context/context.db
-# rather than scraping logs, so failures are unambiguous.
+# The session checks the shared SQLite DB and the plugin's tokenizer log.
 # ----------------------------------------------------------------------
 
 set -euo pipefail
 finished=0
+source "$(dirname -- "${BASH_SOURCE[0]}")/check-pi-tokenizer.sh"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -196,6 +195,7 @@ tail -10 /tmp/pi.log
 
 check "pi produced output" "test -s /tmp/pi.log"
 check "magic-context plugin log exists" "test -s $PLUGIN_LOG"
+check "exact tokenizer did not fall back" 'check_pi_tokenizer "$PLUGIN_LOG"'
 check "shared SQLite DB created" "test -f $DB_PATH"
 
 if [[ -f "$DB_PATH" ]]; then

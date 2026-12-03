@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, it } from "bun:test";
+import { userInfo } from "node:os";
 import {
     hasShareabilitySensitiveText,
     isSecretKey,
@@ -171,13 +172,7 @@ describe("hasShareabilitySensitiveText", () => {
     });
 
     it("allows non-sensitive project facts", () => {
-        // Fixture must avoid plausible machine usernames ("test", "runner",
-        // "admin"): sanitize replaces the current login name anywhere it
-        // appears, so a fixture containing it flips sensitive on that box
-        // (bench machines log in as "test", CI as "runner").
-        expect(
-            hasShareabilitySensitiveText("Migration v45 adds the retrospective watermark column."),
-        ).toBe(false);
+        expect(hasShareabilitySensitiveText(`pre${userInfo().username}suffix`)).toBe(false);
     });
 });
 

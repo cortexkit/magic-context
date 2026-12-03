@@ -26,8 +26,8 @@ The lane is pinned to OpenCode 2.0.22 (`@opencode/cli`, `@opencode/plugin` and `
 
 `packages/e2e-tests/opencode2-versions.json` lists the primary package pin and
 compatibility targets. CI runs the same manifest-derived suite on 2.0.22, 2.1.0,
-2.3.2, and 2.4.2. The separate Docker smoke still runs 2.0.22 and 2.1.0. To test a
-compatibility version locally, install its CLI separately and set both
+2.3.2, 2.4.2, and 2.4.3. The separate Docker smoke still runs 2.0.22 and 2.1.0.
+To test a compatibility version locally, install its CLI separately and set both
 `MC_E2E_OPENCODE2_CLI=/absolute/path/to/opencode.exe` and
 `MC_E2E_OPENCODE2_VERSION=2.1.0`. The version assertions still require an exact
 match; changing only the binary override will not bypass them.

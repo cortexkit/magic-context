@@ -112,14 +112,14 @@ export function buildHiddenAgentRegistrations(args: {
             description: HIDDEN_AGENT_DESCRIPTION,
             prompt: args.dreamerPrompt,
             // Curate receives its category snapshot in the first message and edits
-            // through ctx_memory; it never reads code because a separate verify task
+            // through ctx_memory_curate; it never reads code because a separate verify task
             // owns memory-vs-code correctness. No former bash/write/edit/read/aft/
             // ctx_search/ctx_note surface remains. maintain-docs
             // and review-user-memories moved to their own scoped agents below.
             // (Inline literal — kept byte-identical to DREAMER_CURATE_ALLOWED_TOOLS
             // by agent-registration-drift.test.ts; see the module header for why
             // these are not const imports.)
-            allowedTools: ["ctx_memory"],
+            allowedTools: ["ctx_memory", "ctx_memory_curate"],
             // Curate is a genuine multi-step whole-pool hygiene loop, so it keeps a
             // high cap.
             maxSteps: 150,

@@ -1,13 +1,22 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+    existsSync,
+    mkdirSync,
+    readFileSync,
+    realpathSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordDreamerTickFailure } from "@magic-context/core/features/magic-context/dreamer/tick-failure";
 import { openDatabase } from "@magic-context/core/features/magic-context/storage";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
+import { version as cliVersion } from "../../package.json";
 import { inspectMagicContextLogs } from "../lib/log-lines";
 import type { PromptIO, PromptSpinner, SelectOption } from "../lib/prompts";
-import { runDoctor } from "./doctor-omp";
+import { isInstalledPluginOutdated, type RunOmpDoctorOptions, runDoctor } from "./doctor-omp";
 
 class MockPrompts implements PromptIO {
     readonly messages: string[] = [];
@@ -49,6 +58,7 @@ const original = {
     HOME: process.env.HOME,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
     PI_CONFIG_FILES: process.env.PI_CONFIG_FILES,
 };
@@ -61,60 +71,172 @@ afterEach(() => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+function healthyOmpFixture() {
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-"));
+    roots.push(root);
+    const agentDir = join(root, ".omp", "agent");
+    const pluginDir = join(root, "plugin");
+    const configDir = join(root, ".config", "cortexkit");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(pluginDir, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+        join(pluginDir, "package.json"),
+        JSON.stringify({ omp: { extensions: ["./dist/index.js"] } }),
+    );
+    writeFileSync(join(configDir, "magic-context.jsonc"), "{}\n");
+    process.env.HOME = root;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.XDG_CONFIG_HOME = join(root, ".config");
+    // Redirect explicitly: Bun caches os.homedir(), so deleting this can
+    // make integrity_check reach the user's real context.db.
+    process.env.XDG_DATA_HOME = join(root, ".local", "share");
+
+    const options = (version: string): RunOmpDoctorOptions => ({
+        cwd: root,
+        deps: {
+            detectOmpBinary: () => ({ path: "/fake/omp", source: "path" }),
+            getOmpVersion: () => "17.1.7",
+            listOmpPlugins: () => [
+                { name: "@cortexkit/pi-magic-context", version, enabled: true, path: pluginDir },
+            ],
+            getOmpSetting: ((_path: string, key: string) =>
+                key === "compaction.enabled" ? false : "off") as never,
+            runOmpCommand: (_path, args) => {
+                expect(args).toEqual(["config", "path"]);
+                return { ok: true, stdout: `${agentDir}/./`, stderr: "" };
+            },
+        },
+    });
+    return { root, options };
+}
+
+describe("OMP plugin version comparison", () => {
+    it.each([
+        ["0.49.25", "0.49.100", true],
+        ["0.49.100", "0.49.100", false],
+        ["0.49.100", "0.49.99", false],
+        ["0.49.100-beta.2", "0.49.100-beta.10", true],
+        ["0.49.100-beta.10", "0.49.100", true],
+        ["0.49.100", "0.49.100-beta.10", false],
+        ["0.49.100+plugin", "0.49.100+cli", false],
+        ["unknown", "0.49.100", false],
+        ["0.49.25", "unknown", false],
+        ["reported 0.49.25", "0.49.100", false],
+    ])("plugin %s older than CLI %s: %s", (installed, cli, expected) => {
+        expect(isInstalledPluginOutdated(installed, cli)).toBe(expected);
+    });
+});
+
 describe("OMP doctor", () => {
+    it.each([
+        true,
+        false,
+    ])("reports an order-dependent exact tokenizer only with both installed targets (complete=%s)", async (complete) => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-tokenizer-"));
+        roots.push(root);
+        process.env.HOME = root;
+        delete process.env.PI_CONFIG_FILES;
+        process.env.XDG_CONFIG_HOME = join(root, "config");
+        process.env.XDG_DATA_HOME = join(root, "data");
+        process.env.XDG_CACHE_HOME = join(root, "cache");
+        const agentDir = join(root, ".omp", "agent");
+        process.env.PI_CODING_AGENT_DIR = agentDir;
+        const configDir = join(process.env.XDG_CONFIG_HOME, "cortexkit");
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, "magic-context.jsonc"), "{}\n");
+        const actual = join(root, "actual");
+        const link = join(root, "link");
+        mkdirSync(actual);
+        symlinkSync(actual, link, "junction");
+        writeFileSync(
+            join(actual, "package.json"),
+            JSON.stringify({ omp: { extensions: ["./entry.mjs"] } }),
+        );
+        writeFileSync(join(actual, "entry.mjs"), "export {};");
+        const tokenizer = join(
+            process.env.XDG_CACHE_HOME,
+            "opencode",
+            "node_modules",
+            "ai-tokenizer",
+        );
+        mkdirSync(tokenizer, { recursive: true });
+        writeFileSync(
+            join(tokenizer, "package.json"),
+            JSON.stringify({
+                exports: {
+                    ".": { import: "./index.mjs" },
+                    "./encoding/claude": { import: "./claude.mjs" },
+                },
+            }),
+        );
+        writeFileSync(
+            join(tokenizer, "claude.mjs"),
+            "throw new Error('do not import the encoding');",
+        );
+        if (complete)
+            writeFileSync(
+                join(tokenizer, "index.mjs"),
+                "throw new Error('do not import the package');",
+            );
+
+        const prompts = new MockPrompts();
+        const code = await runDoctor({
+            cwd: root,
+            prompts,
+            deps: {
+                detectOmpBinary: () => ({ path: join(root, "bin", "omp"), source: "path" }),
+                getOmpVersion: () => "18.19.0",
+                listOmpPlugins: () => [
+                    {
+                        name: "@cortexkit/pi-magic-context",
+                        version: "0.49.93",
+                        enabled: true,
+                        path: link,
+                    },
+                ],
+                getOmpSetting: ((_path: string, key: string) =>
+                    key === "compaction.enabled" ? false : "off") as never,
+                runOmpCommand: () => ({ ok: true, stdout: agentDir, stderr: "" }),
+            },
+        });
+        expect(code).toBe(0);
+        const findings = prompts.messages.filter((line) => line.includes("Exact tokenizer"));
+        expect(findings).toHaveLength(1);
+        const entry = realpathSync(join(actual, "entry.mjs"));
+        if (complete) {
+            expect(findings[0]).toContain(
+                `info:INFO Exact tokenizer is not reachable from ${entry} by synchronous resolution`,
+            );
+            expect(findings[0]).toContain("if preload runs before the first token count");
+        } else {
+            expect(findings[0]).toContain(
+                `warn:WARN Exact tokenizer is not reachable from ${entry}`,
+            );
+            expect(findings[0]).toContain("Token counts are approximate");
+        }
+    });
+
     it.each([
         "without flags",
         "--fix",
         "--force",
     ])("accepts a healthy OMP installation %s", async (mode) => {
-        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-doctor-"));
-        roots.push(root);
-        const agentDir = join(root, ".omp", "agent");
-        const pluginDir = join(root, "plugin");
-        const configDir = join(root, ".config", "cortexkit");
-        mkdirSync(agentDir, { recursive: true });
-        mkdirSync(pluginDir, { recursive: true });
-        mkdirSync(configDir, { recursive: true });
-        writeFileSync(
-            join(pluginDir, "package.json"),
-            JSON.stringify({ omp: { extensions: ["./dist/index.js"] } }),
-        );
-        writeFileSync(join(configDir, "magic-context.jsonc"), "{}\n");
-        process.env.HOME = root;
-        process.env.PI_CODING_AGENT_DIR = agentDir;
-        process.env.XDG_CONFIG_HOME = join(root, ".config");
-        // Redirect explicitly: Bun caches os.homedir(), so deleting this can
-        // make integrity_check reach the user's real context.db.
-        process.env.XDG_DATA_HOME = join(root, ".local", "share");
+        const { root, options } = healthyOmpFixture();
         const prompts = new MockPrompts();
 
         const code = await runDoctor({
-            cwd: root,
+            ...options(cliVersion),
             prompts,
             fix: mode === "--fix",
             force: mode === "--force",
-            deps: {
-                detectOmpBinary: () => ({ path: "/fake/omp", source: "path" }),
-                getOmpVersion: () => "17.1.7",
-                listOmpPlugins: () => [
-                    {
-                        name: "@cortexkit/pi-magic-context",
-                        version: "0.33.0",
-                        enabled: true,
-                        path: pluginDir,
-                    },
-                ],
-                getOmpSetting: ((_path: string, key: string) =>
-                    key === "compaction.enabled" ? false : "off") as never,
-                runOmpCommand: (_path, args) => {
-                    expect(args).toEqual(["config", "path"]);
-                    return { ok: true, stdout: `${agentDir}/./`, stderr: "" };
-                },
-            },
         });
 
         expect(code).toBe(0);
         expect(prompts.messages.join("\n")).toContain("OMP 17.1.7 detected");
+        expect(prompts.messages).toContain(
+            `success:PASS @cortexkit/pi-magic-context ${cliVersion} is enabled`,
+        );
         expect(prompts.messages.join("\n")).toContain(
             `warn:WARN Magic Context storage is at ${join(root, ".local", "share", "cortexkit", "magic-context")}, outside the folder Engram backs up (~/.local/share/cortexkit/magic-context). It is not included in CortexKit backups.`,
         );
@@ -127,6 +249,43 @@ describe("OMP doctor", () => {
         expect(
             prompts.messages.some((message) => message.includes("config repairs need --force")),
         ).toBe(mode === "--fix");
+    });
+
+    it("warns about an outdated OMP plugin without failing plain doctor", async () => {
+        const { options } = healthyOmpFixture();
+        const current = new MockPrompts();
+        const outdated = new MockPrompts();
+        expect(await runDoctor({ ...options(cliVersion), prompts: current })).toBe(0);
+        expect(await runDoctor({ ...options("0.49.25"), prompts: outdated })).toBe(0);
+
+        expect(outdated.messages).toContain(
+            `warn:WARN @cortexkit/pi-magic-context 0.49.25 is older than Magic Context CLI ${cliVersion}. Run \`omp plugin install @cortexkit/pi-magic-context@latest\`, then restart running Oh My Pi sessions.`,
+        );
+        expect(outdated.messages).not.toContain(
+            "success:PASS @cortexkit/pi-magic-context 0.49.25 is enabled",
+        );
+        const summary = current.messages
+            .find((line) => line.startsWith("message:Summary:"))
+            ?.match(/PASS (\d+) \/ WARN (\d+) \/ FAIL 0$/);
+        expect(summary).toBeDefined();
+        expect(outdated.messages).toContain(
+            `message:Summary: PASS ${Number(summary?.[1]) - 1} / WARN ${Number(summary?.[2]) + 1} / FAIL 0`,
+        );
+    });
+
+    it("includes the outdated plugin warning in the OMP issue report", async () => {
+        const { root, options } = healthyOmpFixture();
+        const code = await runDoctor({
+            ...options("0.49.25"),
+            issue: true,
+            report: "omp-diagnostics.md",
+            prompts: new MockPrompts(),
+        });
+
+        expect(code).toBe(0);
+        expect(readFileSync(join(root, "omp-diagnostics.md"), "utf-8")).toContain(
+            `- WARN: @cortexkit/pi-magic-context 0.49.25 is older than Magic Context CLI ${cliVersion}. Run \`omp plugin install @cortexkit/pi-magic-context@latest\`, then restart running Oh My Pi sessions.`,
+        );
     });
 
     it("does not fail or run OMP checks when Magic Context is not installed", async () => {

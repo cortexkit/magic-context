@@ -34,6 +34,7 @@ function overflowPattern(strings: TemplateStringsArray, ...fragments: string[]):
 }
 
 const COLD_REQUEST_LIMIT = overflowPattern`(?:${COLD_START}|${COLD_BATCH})\s*\(limit\s+(${TOKEN_COUNT})(?:\s+per request)?\s*\)`;
+const GENERIC_LIMIT_EXCEEDED = /exceeds the limit of \d+/i;
 
 /**
  * Regexes that match provider-reported context-overflow errors. Keep in sync
@@ -49,7 +50,7 @@ export const OVERFLOW_PATTERNS: ReadonlyArray<RegExp> = [
     /reduce the length of the messages/i, // Groq
     overflowPattern`maximum context length is ${TOKEN_COUNT} tokens?\b`, // OpenRouter, DeepSeek, vLLM
     /maximum model length is \d+/i, // vLLM
-    /exceeds the limit of \d+/i, // GitHub Copilot
+    GENERIC_LIMIT_EXCEEDED, // GitHub Copilot
     /exceeds the available context size/i, // llama.cpp server
     /greater than the context length/i, // LM Studio
     /context window exceeds limit/i, // MiniMax
@@ -415,9 +416,8 @@ export function detectOverflow(error: unknown): OverflowDetection {
         /\b413\b/.test(message) && /(entity|payload|context|prompt)/i.test(message);
 
     const matched = OVERFLOW_PATTERNS.find((pattern) => pattern.test(message));
-
     if (!matched && !hasStatus413 && !hasColdRequestCode(error)) {
-        return { isOverflow: false };
+        return unitlessLiteLLMOverflow(error, message) ?? { isOverflow: false };
     }
 
     const reportedLimit = matchReportedLimit(message);
@@ -431,6 +431,206 @@ export function detectOverflow(error: unknown): OverflowDetection {
         ...(reportedLimit?.pattern === COLD_REQUEST_LIMIT ? { coldRequestCap: true } : {}),
         matchedPattern: matched?.source,
     };
+}
+
+const LITELLM_UNITLESS_OVERFLOW = overflowPattern`\binput \((${TOKEN_COUNT}) tokens?\) is longer than the model's context length \((${TOKEN_COUNT})\)`;
+const OVERFLOW_STATUSES: ReadonlySet<number> = new Set([400, 413]);
+const AUTH_FAILURE_TYPE = /auth|permission|forbidden|unauthori[sz]ed|api[_ ]?key/i;
+const AUTH_FAILURE_TEXT =
+    /unauthori[sz]ed|forbidden|(?:invalid|incorrect) api key|authentication|permission denied|access denied/i;
+
+/** LiteLLM can omit the limit's unit. Other errors can quote that same sentence. */
+function unitlessLiteLLMOverflow(error: unknown, message: string): OverflowDetection | undefined {
+    const match = LITELLM_UNITLESS_OVERFLOW.exec(message);
+    if (!match) return undefined;
+    const input = parseTokenCount(match[1]);
+    const limit = parseTokenCount(match[2]);
+    if (input === null || limit === null || input <= limit) return undefined;
+    if (AUTH_FAILURE_TEXT.test(message)) return undefined;
+
+    // Read statuses from error fields, not from numbers quoted in the message.
+    // Follow error envelopes, not arbitrary fields that can echo request data.
+    const seen = new Set<object>();
+    const pending = [error];
+    while (pending.length) {
+        let value = pending.pop();
+        if (typeof value === "string" && value.trimStart().startsWith("{")) {
+            try {
+                value = JSON.parse(value);
+            } catch {
+                continue;
+            }
+        }
+        if (!value || typeof value !== "object" || seen.has(value)) continue;
+        seen.add(value);
+        const record = value as Record<string, unknown>;
+        for (const key of ["status", "statusCode", "status_code"]) {
+            const status = record[key];
+            if (
+                (typeof status === "number" ||
+                    (typeof status === "string" && /^\d{3}$/.test(status))) &&
+                !OVERFLOW_STATUSES.has(Number(status))
+            )
+                return undefined;
+        }
+        for (const key of ["type", "code", "name", "_tag"]) {
+            const kind = record[key];
+            if (typeof kind === "string" && AUTH_FAILURE_TYPE.test(kind)) return undefined;
+        }
+        pending.push(record.error, record.data, record.cause, record.response, record.responseBody);
+        if (record.response && typeof record.response === "object") {
+            pending.push((record.response as { body?: unknown }).body);
+        }
+    }
+    return {
+        isOverflow: true,
+        reportedInputTokens: input,
+        ...(limit >= MIN_PLAUSIBLE_LIMIT && limit <= MAX_PLAUSIBLE_LIMIT
+            ? { reportedLimit: limit, reportedLimitProvenance: "combined" as const }
+            : {}),
+        matchedPattern: LITELLM_UNITLESS_OVERFLOW.source,
+    };
+}
+
+const MEASURED_OVERFLOW_CODES = new Set([
+    "context_length_exceeded",
+    "model_context_window_exceeded",
+    COLD_REQUEST_CODE,
+]);
+const MEASURED_REFUSAL_VETO_STATUSES = new Set([401, 403, 404, 408, 422, 429]);
+const INTERRUPTED_REQUEST =
+    /abort|cancel|network[_ .-]?error|fetch[_ .-]?(?:error|failed)|econnreset|econnrefused|etimedout|enotfound|eai_again|epipe|err_network/i;
+const INTERRUPTED_REQUEST_TEXT =
+    /\b(?:aborted|cancel(?:led|ed)|network error|fetch failed|failed to fetch|socket hang up|connection reset|connection refused|econnreset|econnrefused|etimedout|enotfound|eai_again|epipe)\b/i;
+const MEASURED_AUTH_FAILURE_TEXT = /\b(?:missing api key|invalid credentials)\b/i;
+const COPILOT_PROMPT_LIMIT = overflowPattern`\bprompt exceeds the limit of ${TOKEN_COUNT}\s+tokens?\b(?!\s+per\b)`;
+
+export function isMeasuredRefusalStatusVeto(status: number): boolean {
+    return status >= 500 || MEASURED_REFUSAL_VETO_STATUSES.has(status);
+}
+
+// The ways a plain error string can open with its HTTP status. Pi and Oh My Pi
+// hand the plugin a provider failure as one string, and hosts and SDKs format the
+// status differently (`429 ...`, `HTTP 429 ...`, `HTTP/1.1 429 ...`,
+// `Error code: 429 - ...`). A number later in the sentence (`limit of 429
+// tokens`, `413 ms`) is never read as a status.
+const PLAIN_TEXT_STATUS_LEADS = [
+    "", // 429
+    "HTTP\\s+", // HTTP 429
+    "HTTP/\\d(?:\\.\\d)?\\s+", // HTTP/1.1 429, HTTP/2 429
+    "error\\s+", // Error 429
+    "error:\\s*", // error: 429
+    "error\\s+code:?\\s*", // Error code: 429 (OpenAI SDKs)
+    "status\\s+", // status 429
+    "status:\\s*", // status: 429
+    "status\\s+code:?\\s*", // status code 429
+];
+const PLAIN_TEXT_STATUS_SPELLINGS = PLAIN_TEXT_STATUS_LEADS.map(
+    (lead) =>
+        // The number stands alone, in brackets or in parentheses, and ends where
+        // the text ends or a separator, colon or reason phrase follows.
+        new RegExp(`^\\s*${lead}(?:\\[(\\d{3})\\]|\\((\\d{3})\\)|(\\d{3}))(?=$|[\\s:,;.\\-])`, "i"),
+);
+
+/** The HTTP status a plain error string states at its start, in any spelling above. */
+export function plainTextLeadingStatus(text: string): number | undefined {
+    for (const spelling of PLAIN_TEXT_STATUS_SPELLINGS) {
+        const match = spelling.exec(text);
+        const digits = match && (match[1] ?? match[2] ?? match[3]);
+        if (digits) return Number(digits);
+    }
+    return undefined;
+}
+
+/** Require stronger evidence before the plugin's count of the refused request can trigger tool drops. */
+export function isProviderSizeRefusal(
+    error: unknown,
+    { trustOverflowLabel = true }: { trustOverflowLabel?: boolean } = {},
+): boolean {
+    if (isProviderRateLimit(error)) return false;
+    let structured = false;
+    let payloadTooLargeStatus = false;
+    const seen = new Set<unknown>();
+    const pending = [error];
+    while (pending.length) {
+        const value = pending.pop();
+        if (value === undefined || value === null || seen.has(value)) continue;
+        seen.add(value);
+        if (typeof value === "string") {
+            // Pi and Oh My Pi can put the status at the start of plain error text.
+            const status = plainTextLeadingStatus(value);
+            if (status !== undefined) {
+                if (isMeasuredRefusalStatusVeto(status)) return false;
+                payloadTooLargeStatus ||= status === 413;
+            }
+            if (value.trimStart().startsWith("{")) {
+                try {
+                    pending.push(JSON.parse(value));
+                    continue;
+                } catch {
+                    // This is plain text, not an error envelope.
+                }
+            }
+            if (hasMeasuredRefusalTextVeto(value)) return false;
+            continue;
+        }
+        if (typeof value !== "object") continue;
+        const data = value as Record<string, unknown>;
+        // Google-style error envelopes put the HTTP status in `code` instead.
+        const code = data.code;
+        const codeStatus =
+            (typeof code === "string" || typeof code === "number") &&
+            /^\d{3}$/.test(String(code).trim())
+                ? Number(code)
+                : undefined;
+        for (const candidate of [data.status, data.statusCode, data.status_code, codeStatus]) {
+            const status =
+                typeof candidate === "string" && /^\d{3}$/.test(candidate.trim())
+                    ? Number(candidate)
+                    : candidate;
+            if (typeof status !== "number") continue;
+            if (isMeasuredRefusalStatusVeto(status)) return false;
+            payloadTooLargeStatus ||= status === 413;
+        }
+        for (const kind of [data.name, data._tag, data.code, data.type]) {
+            if (typeof kind !== "string") continue;
+            if (AUTH_FAILURE_TYPE.test(kind) || INTERRUPTED_REQUEST.test(kind)) return false;
+            if (
+                (trustOverflowLabel && kind === "ContextOverflowError") ||
+                MEASURED_OVERFLOW_CODES.has(kind)
+            )
+                structured = true;
+        }
+        if (typeof data.message === "string" && hasMeasuredRefusalTextVeto(data.message))
+            return false;
+        pending.push(
+            data.data,
+            data.error,
+            data.cause,
+            data.response,
+            data.responseBody,
+            data.body,
+        );
+    }
+    if (structured) return true;
+    if (!detectOverflow(error).isOverflow) return false;
+    if (payloadTooLargeStatus) return true;
+    const message = extractErrorMessage(error);
+    return (
+        COPILOT_PROMPT_LIMIT.test(message) ||
+        OVERFLOW_PATTERNS.some(
+            (pattern) => pattern !== GENERIC_LIMIT_EXCEEDED && pattern.test(message),
+        ) ||
+        unitlessLiteLLMOverflow(error, message) !== undefined
+    );
+}
+
+function hasMeasuredRefusalTextVeto(message: string): boolean {
+    return (
+        AUTH_FAILURE_TEXT.test(message) ||
+        MEASURED_AUTH_FAILURE_TEXT.test(message) ||
+        INTERRUPTED_REQUEST_TEXT.test(message)
+    );
 }
 
 /** A gateway cap can narrow a known input window but cannot prove a larger one. */

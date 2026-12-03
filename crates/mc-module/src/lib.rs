@@ -139,10 +139,13 @@ pub mod runner_capabilities;
 pub mod search;
 pub mod session;
 mod spoken;
+mod stop_session;
 pub mod store;
 mod store_text;
 pub mod summary;
 mod synapse_catalog;
+#[cfg(test)]
+mod thalamus_media_samples_tests;
 pub mod thread_protection;
 #[cfg(test)]
 mod thread_protection_tests;

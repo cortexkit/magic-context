@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, jest } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -157,6 +157,77 @@ describe("ensureMemoryEmbeddings (read-path backfill)", () => {
         expect(
             loadAllEmbeddings(db, projectIdentity, currentModelId(projectIdentity)).has(memory.id),
         ).toBe(true);
+    });
+
+    it("returns explicit memory search at five seconds and saves the late vector", async () => {
+        const db = useTempDb();
+        const projectPath = "git:backfill-search-deadline";
+        const started = Promise.withResolvers<void>();
+        const late = Promise.withResolvers<Float32Array[]>();
+        class LateEmbeddingProvider extends FakeEmbeddingProvider {
+            override async embedBatch() {
+                started.resolve();
+                return late.promise;
+            }
+        }
+        _setTestProviderFactoryForProject(() => new LateEmbeddingProvider("model-a"));
+        const [memory] = seedVectorlessMemories(db, projectPath, 1);
+        registerProjectEmbedding(
+            db,
+            projectPath,
+            localConfig("model-a"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            projectPath,
+        );
+        const search = () =>
+            unifiedSearch(db, "ses-deadline", projectPath, "Calibration", {
+                sources: ["memory"],
+                explicitSearch: true,
+                rerank: false,
+                countRetrievals: false,
+                measurementDisabled: true,
+                embedQuery: async () => new Float32Array([1, 0]),
+                isEmbeddingRuntimeEnabled: () => true,
+            });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+        let settled = false;
+        const pending = search().then((results) => {
+            settled = true;
+            return results;
+        });
+        try {
+            await started.promise;
+            jest.advanceTimersByTime(4999);
+            await flush();
+            expect(settled).toBe(false);
+            jest.advanceTimersByTime(1);
+            await flush();
+            expect(settled).toBe(true);
+            expect(await pending).toEqual([
+                expect.objectContaining({
+                    source: "memory",
+                    memoryId: memory.id,
+                    matchType: "fts",
+                }),
+            ]);
+            late.resolve([new Float32Array([1, 0])]);
+            await flush();
+            expect(
+                loadAllEmbeddings(db, projectPath, currentModelId(projectPath)).has(memory.id),
+            ).toBe(true);
+            expect(await search()).toEqual([
+                expect.objectContaining({
+                    source: "memory",
+                    memoryId: memory.id,
+                    matchType: "hybrid",
+                }),
+            ]);
+        } finally {
+            late.resolve([new Float32Array([1, 0])]);
+            await pending;
+            jest.useRealTimers();
+        }
     });
 
     it("does not backfill into the query model's cache after a switch during history search", async () => {

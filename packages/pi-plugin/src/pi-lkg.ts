@@ -50,6 +50,7 @@ import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provid
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import type { Database } from "@magic-context/core/shared/sqlite";
+import { PiContextDeadlineError } from "./pi-context-budget";
 import { piProviderInput } from "./pi-provider-input";
 import type { PiMeasuredPrefixFit } from "./pi-raw-fallback";
 import { isPiSystemEntry } from "./system-entry-pi";
@@ -435,8 +436,14 @@ export interface PiLkgCoordinator {
 		messages: readonly unknown[],
 		entryIds?: readonly (string | null)[],
 	): void;
-	recoveryEntryIds(snapshot: PiLkgPassSnapshot): (string | null)[];
-	recoveryFor(snapshot: PiLkgPassSnapshot): {
+	recoveryEntryIds(
+		snapshot: PiLkgPassSnapshot,
+		onStage?: PiLkgStageObserver,
+	): (string | null)[];
+	recoveryFor(
+		snapshot: PiLkgPassSnapshot,
+		onStage?: PiLkgStageObserver,
+	): {
 		prefix?: PiLkgRecoveryPrefix;
 		rebuildReason?: string;
 	};
@@ -452,6 +459,7 @@ export interface PiLkgCoordinator {
 	replay(
 		snapshot: PiLkgPassSnapshot,
 		parentOf?: (id: string) => string | null | undefined,
+		onStage?: PiLkgStageObserver,
 	): PiLkgReplayResult;
 	/** Provider evidence for a healthy output, without performing a replay. */
 	measureOutgoingPrefix(
@@ -464,6 +472,7 @@ export interface PiLkgCoordinator {
 		publishServedNumbers?: () => void;
 		prepareServedNumbers?: () => () => boolean;
 		assertCurrentPass?: () => void;
+		onCommitted?: (slot: LkgSlot) => void;
 		snapshot: PiLkgPassSnapshot;
 		outputMessages: readonly unknown[];
 		outputEntryIds?: readonly (string | null | undefined)[];
@@ -507,6 +516,8 @@ export interface PiLkgCoordinator {
 export interface PiLkgDispatchTicket {
 	readonly sessionId: string;
 }
+
+type PiLkgStageObserver = Parameters<typeof replayLkg>[0]["onStage"];
 
 /** A request that cannot be saved for replay can still be served with its admitted tag numbers recorded. */
 export class PiLkgUncapturable extends Error {
@@ -882,27 +893,36 @@ export function createPiLkgCoordinator(
 			piLkgMemoSessions.set(sessionId, state);
 		return state;
 	};
-	const recoveryFor: PiLkgCoordinator["recoveryFor"] = (snapshot) => {
+	const recoveryFor: PiLkgCoordinator["recoveryFor"] = (snapshot, onStage) => {
 		const state = stateFor(snapshot.sessionId);
 		const prefix = state.recoveryPrefix;
 		if (!prefix) {
+			onStage?.("savedRequestLoad");
 			const slot = getSlot(snapshot.sessionId);
+			onStage?.("identityCheck");
+			if (lkgRecoveryFenceUnclean(snapshot.sessionId))
+				return { rebuildReason: "lkg_restart_rebuild" };
+			if (!slot) return {};
 			const processLocalProof = !!slot && hasLocalCaptureProof(state, slot);
-			return lkgRecoveryFenceUnclean(snapshot.sessionId) ||
-				(slot &&
-					lkgFenceRequiresRebuild(
-						snapshot.sessionId,
-						processLocalProof
-							? slot
-							: (loadPersistedLkgSlot(db, snapshot.sessionId) ?? slot),
-						processLocalProof,
-					))
+			let durableSlot = slot;
+			if (!processLocalProof) {
+				onStage?.("savedRequestLoad");
+				durableSlot = loadPersistedLkgSlot(db, snapshot.sessionId) ?? slot;
+				onStage?.("identityCheck");
+			}
+			return lkgFenceRequiresRebuild(
+				snapshot.sessionId,
+				durableSlot,
+				processLocalProof,
+			)
 				? { rebuildReason: "lkg_restart_rebuild" }
 				: {};
 		}
+		onStage?.("savedRequestLoad");
 		const durableSlot =
 			loadPersistedLkgSlot(db, snapshot.sessionId) ??
 			getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
 		if (
 			snapshot.preparationFailure ||
 			!durableSlot ||
@@ -917,9 +937,14 @@ export function createPiLkgCoordinator(
 			return { rebuildReason: "lkg_recovery_input_rebuild" };
 		return { prefix };
 	};
-	const recoveryEntryIds: PiLkgCoordinator["recoveryEntryIds"] = (snapshot) => {
+	const recoveryEntryIds: PiLkgCoordinator["recoveryEntryIds"] = (
+		snapshot,
+		onStage,
+	) => {
 		const anchor = snapshot.replayAnchorInputIndex;
+		onStage?.("savedRequestLoad");
 		const slot = getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
 		if (
 			snapshot.preparationFailure ||
 			anchor === null ||
@@ -1125,8 +1150,9 @@ export function createPiLkgCoordinator(
 			previousMessages: JSON.parse(request.jsonPrefix) as unknown[],
 		};
 	};
-	const replay: PiLkgCoordinator["replay"] = (snapshot, parentOf) => {
+	const replay: PiLkgCoordinator["replay"] = (snapshot, parentOf, onStage) => {
 		if (snapshot.replayFailure) {
+			onStage?.("identityCheck");
 			if (snapshot.replayFailure === "lkg_invalidated_reshape") {
 				dropSlot(snapshot.sessionId, snapshot.replayFailure);
 				stateFor(snapshot.sessionId).acceptedInputs = null;
@@ -1138,9 +1164,12 @@ export function createPiLkgCoordinator(
 			snapshot.replayAnchorInputIndex === null ||
 			snapshot.pristineTail === null
 		) {
+			onStage?.("identityCheck");
 			return { ok: false, reason: "lkg_miss" };
 		}
+		onStage?.("savedRequestLoad");
 		const slot = getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
 		const start = slot?.inputIdSeq.indexOf(snapshot.inputs[0]?.id ?? "") ?? -1;
 		// A request saved just before its process stopped may never have been sent.
 		// Replaying it is safe only for exactly the input it was built from, where it
@@ -1182,8 +1211,11 @@ export function createPiLkgCoordinator(
 			)
 				return { ok: false, reason: "lkg_content_mismatch" };
 			const removed = new Set(slot.inputIdSeq.slice(0, start));
+			onStage?.("replayRebuild");
 			const prefix = JSON.parse(slot.jsonPrefix) as MessageLike[];
+			onStage?.("identityCheck");
 			const measuredPrefix = measuredPrefixFor(snapshot, slot, parentOf);
+			onStage?.("replayRebuild");
 			return {
 				ok: true,
 				...(measuredPrefix ? { measuredPrefix } : {}),
@@ -1247,11 +1279,12 @@ export function createPiLkgCoordinator(
 			// complete prior AgentMessage[] ending at a JSONL entry boundary, so its
 			// stable-id/content fences are the applicable seam proof.
 			skipSeamValidation: true,
+			...(onStage && { onStage }),
 		});
 		if (!result.ok) {
 			stateFor(snapshot.sessionId).acceptedInputs = null;
 			stateFor(snapshot.sessionId).acceptedRecoverySlotKey = undefined;
-		}
+		} else onStage?.("identityCheck");
 		const measuredPrefix = result.ok
 			? measuredPrefixFor(snapshot, slot, parentOf)
 			: undefined;
@@ -1638,8 +1671,9 @@ export function createPiLkgCoordinator(
 							"lkg_slot_rejected",
 							"LKG slot rejected the Pi snapshot",
 						);
-					if (
-						!saveLkgSlotToDb(
+					let publicationCommitted = false;
+					try {
+						const saved = saveLkgSlotToDb(
 							db,
 							plan.sessionId,
 							slot,
@@ -1655,10 +1689,35 @@ export function createPiLkgCoordinator(
 								retainDirtyRevision: !args.releaseRecovery
 									? state.recoveryPrefix?.fenceRevision
 									: undefined,
+								onCommitted: () => {
+									publicationCommitted = true;
+									args.onCommitted?.(slot);
+									// A dirty fence may still need readback, but only while the pass is live.
+									args.assertCurrentPass?.();
+								},
+								isLoadDeadline: (error) =>
+									error instanceof PiContextDeadlineError,
 							},
-						)
-					) {
-						throw new Error("Pi LKG/served publication failed");
+						);
+						if (!saved) throw new Error("Pi LKG/served publication failed");
+					} catch (error) {
+						// Publication can fail after commit, before a dispatch ticket exists.
+						// Mark those bytes undispatched so they cannot be replayed after restart.
+						if (publicationCommitted && plan.servedCaptureId !== undefined) {
+							const receipt = preparedLkgDispatchReceipt(
+								db,
+								plan.sessionId,
+								plan.servedCaptureId,
+							);
+							if (receipt)
+								refuseUndispatchedLkgSlot(
+									db,
+									plan.sessionId,
+									plan.servedCaptureId,
+									receipt,
+								);
+						}
+						throw error;
 					}
 					// The request is durable but not dispatched: the dispatch wrapper binds
 					// its certificate when it hands the request on, and records a refusal
@@ -1823,8 +1882,8 @@ export function createPiLkgCoordinator(
 					.map((message) => JSON.stringify(message)),
 			};
 		},
-		replay(snapshot, parentOf) {
-			const result = replay(snapshot, parentOf);
+		replay(snapshot, parentOf, onStage) {
+			const result = replay(snapshot, parentOf, onStage);
 			if (!result.ok) return result;
 			const systems = result.messages
 				.filter(isPiSystemEntry)

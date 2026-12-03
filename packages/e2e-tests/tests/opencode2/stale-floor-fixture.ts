@@ -262,13 +262,13 @@ export function requestTokens(body: Record<string, unknown>): number {
 }
 
 /** Account for every user/assistant row already stored before the probe. */
-export async function probe(s: Session, label: string) {
+export async function probe(s: Session, label: string, promptSuffix = "") {
     const before = state(s);
     const offset = s.host.mock.requests().length;
     const logOffset = log(s).length;
     const marker = `PROBE-${label}#`;
     const begin = performance.now();
-    await turn(s, marker);
+    await turn(s, marker + promptSuffix);
     const elapsedMs = Math.round(performance.now() - begin);
     const requests = s.host.mock.requests().slice(offset).map(request => request.body);
     const historian = requests.filter(body => providerSystemText(body).includes(HISTORIAN_SYSTEM));

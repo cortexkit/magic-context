@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,8 +40,8 @@ import {
     SubcWakeEventTransport,
 } from "./cache-bust-sentinel";
 import { disruptionLogMarkers } from "./cache-bust-scheduler-log";
-import type { RunnerFeedRow } from "./cache-bust-runner-feed";
-import { parseRunnerDecision } from "./cache-bust-runner-log";
+import { AstrocyteRunnerMeterSource, decodeRunnerFeedPage, type RunnerFeedRow } from "./cache-bust-runner-feed";
+import { parseRunnerDecision, type RunnerDecision } from "./cache-bust-runner-log";
 
 const temporaryDirectories: string[] = [];
 
@@ -1565,4 +1566,265 @@ test("runner double rebuild uses the existing high-urgency wake and saved state 
     expect(delivered).toHaveLength(1);
     const saved = loadSentinelState(settings.stateFile).runner!;
     expect(saved.rebuilds[delivered[0]!.vendor_event_id]!.rewrites.map((rewrite) => rewrite.viewVersion)).toEqual([5, 6]);
+});
+
+const chainSampleDir = join(import.meta.dir, "test-fixtures/cache-bust-sentinel/usage-steps-cache-chain-v1");
+const chainSample = () => decodeRunnerFeedPage(JSON.parse(readFileSync(join(chainSampleDir, "reply-feed-read.json"), "utf8")));
+const chainNow = Date.parse("2026-11-11T04:10:00Z");
+const continued = { continued: true };
+const fullRequest = (reason: string) => ({ continued: false, reason });
+const chainText = (fact: object) => `; cache_chain=${JSON.stringify(fact)}`;
+
+function chainRow(step: string, offset: number, read: number, write: number, session = "head"): RunnerFeedRow {
+    return {
+        cursor: step, harness: "pi", source: "runner", step_ref: step, session,
+        occurred_at_ms: chainNow + offset, verdict: "stable", provider: "anthropic", model: "claude",
+        cache_read: read, cache_write: write, prompt: read + write + 1,
+    };
+}
+
+async function runChainRows(
+    rows: Array<Omit<RunnerFeedRow, "cache_chain"> & { cache_chain?: unknown }>,
+    decisions: readonly RunnerDecision[] = [],
+) {
+    const root = temporaryDirectory("sentinel-chain-");
+    const settings = { ...options(join(root, "state.json")), runnerDataDir: "fixture-root", send: true };
+    const deliveries: CacheBustEvent[] = [];
+    const logs: Array<Record<string, unknown>> = [];
+    const stdout: string[] = [];
+    const runnerSource = new AstrocyteRunnerMeterSource(async () => ({
+        call: async (_module, _method, params) => ({ result: {
+            rows: (params as { after?: string }).after ? [] : rows, next: null, through: "end",
+        } }),
+    }));
+    const deps = {
+        now: () => chainNow, listActiveSessions: () => [],
+        runnerHeads: new Map(rows.map(({ session }) => [session, { harness: "pi", decisions: [...decisions] }])),
+        runnerSource,
+        stdout: (line: string) => stdout.push(line), stderr: (line: string) => logs.push(JSON.parse(line)),
+        transport: { record: async (event: CacheBustEvent) => {
+            deliveries.push(event);
+            return { disposition: "delivered", committed_order: deliveries.length };
+        } },
+    };
+    await runSentinelOnce(settings, deps);
+    const counters = await runSentinelOnce(settings, deps);
+    const state = loadSentinelState(settings.stateFile).runner!;
+    return {
+        deliveries, counters, state, stdout,
+        alertText: deliveries.map((event) => agentDeliverRequest(event, settings.wakeAgentId, settings.wakeFromAgent).body.content),
+        observations: logs.filter((line) => line.kind === "cache_bust_sentinel_observation"),
+        summaries: logs.filter((line) => line.kind === "cache_bust_sentinel_summary"),
+        logs,
+    };
+}
+
+const chainBaseline = () => ({ ...chainRow("baseline", -2000, 60_000, 40_000), output: 20_000 });
+const shortRead = (read = 50_000) => chainRow("rewrite", -1000, read, 100_000 - read);
+const chainDecision = (offset: number, detail: string) =>
+    parseRunnerDecision(`${new Date(chainNow + offset).toISOString()} INFO ck-mc: session head: ${detail}`, "head")!;
+
+describe("runner cache chain", () => {
+    test("pinned samples parse into all five chain shapes", () => {
+        const sums = readFileSync(join(chainSampleDir, "SHA256SUMS"), "utf8").trim().split("\n");
+        expect(sums.map((line) => line.split(/\s+/)[1]).sort()).toEqual(["notice-feed-subscribe.json", "reply-feed-read.json"]);
+        for (const line of sums) {
+            const [hash, name] = line.split(/\s+/);
+            expect(createHash("sha256").update(readFileSync(join(chainSampleDir, name!))).digest("hex"), name).toBe(hash!);
+        }
+        expect(chainSample().rows.map((row) => [row.step_ref, Reflect.get(row, "cache_chain")])).toEqual([
+            ["continued", continued], ["expired", fullRequest("expired")],
+            ["first-request", fullRequest("first_request")], ["no-reason", { continued: false }],
+            ["no-chain", undefined],
+        ]);
+    });
+
+    test("rule 1: not_chained adds only the chain annotation to today's alert", async () => {
+        const before = await runChainRows([chainBaseline(), shortRead()]);
+        const fact = fullRequest("not_chained");
+        const after = await runChainRows([chainBaseline(), { ...shortRead(), cache_chain: fact }]);
+        expect(before.deliveries).toHaveLength(1);
+        expect(after.alertText[0]).toContain(chainText(fact));
+        expect(after.alertText.map((text) => text.replace(chainText(fact), ""))).toEqual(before.alertText);
+        expect(after.deliveries.map((event) => ({ ...event, payload: { ...event.payload,
+            first_divergence: event.payload.first_divergence.replace(chainText(fact), ""),
+        } }))).toEqual(before.deliveries);
+    });
+
+    test("rule 2: continuation budget uses the held reply's output and the existing read floor", async () => {
+        const current = shortRead(79_936);
+        expect((await runChainRows([chainBaseline(), current])).deliveries).toHaveLength(1);
+        const silent = await runChainRows([chainBaseline(), { ...current, cache_chain: continued }]);
+        expect(silent.deliveries).toEqual([]);
+        expect(silent.stdout).toEqual([]);
+        expect(silent.observations).toEqual([expect.objectContaining({
+            step: "rewrite", chain_rule: 2, cache_chain: continued, cache_read: 79_936,
+            expected_read: 99_936, previous_total: 100_000, shortfall: 20_000, previous_output: 20_000,
+        })]);
+        const over = await runChainRows([chainBaseline(), { ...shortRead(79_935), cache_chain: continued }]);
+        expect(over.alertText).toHaveLength(1);
+        expect(over.alertText[0]).toContain(chainText(continued));
+        const noOutput = await runChainRows([{ ...chainBaseline(), output: undefined }, { ...current, cache_chain: continued }]);
+        expect(noOutput.deliveries).toHaveLength(1);
+        expect(noOutput.observations).toEqual([]);
+        const noBaseline = await runChainRows([{ ...current, cache_chain: continued }]);
+        expect(noBaseline.deliveries).toEqual([]);
+        expect(noBaseline.observations).toEqual([]);
+    });
+
+    test("rule 3: first, expired and rejected excuse a positive read but not zero", async () => {
+        const before = await runChainRows([chainBaseline(), shortRead()]);
+        expect(before.deliveries).toHaveLength(1);
+        for (const reason of ["first", "expired", "rejected"]) {
+            const fact = fullRequest(reason);
+            const silent = await runChainRows([chainBaseline(), { ...shortRead(), cache_chain: fact }]);
+            expect(silent.deliveries, reason).toEqual([]);
+            expect(silent.stdout, reason).toEqual([]);
+            expect(silent.observations, reason).toEqual([expect.objectContaining({
+                step: "rewrite", chain_rule: 3, cache_chain: fact, cache_read: 50_000,
+                expected_read: 99_936, previous_total: 100_000, shortfall: 49_936,
+            })]);
+            const zero = await runChainRows([chainBaseline(), { ...shortRead(0), cache_chain: fact }]);
+            expect(zero.deliveries.map((event) => event.payload.divergence_class), reason).toEqual(["unexplained"]);
+            expect(zero.alertText[0], reason).toContain(chainText(fact));
+            expect(zero.observations).toEqual([]);
+        }
+        const small = await runChainRows([chainBaseline(), { ...shortRead(95_000), cache_chain: fullRequest("expired") }]);
+        expect(small.deliveries).toEqual([]);
+        expect(small.observations).toEqual([]);
+    });
+
+    test("rule 4: history_changed wakes for small and large unexplained rewrites", async () => {
+        const fact = fullRequest("history_changed");
+        for (const [read, rewritten, oldAlerts] of [[99_935, 65, 0], [50_000, 50_000, 1]] as const) {
+            expect((await runChainRows([chainBaseline(), shortRead(read)])).deliveries).toHaveLength(oldAlerts);
+            const result = await runChainRows([chainBaseline(), { ...shortRead(read), cache_chain: fact }]);
+            expect(result.deliveries.map((event) => [event.payload.divergence_class, event.payload.rewritten_tokens])).toEqual([["history_changed", rewritten]]);
+            expect(result.alertText[0]).toContain(`The history before the newest messages was rewritten (${rewritten} tokens).${chainText(fact)}`);
+        }
+    });
+
+    test("rule 4: a first metered history_changed row is observed but not alerted", async () => {
+        const fact = fullRequest("history_changed");
+        const current = chainRow("first", -1000, 60_000, 123);
+        const before = await runChainRows([current]);
+        const first = await runChainRows([{ ...current, cache_chain: fact }]);
+        expect(first.deliveries).toEqual(before.deliveries);
+        expect(first.stdout).toEqual(before.stdout);
+        expect(first.counters).toEqual(before.counters);
+        expect(first.observations).toEqual([expect.objectContaining({
+            session_id: "head", step: "first", chain_rule: 4, cache_chain: fact, cache_write: 123,
+            reason: "no_previous_metered_step",
+        })]);
+    });
+
+    test.each([
+        { name: "an accepted view", kind: "view", decisions: [chainDecision(-1500, "view 2 accepted (6 edits, no cut)")] },
+        { name: "a changed model", kind: "scope_changed", current: { model: "other" } },
+        { name: "a changed login", kind: "scope_changed", previous: { account_ref: "aaaaaa11" },
+            current: { account_ref: "bbbbbb22", cause: "account_or_model_changed" } },
+        { name: "a changed plan", kind: "plan_changed", decisions: [chainDecision(-1500, "signed floor moved to msg_42")] },
+        { name: "a provider-forgot ride", kind: "provider_forgot", decisions: [chainDecision(-1500, "ride [ChainReset], request None")] },
+        { name: "an expired cache", kind: "expired", previous: { occurred_at_ms: chainNow - 3_602_000 } },
+        { name: "a read at the healthy floor", kind: undefined, current: { cache_read: 99_936, cache_write: 64 } },
+    ])("rule 4: history_changed preserves the existing result for $name", async ({ kind, previous, current, decisions }) => {
+        const fact = fullRequest("history_changed");
+        const baseline = { ...chainBaseline(), ...previous };
+        const rewrite = { ...shortRead(), ...current };
+        const before = await runChainRows([baseline, rewrite], decisions);
+        const after = await runChainRows([baseline, { ...rewrite, cache_chain: fact }], decisions);
+        expect(before.deliveries).toEqual([]);
+        expect(after.deliveries).toEqual(before.deliveries);
+        expect(after.stdout).toEqual(before.stdout);
+        expect(after.counters).toEqual(before.counters);
+        const [plain] = Object.values(before.state.heads)[0]!.summary;
+        expect(plain).toMatchObject({ healthy: kind === undefined, step: "rewrite" });
+        expect(plain!.class).toBe(kind);
+        expect(Object.values(after.state.heads)[0]!.summary).toEqual([{ ...plain, cache_chain: fact }]);
+        expect(after.logs).toEqual(before.logs.map((log) => log.step === rewrite.step_ref ? { ...log, cache_chain: fact } : log));
+    });
+
+    test("rule 4: an explained history_changed rewrite only annotates an existing double rebuild alert", async () => {
+        const fact = fullRequest("history_changed");
+        const first = { ...shortRead(), step_ref: "first-view" };
+        const second = chainRow("second-view", -500, 60_000, 40_000);
+        const decisions = [chainDecision(-1500, "view 2 accepted (6 edits, no cut)"),
+            chainDecision(-750, "view 3 accepted (8 edits, no cut)")];
+        const before = await runChainRows([chainBaseline(), first, second], decisions);
+        const after = await runChainRows([chainBaseline(), first, { ...second, cache_chain: fact }], decisions);
+        expect(before.deliveries.map((event) => event.payload.divergence_class)).toEqual(["double_rebuild"]);
+        expect(after.deliveries.map((event) => event.payload.divergence_class)).toEqual(["double_rebuild"]);
+        expect(after.alertText[0]).toContain(chainText(fact));
+        expect(after.alertText[0]!.replace(chainText(fact), "")).toBe(before.alertText[0]!);
+    });
+
+    test("a rule 2 silence does not remove a wave member and rule 4 still wakes individually", async () => {
+        const history = fullRequest("history_changed");
+        const first = shortRead(0);
+        const next = chainRow("other-rewrite", -500, 0, 90_000, "other");
+        const before = [
+            { ...chainBaseline(), output: 100_000 }, chainRow("other-baseline", -1900, 90_000, 0, "other"),
+        ];
+        const legacy = await runChainRows([...before, first, next]);
+        const result = await runChainRows([...before, { ...first, cache_chain: continued }, { ...next, cache_chain: history }]);
+        expect(result.deliveries.map((event) => event.payload.divergence_class)).toEqual(["zero_read_wave", "history_changed"]);
+        expect(result.state.wave.open?.members.map((member) => member.session)).toEqual(legacy.state.wave.open?.members.map((member) => member.session));
+        expect(result.state.wave.open?.members.map((member) => member.session)).toEqual(["head", "other"]);
+        expect(result.alertText[0]).toContain(chainText(continued).trim());
+        expect(result.alertText[0]).toContain(chainText(history).trim());
+        expect(result.logs.filter((log) => log.kind === "runner_zero_read_wave_member")).toEqual([
+            expect.objectContaining({ session: "head", cache_chain: continued }),
+            expect.objectContaining({ session: "other", cache_chain: history }),
+        ]);
+    });
+
+    test("rule 5: account and model changes keep their classes, and a same-model request change names fixed fields", async () => {
+        const requestFact = fullRequest("request_changed");
+        const without = await runChainRows([chainBaseline(), shortRead()]);
+        const sameModel = await runChainRows([chainBaseline(), { ...shortRead(), cache_chain: requestFact }]);
+        expect(sameModel.alertText).toHaveLength(1);
+        expect(sameModel.alertText[0]).toContain(`${chainText(requestFact)}; the request's fixed fields changed`);
+        expect(sameModel.alertText[0]!.replace(`${chainText(requestFact)}; the request's fixed fields changed`, "")).toBe(without.alertText[0]!);
+
+        const scopeRows = [
+            { previous: { ...chainBaseline(), account_ref: "aaaaaa11" }, current: { ...shortRead(), account_ref: "bbbbbb22", cause: "account_or_model_changed" }, fact: fullRequest("account_changed") },
+            { previous: chainBaseline(), current: { ...shortRead(), model: "other" }, fact: requestFact },
+        ];
+        for (const { previous, current, fact } of scopeRows) {
+            const before = await runChainRows([previous, current]);
+            const after = await runChainRows([previous, { ...current, cache_chain: fact }]);
+            expect(before.deliveries).toEqual([]);
+            expect(after.deliveries).toEqual(before.deliveries);
+            const [plain] = Object.values(before.state.heads)[0]!.summary;
+            expect(plain?.class).toBe("scope_changed");
+            expect(Object.values(after.state.heads)[0]!.summary).toEqual([{ ...plain, cache_chain: fact }]);
+            if (fact.reason === "account_changed") expect(after.logs).toContainEqual(expect.objectContaining({ kind: "runner_cause_disagreement", cache_chain: fact }));
+        }
+    });
+
+    test("rule 6: first_request and an absent reason do not excuse the positive short read", async () => {
+        const samples = chainSample().rows;
+        const before = await runChainRows([chainBaseline(), shortRead()]);
+        expect(before.deliveries).toHaveLength(1);
+        for (const [sampleIndex, fact] of [[2, fullRequest("first_request")], [3, { continued: false }]] as const) {
+            const result = await runChainRows([chainBaseline(), { ...shortRead(), cache_chain: Reflect.get(samples[sampleIndex]!, "cache_chain") }]);
+            expect(result.observations).toEqual([]);
+            expect(result.alertText[0]).toContain(chainText(fact));
+            expect(result.alertText[0]!.replace(chainText(fact), "")).toBe(before.alertText[0]!);
+        }
+    });
+
+    test("malformed chains are absent and counted in the run summary without rejecting the page", async () => {
+        const malformed = [null, [], {}, { continued: 1 }, { continued: true, reason: "expired" },
+            { continued: false, reason: null }, { continued: false, reason: 17 }];
+        const rows = malformed.map((_, index) => chainRow(`bad-${index}`, -900 + index, 1, 0));
+        const broken = rows.map((row, index) => ({ ...row, cache_chain: malformed[index] }));
+        const page = decodeRunnerFeedPage({ result: { rows: broken, next: null, through: "end" } });
+        expect(page.rows).toEqual(rows);
+        const before = await runChainRows([chainBaseline(), ...rows]);
+        const result = await runChainRows([chainBaseline(), ...broken]);
+        expect(result.deliveries).toEqual(before.deliveries);
+        expect(result.deliveries).toHaveLength(1);
+        expect(result.summaries[0]).toMatchObject({ counters: { runner: { malformed_cache_chain: malformed.length } } });
+    });
 });

@@ -4,7 +4,7 @@ import { tagMessages } from "./tag-messages";
 import { registerTerminalToolArcTests } from "./terminal-tool-arc-test-support.test";
 
 registerTerminalToolArcTests("opencode", {
-    cleanup(db, sessionId, fixture, percentage) {
+    cleanup(db, sessionId, fixture, percentage, sizing) {
         const tagger = createTagger();
         tagger.initFromDb(sessionId, db);
         const tagged = tagMessages(sessionId, fixture.opencode, tagger, db);
@@ -22,6 +22,7 @@ registerTerminalToolArcTests("opencode", {
                     currentTotalInputTokens: percentage * 2000,
                     ceilingTokens: 200000 * 0.65,
                     usagePercentage: percentage,
+                    ...sizing,
                 },
             },
         );

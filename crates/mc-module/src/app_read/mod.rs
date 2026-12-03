@@ -405,6 +405,15 @@ pub struct AppRead {
     tx: mpsc::Sender<Command>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForgetScope {
+    Runner,
+    /// An agent-data install replaced the shared rows under this name.
+    SharedRows,
+    /// This name is no longer served under any runner on this computer.
+    MovedAway,
+}
+
 enum Command {
     #[cfg(test)]
     CacheStats(oneshot::Sender<(usize, usize)>),
@@ -417,7 +426,7 @@ enum Command {
     #[cfg(test)]
     Publish(Box<Snapshot>),
     Update(Update),
-    ForgetSession(SessionRef, bool),
+    ForgetSession(SessionRef, ForgetScope),
     /// The session's worker saved its projection and stopped: see
     /// [`Replica::release`].
     Release(SessionRef),
@@ -602,9 +611,7 @@ impl AppRead {
                         #[cfg(test)]
                         Command::Publish(snapshot) => replica.publish(*snapshot),
                         Command::Update(update) => replica.update(update),
-                        Command::ForgetSession(key, any_runner) => {
-                            replica.forget_session(&key, any_runner)
-                        }
+                        Command::ForgetSession(key, scope) => replica.forget_session(&key, scope),
                         Command::Release(key) => replica.release(&key),
                         Command::Read(method, params, reply) => {
                             let _ = reply.send(replica.read(&method, &params));
@@ -685,13 +692,9 @@ impl AppRead {
 
     /// Drop everything this projection holds for a session a move took
     /// away or replaced, so no read is answered from the rows the move took
-    /// or replaced. `any_runner` drops it under every runner, for an install
-    /// that replaced rows every runner of the session shares. See
-    /// [`Replica::forget_session`].
-    pub(crate) fn forget_session(&self, key: &SessionRef, any_runner: bool) {
-        let _ = self
-            .tx
-            .send(Command::ForgetSession(key.clone(), any_runner));
+    /// or replaced. See [`Replica::forget_session`].
+    pub(crate) fn forget_session(&self, key: &SessionRef, scope: ForgetScope) {
+        let _ = self.tx.send(Command::ForgetSession(key.clone(), scope));
     }
 
     /// The session's worker saved its projection and stopped: the snapshot
@@ -791,16 +794,15 @@ impl Replica {
     }
 
     /// Drop the session's projection, its message boundaries, the heads
-    /// captured for it, and the note that this process knows it. A read of
-    /// the session is then answered as for a session this process has
-    /// never seen, until its next Setup projects it again. Watchers of the
-    /// session are told it changed, so they read it again.
-    fn forget_session(&mut self, key: &SessionRef, any_runner: bool) {
+    /// captured for it, and the note that this process knows it. Any later
+    /// read that passes the gate must not use that projection. Watchers are
+    /// told it changed so they read it again.
+    fn forget_session(&mut self, key: &SessionRef, scope: ForgetScope) {
         let matches = |other: &SessionRef| {
-            if any_runner {
-                other.harness == key.harness && other.session == key.session
-            } else {
+            if scope == ForgetScope::Runner {
                 other == key
+            } else {
+                other.harness == key.harness && other.session == key.session
             }
         };
         let mut sessions: HashSet<SessionRef> = self
@@ -838,9 +840,13 @@ impl Replica {
             self.cache.active.remove(&session);
             self.cache.used.remove(&session);
             self.cache.pending.remove(&session);
-            if self.snapshots.remove(&session).is_some() || checkpoint {
+            let had_snapshot = self.snapshots.remove(&session).is_some();
+            if scope != ForgetScope::MovedAway && (had_snapshot || checkpoint) {
                 self.watches.changed(session);
             }
+        }
+        if scope == ForgetScope::MovedAway {
+            self.watches.chat_moved_away(&key.harness, &key.session);
         }
     }
 
@@ -1467,6 +1473,33 @@ pub(crate) fn pin_retired_session_kind(result: &mut Value, frozen_sample: &std::
         .get("session_kind")
         .expect("the frozen app reply carried session_kind")
         .clone();
+}
+
+/// Takes out of a live `sessions.page` or `dreamer.status` reply the members
+/// the v27 samples added (each session row's `note_count`, each task's
+/// `title` and `description`), so it can be checked against a sample set
+/// tagged before them. Asserts each row carried its count, so a reply that
+/// lost the member can't pass as an old one. Other replies are left alone.
+#[cfg(test)]
+pub(crate) fn without_v27_members(method: &str, result: &mut Value) {
+    match method {
+        "sessions.page" => {
+            let rows = result.get_mut("sessions").and_then(Value::as_array_mut);
+            for row in rows.into_iter().flatten() {
+                let row = row.as_object_mut().unwrap();
+                assert!(row.remove("note_count").is_some(), "{row:?}");
+            }
+        }
+        "dreamer.status" => {
+            let tasks = result.get_mut("tasks").and_then(Value::as_array_mut);
+            for task in tasks.into_iter().flatten() {
+                let task = task.as_object_mut().unwrap();
+                task.remove("title");
+                task.remove("description");
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

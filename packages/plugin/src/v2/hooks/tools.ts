@@ -1,4 +1,5 @@
 import { tool } from "@opencode-ai/plugin";
+import { DREAMER_AGENT } from "../../agents/dreamer";
 import type { MagicContextPluginConfig } from "../../config";
 import { isCompactionEnabled, isDreamerRunnable } from "../../config/agent-disable";
 import { resolveSessionProjectIdentity } from "../../features/magic-context/memory/session-identity-decision";
@@ -10,7 +11,12 @@ import { ensureProjectRegisteredFromOpenCodeDirectory } from "../../plugin/embed
 import { subagentToolRefusal } from "../../plugin/subagent-tool-policy";
 import { type Database, withAsyncPrivilegedWriter } from "../../shared/sqlite";
 import { createCtxExpandTools } from "../../tools/ctx-expand";
-import { createCtxMemoryListTools, createCtxMemoryTools } from "../../tools/ctx-memory";
+import {
+    createCtxMemoryListTools,
+    createCtxMemoryTools,
+    createDreamerMemoryTools,
+} from "../../tools/ctx-memory";
+import { CTX_MEMORY_CURATE_TOOL_NAME } from "../../tools/ctx-memory/constants";
 import { createCtxNoteTools } from "../../tools/ctx-note";
 import { createCtxReduceTools } from "../../tools/ctx-reduce";
 import { createCtxSearchTools } from "../../tools/ctx-search";
@@ -78,6 +84,7 @@ export async function registerTools(
                       agentSaveClassificationAnchor: (location) =>
                           agentSaveClassificationAnchor(location),
                   }),
+                  ...createDreamerMemoryTools(project),
                   ...createCtxMemoryListTools(project),
               }
             : {}),
@@ -96,7 +103,12 @@ export async function registerTools(
                     const refusal = subagentToolRefusal(db, name, call.sessionID, isInternalChild);
                     if (refusal) return { content: refusal };
                     // Admit write tools asynchronously before their synchronous storage helpers run.
-                    if (name === "ctx_memory" || name === "ctx_note" || name === "ctx_reduce")
+                    if (
+                        name === "ctx_memory" ||
+                        name === "ctx_note" ||
+                        name === "ctx_reduce" ||
+                        (name === CTX_MEMORY_CURATE_TOOL_NAME && call.agent === DREAMER_AGENT)
+                    )
                         await withAsyncPrivilegedWriter(db, () => undefined);
                     // Parse like OpenCode 1 does: keep unknown keys and fall back to
                     // the raw input on a type error. Each tool validates its own

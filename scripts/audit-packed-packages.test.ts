@@ -32,7 +32,7 @@ describe("packed audit exceptions", () => {
         const result = classifyHighFindings({ vulnerabilities: tomlChain() }, ROOT);
         expect(result.refused).toEqual([]);
         expect(result.accepted).toHaveLength(4);
-        expect(result.unusedExceptions).toEqual(["zod", "effect"]);
+        expect(result.unusedExceptions).toEqual(["zod", "effect", "cross-spawn"]);
     });
 
     it("refuses a toml advisory that is not on the list", () => {
@@ -74,7 +74,7 @@ describe("packed audit exceptions", () => {
         const result = classifyHighFindings({ vulnerabilities: {} }, ROOT);
         expect(result.accepted).toEqual([]);
         expect(result.refused).toEqual([]);
-        expect(result.unusedExceptions).toEqual(["toml", "zod", "effect"]);
+        expect(result.unusedExceptions).toEqual(["toml", "zod", "effect", "cross-spawn"]);
     });
 
     /** The shape npm audit reported for the packed plugin on 2026-11-10. */
@@ -92,7 +92,7 @@ describe("packed audit exceptions", () => {
         const result = classifyHighFindings({ vulnerabilities }, ROOT);
         expect(result.refused).toEqual([]);
         expect(result.accepted).toHaveLength(4);
-        expect(result.unusedExceptions).toEqual(["zod"]);
+        expect(result.unusedExceptions).toEqual(["zod", "cross-spawn"]);
     });
 
     it("effect exception refuses a widened advisory range", () => {
@@ -138,7 +138,7 @@ describe("packed audit exceptions", () => {
         const accepted = classifyHighFindings({ vulnerabilities: chain() }, ROOT);
         expect(accepted.refused).toEqual([]);
         expect(accepted.accepted).toHaveLength(5);
-        expect(accepted.unusedExceptions).toEqual(["effect"]);
+        expect(accepted.unusedExceptions).toEqual(["effect", "cross-spawn"]);
         for (const name of ["zod", "@opencode-ai/plugin", ROOT]) {
             const vulnerabilities: NonNullable<AuditReport["vulnerabilities"]> = chain();
             vulnerabilities[name].via?.push(advisory("GHSA-new-advisory"));
@@ -186,5 +186,53 @@ describe("packed audit exceptions", () => {
         delete fixed["@opencode-ai/plugin"];
         delete fixed[ROOT];
         expect(classifyHighFindings({ vulnerabilities: fixed }, ROOT).unusedExceptions).toContain("zod");
+    });
+
+    /** The report npm audit gives for the packed plugin since 2026-12-01. */
+    const crossSpawnChain = (): NonNullable<AuditReport["vulnerabilities"]> => ({
+        ...tomlChain(),
+        "cross-spawn": {
+            severity: "critical",
+            via: [{ ...advisory("GHSA-ghv9-86vm-4v8m"), range: ">=7.0.0 <7.1.0" }],
+        },
+        "@opencode-ai/sdk": { severity: "critical", via: ["cross-spawn"] },
+        "@opencode-ai/plugin": { severity: "critical", via: ["@opencode-ai/sdk", "effect"] },
+        [ROOT]: { severity: "critical", via: ["@opencode-ai/plugin", "@opencode-ai/sdk"] },
+    });
+
+    it("cross-spawn exception accepts the SDK's copy on both paths to the plugin", () => {
+        const result = classifyHighFindings({ vulnerabilities: crossSpawnChain() }, ROOT);
+        expect(result.refused).toEqual([]);
+        expect(result.accepted).toHaveLength(6);
+        expect(result.unusedExceptions).toEqual(["zod", "effect"]);
+    });
+
+    it("cross-spawn exception refuses another advisory, a widened range and another path", () => {
+        const second = crossSpawnChain();
+        second["cross-spawn"].via?.push(advisory("GHSA-new-advisory"));
+        expect(classifyHighFindings({ vulnerabilities: second }, ROOT).refused).toContain(
+            "cross-spawn (critical)",
+        );
+
+        const widened = crossSpawnChain();
+        widened["cross-spawn"].via = [{ ...advisory("GHSA-ghv9-86vm-4v8m"), range: "<8.0.0" }];
+        const widenedResult = classifyHighFindings({ vulnerabilities: widened }, ROOT);
+        expect(widenedResult.refused).toContain("cross-spawn (critical)");
+        expect(widenedResult.refused).toContain(`${ROOT} (critical)`);
+
+        // A dependency of ours that brings its own cross-spawn is not covered.
+        const otherPath = crossSpawnChain();
+        otherPath["some-other-dependency"] = { severity: "critical", via: ["cross-spawn"] };
+        otherPath[ROOT].via = ["@opencode-ai/plugin", "@opencode-ai/sdk", "some-other-dependency"];
+        const otherResult = classifyHighFindings({ vulnerabilities: otherPath }, ROOT);
+        expect(otherResult.refused).toContain("some-other-dependency (critical)");
+        expect(otherResult.refused).toContain(`${ROOT} (critical)`);
+
+        // A new advisory on the SDK itself is not covered either.
+        const sdkOwn = crossSpawnChain();
+        sdkOwn["@opencode-ai/sdk"].via?.push(advisory("GHSA-sdk-own"));
+        expect(classifyHighFindings({ vulnerabilities: sdkOwn }, ROOT).refused).toContain(
+            "@opencode-ai/sdk (critical)",
+        );
     });
 });

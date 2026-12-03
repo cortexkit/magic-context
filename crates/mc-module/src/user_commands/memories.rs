@@ -263,7 +263,40 @@ fn edit<'a>(
     ))
 }
 
-/// `<level>_memory_archive {ids}` and `<level>_memory_restore {ids}`.
+/// Why an archive or restore leaves one of the memories it names as it is.
+/// The preview counts each reason and an archive's run names each memory,
+/// both from the one list `status` builds, so the two never disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skip {
+    /// The change doesn't apply: archiving a memory that isn't live (already
+    /// archived, or merged into another), restoring one that isn't archived.
+    NotApplicable,
+    /// Restoring it would repeat a live memory.
+    Duplicate,
+    /// Its row holds a value undo history can't record.
+    Unrecordable,
+}
+
+/// The fact an archive's run answer gives one memory it left as it is, in
+/// the label form and states `dreamer_undo_run` uses for the memories it
+/// leaves alone, worded as the preview's counts are.
+fn archive_skip_fact(id: i64, skip: Skip) -> Fact {
+    let (reason, state) = match skip {
+        Skip::NotApplicable => ("already archived", "off"),
+        Skip::Unrecordable => ("history can't record", "unavailable"),
+        // Archiving never checks for a duplicate.
+        Skip::Duplicate => ("would repeat a live memory", "unavailable"),
+    };
+    Fact::new(format!("Memory {id}: {reason}"), FactValue::state(state))
+}
+
+/// The most facts a run's answer carries, as the user-commands contract
+/// allows.
+const MAX_FACTS: usize = 16;
+
+/// `<level>_memory_archive {ids}` and `<level>_memory_restore {ids}`. Both
+/// leave the memories they can't change as they are and count them in the
+/// preview; an archive's run answer also names each one.
 fn status<'a>(
     db: &'a ContextDb,
     owner: OwnerRef,
@@ -274,10 +307,11 @@ fn status<'a>(
     let ids = ids(args, "ids")?;
     let rows = owned(db, &owner, &ids, "ids")?;
     let version = stamp(Value::Array(rows.iter().map(row_state).collect()));
-    let (mut targets, mut skipped, mut duplicates, mut unrecordable) = (Vec::new(), 0, 0, 0);
+    // The memories left as they are, in the order the ids were sent.
+    let (mut targets, mut skips) = (Vec::new(), Vec::new());
     for memory in &rows {
         if !change.applies(memory) {
-            skipped += 1;
+            skips.push((memory.id, Skip::NotApplicable));
             continue;
         }
         let (duplicate, recordable) = read(db, |conn| {
@@ -294,9 +328,9 @@ fn status<'a>(
             Ok((duplicate, history_snapshot(conn, memory.id)?.is_some()))
         })?;
         if duplicate.is_some() {
-            duplicates += 1;
+            skips.push((memory.id, Skip::Duplicate));
         } else if !recordable {
-            unrecordable += 1;
+            skips.push((memory.id, Skip::Unrecordable));
         } else {
             targets.push(Target {
                 id: memory.id,
@@ -304,6 +338,12 @@ fn status<'a>(
             });
         }
     }
+    let counted = |kind: Skip| skips.iter().filter(|(_, skip)| *skip == kind).count();
+    let (skipped, duplicates, unrecordable) = (
+        counted(Skip::NotApplicable),
+        counted(Skip::Duplicate),
+        counted(Skip::Unrecordable),
+    );
     if targets.is_empty() {
         let reason = if duplicates > 0 {
             "duplicate_content"
@@ -364,7 +404,29 @@ fn status<'a>(
             db.with_connection(|conn| person::set_status(conn, &owner, &targets, change))
                 .map_err(|error| person_refused(&command, error))?;
             changed(db, &owner);
-            Ok(applied(vec![count(done, targets.len(), Some("memories"))]))
+            let mut facts = vec![count(done, targets.len(), Some("memories"))];
+            // An archive names each memory it left as it is, after the
+            // count, while the answer has room; the last fact counts any it
+            // had no room to name. A restore's answer stays the count.
+            if change == Status::Archive && !skips.is_empty() {
+                let room = MAX_FACTS - facts.len();
+                let named = if skips.len() > room {
+                    room - 1
+                } else {
+                    skips.len()
+                };
+                for (id, skip) in skips.iter().take(named) {
+                    facts.push(archive_skip_fact(*id, *skip));
+                }
+                if named < skips.len() {
+                    facts.push(count(
+                        "More unchanged",
+                        skips.len() - named,
+                        Some("memories"),
+                    ));
+                }
+            }
+            Ok(applied(facts))
         }),
     ))
 }

@@ -217,6 +217,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
         // The soft window-budget flag and ride cause are diagnostic only:
         // neither grants rebuild permission nor starts a summary.
         cortexkit_role_compaction::COMPACTION_LIMITS_PROVIDES.to_owned(),
+        cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_RENDER_FAILED_PROVIDES.to_owned(),
         // The runner serves history whose part numbers it can't establish
         // (entries marked `numbers_unknown`, parts without `tag`) only to
@@ -240,6 +241,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
         // `role.describe`. Without them core composes Magic Context
         // into no plan: no tools, no compaction, no `pre_user` hook.
         cortexkit_role_tool_provider::PROVIDES.to_owned(),
+        cortexkit_role_tool_provider::STOP_SESSION_V1.to_owned(),
         step::PROVIDES.to_owned(),
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_owned(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_owned(),
@@ -1143,6 +1145,17 @@ impl RunnerClient for SubcRunnerClient {
     }
 
     async fn cancel_child_run(&self, child: &Child, run_id: &str) -> Result<bool, ClientError> {
+        self.cancel_child_run_outcome(child, run_id)
+            .await
+            .map(|outcome| matches!(outcome, crate::client::ChildCancel::Accepted))
+    }
+
+    async fn cancel_child_run_outcome(
+        &self,
+        child: &Child,
+        run_id: &str,
+    ) -> Result<crate::client::ChildCancel, ClientError> {
+        use crate::client::ChildCancel;
         use cortexkit_role_llm_runner::run::{RunCancelReply, RunCancelRequest};
         let epoch = match self.consumer().await {
             Ok(consumer) => consumer.current_epoch(),
@@ -1157,13 +1170,17 @@ impl RunnerClient for SubcRunnerClient {
             )
             .await;
         if !declared {
-            return Ok(false);
+            return Ok(ChildCancel::Refused);
         }
         let request = RunCancelRequest::new(run_id);
         let reply: RunCancelReply = self
             .child_call(child, cortexkit_role_llm_runner::ops::RUN_CANCEL, &request)
             .await?;
-        Ok(matches!(reply, RunCancelReply::Ack))
+        Ok(match reply {
+            RunCancelReply::Ack => ChildCancel::Accepted,
+            RunCancelReply::NotActive => ChildCancel::NotActive,
+            _ => ChildCancel::Refused,
+        })
     }
 
     async fn retract_child_send(
@@ -2301,8 +2318,19 @@ impl Handler {
             .lock()
             .expect("bound routes")
             .get(&channel)
-            .cloned()
-            .ok_or_else(|| Refusal::new(codes::ROUTE_UNBOUND, "no route was bound", None))?;
+            .cloned();
+        let Some(bound) = bound else {
+            if let Ok(call) = tool_call(body) {
+                if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                    return self.stop_session(None, &call).await;
+                }
+            }
+            return Err(Refusal::new(
+                codes::ROUTE_UNBOUND,
+                "no route was bound",
+                None,
+            ));
+        };
         let answer = match bound.role {
             RouteRole::Compaction => self.compaction(&bound.route, body, handle).await?,
             // Catalog answers are served as the exact canonical bytes the
@@ -2310,6 +2338,10 @@ impl Handler {
             RouteRole::Tools => {
                 if bound.lab_scope {
                     if let Some(lab) = self.module.lab_child(&bound.route) {
+                        let call = tool_call(body)?;
+                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                            return self.stop_session(Some(&bound.route), &call).await;
+                        }
                         return lab_tool(body, lab, false).await;
                     }
                 }
@@ -2324,6 +2356,10 @@ impl Handler {
             RouteRole::Discovery => {
                 if bound.lab_scope {
                     if let Some(lab) = self.module.lab_child(&bound.route) {
+                        let call = tool_call(body)?;
+                        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+                            return self.stop_session(None, &call).await;
+                        }
                         return lab_tool(body, lab, true).await;
                     }
                 }
@@ -2417,6 +2453,9 @@ impl Handler {
         handle: Option<&subc_client_rs::ModuleHandle>,
     ) -> Result<Vec<u8>, Refusal> {
         let call = tool_call(body)?;
+        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+            return self.stop_session(None, &call).await;
+        }
         self.role_op(route, &call, handle).await.unwrap_or_else(|| {
             Err(Refusal::new(
                 codes::UNKNOWN_ROUTE_ROLE,
@@ -2424,6 +2463,33 @@ impl Handler {
                 None,
             ))
         })
+    }
+
+    async fn stop_session(
+        &self,
+        route: Option<&Route>,
+        call: &ToolCallRequest,
+    ) -> Result<Vec<u8>, Refusal> {
+        use cortexkit_role_tool_provider::stop_session::{check_request, SessionKey};
+
+        let key = route
+            .filter(|route| {
+                route.session.harness != MODULE_LEVEL_HARNESS && !route.session.session.is_empty()
+            })
+            .map(|route| {
+                SessionKey::new(
+                    &route.session.runner,
+                    &route.session.harness,
+                    &route.session.session,
+                )
+            });
+        let args = check_request(call, key.as_ref())
+            .map_err(|error| Refusal::new(&error.code, error.message, error.detail))?;
+        let reply = self
+            .module
+            .stop_session(key.expect("validated session bind"), args.request_id)
+            .await;
+        Ok(serde_json::to_vec(reply.as_ref()).expect("stop replies serialize"))
     }
 
     /// [`Handler::tool_at`] for a call received at `Instant::now()`.
@@ -2444,6 +2510,9 @@ impl Handler {
         handle: Option<&subc_client_rs::ModuleHandle>,
     ) -> Result<Vec<u8>, Refusal> {
         let call = tool_call(body)?;
+        if call.name == cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION {
+            return self.stop_session(Some(route), &call).await;
+        }
         if let Some(answer) = self.role_op(route, &call, handle).await {
             return answer;
         }
@@ -3418,6 +3487,10 @@ fn may_have_arrived(outcome_unknown: bool, never_forwarded: Option<bool>) -> boo
 mod lifecycle_tests;
 
 #[cfg(test)]
+#[path = "transport_stop_session_tests.rs"]
+mod stop_session_tests;
+
+#[cfg(test)]
 #[path = "transport_slow_answer_tests.rs"]
 mod slow_answer_tests;
 
@@ -3442,6 +3515,10 @@ mod project_catalog_tests;
 #[cfg(test)]
 #[path = "tool_conformance_tests.rs"]
 mod tool_conformance_tests;
+
+#[cfg(test)]
+#[path = "transport_media_limits_tests.rs"]
+mod media_limits_tests;
 
 #[cfg(test)]
 #[path = "agent_data/transport_tests.rs"]
@@ -4485,6 +4562,7 @@ mod manifest_tests {
             "compaction-signed-floor/v1",
             "compaction-notes-tokens/v1",
             "compaction-limits/v1",
+            "compaction-media-limits/v1",
             "compaction-statement-seq/v1",
             "tool-provider/v1",
             "step-transform-provider/v2",

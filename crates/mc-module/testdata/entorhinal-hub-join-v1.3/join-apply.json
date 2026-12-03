@@ -1,0 +1,8 @@
+[
+  {"op":"hub.join_apply","request":{"report_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"principal":{"kind":"direct"},"reply":{"code":"no_join_pending","detail":null,"message":"there is no hub join waiting for review"}},
+  {"op":"hub.join_apply","request":{"report_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"principal":{"kind":"direct"},"reply":{"code":"pending_writes","detail":{"count":1},"message":"this computer has changes not yet confirmed by its previous hub; switch back to it, let them finish, then join again"}},
+  {"op":"hub.join_apply","request":{"report_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"principal":{"kind":"direct"},"reply":{"code":"join_report_changed","detail":null,"message":"the join report changed; review it again"}},
+  {"op":"hub.join_apply","request":{"report_digest":"c4a1a1064437076f8c09b39a32161af22a0eb817c3e7ea1a6f8a139a69bc336c"},"principal":{"kind":"direct"},"reply":{"code":"operator_declined","detail":null,"message":"the operator declined this write at the prompt"}},
+  {"op":"hub.join_apply","request":{"report_digest":"c4a1a1064437076f8c09b39a32161af22a0eb817c3e7ea1a6f8a139a69bc336c"},"principal":{"kind":"direct"},"reply":{"code":"operator_presence_unavailable","detail":null,"message":"operator confirmation is unavailable on this machine"}},
+  {"op":"hub.join_apply","request":{"report_digest":"c4a1a1064437076f8c09b39a32161af22a0eb817c3e7ea1a6f8a139a69bc336c"},"principal":{"kind":"direct"},"reply":{"result":{"id_changes":[{"kind":"project","new_id":"pj-0000000000000002","old_id":"pj-0000000000000001"},{"kind":"agent","new_id":"agent_0000000000000014","old_id":"agent_000000000000000a"}]}}}
+]

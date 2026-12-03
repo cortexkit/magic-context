@@ -26,6 +26,7 @@ import {
     type GhCommandResult,
     submitGithubIssue,
 } from "../lib/github-issue";
+import { checkHostSqliteRuntimes } from "../lib/host-sqlite-runtime";
 import { capBodyToGithubLimit, getLogSessionIds, prepareIssueReport } from "../lib/issue-body";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import {
@@ -47,15 +48,23 @@ import {
     getOmpSessionsRoot,
     getOmpUserConfigPath,
 } from "../lib/paths";
+import { findPiTokenizerIssues } from "../lib/pi-tokenizer-doctor";
 import { type PromptIO, promptIO } from "../lib/prompts";
+import { compareSemverPrecedence } from "./doctor-opencode2-cache";
 
 const MIN_OMP_VERSION = "17.1.7";
+const OMP_PLUGIN_UPGRADE = `Run \`omp plugin install ${OMP_PLUGIN_PACKAGE}@latest\`, then restart running Oh My Pi sessions.`;
 type Status = "pass" | "warn" | "fail" | "info";
+interface PluginVersions {
+    installedVersion: string;
+    cliVersion: string;
+}
 interface CheckResult {
     status: Status;
     message: string;
     /** Fixed text with no paths or values, used verbatim by the issue report. */
     issueMessage?: string;
+    outdatedPlugin?: PluginVersions;
 }
 interface RepairPlan {
     installPlugin: boolean;
@@ -125,6 +134,15 @@ function isOlderThan(value: string | null, minimum: string): boolean {
         if (left[index] !== right[index]) return left[index] < right[index];
     }
     return false;
+}
+
+export function isInstalledPluginOutdated(installedVersion: string, cliVersion: string): boolean {
+    const comparison = compareSemverPrecedence(installedVersion, cliVersion);
+    return comparison !== null && comparison < 0;
+}
+
+function outdatedPluginMessage({ installedVersion, cliVersion }: PluginVersions): string {
+    return `${OMP_PLUGIN_PACKAGE} ${installedVersion} is older than Magic Context CLI ${cliVersion}. ${OMP_PLUGIN_UPGRADE}`;
 }
 
 function add(results: CheckResult[], status: Status, message: string): void {
@@ -226,7 +244,17 @@ async function runHealthChecks(options: {
                     add(results, "fail", `${OMP_PLUGIN_PACKAGE} is installed but disabled in OMP`);
                     repairPlan.installPlugin = true;
                 } else {
-                    add(results, "pass", `${OMP_PLUGIN_PACKAGE} ${plugin.version} is enabled`);
+                    const cliVersion = selfVersion();
+                    if (isInstalledPluginOutdated(plugin.version, cliVersion)) {
+                        const outdatedPlugin = { installedVersion: plugin.version, cliVersion };
+                        results.push({
+                            status: "warn",
+                            message: outdatedPluginMessage(outdatedPlugin),
+                            outdatedPlugin,
+                        });
+                    } else {
+                        add(results, "pass", `${OMP_PLUGIN_PACKAGE} ${plugin.version} is enabled`);
+                    }
                     const manifest = pluginDeclaresOmp(plugin.path);
                     if (manifest === true)
                         add(results, "pass", "Plugin exposes an OMP/Pi extension manifest");
@@ -234,6 +262,15 @@ async function runHealthChecks(options: {
                         add(results, "fail", "Installed plugin has no OMP/Pi extension manifest");
                     else add(results, "warn", "Could not inspect the installed plugin manifest");
                 }
+
+                if (plugin.path)
+                    results.push(
+                        ...findPiTokenizerIssues([plugin.path], {
+                            cwd: options.cwd,
+                            executablePath: omp.path,
+                            harness: "omp",
+                        }),
+                    );
 
                 const compaction = options.deps.getOmpSetting(omp.path, "compaction.enabled");
                 if (compaction === false) add(results, "pass", "OMP native compaction is disabled");
@@ -361,6 +398,13 @@ async function runHealthChecks(options: {
         add(results, "info", `OMP non-global config: ${source}`);
     }
     const logFiles = options.deps.inspectMagicContextLogs("omp");
+    if (omp && pluginVersion !== null) {
+        for (const result of checkHostSqliteRuntimes([
+            { harness: "omp", binaryPath: omp.path, files: logFiles },
+        ])) {
+            add(results, result.status, result.message);
+        }
+    }
     const existingLogFiles = logFiles.filter((file) => file.exists);
     if (existingLogFiles.length === 0) {
         add(
@@ -476,10 +520,12 @@ function ompIssueBody(
         "",
         "## OMP diagnostics",
         `- Magic Context CLI: v${selfVersion()}`,
-        ...report.results.map(
-            (result) =>
-                `- ${result.status.toUpperCase()}: ${result.issueMessage ?? privacy.healthMessage(result.message)}`,
-        ),
+        ...report.results.map((result) => {
+            const message = result.outdatedPlugin
+                ? outdatedPluginMessage(privacy.report(result.outdatedPlugin))
+                : (result.issueMessage ?? privacy.healthMessage(result.message));
+            return `- ${result.status.toUpperCase()}: ${message}`;
+        }),
         "",
         "## Recent errors (last 20, sanitized)",
         recentErrorLines.length === 0
@@ -643,7 +689,7 @@ export async function runDoctor(options: RunOmpDoctorOptions = {}): Promise<numb
     if (options.fix || options.force) {
         // Changed extension modules need a restart: https://omp.sh/docs/plugins#reload-an-active-session
         prompts.log.info(
-            `Doctor does not upgrade the installed Oh My Pi plugin. Run \`omp plugin install ${OMP_PLUGIN_PACKAGE}@latest\`, then restart running Oh My Pi sessions.`,
+            `Doctor does not upgrade the installed Oh My Pi plugin. ${OMP_PLUGIN_UPGRADE}`,
         );
     }
     if (options.fix && !options.force) {
