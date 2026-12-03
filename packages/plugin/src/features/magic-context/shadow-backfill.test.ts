@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +41,8 @@ import {
     registerProjectEmbedding,
     registerProjectShadowEmbedding,
     sweepStaleEmbeddingIdentitiesForProject,
+    unregisterProjectEmbedding,
+    unregisterProjectShadowEmbedding,
 } from "./project-embedding-registry";
 import { recordSessionProjectIdentity } from "./session-project-storage";
 import { closeDatabase, openDatabase } from "./storage";
@@ -340,6 +342,81 @@ describe("shadow embedding historical backfill", () => {
         expect(listShadowBackfillStalls(db, project)).toEqual([]);
     });
 
+    it("rate limits stalled overflow even when each producer adds a new row", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-overflow-rate-limit";
+        let shadowCalls = 0;
+        _setShadowBackfillNowForTests(() => 100_000);
+        useFakeProviders((_config, texts) => {
+            shadowCalls += 1;
+            return texts.map(() => null);
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-overflow-rate-limit",
+        );
+        seedPrimaryMemories(db, project, 1);
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-rate-limit"),
+            "/tmp/shadow-overflow-rate-limit",
+        );
+        await flushShadowEmbeddingBacklog();
+        for (let i = 0; i < 5; i++) {
+            const memory = insertMemory(db, {
+                projectPath: project,
+                category: "CONSTRAINTS",
+                content: `new overflow row ${i}`,
+            });
+            saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
+            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
+            await flushShadowEmbeddingBacklog();
+        }
+        expect(shadowCalls).toBe(1);
+        expect(getShadowBackfillStopReason(project, "memory")).toBe("stalled_no_progress");
+        expect(getShadowBackfillRemaining(db, project).memory).toBe(6);
+    });
+
+    it("stalls a failed historical submission even when its cohort changes during the call", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-overflow-cohort-change";
+        let shadowCalls = 0;
+        useFakeProviders((_config, texts) => {
+            shadowCalls += 1;
+            if (shadowCalls === 1) {
+                const memory = insertMemory(db, {
+                    projectPath: project,
+                    category: "CONSTRAINTS",
+                    content: "new row during failed historical submission",
+                });
+                saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
+            }
+            return texts.map(() => null);
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-overflow-cohort-change",
+        );
+        seedPrimaryMemories(db, project, 1);
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-cohort-change"),
+            "/tmp/shadow-overflow-cohort-change",
+        );
+        await flushShadowEmbeddingBacklog();
+        expect(shadowCalls).toBe(1);
+        expect(getShadowBackfillStopReason(project, "memory")).toBe("stalled_no_progress");
+        expect(getShadowBackfillRemaining(db, project).memory).toBe(2);
+    });
+
     it("takes a first item over the byte budget and recovers all IDs of a batch over the row limit", async () => {
         useFakeProviders();
         const db = useTempDb();
@@ -510,6 +587,85 @@ describe("shadow embedding historical backfill", () => {
 
     it("recovers chunk producer overflow by historical scan", async () => {
         await expectProducerOverflowRecovered("chunk");
+    });
+
+    async function expectDelayedOverflow(dispose: "shadow" | "project" | false): Promise<void> {
+        const db = useTempDb();
+        const project = "git:shadow-overflow-wake";
+        const recovered = Promise.withResolvers<void>();
+        let now = 100_000;
+        let shadowCalls = 0;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders((_config, texts) => {
+            shadowCalls += 1;
+            if (shadowCalls === 1) return texts.map(() => null);
+            recovered.resolve();
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-overflow-wake",
+        );
+        seedPrimaryMemories(db, project, 1);
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-wake"),
+            "/tmp/shadow-overflow-wake",
+        );
+        await flushShadowEmbeddingBacklog();
+        now += 59_980;
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: "delayed overflow row",
+        });
+        saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
+        const schedule = spyOn(globalThis, "setTimeout");
+        let timer: ReturnType<typeof setTimeout>;
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
+            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
+            expect(schedule).toHaveBeenCalledTimes(1);
+            timer = schedule.mock.results[0].value;
+        } finally {
+            schedule.mockRestore();
+        }
+        expect(shadowCalls).toBe(1);
+        if (dispose) {
+            const clear = spyOn(globalThis, "clearTimeout");
+            try {
+                if (dispose === "shadow") unregisterProjectShadowEmbedding(project);
+                else await unregisterProjectEmbedding(project);
+                expect(clear).toHaveBeenCalledWith(timer);
+            } finally {
+                clear.mockRestore();
+            }
+            return;
+        }
+        now += 20;
+        await recovered.promise;
+        await flushShadowEmbeddingBacklog();
+        expect(shadowCalls).toBe(2);
+        const primary = loadAllEmbeddings(db, project, primaryModelId(project));
+        const shadow = loadAllEmbeddings(db, project, shadowModelId(project));
+        expect(new Set(shadow.keys())).toEqual(new Set(primary.keys()));
+        expect(shadow.size).toBe(2);
+    }
+
+    it("retries stalled overflow after the delay without another enqueue", async () => {
+        await expectDelayedOverflow(false);
+    });
+
+    it("clears the delayed overflow timer when the shadow lane is disposed", async () => {
+        await expectDelayedOverflow("shadow");
+    });
+
+    it("clears the delayed overflow timer when the project is unregistered", async () => {
+        await expectDelayedOverflow("project");
     });
 
     it("re-embeds the historical corpus under the new identity after a rotation, in bounded chunks", async () => {

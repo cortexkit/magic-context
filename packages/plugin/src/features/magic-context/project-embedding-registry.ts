@@ -242,6 +242,7 @@ interface ShadowQueueItem {
     projectIdentity: string;
     scope: ShadowScope;
     ids: string[];
+    historical?: true;
 }
 
 const shadowRegistrations = new Map<string, ShadowEmbeddingRegistration>();
@@ -252,6 +253,8 @@ const SHADOW_MAX_QUEUED_ENTRIES = 64;
 const SHADOW_MAX_ITEMS_PER_TICK = 64;
 const SHADOW_MAX_BYTES_PER_TICK = 512 * 1024;
 const SHADOW_MAX_WALL_CLOCK_MS = 2_000;
+// New rows can change the provider request key before its duplicate budget expires.
+const SHADOW_OVERFLOW_RETRY_INTERVAL_MS = 60_000;
 const SHADOW_RESUBMIT_WINDOW_MS = 60 * 60 * 1000;
 const SHADOW_BACKFILL_PROVENANCE_KEY = "_magicContextShadowBackfill";
 
@@ -264,6 +267,8 @@ const SHADOW_BACKFILL_PROVENANCE_KEY = "_magicContextShadowBackfill";
  * (see pumpShadowBackfill). A scope drops out once its missing set is empty.
  */
 const pendingShadowBackfills = new Map<string, Set<ShadowScope>>();
+type ShadowOverflowRetryTimer = ReturnType<typeof setTimeout>;
+const shadowOverflowRetryTimers = new Map<string, Map<ShadowScope, ShadowOverflowRetryTimer>>();
 /**
  * Last missing-id batch enqueued per `${projectIdentity}:${scope}`. Used as a
  * stall guard: if a pump produces the exact same id set as the previous one,
@@ -1593,6 +1598,7 @@ export function registerProjectShadowEmbedding(
     shadowRegistrations.set(projectIdentity, registration);
     dbForShadowQueue.set(projectIdentity, db);
     if (prior) {
+        clearShadowOverflowRetries(projectIdentity);
         disposeProvider(prior.provider);
         for (const scope of ["memory", "commit", "chunk"] as const) {
             const scopeKey = `${projectIdentity}:${scope}`;
@@ -1704,29 +1710,60 @@ export function enqueueShadowEmbeddingItems(
     scope: ShadowScope,
     ids: readonly string[],
 ): void {
-    const shadow = shadowRegistrations.get(projectIdentity);
-    if (ids.length === 0 || !shadow) return;
+    if (ids.length === 0 || !shadowRegistrations.has(projectIdentity)) return;
     if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES || ids.length > SHADOW_MAX_ITEMS_PER_TICK) {
-        const db = dbForShadowQueue.get(projectIdentity);
-        const primary = projectRegistrations.get(projectIdentity);
-        if (!db || !primary) return;
-        if (scope === "memory" && !primary.features.memoryEnabled) return;
-        if (shadowModelIdForScope(primary, scope) === "off") return;
-        const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
-        if (!pending.has(scope)) {
-            // The primary lane stores the rows before enqueue. Clear the stall to let backfill run.
-            resetShadowBackfillProgress(
-                db,
-                projectIdentity,
-                scope,
-                shadowModelIdForScope(shadow, scope),
-            );
-            pending.add(scope);
-            pendingShadowBackfills.set(projectIdentity, pending);
-        }
-    } else {
-        shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
+        armShadowOverflowBackfill(projectIdentity, scope);
+        return;
     }
+    shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
+    startShadowWorker();
+}
+
+function clearShadowOverflowRetries(projectIdentity: string): void {
+    const timers = shadowOverflowRetryTimers.get(projectIdentity);
+    if (!timers) return;
+    for (const timer of timers.values()) clearTimeout(timer);
+    shadowOverflowRetryTimers.delete(projectIdentity);
+}
+
+function armShadowOverflowBackfill(projectIdentity: string, scope: ShadowScope): void {
+    const db = dbForShadowQueue.get(projectIdentity);
+    const primary = projectRegistrations.get(projectIdentity);
+    const shadow = shadowRegistrations.get(projectIdentity);
+    if (!db || !primary || !shadow) return;
+    if (scope === "memory" && !primary.features.memoryEnabled) return;
+    if (shadowModelIdForScope(primary, scope) === "off") return;
+    const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
+    const timers =
+        shadowOverflowRetryTimers.get(projectIdentity) ??
+        new Map<ShadowScope, ShadowOverflowRetryTimer>();
+    if (pending.has(scope) || timers.has(scope)) return;
+
+    const modelId = shadowModelIdForScope(shadow, scope);
+    const state = getPersistedShadowBackfillState(db, projectIdentity, scope, modelId);
+    const stoppedAt = state?.stoppedAt;
+    if (state?.stopReason === "stalled_no_progress" && typeof stoppedAt === "number") {
+        const retryIn = stoppedAt + SHADOW_OVERFLOW_RETRY_INTERVAL_MS - shadowBackfillNow();
+        if (retryIn > 0) {
+            const timer = setTimeout(
+                () => {
+                    timers.delete(scope);
+                    if (timers.size === 0) shadowOverflowRetryTimers.delete(projectIdentity);
+                    armShadowOverflowBackfill(projectIdentity, scope);
+                },
+                Math.min(retryIn, SHADOW_OVERFLOW_RETRY_INTERVAL_MS),
+            );
+            (timer as { unref?: () => void }).unref?.();
+            timers.set(scope, timer);
+            shadowOverflowRetryTimers.set(projectIdentity, timers);
+            return;
+        }
+    }
+
+    // The primary lane stores the rows before enqueue. Clear the stall to let backfill run.
+    resetShadowBackfillProgress(db, projectIdentity, scope, modelId);
+    pending.add(scope);
+    pendingShadowBackfills.set(projectIdentity, pending);
     startShadowWorker();
 }
 
@@ -1960,8 +1997,12 @@ function pumpShadowBackfill(): void {
                 );
                 continue;
             }
-            if (shadowBackfillLastIds.get(stallKey) === batch.signature) {
-                const lastOutcome = shadowBackfillLastWriteOutcomes.get(stallKey);
+            const lastOutcome = shadowBackfillLastWriteOutcomes.get(stallKey);
+            if (
+                shadowBackfillLastIds.get(stallKey) === batch.signature ||
+                lastOutcome?.refusalReason === "provider_returned_no_vectors" ||
+                lastOutcome?.refusalReason === "duplicate_submission_budget"
+            ) {
                 const writeRefusalReason =
                     lastOutcome?.refusalReason ??
                     (lastOutcome && lastOutcome.writes > 0
@@ -1992,7 +2033,7 @@ function pumpShadowBackfill(): void {
                 continue;
             }
             shadowBackfillLastIds.set(stallKey, batch.signature);
-            shadowQueue.push({ projectIdentity, scope, ids: batch.ids });
+            shadowQueue.push({ projectIdentity, scope, ids: batch.ids, historical: true });
         }
         if (scopes.size === 0) pendingShadowBackfills.delete(projectIdentity);
     }
@@ -2026,8 +2067,10 @@ function maybeArmShadowBackfill(
     if (untrustedLoadProjects.has(projectIdentity)) return;
     const primary = projectRegistrations.get(projectIdentity);
     if (!primary) return;
+    if (manualBackfill) clearShadowOverflowRetries(projectIdentity);
     const pending = new Set<ShadowScope>();
     for (const scope of ["memory", "commit", "chunk"] as const) {
+        if (shadowOverflowRetryTimers.get(projectIdentity)?.has(scope)) continue;
         const primaryModelId = shadowModelIdForScope(primary, scope);
         const shadowModelId = shadowModelIdForScope(shadow, scope);
         const stallKey = `${projectIdentity}:${scope}`;
@@ -2531,14 +2574,14 @@ async function runShadowWorker(): Promise<void> {
             shadowRegistrations.get(item.projectIdentity)?.generation === generationAtStart;
         try {
             const outcome = await processShadowQueueItem(item);
-            if (isStillCurrent()) {
+            if (item.historical && isStillCurrent()) {
                 shadowBackfillLastWriteOutcomes.set(
                     `${item.projectIdentity}:${item.scope}`,
                     outcome,
                 );
             }
         } catch (error) {
-            if (isStillCurrent()) {
+            if (item.historical && isStillCurrent()) {
                 shadowBackfillLastWriteOutcomes.set(`${item.projectIdentity}:${item.scope}`, {
                     writes: 0,
                     refusalReason: "provider_returned_no_vectors",
@@ -2590,6 +2633,7 @@ export function registerProjectInObservationMode(
 
 export function unregisterProjectShadowEmbedding(projectIdentity: string): void {
     const shadow = shadowRegistrations.get(projectIdentity);
+    clearShadowOverflowRetries(projectIdentity);
     shadowRegistrations.delete(projectIdentity);
     dbForShadowQueue.delete(projectIdentity);
     pendingShadowBackfills.delete(projectIdentity);
@@ -2615,6 +2659,7 @@ export function unregisterProjectEmbedding(projectIdentity: string): Promise<voi
     const prior = projectRegistrations.get(projectIdentity);
     const shadow = shadowRegistrations.get(projectIdentity);
     if (!prior && !shadow) return Promise.resolve();
+    clearShadowOverflowRetries(projectIdentity);
     projectRegistrations.delete(projectIdentity);
     shadowRegistrations.delete(projectIdentity);
     dbForShadowQueue.delete(projectIdentity);
@@ -3985,6 +4030,9 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
     shadowRegistrations.clear();
     shadowQueue.length = 0;
     pendingShadowBackfills.clear();
+    for (const projectIdentity of shadowOverflowRetryTimers.keys()) {
+        clearShadowOverflowRetries(projectIdentity);
+    }
     shadowBackfillLastIds.clear();
     shadowBackfillStopReasons.clear();
     shadowBackfillLastWriteOutcomes.clear();
