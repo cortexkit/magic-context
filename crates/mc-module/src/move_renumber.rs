@@ -1604,13 +1604,16 @@ impl Rewrite<'_> {
                 (member.start_message, member.end_message) = mapped;
             }
             if changed {
+                let mapped_fingerprint = fingerprint(&writer_input(&mapped_members));
                 self.plan.execute(
                     "UPDATE history_stretches SET first_message=?1,last_message=?2,input_fingerprint=?3
                          WHERE session_id=?4 AND harness=?5 AND stretch_index=?6
                          AND first_sequence=?7 AND last_sequence=?8 AND first_message=?9 AND last_message=?10 AND input_fingerprint=?11",
-                     params![first, last, fingerprint(&writer_input(&mapped_members)), self.session, self.harness, id,
+                     params![first, last, mapped_fingerprint, self.session, self.harness, id,
                          stretch.first_sequence, stretch.last_sequence, old_first, old_last, stretch.input_fingerprint],
                 )?;
+                self.plan
+                    .note_stretch_coordinates(id, first, last, mapped_fingerprint);
             }
         }
         Ok(())

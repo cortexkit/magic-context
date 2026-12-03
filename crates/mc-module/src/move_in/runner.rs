@@ -871,6 +871,17 @@ fn plan_rekey(
         {
             continue;
         }
+        if table == "history_stretches" {
+            plan_stretch_rekey(
+                conn,
+                plan,
+                (from, source),
+                (to, target),
+                first_stale_stretch,
+            )
+            .map_err(|error| error.to_string())?;
+            continue;
+        }
         // The previous plugin's tags, replay and marker rows only change
         // owners. The plugin checks the fence and stops serving the chat;
         // the runner has its own part identities and never reads these ids.
@@ -893,15 +904,7 @@ fn plan_rekey(
             )?;
             continue;
         }
-        let rows: Vec<i64> = if let Some(first) =
-            first_stale_stretch.filter(|_| table == "history_stretches")
-        {
-            // The plan deletes the stale suffix before rekeying. Another
-            // chat may claim a freed rowid while the mover yields its lock.
-            conn.prepare("SELECT rowid FROM history_stretches WHERE session_id=?1 AND harness=?2 AND stretch_index<?3")
-                .and_then(|mut s| s.query_map(params![source, from, first], |r| r.get(0))?.collect())
-                .map_err(|error| error.to_string())?
-        } else if harness {
+        let rows: Vec<i64> = if harness {
             move_batches::harness_rows(conn, &table, source)?
                 .into_iter()
                 .filter_map(|(id, h)| (h == from).then_some(id))
@@ -978,6 +981,40 @@ fn plan_rekey(
         .map_err(|e| e.to_string())?;
     }
     check_indirect_destination(conn, source, to, target)
+}
+
+fn plan_stretch_rekey(
+    conn: &Connection,
+    plan: &Plan,
+    (from, source): (&str, &str),
+    (to, target): (&str, &str),
+    first_stale: Option<i64>,
+) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare("SELECT rowid,stretch_index,first_sequence,last_sequence,first_message,last_message,input_fingerprint
+          FROM history_stretches WHERE session_id=?1 AND harness=?2 AND (?3 IS NULL OR stretch_index<?3) ORDER BY rowid")?;
+    let mut rows = statement.query(params![source, from, first_stale])?;
+    plan.phase("rekey/history_stretches");
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let index = row.get::<_, i64>(1)?;
+        let first = row.get::<_, i64>(2)?;
+        let last = row.get::<_, i64>(3)?;
+        // The mover itself can change the range and fingerprint before
+        // rekeying. Leave a new stretch that reused the rowid under the source key.
+        let (start, end, fingerprint) = match plan.stretch_coordinates(index) {
+            Some(projected) => projected,
+            None => (
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+            ),
+        };
+        plan.execute("UPDATE history_stretches SET session_id=?1,harness=?2
+                WHERE rowid=?3 AND session_id=?4 AND harness=?5 AND stretch_index=?6
+                AND first_sequence=?7 AND last_sequence=?8 AND first_message=?9 AND last_message=?10 AND input_fingerprint=?11",
+            params![target, to, id, source, from, index, first, last, start, end, fingerprint])?;
+    }
+    Ok(())
 }
 
 fn check_indirect_destination(

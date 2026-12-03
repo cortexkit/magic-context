@@ -243,9 +243,28 @@ pub(crate) struct Plan {
     phase: RefCell<String>,
     batches: RefCell<Vec<Batch>>,
     moved_times: RefCell<std::collections::BTreeMap<i64, u64>>,
+    stretch_coordinates: RefCell<std::collections::BTreeMap<i64, StretchCoordinates>>,
 }
 
+type StretchCoordinates = (i64, i64, String);
+
 impl Plan {
+    pub(crate) fn note_stretch_coordinates(
+        &self,
+        index: i64,
+        first: i64,
+        last: i64,
+        fingerprint: String,
+    ) {
+        self.stretch_coordinates
+            .borrow_mut()
+            .insert(index, (first, last, fingerprint));
+    }
+
+    pub(crate) fn stretch_coordinates(&self, index: i64) -> Option<StretchCoordinates> {
+        self.stretch_coordinates.borrow().get(&index).cloned()
+    }
+
     pub(crate) fn note_moved_time(&self, ordinal: i64, time: Option<i64>) {
         if let Some(time) = time.filter(|time| *time > 0) {
             self.moved_times.borrow_mut().insert(ordinal, time as u64);
