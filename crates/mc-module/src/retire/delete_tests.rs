@@ -212,7 +212,7 @@ fn a_delete_removes_the_chat_under_every_harness() {
 
 /// The cuts of [`interrupted_delete_shard`]'s delete, pinned
 /// ([`super::index_option_tests::assert_cut_count`]).
-const INTERRUPTED_DELETE_CUTS: usize = 107;
+const INTERRUPTED_DELETE_CUTS: usize = 108;
 
 /// A delete cut off after any of its write transactions, then run again,
 /// ends in exactly the state one uninterrupted run leaves: the cuts of one
@@ -238,7 +238,7 @@ fn interrupted_delete_shard(shard: usize) {
     let (transactions, expected) = total;
     super::index_option_tests::assert_cut_count(
         "an_interrupted_delete_resumes_to_the_same_end_state",
-        transactions - 1,
+        transactions,
         INTERRUPTED_DELETE_CUTS,
     );
     let cuts = super::index_option_tests::shard_cuts(INTERRUPTED_DELETE_CUTS, shard);
@@ -254,7 +254,7 @@ fn interrupted_delete_shard(shard: usize) {
         let at = std::time::Instant::now();
         interrupt::after(cut);
         // On the fixed clock every run makes the measuring run's commits, so
-        // each cut before the last lands inside the delete.
+        // each cut lands inside the delete, the last one included.
         let cut_off = delete_session(&mut conn, everything(HARNESS, GONE));
         interrupt::clear();
         assert_eq!(
