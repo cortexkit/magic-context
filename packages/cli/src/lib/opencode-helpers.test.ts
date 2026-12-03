@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as childProcess from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { openCodeHostGenerationFromVersion } from "@magic-context/core/shared/opencode-db-path";
@@ -195,14 +196,29 @@ describe.if(isPosix)("opencode helpers with a resolved binary path", () => {
 
     it("getOpenCodeVersion invokes the given absolute binary", () => {
         const bin = fakeOpencode('if [ "$1" = "--version" ]; then echo "1.2.3"; fi');
-        expect(getOpenCodeVersion(bin)).toBe("1.2.3");
+        // The real executable witnesses the path and argument, not the budget.
+        expect(getOpenCodeVersion(bin, 0)).toBe("1.2.3");
     });
 
     it("bounds a hanging version probe", () => {
-        const bin = fakeOpencode("sleep 5");
-        const started = performance.now();
-        expect(getOpenCodeVersion(bin)).toBeNull();
-        expect(performance.now() - started).toBeLessThan(OPENCODE_VERSION_PROBE_TIMEOUT_MS + 1_500);
+        const bin = join(tmpdir(), "hanging-opencode");
+        const probe = spyOn(childProcess, "execFileSync").mockImplementation(() => {
+            // The subprocess API enforces the deadline; exercise its timeout
+            // result without waiting for a real child to hang.
+            throw Object.assign(new Error("version probe timed out"), { code: "ETIMEDOUT" });
+        });
+        try {
+            expect(getOpenCodeVersion(bin)).toBeNull();
+            expect(OPENCODE_VERSION_PROBE_TIMEOUT_MS).toBe(2_000);
+            expect(probe).toHaveBeenCalledTimes(1);
+            expect(probe).toHaveBeenCalledWith(
+                bin,
+                ["--version"],
+                expect.objectContaining({ timeout: 2_000 }),
+            );
+        } finally {
+            probe.mockRestore();
+        }
     });
 
     it("returns empty / null when the binary path does not exist", () => {
