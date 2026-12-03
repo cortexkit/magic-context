@@ -59,7 +59,7 @@ impl Store {
     }
 
     fn conn(&self) -> Connection {
-        Connection::open(&self.path).unwrap()
+        crate::retire::metadata::test_guard::open(&self.path).unwrap()
     }
 
     fn summary(&self, sequence: i64, (start, start_id): (i64, &str), (end, end_id): (i64, &str)) {

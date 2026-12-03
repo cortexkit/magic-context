@@ -80,9 +80,11 @@ fn unknown_metadata_is_left_and_reported_without_holding_the_chat() {
     let mut conn = store(dir.path());
     let id = "private-retired-id";
     let unknown = format!("future_family:{id}");
-    conn.execute(
-        "INSERT INTO schema_migrations_meta VALUES (?1,'unknown data')",
-        [&unknown],
+    crate::retire::metadata::test_guard::insert_unclassified_fixture(
+        &conn,
+        &unknown,
+        "unknown data",
+        "exercise a family this build does not know",
     )
     .unwrap();
     conn.execute(

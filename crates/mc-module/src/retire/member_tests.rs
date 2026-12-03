@@ -279,9 +279,11 @@ fn the_record_is_local_to_this_computers_store() {
     );
     // The rollback to 113 removes it with the retire's other keys, and
     // leaves keys that are not the retire's.
-    conn.execute(
-        "INSERT INTO schema_migrations_meta (key, value) VALUES ('not_the_retires', '1')",
-        [],
+    crate::retire::metadata::test_guard::insert_unclassified_fixture(
+        &conn,
+        "not_the_retires",
+        "1",
+        "check that rollback preserves unrelated historical metadata",
     )
     .unwrap();
     drop(conn);

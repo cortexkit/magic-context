@@ -600,7 +600,7 @@ async fn another_writer_waits_for_one_batch_not_the_round() {
         ready.recv_timeout(window).unwrap();
         let write = || {
             conn.execute(
-                "INSERT INTO schema_migrations_meta (key, value) VALUES ('other_writer', '1')",
+                "INSERT INTO schema_migrations_meta (key, value) VALUES ('ck_mc_chunk_cursor:other-writer', '1')",
                 [],
             )
         };

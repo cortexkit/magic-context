@@ -76,7 +76,7 @@ impl Fixture {
     }
 
     fn context(&self) -> Connection {
-        Connection::open(self.path("context.db")).unwrap()
+        crate::retire::metadata::test_guard::open(self.path("context.db")).unwrap()
     }
 
     fn run(&self, request: &MoveRequest) -> Result<Moved, String> {

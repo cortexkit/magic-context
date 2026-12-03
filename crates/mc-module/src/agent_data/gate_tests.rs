@@ -23,6 +23,7 @@ fn fixture() -> Connection {
         "CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     )
     .unwrap();
+    crate::retire::metadata::test_guard::install(&conn).unwrap();
     conn
 }
 

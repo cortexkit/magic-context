@@ -1,6 +1,3 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
@@ -191,104 +188,96 @@ fn finished_progress_and_its_batches_go_without_a_prefix_chat_batch() {
     assert_eq!(read(&conn, &other), Some("text for another chat".into()));
 }
 
-#[test]
-fn metadata_write_sites_and_their_families_are_classified() {
-    use crate::embedded_text_tests::{production_source, relative_name, rust_sources, source_text};
+fn assert_rejects_unclassified_key(label: &str, conn: &Connection) {
+    let insert = conn.execute(
+        "INSERT INTO schema_migrations_meta VALUES ('unclassified:probe', 'value')",
+        [],
+    );
+    assert!(
+        matches!(insert, Err(ref e) if e.to_string().contains("unclassified schema_migrations_meta key")),
+        "{label}: {insert:?}"
+    );
+    let known = "ck_mc_chunk_cursor:guard-probe";
+    save(conn, known, "1");
+    let update = conn.execute(
+        "UPDATE schema_migrations_meta SET key = 'unclassified:probe' WHERE key = ?1",
+        [known],
+    );
+    assert!(
+        matches!(update, Err(ref e) if e.to_string().contains("unclassified schema_migrations_meta key")),
+        "{label}: {update:?}"
+    );
+    assert_eq!(read(conn, known).as_deref(), Some("1"));
+    assert!(read(conn, "unclassified:probe").is_none());
+    conn.execute("DELETE FROM schema_migrations_meta WHERE key = ?1", [known])
+        .unwrap();
+}
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    // Enumerate the SQL sites, then follow the key constructors and the
-    // shared plan writer. TypeScript and historic writers are in the table
-    // by inspection, not by this Rust source scan.
-    let writes = regex::Regex::new(r"(?i)\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO\s+schema_migrations_meta|UPDATE\s+schema_migrations_meta\s+SET)\b").unwrap();
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(root).unwrap() {
-        let src = entry.unwrap().path().join("src");
-        if src.is_dir() {
-            rust_sources(&src, &mut files);
+#[test]
+fn shared_context_openers_reject_an_unclassified_key_at_the_write() {
+    use crate::context_db::ContextDb;
+
+    assert_rejects_unclassified_key("in memory", &ContextDb::fresh_in_memory());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    db.with_connection(|conn| assert_rejects_unclassified_key("fresh fixture", conn));
+    for (name, db) in [
+        ("foreground", ContextDb::open(&path)),
+        ("background", ContextDb::open_background(&path)),
+        ("mover", ContextDb::open_for_move(&path)),
+    ] {
+        db.unwrap()
+            .with_connection(|conn| assert_rejects_unclassified_key(name, conn));
+    }
+    assert_rejects_unclassified_key("fixture reopen", &super::test_guard::open(&path).unwrap());
+    assert_rejects_unclassified_key(
+        "receiver",
+        &crate::agent_data::source::connect(&path).unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert_rejects_unclassified_key("retire fixture", &store(dir.path()));
+}
+
+#[test]
+fn shared_raw_context_fixtures_use_the_guarded_opener() {
+    use crate::embedded_text_tests::source_text;
+    use std::path::Path;
+
+    // Product opens go through the connection builders exercised above.
+    // Fixture accessors returning a context connection use the guarded
+    // opener as well. One-off connections inside tests are not accessors.
+    let accessor = regex::Regex::new(
+        r"(?s)\bfn \w+\s*\(&self\)\s*->\s*(?:rusqlite::)?Connection\s*\{([^}]*)\}",
+    )
+    .unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![root];
+    let mut checked = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                for found in accessor.captures_iter(&source_text(&path)) {
+                    if found[1].contains("OpenFlags::SQLITE_OPEN_READ_ONLY") {
+                        continue;
+                    }
+                    assert!(
+                        found[1].contains("test_guard::open("),
+                        "{}: {}",
+                        path.display(),
+                        &found[0]
+                    );
+                    checked += 1;
+                }
+            }
         }
     }
-    let found = files
-        .iter()
-        .filter_map(|file| {
-            let n = writes
-                .find_iter(&production_source(&source_text(file)))
-                .count();
-            (n > 0).then(|| (relative_name(root, file), n))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let expected = [
-        ("mc-module/src/move_in.rs", 1),
-        ("mc-module/src/move_in/runner.rs", 2),
-        ("mc-module/src/move_batches.rs", 2),
-        ("mc-module/src/move_renumber.rs", 4),
-        ("mc-module/src/retire/rows.rs", 3),
-        ("mc-module/src/retire/scrub.rs", 1),
-        ("mc-module/src/replica/apply.rs", 1),
-        ("mc-module/src/replica/sharing.rs", 2),
-        ("mc-module/src/upkeep/chunks.rs", 2),
-    ]
-    .into_iter()
-    .map(|(name, n)| (name.to_owned(), n))
-    .collect();
-    assert_eq!(
-        found, expected,
-        "classify new metadata write sites and their keys"
+    assert!(
+        checked >= 10,
+        "expected the shared fixture accessors to be found"
     );
-    let stage = regex::Regex::new(r"\bplan\.stage(?:_guarded)?\(").unwrap();
-    let stages = files
-        .iter()
-        .filter_map(|file| {
-            let n = stage
-                .find_iter(&production_source(&source_text(file)))
-                .count();
-            (n > 0).then(|| (relative_name(root, file), n))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let expected_stages = [
-        "mc-module/src/agent_data/install.rs",
-        "mc-module/src/move_in.rs",
-        "mc-module/src/move_in/runner.rs",
-        "mc-module/src/move_renumber.rs",
-    ]
-    .into_iter()
-    .map(|name| {
-        (
-            name.to_owned(),
-            if name.ends_with("runner.rs") { 2 } else { 1 },
-        )
-    })
-    .collect();
-    assert_eq!(
-        stages, expected_stages,
-        "classify the progress family of every new plan writer"
-    );
-
-    let families = super::FAMILIES;
-    assert_eq!(
-        families.len(),
-        families
-            .iter()
-            .map(|(name, _)| name)
-            .collect::<BTreeSet<_>>()
-            .len()
-    );
-    for key in [
-        crate::move_in::fence_key("h", "s"),
-        crate::move_in::runner_progress_key("h", "s"),
-        crate::move_in::rekey_progress_key("s"),
-        crate::move_renumber::record_key("h", "s"),
-        format!("{}a:00000000", crate::move_batches::BATCH_PREFIX),
-        "agent_data_install:[\"cut\",\"h\",\"s\"]".into(),
-        skip("s"),
-        "retire_plan:s".into(),
-        "retire_scrub:[\"s\"]".into(),
-        crate::retire::rows::PLAN_EPOCH_KEY.into(),
-        crate::retire::rows::UNKNOWN_MEMBER_KEY.into(),
-        "ck_mc_chunk_cursor:project".into(),
-        "replica_routine_skips".into(),
-        "replica_hub_not_set_up".into(),
-        "replica_join_history_unreadable".into(),
-    ] {
-        assert!(super::class(&key).is_some(), "classify metadata key {key}");
-    }
 }

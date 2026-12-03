@@ -408,7 +408,7 @@ fn mover_keeps_its_automatic_checkpoint_policy() {
             crate::move_batches::transaction(conn,"checkpoint-policy",|tx| {
                 let actual: i64 = tx.query_row("PRAGMA wal_autocheckpoint",[],|row|row.get(0)).map_err(|e|e.to_string())?;
                 assert_eq!(actual,pages,"the mover must not transfer checkpoint work to other connections");
-                tx.execute("INSERT OR REPLACE INTO schema_migrations_meta(key,value) VALUES ('checkpoint-probe','1')",[]).map_err(|e|e.to_string())?;
+                 tx.execute("INSERT OR REPLACE INTO schema_migrations_meta(key,value) VALUES ('ck_mc_chunk_cursor:checkpoint-probe','1')",[]).map_err(|e|e.to_string())?;
                 Ok(())
             }).unwrap();
         }

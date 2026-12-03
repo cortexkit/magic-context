@@ -249,7 +249,7 @@ fn trace(event: TraceEvent<'_>) {
                 [
                     "mode3_renumber:opencode:moving",
                     "mode3_rekey:moving",
-                    "move_cap",
+                    &crate::move_in::rekey_progress_key("move-cap"),
                 ]
                 .contains(&key.as_str())
                     && normalized
@@ -445,7 +445,7 @@ fn move_in_never_stop_clock_still_commits_at_the_unit_cap() {
         for _ in 0..4097 * 32 {
             plan.execute("UPDATE cap_probe SET value=value+1 WHERE rowid=?1", &[&1]).unwrap();
         }
-        plan.stage(conn, "move_cap", serde_json::json!({})).unwrap();
+        plan.stage(conn, &crate::move_in::rekey_progress_key("move-cap"), serde_json::json!({})).unwrap();
         assert_eq!(conn.query_row("SELECT value FROM cap_probe", [], |row| crate::store::read_unsigned::<usize>(row, 0)).unwrap(), 4097 * 32);
     });
     let observed = finish(Some(&db));

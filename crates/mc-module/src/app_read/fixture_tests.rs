@@ -69,7 +69,7 @@ impl Fixture {
     }
 
     pub fn context(&self) -> Connection {
-        Connection::open(self.dir.path().join("context.db")).unwrap()
+        crate::retire::metadata::test_guard::open(self.dir.path().join("context.db")).unwrap()
     }
 
     /// A replica reading this fixture's stores, as the app-read thread opens

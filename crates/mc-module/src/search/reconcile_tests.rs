@@ -37,7 +37,7 @@ impl Store {
     }
 
     fn connect(&self) -> Connection {
-        let conn = Connection::open(&self.path).unwrap();
+        let conn = crate::retire::metadata::test_guard::open(&self.path).unwrap();
         conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
         conn
     }

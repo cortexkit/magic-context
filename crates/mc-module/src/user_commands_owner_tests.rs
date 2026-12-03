@@ -77,7 +77,7 @@ impl Owner {
     }
 
     fn conn(&self) -> Connection {
-        Connection::open(self.dir.path().join("context.db")).unwrap()
+        crate::retire::metadata::test_guard::open(self.dir.path().join("context.db")).unwrap()
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, wire::ErrorBody> {

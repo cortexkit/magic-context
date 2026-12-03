@@ -66,7 +66,10 @@ mod creation_tests;
 fn initialize_fresh_schema(connection: &mut Connection, schema: &str) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
     transaction.execute_batch(schema)?;
-    transaction.commit()
+    transaction.commit()?;
+    #[cfg(test)]
+    crate::retire::metadata::test_guard::install(connection)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -394,6 +397,9 @@ impl ContextDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|error| format!("context.db {}: {error}", path.display()))?;
+        #[cfg(test)]
+        crate::retire::metadata::test_guard::install(&connection)
+            .map_err(|error| error.to_string())?;
         // context.db is shared with every host running the plugin, which
         // takes short write locks on most passes. Wait briefly for one, as
         // the plugin's own transform writes do, so an ordinary collision

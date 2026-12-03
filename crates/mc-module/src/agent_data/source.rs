@@ -989,6 +989,8 @@ pub(crate) fn connect(db: &Path) -> Result<Connection, String> {
         .map_err(|error| error.to_string())?;
     conn.execute_batch("PRAGMA synchronous=FULL")
         .map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    crate::retire::metadata::test_guard::install(&conn).map_err(|error| error.to_string())?;
     Ok(conn)
 }
 

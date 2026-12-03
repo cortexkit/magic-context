@@ -417,7 +417,7 @@ impl Fixture {
     }
 
     fn conn(&self) -> Connection {
-        Connection::open(&self.db).unwrap()
+        crate::retire::metadata::test_guard::open(&self.db).unwrap()
     }
 
     fn door(&self) -> std::sync::MutexGuard<'_, Door> {

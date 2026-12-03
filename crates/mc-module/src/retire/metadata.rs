@@ -23,9 +23,11 @@ enum Class {
 
 use Class::*;
 
-// Prefixes end in a colon; other entries are exact singleton keys. The
-// standalone plugin's current and historical families remain relevant to
-// stores that it wrote before the module was installed.
+// Prefixes end in a colon; other entries are exact singleton keys. Shared
+// store openers in unit-test builds reject unclassified writes. Ad hoc raw
+// connections and CLI subprocesses are outside that guard. The standalone
+// plugin and CLI keys are classed from their known writers, not guarded at
+// runtime: a new family is left untouched and counted by `ck doctor`.
 const FAMILIES: &[(&str, Class)] = &[
     (move_in::FENCE_PREFIX, MoveRecord),
     (move_in::RUNNER_PROGRESS_PREFIX, MoveRecord),
@@ -194,3 +196,7 @@ pub(crate) fn erase_range(
 #[cfg(test)]
 #[path = "metadata_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "metadata_test_guard.rs"]
+pub(crate) mod test_guard;

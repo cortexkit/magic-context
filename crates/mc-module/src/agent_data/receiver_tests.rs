@@ -426,7 +426,7 @@ impl Machine {
     }
 
     fn conn(&self) -> Connection {
-        Connection::open(&self.db).unwrap()
+        crate::retire::metadata::test_guard::open(&self.db).unwrap()
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, ErrorBody> {

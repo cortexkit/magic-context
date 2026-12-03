@@ -256,13 +256,13 @@ async fn an_install_of_a_later_chat_during_the_first_ones_delete_is_refused() {
         // The stop hook holds the connection; a second one stands for the
         // installing process.
         let path = conn.path().unwrap().to_owned();
-        let mut installer = Connection::open(path).unwrap();
+        let mut installer = crate::retire::metadata::test_guard::open(path).unwrap();
         installer
             .busy_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         seen.lock().unwrap().push(plan.stage(
             &mut installer,
-            "install-late",
+            &crate::agent_data::install::key("late-cut", "pi", LATE),
             serde_json::json!({}),
         ));
     }));

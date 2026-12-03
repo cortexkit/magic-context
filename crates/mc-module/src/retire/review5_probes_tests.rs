@@ -1720,8 +1720,13 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
     // 2. Count SQL statements and RPCs in one `Retire::check()` round with nobody retired.
     let round_selects = Arc::new(AtomicUsize::new(0));
     let round_writes = Arc::new(AtomicUsize::new(0));
-    let mut conn = Connection::open(&ctx_path).unwrap();
+    let host = Arc::new(TestHost::new(
+        Connection::open(&ctx_path).unwrap(),
+        dir.path(),
+    ));
     {
+        // Count the round, not the test fixture's temporary metadata guard.
+        let mut conn = host.conn.lock().unwrap();
         let (rs, rw) = (Arc::clone(&round_selects), Arc::clone(&round_writes));
         let _ = conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
             match ctx.action {
@@ -1738,7 +1743,6 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
             rusqlite::hooks::Authorization::Allow
         }));
     }
-    let host = Arc::new(TestHost::new(conn, dir.path()));
     let listed = Arc::new(Listed::default());
     let retire = Retire::new(Arc::clone(&listed), Arc::clone(&host));
     retire.check().await;
