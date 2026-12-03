@@ -9,6 +9,8 @@ import { getMagicContextStorageDir } from "../../shared/data-path";
 import { setEmbeddingSessionBusy } from "../../shared/embedding-activity";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { createCtxSearchTools } from "../../tools/ctx-search/tools";
+import { createChunkEmbeddingWriter } from "./chunk-embedding-writer";
 import {
     chunkCanonicalText,
     loadCompartmentChunkEmbeddingsForSearch,
@@ -2104,6 +2106,102 @@ describe("project embedding registry", () => {
         }
     });
 
+    it("repairs a late chunk insert stamped with the old project without waiting for the deadline", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        const newProject = "git:rebound";
+        recordSessionProjectIdentity(db, REPAIR_SESSION, newProject);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db, newProject);
+            expect(scans).toHaveLength(1);
+            seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, newProject)).toBe(true);
+            registerForRepair(db, newProject);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, newProject)).toBe(false);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans immediately after the chunk writer rebinds a session on its own connection", async () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+            INSERT INTO compartment_chunk_embeddings (
+                compartment_id, session_id, project_path, harness, window_index, start_ordinal,
+                end_ordinal, chunk_hash, model_id, dims, vector, created_at
+            ) SELECT compartment_id, session_id, project_path, harness, seq.n, start_ordinal,
+                end_ordinal, chunk_hash, model_id, dims, vector, created_at
+            FROM compartment_chunk_embeddings CROSS JOIN seq WHERE compartment_id = ?`).run(
+            compartmentId,
+        );
+        const { scans, restore } = countRepairScans(db);
+        const writer = createChunkEmbeddingWriter(db)!;
+        try {
+            registerForRepair(db);
+            expect(scans).toHaveLength(1);
+            await writer.project("git:rebound", REPAIR_SESSION);
+            // The writer's per-session repair moves only the first hundred chunks.
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(true);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+        } finally {
+            restore();
+            await writer.close();
+        }
+    });
+
+    for (const registers of [false, true]) {
+        it(`rechecks a second connection's rebind ${registers ? "immediately once it has registered" : "at the deadline without triggers"}`, () => {
+            const db = useTempDb()!;
+            const advance = repairClock();
+            const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+            recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+            seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+            const other = new Database(getDatabasePath(db)!);
+            const { scans, restore } = countRepairScans(db);
+            const isMisScoped = () =>
+                hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT);
+            try {
+                registerForRepair(db);
+                expect(scans).toHaveLength(1);
+                if (registers) registerForRepair(other, "git:other-process-project");
+                other
+                    .prepare(
+                        "UPDATE session_projects SET project_path = 'git:rebound' WHERE session_id = ?",
+                    )
+                    .run(REPAIR_SESSION);
+                expect(isMisScoped()).toBe(true);
+                registerForRepair(db);
+                if (!registers) {
+                    expect(scans).toHaveLength(1);
+                    expect(isMisScoped()).toBe(true);
+                    advance(REPAIR_INTERVAL_MS - 1);
+                    registerForRepair(db);
+                    expect(scans).toHaveLength(1);
+                    expect(isMisScoped()).toBe(true);
+                    advance(1);
+                    registerForRepair(db);
+                }
+                expect(scans).toHaveLength(2);
+                expect(isMisScoped()).toBe(false);
+            } finally {
+                restore();
+                other.close();
+            }
+        });
+    }
+
     it("repairs an immediately mis-scoped chunk update and scans again after a nonempty result", () => {
         const db = useTempDb()!;
         repairClock();
@@ -2149,21 +2247,57 @@ describe("project embedding registry", () => {
         }
     });
 
-    it("defers external commit invalidation for 1000 registrations at a paused clock", () => {
+    it("scans once across 1000 ctx_search calls interleaved with commits from another process", async () => {
         const db = useTempDb()!;
         const advance = repairClock();
         const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
         recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
         seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        const tool = createCtxSearchTools({
+            db,
+            resolveProjectPath: () => REPAIR_PROJECT,
+            async ensureProjectRegistered(_directory, connection) {
+                registerForRepair(connection);
+            },
+            readMessages: () => [],
+        }).ctx_search;
+        const outside = Bun.spawn(
+            [
+                process.execPath,
+                "-e",
+                `
+            import { Database } from "bun:sqlite";
+            const db = new Database(process.argv[1]);
+            db.exec("PRAGMA busy_timeout=5000");
+            const commit = db.prepare("INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('other-writer', ?)");
+            let count = 0;
+            for await (const bytes of Bun.stdin.stream()) {
+                for (const _ of bytes) {
+                    commit.run(String(++count));
+                    process.stdout.write(".");
+                }
+            }
+            db.close();
+        `,
+                getDatabasePath(db)!,
+            ],
+            { stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+        );
+        const ack = outside.stdout.getReader();
         const writer = new Database(getDatabasePath(db)!);
         const { scans, restore } = countRepairScans(db);
         try {
-            const write = writer.prepare(
-                "INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('other-writer', ?)",
-            );
             for (let i = 0; i < 1_000; i++) {
-                write.run(String(i));
-                registerForRepair(db);
+                outside.stdin.write(".");
+                await outside.stdin.flush();
+                const commit = await ack.read();
+                if (commit.done || commit.value.length !== 1)
+                    throw new Error("Missing external commit");
+                const result = await tool.execute(
+                    { query: "external-writer fixture", sources: ["note"] },
+                    { sessionID: REPAIR_SESSION, directory: "/fixture/repair-memo" } as never,
+                );
+                expect(result).toContain("No results found");
             }
             expect(scans.length).toBe(1);
             writer
@@ -2182,6 +2316,8 @@ describe("project embedding registry", () => {
         } finally {
             restore();
             writer.close();
+            outside.stdin.end();
+            expect(await outside.exited).toBe(0);
         }
     });
 
