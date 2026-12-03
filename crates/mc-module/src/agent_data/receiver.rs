@@ -1112,11 +1112,11 @@ async fn prepare_install<H: Host>(
     // Closed first: a chat a retire closed gets the permanent refusal
     // whatever else is wrong with its rows (a delete stopped half way would
     // otherwise read as rows that moved on), and the files of every closed
-    // chat of the cut go before the answer: the driver holds a refused
-    // activate for a person and sends no abort. The store's record of the
-    // closed chats is the durable one and the Gate this process's copy, so
-    // both are read. This read gives the right answer; the claim below is
-    // what decides against a retire landing at the same moment.
+    // chat of the cut go before the answer, because Entorhinal, which drives
+    // the move, sends no abort after a refused activate. The store's record
+    // of the closed chats is the durable one and the Gate this process's
+    // copy, so both are read. This read gives the right answer; the claim
+    // below is what decides against a retire landing at the same moment.
     let closed = closed_chats(host, db, staged).await?;
     if !closed.is_empty() {
         return Err(refuse_closed(db, cut, staged, &closed));
@@ -1212,8 +1212,7 @@ async fn prepare_install<H: Host>(
     // for good; one committed after it sees the install as an unfinished
     // plan and leaves the chat stored. A refused chat's staged snapshot and
     // undo image are its rows and can never be installed here, so they go
-    // now: the driver holds a refused activate for a person and sends no
-    // abort.
+    // now, because no abort follows a refused activate.
     let claims: Vec<(String, String)> = staged
         .iter()
         .map(|one| {
