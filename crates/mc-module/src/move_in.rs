@@ -210,8 +210,10 @@ fn not_summarized(session: &str, reaches: Option<&str>, request: &MoveRequest) -
     )
 }
 
+pub(crate) const FENCE_PREFIX: &str = "mode3_move:";
+
 pub fn fence_key(harness: &str, session: &str) -> String {
-    format!("mode3_move:{harness}:{session}")
+    format!("{FENCE_PREFIX}{harness}:{session}")
 }
 
 /// Return the stored tag floor and row count for one harness and session.

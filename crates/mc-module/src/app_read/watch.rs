@@ -164,14 +164,14 @@ impl Hub {
         self.subscribers.retain(|s| !s.tx.is_closed());
     }
 
-    /// Send `notice` to every watch `wants` picks; one whose queue is full
-    /// has fallen behind and is told so on its next receive.
-    fn deliver(&mut self, notice: Value, wants: impl Fn(&Watch) -> bool) {
+    /// Send each watch its selected notice; one whose queue is full has
+    /// fallen behind and is told so on its next receive.
+    fn deliver(&mut self, notice: impl Fn(&Watch) -> Option<Value>) {
         self.subscribers.retain(|watch| {
-            if !wants(watch) {
+            let Some(notice) = notice(watch) else {
                 return true;
-            }
-            if watch.tx.try_send(notice.clone()).is_err() {
+            };
+            if watch.tx.try_send(notice).is_err() {
                 watch.lagged.store(true, Ordering::Release);
                 return false;
             }
@@ -182,7 +182,34 @@ impl Hub {
     pub fn changed(&mut self, key: SessionRef) {
         self.record(Topic::Session(key.clone()));
         let notice = self.notice("changes", std::slice::from_ref(&key));
-        self.deliver(notice, |watch| watch.sessions.contains(&key));
+        self.deliver(|watch| watch.sessions.contains(&key).then(|| notice.clone()));
+    }
+
+    /// A local hold covers the chat even if a watch uses another runner or
+    /// the chat never produced a snapshot. Send one frame per watch with
+    /// only the names it subscribed to.
+    pub(super) fn chat_moved_away(&mut self, harness: &str, session: &str) {
+        let matches = |key: &&SessionRef| key.harness == harness && key.session == session;
+        let watched: HashSet<_> = self
+            .subscribers
+            .iter()
+            .flat_map(|watch| &watch.sessions)
+            .filter(matches)
+            .cloned()
+            .collect();
+        for key in watched {
+            self.record(Topic::Session(key));
+        }
+        let notice = self.notice("changes", &[]);
+        self.deliver(|watch| {
+            let sessions: Vec<_> = watch.sessions.iter().filter(matches).collect();
+            if sessions.is_empty() {
+                return None;
+            }
+            let mut notice = notice.clone();
+            notice["sessions"] = json!(sessions);
+            Some(notice)
+        });
     }
 
     pub fn publish(&mut self, change: Change) {
@@ -190,7 +217,7 @@ impl Hub {
             self.record(Topic::Change(change.clone()));
             self.change_notice(&change)
         };
-        self.deliver(notice, |watch| watch.owners.wants(&change));
+        self.deliver(|watch| watch.owners.wants(&change).then(|| notice.clone()));
     }
 
     fn subscribe(

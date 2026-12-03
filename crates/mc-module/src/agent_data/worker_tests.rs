@@ -73,6 +73,153 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
+fn local_routes() -> (Route, Route) {
+    let route = |runner, harness, session| Route {
+        session: SessionRef::new(runner, harness, session),
+        project: Some(crate::route::Project {
+            id: "local-move-project".into(),
+            root: "/synthetic-move".into(),
+        }),
+        workdir: Some("/synthetic-move".into()),
+        agent_id: None,
+    };
+    (
+        route("runner-a", "mock", "old"),
+        route("runner-b", "claude-code", "new"),
+    )
+}
+
+fn local_module(path: &std::path::Path) -> Module<Client> {
+    Module::with_journal(
+        Client,
+        Settings::default(),
+        Some(ContextDb::open(path).unwrap()),
+        None,
+        Arc::new(Journal::in_memory()),
+        false,
+    )
+}
+
+fn local_setup(module: &Module<Client>, route: &Route) -> Result<SetupAnswer, ModuleError> {
+    module.setup(
+        route.clone(),
+        SetupRequest::new("head", model(), 100_000, 1000, rules(), vec![], 1),
+    )
+}
+
+fn write_local_fences(db: &std::path::Path, old: &SessionRef, new: &SessionRef) {
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let tx = conn.transaction().unwrap();
+    let record = json!({
+        "state": "moved", "runner": new.runner, "harness": new.harness, "session": new.session,
+        "source_harness": old.harness, "source_session": old.session,
+    });
+    for session in [old, new] {
+        tx.execute(
+            "INSERT INTO schema_migrations_meta VALUES (?1, ?2)",
+            rusqlite::params![
+                crate::move_in::fence_key(&session.harness, &session.session),
+                record.to_string()
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+fn assert_no_local_setup(module: &Module<Client>, old: &SessionRef) {
+    assert!(!module.inner.workers.lock().unwrap().contains_key(old));
+    assert!(!module.inner.set_up.lock().unwrap().contains_key(old));
+    assert!(!module
+        .inner
+        .session_projects
+        .lock()
+        .unwrap()
+        .contains_key(old));
+    assert!(!module
+        .inner
+        .session_folders
+        .lock()
+        .unwrap()
+        .contains_key(old));
+}
+
+#[tokio::test]
+async fn local_move_setup_refuses_before_creating_worker_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    ContextDb::create_for_tests(&path).unwrap();
+    let module = local_module(&path);
+    let (old, new) = local_routes();
+    write_local_fences(&path, &old.session, &new.session);
+    let expect_refusal = |module: &Module<Client>| {
+        let Err(ModuleError::Gated(refused)) = local_setup(module, &old) else {
+            panic!("Setup accepted the old chat");
+        };
+        assert_eq!(refused.code, SESSION_MOVED);
+        assert_eq!(refused.detail, Some(json!({"moved_to": new.session})));
+        assert_no_local_setup(module, &old.session);
+    };
+    expect_refusal(&module);
+    assert_eq!(local_setup(&module, &new).unwrap(), SetupAnswer::Ready);
+    expect_refusal(&module);
+    expect_refusal(&local_module(&path));
+}
+
+#[tokio::test]
+async fn local_move_startup_load_refuses_without_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    ContextDb::create_for_tests(&path).unwrap();
+    let (old, new) = local_routes();
+    write_local_fences(&path, &old.session, &new.session);
+    let module = local_module(&path);
+    let refusal = module
+        .app_request(
+            "context.states",
+            json!({"session":old.session,"message_ids":[]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, SESSION_MOVED);
+    assert_eq!(refusal.detail, Some(json!({"moved_to": new.session})));
+    assert_no_local_setup(&module, &old.session);
+}
+
+#[tokio::test]
+async fn local_move_destination_setup_releases_all_source_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    ContextDb::create_for_tests(&path).unwrap();
+    let module = local_module(&path);
+    let (old, new) = local_routes();
+    let mut alias = old.clone();
+    alias.session.runner = "another-runner".into();
+    for route in [&old, &alias] {
+        assert_eq!(local_setup(&module, route).unwrap(), SetupAnswer::Ready);
+        module.idle(&route.session).await.unwrap();
+        assert!(module
+            .inner
+            .workers
+            .lock()
+            .unwrap()
+            .contains_key(&route.session));
+    }
+    write_local_fences(&path, &old.session, &new.session);
+    assert!(
+        module.admit(&old.session).is_ok(),
+        "a live read should not learn the fence"
+    );
+    assert_eq!(local_setup(&module, &new).unwrap(), SetupAnswer::Ready);
+    for route in [&old, &alias] {
+        let Err(ModuleError::Gated(refused)) = module.admit(&route.session) else {
+            panic!("destination Setup left the source served");
+        };
+        assert_eq!(refused.detail, Some(json!({"moved_to": new.session})));
+        assert_no_local_setup(&module, &route.session);
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();

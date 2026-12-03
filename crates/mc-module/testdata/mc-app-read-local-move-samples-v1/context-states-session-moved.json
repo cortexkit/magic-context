@@ -1,0 +1,11 @@
+{
+  "code": "session_moved",
+  "detail": {
+    "moved_to": {
+      "harness": "claude-code",
+      "runner": "mock-runner",
+      "session": "app-target"
+    }
+  },
+  "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
+}

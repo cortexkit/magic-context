@@ -893,6 +893,7 @@ const TEMPLATE_DATA = [
 "Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed \x01",
 "v2 refusal: interrupting the turn before the provider request arm=usage-unavailable cause=\x01",
 "[magic-context] Stripped deprecated \"protected_tags\" key during config location migration",
+"ck-mc: session: local move chain is broken or exceeds 16 hops; its destination is unknown",
 "historian two-pass: editor failed (editor returned no usable text), falling back to draft",
 "historian: prompt refused before opening a child session: producer_prompt_fit_unavailable",
 "Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed",
@@ -1910,6 +1911,7 @@ const TEMPLATE_DATA = [
 "ck-mc: history stretch rewrite gave up; keeping the old text",
 "ck-mc: module display name rejected, sending no display name",
 "ck-mc: replica: memory sharing resumed for the installed hub",
+"ck-mc: session: could not read its local move fence at Setup",
 "ck-mc: session: holding validated summaries for the next job",
 "ctx_reduce permission read before freeze failed (fail-open):",
 "historian skipped: compartment lease held by another process",
@@ -2332,6 +2334,7 @@ const TEMPLATE_DATA = [
 "[magic-context] window report ledger write failed:",
 "ck-mc: a command ran but its answer was not stored",
 "ck-mc: context.db migrated to a new schema version",
+"ck-mc: could not read local move fences at startup",
 "ck-mc: dreamer: a task reported an issue for a key",
 "ck-mc: dreamer: acknowledging a role notice failed",
 "ck-mc: marked history stretches for prompt rewrite",
@@ -3582,6 +3585,7 @@ export const ISSUE_LOG_IDENTIFIERS: readonly string[] = "abort,aborted,above_cap
 // Each entry stores a base-36 shared-prefix length and the remaining path.
 const SOURCE_FILE_DATA = [
 "0:crates/mc-module/src/agent_data/busy.rs",
+"w:gate.rs",
 "w:journal.rs",
 "w:mod.rs",
 "w:receiver.rs",
