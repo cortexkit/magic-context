@@ -349,6 +349,52 @@ describe("overflow-detection / detectOverflow", () => {
         expect(detectOverflow("not_cold_request_too_large: refused").isOverflow).toBe(false);
     });
 
+    test.each([
+        ["Oh My Pi request dump", "raw-http-request=/tmp/magic-context/logs/request.json"],
+        ["Windows path", String.raw`C:\prompts\request.json`],
+        ["URL with a path", "https://example.test/prompts/request.json"],
+    ])("ignores 413 keywords in an appended %s", (_name, path) => {
+        expect(detectOverflow(`413 status code (no body)\n${path}`).isOverflow).toBe(false);
+    });
+
+    test("ignores 413 keywords in a JSON-escaped path", () => {
+        const error = String.raw`413 status code (no body) {"file":"\/tmp\/magic-context\/prompt.json"}`;
+        expect(detectOverflow(error).isOverflow).toBe(false);
+    });
+
+    test.each([
+        [
+            "compact JSON beside a URL",
+            '413 {"code":"payload_too_large","documentation_url":"https://api.example/docs"}',
+        ],
+        [
+            "nested JSON with escaped quotes",
+            String.raw`413 {"error":"{\"type\":\"payload_too_large\"}"}`,
+        ],
+        ["prose with a slash", "413: the context/prompt is too large"],
+    ])("recognizes 413 keywords in %s", (_name, error) => {
+        expect(detectOverflow(error).isOverflow).toBe(true);
+    });
+
+    test("recognizes 413 prompt wording in the message even with an appended path", () => {
+        expect(
+            detectOverflow("HTTP 413: prompt rejected\nraw-http-request=/tmp/request.json"),
+        ).toMatchObject({ isOverflow: true });
+    });
+
+    test("keeps scheme-only tokens in the 413 word check", () => {
+        expect(detectOverflow("HTTP 413: prompt:// rejected /tmp/request.json").isOverflow).toBe(
+            true,
+        );
+    });
+
+    test("still runs explicit overflow patterns on the full error", () => {
+        expect(detectOverflow("provider error: /tmp/context_length_exceeded.json")).toMatchObject({
+            isOverflow: true,
+            matchedPattern: "context[_ ]length[_ ]exceeded",
+        });
+    });
+
     test("detects LiteLLM overflow class and input-length wording independently", () => {
         expect(
             detectOverflow("litellm.ContextWindowExceededError: request rejected"),
