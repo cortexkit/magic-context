@@ -11,7 +11,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(not(test))]
+use dirs::home_dir;
 use serde::Serialize;
+
+#[cfg(test)]
+use self::tests::home_dir;
 
 /// Structured probe outcome. Matches the kinds produced by the Node probe so
 /// frontend messaging can key off the same categories.
@@ -180,7 +185,7 @@ fn resolve_token(token: &str, config_dir: &Path) -> Result<String, TokenExpandEr
     {
         let raw = path.trim();
         let resolved: PathBuf = if let Some(rel) = raw.strip_prefix("~/") {
-            match dirs::home_dir() {
+            match home_dir() {
                 Some(home) => home.join(rel),
                 None => return Err(TokenExpandError::Unresolved(token.to_string())),
             }
@@ -254,7 +259,7 @@ fn lexically_normalize(path: &Path) -> PathBuf {
 /// BLOCKS rather than warns, since reading these into an embedding test is never
 /// legitimate.
 fn sensitive_file_reason(path: &Path) -> Option<String> {
-    let home = dirs::home_dir()?;
+    let home = home_dir()?;
     let candidates = [
         (home.join(".ssh"), "SSH keys"),
         (home.join(".aws"), "AWS credentials"),
@@ -625,6 +630,40 @@ fn truncate_preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    // Override home only on the test thread so parallel tests keep their own home lookup.
+    thread_local! {
+        static TEST_HOME: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn home_dir() -> Option<PathBuf> {
+        TEST_HOME.with_borrow(Clone::clone).or_else(dirs::home_dir)
+    }
+
+    struct TestHome {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    impl TestHome {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("create test home");
+            // A canonicalized symlink target must start with the same spelling of home.
+            let path = dir.path().canonicalize().expect("canonicalize test home");
+            TEST_HOME.with_borrow_mut(|home| {
+                assert!(home.is_none(), "test home already set on this thread");
+                *home = Some(path.clone());
+            });
+            Self { _dir: dir, path }
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            TEST_HOME.with_borrow_mut(|home| *home = None);
+        }
+    }
 
     #[test]
     fn returned_width_without_requested_dimensions_is_ok() {
@@ -933,8 +972,9 @@ mod tests {
 
     #[test]
     fn expand_blocks_sensitive_file_paths() {
+        let home = TestHome::new();
         let token = "{file:~/.ssh/id_rsa}";
-        match expand_config_value(token, &std::env::temp_dir()) {
+        match expand_config_value(token, &home.path) {
             Err(TokenExpandError::SensitiveFile { reason, .. }) => {
                 assert!(reason.contains("SSH"), "unexpected reason: {reason}");
             }
@@ -944,11 +984,12 @@ mod tests {
 
     #[test]
     fn expand_blocks_sensitive_path_via_dotdot_traversal() {
+        let home = TestHome::new();
         // A `..` traversal that lands inside a credential dir must still be
         // blocked even though the file doesn't exist (lexical normalization runs
         // before the sensitive-dir check).
         let token = "{file:~/.config/../.ssh/id_rsa}";
-        match expand_config_value(token, &std::env::temp_dir()) {
+        match expand_config_value(token, &home.path) {
             Err(TokenExpandError::SensitiveFile { reason, .. }) => {
                 assert!(reason.contains("SSH"), "unexpected reason: {reason}");
             }
@@ -958,7 +999,7 @@ mod tests {
 
     #[test]
     fn lexically_normalize_collapses_dotdot_without_escaping_root() {
-        let home = dirs::home_dir().expect("home");
+        let home = Path::new("/fixture-home");
         assert_eq!(
             lexically_normalize(&home.join(".config/../.ssh/id_rsa")),
             home.join(".ssh/id_rsa")
@@ -971,39 +1012,25 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn expand_blocks_sensitive_target_via_symlink() {
-        // A file OUTSIDE a credential dir that symlinks INTO one must be caught
-        // by the canonicalize pass. Skip on platforms/filesystems where symlink
-        // creation isn't permitted.
-        #[cfg(unix)]
-        {
-            let home = match dirs::home_dir() {
-                Some(h) => h,
-                None => return,
-            };
-            let ssh_target = home.join(".ssh");
-            // Only run if ~/.ssh actually exists to point at (avoids creating it).
-            if !ssh_target.exists() {
-                return;
-            }
-            let dir = std::env::temp_dir().join(format!("mc-symlink-test-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&dir);
-            let link = dir.join("decoy-key");
-            let _ = std::fs::remove_file(&link);
-            if std::os::unix::fs::symlink(&ssh_target, &link).is_err() {
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
-            let token = format!("{{file:{}/config}}", link.display());
-            let outcome = expand_config_value(&token, &std::env::temp_dir());
-            let _ = std::fs::remove_file(&link);
-            let _ = std::fs::remove_dir_all(&dir);
-            assert!(
-                matches!(outcome, Err(TokenExpandError::SensitiveFile { .. })),
-                "symlink into ~/.ssh must be blocked, got {outcome:?}"
-            );
-        }
+        let home = TestHome::new();
+        let ssh_target = home.path.join(".ssh");
+        std::fs::create_dir(&ssh_target).expect("create fixture .ssh");
+        // Canonicalization needs the file to exist, not just the linked directory.
+        std::fs::write(ssh_target.join("config"), "Host example.invalid\n")
+            .expect("write fixture SSH config");
+
+        let dir = tempfile::tempdir().expect("create config directory outside test home");
+        std::os::unix::fs::symlink(&ssh_target, dir.path().join("decoy-key"))
+            .expect("link config directory to fixture .ssh");
+
+        let outcome = expand_config_value("{file:decoy-key/config}", dir.path());
+        assert!(
+            matches!(outcome, Err(TokenExpandError::SensitiveFile { .. })),
+            "symlink into ~/.ssh must be blocked, got {outcome:?}"
+        );
     }
 
     #[test]
