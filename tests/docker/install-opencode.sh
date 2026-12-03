@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Install the OpenCode CLI for E2E tests, using the GitHub API only as a fallback.
+# Install OpenCode 1 for E2E tests. `latest` means the highest stable 1.x
+# version, not GitHub's repository-wide latest release (which may be 2.x).
+# Search GitHub's release list first, then use the opencode-ai npm registry
+# metadata when shared runner egress exhausts GitHub's API quota.
 #
 # The official one-liner (`curl -fsSL https://opencode.ai/install | bash`) fails in
 # two silent or recurring ways from CI:
@@ -41,6 +44,89 @@ retry() {
     return 1
 }
 
+version="${OPENCODE_VERSION:-1.18.31}"
+version_source="the default pin"
+if [ -n "${OPENCODE_VERSION:-}" ]; then version_source="OPENCODE_VERSION"; fi
+if [ "$version" = latest ]; then
+    fetch_release_metadata() {
+        local remaining=$((lookup_deadline - SECONDS))
+        if (( remaining <= 0 )); then return 1; fi
+        if (( remaining > 30 )); then remaining=30; fi
+        curl -fsS --connect-timeout 15 --max-time "$remaining" "$@"
+    }
+
+    select_stable_version() {
+        node -e '
+            const [source, previous] = process.argv.slice(1);
+            const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const versions = source === "github"
+                ? data.filter(r => !r.draft && !r.prerelease && /^v1\.[0-9]+\.[0-9]+$/.test(r.tag_name))
+                    .map(r => r.tag_name.slice(1))
+                : Object.keys(data.versions).filter(v => /^1\.[0-9]+\.[0-9]+$/.test(v));
+            let best = previous;
+            for (const version of versions) {
+                const [, minor, patch] = version.split(".").map(Number);
+                const [, bestMinor, bestPatch] = best.split(".").map(Number);
+                if (!best || minor > bestMinor || (minor === bestMinor && patch > bestPatch)) best = version;
+            }
+            console.log(source === "github" ? `${data.length} ${best}` : best);
+        ' "$@" 2>/dev/null
+    }
+
+    resolve_latest_api() {
+        local page selection page_size best="" token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+        local headers=(-H "Accept: application/vnd.github+json")
+        if [ -n "$token" ]; then headers+=(-H "Authorization: Bearer $token"); fi
+        # Other release streams can fill a page; compare candidates across pages.
+        for ((page=1; page<=5; page++)); do
+            selection="$(fetch_release_metadata "${headers[@]}" \
+                "https://api.github.com/repos/anomalyco/opencode/releases?per_page=100&page=$page" \
+                | select_stable_version github "$best")" || return 1
+            read -r page_size best <<< "$selection"
+            if (( page_size < 100 )); then break; fi
+        done
+        [ -n "$best" ] || return 1
+        version="$best"
+    }
+
+    resolve_latest_npm() {
+        local best
+        best="$(fetch_release_metadata -H 'Accept: application/vnd.npm.install-v1+json' \
+            https://registry.npmjs.org/opencode-ai | select_stable_version npm "")" || return 1
+        [ -n "$best" ] || return 1
+        version="$best"
+    }
+
+    latest_retry_step="${OPENCODE_LATEST_RETRY_STEP_SECONDS:-5}"
+    if [[ ! "$latest_retry_step" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
+        echo "install-opencode: OPENCODE_LATEST_RETRY_STEP_SECONDS must be an integer from 0 to 999" >&2
+        exit 1
+    fi
+    # Give each source its own budget so one outage cannot consume the fallback's
+    # time or the whole CI wrapper's 120-second install attempt.
+    lookup_deadline=$((SECONDS + 40))
+    if retry "GitHub releases API lookup" 3 "$latest_retry_step" "$lookup_deadline" resolve_latest_api; then
+        version_source="GitHub releases API"
+    else
+        lookup_deadline=$((SECONDS + 40))
+        if retry "npm registry lookup" 11 "$latest_retry_step" "$lookup_deadline" resolve_latest_npm; then
+            version_source="npm registry (opencode-ai)"
+        else
+            echo "install-opencode: could not resolve latest stable OpenCode 1 release via GitHub releases API or npm registry" >&2
+            exit 1
+        fi
+    fi
+fi
+
+if [[ "${version#v}" != 1.* ]]; then
+    echo "install-opencode: resolved $version from $version_source: not an OpenCode 1 release" >&2
+    # A different major version needs a different installer, not another attempt.
+    exit 64
+fi
+if [ "${OPENCODE_VERSION:-}" = latest ]; then
+    echo "install-opencode: resolved latest version via $version_source"
+fi
+
 installer="$(mktemp)"
 trap 'status=$?
 if [ "$status" -eq 0 ] && [ "${finished:-0}" != 1 ]; then
@@ -55,58 +141,6 @@ fetch_installer() {
         && [ -s "$installer" ]
 }
 retry "installer fetch" 5 5 0 fetch_installer
-
-version="${OPENCODE_VERSION:-1.18.31}"
-if [ "$version" = latest ]; then
-    set_latest_version() {
-        local tag="${1#v}"
-        if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
-            echo "install-opencode: latest release lookup did not return a version tag" >&2
-            return 1
-        fi
-        version="$tag"
-    }
-
-    resolve_latest_redirect() {
-        local latest_url remaining=$((lookup_deadline - SECONDS))
-        if (( remaining <= 0 )); then return 1; fi
-        if (( remaining > 30 )); then remaining=30; fi
-        latest_url="$(curl -fsSL --connect-timeout 15 --max-time "$remaining" -o /dev/null -w '%{url_effective}' \
-            https://github.com/anomalyco/opencode/releases/latest)" || return 1
-        set_latest_version "${latest_url##*/}"
-    }
-
-    resolve_latest_api() {
-        local response tag token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-        local headers=(-H "Accept: application/vnd.github+json")
-        if [ -n "$token" ]; then headers+=(-H "Authorization: Bearer $token"); fi
-        response="$(curl -fsS --connect-timeout 15 --max-time 30 "${headers[@]}" \
-            https://api.github.com/repos/anomalyco/opencode/releases/latest)" || return 1
-        tag="$(node -e '
-            const tag = JSON.parse(require("node:fs").readFileSync(0, "utf8")).tag_name;
-            if (typeof tag !== "string") process.exit(1);
-            process.stdout.write(tag);
-        ' <<< "$response" 2>/dev/null)" || return 1
-        set_latest_version "$tag"
-    }
-
-    # Ten growing pauses (5 through 50 seconds) leave time for a late success.
-    # Cap wall time too, so hanging requests cannot extend the redirect budget.
-    latest_retry_step="${OPENCODE_LATEST_RETRY_STEP_SECONDS:-5}"
-    if [[ ! "$latest_retry_step" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
-        echo "install-opencode: OPENCODE_LATEST_RETRY_STEP_SECONDS must be an integer from 0 to 999" >&2
-        exit 1
-    fi
-    lookup_deadline=$((SECONDS + 300))
-    if retry "latest release redirect lookup" 11 "$latest_retry_step" "$lookup_deadline" resolve_latest_redirect; then
-        echo "install-opencode: resolved latest version via GitHub release redirect"
-    elif resolve_latest_api; then
-        echo "install-opencode: resolved latest version via GitHub releases API"
-    else
-        echo "install-opencode: could not resolve latest OpenCode release via GitHub release redirect or releases API" >&2
-        exit 1
-    fi
-fi
 echo "install-opencode: installing opencode v${version}"
 
 run_installer() { bash "$installer" --version "$version"; }
