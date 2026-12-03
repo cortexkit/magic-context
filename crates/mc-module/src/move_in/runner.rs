@@ -291,6 +291,12 @@ impl<'a> RunnerMove<'a> {
             Some((&target.harness, &target.session)),
             report,
         )?;
+        let last: Option<i64> = conn.query_row(
+            "SELECT end_message FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence DESC LIMIT 1",
+            params![session_id, source], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        record["cut"] = json!(last.and_then(|end| numbering.runner_cut(end)));
+        record["target"] = json!(target);
         plan_rekey(
             conn,
             &plan,
@@ -299,12 +305,6 @@ impl<'a> RunnerMove<'a> {
             &numbering,
             &record,
         )?;
-        let last: Option<i64> = conn.query_row(
-            "SELECT end_message FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence DESC LIMIT 1",
-            params![session_id, source], |row| row.get(0),
-        ).optional().map_err(|e| e.to_string())?;
-        record["cut"] = json!(last.and_then(|end| numbering.runner_cut(end)));
-        record["target"] = json!(target);
         let preview = (numbering.translates_ids()
             && report.is_none_or(|report| report.borrow().details.is_empty()))
         .then(|| {
@@ -962,7 +962,13 @@ fn plan_rekey(
             plan.execute("UPDATE session_meta_collection_revisions SET session_id=?1 WHERE session_id=?2", params![target,source]).map_err(|error| error.to_string())?;
         }
         numbering
-            .stage_search_progress(conn, plan, (from, source), (to, target))
+            .stage_search_progress(
+                conn,
+                plan,
+                (from, source),
+                (to, target),
+                record["cut"][0].as_i64().unwrap_or(0),
+            )
             .map_err(|error| error.to_string())?;
     } else {
         plan.execute(

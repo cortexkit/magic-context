@@ -1002,6 +1002,7 @@ impl Numbering {
         plan: &crate::move_batches::Plan,
         (from, source): (&str, &str),
         (to, target): (&str, &str),
+        cut: i64,
     ) -> rusqlite::Result<()> {
         let progress = conn.query_row(
             "SELECT last_indexed_ordinal,dirty_floor_ordinal FROM message_history_index WHERE session_id=?1 AND harness=?2",
@@ -1023,16 +1024,20 @@ impl Numbering {
         // Change owner in the transaction that samples the live progress.
         // After this write, any new watermark under the old name belongs to
         // the search rows the final cleanup removes. Zero means no dirty floor.
+        // The destination may load only the messages after the history cut.
+        // Invalidation deletes from its floor onward, so raising that floor
+        // to the first visible entry keeps already-carried search text below it.
         plan.execute(
             "UPDATE message_history_index SET session_id=?1,harness=?2,
-              last_indexed_ordinal=CASE WHEN last_indexed_ordinal < ?5 THEN COALESCE((
-                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=last_indexed_ordinal), 0)
+              last_indexed_ordinal=CASE WHEN last_indexed_ordinal < ?5 THEN MIN(?6, MAX(?10, COALESCE((
+                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=last_indexed_ordinal), 0)))
                   ELSE ?6 END,
-              dirty_floor_ordinal=CASE WHEN dirty_floor_ordinal>0 AND (?7=0 OR dirty_floor_ordinal<?7) THEN COALESCE((
-                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=dirty_floor_ordinal), 0)
+              dirty_floor_ordinal=CASE WHEN dirty_floor_ordinal>0 AND (?7=0 OR dirty_floor_ordinal<?7) THEN MIN(
+                      CASE WHEN ?7=0 THEN 9223372036854775807 ELSE ?8 END,
+                      MAX(?11, COALESCE((SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=dirty_floor_ordinal), 0)))
                   ELSE ?8 END
               WHERE session_id=?3 AND harness=?4",
-            params![target, to, source, from, last, self.position(last), dirty, self.position(dirty), positions],
+            params![target, to, source, from, last, self.position(last), dirty, self.position(dirty), positions, cut, cut + 1],
         )?;
         Ok(())
     }
