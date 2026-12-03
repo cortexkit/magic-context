@@ -50,6 +50,10 @@ fn visit_embedded_text(mut visit: impl FnMut(&str, &str, &[u8])) {
     entry!("src/health-summary/epoch-hold.txt", summaries::EPOCH_HOLD);
     entry!("src/health-summary/hub-hold.txt", summaries::HUB_HOLD);
     entry!(
+        "src/health-summary/replica-failure.txt",
+        summaries::REPLICA_FAILURE
+    );
+    entry!(
         "src/health-summary/default-settings.txt",
         summaries::DEFAULT_SETTINGS
     );

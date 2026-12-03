@@ -1,0 +1,1 @@
+Memory sharing has failed for over an hour; changes wait on this computer.

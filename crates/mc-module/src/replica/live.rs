@@ -27,9 +27,8 @@
 //! - starts again on the new connection when the bus client replaces the
 //!   connection, and from the connect step when the connection's credential
 //!   maintenance stops (the hub refused it, or it can't be renewed).
-//! - logs once per change of state, never per retry: the hub's refusals by
-//!   kind, the connection, a round failing for a new reason, and rounds
-//!   succeeding again.
+//! - logs changes of state and occasional reminders when sharing keeps
+//!   failing, without logging every retry.
 //! - stops when the module does ([`ReplicaTask::stop`]): the round under way
 //!   is dropped at its next wait, which loses nothing, because every message
 //!   is applied in its own transaction with its stream position and an
@@ -43,6 +42,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cortexkit_bus_client::{ConnectionState, HubRef, HubUnavailableReason};
 use tokio::sync::{watch, Notify};
+use tokio::time::Instant;
 
 use super::epochs::FleetEpochs;
 use super::hub::Hub;
@@ -76,6 +76,9 @@ pub const ROUND_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// How long stopping may wait for the task to end.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+
+const FIRST_FAILURE_REMINDER: Duration = Duration::from_secs(5 * 60);
+const FAILURE_REMINDER_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 const REJECT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const REJECT_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -376,60 +379,103 @@ pub(crate) struct Live {
     pub(crate) health: Arc<super::health::Health>,
 }
 
-/// Where the task stands, for logging each change once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where the task stands, for logging phase changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Starting,
-    NoBox,
     Unavailable,
-    NotGranted,
-    Failed,
+    Refused(FailureKind),
     Connected,
 }
 
-/// Logs each change of the task's state once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    Round,
+    NoBox,
+    NotGranted,
+    ConnectFailed,
+}
+
+impl FailureKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::NoBox => "connect (box id unknown)",
+            Self::NotGranted => "connect (grant denied)",
+            Self::ConnectFailed => "connect (connection failed)",
+        }
+    }
+}
+
+struct Streak {
+    since: Instant,
+    next_reminder: Instant,
+    failed_rounds: u64,
+    kind: FailureKind,
+    error: String,
+}
+
+/// Logs state changes and reminders for failures that continue across retries.
 struct Reporter {
     phase: Phase,
-    /// The reason the last round failed, while rounds keep failing.
-    failing: Option<String>,
+    failing: Option<Streak>,
+    #[cfg(feature = "memory-replica")]
+    health: Arc<super::health::Health>,
 }
 
 impl Reporter {
-    fn new() -> Self {
+    fn new(#[cfg(feature = "memory-replica")] health: Arc<super::health::Health>) -> Self {
         Self {
             phase: Phase::Starting,
             failing: None,
+            #[cfg(feature = "memory-replica")]
+            health,
         }
     }
 
     fn refused(&mut self, refusal: &Refusal) {
-        let phase = match refusal {
-            Refusal::NoBox(_) => Phase::NoBox,
-            Refusal::Unavailable(_) => Phase::Unavailable,
-            Refusal::NotGranted => Phase::NotGranted,
-            Refusal::Failed(_) => Phase::Failed,
+        let (kind, error) = match refusal {
+            Refusal::NoBox(why) => (FailureKind::NoBox, why.as_str()),
+            Refusal::Unavailable(_) => {
+                // Sharing is not expected to work here. Alternating between
+                // failed and unavailable restarts the failure clock each time.
+                self.end_streak();
+                if self.phase != Phase::Unavailable {
+                    self.phase = Phase::Unavailable;
+                    tracing::info!(
+                        "ck-mc: replica: the hub is not available (no hub link yet, or the vault's federation signer is not there yet); changes wait in the outbox, and ck-bus is asked again"
+                    );
+                }
+                return;
+            }
+            Refusal::NotGranted => (FailureKind::NotGranted, "ck-bus denied the hub grant"),
+            Refusal::Failed(why) => (FailureKind::ConnectFailed, why.as_str()),
         };
-        if phase == self.phase {
-            return;
+        let phase = Phase::Refused(kind);
+        let (changed, reminder) = self.failure(kind, error);
+        if changed || phase != self.phase {
+            match refusal {
+                Refusal::NoBox(why) => tracing::warn!(
+                    reason = %why,
+                    "ck-mc: replica: this computer's box id is unknown; memories are not shared and changes wait in the outbox until the bus names it"
+                ),
+                Refusal::NotGranted => tracing::warn!(
+                    retry_minutes = %RETRY_MAX.as_secs() / 60,
+                    "ck-mc: replica: ck-bus does not grant magic-context the hub; changes wait in the outbox and ck-bus is asked again periodically"
+                ),
+                Refusal::Failed(why) => tracing::warn!(
+                    error = %why,
+                    "ck-mc: replica: connecting to the hub failed; changes wait in the outbox and it is tried again"
+                ),
+                Refusal::Unavailable(_) => unreachable!(),
+            }
         }
         self.phase = phase;
-        self.failing = None;
-        match refusal {
-            Refusal::NoBox(why) => tracing::warn!(
-                reason = %why,
-                "ck-mc: replica: this computer's box id is unknown; memories are not shared and changes wait in the outbox until the bus names it"
-            ),
-            Refusal::Unavailable(_) => tracing::info!(
-                "ck-mc: replica: the hub is not available (no hub link yet, or the vault's federation signer is not there yet); changes wait in the outbox, and ck-bus is asked again"
-            ),
-            Refusal::NotGranted => tracing::warn!(
-                retry_minutes = %RETRY_MAX.as_secs() / 60,
-                "ck-mc: replica: ck-bus does not grant magic-context the hub; changes wait in the outbox and ck-bus is asked again periodically"
-            ),
-            Refusal::Failed(why) => tracing::warn!(
-                error = %why,
-                "ck-mc: replica: connecting to the hub failed; changes wait in the outbox and it is tried again"
-            ),
+        if let Some((failing_for_s, failed_rounds)) = reminder {
+            tracing::warn!(
+                phase = kind.as_str(), %error, failing_for_s, failed_rounds,
+                "ck-mc: replica: still cannot connect to the hub; changes wait in the outbox"
+            );
         }
     }
 
@@ -446,17 +492,71 @@ impl Reporter {
         match outcome {
             Ok(None) => {}
             Ok(Some(_)) => {
-                if self.failing.take().is_some() {
-                    tracing::info!("ck-mc: replica: rounds succeed again");
+                if let Some(streak) = self.end_streak().filter(|streak| streak.failed_rounds > 0) {
+                    tracing::info!(
+                        failing_for_s = streak.since.elapsed().as_secs(),
+                        failed_rounds = streak.failed_rounds,
+                        "ck-mc: replica: rounds succeed again"
+                    );
                 }
             }
             Err(error) => {
-                if self.failing.as_deref() != Some(error.as_str()) {
+                let (changed, reminder) = self.failure(FailureKind::Round, error);
+                if changed {
                     tracing::warn!(%error, "ck-mc: replica: a round failed; it is tried again");
-                    self.failing = Some(error.clone());
+                }
+                if let Some((failing_for_s, failed_rounds)) = reminder {
+                    tracing::warn!(
+                        %error, failing_for_s, failed_rounds,
+                        "ck-mc: replica: a round is still failing; it is tried again"
+                    );
                 }
             }
         }
+    }
+
+    // Error changes are reported immediately but do not move the reminder
+    // deadline: a failure can alternate reasons without sharing ever working.
+    fn failure(&mut self, kind: FailureKind, error: &str) -> (bool, Option<(u64, u64)>) {
+        let now = Instant::now();
+        let changed = self
+            .failing
+            .as_ref()
+            .is_none_or(|streak| streak.kind != kind || streak.error != error);
+        let streak = self.failing.get_or_insert_with(|| Streak {
+            since: now,
+            next_reminder: now + FIRST_FAILURE_REMINDER,
+            failed_rounds: 0,
+            kind,
+            error: String::new(),
+        });
+        if changed {
+            streak.kind = kind;
+            streak.error = error.to_owned();
+            #[cfg(feature = "memory-replica")]
+            self.health.set_failure(Some(super::health::Failure {
+                since: streak.since,
+                kind: kind.as_str(),
+                error: streak.error.clone(),
+            }));
+        }
+        if kind == FailureKind::Round {
+            streak.failed_rounds += 1;
+        }
+        let reminder = (now >= streak.next_reminder).then(|| {
+            streak.next_reminder = now + FAILURE_REMINDER_INTERVAL;
+            ((now - streak.since).as_secs(), streak.failed_rounds)
+        });
+        (changed, reminder)
+    }
+
+    fn end_streak(&mut self) -> Option<Streak> {
+        let ended = self.failing.take();
+        #[cfg(feature = "memory-replica")]
+        if ended.is_some() {
+            self.health.set_failure(None);
+        }
+        ended
     }
 }
 
@@ -488,7 +588,10 @@ enum Ended {
 
 impl Live {
     pub(crate) async fn run(self, mut stop: watch::Receiver<bool>) {
-        let mut report = Reporter::new();
+        let mut report = Reporter::new(
+            #[cfg(feature = "memory-replica")]
+            Arc::clone(&self.health),
+        );
         let mut upkeep = Upkeep::default();
         let mut recorder = Recorder::default();
         let mut box_id: Option<String> = None;
@@ -701,3 +804,7 @@ impl Live {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reporter_tests.rs"]
+mod reporter_tests;
