@@ -1,12 +1,17 @@
 use super::*;
-
-#[path = "guarded_tests.rs"]
-mod guarded_tests;
+use crate::pass::Settings;
 use crate::store::Durable;
 use serde_json::{json, Value};
 
+#[path = "guarded_tests.rs"]
+mod guarded_tests;
+
 #[path = "thalamus_fixture_tests.rs"]
 mod thalamus_fixture;
+#[path = "thalamus_reverse_fixture_tests.rs"]
+mod thalamus_reverse_fixture;
+#[path = "thalamus_reverse_tests.rs"]
+mod thalamus_reverse_tests;
 #[path = "thalamus_tests.rs"]
 mod thalamus_tests;
 
