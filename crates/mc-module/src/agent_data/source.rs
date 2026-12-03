@@ -633,12 +633,16 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
     }
 }
 
-/// Remove the staged snapshot of every chat of `cut` that a retire closed
-/// (being deleted, deleted or parked) while the journal still records it
-/// staged. Such a file is the chat's text and can never be installed here.
-/// The import's edit and the retire's look are ordered so that this never
-/// happens (`Journal::under_lock`); finding one means that order was
-/// broken, so it is logged as an error naming the cut.
+/// Remove the files of every chat of `cut` that a retire closed (being
+/// deleted, deleted or parked) while the journal still records it staged:
+/// its staged snapshot and its undo image
+/// ([`super::receiver::remove_closed_files`]). Such files hold the chat's
+/// rows and can never be installed here. The import's edit and the
+/// retire's look are ordered so that a staged snapshot never stays
+/// (`Journal::under_lock`), and a refused activate removes both files; an
+/// undo image can still be left by a crash between its write and a
+/// decision made past this process's Gate. Finding any is logged as an
+/// error naming the cut, once per chat.
 fn remove_closed_staged(context_db: &Path, contents: &Contents, cut: &str) {
     let Some(record) = contents.cuts.get(cut) else {
         return;
@@ -666,12 +670,14 @@ fn remove_closed_staged(context_db: &Path, contents: &Contents, cut: &str) {
         if !crate::retire::rows::closed_chat(&conn, &one.session).unwrap_or(false) {
             continue;
         }
-        let file = super::receiver::staged_file(context_db, cut, &one.session_ref);
-        if std::fs::remove_file(&file).is_ok() {
+        let removed =
+            super::receiver::remove_closed_files(context_db, cut, [one.session_ref.as_str()]);
+        if removed > 0 {
             tracing::error!(
                 cut = %cut,
                 session = %one.session,
-                "ck-mc: a staged snapshot of a chat a retire closed was left by an agent-data cut; it is removed, and the order between the retire and the import was broken"
+                files = removed,
+                "ck-mc: files of a chat a retire closed were left by an agent-data cut; they are removed, and the order between the retire and the move was broken"
             );
         }
     }

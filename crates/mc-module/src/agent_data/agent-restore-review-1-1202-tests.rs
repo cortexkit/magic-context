@@ -1195,14 +1195,15 @@ async fn audit_q2_crash_at_every_write_of_restore_activate_and_abort_rules() {
             "{point}#{occurrence} was not reached"
         );
 
-        let before_step_4 = point == "activate undo image written";
+        // Before step 4 (the undo image, and the claim of the chat in the
+        // store): still `Staged`, never readable, and `abort` succeeds cleanly.
+        let before_step_4 = point == "activate undo image written" || point == "activate claimed";
         if before_step_4 {
-            // Before step 4: still `Staged`, never readable, and `abort` succeeds cleanly!
             assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
             assert_eq!(a.gate("s1"), Err(SESSION_MOVING));
             let a = reboot_machine(a, true).await;
             assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
-            assert_journal_0_4_0_compatible(&a, "crashed after undo image written");
+            assert_journal_0_4_0_compatible(&a, &format!("crashed at {point}"));
             assert_eq!(
                 a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
                     .await

@@ -290,7 +290,7 @@ async fn the_start_removes_a_staged_snapshot_of_a_chat_a_retire_closed() {
         "{:?}",
         cut_files(&a)
     );
-    let line = "a staged snapshot of a chat a retire closed was left by an agent-data cut";
+    let line = "files of a chat a retire closed were left by an agent-data cut";
     assert_eq!(log.matches(line).count(), 1, "{log}");
     assert!(log.contains(RESTORE), "{log}");
 }
@@ -571,6 +571,438 @@ async fn an_import_of_a_chat_the_store_records_closed_is_refused() {
         .await
         .unwrap_err();
     assert_closed_refusal(&refused);
+    assert_eq!(a.moving("s1"), None);
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+// Several chats of a cut, a half-deleted chat, the window after the claim,
+// and the order the import edit's check of the hold exists for.
+
+const OTHER_RUNNER: &str = "other-runner";
+
+/// Two chats of the retired agent, archived in one cut, each sealed for a
+/// restore under RESTORE.
+async fn two_archived_stamped() -> Machine {
+    let (a, _) = machines(&["s1", "s2"]);
+    for session in ["s1", "s2"] {
+        seed(&a.conn(), session, PROJECT);
+        stamp(&a, session);
+    }
+    a.archive(ARCHIVED, &["s1", "s2"]).await;
+    for session in ["s1", "s2"] {
+        restore_file(&a.shared, ARCHIVED, RESTORE, session);
+    }
+    a
+}
+
+fn staged_text_left(machine: &Machine) -> Vec<String> {
+    cut_files(machine)
+        .into_iter()
+        .filter(|(name, text)| name.ends_with(".staged") && *text)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// A two-chat restore whose chats a retire closed (as the Gate holds
+/// them after a restart, and the store records them). The refusal removes
+/// the staged snapshot of every closed chat of the cut, not only the
+/// first's, and a repeat gets the same refusal.
+#[tokio::test]
+async fn p2a_two_chat_activate_refused_by_the_gate_leaves_no_staged_text() {
+    let a = two_archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1", "s2"])
+        .await
+        .unwrap();
+    for session in ["s1", "s2"] {
+        crate::retire::rows::begin_delete(&a.conn(), session, AGENT, 5).unwrap();
+        a.module
+            .journal()
+            .gate()
+            .hold_retired(session, Retired::Deleting);
+    }
+    let refused = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1", "s2"])
+        .await
+        .unwrap_err();
+    eprintln!("P2a refusal: {refused:?}");
+    eprintln!("P2a files after the refused activate: {:?}", cut_files(&a));
+    let again = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1", "s2"])
+        .await
+        .unwrap_err();
+    eprintln!("P2a repeat refusal: {again:?}");
+    eprintln!("P2a files after the repeat: {:?}", cut_files(&a));
+    assert_closed_refusal(&refused);
+    assert_closed_refusal(&again);
+    assert_eq!(
+        staged_text_left(&a),
+        Vec::<String>::new(),
+        "no staged file of a closed chat stays after the refusal"
+    );
+}
+
+/// The same past the Gate (the store records both chats closed, the
+/// Gate holds neither): the store decides.
+#[tokio::test]
+async fn p2b_two_chat_activate_refused_by_the_store_leaves_no_staged_text() {
+    let a = two_archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1", "s2"])
+        .await
+        .unwrap();
+    let marked = crate::retire::deciding::mark(
+        &mut a.conn(),
+        ["s1", "s2"]
+            .iter()
+            .map(|session| crate::retire::deciding::ToMark {
+                session: (*session).into(),
+                agent: AGENT.into(),
+                named: BTreeSet::from([AGENT.to_owned()]),
+                holders: Vec::new(),
+            })
+            .collect(),
+        &[],
+        None,
+        crate::retire::now_ms(),
+    )
+    .unwrap();
+    eprintln!("P2b marked: {marked:?}");
+    let refused = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1", "s2"])
+        .await
+        .unwrap_err();
+    eprintln!("P2b refusal: {refused:?}");
+    eprintln!("P2b files after the refused activate: {:?}", cut_files(&a));
+    assert_closed_refusal(&refused);
+    assert_eq!(staged_text_left(&a), Vec::<String>::new());
+}
+
+/// The archived chat's tombstone is under one runner and the restore
+/// stages it under another (Entorhinal binds the ref to a new runner). A
+/// retire never deletes a chat while a restore of it is half done: either
+/// the import under the other runner is refused (a ref's runner must own
+/// its kind), or the retire answers Later.
+#[tokio::test]
+async fn p1_a_restore_staged_under_another_runner_makes_the_retire_wait() {
+    let a = archived_stamped().await;
+    // Entorhinal now binds the ref under another runner; the door carries
+    // the archive's bytes under that runner's stream.
+    {
+        let mut bindings = a.shared.bindings.lock().unwrap();
+        let binding = bindings.get_mut("s1").unwrap();
+        binding["runner"] = json!(OTHER_RUNNER);
+    }
+    {
+        let old = source::session_ref(&key("s1"));
+        let new = source::session_ref(&SessionRef::new(OTHER_RUNNER, HARNESS, "s1"));
+        let mut door = a.shared.door.lock().unwrap();
+        let stream = door.streams.get(&old).cloned().unwrap_or_default();
+        door.streams.insert(new.clone(), stream);
+        let sealed = door.sealed[&(ARCHIVED.to_owned(), old)].clone();
+        door.sealed.insert((RESTORE.to_owned(), new), sealed);
+    }
+    let imported = a.restore("import", RESTORE, Some(ARCHIVED), &["s1"]).await;
+    eprintln!("P1 import: {imported:?}");
+    let contents = a.module.journal().contents().unwrap();
+    eprintln!(
+        "P1 journal sessions: {:?}",
+        contents
+            .sessions
+            .iter()
+            .map(|entry| (
+                entry.runner.clone(),
+                entry.session.clone(),
+                entry.moving.as_ref().map(|m| (m.cut.clone(), m.state)),
+                entry.released.is_some()
+            ))
+            .collect::<Vec<_>>()
+    );
+    if imported.is_err() {
+        eprintln!("P1: the import under another runner is refused; nothing staged");
+        return;
+    }
+    eprintln!(
+        "P1 look: {:?}",
+        a.module
+            .journal()
+            .gate()
+            .check_moves_session("s1")
+            .map_err(|gated| gated.code)
+    );
+    let done = retire(&a, "s1").await;
+    eprintln!("P1 retire: {done:?}; rows {}", chat_rows(&a, "s1"));
+    eprintln!("P1 files: {:?}", cut_files(&a));
+    assert_eq!(done, Done::Later, "a staged restore makes the retire wait");
+    assert_eq!(staged_text_left(&a).len(), 1);
+}
+
+/// Past the Gate, a retire's delete that stopped half way (store
+/// `deleting`, part of the chat's rows gone): activate answers the
+/// permanent retired refusal and removes the staged file (the store
+/// decides, and is read before the local rows), not `local_advanced`.
+#[tokio::test]
+async fn p8_activate_of_a_half_deleted_chat_past_the_gate_is_refused_as_retired() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(
+        decide_past_the_gate(&a),
+        vec![("s1".to_owned(), Done::Deleted)]
+    );
+    // The delete removed some of the chat's rows, then stopped.
+    let gone = a
+        .conn()
+        .execute("DELETE FROM notes WHERE session_id = 's1'", [])
+        .unwrap();
+    eprintln!(
+        "P8 removed {gone} note rows; rows left {}",
+        chat_rows(&a, "s1")
+    );
+    let refused = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    eprintln!("P8 refusal: {refused:?}");
+    eprintln!("P8 files: {:?}", cut_files(&a));
+    assert_closed_refusal(&refused);
+    assert_eq!(staged_text_left(&a), Vec::<String>::new());
+}
+
+/// The same for a fresh import past the Gate of a half-deleted chat.
+#[tokio::test]
+async fn p8b_import_of_a_half_deleted_chat_past_the_gate_is_refused_as_retired() {
+    let a = archived_stamped().await;
+    assert_eq!(
+        decide_past_the_gate(&a),
+        vec![("s1".to_owned(), Done::Deleted)]
+    );
+    a.conn()
+        .execute("DELETE FROM notes WHERE session_id = 's1'", [])
+        .unwrap();
+    let refused = a
+        .restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    eprintln!("P8b refusal: {refused:?}");
+    eprintln!("P8b files: {:?}", cut_files(&a));
+    assert_closed_refusal(&refused);
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+/// activate's claim is a store write before the journal records the
+/// install. If the journal write then fails (here: the journal file can't
+/// be replaced), the store keeps the claim while the journal says staged;
+/// a restart keeps both, a retire meanwhile waits, and an abort clears
+/// the claim.
+#[tokio::test]
+async fn p9_a_claim_left_by_a_failed_journal_write() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let before = dump(&a.conn());
+    let path = journal_file::path(&a.db);
+    let saved = std::fs::read(&path).unwrap();
+    // Make the claim run, then the journal write fail: during a pause at the
+    // undo image the journal file is replaced by a non-empty folder, so the
+    // rename that replaces it fails (also when the tests run as root).
+    let plan = Plan::at("activate undo image written", 0, Mode::Pause);
+    let (activated, ()) = tokio::join!(
+        crash::PLAN.scope(
+            Arc::clone(&plan),
+            a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        ),
+        async {
+            plan.reached().await;
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("x"), b"x").unwrap();
+            plan.go_on();
+        }
+    );
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::write(&path, &saved).unwrap();
+    assert!(activated.is_err(), "{activated:?}");
+    assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
+    assert!(
+        plan_named(&a),
+        "the claim stays while the journal says staged"
+    );
+    let after = dump(&a.conn());
+    let changed: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+    eprintln!("store rows added by the refused activate: {changed:?}");
+    let a = a.restart().await;
+    assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
+    assert!(plan_named(&a));
+    assert_eq!(retire(&a, "s1").await, Done::Later);
+    a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(a.moving("s1"), None);
+    assert!(!plan_named(&a));
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+/// activate wrote the undo image (the chat's local rows), then the
+/// process stopped; a retire's decision past the Gate closed the chat. After
+/// a restart in the real order the Gate holds the chat closed, and the
+/// driver's repeat of activate is refused. The start removes the closed
+/// chat's staged snapshot and its undo image, which holds the chat's local
+/// rows, and the refusal removes any file still left: no abort follows.
+#[tokio::test]
+async fn p10_an_undo_image_of_a_closed_chat_left_after_a_crash() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let plan = Plan::at("activate undo image written", 0, Mode::Crash);
+    let stopped = tokio::select! {
+        biased;
+        _ = crash::PLAN.scope(Arc::clone(&plan), a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])) => plan.stopped(),
+        () = plan.reached() => true,
+    };
+    assert!(stopped);
+    eprintln!("P10 files after the crash: {:?}", cut_files(&a));
+    assert_eq!(
+        decide_past_the_gate(&a),
+        vec![("s1".to_owned(), Done::Deleted)]
+    );
+    let a = a.restart().await;
+    eprintln!("P10 files after the restart: {:?}", cut_files(&a));
+    eprintln!("P10 gate: {:?}", a.module.journal().gate().retired("s1"));
+    let refused = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    eprintln!("P10 refusal: {refused:?}");
+    let left = cut_files(&a);
+    eprintln!("P10 files after the refused activate: {left:?}");
+    let undo =
+        crate::agent_data::receiver::undo_file(&a.db, RESTORE, &source::session_ref(&key("s1")));
+    let bytes = std::fs::read(&undo).unwrap_or_default();
+    eprintln!(
+        "P10 the undo image holds the seeded note's text (hex-encoded): {}",
+        bytes.windows(12).any(|window| window == b"61206e6f7465")
+    );
+    assert_closed_refusal(&refused);
+    assert!(
+        !left.iter().any(|(name, _)| name.ends_with(".undo")),
+        "the undo image of a closed chat stays: {left:?}"
+    );
+}
+
+/// The interleaving the import edit's check of the retire's hold
+/// exists for: the retire holds the chat and looks (no move yet), the
+/// import's edit then runs, and only then does the retire decide. The
+/// test above where the whole retire finishes before the edit has the
+/// store's record refuse the import as well; here only the Gate hold can
+/// stop the edit.
+#[tokio::test]
+async fn p11_an_import_edit_between_the_retires_look_and_its_decision() {
+    let a = archived_stamped().await;
+    let plan = Plan::at("import staged", 0, Mode::Pause);
+    let (imported, ()) = tokio::join!(
+        crash::PLAN.scope(
+            Arc::clone(&plan),
+            a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        ),
+        async {
+            plan.reached().await;
+            // The retire's hold and its look, as `delete_chat` makes them.
+            let journal = a.module.journal();
+            assert!(journal.gate().try_hold_deciding("s1"));
+            let frozen = journal.under_lock(|| {
+                matches!(journal.gate().check_moves_session("s1"),
+                    Err(gated) if gated.code != SESSION_MOVED)
+            });
+            assert!(!frozen, "no move holds the chat yet");
+            // The import's edit runs now, before the decision.
+            plan.go_on();
+        }
+    );
+    eprintln!("P11 import: {imported:?}");
+    eprintln!("P11 moving: {:?}", a.moving("s1"));
+    // The decision and the delete's hold, as `delete_chat` makes them.
+    let marked = decide_past_the_gate(&a);
+    a.module
+        .journal()
+        .gate()
+        .hold_retired("s1", Retired::Deleting);
+    eprintln!("P11 decision: {marked:?}; files {:?}", cut_files(&a));
+    assert!(imported.is_err(), "the import is refused: {imported:?}");
+    assert_eq!(a.moving("s1"), None);
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+/// While a retire decides about a staged chat, `activate` is asked to come
+/// again later and keeps the chat's files: the retire may still leave the
+/// chat stored. Once the retire lets go, the same activate installs it.
+#[tokio::test]
+async fn an_activate_while_a_retire_decides_is_asked_again_later_and_keeps_its_files() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let gate = a.module.journal().gate();
+    assert!(gate.try_hold_deciding("s1"));
+    let refused = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "unavailable", "{refused:?}");
+    assert!(refused.message.contains("decides"), "{refused:?}");
+    assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
+    assert!(cut_files(&a)
+        .iter()
+        .any(|(name, text)| name.ends_with(".staged") && *text));
+    assert!(!plan_named(&a));
+    gate.release_retired("s1");
+    a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert!(chat_rows(&a, "s1") > 0);
+}
+
+/// An abort with no claim to remove reads the store and writes nothing, so
+/// it succeeds while another connection holds the store's write lock.
+#[tokio::test]
+async fn an_abort_with_no_claim_succeeds_while_another_connection_holds_the_write_lock() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let holder = a.conn();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let aborted = a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"]).await;
+    holder.execute_batch("ROLLBACK").unwrap();
+    aborted.unwrap();
+    assert_eq!(a.moving("s1"), None);
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+/// A retire's decision past this process's Gate that lands while the
+/// import reads and stages the archive, after the import's first look at
+/// the store: the import's journal edit reads the store's record again,
+/// under the journal lock, and refuses for good; nothing is recorded and
+/// nothing stays on disk.
+#[tokio::test]
+async fn an_import_whose_chat_the_store_closes_while_it_stages_is_refused() {
+    let a = archived_stamped().await;
+    let plan = Plan::at("import staged", 0, Mode::Pause);
+    let (imported, marked) = tokio::join!(
+        crash::PLAN.scope(
+            Arc::clone(&plan),
+            a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        ),
+        async {
+            plan.reached().await;
+            let marked = decide_past_the_gate(&a);
+            plan.go_on();
+            marked
+        }
+    );
+    assert_eq!(marked, vec![("s1".to_owned(), Done::Deleted)]);
+    assert_closed_refusal(&imported.unwrap_err());
     assert_eq!(a.moving("s1"), None);
     assert_eq!(cut_files(&a), Vec::new());
 }

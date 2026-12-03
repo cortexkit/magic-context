@@ -60,7 +60,14 @@ pub(super) fn claim(
 }
 
 /// Undo [`claim`] for an install that will not run: an abort of its cut.
+/// The key is read first, and nothing is written when there is no claim
+/// to remove, so an abort with nobody retired runs no write statement and
+/// cannot fail on a store whose write lock another connection holds.
 pub(super) fn unclaim(conn: &Connection, session: &str, plan_key: &str) -> Result<(), String> {
+    let named = crate::retire::rows::unfinished_plans(conn, session).map_err(|e| e.to_string())?;
+    if !named.iter().any(|plan| plan == plan_key) {
+        return Ok(());
+    }
     crate::retire::rows::unname_plan(conn, &[session.to_owned()], plan_key)
         .map_err(|e| e.to_string())
 }
