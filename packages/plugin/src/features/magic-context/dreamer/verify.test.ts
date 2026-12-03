@@ -37,7 +37,9 @@ import { initializeDatabase } from "../storage-db";
 import { getSubagentInvocations } from "../storage-subagent-invocations";
 import { acquireLease } from "./lease";
 import { DreamerProviderOutputFailureError } from "./provider-output-failure";
+import { getDreamRuns } from "./storage-dream-runs";
 import { getTaskScheduleState, seedTaskScheduleState } from "./storage-task-schedule";
+import { createDreamTaskExecutor } from "./task-executor";
 import { getDreamTaskBacklog } from "./task-gates";
 import {
     applyVerifyManifest,
@@ -240,6 +242,92 @@ function successfulVerifyClient(onPrompt?: () => void) {
         },
     };
 }
+
+describe.each(["verify", "verify-broad"] as const)("%s checkout admission", (task) => {
+    test.each([
+        { checkout: "detached", behind: 0, reason: /detached HEAD/ },
+        { checkout: "behind threshold", behind: 11, reason: /11 commits behind/ },
+        { checkout: "at threshold", behind: 10, reason: null },
+        { checkout: "below threshold", behind: 1, reason: null },
+        { checkout: "no upstream", behind: 11, reason: null },
+        { checkout: "not a Git repository", behind: 0, reason: null },
+        { checkout: "current", behind: 0, reason: null },
+    ])("$checkout", async ({ checkout, behind, reason }) => {
+        const directory = checkout === "not a Git repository" ? tempProject() : gitProject();
+        if (checkout !== "not a Git repository") {
+            const upstream = path.join(directory, "upstream.git");
+            fixtureGit(directory, ["init", "--bare", "--quiet", upstream]);
+            fixtureGit(directory, ["switch", "--quiet", "-c", "published"]);
+            for (let i = 0; i < behind; i++) {
+                fixtureGit(directory, ["commit", "--quiet", "--allow-empty", "-m", `Change ${i}`], {
+                    GIT_AUTHOR_NAME: "Magic Context Tests",
+                    GIT_AUTHOR_EMAIL: "tests@example.com",
+                    GIT_COMMITTER_NAME: "Magic Context Tests",
+                    GIT_COMMITTER_EMAIL: "tests@example.com",
+                });
+            }
+            fixtureGit(directory, ["remote", "add", "upstream", upstream]);
+            fixtureGit(directory, ["push", "--quiet", "-u", "upstream", "published"]);
+            if (checkout === "detached") {
+                fixtureGit(directory, ["switch", "--quiet", "--detach"]);
+            } else if (behind > 0) {
+                fixtureGit(directory, ["switch", "--quiet", "-c", "local", `HEAD~${behind}`]);
+                if (checkout !== "no upstream") {
+                    fixtureGit(directory, ["branch", "--set-upstream-to=upstream/published"]);
+                }
+            }
+        }
+
+        const db = freshDb();
+        try {
+            const projectPath = "git:checkout-admission";
+            const content = "A mapped fact in the working tree.";
+            const memory = insertMemory(db, { projectPath, category: "ARCHITECTURE", content });
+            recordMemoryVerifications(db, memory.id, ["src/old.ts"], 0);
+            let prompts = 0;
+            let parentLookups = 0;
+            const executor = createDreamTaskExecutor({
+                sessionDirectory: directory,
+                findParentSessionId: () => {
+                    parentLookups++;
+                    return "checkout-parent";
+                },
+                client: successfulVerifyClient(() => prompts++) as never,
+                openOpenCodeDb: () => null,
+            });
+            const outcome = await executor(
+                { task, schedule: "0 3 * * *", timeoutMinutes: 10, model: "test/model" },
+                { db, projectIdentity: projectPath, holderId: "checkout-holder", leaseKey: task },
+            );
+            const [record] = getDreamRuns(db, projectPath);
+            expect(record).toBeDefined();
+            const [summary] = JSON.parse(record!.tasks_json);
+            expect(summary.name).toBe(task);
+            expect(getMemoryById(db, memory.id)).toMatchObject({ content, status: "active" });
+            if (reason) {
+                expect(outcome.status).toBe("skipped");
+                expect(summary).toMatchObject({
+                    status: "skipped",
+                    skipReason: expect.stringMatching(reason),
+                });
+                expect(record!.memory_changes_json).toBeNull();
+                expect(parentLookups).toBe(0);
+                expect(prompts).toBe(0);
+                expect(getMemoryVerifications(db, [memory.id]).get(memory.id)?.verifiedAt).toBe(0);
+            } else {
+                expect(outcome).toMatchObject({ status: "completed" });
+                expect(summary.status).toBe("completed");
+                expect(summary.skipReason).toBeUndefined();
+                expect(prompts).toBe(1);
+                expect(
+                    getMemoryVerifications(db, [memory.id]).get(memory.id)?.verifiedAt,
+                ).toBeGreaterThan(0);
+            }
+        } finally {
+            closeQuietly(db);
+        }
+    });
+});
 
 function addMappedMemories(db: Database, projectIdentity: string, count: number): void {
     for (let index = 0; index < count; index += 1) {
