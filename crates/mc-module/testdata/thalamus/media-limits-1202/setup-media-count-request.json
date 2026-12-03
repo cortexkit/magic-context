@@ -1,0 +1,26 @@
+{
+  "method": "compaction.setup",
+  "params": {
+    "context_window": 32768,
+    "detects": [
+      "model_change",
+      "media_over_limit"
+    ],
+    "model": {
+      "model": "example-model",
+      "provider": "example-provider"
+    },
+    "now": 1700000000000,
+    "output_reserve": 4096,
+    "preset": "example",
+    "rules": {
+      "history_edit_cost": "suffix",
+      "media": {
+        "count": {
+          "max": 30
+        }
+      },
+      "signed_parts": "none"
+    }
+  }
+}

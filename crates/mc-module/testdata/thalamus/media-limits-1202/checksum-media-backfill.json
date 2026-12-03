@@ -1,0 +1,53 @@
+{
+  "after": {
+    "digest": "cb3f4af1778a93055c4da285e69bec84ea8901a02dd757f20c1ba1e2132a8f98",
+    "mid": "message-image",
+    "ordinal": 1,
+    "parts": [
+      {
+        "digest": "a35fb2f00ee744078d2be58676f951283e59d67507776f02840cc2e0f016ea19",
+        "id": "part-text",
+        "kind": "text",
+        "tag": 1,
+        "text": "Describe this image."
+      },
+      {
+        "digest": "8d2836c22747d9ff97778868e72e9f0495982e8b0bf85e1106aaa22a68c8ab4b",
+        "height": 480,
+        "id": "part-image",
+        "kind": "file",
+        "mime": "image/png",
+        "name": "example.png",
+        "size": 13452,
+        "transport": "inline",
+        "width": 640
+      }
+    ],
+    "role": "user",
+    "written_at": 1700000000000
+  },
+  "before": {
+    "digest": "1226e06407e614351c9579aefba2ca31f829a1c3d8b8657b02c87c22e8a5ddfb",
+    "mid": "message-image",
+    "ordinal": 1,
+    "parts": [
+      {
+        "digest": "a35fb2f00ee744078d2be58676f951283e59d67507776f02840cc2e0f016ea19",
+        "id": "part-text",
+        "kind": "text",
+        "tag": 1,
+        "text": "Describe this image."
+      },
+      {
+        "digest": "08eeb39860ff78c570d3f4053dc8e55061592b9d24b5ec8ebbc4758a731e2abe",
+        "id": "part-image",
+        "kind": "file",
+        "mime": "image/png",
+        "name": "example.png",
+        "transport": "inline"
+      }
+    ],
+    "role": "user",
+    "written_at": 1700000000000
+  }
+}
