@@ -71,6 +71,8 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
         params![request.session.runner, request.session.harness, request.session.session]).unwrap();
     conn.execute("VACUUM INTO ?1", [without_receipt.to_str().unwrap()])
         .unwrap();
+    // The full-store pin guards this schema's layout and data. Equality
+    // with the schema-113 mover is checked separately by its projected pin.
     compare_pin(
         "MC_CAPTURE_MOVE_COMPAT",
         include_str!("../../testdata/harness-change-move/same-id-bytes.sha256"),
@@ -246,6 +248,8 @@ fn runner_only_move_preserves_base_store_reply_and_view_bytes() {
     .unwrap_err();
     assert!(refusal.starts_with("session_already_moved:"), "{refusal}");
     drop(store);
+    // The physical file pin includes the current migration and bookkeeping.
+    // Only the projected rows pin compares this store with the schema-113 mover.
     compare_pin(
         "MC_CAPTURE_RUNNER_ONLY_COMPAT",
         include_str!("../../testdata/harness-change-move/runner-only-bytes.sha256"),
