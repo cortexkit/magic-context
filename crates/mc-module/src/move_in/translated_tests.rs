@@ -93,6 +93,20 @@ impl Fixture {
 
     fn refuses_unchanged(&self, request: &MoveRequest, message: &str) {
         let before = self.bytes();
+        let report = crate::move_in::inspect_runner_list(
+            &ContextDb::open_for_move(&self.path("context.db")).unwrap(),
+            &Store::open_for_move(&self.path("sessions.db")).unwrap(),
+            request,
+        )
+        .unwrap();
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|error| error.starts_with(message)),
+            "first pass missed {message}: {:?}",
+            report.details
+        );
         let refused = self.run(request).unwrap_err();
         assert!(
             refused.starts_with(message),
@@ -174,6 +188,29 @@ impl Fixture {
                VALUES ('message_index_skip:[\"oc-synthetic\",\"oc-6\"]','{\"ordinal\":6}');",
         ).unwrap();
     }
+
+    fn colliding_blocks(&self, role: &str, third: bool) {
+        let conn = self.context();
+        for (ordinal, role, text) in [
+            (4, "user", "first"),
+            (5, role, "second"),
+            (7, "user", "first"),
+        ]
+        .into_iter()
+        .take(if third { 3 } else { 2 })
+        {
+            conn.execute("INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text)
+                           VALUES ('publication',?1,?2,?2,?3,?4,?5)", params![SOURCE,ordinal,role,json!([text]).to_string(),text]).unwrap();
+            let block = conn.last_insert_rowid();
+            conn.execute("INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content)
+                           VALUES ('synthetic-project','publication',?1,'fact','Evidence')", [ordinal]).unwrap();
+            conn.execute(
+                "INSERT INTO memory_fact_block_links(fact_id,block_id) VALUES (?1,?2)",
+                params![conn.last_insert_rowid(), block],
+            )
+            .unwrap();
+        }
+    }
 }
 
 fn same_id() -> MoveRequest {
@@ -216,6 +253,7 @@ fn runner_move_translated_requires_a_new_session_id() {
     let fixture = Fixture::new();
     let mut req = request(FORWARD);
     req.session.session = SOURCE.into();
+    req.session.harness = "opencode2".into();
     fixture.refuses_unchanged(&req, "translated_move_requires_new_session:");
 }
 
@@ -232,8 +270,10 @@ fn runner_move_requires_coverage_of_every_hidden_destination_entry() {
         &request(FORWARD),
         "summaries_do_not_reach_newest: destination entry 5",
     );
-    let moved = fixture.run(&same_id()).unwrap();
-    assert_eq!(through(&moved), Some("oc-3"));
+    fixture.refuses_unchanged(
+        &same_id(),
+        "summaries_do_not_reach_newest: destination entry 4",
+    );
 
     let fixture = Fixture::new();
     fixture
@@ -246,6 +286,39 @@ fn runner_move_requires_coverage_of_every_hidden_destination_entry() {
         &request(FORWARD),
         "summaries_do_not_reach_newest: destination entry 4",
     );
+}
+
+#[test]
+fn runner_name_change_with_same_ids_clamps_the_latest_and_maps_the_added_end() {
+    let fixture = Fixture::new();
+    let mut list: Value = serde_json::from_str(FORWARD).unwrap();
+    for row in list["messages"].as_array_mut().unwrap() {
+        if let Some(mid) = row.as_object_mut().unwrap().remove("source_mid") {
+            row["mid"] = mid;
+        }
+    }
+    list["newest"]["mid"] = "oc-6".into();
+    let req = serde_json::from_value(list).unwrap();
+    assert_eq!(through(&fixture.run(&req).unwrap()), Some("oc-4"));
+    let end: String = fixture
+        .context()
+        .query_row(
+            "SELECT end_message_id FROM compartments WHERE sequence=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(end, "cc-b-result");
+}
+
+#[test]
+fn runner_move_refuses_an_invalid_merge_target_without_writes() {
+    for entry in [0, 3, 7] {
+        let fixture = Fixture::new();
+        let mut req = request(FORWARD);
+        req.messages.as_mut().unwrap()[5].merged_into = Some(entry);
+        fixture.refuses_unchanged(&req, "invalid_messages: oc-5 cannot merge");
+    }
 }
 
 #[test]
@@ -298,8 +371,9 @@ fn runner_move_translates_search_summary_and_primer_ids_without_losing_rows() {
     ).unwrap();
     assert_eq!(actual, "1:1:3:cc-a:cc-b-result|2:4:6:cc-c:cc-d.2");
     for (sql, expected) in [
-        ("SELECT message_id || ':' || message_ordinal || ':' || source_version FROM message_history_source WHERE session_id='cc-synthetic' AND harness='claude-code'", "cc-d:5:old-content-digest"),
+        ("SELECT message_id || ':' || message_ordinal || ':' || source_version FROM message_history_source WHERE session_id='cc-synthetic' AND harness='claude-code'", "cc-d:5:"),
         ("SELECT rowid || ':' || message_id || ':' || message_ordinal FROM message_history_fts WHERE message_history_fts MATCH 'sapphire' AND session_id='cc-synthetic'", "10:cc-d:5"),
+        ("SELECT content FROM message_history_fts WHERE message_history_fts MATCH 'merged' AND session_id='cc-synthetic'", "portable sapphire\nmerged message"),
         ("SELECT fts_rowid || ':' || message_ordinal FROM message_fts_rowid_map WHERE session_id='cc-synthetic'", "10:5"),
         ("SELECT key FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%'", "message_index_skip:[\"cc-synthetic\",\"cc-d.2\"]"),
         ("SELECT source_start_message_id || ':' || source_end_message_id || ':' || source_compartment_end FROM primer_candidates WHERE session_id='cc-synthetic'", "cc-a:cc-b-result:3"),
@@ -350,6 +424,111 @@ fn runner_move_preflights_unmappable_and_colliding_primer_ids() {
 }
 
 #[test]
+fn runner_move_preserves_citations_and_reads_consolidated_evidence() {
+    for (role, third, expected) in [
+        ("user", false, "first / second"),
+        ("tool", true, "first / tool: second"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.carry_rows();
+        fixture.colliding_blocks(role, third);
+        fixture.context().execute_batch(
+            "INSERT INTO memory_observations(content,session_id,source_start_ordinal,source_end_ordinal,created_at)
+              VALUES ('cited','oc-synthetic',5,5,1);
+             INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,harness,project_path,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+              VALUES (1,'oc-synthetic','opencode2','synthetic-project',5,5,'citation','another-model',1,zeroblob(4),1);",
+        ).unwrap();
+        let mut req = request(FORWARD);
+        if third {
+            req.messages.as_mut().unwrap().push(serde_json::from_value(json!({"source_entry":7,"source_mid":"oc-7","mid":"oc-7","entry":null,"merged_into":5})).unwrap());
+        }
+        let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+        let report = crate::move_in::inspect_runner_list(
+            &ContextDb::open_for_move(&fixture.path("context.db")).unwrap(),
+            &store,
+            &req,
+        )
+        .unwrap();
+        assert!(report.details.is_empty(), "{:?}", report.details);
+        let moved = fixture.run(&req).unwrap();
+        let absorbed = if third { 2 } else { 1 };
+        assert_eq!(moved.consolidated_blocks, absorbed);
+        assert_eq!(moved.fallback_ranges, 2 + absorbed);
+        assert_eq!(report.consolidated_blocks, moved.consolidated_blocks);
+        assert_eq!(report.fallback_ranges, moved.fallback_ranges);
+        let conn = fixture.context();
+        let ids = rows(
+            &conn,
+            "SELECT id FROM memory_fact_blocks WHERE start_ordinal=5 ORDER BY id",
+            &[],
+        );
+        assert_eq!(ids, ["Integer(2)"]);
+        for fact in 1..=absorbed as i64 + 1 {
+            let blocks = crate::summary::two_pass::turn_two::fact_blocks(&conn, fact).unwrap();
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].0, "cc-synthetic");
+            assert_eq!(blocks[0].1.joined_text, expected);
+            assert_eq!((blocks[0].1.start_ordinal, blocks[0].1.end_ordinal), (5, 5));
+        }
+        let observation: i64 = conn.query_row("SELECT source_start_ordinal FROM memory_observations WHERE session_id='cc-synthetic'", [], |row| row.get(0)).unwrap();
+        let embedded: i64 = conn.query_row("SELECT start_ordinal FROM compartment_chunk_embeddings WHERE chunk_hash='citation'", [], |row| row.get(0)).unwrap();
+        assert_eq!((observation, embedded), (5, 5));
+    }
+}
+
+#[test]
+fn runner_move_fallback_uses_the_previous_entry_or_the_first_entry() {
+    let fixture = Fixture::new();
+    fixture.context().execute_batch("INSERT INTO memory_observations(content,session_id,source_start_ordinal,source_end_ordinal,created_at)
+      VALUES ('before first','oc-synthetic',1,1,1),('between','oc-synthetic',5,5,1)").unwrap();
+    let mut req = request(FORWARD);
+    let messages = req.messages.as_mut().unwrap();
+    messages[0].entry = None;
+    messages[5].merged_into = None;
+    for row in &mut messages[1..] {
+        row.entry = row.entry.map(|entry| entry - 1);
+    }
+    req.newest.ordinal -= 1;
+    let moved = fixture.run(&req).unwrap();
+    assert_eq!(moved.fallback_ranges, 2);
+    let conn = fixture.context();
+    let positions = rows(&conn, "SELECT source_start_ordinal,source_end_ordinal FROM memory_observations WHERE session_id='cc-synthetic' ORDER BY id", &[]);
+    assert_eq!(
+        positions,
+        ["Integer(1)|Integer(1)", "Integer(4)|Integer(4)"]
+    );
+}
+
+#[test]
+fn runner_move_carries_pending_rescore_global_provenance_and_classification_position() {
+    let fixture = Fixture::new();
+    fixture.context().execute_batch(
+        "INSERT INTO rescore_snapshots(id,scope,scope_key,project_path,target_sessions,items,cutoff,rubric_version,model_profile,seed_policy,cost_estimate,created_at)
+           VALUES ('snap','session','oc-synthetic','p','[]','[]',1,1,'profile','policy','estimate',1);
+         INSERT INTO rescore_jobs(id,snapshot_id,originating_harness,project_path,model_profile,cutoff,rubric_version,heartbeat_at,state,created_at,updated_at)
+           VALUES ('job','snap','opencode2','p','profile',1,1,1,'paused',1,1);
+         INSERT INTO rescore_items(id,job_id,target_session_id,compartment_id,source_identity,state)
+           VALUES ('pending','job','oc-synthetic',1,'src','pending'),('completed','job','oc-synthetic',2,'src','completed');
+         INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,source_session_id,tool_call_part_id,save_ordinal)
+           VALUES ('p',88,1,'oc-synthetic','old-part',4);
+         INSERT INTO memories(level,owner_id,category,origin_category,content,normalized_hash,source_session_id,first_seen_at,created_at,updated_at,last_seen_at,metadata_json)
+           VALUES ('global','self','swe:project-rules','PROJECT_RULES','Synthetic','hash','oc-synthetic',1,1,1,1,
+             '{\"source_candidate_provenance\":[{\"session_id\":\"oc-synthetic\",\"source_compartment_start\":5,\"source_compartment_end\":5,\"source_start_message_id\":\"oc-5\",\"source_end_message_id\":\"oc-5\"}]}');"
+    ).unwrap();
+    fixture.run(&request(FORWARD)).unwrap();
+    let conn = fixture.context();
+    for (sql, expected) in [
+        ("SELECT target_session_id FROM rescore_items WHERE id='pending'", "cc-synthetic"),
+        ("SELECT target_session_id FROM rescore_items WHERE id='completed'", "oc-synthetic"),
+        ("SELECT source_session_id||':'||save_ordinal FROM memory_classification_items", "cc-synthetic:5"),
+        ("SELECT json_extract(json_extract(metadata_json,'$.source_candidate_provenance'),'$[0].session_id')||':'||json_extract(json_extract(metadata_json,'$.source_candidate_provenance'),'$[0].source_start_message_id') FROM memories", "cc-synthetic:cc-d"),
+    ] {
+        let got: String = conn.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(got, expected, "{sql}");
+    }
+}
+
+#[test]
 fn runner_move_rehearsal_counts_independent_obstacles_before_any_write() {
     let fixture = Fixture::new();
     fixture.carry_rows();
@@ -364,7 +543,8 @@ fn runner_move_rehearsal_counts_independent_obstacles_before_any_write() {
     fixture.stretch(1, 1, 1, 80, true);
     let before = fixture.bytes();
     let db = ContextDb::open_for_move(&fixture.path("context.db")).unwrap();
-    let report = crate::move_in::inspect_runner_list(&db, &request(FORWARD)).unwrap();
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    let report = crate::move_in::inspect_runner_list(&db, &store, &request(FORWARD)).unwrap();
     assert_eq!(
         report.counts,
         [
@@ -533,6 +713,208 @@ fn runner_move_binds_resumption_to_the_source_ids() {
     fixture.run(&request(FORWARD)).unwrap();
 }
 
+#[test]
+fn runner_move_allows_a_corrected_list_when_only_staging_was_interrupted() {
+    let fixture = Fixture::new();
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/batch"));
+    let req = request(FORWARD);
+    assert_eq!(
+        fixture.run(&req).unwrap_err(),
+        "simulated process exit after commit"
+    );
+    let mut corrected = request(FORWARD);
+    corrected.messages.as_mut().unwrap()[3].mid = "cc-c-corrected".into();
+    fixture.run(&corrected).unwrap();
+    let start: String = fixture
+        .context()
+        .query_row(
+            "SELECT start_message_id FROM compartments WHERE sequence=2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(start, "cc-c-corrected");
+}
+
+#[test]
+fn runner_move_rehearsal_checks_restart_records_and_other_coordinate_tables() {
+    let fixture = Fixture::new();
+    let mut invalid = request(FORWARD);
+    invalid.preset = "unknown".into();
+    fixture.refuses_unchanged(&invalid, "unknown preset");
+    invalid.preset = "head".into();
+    invalid.messages = None;
+    fixture.refuses_unchanged(&invalid, "invalid_messages:");
+
+    let req = request(FORWARD);
+    let conn = fixture.context();
+    conn.execute_batch("INSERT INTO compression_depth(session_id,harness,message_ordinal,depth) VALUES ('oc-synthetic','opencode2',100,1);").unwrap();
+    fixture.refuses_unchanged(&req, "ordinal_unmapped: a compression depth");
+    conn.execute_batch("DELETE FROM compression_depth; INSERT INTO notes(session_id,harness,content,anchor_ordinal,created_at,updated_at) VALUES ('oc-synthetic','opencode2','note',100,1,1);").unwrap();
+    fixture.refuses_unchanged(&req, "ordinal_unmapped: note anchor");
+    conn.execute_batch("DELETE FROM notes").unwrap();
+
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
+    assert_eq!(
+        fixture.run(&req).unwrap_err(),
+        "simulated process exit after commit"
+    );
+    conn.execute(
+        "UPDATE schema_migrations_meta SET value=json_set(value,'$.next',10000) WHERE key=?1",
+        [runner::progress_key("opencode2", SOURCE)],
+    )
+    .unwrap();
+    fixture.refuses_unchanged(&req, "move_progress_invalid: cursor is past its batches");
+}
+
+#[test]
+fn runner_move_refuses_another_move_into_a_destination_with_only_staged_writes() {
+    let fixture = Fixture::new();
+    fixture.context().execute_batch("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+      SELECT 'other-source',harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at FROM compartments WHERE session_id='oc-synthetic'").unwrap();
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/start"));
+    assert_eq!(
+        fixture.run(&request(FORWARD)).unwrap_err(),
+        "simulated process exit after commit"
+    );
+    let mut req = request(FORWARD);
+    req.source_session = Some("other-source".into());
+    fixture.refuses_unchanged(&req, "incoming_move_unfinished:");
+}
+
+#[test]
+fn runner_move_refuses_an_incoming_fence_for_another_runner() {
+    let fixture = Fixture::new();
+    let incoming = json!({"state":"moved","source_runner_entries":true,"runner":"other-runner","harness":"opencode2","session":SOURCE});
+    fixture
+        .context()
+        .execute(
+            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+            params![fence_key("opencode2", SOURCE), incoming.to_string()],
+        )
+        .unwrap();
+    fixture.refuses_unchanged(&request(FORWARD), "session_already_moved:");
+}
+
+#[test]
+fn first_runner_move_does_not_nest_the_legacy_plugin_fence() {
+    let fixture = Fixture::new();
+    let incoming = json!({"state":"moved","harness":"opencode2","session":SOURCE});
+    fixture
+        .context()
+        .execute(
+            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+            params![fence_key("opencode2", SOURCE), incoming.to_string()],
+        )
+        .unwrap();
+    fixture.run(&request(FORWARD)).unwrap();
+    assert!(fixture
+        .fence("claude-code", "cc-synthetic")
+        .get("previous_move")
+        .is_none());
+}
+
+#[test]
+fn runner_move_changes_a_skip_key_even_without_an_ordinal() {
+    let fixture = Fixture::new();
+    fixture.carry_rows();
+    let conn = fixture.context();
+    let value = r#"{"reason":"too large"}"#;
+    conn.execute(
+        "UPDATE schema_migrations_meta SET value=?1 WHERE key LIKE 'message_index_skip:%'",
+        [value],
+    )
+    .unwrap();
+    fixture.run(&request(FORWARD)).unwrap();
+    let found: (String, String) = conn
+        .query_row(
+            "SELECT key,value FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        found,
+        (
+            "message_index_skip:[\"cc-synthetic\",\"cc-d.2\"]".into(),
+            value.into()
+        )
+    );
+}
+
+#[test]
+fn runner_move_finished_retry_returns_the_saved_reply_without_writes() {
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    let first = serde_json::to_string(&fixture.run(&req).unwrap()).unwrap();
+    let saved = fixture.bytes();
+    let mut later = request(FORWARD);
+    // The request may be resent a day later without rendering the head again.
+    later.now += 86_400_000;
+    let second = serde_json::to_string(&fixture.run(&later).unwrap()).unwrap();
+    assert_eq!(first, second);
+    assert!(fixture.bytes() == saved);
+    let mut changed = request(FORWARD);
+    changed.messages.as_mut().unwrap()[5].merged_into = Some(4);
+    fixture.refuses_unchanged(&changed, "session_already_moved:");
+    changed = request(FORWARD);
+    changed.session.runner = "wrong-runner".into();
+    fixture.refuses_unchanged(&changed, "session_already_moved:");
+
+    let stdout = format!("{second}\n");
+    if let Some(path) = std::env::var_os("MC_CAPTURE_MOVE_RETRY_REPLY") {
+        std::fs::write(path, &stdout).unwrap();
+    } else {
+        assert_eq!(
+            stdout,
+            include_str!("../../testdata/harness-change-move-samples-v1/retry-reply.json")
+        );
+    }
+}
+
+#[test]
+fn move_receipt_is_not_part_of_the_serving_state_or_retained_after_clear() {
+    #[derive(serde::Deserialize)]
+    struct OldState {
+        version: u64,
+        cut: Option<u64>,
+    }
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    fixture.run(&req).unwrap();
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    let moved_state = store.load(&req.session).unwrap();
+    assert!(moved_state.move_reply.is_some());
+    // The older state reader uses Serde's permissive struct decoding.
+    let old: OldState =
+        serde_json::from_value(serde_json::to_value(&moved_state).unwrap()).unwrap();
+    assert_eq!((old.version, old.cut), (1, Some(5)));
+    let route = Route {
+        session: req.session.clone(),
+        project: None,
+        workdir: None,
+        agent_id: None,
+    };
+    let setup = SetupRequest::new(
+        req.preset.clone(),
+        req.model.clone(),
+        req.context_window,
+        req.output_reserve,
+        req.rules.clone(),
+        Vec::new(),
+        req.now,
+    )
+    .with_newest(req.newest.clone());
+    let mut session = Session::new(&route, &setup, preset::features(&req.preset).unwrap(), None);
+    session.restore(moved_state.clone());
+    store.save(&req.session, &session.durable()).unwrap();
+    assert!(store.load(&req.session).unwrap().move_reply.is_none());
+    fixture.refuses_unchanged(&req, "session_already_moved:");
+    store.save(&req.session, &moved_state).unwrap();
+    store.clear_session(&req.session).unwrap();
+    assert!(store.load(&req.session).is_none());
+}
+
 fn rows(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Vec<String> {
     let mut stmt = conn.prepare(sql).unwrap();
     let len = stmt.column_count();
@@ -670,6 +1052,7 @@ fn runner_move_resumes_each_forward_and_reverse_write_boundary() {
         let start = || {
             let fixture = Fixture::new();
             fixture.carry_rows();
+            fixture.colliding_blocks("tool", false);
             fixture.score();
             fixture.stretch(1, 1, 1, 2, true);
             fixture.stretch(2, 2, 3, 6, false);
@@ -700,13 +1083,8 @@ fn runner_move_resumes_each_forward_and_reverse_write_boundary() {
             let key = fence_key(&req.session.harness, &req.session.session);
             let fenced = crate::move_batches::record(&fixture.context(), &key).unwrap();
             assert!(fenced.is_some(), "boundary {boundary}, retry: {resumed:?}");
-            match resumed {
-                Ok(moved) => assert_eq!(serde_json::to_value(moved).unwrap(), reply),
-                Err(error) => assert!(
-                    error.starts_with("session_already_moved:"),
-                    "boundary {boundary}: {error}"
-                ),
-            }
+            let moved = resumed.unwrap_or_else(|error| panic!("boundary {boundary}: {error}"));
+            assert_eq!(serde_json::to_value(moved).unwrap(), reply);
             for (db, rows) in images(&fixture).iter().enumerate() {
                 for ((table, actual), (expected_table, expected)) in rows.iter().zip(&end[db]) {
                     assert_eq!(table, expected_table);

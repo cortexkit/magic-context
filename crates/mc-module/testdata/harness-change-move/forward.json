@@ -17,7 +17,7 @@
     {"source_entry":null,"mid":"cc-b-result","entry":3,"added":true},
     {"source_mid":"oc-3","source_entry":3,"mid":"cc-c","entry":4},
     {"source_mid":"oc-4","source_entry":4,"mid":"cc-d","entry":5},
-    {"source_mid":"oc-5","source_entry":5,"mid":"oc-5","entry":null},
+    {"source_mid":"oc-5","source_entry":5,"mid":"oc-5","entry":null,"merged_into":5},
     {"source_entry":null,"mid":"oc-marker","entry":null},
     {"source_mid":"oc-6","source_entry":6,"mid":"cc-d.2","entry":6}
   ]

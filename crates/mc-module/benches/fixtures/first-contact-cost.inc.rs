@@ -234,6 +234,7 @@ fn contact(size: usize) -> Value {
         HostMessage {
             source_entry: None,
             source_mid: None,
+            merged_into: None,
             mid: "opener".into(),
             entry: None,
             finished_summary: false,
@@ -243,6 +244,7 @@ fn contact(size: usize) -> Value {
         HostMessage {
             source_entry: None,
             source_mid: None,
+            merged_into: None,
             mid: "native-summary".into(),
             entry: None,
             finished_summary: true,
@@ -253,6 +255,7 @@ fn contact(size: usize) -> Value {
     messages.extend(old.entries().iter().map(|entry| HostMessage {
         source_entry: None,
         source_mid: None,
+        merged_into: None,
         mid: entry.mid.clone(),
         entry: Some(entry.ordinal),
         finished_summary: false,

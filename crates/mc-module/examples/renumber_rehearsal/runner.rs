@@ -65,15 +65,11 @@ pub(super) fn rehearse(
     }
     let db = ContextDb::open_for_move(&context)?;
     let store = Store::open_for_move(&sessions)?;
-    let obstacles = inspect_runner_list(&db, &request)?;
+    let obstacles = inspect_runner_list(&db, &store, &request)?;
     if !obstacles.details.is_empty() {
         println!("{}", serde_json::to_string_pretty(&obstacles)?);
         return Err("preflight refused the copy; no move was staged".into());
     }
-    mc_module::agent_data::refuse_offline(
-        &context,
-        [(from, source_id), (&dest.harness, &dest.session)],
-    )?;
     let moved = move_in(db, &store, &Settings::default().into(), &request)?;
     let cut = moved.view.edits.iter().find_map(|edit| match &edit.op {
         EditOp::Cut { through } => Some(through),
@@ -84,6 +80,7 @@ pub(super) fn rehearse(
         "{}",
         serde_json::to_string_pretty(&json!({
             "target": dest, "cut": cut, "tag_checkpoint": moved.tag_checkpoint,
+            "fallback_ranges": moved.fallback_ranges, "consolidated_blocks": moved.consolidated_blocks,
             "obstacles": obstacles, "context_rows": counts, "sessions_rows": store.session_rows(dest)?.as_object()
                 .into_iter().flatten().map(|(table, rows)| (table, rows.as_array().map(Vec::len).or_else(|| rows.as_object().map(serde_json::Map::len)).unwrap_or(0))).collect::<BTreeMap<_,_>>(),
         }))?

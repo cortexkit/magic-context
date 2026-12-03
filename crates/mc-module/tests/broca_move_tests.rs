@@ -111,7 +111,7 @@ impl Fixture {
             .iter()
             .filter(|r| r.source_entry.flatten().is_some())
             .collect();
-        for (seq, from, to) in [(1, 1, 3), (2, 4, 8)] {
+        for (seq, from, to) in [(1, 1, 3), (2, 4, if host == "opencode2" { 10 } else { 12 })] {
             let first = source
                 .iter()
                 .find(|r| r.source_entry.flatten() == Some(from))
@@ -194,6 +194,16 @@ impl Fixture {
 
     fn refuses_unchanged(&self, code: &str) {
         let before = self.dumps();
+        if self.request.source_runner_entries {
+            let db = ContextDb::open_for_move(&self.dir.path().join("context.db")).unwrap();
+            let report =
+                mc_module::move_in::inspect_runner_list(&db, &self.store, &self.request).unwrap();
+            assert!(
+                report.details.iter().any(|error| error.starts_with(code)),
+                "first pass missed {code}: {:?}",
+                report.details
+            );
+        }
         let error = self.run().unwrap_err();
         assert!(error.starts_with(code), "{error}");
         assert_eq!(self.dumps(), before, "{code} changed a database");
@@ -267,7 +277,7 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
         assert_eq!(destination.version, 1);
         assert_eq!(
             destination.cut,
-            Some(if host == "opencode2" { 9 } else { 7 })
+            Some(if host == "opencode2" { 12 } else { 11 })
         );
         assert_eq!(fixture.scalar::<String>("SELECT value FROM schema_migrations_meta WHERE key LIKE 'mode3_move:plugin-host:%'"), plugin_fence);
 
@@ -299,9 +309,9 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
         assert_eq!(
             ranges,
             if host == "opencode2" {
-                vec![(1, 4), (5, 9)]
+                vec![(1, 4), (5, 12)]
             } else {
-                vec![(1, 2), (3, 7)]
+                vec![(1, 2), (3, 11)]
             }
         );
         let chunks: Vec<(i64, i64)> = fixture
@@ -453,28 +463,8 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
 #[test]
 fn runner_cut_includes_added_results_but_never_the_raw_tail() {
     let fixture = Fixture::new("opencode2");
-    // Source entry 2 is an assistant call; Broca split its result into entry 3.
-    fixture
-        .conn
-        .execute("DELETE FROM compartments WHERE sequence=2", [])
-        .unwrap();
-    let mid = fixture
-        .request
-        .messages
-        .as_ref()
-        .unwrap()
-        .iter()
-        .find(|r| r.source_entry.flatten() == Some(2))
-        .unwrap()
-        .mid
-        .as_str();
-    fixture
-        .conn
-        .execute(
-            "UPDATE compartments SET end_message=2,end_message_id=?1",
-            params![mid],
-        )
-        .unwrap();
+    // The last covered source entry is a call; Broca split its result into
+    // the destination entry immediately preceding the raw tail.
     let moved = fixture.run().unwrap();
     let added = fixture
         .request
@@ -482,7 +472,7 @@ fn runner_cut_includes_added_results_but_never_the_raw_tail() {
         .as_ref()
         .unwrap()
         .iter()
-        .find(|r| r.entry == Some(3))
+        .find(|r| r.entry == Some(12))
         .unwrap();
     assert!(moved
         .view
@@ -491,29 +481,23 @@ fn runner_cut_includes_added_results_but_never_the_raw_tail() {
         .any(|edit| matches!(&edit.op,EditOp::Cut{through} if through==&added.mid)));
     assert_eq!(
         fixture.store.load(&fixture.request.session).unwrap().cut,
-        Some(3)
+        Some(12)
+    );
+    assert_eq!(
+        fixture.scalar::<String>("SELECT end_message_id FROM compartments WHERE sequence=2"),
+        added.mid
     );
 }
 
 #[test]
-fn runner_without_summaries_starts_without_a_cut_and_keeps_the_plugin_tag_floor() {
+fn runner_name_change_without_summaries_refuses_to_hide_raw_history() {
     let mut fixture = Fixture::new("pi");
     fixture.request.tag_floor = Some(10);
     fixture
         .conn
         .execute("DELETE FROM compartments", [])
         .unwrap();
-    let moved = fixture.run().unwrap();
-    assert_eq!(moved.tag_checkpoint, 500);
-    assert!(!moved
-        .view
-        .edits
-        .iter()
-        .any(|e| matches!(e.op, EditOp::Cut { .. })));
-    assert_eq!(
-        fixture.store.load(&fixture.request.session).unwrap().cut,
-        None
-    );
+    fixture.refuses_unchanged("summaries_do_not_reach_newest: destination entry 1");
 }
 
 #[test]
@@ -539,8 +523,9 @@ fn runner_refusals_leave_both_full_database_dumps_unchanged() {
     fixture.conn.execute("UPDATE compartments SET start_message=1,end_message=1,start_message_id=?1,end_message_id=?1 WHERE sequence=1",params![system]).unwrap();
     fixture.refuses_unchanged("summary_covers_no_runner_entry: summary 1");
 
-    let fixture = Fixture::new("opencode2");
+    let mut fixture = Fixture::new("opencode2");
     fixture.run().unwrap();
+    fixture.request.messages.as_mut().unwrap()[0].finished_summary = true;
     fixture.refuses_unchanged("session_already_moved:");
 }
 
@@ -648,7 +633,7 @@ fn runner_move_resumes_after_the_destination_state_save_fails() {
     fixture.run().unwrap();
     assert_eq!(
         fixture.store.load(&fixture.request.session).unwrap().cut,
-        Some(9)
+        Some(12)
     );
 }
 
@@ -665,7 +650,7 @@ fn runner_move_can_keep_the_source_session_name() {
     assert_eq!(fixture.store.load(&fixture.source_key).unwrap(), source);
     assert_eq!(
         fixture.store.load(&fixture.request.session).unwrap().cut,
-        Some(7)
+        Some(11)
     );
 }
 

@@ -103,43 +103,38 @@ impl MoveRequest {
     /// Translated moves must preflight the existing stores without upgrading them.
     pub fn translates_ids(&self) -> bool {
         self.source_runner_entries
-            && self
-                .messages
+            && (self.changes_name()
+                || self
+                    .messages
+                    .as_deref()
+                    .is_some_and(|rows| rows.iter().any(|row| row.source_mid.is_some())))
+    }
+
+    fn changes_name(&self) -> bool {
+        self.source_harness
+            .as_deref()
+            .is_some_and(|harness| harness != self.session.harness)
+            || self
+                .source_session
                 .as_deref()
-                .is_some_and(|rows| rows.iter().any(|row| row.source_mid.is_some()))
+                .is_some_and(|session| session != self.session.session)
     }
 }
 
 /// Report independent coordinate obstacles without staging any move writes.
 pub fn inspect_runner_list(
     db: &ContextDb,
+    store: &Store,
     request: &MoveRequest,
 ) -> Result<crate::move_renumber::RunnerMoveObstacles, String> {
     if !request.source_runner_entries {
         return Err("invalid_request: runner inspection requires source_runner_entries".into());
     }
-    let target = &request.session;
-    let source = (
-        request.source_harness.as_deref().unwrap_or(&target.harness),
-        request.source_session.as_deref().unwrap_or(&target.session),
-    );
-    let messages = request
-        .messages
-        .as_deref()
-        .ok_or("invalid_messages: runner moves require messages with source_entry")?;
-    let numbering = crate::move_renumber::Numbering::runner(messages, &request.newest)?;
-    db.with_connection(|conn| {
-        crate::move_renumber::inspect_runner_list(
-            conn,
-            source,
-            (&target.harness, &target.session),
-            &numbering,
-        )
-    })
+    Ok(runner::inspect(db, store, request))
 }
 
 /// What the runner's move tool installs. `ck-mc move-in` prints it as JSON.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct Moved {
     /// The first view, to store as the session's current view.
     pub view: View,
@@ -147,12 +142,22 @@ pub struct Moved {
     /// floor, to write as the marker's checkpoint.
     pub tag_checkpoint: u64,
     /// Pi summaries whose missing-message slots could not be located exactly.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Source-runner state stays available for rollback; part ids and cached
     /// views cannot be reused by the destination runner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_state_kept: Option<bool>,
+    /// Citation ranges that had no surviving entry of their own.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fallback_ranges: u64,
+    /// Fact blocks folded into an earlier block of the same publication.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub consolidated_blocks: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The runner's entry before the newest one, which the first view's cut goes
@@ -411,6 +416,8 @@ pub fn move_in(
         tag_checkpoint,
         warnings,
         source_state_kept: None,
+        fallback_ranges: 0,
+        consolidated_blocks: 0,
     })
 }
 

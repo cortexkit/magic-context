@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 #[test]
-fn runner_same_id_identity_preserves_base_database_reply_and_view_bytes() {
+fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
     let _clock = writer::fixed_clock(writer::Clock::Stop, 1);
     let temp = tempfile::tempdir().unwrap();
     let context = temp.path().join("context.db");
@@ -36,11 +36,6 @@ fn runner_same_id_identity_preserves_base_database_reply_and_view_bytes() {
         .unwrap();
     db.with_connection(|conn| conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)"))
         .unwrap();
-    let images = std::env::var_os("MC_CAPTURE_MOVE_IMAGES").map(std::path::PathBuf::from);
-    if let Some(dir) = &images {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::copy(&context, dir.join("before.db")).unwrap();
-    }
     let store = Store::open(&state).unwrap();
     let request: MoveRequest = serde_json::from_value(json!({
         "session":{"runner":"thalamus-harness","harness":"claude-code","session":"two"},
@@ -48,8 +43,8 @@ fn runner_same_id_identity_preserves_base_database_reply_and_view_bytes() {
         "preset":"head","model":{"provider":"test","model":"model"},
         "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
         "context_window":100_000,"output_reserve":1_000,"tag_floor":42,"now":10,
-        "newest":{"ordinal":2,"mid":"same-2","digest":"synthetic"},
-        "messages":[{"mid":"same-1","entry":1,"source_entry":1},{"mid":"same-2","entry":2,"source_entry":2}]
+        "newest":{"ordinal":3,"mid":"same-3","digest":"synthetic"},
+        "messages":[{"mid":"same-1","entry":1,"source_entry":1},{"mid":"same-2","entry":2,"source_entry":2},{"mid":"same-3","entry":3,"source_entry":3}]
     })).unwrap();
     let moved = move_in(
         db,
@@ -60,13 +55,6 @@ fn runner_same_id_identity_preserves_base_database_reply_and_view_bytes() {
     .unwrap();
     assert!(moved.view.edits.iter().any(|edit| matches!(&edit.op, cortexkit_role_compaction::view::EditOp::Cut{through} if through == "same-2")));
     drop(store);
-    let read = |path| {
-        Connection::open(path)
-            .unwrap()
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-            .unwrap();
-        std::fs::read(path).unwrap()
-    };
     let conn = Connection::open(&context).unwrap();
     let fence = crate::move_batches::record(&conn, &fence_key("claude-code", "two"))
         .unwrap()
@@ -75,25 +63,126 @@ fn runner_same_id_identity_preserves_base_database_reply_and_view_bytes() {
     let stale: String = conn.query_row("SELECT input_fingerprint FROM history_stretches WHERE session_id='two' AND stretch_index=2", [], |r| r.get(0)).unwrap();
     assert_eq!(stale, "stale");
     drop(conn);
-    if let Some(dir) = &images {
-        std::fs::write(dir.join("after.db"), read(&context)).unwrap();
-    }
-    let actual: String = [
-        ("context.db", read(&context)),
-        ("sessions.db", read(&state)),
-        ("reply", serde_json::to_vec(&moved).unwrap()),
-        ("view", serde_json::to_vec(&moved.view).unwrap()),
-        ("fence", serde_json::to_vec::<Value>(&fence).unwrap()),
-    ]
-    .into_iter()
-    .map(|(label, bytes)| format!("{:x}  {label}\n", Sha256::digest(bytes)))
-    .collect();
-    if let Some(path) = std::env::var_os("MC_CAPTURE_MOVE_COMPAT") {
+    let without_receipt = temp.path().join("without-receipt.db");
+    let conn = Connection::open(&state).unwrap();
+    // Both builds run this exact same projection and compact the file so
+    // page layout cannot reflect the one deliberately excluded member.
+    conn.execute("UPDATE sessions SET state=json_remove(state,'$.move_reply') WHERE runner=?1 AND harness=?2 AND session=?3",
+        params![request.session.runner, request.session.harness, request.session.session]).unwrap();
+    conn.execute("VACUUM INTO ?1", [without_receipt.to_str().unwrap()])
+        .unwrap();
+    compare_pin(
+        "MC_CAPTURE_MOVE_COMPAT",
+        include_str!("../../testdata/harness-change-move/same-id-bytes.sha256"),
+        [
+            ("context.db", read(&context)),
+            (
+                "sessions.db without move_reply",
+                std::fs::read(without_receipt).unwrap(),
+            ),
+            ("reply", serde_json::to_vec(&moved).unwrap()),
+            ("view", serde_json::to_vec(&moved.view).unwrap()),
+            ("fence", serde_json::to_vec::<Value>(&fence).unwrap()),
+        ],
+    );
+}
+
+fn read(path: &std::path::Path) -> Vec<u8> {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    std::fs::read(path).unwrap()
+}
+
+fn compare_pin<const N: usize>(capture: &str, expected: &str, bytes: [(&str, Vec<u8>); N]) {
+    let actual: String = bytes
+        .into_iter()
+        .map(|(label, bytes)| format!("{:x}  {label}\n", Sha256::digest(bytes)))
+        .collect();
+    if let Some(path) = std::env::var_os(capture) {
         std::fs::write(path, &actual).unwrap();
     } else {
-        assert_eq!(
-            actual,
-            include_str!("../../testdata/harness-change-move/same-id-bytes.sha256")
-        );
+        assert_eq!(actual, expected);
     }
+}
+
+fn runner_only_request() -> MoveRequest {
+    serde_json::from_value(json!({
+        "session":{"runner":"target-runner","harness":"opencode2","session":"shared"},
+        "source_runner_entries":true,
+        "preset":"head","model":{"provider":"test","model":"model"},
+        "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
+        "context_window":100_000,"output_reserve":1_000,"now":10,
+        "newest":{"ordinal":1,"mid":"same-1","digest":"synthetic"},
+        "messages":[{"mid":"same-1","entry":1,"source_entry":1}]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn runner_only_move_preserves_base_store_reply_and_view_bytes() {
+    let _clock = writer::fixed_clock(writer::Clock::Stop, 1);
+    let temp = tempfile::tempdir().unwrap();
+    let context = temp.path().join("context.db");
+    let state = temp.path().join("sessions.db");
+    let db = ContextDb::create_for_tests(&context).unwrap();
+    db.with_connection(|conn| conn.execute_batch("PRAGMA secure_delete=ON; UPDATE replica_state SET store_id='12345678901234567890123456789012'; UPDATE schema_migrations SET applied_at=0; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)" )).unwrap();
+    let store = Store::open(&state).unwrap();
+    store
+        .save(
+            &SessionRef::new("source-runner", "opencode2", "shared"),
+            &crate::store::Durable {
+                version: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let request = runner_only_request();
+    let config = crate::pass::Settings::default().into();
+    let moved = move_in(db, &store, &config, &request).unwrap();
+    let refusal = move_in(
+        ContextDb::open(&context).unwrap(),
+        &store,
+        &config,
+        &request,
+    )
+    .unwrap_err();
+    assert!(refusal.starts_with("session_already_moved:"), "{refusal}");
+    drop(store);
+    compare_pin(
+        "MC_CAPTURE_RUNNER_ONLY_COMPAT",
+        include_str!("../../testdata/harness-change-move/runner-only-bytes.sha256"),
+        [
+            ("context.db", read(&context)),
+            ("sessions.db", read(&state)),
+            ("reply", serde_json::to_vec(&moved).unwrap()),
+            ("view", serde_json::to_vec(&moved.view).unwrap()),
+        ],
+    );
+}
+
+#[test]
+fn runner_only_move_keeps_the_occupied_context_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let context = temp.path().join("context.db");
+    let state = temp.path().join("sessions.db");
+    let db = ContextDb::create_for_tests(&context).unwrap();
+    let store = Store::open(&state).unwrap();
+    db.with_connection(|conn| conn.execute_batch(
+        "INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES ('shared','opencode2','Occupied',1,1); PRAGMA wal_checkpoint(TRUNCATE)"
+    )).unwrap();
+    let before = [read(&context), read(&state)];
+    let error = move_in(
+        db,
+        &store,
+        &crate::pass::Settings::default().into(),
+        &runner_only_request(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "target_exists: notes already holds rows under opencode2/shared"
+    );
+    assert!([read(&context), read(&state)] == before);
 }

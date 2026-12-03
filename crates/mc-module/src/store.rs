@@ -36,6 +36,9 @@ fn no_command_answers(answers: &Arc<Vec<CommandAnswer>>) -> bool {
 /// What a session keeps across a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
+    /// The offline mover can repeat its reply until a serving session saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_reply: Option<MoveReplyReceipt>,
     #[serde(default, skip_serializing_if = "no_command_answers")]
     pub command_answers: Arc<Vec<CommandAnswer>>,
     /// Anchored manual summary boundary, retained until summaries cover it.
@@ -173,6 +176,12 @@ pub struct Durable {
     /// change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub numbers_unknown_tags: std::collections::BTreeSet<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MoveReplyReceipt {
+    pub checksum: String,
+    pub reply: String,
 }
 
 pub struct Store {

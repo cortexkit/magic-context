@@ -71,6 +71,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+mod fact_move;
+mod search_move;
+
 use cortexkit_role_compaction::read::Cursor;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -84,6 +87,9 @@ pub struct HostMessage {
     /// The stored source id when it differs from the destination id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_mid: Option<String>,
+    /// The numbered destination message that carries an omitted row's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<u64>,
     /// The runner's entry number for the row, or none for a marker row.
     pub entry: Option<u64>,
     /// The source runner's ordinal. An explicit null means that runner did
@@ -187,6 +193,7 @@ pub fn opencode1_to_2(
                     entry: entry_of(row),
                     source_entry: None,
                     source_mid: None,
+                    merged_into: None,
                     finished_summary: false,
                     added: true,
                     pi: None,
@@ -203,6 +210,7 @@ pub fn opencode1_to_2(
                 entry: entries.get(row.mid.as_str()).copied().flatten(),
                 source_entry: None,
                 source_mid: None,
+                merged_into: None,
                 finished_summary: row.finished_summary,
                 added: false,
                 pi: None,
@@ -282,18 +290,36 @@ pub struct Numbering {
     alignment_warnings: Vec<String>,
     /// Runner ordinals need not equal the row's position in the move list.
     source_ordinals: Option<HashMap<i64, usize>>,
-    /// The newest destination ordinal for a list with an explicit source id.
+    /// The newest destination ordinal when the translated guard is active.
     translated_newest: Option<u64>,
+    source_by_mid: HashMap<String, i64>,
+    merged: HashMap<i64, u64>,
+    changes_ids: bool,
 }
 
 impl Numbering {
     /// Map a runner's ordinals through the message list. Added rows belong
     /// to the source row immediately before them, including its summary cut.
     pub fn runner(messages: &[HostMessage], newest: &Cursor) -> Result<Self, String> {
+        Self::runner_for_move(messages, newest, false)
+    }
+
+    pub(crate) fn runner_for_move(
+        messages: &[HostMessage],
+        newest: &Cursor,
+        changes_name: bool,
+    ) -> Result<Self, String> {
         let mut by_plugin: Vec<Numbered> = Vec::new();
         let mut source_ordinals = HashMap::new();
+        let mut source_by_mid = HashMap::new();
+        let mut merged = HashMap::new();
         let mut by_mid = HashMap::new();
         let translates_ids = messages.iter().any(|message| message.source_mid.is_some());
+        let own_entries: HashSet<u64> = messages
+            .iter()
+            .filter(|row| !row.added)
+            .filter_map(|row| row.entry)
+            .collect();
         let mut destination_ids = HashMap::new();
         let mut last_entry = 0;
         let mut last_source = 0;
@@ -317,6 +343,15 @@ impl Numbering {
                 format!("invalid_messages: {} is missing source_entry", message.mid)
             })?;
             let source_mid = message.source_mid.as_deref().unwrap_or(&message.mid);
+            if let Some(entry) = message.merged_into {
+                if message.entry.is_some()
+                    || source.is_none()
+                    || message.added
+                    || !own_entries.contains(&entry)
+                {
+                    return Err(format!("invalid_messages: {} cannot merge into destination entry {entry}; merged rows need a source entry, no destination entry of their own, and a numbered non-added target", message.mid));
+                }
+            }
             if source.is_none() && message.source_mid.is_some() {
                 return Err(format!(
                     "invalid_messages: {} has source_mid but no source entry",
@@ -346,6 +381,12 @@ impl Numbering {
                 }
                 last_source = source;
                 source_ordinals.insert(source as i64, by_plugin.len());
+                if changes_name || translates_ids {
+                    source_by_mid.insert(source_mid.to_owned(), source as i64);
+                }
+                if let Some(entry) = message.merged_into {
+                    merged.insert(source as i64, entry);
+                }
                 owner = Some(by_plugin.len());
                 by_plugin.push(Numbered::new(source_mid, message.entry));
             } else {
@@ -365,14 +406,21 @@ impl Numbering {
             has_added: messages.iter().any(|message| message.added),
             by_mid,
             runner_mids: runner_mids(messages),
-            checksum: format!(
-                "runner:{:x}",
-                Sha256::digest(serde_json::to_vec(messages).expect("message rows serialize"))
-            ),
+            checksum: Self::runner_checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: Some(source_ordinals),
-            translated_newest: translates_ids.then_some(newest.ordinal),
+            translated_newest: (changes_name || translates_ids).then_some(newest.ordinal),
+            source_by_mid,
+            merged,
+            changes_ids: translates_ids,
         })
+    }
+
+    pub(crate) fn runner_checksum(messages: &[HostMessage]) -> String {
+        format!(
+            "runner:{:x}",
+            Sha256::digest(serde_json::to_vec(messages).expect("message rows serialize"))
+        )
     }
 
     /// The OpenCode 1 plugin's numbering of `messages`, which must end at the
@@ -432,6 +480,9 @@ impl Numbering {
             alignment_warnings: Vec::new(),
             source_ordinals: None,
             translated_newest: None,
+            source_by_mid: HashMap::new(),
+            merged: HashMap::new(),
+            changes_ids: false,
         })
     }
 
@@ -534,6 +585,9 @@ impl Numbering {
             alignment_warnings: Vec::new(),
             source_ordinals: None,
             translated_newest: None,
+            source_by_mid: HashMap::new(),
+            merged: HashMap::new(),
+            changes_ids: false,
         })
     }
 
@@ -760,6 +814,29 @@ impl Numbering {
 
     pub(crate) fn translates_ids(&self) -> bool {
         self.translated_newest.is_some()
+    }
+
+    pub(crate) fn maps_message_ids(&self) -> bool {
+        self.changes_ids || !self.merged.is_empty()
+    }
+
+    fn merged_range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
+        let entries = self.merged.iter().filter_map(|(&ordinal, &entry)| {
+            (start <= ordinal && ordinal <= end).then_some(entry as i64)
+        });
+        Some((entries.clone().min()?, entries.max()?))
+    }
+
+    fn citation_range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
+        self.range(start, end)
+            .or_else(|| self.merged_range(start, end))
+    }
+
+    fn fallback_range(&self, start: i64, end: i64) -> (i64, i64) {
+        self.merged_range(start, end).unwrap_or_else(|| {
+            let entry = self.position(start.saturating_sub(1)).max(1);
+            (entry, entry)
+        })
     }
 
     pub(crate) fn runner_cut(&self, ordinal: i64) -> Option<(u64, &str)> {
@@ -1040,6 +1117,17 @@ pub(crate) fn plan_renumber(
     plan: &crate::move_batches::Plan,
     destination: Option<(&str, &str)>,
 ) -> Result<Value, String> {
+    plan_with_report(conn, (harness, session), numbering, plan, destination, None)
+}
+
+pub(crate) fn plan_with_report(
+    conn: &Connection,
+    (harness, session): (&str, &str),
+    numbering: &Numbering,
+    plan: &crate::move_batches::Plan,
+    destination: Option<(&str, &str)>,
+    obstacles: Option<&std::cell::RefCell<RunnerMoveObstacles>>,
+) -> Result<Value, String> {
     let stats = std::cell::RefCell::new(serde_json::json!({"summary_endpoints": []}));
     if !numbering.is_identity() {
         Rewrite {
@@ -1050,7 +1138,7 @@ pub(crate) fn plan_renumber(
             session,
             numbering,
             destination,
-            obstacles: None,
+            obstacles,
         }
         .all()
         .map_err(|error| error.0)?;
@@ -1067,52 +1155,30 @@ pub(crate) fn plan_renumber(
 pub struct RunnerMoveObstacles {
     pub counts: std::collections::BTreeMap<String, u64>,
     pub details: Vec<String>,
+    pub unmapped_search_rows: u64,
+    pub fallback_ranges: u64,
+    pub consolidated_blocks: u64,
 }
 
-pub(crate) fn inspect_runner_list(
-    conn: &Connection,
-    source: (&str, &str),
-    target: (&str, &str),
-    numbering: &Numbering,
-) -> Result<RunnerMoveObstacles, String> {
-    let plan = crate::move_batches::Plan::default();
-    let stats = std::cell::RefCell::new(serde_json::json!({"summary_endpoints": []}));
-    let obstacles = std::cell::RefCell::new(RunnerMoveObstacles {
-        counts: [
-            "primer_message_unmapped",
-            "primer_candidate_collision",
-            "summary_covers_no_runner_entry",
-            "history_stretch_unmapped",
-            "summaries_do_not_reach_newest",
-        ]
-        .into_iter()
-        .map(|name| (name.into(), 0))
-        .collect(),
-        details: Vec::new(),
-    });
-    let inspection = Rewrite {
-        conn,
-        plan: &plan,
-        stats: &stats,
-        harness: source.0,
-        session: source.1,
-        numbering,
-        destination: Some(target),
-        obstacles: Some(&obstacles),
-    };
-    let inspect = || -> Step {
-        inspection.summaries()?;
-        if inspection.renumbers_runner() {
-            inspection.stretches()?;
+impl Default for RunnerMoveObstacles {
+    fn default() -> Self {
+        Self {
+            counts: [
+                "primer_message_unmapped",
+                "primer_candidate_collision",
+                "summary_covers_no_runner_entry",
+                "history_stretch_unmapped",
+                "summaries_do_not_reach_newest",
+            ]
+            .into_iter()
+            .map(|name| (name.into(), 0))
+            .collect(),
+            details: Vec::new(),
+            unmapped_search_rows: 0,
+            fallback_ranges: 0,
+            consolidated_blocks: 0,
         }
-        if numbering.translates_ids() {
-            inspection.primer_candidates()?;
-            inspection.provenance(Provenance::Primers)?;
-        }
-        Ok(())
-    };
-    inspect().map_err(|error| error.0)?;
-    Ok(obstacles.into_inner())
+    }
 }
 
 struct Failure(String);
@@ -1148,19 +1214,24 @@ impl Rewrite<'_> {
             "end_ordinal",
             "session_id = ?1 AND harness = ?2",
         )?;
-        self.ranges(
-            "memory_fact_blocks",
-            "start_ordinal",
-            "end_ordinal",
-            "source_session_id = ?1",
-        )?;
+        if self.numbering.translates_ids() {
+            self.fact_blocks()?;
+            self.classifications()?;
+        } else {
+            self.ranges(
+                "memory_fact_blocks",
+                "start_ordinal",
+                "end_ordinal",
+                "source_session_id = ?1",
+            )?;
+        }
         self.ranges(
             "memory_observations",
             "source_start_ordinal",
             "source_end_ordinal",
             "session_id = ?1 AND source_start_ordinal IS NOT NULL AND source_end_ordinal IS NOT NULL",
         )?;
-        if self.numbering.translates_ids() {
+        if self.numbering.maps_message_ids() {
             self.primer_candidates()?;
         } else {
             self.ranges(
@@ -1196,6 +1267,56 @@ impl Rewrite<'_> {
         let mut report = report.borrow_mut();
         *report.counts.entry(code.into()).or_default() += count;
         report.details.push(error.0);
+        Ok(())
+    }
+
+    fn increment(&self, field: &str, count: u64) {
+        let mut stats = self.stats.borrow_mut();
+        let total = stats[field].as_u64().unwrap_or(0);
+        stats[field] = (total + count).into();
+    }
+
+    fn evidence_range(&self, start: i64, end: i64) -> ((i64, i64), bool) {
+        if let Some(range) = self.numbering.range(start, end) {
+            (range, false)
+        } else {
+            // Evidence can outlive a gap in the source ordinals. Keep any
+            // known entries inside the range before using the fallback.
+            if let Some(ordinals) = &self.numbering.source_ordinals {
+                let rows = ordinals
+                    .iter()
+                    .filter(|(ordinal, _)| start <= **ordinal && **ordinal <= end)
+                    .map(|(_, &index)| &self.numbering.by_plugin[index]);
+                if let (Some(first), Some(last)) = (
+                    rows.clone().filter_map(|row| row.first).min(),
+                    rows.filter_map(|row| row.through).max(),
+                ) {
+                    return ((first as i64, last as i64), false);
+                }
+            }
+            self.increment("fallback_ranges", 1);
+            (self.numbering.fallback_range(start, end), true)
+        }
+    }
+
+    fn classifications(&self) -> Step {
+        self.plan.phase("renumber/memory_classification_items");
+        let mut stmt = self.conn.prepare("SELECT enqueue_sequence,save_ordinal FROM memory_classification_items WHERE source_session_id=?1 ORDER BY enqueue_sequence")?;
+        let rows = stmt.query_map([self.session], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (id, ordinal) = row?;
+            let mapped = self
+                .numbering
+                .at(ordinal)
+                .and_then(|row| row.entry)
+                .or_else(|| self.numbering.merged.get(&ordinal).copied())
+                .map_or_else(|| self.numbering.position(ordinal), |entry| entry as i64);
+            if mapped != ordinal {
+                self.plan.execute("UPDATE memory_classification_items SET save_ordinal=?1 WHERE enqueue_sequence=?2", params![mapped,id])?;
+            }
+        }
         Ok(())
     }
 
@@ -1407,10 +1528,22 @@ impl Rewrite<'_> {
         let rows: Vec<(i64, i64, i64)> = bound.collect::<Result<_, _>>()?;
         let mut moves = Vec::new();
         for (id, from, to) in rows {
-            let (first, last) = self
-                .numbering
-                .range(from, to)
-                .ok_or_else(|| self.unmapped(&format!("{table} row {id}"), from, to))?;
+            let (first, last) = if self.numbering.translates_ids()
+                && matches!(
+                    table,
+                    "memory_observations" | "compartment_chunk_embeddings"
+                ) {
+                self.evidence_range(from, to).0
+            } else if let Some(range) = self.numbering.range(from, to) {
+                range
+            } else {
+                self.obstacle(
+                    "ordinal_unmapped",
+                    1,
+                    self.unmapped(&format!("{table} row {id}"), from, to),
+                )?;
+                continue;
+            };
             if (first, last) != (from, to) {
                 moves.push((id, first, last));
             }
@@ -1456,7 +1589,7 @@ impl Rewrite<'_> {
             let what = format!("primer_candidates row {id}");
             let range = match (start, end) {
                 (Some(start), Some(end)) => {
-                    let Some(range) = self.numbering.range(start, end) else {
+                    let Some(range) = self.numbering.citation_range(start, end) else {
                         self.obstacle(
                             "primer_message_unmapped",
                             1,
@@ -1516,6 +1649,7 @@ impl Rewrite<'_> {
         // A numbered citation follows the mapped range, including an added
         // results entry at its end. Older id-only citations use the id map.
         entry.or_else(|| self.numbering.entry_of(source).flatten().map(|n| n as i64))
+            .or_else(|| self.numbering.source_by_mid.get(source).and_then(|ordinal| self.numbering.merged.get(ordinal)).map(|&n| n as i64))
             .and_then(|entry| self.numbering.destination_mid(entry))
             .ok_or_else(|| Failure(format!("primer_message_unmapped: {what} names {source}, which has no destination entry")))
     }
@@ -1556,20 +1690,21 @@ impl Rewrite<'_> {
                     source["source_compartment_start"].as_i64(),
                     source["source_compartment_end"].as_i64(),
                 ) {
-                    let Some((first, last)) = self.numbering.range(from, to) else {
+                    let Some((first, last)) = self.numbering.citation_range(from, to) else {
                         let error = self.unmapped(&format!("{table} row {id}"), from, to);
-                        if self.numbering.translates_ids() && matches!(kind, Provenance::Primers) {
+                        if self.numbering.maps_message_ids() {
                             self.obstacle("primer_message_unmapped", 1, error)?;
                             continue 'citation;
                         }
-                        return Err(error);
+                        self.obstacle("ordinal_unmapped", 1, error)?;
+                        continue 'citation;
                     };
                     source["source_compartment_start"] = first.into();
                     source["source_compartment_end"] = last.into();
                     range = Some((first, last));
                     changed = true;
                 }
-                if self.numbering.translates_ids() && matches!(kind, Provenance::Primers) {
+                if self.numbering.maps_message_ids() {
                     for (field, entry) in [
                         ("source_start_message_id", range.map(|(first, _)| first)),
                         ("source_end_message_id", range.map(|(_, last)| last)),
@@ -1625,7 +1760,12 @@ impl Rewrite<'_> {
         self.plan.phase("renumber/compression_depth/insert");
         for (_, ordinal, depth) in rows {
             let Some(numbered) = self.numbering.at(ordinal) else {
-                return Err(self.unmapped("a compression depth", ordinal, ordinal));
+                self.obstacle(
+                    "ordinal_unmapped",
+                    1,
+                    self.unmapped("a compression depth", ordinal, ordinal),
+                )?;
+                continue;
             };
             if let Some(entry) = numbered.entry {
                 let (harness, session) = self.destination.unwrap_or((self.harness, self.session));
@@ -1692,7 +1832,7 @@ impl Rewrite<'_> {
             && ordinal != 0
             && self.numbering.at(ordinal).is_none()
         {
-            return Err(self.unmapped(what, ordinal, ordinal));
+            return self.obstacle("ordinal_unmapped", 1, self.unmapped(what, ordinal, ordinal));
         }
         Ok(())
     }
@@ -1710,9 +1850,14 @@ impl Rewrite<'_> {
                 "message_history_fts",
                 "message_fts_rowid_map",
             ] {
-                let mut statement = self.conn.prepare(&format!(
-                    "SELECT message_ordinal FROM {table} WHERE session_id=?1"
-                ))?;
+                let query = if table == "message_history_fts" && self.numbering.translates_ids() {
+                    // A displaced FTS row's ordinal is stale by definition.
+                    // Its message id, not that ordinal, decides where it goes.
+                    "SELECT f.message_ordinal FROM message_fts_rowid_map m JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1".into()
+                } else {
+                    format!("SELECT message_ordinal FROM {table} WHERE session_id=?1")
+                };
+                let mut statement = self.conn.prepare(&query)?;
                 let ordinals =
                     statement.query_map(params![self.session], |row| row.get::<_, i64>(0))?;
                 for ordinal in ordinals {
@@ -1721,13 +1866,18 @@ impl Rewrite<'_> {
             }
         }
         self.plan.phase("renumber/message_history_source");
-        let sources: Vec<String> = self
-            .conn
-            .prepare(
+        let sources: Vec<String> = if self.numbering.translates_ids() {
+            crate::move_batches::search_source_rows(self.conn, self.harness, self.session)?
+                .into_iter()
+                .map(|(_, mid)| mid)
+                .collect()
+        } else {
+            self.conn.prepare(
                 "SELECT message_id FROM message_history_source WHERE session_id = ?1 AND harness = ?2",
             )?
             .query_map(params![self.session, self.harness], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()?
+        };
         self.stats.borrow_mut()["source_rows"] = sources
             .iter()
             .filter(|mid| self.numbering.entry_of(mid).flatten().is_some())
@@ -1736,34 +1886,43 @@ impl Rewrite<'_> {
         // Move the owner and id together so a new id can equal some other
         // row's old id without colliding with the source primary key.
         let translated = self.destination.filter(|_| self.numbering.translates_ids());
+        if let Some(target) = translated {
+            let rows = crate::move_batches::all_message_rows(self.conn, self.session)?;
+            let mapped = self.search_map()?;
+            let leftovers = rows
+                .iter()
+                .filter(|(id, _)| !mapped.contains_key(id))
+                .count();
+            if leftovers != 0 {
+                self.stats.borrow_mut()["unmapped_search_rows"] = leftovers.into();
+            }
+            let mut entries = HashSet::new();
+            let removes_rows = rows.iter().any(|(_, mid)| {
+                !self
+                    .numbering
+                    .entry_of(mid)
+                    .flatten()
+                    .is_some_and(|entry| entries.insert(entry))
+            }) || (self.session == target.1
+                && sources
+                    .iter()
+                    .any(|mid| self.numbering.entry_of(mid).flatten().is_none()));
+            if self.numbering.maps_message_ids() || leftovers != 0 || removes_rows {
+                self.stats.borrow_mut()["direct_search_rekey"] = true.into();
+                return self.translated_search(target, rows, mapped);
+            }
+        }
         for mid in sources {
             match self.numbering.entry_of(&mid).flatten() {
-                Some(entry) if translated.is_some() => {
-                    let (harness, session) = translated.unwrap();
-                    self.plan.execute(
-                        "UPDATE message_history_source SET session_id=?1, harness=?2, message_id=?3, message_ordinal=?4
-                         WHERE session_id=?5 AND harness=?6 AND message_id=?7",
-                        params![session, harness, self.numbering.destination_mid(entry as i64), entry as i64, self.session, self.harness, mid],
-                    )?
-                }
                 Some(entry) => self.plan.execute(
                     "UPDATE message_history_source SET message_ordinal = ?1
                      WHERE session_id = ?2 AND message_id = ?3",
                     params![entry as i64, self.session, mid],
                 )?,
-                None => {
-                    if translated.is_some() {
-                        self.plan.execute(
-                            "DELETE FROM message_history_source WHERE session_id=?1 AND harness=?2 AND message_id=?3",
-                            params![self.session, self.harness, mid],
-                        )?
-                    } else {
-                        self.plan.execute(
-                            "DELETE FROM message_history_source WHERE session_id = ?1 AND message_id = ?2",
-                            params![self.session, mid],
-                        )?
-                    }
-                }
+                None => self.plan.execute(
+                    "DELETE FROM message_history_source WHERE session_id = ?1 AND message_id = ?2",
+                    params![self.session, mid],
+                )?,
             };
         }
         self.plan.phase("renumber/message_history_fts");
@@ -1790,10 +1949,6 @@ impl Rewrite<'_> {
             }
             let entry = self.numbering.entry_of(&mid).flatten();
             match entry.filter(|entry| newest.get(entry) == Some(&rowid)) {
-                Some(entry) if translated.is_some() => self.plan.execute(
-                    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3 WHERE rowid=?4",
-                    params![translated.unwrap().1, entry as i64, self.numbering.destination_mid(entry as i64), rowid],
-                )?,
                 Some(entry) => self.plan.execute(
                     // The validated UNINDEXED content-column path avoids
                     // reindexing unchanged tokens on every small commit.
@@ -1850,7 +2005,11 @@ impl Rewrite<'_> {
                 )?;
             }
         }
-        // Messages the indexer skipped as too large, recorded by message id.
+        self.search_skips(translated)
+    }
+
+    // Messages the indexer skipped as too large are keyed by message id.
+    fn search_skips(&self, translated: Option<(&str, &str)>) -> Step {
         let skips: Vec<(String, String)> = self
             .conn
             .prepare(
@@ -1859,6 +2018,8 @@ impl Rewrite<'_> {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         self.plan.phase("renumber/message_index_skip");
+        let mut inserts = Vec::new();
+        let mut target_keys = HashSet::new();
         for (key, value) in skips {
             let Some(Ok(Value::Array(names))) = key
                 .strip_prefix("message_index_skip:")
@@ -1896,14 +2057,23 @@ impl Rewrite<'_> {
                             "message_index_skip:{}",
                             serde_json::json!([session, dest_mid])
                         );
+                        if translated.is_some() && !target_keys.insert(target_key.clone()) {
+                            self.obstacle("invalid_search_skip", 1, Failure(format!("invalid_search_skip: multiple source markers map to {target_key}")))?;
+                            continue;
+                        }
                         self.plan.execute(
                             "DELETE FROM schema_migrations_meta WHERE key=?1",
                             params![key],
                         )?;
-                        self.plan.execute(
-                            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
-                            params![target_key, record.to_string()],
-                        )?;
+                        let value = record.to_string();
+                        if translated.is_some_and(|(_, session)| session == self.session) {
+                            inserts.push((target_key, value));
+                        } else {
+                            self.plan.execute(
+                                "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+                                params![target_key, value],
+                            )?;
+                        }
                     } else {
                         self.plan.execute(
                             "UPDATE schema_migrations_meta SET value = ?1 WHERE key = ?2",
@@ -1920,14 +2090,28 @@ impl Rewrite<'_> {
                         "message_index_skip:{}",
                         serde_json::json!([translated.unwrap().1, dest_mid])
                     );
+                    if !target_keys.insert(target_key.clone()) {
+                        self.obstacle(
+                            "invalid_search_skip",
+                            1,
+                            Failure(format!(
+                                "invalid_search_skip: multiple source markers map to {target_key}"
+                            )),
+                        )?;
+                        continue;
+                    }
                     self.plan.execute(
                         "DELETE FROM schema_migrations_meta WHERE key=?1",
                         params![key],
                     )?;
-                    self.plan.execute(
-                        "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
-                        params![target_key, value],
-                    )?;
+                    if translated.is_some_and(|(_, session)| session == self.session) {
+                        inserts.push((target_key, value));
+                    } else {
+                        self.plan.execute(
+                            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+                            params![target_key, value],
+                        )?;
+                    }
                 }
                 (Some(_), _) => {}
                 (None, _) => {
@@ -1937,6 +2121,12 @@ impl Rewrite<'_> {
                     )?;
                 }
             }
+        }
+        for (key, value) in inserts {
+            self.plan.execute(
+                "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+                params![key, value],
+            )?;
         }
         Ok(())
     }

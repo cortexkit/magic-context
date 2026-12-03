@@ -19,6 +19,9 @@ mod translated_tests;
 #[path = "compat_tests.rs"]
 mod compat_tests;
 
+#[path = "review_probe_tests.rs"]
+mod review_probe_tests;
+
 pub(crate) type CheckpointSample = (Duration, i64, i64, i64, i64);
 
 thread_local! {
@@ -478,6 +481,7 @@ fn pi_resume_keeps_original_alignment_after_summaries_commit() {
         .map(|(i, (mid, role))| HostMessage {
             source_entry: None,
             source_mid: None,
+            merged_into: None,
             mid: mid.into(),
             entry: Some(i as u64 + 1),
             finished_summary: false,

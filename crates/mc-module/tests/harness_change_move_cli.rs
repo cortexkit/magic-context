@@ -19,7 +19,7 @@ fn fixture() -> tempfile::TempDir {
     dir
 }
 
-fn refuse(dir: &Path, list: &str) -> String {
+fn invoke(dir: &Path, list: &str) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ck-mc"));
     let mut child = command
         .env("HOME", dir)
@@ -38,10 +38,35 @@ fn refuse(dir: &Path, list: &str) -> String {
         .unwrap()
         .write_all(list.as_bytes())
         .unwrap();
-    let output = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn refuse(dir: &Path, list: &str) -> String {
+    let output = invoke(dir, list);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn completed_name_change_repeats_identical_stdout_and_leaves_files_untouched() {
+    let dir = fixture();
+    let list = include_str!("../testdata/harness-change-move/forward.json");
+    let first = invoke(dir.path(), list);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let before = images(dir.path());
+    let second = invoke(dir.path(), list);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(first.stdout, second.stdout);
+    unchanged(dir.path(), &before);
 }
 
 fn images(dir: &Path) -> Vec<Option<Vec<u8>>> {
@@ -148,7 +173,7 @@ fn translated_move_command_respects_the_agent_data_hold_without_startup_writes()
 }
 
 #[test]
-fn same_id_move_command_keeps_its_startup_writes_even_when_refused() {
+fn name_change_without_source_ids_still_uses_no_write_opens() {
     let dir = fixture();
     let before = images(dir.path());
     let mut list: Value = serde_json::from_str(LIST).unwrap();
@@ -156,6 +181,21 @@ fn same_id_move_command_keeps_its_startup_writes_even_when_refused() {
         row.as_object_mut().unwrap().remove("source_mid");
     }
     assert!(refuse(dir.path(), &list.to_string()).contains("ordinal_mismatch:"));
+    unchanged(dir.path(), &before);
+}
+
+#[test]
+fn runner_only_command_keeps_its_startup_writes_even_when_refused() {
+    let dir = fixture();
+    let before = images(dir.path());
+    let mut list: Value = serde_json::from_str(LIST).unwrap();
+    list["session"]["harness"] = "opencode2".into();
+    list["session"]["session"] = "oc-synthetic".into();
+    list["messages"] = serde_json::json!((1..=6)
+        .map(|i| serde_json::json!({"entry":i,"source_entry":i,"mid":format!("oc-{i}")}))
+        .collect::<Vec<_>>());
+    list["newest"]["mid"] = "oc-6".into();
+    assert!(refuse(dir.path(), &list.to_string()).contains("target_exists:"));
     let after = images(dir.path());
     assert!(after[0] == before[0], "context.db changed");
     assert!(

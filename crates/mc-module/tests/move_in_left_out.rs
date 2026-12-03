@@ -69,6 +69,7 @@ impl Fixture {
                     .map(|&(mid, entry)| HostMessage {
                         source_entry: None,
                         source_mid: None,
+                        merged_into: None,
                         mid: mid.into(),
                         entry,
                         finished_summary: false,
