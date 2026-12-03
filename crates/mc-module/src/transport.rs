@@ -152,10 +152,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
             service_id: crate::app_read::ROLE.0.into(),
             transport: subc_protocol::manifest::InternalTransport::Bulk,
             agent_facing: false,
-            operations: management_app_methods()
-                .chain(std::iter::once(crate::app_read::docs::METHOD))
-                .map(str::to_owned)
-                .collect(),
+            operations: app_methods().map(str::to_owned).collect(),
         },
     ];
     if agent_data {
@@ -1762,6 +1759,7 @@ pub struct Handler {
     /// Every bound route, by channel: what the daemon said about it at bind.
     bound: Mutex<HashMap<u16, Bound>>,
     app_bound: Mutex<HashMap<u16, AppCaller>>,
+    app_refusals: AppRefusalLog,
     command_bound: Mutex<HashMap<u16, Principal>>,
     pack_preview_bound: Mutex<HashSet<u16>>,
     local_lab_routes: Mutex<std::collections::HashSet<u16>>,
@@ -1855,21 +1853,24 @@ struct AppCaller {
 }
 
 impl AppCaller {
-    fn log_bind(&self) {
-        let caller_kind = if matches!(self.principal, Principal::Direct) {
+    fn kind(&self) -> &'static str {
+        if matches!(self.principal, Principal::Direct) {
             "direct"
         } else if self.relayed_as("fed-phone:") {
             "phone"
         } else {
             "remote_desktop"
-        };
+        }
+    }
+
+    fn log_bind(&self) {
         let surface = if self.management {
             "management"
         } else {
             "mc-app-read/v1"
         };
         tracing::info!(
-            caller_kind,
+            caller_kind = self.kind(),
             stamped = self.operator_app.is_some(),
             app = self.operator_app.as_deref().unwrap_or("none"),
             surface,
@@ -1959,6 +1960,64 @@ fn management_app_methods() -> impl Iterator<Item = &'static str> {
         .iter()
         .chain(DESKTOP_ONLY_RELAYED_APP_METHODS)
         .copied()
+}
+
+fn app_methods() -> impl Iterator<Item = &'static str> {
+    management_app_methods().chain(std::iter::once(crate::app_read::docs::METHOD))
+}
+
+type AppRefusalKey = (&'static str, String, Option<String>);
+
+struct AppRefusalWindow {
+    next_log: tokio::time::Instant,
+    suppressed: u64,
+}
+
+#[derive(Default)]
+struct AppRefusalLog(Mutex<HashMap<AppRefusalKey, AppRefusalWindow>>);
+
+impl AppRefusalLog {
+    fn record(&self, caller: &AppCaller, method: Option<&str>, refusal: &Refusal) {
+        if refusal.code == "store_unavailable" {
+            // SQLite failures already have a warning at the store boundary.
+            return;
+        }
+        // Unknown method names are caller input. Log them under one fixed
+        // label so they cannot leak values or create a new bucket per request.
+        let op = app_methods()
+            .find(|candidate| Some(*candidate) == method)
+            .unwrap_or("unknown");
+        let field = refusal
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("field"))
+            .and_then(Value::as_str);
+        let suppressed = {
+            let mut windows = self.0.lock().expect("app refusal log windows");
+            let now = tokio::time::Instant::now();
+            let window = windows
+                .entry((op, refusal.code.clone(), field.map(str::to_owned)))
+                .or_insert(AppRefusalWindow {
+                    next_log: now,
+                    suppressed: 0,
+                });
+            if now < window.next_log {
+                window.suppressed = window.suppressed.saturating_add(1);
+                return;
+            }
+            window.next_log = now + Duration::from_secs(60);
+            std::mem::take(&mut window.suppressed)
+        };
+        tracing::info!(
+            op,
+            code = refusal.code.as_str(),
+            field,
+            caller_kind = caller.kind(),
+            app = caller.operator_app.as_deref(),
+            suppressed,
+            "ck-mc: app read refused"
+        );
+    }
 }
 
 enum AppAnswer {
@@ -2164,6 +2223,7 @@ impl Handler {
             bus: None,
             bound: Mutex::default(),
             app_bound: Mutex::default(),
+            app_refusals: AppRefusalLog::default(),
             command_bound: Mutex::default(),
             pack_preview_bound: Mutex::default(),
             local_lab_routes: Mutex::default(),
@@ -2264,36 +2324,44 @@ impl Handler {
     }
 
     async fn app_dispatch(&self, body: &[u8], caller: &AppCaller) -> Result<AppAnswer, Refusal> {
-        caller.check_admission(|| {
-            Refusal::new("not_permitted", "App admission is no longer granted.", None)
-        })?;
-        if body.len() > 64 * 1024 {
-            return Err(Refusal::new(
-                "invalid_params",
-                "App request exceeds 64 KiB.",
-                None,
-            ));
+        let mut request = Value::Null;
+        let answer = async {
+            caller.check_admission(|| {
+                Refusal::new("not_permitted", "App admission is no longer granted.", None)
+            })?;
+            if body.len() > 64 * 1024 {
+                return Err(Refusal::new(
+                    "invalid_params",
+                    "App request exceeds 64 KiB.",
+                    None,
+                ));
+            }
+            request =
+                serde_json::from_slice(body).map_err(|_| crate::app_read::invalid("request"))?;
+            let envelope = crate::app_read::object(&request, &["method", "params"])?;
+            let method = crate::app_read::string(envelope, "method")?;
+            if !caller.allows_method(method) {
+                let message = if caller.management {
+                    format!("{method} isn't served on ck-mc's management surface.")
+                } else {
+                    format!("{method} isn't served for this app caller.")
+                };
+                return Err(Refusal::new("unknown_method", message, None));
+            }
+            let params = envelope.get("params").cloned().unwrap_or(Value::Null);
+            if method == "context.watch" {
+                let subscription = self.module.app_watch(caller.quota(), params).await?;
+                return Ok(AppAnswer::Watch(subscription));
+            }
+            let value = self.module.app_request(method, params).await?;
+            let bytes = crate::app_read::reply_bytes(method, value)?;
+            Ok(AppAnswer::Read(bytes))
         }
-        let value: Value =
-            serde_json::from_slice(body).map_err(|_| crate::app_read::invalid("request"))?;
-        let envelope = crate::app_read::object(&value, &["method", "params"])?;
-        let method = crate::app_read::string(envelope, "method")?;
-        if !caller.allows_method(method) {
-            let message = if caller.management {
-                format!("{method} isn't served on ck-mc's management surface.")
-            } else {
-                format!("{method} isn't served for this app caller.")
-            };
-            return Err(Refusal::new("unknown_method", message, None));
-        }
-        let params = envelope.get("params").cloned().unwrap_or(Value::Null);
-        if method == "context.watch" {
-            let subscription = self.module.app_watch(caller.quota(), params).await?;
-            return Ok(AppAnswer::Watch(subscription));
-        }
-        let value = self.module.app_request(method, params).await?;
-        let bytes = crate::app_read::reply_bytes(method, value)?;
-        Ok(AppAnswer::Read(bytes))
+        .await;
+        answer.inspect_err(|refusal| {
+            self.app_refusals
+                .record(caller, request["method"].as_str(), refusal);
+        })
     }
 
     /// An op on a route ck-mc bound, received at `Instant::now()`.
