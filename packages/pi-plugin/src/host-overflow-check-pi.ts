@@ -1,29 +1,22 @@
 import { log } from "@magic-context/core/shared/logger";
+import { resolvePiHarnessKind } from "./pi-harness-kind";
 
 /**
- * The host's classifier for "the request was too long" errors, as its pi-ai
- * package exports it (`isContextOverflow`).
+ * Optional access to the running host's `isContextOverflow` classifier.
  *
- * Pi decides on its own whether a failed reply was a context overflow, and
- * starts its compaction when it was. Magic Context cancels that compaction and
- * must then start its own overflow recovery, so it has to agree with the host
- * about which errors are overflows. Its own pattern list
- * (`detectOverflow`) misses some that Pi's catches, such as `request_too_large`,
- * `413 status code (no body)` and `Token limit exceeded`.
+ * Oh My Pi (19.4.1 and 18.2.6) rewrites the import to its legacy shim, which
+ * re-exports the running check from `@oh-my-pi/pi-ai/error`. This is the only
+ * way to use the host's decision there: its compaction event does not report
+ * whether an overflow triggered it.
  *
- * Where the root of `@earendil-works/pi-ai` comes from depends on the host:
- * - Oh My Pi rewrites the specifier to its legacy shim, which re-exports
- *   `isContextOverflow` from `@oh-my-pi/pi-ai/error`: the running host's check.
- * - Pi's compiled binary serves it from the pi-ai bundled into the binary.
- * - An npm-installed Pi imports this ESM bundle natively, so the specifier
- *   resolves like any package import: to the pi-ai installed beside the
- *   extension (it comes with the peer pi-coding-agent), or to nothing.
- * The extension build keeps the import external, so Magic Context never ships
- * its own copy of pi-ai.
+ * Pi 1.7.0 (npm and compiled) loads this extension as native ESM. The bare
+ * import resolves from the extension, not through Pi's module map, so it
+ * cannot reach the host's bundled copy. Instead, when Pi announces overflow
+ * compaction, `handlePiSessionBeforeCompact` in `index.ts` arms Magic Context's
+ * recovery before cancelling Pi's compaction.
  *
- * The import runs on first use, never while the extension loads, and any
- * failure (no such module, no such export, or the check throwing) only means
- * the check is not consulted; Magic Context's own patterns still apply.
+ * The import is external and runs on first use. Magic Context's own patterns
+ * apply whether or not the host check loads.
  */
 export type PiHostOverflowCheck = (message: unknown) => boolean;
 
@@ -52,9 +45,15 @@ async function resolveHostOverflowCheck(): Promise<
 	try {
 		module = await loadHostModule();
 	} catch (error) {
-		log(
-			`[magic-context] host overflow check unavailable: ${HOST_PI_AI_MODULE} did not load (${error instanceof Error ? error.message : String(error)}); using Magic Context's overflow patterns only`,
-		);
+		if (resolvePiHarnessKind() === "pi") {
+			log(
+				"[magic-context] host overflow check is not reachable from an extension on Pi; using Pi's overflow announcement instead",
+			);
+		} else {
+			log(
+				`[magic-context] host overflow check unavailable: ${HOST_PI_AI_MODULE} did not load (${error instanceof Error ? error.message : String(error)}); using Magic Context's overflow patterns only`,
+			);
+		}
 		return undefined;
 	}
 	const check = module?.isContextOverflow;

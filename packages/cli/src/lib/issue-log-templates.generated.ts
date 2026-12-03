@@ -391,6 +391,7 @@ const TEMPLATE_DATA = [
 "auto-search: decision outcome=timeout reason=\x01 lanes=\x01 nearMisses=\x01 threshold=\x01 pool=\x01 rows=\x01 workerStarted=\x01 peek=\x01 elapsedMs=\x01",
 "compartment trigger: force-firing at \x01% (projected post-drop none) admittedBy=force_band trueRawTokens=\x01 formattedTokens=\x01",
 "rust compaction-marker admission deferred: reason=output_fit fit=\x01 estimated=\x01 trusted=\x01 proxy_tokens=\x01 proxy_bytes=\x01 limit=\x01",
+"[magic-context] host overflow check is not reachable from an extension on Pi; using Pi's overflow announcement instead",
 "compaction-marker drain: candidate preparation deferred; pending marker kept for the next pass with rewrite permission",
 "transform: historian join timed out — reclaim and final fit checks continue; historian keeps running in the background",
 "signed thinking fit: could not copy the pass input (\x01); an over-window held request will be refused rather than retried",
