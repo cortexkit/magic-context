@@ -339,7 +339,7 @@ pub(crate) fn check_retire_closed(conn: &Connection, session: &str) -> Result<()
 }
 
 /// The chat ids a staged plan's record names.
-fn guarded_of(record: &Value) -> Vec<String> {
+pub(crate) fn guarded_of(record: &Value) -> Vec<String> {
     record[GUARD]
         .as_array()
         .map(|ids| {
@@ -513,6 +513,23 @@ impl Plan {
                 guard_check(tx, &guarded)?;
                 if retire_bookkeeping() {
                     crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+                }
+                // A new plan has no old names to release. Only look up the
+                // previous record when the key is already in use.
+                let inserted = tx.execute(
+                    "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+                    params![key, record.to_string()],
+                ).map_err(|error| error.to_string())?;
+                if inserted > 0 {
+                    return Ok(());
+                }
+                if let Some(prior) = crate::move_batches::record(tx, key)? {
+                    // A replacement may name fewer chats than the old plan.
+                    // Release the names that the replacement won't carry.
+                    let current = guarded_of(&record);
+                    let mut removed = guarded_of(&prior);
+                    removed.retain(|id| !current.contains(id));
+                    release_progress_names(tx, key, &removed)?;
                 }
             }
             save(tx, key, &record)
@@ -710,10 +727,13 @@ pub(crate) fn discard_staging(
                 SELECT key FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
                 AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' ORDER BY key LIMIT 32)",params![start,end]).map_err(|error| error.to_string())?;
             if deleted == 0 {
-                return tx
+                let removed = tx
                     .execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
-                    .map(|done| (false, done))
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| error.to_string())?;
+                if removed > 0 {
+                    release_progress_names(tx, key, &guarded_of(&prior))?;
+                }
+                return Ok((false, removed));
             }
             Ok((true, deleted))
         })?;
@@ -722,6 +742,21 @@ pub(crate) fn discard_staging(
             return Ok(total);
         }
     }
+}
+
+/// A retired-chat decision may have skipped the fallback move lookup while
+/// this name was indexed. Invalidate that decision when removing the name.
+pub(crate) fn release_progress_names(
+    tx: &Connection,
+    key: &str,
+    ids: &[String],
+) -> Result<(), String> {
+    use crate::retire::rows;
+
+    if rows::unname_plan_if_present(tx, ids, key).map_err(|error| error.to_string())? {
+        rows::bump_plan_epoch(tx).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 pub(crate) const BATCH_PREFIX: &str = "mode3_batch:";

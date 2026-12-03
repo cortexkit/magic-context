@@ -3,6 +3,8 @@
 //! `retire_chats` (what a retire decided for a chat id) and `retire_refs`
 //! (moved chats Entorhinal lists that hold nothing here).
 
+use std::collections::BTreeSet;
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// The states in which a chat id is closed on this computer: a retire is
@@ -515,8 +517,10 @@ pub(crate) fn plan_epoch(conn: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
+pub(crate) const PLAN_PREFIX: &str = "retire_plan:";
+
 fn plan_key(session: &str) -> String {
-    format!("retire_plan:{session}")
+    format!("{PLAN_PREFIX}{session}")
 }
 
 fn named_plans(conn: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
@@ -576,14 +580,27 @@ pub(crate) fn unname_plan(
     sessions: &[String],
     plan: &str,
 ) -> rusqlite::Result<()> {
+    unname_plan_if_present(conn, sessions, plan).map(|_| ())
+}
+
+/// Return whether a hold was released, so a caller can invalidate a retire
+/// decision that depended on the index before the removal.
+pub(crate) fn unname_plan_if_present(
+    conn: &Connection,
+    sessions: &[String],
+    plan: &str,
+) -> rusqlite::Result<bool> {
+    let mut changed = false;
     for session in sessions {
-        let plans: Vec<String> = named_plans(conn, session)?
-            .into_iter()
-            .filter(|known| known != plan)
-            .collect();
-        store_plans(conn, session, &plans)?;
+        let mut plans = named_plans(conn, session)?;
+        let before = plans.len();
+        plans.retain(|known| known != plan);
+        if plans.len() != before {
+            store_plans(conn, session, &plans)?;
+            changed = true;
+        }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// The unfinished re-keying plans that name chat id `session`, by their
@@ -591,4 +608,23 @@ pub(crate) fn unname_plan(
 /// it to its end; `ck doctor` names it with the chats it keeps stored.
 pub(crate) fn unfinished_plans(conn: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
     named_plans(conn, session)
+}
+
+/// Index names whose record is absent. A restore can hold a chat before
+/// it stages its write plan; only the move journal explains that hold.
+pub(crate) fn missing_plan_records(
+    conn: &Connection,
+) -> rusqlite::Result<BTreeSet<(String, String)>> {
+    let upper = format!("{};", PLAN_PREFIX.trim_end_matches(':'));
+    conn.prepare(
+        "SELECT substr(idx.key, length(?1) + 1), names.value
+         FROM schema_migrations_meta idx,
+              json_each(CASE WHEN json_valid(idx.value) THEN idx.value ELSE '[]' END) names
+         WHERE idx.key >= ?1 AND idx.key < ?2 AND names.type = 'text'
+           AND NOT EXISTS (SELECT 1 FROM schema_migrations_meta p WHERE p.key = names.value)",
+    )?
+    .query_map(params![PLAN_PREFIX, upper], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?
+    .collect()
 }

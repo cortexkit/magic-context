@@ -80,6 +80,7 @@ pub(super) fn check_with_open(
     }
     let mut unreadable = Vec::new();
     let mut in_use = Vec::new();
+    let mut missing_plans = std::collections::BTreeSet::new();
     let sessions_header = header(data, SESSION_DB);
     let sessions_current =
         matches!(&sessions_header, Ok(Some(found)) if *found == crate::store::SCHEMA_VERSION);
@@ -146,14 +147,15 @@ pub(super) fn check_with_open(
                 &mut scan,
                 open,
                 |mut conn| {
-                    read_context(
+                    missing_plans = read_context(
                         &mut conn,
                         budget,
                         unix_ms,
                         sessions.clear(),
                         &sessions_unknown,
                         findings,
-                    )
+                    )?;
+                    Ok(())
                 },
             ) {
                 record_unreadable(data, &mut unreadable, "context", CONTEXT_DB);
@@ -185,21 +187,36 @@ pub(super) fn check_with_open(
         ));
     }
     let path = journal::path(Path::new(CONTEXT_DB));
-    if !scan.expired(budget) {
-        match check_journal(data, &path, budget) {
-            Ok(()) => (),
-            Err(JournalError::TooLarge(bytes)) => scan.journal_bytes = Some(bytes),
-            Err(JournalError::TimedOut) => scan.timed_out = true,
+    let move_journal = if !scan.expired(budget) {
+        match read_journal(data, &path, budget) {
+            Ok(contents) => Some(contents),
+            Err(JournalError::TooLarge(bytes)) => {
+                scan.journal_bytes = Some(bytes);
+                None
+            }
+            Err(JournalError::TimedOut) => {
+                scan.timed_out = true;
+                None
+            }
             #[cfg(windows)]
-            Err(JournalError::ReparsePoint) => scan.lookup_failed += 1,
-            Err(JournalError::Unreadable) => findings.push(finding(
-                "moves.journal_unreadable",
-                Severity::Error,
-                "Magic Context cannot read its session-move journal and will refuse to serve sessions.",
-                vec![path_evidence("path", data, &path)],
-            )),
+            Err(JournalError::ReparsePoint) => {
+                scan.lookup_failed += 1;
+                None
+            }
+            Err(JournalError::Unreadable) => {
+                findings.push(finding(
+                    "moves.journal_unreadable",
+                    Severity::Error,
+                    "Magic Context cannot read its session-move journal and will refuse to serve sessions.",
+                    vec![path_evidence("path", data, &path)],
+                ));
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
+    report_missing_plans(&missing_plans, move_journal.as_ref(), findings);
     scan.expired(budget);
     scan
 }
@@ -264,7 +281,7 @@ fn read_context(
     sessions_closed: bool,
     sessions_unknown: &[String],
     findings: &mut Vec<Finding>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<std::collections::BTreeSet<(String, String)>> {
     attach_progress_handler(conn, budget)?;
     let found = live_schema_version(conn)?;
     if let Some(finding) = context_version(found) {
@@ -273,9 +290,9 @@ fn read_context(
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
-        retire_left_stored(conn, sessions_unknown, findings)?;
+        return retire_left_stored(conn, sessions_unknown, findings);
     }
-    Ok(())
+    Ok(Default::default())
 }
 
 /// Chats of a retired agent Entorhinal lists that this computer left
@@ -286,7 +303,7 @@ fn retire_left_stored(
     conn: &Connection,
     sessions_unknown: &[String],
     findings: &mut Vec<Finding>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<std::collections::BTreeSet<(String, String)>> {
     retire_store_not_known(conn, sessions_unknown, findings)?;
     let present: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')",
@@ -294,7 +311,7 @@ fn retire_left_stored(
         |row| row.get(0),
     )?;
     if !present {
-        return Ok(());
+        return Ok(Default::default());
     }
     retire_refs(conn, findings)?;
     retire_list_member(conn, findings)?;
@@ -360,6 +377,7 @@ fn retire_left_stored(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let total: u64 = reasons.iter().map(|(_, n)| n).sum();
+    let missing_plans = crate::retire::rows::missing_plan_records(conn)?;
     if total > 0 {
         let mut details = vec![count("count", total)];
         details.extend(reasons.iter().map(|(reason, n)| count(reason, *n)));
@@ -380,7 +398,8 @@ fn retire_left_stored(
                 .collect::<rusqlite::Result<_>>()?;
             let mut plans = std::collections::BTreeSet::new();
             for session in sessions {
-                let indexed = crate::retire::rows::unfinished_plans(conn, &session)?;
+                let mut indexed = crate::retire::rows::unfinished_plans(conn, &session)?;
+                indexed.retain(|name| !missing_plans.contains(&(session.clone(), name.clone())));
                 if indexed.is_empty() {
                     plans.extend(moves.unfinished_keys(&session).map(str::to_owned));
                 } else {
@@ -422,7 +441,79 @@ fn retire_left_stored(
             details,
         ));
     }
-    Ok(())
+    Ok(missing_plans)
+}
+
+fn report_missing_plans(
+    names: &std::collections::BTreeSet<(String, String)>,
+    journal: Option<&journal::Contents>,
+    findings: &mut Vec<Finding>,
+) {
+    use cortexkit_role_agent_data::step::Step;
+    use journal::MovingState;
+
+    if names.is_empty() {
+        return;
+    }
+    let mut explained = std::collections::BTreeMap::new();
+    if let Some(journal) = journal {
+        for (cut, record) in &journal.cuts {
+            if record.step != Step::Imported {
+                continue;
+            }
+            for item in &record.imported {
+                let Some(moving) = journal
+                    .session(&item.runner, &item.harness, &item.session)
+                    .and_then(|entry| entry.moving.as_ref())
+                    .filter(|moving| &moving.cut == cut)
+                else {
+                    continue;
+                };
+                let activated = match (moving.state, record.activate_request.is_some()) {
+                    (MovingState::Activating, true) => true,
+                    // Activation can write the retire hold before updating
+                    // the journal. Until that update, it still looks staged.
+                    (MovingState::Staged, false) => false,
+                    _ => continue,
+                };
+                let key = crate::agent_data::install::key(cut, &item.harness, &item.session);
+                explained.insert((item.session.clone(), key), activated);
+            }
+        }
+    }
+    let (mut absent, mut starting, mut installing) = (0, 0, 0);
+    for pair in names {
+        match explained.get(pair) {
+            Some(true) => installing += 1,
+            Some(false) => starting += 1,
+            None if journal.is_none() && pair.1.starts_with("agent_data_install:") => starting += 1,
+            None => absent += 1,
+        }
+    }
+    for (n, key, severity, message) in [
+        (
+            absent,
+            "retire.missing_move_record",
+            Severity::Warning,
+            "A retire hold names a move or restore that no longer has a record.",
+        ),
+        (
+            starting,
+            "retire.restore_may_be_starting",
+            Severity::Info,
+            "A retire hold with no progress record may be a restore that is starting.",
+        ),
+        (
+            installing,
+            "retire.restore_in_progress",
+            Severity::Info,
+            "A retire hold belongs to a restore in progress.",
+        ),
+    ] {
+        if n > 0 {
+            findings.push(finding(key, severity, message, vec![count("count", n)]));
+        }
+    }
 }
 
 /// The tables of either store this build does not fully know, by the same
@@ -767,9 +858,13 @@ fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalErro
     })
 }
 
-fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), JournalError> {
+fn read_journal(
+    data: &DataDir,
+    path: &Path,
+    budget: &Budget,
+) -> Result<journal::Contents, JournalError> {
     let Some(file) = open_journal(data, path)? else {
-        return Ok(());
+        return Ok(journal::Contents::default());
     };
     let len = file.metadata().map_err(|_| JournalError::Unreadable)?.len();
     let limit = budget.journal_limit();
@@ -801,8 +896,7 @@ fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), Jou
     if budget.expired() {
         return Err(JournalError::TimedOut);
     }
-    journal::parse(&bytes).map_err(|_| JournalError::Unreadable)?;
-    Ok(())
+    journal::parse(&bytes).map_err(|_| JournalError::Unreadable)
 }
 
 fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {

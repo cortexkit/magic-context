@@ -237,12 +237,18 @@ fn r8_q6_forty_unknown_tables_and_triggers() {
         )
         .unwrap();
     }
-    let plans: Vec<String> = (0..30).map(|n| format!("plan-{n}")).collect();
-    conn.execute(
-        "INSERT INTO schema_migrations_meta (key, value) VALUES ('retire_plan:ses_6', ?1)",
-        [serde_json::to_string(&plans).unwrap()],
-    )
-    .unwrap();
+    for n in 0..30 {
+        let cut = format!("cut-{n}");
+        let plan = crate::agent_data::install::key(&cut, "pi", "ses_6");
+        let progress =
+            serde_json::json!({"cut":cut, "harness":"pi", "session":"ses_6", "state":"applying"});
+        conn.execute(
+            "INSERT INTO schema_migrations_meta VALUES (?1, ?2)",
+            rusqlite::params![plan, progress.to_string()],
+        )
+        .unwrap();
+        crate::retire::rows::name_plan(&conn, &["ses_6".into()], &plan).unwrap();
+    }
     let sessions: Vec<String> = (0..5).map(|n| format!("future_{n}")).collect();
     let mut findings = Vec::new();
     super::retire_left_stored(&conn, &sessions, &mut findings).unwrap();
@@ -283,6 +289,65 @@ fn r8_q6_forty_unknown_tables_and_triggers() {
     );
     // The doctor's own finding type refuses more than sixteen details with
     // a panic, so reaching here shows both stayed within it.
+}
+
+#[test]
+fn missing_move_record_findings_distinguish_install_claim_phases() {
+    use crate::agent_data::journal::{Contents, Cut, Moving, MovingState, Prepared};
+    use cortexkit_role_agent_data::step::Step;
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let mut contents = Contents::default();
+    for (cut, session, state) in [
+        ("installing", "one", MovingState::Activating),
+        ("staged", "two", MovingState::Staged),
+    ] {
+        let item = Prepared {
+            ref_kind: "fixture".into(),
+            reference: session.into(),
+            runner: "runner".into(),
+            harness: "pi".into(),
+            session: session.into(),
+            session_ref: session.into(),
+            start: 0,
+            end: 1,
+            digest: "snapshot".into(),
+            body: "body".into(),
+        };
+        contents
+            .session_mut(&item.runner, &item.harness, &item.session)
+            .moving = Some(Moving {
+            cut: cut.into(),
+            state,
+        });
+        contents.cuts.insert(
+            cut.into(),
+            Cut {
+                step: Step::Imported,
+                activate_request: (state == MovingState::Activating).then(|| "activate".into()),
+                imported: vec![item],
+                ..Default::default()
+            },
+        );
+        let plan = crate::agent_data::install::key(cut, "pi", session);
+        crate::retire::rows::name_plan(&conn, &[session.into()], &plan).unwrap();
+    }
+    let wrong = crate::agent_data::install::key("installing", "opencode", "one");
+    crate::retire::rows::name_plan(&conn, &["one".into()], &wrong).unwrap();
+    let mut findings = Vec::new();
+    let names = super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    assert_eq!(names.len(), 3);
+    super::report_missing_plans(&names, Some(&contents), &mut findings);
+    let text = format!("{findings:?}");
+    assert_eq!(findings.len(), 3, "{text}");
+    for code in [
+        "retire.missing_move_record",
+        "retire.restore_may_be_starting",
+        "retire.restore_in_progress",
+    ] {
+        assert!(text.contains(code), "{text}");
+    }
 }
 
 /// Chats left stored for other reasons name no tables, and a store whose

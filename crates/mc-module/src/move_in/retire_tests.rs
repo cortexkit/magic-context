@@ -7,6 +7,56 @@ use crate::retire::{Done, Retire, REPEAT_AFTER};
 const AGENT: &str = "retired-agent";
 const DESTINATION: &str = "cc-synthetic";
 
+#[test]
+fn a_refused_same_name_rerun_discards_the_stage_and_its_retire_hold_together() {
+    let fixture = Fixture::new();
+    let valid = json!({
+        "session":{"runner":"target-runner","harness":"opencode2","session":"shared"},
+        "source_runner_entries":true,
+        "preset":"head","model":{"provider":"test","model":"model"},
+        "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
+        "context_window":100_000,"output_reserve":1_000,"now":10,
+        "newest":{"ordinal":1,"mid":"same-1","digest":"synthetic"},
+        "messages":[{"mid":"same-1","entry":1,"source_entry":1}]
+    });
+    let req = serde_json::from_value(valid.clone()).unwrap();
+    let plan = runner::progress_key("opencode2", "shared");
+    exit_after_phase("stage/start");
+    let stop = fixture.run(&req).unwrap_err();
+    assert!(
+        stop.ends_with("simulated process exit after commit"),
+        "{stop}"
+    );
+    assert_eq!(
+        retire_rows::unfinished_plans(&fixture.context(), "shared").unwrap(),
+        [plan.clone()]
+    );
+
+    let path = fixture.path("context.db");
+    let observed = plan.clone();
+    crate::move_in::tests::at_next_commit("stage/discard", move || {
+        let conn = Connection::open(path).unwrap();
+        assert!(crate::move_batches::record(&conn, &observed)
+            .unwrap()
+            .is_none());
+        assert!(retire_rows::unfinished_plans(&conn, "shared")
+            .unwrap()
+            .is_empty());
+    });
+    let mut bad = valid;
+    bad["messages"] = json!([{"mid":"same-1","entry":1}]);
+    let refused = fixture
+        .run(&serde_json::from_value(bad).unwrap())
+        .unwrap_err();
+    assert!(refused.starts_with("invalid_messages:"), "{refused}");
+    let mut conn = fixture.context();
+    assert!(crate::move_batches::record(&conn, &plan).unwrap().is_none());
+    assert!(retire_rows::unfinished_plans(&conn, "shared")
+        .unwrap()
+        .is_empty());
+    assert_eq!(decide(&mut conn, "shared"), Done::Deleted);
+}
+
 fn close(conn: &Connection, id: &str) {
     assert!(retire_rows::begin_delete(conn, id, AGENT, 1).unwrap());
 }

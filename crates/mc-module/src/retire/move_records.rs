@@ -19,7 +19,7 @@ struct Record {
     key: String,
     raw: String,
     finished: bool,
-    progress: bool,
+    progress_owners: Option<Vec<String>>,
 }
 
 /// A read made before a round decides the chats that may be deleted.
@@ -146,11 +146,23 @@ impl MoveRecords {
                     continue;
                 }
                 if let Some((chat, finished)) = entry.owner {
+                    let progress_owners = (family != crate::move_in::FENCE_PREFIX).then(|| {
+                        let mut owners = crate::move_batches::guarded_of(&entry.value);
+                        owners.push(chat.clone());
+                        if let Some((_, target)) =
+                            pair(&entry.value["target"], "harness", "session")
+                        {
+                            owners.push(target.to_owned());
+                        }
+                        owners.sort_unstable();
+                        owners.dedup();
+                        owners
+                    });
                     snapshot.by_chat.entry(chat).or_default().push(Record {
                         key,
                         raw: entry.raw,
                         finished,
-                        progress: family != crate::move_in::FENCE_PREFIX,
+                        progress_owners,
                     });
                 } else {
                     *snapshot.unowned.entry(family).or_default() += 1;
@@ -194,7 +206,7 @@ impl MoveRecords {
             .get(chat)
             .into_iter()
             .flatten()
-            .filter(|r| r.progress)
+            .filter(|r| r.progress_owners.is_some())
             .map(|r| r.key.as_str())
     }
 
@@ -236,9 +248,12 @@ impl MoveRecords {
                 ));
             }
             deleted += changed as u64;
-            if changed > 0 && record.progress {
-                deleted += crate::move_batches::erase_plan_batches(tx, &record.key)
-                    .map_err(|error| error.to_string())?;
+            if changed > 0 {
+                if let Some(owners) = &record.progress_owners {
+                    crate::move_batches::release_progress_names(tx, &record.key, owners)?;
+                    deleted += crate::move_batches::erase_plan_batches(tx, &record.key)
+                        .map_err(|error| error.to_string())?;
+                }
             }
         }
         Ok(deleted)
