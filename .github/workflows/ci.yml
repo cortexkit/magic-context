@@ -216,6 +216,7 @@ jobs:
 
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file plugin shard
+        id: unit-shard
         env:
           UNIT_MODE: ${{ matrix.mode }}
         run: bash scripts/ci/unit-plugin-run-whole-file-plugin-shard.sh "${{ matrix.shard }}"
@@ -229,6 +230,15 @@ jobs:
           name: unit-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
           path: unit-junit.xml
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && steps.unit-shard.outcome == 'failure' }}
+        # The report only diagnoses the test failure; an upload error must not
+        # change the result already determined by the shard.
+        continue-on-error: true
+        with:
+          name: unit-plugin-hang-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-hang-report.txt
+          if-no-files-found: ignore
 
   slow-unit:
     name: Slow unit (${{ matrix.mode }})
@@ -268,6 +278,7 @@ jobs:
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file Pi shard
+        id: unit-shard
         env:
           UNIT_MODE: ${{ matrix.mode }}
         # Assertion shards keep one worker and the existing 60-second timeout.
@@ -282,6 +293,15 @@ jobs:
           name: unit-pi-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
           path: unit-junit.xml
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && steps.unit-shard.outcome == 'failure' }}
+        # The report only diagnoses the test failure; an upload error must not
+        # change the result already determined by the shard.
+        continue-on-error: true
+        with:
+          name: unit-pi-plugin-hang-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-hang-report.txt
+          if-no-files-found: ignore
 
   check-plugin:
     name: Check (plugin)

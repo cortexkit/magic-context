@@ -32,6 +32,7 @@ export const githubOnly = new Set([
     "Record ck-subc source revision",
 ]);
 const aggregates = new Set(["check-plugin", "check-pi-plugin", "rust-crates", "ci-summary"]);
+const restoreDists = "./.github/actions/restore-ci-dists";
 // Remove these exclusions when build jobs have an approved Docker-compatible engine with Linux/amd64 support.
 export const ciOnlyJobs = new Map([
     ["e2e-opencode", "OpenCode Docker"],
@@ -47,7 +48,7 @@ const localActions = new Set([
     "taiki-e/install-action@v2",
     "actions/cache@v4",
     "actions/upload-artifact@v4",
-    "./.github/actions/restore-ci-dists",
+    restoreDists,
     "./.github/actions/wait-ci-artifact",
 ]);
 
@@ -116,6 +117,24 @@ export function condition(
         (!shard || matrix.shard === Number(shard[1])) &&
         (!value.includes("steps.dists.outcome") || distsRestored)
     );
+}
+
+export function shouldRunStep(
+    step: Step,
+    matrix: Lane["matrix"],
+    failed: boolean,
+    distsRestored: boolean,
+): boolean {
+    if (
+        step.uses &&
+        (!localActions.has(step.uses) ||
+            (step.with?.repository && step.with.repository !== "cortexkit/subconscious"))
+    )
+        throw new Error(`Local implementation required for workflow action: ${step.uses}`);
+    // Transport and setup actions are not executed here, so their GitHub-only
+    // conditions cannot affect the checks that the gate actually runs.
+    if (step.uses && !step.run && step.uses !== restoreDists) return false;
+    return condition(step.if, matrix, failed, distsRestored);
 }
 
 export function dependencies(id: string): string[] {
@@ -197,7 +216,7 @@ export function budgetedCommand(command: string, budget: JobBudget): string[] {
 }
 
 export function requiresDists(job: Job): boolean {
-    return job.steps.some((step) => step.uses === "./.github/actions/restore-ci-dists");
+    return job.steps.some((step) => step.uses === restoreDists);
 }
 
 export function laneDependencies(lane: Lane): string[] {
@@ -447,6 +466,7 @@ async function main() {
             GIT_CONFIG_KEY_0: "safe.directory",
             GIT_CONFIG_VALUE_0: root,
             UNIT_JUNIT_FILE: join(temp, "unit-junit.xml"),
+            UNIT_HANG_REPORT_FILE: join(temp, "unit-hang-report.txt"),
             CARGO_BUILD_JOBS: String(Math.min(8, cpus)),
             RUST_TEST_THREADS: String(Math.min(4, cpus)),
             NEXTEST_TEST_THREADS: String(Math.min(4, cpus)),
@@ -532,17 +552,8 @@ async function main() {
                 try {
                     for (const step of steps) {
                         budget.remaining();
-                        if (
-                            step.uses &&
-                            (!localActions.has(step.uses) ||
-                                (step.with?.repository &&
-                                    step.with.repository !== "cortexkit/subconscious"))
-                        )
-                            throw new Error(
-                                `Local implementation required for workflow action: ${step.uses}`,
-                            );
-                        if (!condition(step.if, lane.matrix, sequenceFailed, restored)) continue;
-                        if (step.uses === "./.github/actions/restore-ci-dists") {
+                        if (!shouldRunStep(step, lane.matrix, sequenceFailed, restored)) continue;
+                        if (step.uses === restoreDists) {
                             if (!distsReady)
                                 throw new Error(
                                     "Dist production did not succeed; stale outputs cannot be consumed",

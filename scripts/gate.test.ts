@@ -18,6 +18,7 @@ import {
     preflightGroups,
     resources,
     serializeTasks,
+    shouldRunStep,
     workflowTimeoutMs,
     writesWorkspace,
 } from "./gate";
@@ -125,6 +126,27 @@ test("matrix substitutions and once-only checks fail closed on unknown workflow 
     expect(
         condition("${{ !cancelled() && steps.dists.outcome == 'success' }}", {}, true, true),
     ).toBe(true);
+});
+
+test("GitHub-only failure upload does not block the rest of a passing local lane", () => {
+    const steps = [
+        { run: "bash test-shard.sh" },
+        { uses: "actions/upload-artifact@v4", if: "${{ failure() }}" },
+        { run: "bash check-results.sh" },
+    ];
+    expect(steps.filter((step) => shouldRunStep(step, {}, false, false))).toEqual([
+        steps[0],
+        steps[2],
+    ]);
+});
+
+test("failure condition is still refused on local run and dist restore steps", () => {
+    const condition = "${{ failure() }}";
+    for (const step of [{ run: "bash check.sh" }, { uses: "./.github/actions/restore-ci-dists" }]) {
+        expect(() => shouldRunStep({ ...step, if: condition }, {}, false, false)).toThrow(
+            `Unsupported local step condition: ${condition}`,
+        );
+    }
 });
 
 test("every non-transport CI check is runnable locally and shared scripts have no Actions expressions", async () => {
