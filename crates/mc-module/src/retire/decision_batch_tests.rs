@@ -7,8 +7,9 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode};
 
 use super::fixture_tests::{store, AGENT, HARNESS};
-use super::support_tests::{complete, opened, Listed, TestHost};
+use super::support_tests::{complete, opened, HostEvent, Listed, TestHost};
 use crate::agent_data::gate::{Retired, SESSION_MOVED};
+use crate::agent_data::journal::{Cut, Imports, Journal, Prepared};
 use crate::retire::deciding::{Due, DECISION_CHATS};
 use crate::retire::{rows, Host, Retire, REPEAT_AFTER};
 
@@ -199,6 +200,7 @@ async fn gate_is_told_each_committed_decision_before_the_next_batch() {
 #[tokio::test]
 async fn a_full_single_batch_round_has_one_decision_transaction() {
     let round = Round::new(DECISION_CHATS, &[]);
+    *round.host.events.lock().unwrap() = Some(Vec::new());
     let watched = Arc::new(AtomicUsize::new(0));
     let commits = Arc::clone(&watched);
     let last = round.chats.last().unwrap().clone();
@@ -211,6 +213,227 @@ async fn a_full_single_batch_round_has_one_decision_transaction() {
     });
     assert!(!round.run().await);
     assert_eq!(watched.load(Ordering::SeqCst), 1);
+    let events = round.host.events.lock().unwrap().take().unwrap();
+    assert!(matches!(events.first(), Some(HostEvent::Writer(_)))); // plan epoch
+    assert!(matches!(events.last(), Some(HostEvent::Writer(_)))); // decision
+    let holder_reads = || round.chats.iter().cloned().map(HostEvent::Holders);
+    let expected = [HostEvent::Imports]
+        .into_iter()
+        .chain(holder_reads())
+        .chain([HostEvent::Imports, HostEvent::UnknownSessionTables])
+        .chain(holder_reads())
+        .collect::<Vec<_>>();
+    let reads = events
+        .into_iter()
+        .filter(|event| !matches!(event, HostEvent::Writer(_)))
+        .collect::<Vec<_>>();
+    assert_eq!(reads, expected);
+}
+
+fn add_session_holder(path: &std::path::Path, session: &str) {
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO memory_contexts(runner, harness, session, context)
+         VALUES ('external-runner', 'other-harness', ?1, '{}')",
+            [session],
+        )
+        .unwrap();
+}
+
+fn assert_uncovered(conn: &Connection, session: &str) {
+    assert_eq!(
+        state(conn, session).as_deref(),
+        Some("left_stored"),
+        "new holder was not left stored: {session}"
+    );
+    let reason: (String, String) = conn
+        .query_row(
+            "SELECT state, reason FROM retire_chats WHERE session = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        reason,
+        ("left_stored".into(), "holder_not_listed".into()),
+        "{session}"
+    );
+    assert!(has_tag(conn, session));
+}
+
+fn named_due(round: &Round) -> Vec<Due> {
+    round
+        .due()
+        .into_iter()
+        .enumerate()
+        .map(|(index, chat)| {
+            let agent = format!("agent-{index}");
+            let entry = opened(&agent, &agent, HARNESS, &chat.session);
+            Due {
+                agent,
+                first: vec![entry.clone()],
+                second: vec![entry],
+                ..chat
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_second_batch_sees_a_session_holder_added_after_the_first_commit() {
+    let round = Round::new(DECISION_CHATS + 2, &[0, DECISION_CHATS, DECISION_CHATS + 1]);
+    let session = round.chats[DECISION_CHATS].clone();
+    let path = round.dir.path().join("sessions.db");
+    round.observe_writes(move |_, commit| {
+        if commit == 1 {
+            add_session_holder(&path, &session);
+        }
+    });
+    let log = crate::test_log::capture();
+    assert!(!round.retire().delete_round(named_due(&round)).await);
+    let conn = round.host.conn.lock().unwrap();
+    assert_uncovered(&conn, &round.chats[DECISION_CHATS]);
+    assert_eq!(round.host.gate.retired(&round.chats[DECISION_CHATS]), None);
+    assert_eq!(
+        state(&conn, &round.chats[DECISION_CHATS + 1]).as_deref(),
+        Some("deleted")
+    );
+    let mate = format!(
+        "agent=agent-{} session={}",
+        DECISION_CHATS + 1,
+        round.chats[DECISION_CHATS + 1]
+    );
+    assert!(log
+        .text()
+        .lines()
+        .any(|line| line.contains("deleted a retired agent's chat data") && line.contains(&mate)));
+}
+
+#[tokio::test]
+async fn the_second_batch_sees_an_import_activated_after_the_first_commit() {
+    use cortexkit_role_agent_data::step::Step;
+
+    let round = Round::new(DECISION_CHATS + 2, &[0, DECISION_CHATS, DECISION_CHATS + 1]);
+    let session = round.chats[DECISION_CHATS].clone();
+    round.observe_writes(move |host, commit| {
+        if commit == 1 {
+            // Reflect an activation outside this retire's in-process Gate.
+            let journal = Journal::in_memory();
+            journal
+                .change(|contents| {
+                    contents.cuts.insert(
+                        "live-import".into(),
+                        Cut {
+                            step: Step::Activated,
+                            imported: vec![Prepared {
+                                ref_kind: "opencode2-session".into(),
+                                reference: "external-import".into(),
+                                runner: "external-runner".into(),
+                                harness: "other-harness".into(),
+                                session: session.clone(),
+                                session_ref: format!("sref-{session}"),
+                                start: 0,
+                                end: 10,
+                                digest: "d".repeat(64),
+                                body: "b".repeat(64),
+                            }],
+                            ..Cut::default()
+                        },
+                    );
+                })
+                .unwrap();
+            *host.imports.lock().unwrap() = journal.activated_imports();
+        }
+    });
+    assert!(!round.run().await);
+    let conn = round.host.conn.lock().unwrap();
+    assert_uncovered(&conn, &round.chats[DECISION_CHATS]);
+    assert_eq!(round.host.gate.retired(&round.chats[DECISION_CHATS]), None);
+    assert_eq!(
+        state(&conn, &round.chats[DECISION_CHATS + 1]).as_deref(),
+        Some("deleted")
+    );
+}
+
+#[tokio::test]
+async fn an_unavailable_journal_before_the_second_batch_releases_it_and_the_tail() {
+    for problem in [
+        Imports::Busy,
+        Imports::Unreadable("second look unavailable".into()),
+    ] {
+        let round = Round::new(
+            2 * DECISION_CHATS + 1,
+            &[0, DECISION_CHATS, 2 * DECISION_CHATS],
+        );
+        round.observe_writes(move |host, commit| {
+            if commit == 1 {
+                *host.imports.lock().unwrap() = problem.clone();
+            }
+        });
+        assert!(round.run().await, "the unfinished round must be retried");
+        let conn = round.host.conn.lock().unwrap();
+        assert_eq!(state(&conn, &round.chats[0]).as_deref(), Some("deleted"));
+        for chat in &round.chats[DECISION_CHATS..] {
+            assert_eq!(
+                state(&conn, chat),
+                None,
+                "decided after the journal became unavailable: {chat}"
+            );
+            assert_eq!(round.host.gate.retired(chat), None);
+            assert!(has_tag(&conn, chat));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_chat_does_not_shift_decisions_when_the_second_batch_fails() {
+    let second = DECISION_CHATS;
+    let round = Round::new(
+        2 * second + 1,
+        &[1, second, second + 1, second + 2, 2 * second],
+    );
+    let dropped = round.chats[second].clone();
+    let path = round.dir.path().join("sessions.db");
+    let failing = &round.chats[second + 2];
+    round
+        .host
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON retire_chats
+           WHEN NEW.session = '{failing}' AND NEW.state = 'deleting'
+         BEGIN SELECT RAISE(ABORT, 'second batch fails after a dropped chat'); END;",
+        ))
+        .unwrap();
+    // Installing the trigger commits too. Arm the hook afterwards so the
+    // first commit it counts is a decision, not fixture setup.
+    round.observe_writes(move |_, commit| {
+        if commit == 1 {
+            add_session_holder(&path, &dropped);
+        }
+    });
+    assert!(round.retire().delete_round(named_due(&round)).await);
+    let conn = round.host.conn.lock().unwrap();
+    assert_eq!(
+        rows::decided(&conn, &round.chats[0]).unwrap(),
+        Some(("left_stored".into(), "agent-0".into()))
+    );
+    assert_eq!(
+        rows::decided(&conn, &round.chats[1]).unwrap(),
+        Some(("deleted".into(), "agent-1".into()))
+    );
+    assert_uncovered(&conn, &round.chats[second]);
+    for chat in &round.chats[second + 1..] {
+        assert_eq!(
+            state(&conn, chat),
+            None,
+            "decided after the failed batch: {chat}"
+        );
+        assert_eq!(round.host.gate.retired(chat), None, "still held: {chat}");
+        assert!(has_tag(&conn, chat));
+    }
 }
 
 async fn second_decision_stops_round(change: impl FnOnce(&TestHost) + Send + 'static) {

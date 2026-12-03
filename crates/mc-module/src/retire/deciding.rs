@@ -11,8 +11,8 @@
 //! its writes) are refused.
 //!
 //! The look for holders reads whole tables a page at a time, so it never
-//! runs inside a write transaction. Before deciding, re-read the session
-//! store's holders and the move journal's activated imports. Each decision
+//! runs inside a write transaction. Before deciding each batch, re-read the
+//! session store's holders and the move journal's activated imports. Each decision
 //! transaction re-checks the unfinished re-keying plans naming the id, the
 //! count of plan writes (a plan that started and finished during the look
 //! moves it), and the chat's own record. Once the Gate holds a chat id, nothing
@@ -63,6 +63,13 @@ pub(crate) struct ToMark {
     /// Its `(runner, harness)` holders in `sessions.db`: Engram is asked to
     /// discard this module's stream for each once it is deleted.
     pub holders: Vec<(String, String)>,
+}
+
+/// A committed decision paired with the agent named for that chat.
+pub(super) struct Marked {
+    session: String,
+    agent: String,
+    done: Done,
 }
 
 /// Decide `chats` in one transaction: each is left stored when a store is
@@ -284,101 +291,21 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         }
         // 4. Re-read what could have changed since the look began, then
         // decide them in bounded transactions before starting any deletes.
-        let imports = match journal(self.host.imports()) {
-            Journal::Read(imports) => imports,
-            Journal::Busy | Journal::Unreadable(_) => {
-                for (chat, _) in &checked {
-                    self.host.release(&chat.session);
-                }
-                return true;
-            }
-        };
-        let sessions_unknown = match self.host.unknown_session_tables() {
-            Ok(unknown) => unknown,
-            Err(error) => vec![format!("(could not be read: {error})")],
-        };
-        let mut marking = Vec::new();
-        let mut agents = Vec::new();
-        for (chat, mut holders) in checked {
-            match self.host.holders(&chat.session) {
-                Ok(sessions) => holders.sessions = sessions,
-                Err(error) => {
-                    self.host.release(&chat.session);
-                    waiting = true;
-                    tracing::warn!(session = %chat.session, %error, "ck-mc: retire: the session store could not be read before a decision; the chat is decided at a later check");
-                    continue;
-                }
-            }
-            holders.imports = of_chat(&imports, &chat.session);
-            if !self.covered(&chat, &holders).await {
-                continue;
-            }
-            agents.push((chat.session.clone(), chat.agent.clone()));
-            marking.push(ToMark {
-                session: chat.session.clone(),
-                agent: chat.agent.clone(),
-                named: round::named(&chat.first)
-                    .into_iter()
-                    .chain(round::named(&chat.second))
-                    .collect(),
-                holders: holders.sessions,
-            });
-        }
-        if marking.is_empty() {
-            return waiting;
-        }
-        let now = super::now_ms();
-        let sessions_unknown = Arc::new(sessions_unknown);
-        let mut pending = marking.into_iter();
-        let mut marked = Vec::new();
-        while !pending.as_slice().is_empty() {
-            let batch = pending.by_ref().take(DECISION_CHATS).collect();
-            let unknown = Arc::clone(&sessions_unknown);
-            let result = on_writer(&self.host, move |conn| {
-                mark(conn, batch, &unknown, Some(epoch), now)
-            })
-            .await;
-            let batch = match result {
-                Ok(batch) if batch.iter().all(|(_, done)| *done != Done::Later) => batch,
-                Ok(_) => break,
-                Err(error) => {
-                    tracing::warn!(%error, "ck-mc: retire: deciding a round's chats failed; they are decided at a later check");
-                    break;
-                }
-            };
-            for ((session, done), (_, agent)) in batch.iter().zip(&agents[marked.len()..]) {
-                match done {
-                    Done::Deleted => self.host.hold(session, Retired::Deleting),
-                    Done::LeftStored(reason) => {
-                        self.host.release(session);
-                        self.forget_sighting(session);
-                        tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: a condition of its delete does not hold");
-                    }
-                    Done::Later => unreachable!("a deferred batch is not committed"),
-                }
-            }
-            marked.extend(batch);
-        }
-        // An unsuccessful decision leaves its whole batch and the rest
-        // undecided. The committed batches must still finish this round.
-        if marked.len() < agents.len() {
-            waiting = true;
-            for (session, _) in &agents[marked.len()..] {
-                self.host.release(session);
-            }
-        }
+        let (marked, deferred) = self.mark_batches(checked, epoch).await;
+        waiting |= deferred;
         // Every chat to delete is now closed in the Gate and in the store.
         // 5. Delete them, one by one.
         let mut finished = false;
-        for (session, done) in marked {
+        for Marked {
+            session,
+            agent,
+            done,
+        } in marked
+        {
             if done != Done::Deleted {
                 continue;
             }
             self.forget_sighting(&session);
-            let agent = agents
-                .iter()
-                .find(|(s, _)| *s == session)
-                .map_or(String::new(), |(_, a)| a.clone());
             match self.finish_counting(&agent, &session).await {
                 Ok(()) => finished = true,
                 Err(error) => {
@@ -391,6 +318,105 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             self.reset_logs().await;
         }
         waiting
+    }
+
+    /// Decide held, checked chats a batch at a time. Return the committed
+    /// decisions and whether any chat still needs a decision in a later round.
+    pub(super) async fn mark_batches(
+        &self,
+        checked: Vec<(Due, Holders)>,
+        epoch: i64,
+    ) -> (Vec<Marked>, bool) {
+        let mut waiting = false;
+        let mut pending = checked.into_iter();
+        let mut marked = Vec::new();
+        while !pending.as_slice().is_empty() {
+            // A writer could have added holders while an earlier batch was
+            // being decided. Re-read the other stores for this batch only.
+            let imports = match journal(self.host.imports()) {
+                Journal::Read(imports) => imports,
+                Journal::Busy | Journal::Unreadable(_) => {
+                    waiting = true;
+                    break;
+                }
+            };
+            let sessions_unknown = match self.host.unknown_session_tables() {
+                Ok(unknown) => unknown,
+                Err(error) => vec![format!("(could not be read: {error})")],
+            };
+            let mut marking = Vec::new();
+            let mut agents = Vec::new();
+            for (chat, mut holders) in pending.by_ref().take(DECISION_CHATS) {
+                match self.host.holders(&chat.session) {
+                    Ok(sessions) => holders.sessions = sessions,
+                    Err(error) => {
+                        self.host.release(&chat.session);
+                        waiting = true;
+                        tracing::warn!(session = %chat.session, %error, "ck-mc: retire: the session store could not be read before a decision; the chat is decided at a later check");
+                        continue;
+                    }
+                }
+                holders.imports = of_chat(&imports, &chat.session);
+                if !self.covered(&chat, &holders).await {
+                    continue;
+                }
+                agents.push((chat.session.clone(), chat.agent.clone()));
+                marking.push(ToMark {
+                    session: chat.session,
+                    agent: chat.agent,
+                    named: round::named(&chat.first)
+                        .into_iter()
+                        .chain(round::named(&chat.second))
+                        .collect(),
+                    holders: holders.sessions,
+                });
+            }
+            if marking.is_empty() {
+                continue;
+            }
+            let now = super::now_ms();
+            let result = on_writer(&self.host, move |conn| {
+                mark(conn, marking, &sessions_unknown, Some(epoch), now)
+            })
+            .await;
+            let batch = match result {
+                Ok(batch) if batch.iter().all(|(_, done)| *done != Done::Later) => Some(batch),
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::warn!(%error, "ck-mc: retire: deciding a round's chats failed; they are decided at a later check");
+                    None
+                }
+            };
+            let Some(batch) = batch else {
+                waiting = true;
+                for (session, _) in agents {
+                    self.host.release(&session);
+                }
+                break;
+            };
+            for ((session, done), (_, agent)) in batch.into_iter().zip(agents) {
+                match done {
+                    Done::Deleted => self.host.hold(&session, Retired::Deleting),
+                    Done::LeftStored(reason) => {
+                        self.host.release(&session);
+                        self.forget_sighting(&session);
+                        tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: a condition of its delete does not hold");
+                    }
+                    Done::Later => unreachable!("a deferred batch is not committed"),
+                }
+                marked.push(Marked {
+                    session,
+                    agent,
+                    done,
+                });
+            }
+        }
+        // A failed batch has already released its own chats. Release every
+        // chat we did not reach, leaving the committed batches held.
+        for (chat, _) in pending {
+            self.host.release(&chat.session);
+        }
+        (marked, waiting)
     }
 
     /// Whether every holder of the chat is covered by both reads. When one

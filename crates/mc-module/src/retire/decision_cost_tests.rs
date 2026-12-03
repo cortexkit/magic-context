@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 
 use super::fixture_tests::{everything, seed_messages, store, AGENT, GONE, HARNESS};
-use crate::retire::deciding::{mark, ToMark, DECISION_CHATS};
-use crate::retire::holders::{harness_tables, table_harnesses};
-use crate::retire::{delete, rows, Done};
+use super::support_tests::{nothing_listed, opened, HostEvent, TestHost};
+use crate::retire::deciding::{mark, Due, ToMark, DECISION_CHATS};
+use crate::retire::holders::{harness_tables, table_harnesses, Holders};
+use crate::retire::{delete, rows, Done, Retire};
 
 /// A head of 200,000 tags and 50,000 searchable messages among 30,000
 /// recorded chats and 40 other chats with rows of their own; then the look
@@ -234,5 +235,92 @@ fn real_size_decision_and_delete_cost() {
         .unwrap();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
+    }
+}
+
+/// Time the production decision phase, including its second look at the
+/// session store, but not the initial context scan or the actual deletes.
+#[tokio::test]
+#[ignore = "real-size fixture measurement: run in release by name with --ignored --nocapture"]
+async fn real_size_decisions_including_second_holder_look() {
+    for count in [515, 5_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = store(dir.path());
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
+            .unwrap();
+        real_size(&mut conn);
+        let host = std::sync::Arc::new(TestHost::new(conn, dir.path()));
+        Connection::open(dir.path().join("sessions.db"))
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 30000)
+             INSERT INTO memory_contexts(runner, harness, session, context)
+             SELECT 'runner', 'pi', printf('ses-%05d', i), '{}' FROM n;",
+            )
+            .unwrap();
+        let checked = (1..=count)
+            .map(|id| {
+                let session = format!("ses-{id:05}");
+                assert!(host.gate.try_hold_deciding(&session));
+                let entry = opened(AGENT, AGENT, HARNESS, &session);
+                (
+                    Due {
+                        session,
+                        agent: AGENT.into(),
+                        first: vec![entry.clone()],
+                        second: vec![entry],
+                    },
+                    Holders {
+                        context: [HARNESS.to_owned()].into(),
+                        ..Holders::default()
+                    },
+                )
+            })
+            .collect();
+        *host.events.lock().unwrap() = Some(Vec::new());
+        let retire = Retire::new(nothing_listed(), std::sync::Arc::clone(&host));
+        let started = Instant::now();
+        let (marked, waiting) = retire.mark_batches(checked, 0).await;
+        let phase = started.elapsed();
+        assert!(!waiting);
+        assert_eq!(marked.len(), count);
+        let events = host.events.lock().unwrap().take().unwrap();
+        let writes: Vec<Duration> = events
+            .iter()
+            .filter_map(|event| match event {
+                HostEvent::Writer(elapsed) => Some(*elapsed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes.len(), count.div_ceil(DECISION_CHATS));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, HostEvent::Holders(_)))
+                .count(),
+            count
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, HostEvent::Imports))
+                .count(),
+            writes.len()
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, HostEvent::UnknownSessionTables))
+                .count(),
+            writes.len()
+        );
+        assert_eq!(
+            rows::deleting(&host.conn.lock().unwrap()).unwrap().len(),
+            count
+        );
+        eprintln!(
+            "DECISION-WITH-READS {count} chats in {} transactions: longest {:?}, writes {:?}, whole decision phase {phase:?}",
+            writes.len(), writes.iter().max().unwrap(), writes.iter().sum::<Duration>(),
+        );
     }
 }

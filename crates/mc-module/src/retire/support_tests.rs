@@ -3,6 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::Connection;
@@ -123,12 +124,22 @@ pub(crate) struct TestHost {
     pub after_holders: Mutex<Option<AfterHolders>>,
     /// Run after a writer job has returned and released its connection.
     pub after_write: Mutex<Option<AfterWrite>>,
+    /// Record the order and cost of store jobs when a test asks for it.
+    pub events: Mutex<Option<Vec<HostEvent>>>,
 }
 
 /// What [`TestHost::after_holders`] runs.
 pub(crate) type AfterHolders = Box<dyn FnOnce(&TestHost) + Send>;
 
 type AfterWrite = Box<dyn Fn(&TestHost) + Send>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostEvent {
+    Writer(Duration),
+    Imports,
+    Holders(String),
+    UnknownSessionTables,
+}
 
 /// Rows a test writes as an in-flight job of a chat being stopped would.
 pub(crate) type LateWrite = Box<dyn FnMut(&Connection) + Send>;
@@ -147,13 +158,26 @@ impl TestHost {
             imports: Mutex::new(Imports::Read(Vec::new())),
             after_holders: Mutex::default(),
             after_write: Mutex::default(),
+            events: Mutex::default(),
+        }
+    }
+
+    fn observe(&self, event: impl FnOnce() -> HostEvent) {
+        if let Some(events) = self.events.lock().unwrap().as_mut() {
+            events.push(event());
         }
     }
 }
 
 impl Host for Arc<TestHost> {
     fn write(&self, job: crate::search::background::ContextJob) -> bool {
-        job(Some(&mut self.conn.lock().unwrap()));
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let started = Instant::now();
+            job(Some(&mut conn));
+            let held = started.elapsed();
+            self.observe(|| HostEvent::Writer(held));
+        }
         if let Some(after) = self.after_write.lock().unwrap().as_ref() {
             after(self);
         }
@@ -190,6 +214,7 @@ impl Host for Arc<TestHost> {
     }
 
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
+        self.observe(|| HostEvent::Holders(session.to_owned()));
         let holders = self.store.session_holders(session);
         let hook = self.after_holders.lock().unwrap().take();
         if let Some(hook) = hook {
@@ -199,6 +224,7 @@ impl Host for Arc<TestHost> {
     }
 
     fn unknown_session_tables(&self) -> Result<Vec<String>, String> {
+        self.observe(|| HostEvent::UnknownSessionTables);
         self.store.unknown_tables()
     }
 
@@ -218,6 +244,7 @@ impl Host for Arc<TestHost> {
     }
 
     fn imports(&self) -> Imports {
+        self.observe(|| HostEvent::Imports);
         self.imports.lock().unwrap().clone()
     }
 }
