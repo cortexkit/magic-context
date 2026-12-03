@@ -752,6 +752,20 @@ jobs:
             ~/.cargo/git
             packages/dashboard/src-tauri/target
           key: ${{ runner.os }}-dashboard-cargo-${{ hashFiles('packages/dashboard/src-tauri/Cargo.lock') }}
+      - name: Inspect Ubuntu runner APT sources
+        run: |
+          if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+            printf 'ImageOS=%s ImageVersion=%s\n' "${ImageOS:-unset}" "${ImageVersion:-unset}"
+            shopt -s nullglob
+            for path in /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources}; do
+              if [[ -f "$path" ]]; then
+                printf '\n--- %s ---\n' "$path"
+                cat "$path"
+              fi
+            done
+            namei -l "$RUNNER_TEMP"
+            getent passwd _apt
+          fi
       - name: Install dashboard Linux dependencies
         run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh
       # Backend tests create schema fixtures through the sibling TypeScript packages.
