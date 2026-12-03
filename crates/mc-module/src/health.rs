@@ -118,6 +118,7 @@ impl Health {
             status,
             detail,
             metrics: Some(metrics),
+            summary: None,
         }
     }
 }

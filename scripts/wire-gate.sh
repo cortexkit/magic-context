@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # The daemon the fleet runs. Bump it together with the subc crates.
-DAEMON_REV=3a4c32794d9ee3625c2d54208a7fbbb84bf890e2
+DAEMON_REV=d15ee6aa72a32517ffb021e1a6b51ced184ede96
 
 target_dir=$(cargo metadata --format-version 1 --no-deps --locked |
 	python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
