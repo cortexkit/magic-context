@@ -253,7 +253,7 @@ fn supersede(db: &ContextDb, session: &SessionRef, stage: &str, reason: &'static
     }
 }
 
-/// A closed word for why a store write failed.
+/// One of a fixed set of labels for why a store write failed.
 fn store_error_class(error: &rusqlite::Error) -> &'static str {
     use rusqlite::ErrorCode;
     match error.sqlite_error_code() {
@@ -270,7 +270,7 @@ fn store_error_class(error: &rusqlite::Error) -> &'static str {
 /// answer went to the session's publication, which logs when it is
 /// stored), `given_up` (superseded; the next pass sends again) or `kept`
 /// (the outcome is still unknown; a later module process may read it).
-/// `reason` is a closed word.
+/// `reason` is one of the fixed labels the callers pass.
 fn ended(session: &SessionRef, stage: &str, outcome: &'static str, reason: &'static str) {
     tracing::info!(
         session = %session.session,

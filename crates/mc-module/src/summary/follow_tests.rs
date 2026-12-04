@@ -70,6 +70,8 @@ struct Runner {
     /// Signalled on every result read: the module has started waiting.
     read: tokio::sync::Notify,
     cancels: Mutex<Vec<String>>,
+    /// Whether the runner accepts a cancel; refused by default.
+    cancel_accepted: Mutex<bool>,
     selects: Mutex<usize>,
     /// Every report body received, in order.
     received: Mutex<Vec<Value>>,
@@ -94,6 +96,7 @@ impl Runner {
             reads: Mutex::new(0),
             read: tokio::sync::Notify::new(),
             cancels: Mutex::default(),
+            cancel_accepted: Mutex::new(false),
             selects: Mutex::new(0),
             received: Mutex::default(),
             routed: Mutex::default(),
@@ -321,9 +324,8 @@ impl RunnerClient for Runner {
         Ok(result)
     }
     async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
-        // Asked for, and refused: the run's outcome stays unknown.
         self.cancels.lock().unwrap().push(run_id.to_owned());
-        Ok(false)
+        Ok(*self.cancel_accepted.lock().unwrap())
     }
 }
 
@@ -1112,61 +1114,70 @@ async fn a_stop_before_the_follow_reads_its_run_is_a_stop() {
     );
 }
 
+/// How a run ends in [`a_followed_run_is_reported_as_the_process_that_sent_it_reports_it`].
+#[derive(Clone, Copy, Debug)]
+enum Case {
+    Ends(End),
+    /// Stopped while the module waits for it; the runner accepts or
+    /// refuses the cancel.
+    Stopped {
+        cancelled: bool,
+    },
+}
+
+/// Run `request` to the end `case` names on `runner`.
+async fn run_to(runner: &Arc<Runner>, db: &Arc<ContextDb>, request: Request, case: Case) {
+    match case {
+        Case::Ends(end) => {
+            *runner.end.lock().unwrap() = end;
+            let _ = run::run(runner.as_ref(), Some(db.as_ref()), &request).await;
+        }
+        Case::Stopped { cancelled } => {
+            *runner.active_reads.lock().unwrap() = None;
+            *runner.cancel_accepted.lock().unwrap() = cancelled;
+            let _ = stop_during(runner, db, request, StopAt::Reading).await;
+        }
+    }
+}
+
 /// For each way a first turn's run ends, a follower reports what the
 /// process that sent the run reports for the same end, body for body.
 #[tokio::test(start_paused = true)]
 async fn a_followed_run_is_reported_as_the_process_that_sent_it_reports_it() {
-    // `None` is a run stopped while the module waits for it.
     let table = [
-        (Some(End::Completed), Outcome::Completed),
-        (Some(End::Invalid), Outcome::Failed),
-        (Some(End::CutOff), Outcome::Failed),
-        (Some(End::Failed), Outcome::Failed),
-        (Some(End::HostRefused), Outcome::Cancelled),
-        (Some(End::AccountWait), Outcome::Cancelled),
-        (Some(End::RetryLater), Outcome::Failed),
-        (None, Outcome::Cancelled),
+        (Case::Ends(End::Completed), Outcome::Completed),
+        (Case::Ends(End::Invalid), Outcome::Failed),
+        (Case::Ends(End::CutOff), Outcome::Failed),
+        (Case::Ends(End::Failed), Outcome::Failed),
+        (Case::Ends(End::HostRefused), Outcome::Cancelled),
+        (Case::Ends(End::AccountWait), Outcome::Cancelled),
+        (Case::Ends(End::RetryLater), Outcome::Failed),
+        (Case::Stopped { cancelled: true }, Outcome::Cancelled),
+        (Case::Stopped { cancelled: false }, Outcome::Cancelled),
     ];
-    for (end, outcome) in table {
+    for (case, outcome) in table {
         let job = job();
         // The process that sent the run, to the run's end.
         let (_sent_dir, sent_db) = store();
         let sent_db = Arc::new(sent_db);
-        let sent = Arc::new(Runner::new(end.unwrap_or(End::Completed)));
-        match end {
-            Some(_) => {
-                let _ = run::run(sent.as_ref(), Some(&sent_db), &job).await;
-            }
-            None => {
-                *sent.active_reads.lock().unwrap() = None;
-                let _ = stop_during(&sent, &sent_db, job.clone(), StopAt::Reading).await;
-            }
-        }
+        let sent = Arc::new(Runner::new(End::Completed));
+        run_to(&sent, &sent_db, job.clone(), case).await;
         // A later process following the same run.
         let (_dir, db) = store();
         let db = Arc::new(db);
         let runner = Arc::new(Runner::new(End::Completed));
         send_and_stop(&runner, &db, &job).await;
-        *runner.end.lock().unwrap() = end.unwrap_or(End::Completed);
         let request = following(&db, &job).unwrap();
-        match end {
-            Some(_) => {
-                let _ = run::run(runner.as_ref(), Some(&db), &request).await;
-            }
-            None => {
-                *runner.active_reads.lock().unwrap() = None;
-                let _ = stop_during(&runner, &db, request, StopAt::Reading).await;
-            }
-        }
+        run_to(&runner, &db, request, case).await;
         let (by_sender, by_follower) = (sent.bodies("decision-1"), runner.bodies("decision-1"));
-        assert_eq!(by_sender.len(), 1, "{end:?}: {by_sender:?}");
-        assert_eq!(by_follower.len(), 1, "{end:?}: {by_follower:?}");
+        assert_eq!(by_sender.len(), 1, "{case:?}: {by_sender:?}");
+        assert_eq!(by_follower.len(), 1, "{case:?}: {by_follower:?}");
         assert_eq!(
             by_sender[0]["outcome"],
             serde_json::to_value(&outcome).unwrap(),
-            "{end:?}"
+            "{case:?}"
         );
-        assert_same_report(&by_sender[0], &by_follower[0], &format!("{end:?}"));
+        assert_same_report(&by_sender[0], &by_follower[0], &format!("{case:?}"));
     }
 }
 
@@ -1316,4 +1327,61 @@ async fn a_followed_run_is_marked_recovered_in_its_run_record() {
         .unwrap();
     assert!(summarized.is_some());
     assert!(!sent.is_recovered());
+}
+
+/// A retry's run is reported only when its own usage and outcome are the
+/// whole report the sending process sends for it: a wait after a retry is
+/// reported by that process as the earlier attempt's failure, which a
+/// follower cannot see.
+#[tokio::test(start_paused = true)]
+async fn a_retry_run_is_reported_only_with_its_own_usage_and_outcome() {
+    for (end, reported) in [(End::AccountWait, false), (End::Completed, true)] {
+        let (_dir, db) = store();
+        let runner = Runner::new(end);
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        let root = runner.sends.lock().unwrap()[0].0.clone();
+        let child = format!("{root}:retry1");
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE memory_stage_attempts SET child_session_id = ?1",
+                [&child],
+            )
+        })
+        .unwrap();
+        let request = following(&db, &job).unwrap();
+        let _ = run::run(&runner, Some(&db), &request).await;
+        let expected = if reported {
+            vec![(Outcome::Completed, Some(format!("{root}:turn1:retry1")))]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(runner.reports(), expected, "{end:?}");
+    }
+}
+
+/// Routing refusing a follower's report is logged with a closed word and
+/// does not stop the follow from publishing.
+#[tokio::test(start_paused = true)]
+async fn a_refused_report_is_logged_and_the_follow_goes_on() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let child = runner.sends.lock().unwrap()[0].0.clone();
+    runner.routed.lock().unwrap().insert(
+        ("decision-1".into(), format!("run:{child}:turn1")),
+        json!({"another": "report"}),
+    );
+    let log = crate::test_log::capture();
+    let request = following(&db, &job).unwrap();
+    let summarized = run::run(&runner, Some(&db), &request).await.unwrap();
+    assert!(summarized.is_some(), "the answer is still used");
+    assert!(runner.reports().is_empty(), "nothing counted again");
+    let text = log.text();
+    assert!(
+        text.contains("routing refused a followed first turn's report")
+            && text.contains("refusal=report_conflict"),
+        "{text}"
+    );
 }
