@@ -327,6 +327,8 @@ export interface OpenCode2SpawnOptions {
 	 * ahead of it would. */
 	prePlugin?: string;
 	providerID?: string;
+	/** Custom provider catalog bound to this fixture's loopback mock. */
+	providerCatalog?: (baseURL: string) => Record<string, unknown>;
 	probeStandalone?: boolean;
 	defaultModelID?: string;
     visionModel?: boolean;
@@ -493,7 +495,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 				],
 				model: `${providerID}/${defaultModelID}`,
 				compaction: options.compactionConfig ?? { auto: options.compactionAuto ?? true, background: false, buffer: 1024, keep: { tokens: 1024 } },
-				providers: {
+				providers: options.providerCatalog?.(provider.baseURL) ?? {
 					[providerID]: {
 						settings: openCode2ProviderSettings(options, provider.baseURL),
 						models: Object.fromEntries(

@@ -93,6 +93,45 @@ function limitOf(input: HistorianPromptFitArgs): number {
 }
 
 describe("fitHistorianPrompt", () => {
+    test("a fitting below-floor hint neither skips nor sizes the request", () => {
+        const fit = fitHistorianPrompt(
+            args({
+                window: {
+                    modelKey: MODEL,
+                    contextLimitTokens: 25_000,
+                    maxOutputTokens: 0,
+                    belowFloorHint: { context: 16_384, output: 2_048, reserve: 2_048 },
+                },
+                fallbackWindows: [{ modelKey: "test/unknown", maxOutputTokens: 0 }],
+                skipUnfitCandidates: true,
+                systemPrompt: "Summarize the source.",
+                memoryEnabled: false,
+                sessionCompartments: [],
+                requestedChunkTokens: 10_000,
+            }),
+        );
+        expect(fit).toMatchObject({ ok: true, guarded: false, chunkTokens: 10_000 });
+        expect(fit.ok && fit.skipped).toBeUndefined();
+    });
+
+    test("a below-floor hint with no usable input defers to the next candidate", () => {
+        const fit = fitHistorianPrompt(
+            args({
+                window: {
+                    modelKey: MODEL,
+                    maxOutputTokens: 0,
+                    belowFloorHint: { context: 1, reserve: 2 },
+                },
+                fallbackWindows: [{ modelKey: "test/unknown", maxOutputTokens: 0 }],
+                skipUnfitCandidates: true,
+                memoryEnabled: false,
+                sessionCompartments: [],
+            }),
+        );
+        expect(fit).toMatchObject({ ok: true, guarded: false });
+        expect(fit.ok && fit.skipped?.get(0)?.reason).toContain("limit=0");
+    });
+
     test("memory facts match the main project-memory block under its configured budget", () => {
         const db = new Database(":memory:");
         initializeDatabase(db);

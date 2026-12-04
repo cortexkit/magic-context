@@ -1153,6 +1153,14 @@
             ]
         },
         {
+            "path": "tests/opencode2/historian-small-window.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 skips a below-floor historian with a configured fallback and still tries the sole model without one. PID lsof verifies private stores.",
+            "contract_refs": ["R36"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/opencode2/background-compaction-known-limitation.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

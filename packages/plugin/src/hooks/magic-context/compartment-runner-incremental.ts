@@ -63,7 +63,10 @@ import {
     prepareCompartmentDrops,
     queuePreparedCompartmentDrops,
 } from "./compartment-runner-drop-queue";
-import { runValidatedHistorianPass } from "./compartment-runner-historian";
+import {
+    planExplicitHistorianAttempts,
+    runValidatedHistorianPass,
+} from "./compartment-runner-historian";
 import type { HiddenCompartmentRunnerDeps } from "./compartment-runner-types";
 import {
     buildHistorianFailureNotice,
@@ -730,27 +733,42 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // Size the prompt to the producer model before reserving drain budget or
         // reading the chunk: the fixed prompt parts and the output reserve come off
         // the window first, and the chunk gets what is left.
-        const producerModel = toModelEntry(deps.model)?.model ?? deps.fallbackModelId;
-        const producerWindow = resolveHistorianProducerWindow(
-            producerModel,
+        const attemptPlan = planExplicitHistorianAttempts({
+            parentSessionId: sessionId,
+            model: deps.model,
+            fallbackModels: deps.fallbackModels,
+        });
+        const configuredPrimary = toModelEntry(deps.model)?.model;
+        const firstModel =
+            toModelEntry(attemptPlan?.primary)?.model ?? configuredPrimary ?? deps.fallbackModelId;
+        const firstWindow = resolveHistorianProducerWindow(
+            firstModel,
             deps.historianMaxOutputTokens,
-            deps.historianContextLimit,
+            firstModel === (configuredPrimary ?? deps.fallbackModelId)
+                ? deps.historianContextLimit
+                : undefined,
+            attemptPlan !== undefined,
         );
-        const producerContext = producerWindow.contextLimitTokens;
-        const producerLimits = { input: producerWindow.inputLimitTokens };
-        const producerReserve = producerWindow.maxOutputTokens;
         const projectPath = resolveProjectIdentity(directory ?? process.cwd());
         // Every configured attempt sends this same prompt, so size it for each
         // of their windows too, resolved as their pre-send check resolves them.
-        const fallbackWindows = [
-            ...(deps.fallbackModels ?? []).map((entry) => toModelEntry(entry)?.model),
-            ...(toModelEntry(deps.model) ? [] : [deps.fallbackModelId]),
-        ]
-            .filter((key): key is string => typeof key === "string" && key !== producerModel)
-            .map((key) => resolveHistorianProducerWindow(key, deps.historianMaxOutputTokens));
+        const fallbackKeys = attemptPlan
+            ? attemptPlan.fallbackChain.map((entry) => entry.model)
+            : (deps.fallbackModels ?? [])
+                  .map((entry) => toModelEntry(entry)?.model)
+                  .filter((key): key is string => typeof key === "string" && key !== firstModel);
+        const fallbackWindows = fallbackKeys.map((key) =>
+            resolveHistorianProducerWindow(
+                key,
+                deps.historianMaxOutputTokens,
+                undefined,
+                attemptPlan !== undefined,
+            ),
+        );
         const promptFit = fitHistorianPrompt({
-            window: producerWindow,
+            window: firstWindow,
             fallbackWindows,
+            skipUnfitCandidates: attemptPlan !== undefined,
             systemPrompt: withContentLanguageDirective(
                 COMPARTMENT_AGENT_SYSTEM_PROMPT,
                 deps.language,
@@ -793,6 +811,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             await notifyCountedFailure(failCount, buildHistorianWindowTooSmallNotice());
             return;
         }
+        const producerWindow =
+            [firstWindow, ...fallbackWindows].find((_, index) => !promptFit.skipped?.has(index)) ??
+            firstWindow;
+        const producerModel = producerWindow.modelKey;
+        const producerContext = producerWindow.contextLimitTokens;
+        const producerLimits = { input: producerWindow.inputLimitTokens };
+        const producerReserve = producerWindow.maxOutputTokens;
         const chunkTokens = promptFit.chunkTokens;
         if (promptFit.trimmed || chunkTokens < historianChunkTokens) {
             sessionLog(
@@ -919,6 +944,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         });
         if (
             deps.historianContextLimit !== undefined &&
+            producerWindow === firstWindow &&
             producerInputTokenLimit(producerContext, producerReserve, producerLimits.input) ===
                 undefined
         ) {
@@ -1045,6 +1071,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             model: deps.model,
             fallbackModelId: deps.fallbackModelId,
             fallbackModels: deps.fallbackModels,
+            attemptPlan,
+            skipped: promptFit.skipped,
             twoPass: deps.historianTwoPass,
             language: deps.language,
         });

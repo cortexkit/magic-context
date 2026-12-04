@@ -14,6 +14,7 @@ import * as harnessState from "./harness";
 import {
     clearModelsDevCache,
     getModelsDevCacheState,
+    getSdkBelowFloorProducerHint,
     getSdkContextLimit,
     getSdkInputLimit,
     getSdkWindowGeometry,
@@ -407,6 +408,82 @@ describe("models-dev-cache (SDK-only)", () => {
         expect(getSdkContextLimit("ollama-cloud", "gemma3:27b")).toBe(131072);
         // Unknown tagged model with no tag-less base stays undefined.
         expect(getSdkContextLimit("ollama-cloud", "nonexistent:cloud")).toBeUndefined();
+    });
+
+    test("keeps below-floor producer hints out of session geometry and persisted limits", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([
+                {
+                    id: "local",
+                    models: {
+                        small: { limit: { context: 16_384, input: 12_000, output: 2_048 } },
+                        tiny: { limit: { input: 1 } },
+                    },
+                },
+            ]),
+        );
+        expect(getSdkBelowFloorProducerHint("local", "small:latest")).toEqual({
+            context: 16_384,
+            input: 12_000,
+            output: 2_048,
+        });
+        expect(getSdkBelowFloorProducerHint("local", "tiny")?.input).toBe(1);
+        expect(getSdkContextLimit("local", "small")).toBeUndefined();
+        expect(getSdkInputLimit("local", "small")).toBeUndefined();
+        expect(getSdkWindowGeometry("local", "small")).toBeUndefined();
+        expect(resolveHistorianProducerLimits("local/small")).toEqual({});
+        clearModelsDevCache();
+        expect(getSdkBelowFloorProducerHint("local", "small")).toBeUndefined();
+    });
+
+    test("only positive integer context or input values form a below-floor hint", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([
+                {
+                    id: "local",
+                    models: {
+                        invalid: { limit: { context: 0, input: -1, output: 2_048 } },
+                        fractional: { limit: { context: 16_384.5 } },
+                        outputOnly: { limit: { output: 2_048 } },
+                        "small:exact": { limit: { context: 100_000 } },
+                        small: { limit: { context: 16_384 } },
+                    },
+                },
+            ]),
+        );
+        for (const id of ["invalid", "fractional", "outputOnly", "small:exact"]) {
+            expect(getSdkBelowFloorProducerHint("local", id)).toBeUndefined();
+        }
+    });
+
+    test("latest catalog row replaces a hint without changing sane merge behavior", async () => {
+        const publish = (context: number, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(
+                makeClient([
+                    { id: "local", models: { model: { limit: { context, output: 2_048 } } } },
+                ]),
+                { mode },
+            );
+        await publish(16_384, "replace");
+        expect(getSdkBelowFloorProducerHint("local", "model")?.context).toBe(16_384);
+        await publish(100_000, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model")).toBeUndefined();
+        const geometry = getSdkWindowGeometry("local", "model");
+        expect(geometry?.derivation.window).toBe(100_000);
+        await publish(6_748, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model")?.context).toBe(6_748);
+        expect(getSdkWindowGeometry("local", "model")).toEqual(geometry);
+        await publish(0, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model")).toBeUndefined();
+        expect(getSdkWindowGeometry("local", "model")).toEqual(geometry);
+    });
+
+    test("a synthesized draft row is not a host catalog hint", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([{ id: "local", models: { small: { limit: { context: 16_384 } } } }]),
+            { mode: "merge", draftOnlyModelKey: "local/small" },
+        );
+        expect(getSdkBelowFloorProducerHint("local", "small")).toBeUndefined();
     });
 
     describe("sanity bounds [20k, 3M]", () => {

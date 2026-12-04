@@ -4273,6 +4273,245 @@ describe("historian prompt sized to the producer window", () => {
         return { client, prompt, create };
     }
 
+    async function runCatalogChain(args: {
+        limits: Record<string, { context: number; output: number }>;
+        primary?: string;
+        fallbacks?: string[];
+        refuseFirstRequest?: boolean;
+    }) {
+        useTempDataHome("compartment-runner-catalog-chain-");
+        const sessionId = "ses-catalog-chain";
+        clearHistorianAlertState(sessionId);
+        __resetNotificationStateForTests();
+        createOpenCodeDb(
+            sessionId,
+            sevenMessages("chain", `${"eligible source ".repeat(1200)}SOURCE_END`),
+        );
+        const db = openDatabase();
+        const { client, prompt, create } = sizedClient("catalog");
+        if (args.refuseFirstRequest) {
+            prompt.mockImplementationOnce(async () => {
+                throw new Error("context_length_exceeded");
+            });
+        }
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: "issue-window",
+                                models: Object.fromEntries(
+                                    Object.entries(args.limits).map(([id, limit]) => [
+                                        id,
+                                        { limit },
+                                    ]),
+                                ),
+                            },
+                        ],
+                    },
+                }),
+            },
+        });
+        const holderId = "catalog-chain-holder";
+        expect(acquireCompartmentLease(db, sessionId, holderId)).not.toBeNull();
+        let started = 0;
+        try {
+            await runCompartmentAgentImpl({
+                client,
+                db,
+                sessionId,
+                historianChunkTokens: 10_000,
+                model: args.primary,
+                fallbackModels: args.fallbacks,
+                directory: "/tmp",
+                memoryEnabled: false,
+                onHistorianRunStarted: () => {
+                    started++;
+                },
+                compartmentLeaseHolderId: holderId,
+            });
+            const requests = prompt.mock.calls
+                .map(
+                    (call) =>
+                        call[0] as {
+                            body: {
+                                noReply?: boolean;
+                                model?: { modelID: string };
+                                parts?: { text: string }[];
+                            };
+                        },
+                )
+                .filter(({ body }) => !body.noReply)
+                .map(({ body }) => body);
+            if (process.env.MC_1068_WIRE_REPORT === "1") {
+                const digest = new Bun.CryptoHasher("sha256")
+                    .update(JSON.stringify(requests))
+                    .digest("hex");
+                console.log(`historian wire digest ${digest}`);
+            }
+            return {
+                requests,
+                models: requests.map((body) => body.model?.modelID),
+                children: create.mock.calls.length,
+                started,
+                compartments: getCompartments(db, sessionId).map((row) => [
+                    row.startMessage,
+                    row.endMessage,
+                ]),
+                failure: getHistorianFailureState(db, sessionId),
+                notices: getRpcNotificationTexts(prompt),
+            };
+        } finally {
+            releaseCompartmentLease(db, sessionId, holderId);
+            closeReadOnlySessionDb();
+            closeDatabase();
+        }
+    }
+
+    const hint = { context: 16_384, output: 2_048 };
+    const large = { context: 120_000, output: 16_384 };
+    const knownSmall = { context: 32_000, output: 2_048 };
+
+    it("skips a below-floor hint for a fitting fallback without charging a failure", async () => {
+        const args = {
+            primary: "issue-window/small",
+            fallbacks: ["issue-window/large"],
+            limits: { small: hint, large },
+        };
+        const log = spyOn(logger, "sessionLog");
+        try {
+            const run = await runCatalogChain(args);
+            const repeated = await runCatalogChain(args);
+            expect(run).toEqual(repeated);
+            expect(run.models).toEqual(["large"]);
+            expect(run.children).toBe(1);
+            expect(run.requests[0].parts?.[0].text).toContain("SOURCE_END");
+            expect(run.compartments).toEqual([[1, 2]]);
+            expect(run.failure.failureCount).toBe(0);
+            expect(run.notices).toEqual([]);
+            const skips = log.mock.calls
+                .map(([, message]) => message)
+                .filter((message) => message.startsWith("historian: skipping issue-window/small:"));
+            expect(skips).toHaveLength(1);
+            expect(skips[0]).toMatch(
+                /limit=13905 fixed_tokens=\d+.*published context=16384.*below the plausibility floor and treated as a hint; using issue-window\/large/,
+            );
+        } finally {
+            log.mockRestore();
+        }
+    });
+
+    it("skips a below-floor hint for an unknown fallback", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/small-unknown",
+            fallbacks: ["issue-window/missing"],
+            limits: { "small-unknown": hint },
+        });
+        expect(run.models).toEqual(["missing"]);
+        expect(run.compartments).toEqual([[1, 2]]);
+        expect(run.failure.failureCount).toBe(0);
+    });
+
+    it("keeps the last below-floor candidate when two models are hinted", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/first-hint",
+            fallbacks: ["issue-window/last-hint"],
+            limits: { "first-hint": hint, "last-hint": hint },
+        });
+        expect(run.models).toEqual(["last-hint"]);
+        expect(run.compartments).toEqual([[1, 2]]);
+        expect(run.notices).toEqual([]);
+    });
+
+    it("does not skip a primary hint in favor of a known unfit fallback", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/kept-hint",
+            fallbacks: ["issue-window/known-too-small"],
+            limits: { "kept-hint": hint, "known-too-small": knownSmall },
+        });
+        expect(run.models).toEqual(["kept-hint"]);
+        expect(run.compartments).toEqual([[1, 2]]);
+        expect(run.notices).toEqual([]);
+    });
+
+    it("bypasses undersized fallback attempts before opening a child", async () => {
+        const args = {
+            primary: "issue-window/refused-primary",
+            fallbacks: ["issue-window/bypassed-fallback", "issue-window/large"],
+            limits: { "bypassed-fallback": hint, large },
+            refuseFirstRequest: true,
+        };
+        const run = await runCatalogChain(args);
+        expect(run.models).toEqual(["refused-primary", "large"]);
+        expect(run.children).toBe(2);
+        expect(run.compartments).toEqual([[1, 2]]);
+    });
+
+    it.each([
+        16_384, 6_748,
+    ])("sends a lone %i-token hint exactly like an unknown window", async (context) => {
+        const primary = "issue-window/lone";
+        const base = await runCatalogChain({ primary, limits: {} });
+        const hinted = await runCatalogChain({
+            primary,
+            limits: { lone: { context, output: 2_048 } },
+        });
+        expect(base.models).toEqual(["lone"]);
+        expect(hinted).toEqual(base);
+        expect(hinted.compartments).toEqual([[1, 2]]);
+        expect(hinted.notices).toEqual([]);
+    });
+
+    it("skips a known 32000-token window at ratio two for a fitting fallback", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/known-small",
+            fallbacks: ["issue-window/large"],
+            limits: { "known-small": knownSmall, large },
+        });
+        expect(run.models).toEqual(["large"]);
+        expect(run.compartments).toEqual([[1, 2]]);
+        expect(run.failure.failureCount).toBe(0);
+    });
+
+    it("counts one MC-H05 when every configured window is known and too small", async () => {
+        for (const fallbacks of [[], ["issue-window/also-small"]]) {
+            const run = await runCatalogChain({
+                primary: "issue-window/known-small",
+                fallbacks,
+                limits: { "known-small": knownSmall, "also-small": knownSmall },
+            });
+            expect(run.models).toEqual([]);
+            expect(run.children).toBe(0);
+            expect(run.started).toBe(0);
+            expect(run.failure.failureCount).toBe(1);
+            expect(run.notices.filter((text) => text.includes("(MC-H05)"))).toHaveLength(1);
+        }
+    });
+
+    it("leaves requests unchanged when the first model fits", async () => {
+        const args = {
+            primary: "issue-window/large",
+            fallbacks: ["issue-window/last"],
+            limits: { large },
+        };
+        const base = await runCatalogChain(args);
+        const withHint = await runCatalogChain({ ...args, limits: { ...args.limits, last: hint } });
+        expect(base.models).toEqual(["large"]);
+        expect(JSON.stringify(withHint.requests)).toBe(JSON.stringify(base.requests));
+    });
+
+    it("leaves implicit-primary requests unchanged with a hinted fallback", async () => {
+        const args = {
+            fallbacks: ["issue-window/implicit-fallback", "issue-window/unknown-last"],
+            refuseFirstRequest: true,
+        };
+        const base = await runCatalogChain({ ...args, limits: {} });
+        const hinted = await runCatalogChain({ ...args, limits: { "implicit-fallback": hint } });
+        expect(base.models).toEqual([undefined, "implicit-fallback"]);
+        expect(hinted).toEqual(base);
+    });
+
     it("counts a window too small for the fixed prompt as one failure and backs off until the window changes", async () => {
         useTempDataHome("compartment-runner-prompt-unfit-backoff-");
         const sessionId = "ses-prompt-unfit-backoff";

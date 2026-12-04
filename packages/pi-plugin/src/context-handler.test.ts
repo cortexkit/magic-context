@@ -10208,6 +10208,12 @@ it("headless proven overflow joins its background historian before refusing", as
 				hasUI: false,
 				getSystemPrompt: () => "You are helpful.",
 				model: { provider: "mock", id: "mock", contextWindow: 50000 },
+				modelRegistry: {
+					find: (provider: string, id: string) =>
+						provider === "test" && id === "model"
+							? { contextWindow: 16_384, maxTokens: 2_048 }
+							: undefined,
+				},
 				getContextUsage: () => ({
 					tokens: 45000,
 					percent: 90,
@@ -10221,6 +10227,9 @@ it("headless proven overflow joins its background historian before refusing", as
 		]);
 		await hostTurn();
 		expect(run).toHaveBeenCalledTimes(1);
+		const deps = run.mock.calls[0]?.[0];
+		expect(deps?.resolveHostContextLimit?.("test/model")).toBe(16_384);
+		expect(deps?.resolveHostOutputLimit?.("test/model")).toBe(2_048);
 		expect(pass.settled()).toBe(false);
 		publish.resolve();
 		await expect(pass.promise).rejects.toThrow("this turn was not sent");

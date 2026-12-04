@@ -8890,11 +8890,10 @@ function spawnPiHistorianRun(args: {
 					resolveHostContextLimit: (model) => {
 						const slash = model.indexOf("/");
 						if (slash < 1) return undefined;
-						const window = ctx.modelRegistry?.find(
+						return ctx.modelRegistry?.find(
 							model.slice(0, slash),
 							model.slice(slash + 1),
 						)?.contextWindow;
-						return isSaneLimit(window) ? window : undefined;
 					},
 					boundarySnapshot: runBoundary,
 					providerRecovery,
