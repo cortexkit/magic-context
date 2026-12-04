@@ -9,7 +9,7 @@
   },
   "packages/e2e-tests/tests/rust-ctx-reduce-roundtrip.test.ts": {
     "sleep-before-assert": 2,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/e2e-tests/tests/rust-fold-under-pressure.test.ts": {
     "sleep-before-assert": 1,
@@ -18,17 +18,17 @@
   "packages/e2e-tests/tests/rust-historian-producer.test.ts": {
     "elapsed-bound": 1,
     "sleep-before-assert": 1,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/e2e-tests/tests/rust-oversize-reply.test.ts": {
     "elapsed-bound": 1,
     "timed-negative": 1,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/e2e-tests/tests/rust-park-self-heal.test.ts": {
     "sleep-before-assert": 1,
     "timed-negative": 2,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/e2e-tests/tests/rust-real-or-absent-drops.test.ts": {
     "sleep-before-assert": 2,
@@ -36,23 +36,23 @@
   },
   "packages/plugin/src/hooks/magic-context/module-state-sync-reconnect.test.ts": {
     "elapsed-bound": 1,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/plugin/src/hooks/magic-context/module-state-sync.test.ts": {
     "elapsed-bound": 1,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/plugin/src/hooks/magic-context/module-transport.test.ts": {
     "timed-negative": 1,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/plugin/src/hooks/magic-context/rust-mode-transform.test.ts": {
     "elapsed-bound": 4,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   },
   "packages/plugin/src/hooks/magic-context/rust-refusal-recovery.test.ts": {
     "sleep-before-assert": 1,
     "timed-negative": 4,
-    "reason": "leftover: decided by real time, to be rewritten"
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
   }
 }
