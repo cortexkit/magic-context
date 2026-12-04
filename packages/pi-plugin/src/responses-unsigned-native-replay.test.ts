@@ -243,12 +243,12 @@ describe("unsigned Responses native replay", () => {
 				const changed = structuredClone(input);
 				changed[1].content[0].text = "§12§ unrelated";
 				expect(piPreparedStructureMismatch({ input: changed }, plan)).toContain(
-					"comparison=content",
+					"comparison=assistant text",
 				);
 				changed[1].content[0].text = "§12§ Hello";
 				changed[1].phase = "commentary";
 				expect(piPreparedStructureMismatch({ input: changed }, plan)).toContain(
-					"comparison=content",
+					"comparison=assistant text",
 				);
 			});
 			test(`${host.version} ${api}: a saved native tool turn preserves its call and reasoning`, () => {
@@ -330,7 +330,7 @@ describe("unsigned Responses native replay", () => {
 				altered[1].phase = "final_answer";
 				expect(
 					piPreparedStructureMismatch({ input: altered }, prepared.structure),
-				).toContain("comparison=content");
+				).toContain("comparison=assistant text");
 			});
 			test(`${host.version} ${api}: fork alone and fork then rename admit the first converter request`, async () => {
 				const manager = host.SessionManager.inMemory(root);
@@ -560,14 +560,22 @@ describe("unsigned native projection guards", () => {
 	test("all unsigned blocks must correspond, not only the first", () => {
 		const message = saved();
 		message.content.push({ type: "text", text: "Second" });
-		native(message).content.push({
-			type: "output_text",
-			text: "Second",
-			annotations: [],
-		});
+		// Oh My Pi would decode extra parts of the first item into the first
+		// block, so a second block must have its own item.
+		const sibling = {
+			...native(message),
+			id: "msg_second",
+			content: [{ type: "output_text", text: "Second", annotations: [] }],
+		};
+		message.providerPayload.items.push(sibling);
 		expect(piResponsesAssistantTexts(message, model(), "omp")).toEqual([
 			...projected,
 			'["Second","final_answer"]',
+		]);
+		sibling.content[0].text = "Different";
+		expect(piResponsesAssistantTexts(message, model(), "omp")).toEqual([
+			...visible,
+			'["Second",null]',
 		]);
 	});
 });
@@ -771,7 +779,7 @@ describe("complete Responses replay modes", () => {
 					{ input: mixed },
 					piPreparedStructure(messages, model(), "omp"),
 				),
-			).toContain("comparison=content");
+			).toContain("comparison=assistant text");
 		});
 		test(`${host.version}: signed message never gains the unsigned fallback alternative`, () => {
 			const messages = twoTurns();
@@ -789,7 +797,7 @@ describe("complete Responses replay modes", () => {
 					{ input },
 					piPreparedStructure(messages, model(), "omp"),
 				),
-			).toContain("comparison=content");
+			).toContain("comparison=assistant text");
 		});
 		if (host.version.startsWith("17.")) continue;
 		test(`${host.version}: modern cold request mixes only cold-safe native and stateful fallback`, () => {
@@ -828,7 +836,7 @@ describe("complete Responses replay modes", () => {
 				{ input },
 				piPreparedStructure(messages, model(), "omp"),
 			),
-		).toContain("comparison=content");
+		).toContain("comparison=assistant text");
 	});
 	for (const check of [
 		"encrypted state",
@@ -932,7 +940,7 @@ describe("the exact persisted assistant cleanup relation", () => {
 				altered.find((item: any) => item.role === "assistant").content[0].text =
 					"unrelated edit";
 				expect(piPreparedStructureMismatch({ input: altered }, plan)).toContain(
-					"comparison=content",
+					"comparison=assistant text",
 				);
 			});
 		}
@@ -947,7 +955,7 @@ describe("the exact persisted assistant cleanup relation", () => {
 					{ input: encode(host, messages, model()) },
 					piPreparedStructure(messages, model(), "omp"),
 				),
-			).toContain("comparison=content");
+			).toContain("comparison=assistant text");
 		});
 	}
 });

@@ -1,0 +1,233 @@
+import { expect, test } from "bun:test";
+import { IssuePrivacy } from "../../cli/src/lib/issue-privacy";
+import {
+	piNativeDropWireMismatch,
+	rewriteNativeAssistantTexts,
+} from "./native-replay-pi";
+import { logPiDispatchMismatch } from "./pi-dispatch-diagnostic";
+import {
+	piPreparedStructureMismatch,
+	preparePiDispatch,
+} from "./pi-dispatch-structure";
+
+const model = { api: "openai-responses", provider: "mock", id: "mock-model" };
+const base = {
+	role: "assistant",
+	api: model.api,
+	provider: model.provider,
+	model: model.id,
+	stopReason: "stop",
+	timestamp: 2,
+};
+const block = (text: string, id = "msg_1", phase = "commentary") => ({
+	type: "text",
+	text,
+	textSignature: JSON.stringify({ v: 1, id, phase }),
+});
+const item = (texts: string[], phase = "commentary", id = "msg_1") => ({
+	type: "message",
+	role: "assistant",
+	id,
+	phase,
+	status: "completed",
+	content: texts.map((text) => ({
+		type: "output_text",
+		text,
+		annotations: [],
+	})),
+});
+type Item = ReturnType<typeof item>;
+const prompt = (suffix: string) => `1067 minimal ${suffix}`;
+const preparedUser = (suffix: string) => ({
+	role: "user",
+	content: prompt(suffix),
+	timestamp: 1,
+});
+const wireUser = (suffix: string) => ({
+	role: "user",
+	content: [{ type: "input_text", text: prompt(suffix) }],
+});
+const wire = (...items: Item[]) => ({
+	input: [wireUser("first"), ...items, wireUser("second")],
+});
+const prepared = (assistant: typeof base & { content: unknown[] }) =>
+	preparePiDispatch(
+		[preparedUser("first"), assistant, preparedUser("second")],
+		model,
+		true,
+	);
+const check = (texts: string[], ...items: Item[]) =>
+	piPreparedStructureMismatch(
+		wire(...items),
+		prepared({
+			...base,
+			content: texts.map((text, i) => block(text, `msg_${i + 1}`)),
+		}).structure,
+	);
+
+test("Responses accepts one item with two output_text parts as one typed block", () => {
+	expect(check(["firstsecond"], item(["first", "second"]))).toBeUndefined();
+});
+
+test("Responses accepts one item with three output_text parts as one typed block", () => {
+	expect(
+		check(["firstsecondthird"], item(["first", "second", "third"])),
+	).toBeUndefined();
+});
+
+test("Responses refuses a multipart item's different phase", () => {
+	expect(
+		check(["firstsecond"], item(["first", "second"], "final_answer")),
+	).toContain("comparison=assistant text");
+});
+
+test("Responses refuses a character edit in the second part", () => {
+	expect(check(["firstsecond"], item(["first", "seconD"]))).toContain(
+		"comparison=assistant text",
+	);
+});
+
+test("Responses refuses swapped message items in the same assistant row", () => {
+	expect(
+		check(
+			["firstsecond", "third"],
+			item(["third"], "commentary", "msg_2"),
+			item(["first", "second"]),
+		),
+	).toContain("comparison=assistant text");
+});
+
+test("Responses refuses redistributing the same text across message items", () => {
+	expect(
+		check(
+			["firstsecond"],
+			item(["first"]),
+			item(["second"], "commentary", "msg_2"),
+		),
+	).toContain("comparison=assistant text");
+});
+
+test("the prepared replay of a multipart Responses item does not send its tag label", () => {
+	const native = item(["first", "second"]);
+	const message = {
+		...base,
+		content: [block("§2§ firstsecond")],
+		providerPayload: {
+			type: "openaiResponsesHistory",
+			dt: true,
+			items: [native],
+		},
+	};
+	expect(
+		piPreparedStructureMismatch(wire(native), prepared(message).structure),
+	).toBeUndefined();
+});
+
+for (const signed of [true, false]) {
+	test(`multipart Responses native binding rewrites ${signed ? "a signed" : "an unsigned"} drop as one part`, () => {
+		const native = item(["first", "second"]);
+		const first = {
+			...native.content[0],
+			logprobs: [],
+			annotations: [{ type: "url_citation" }],
+		};
+		const original = { ...native, content: [first, native.content[1]] };
+		const text = signed
+			? block("firstsecond")
+			: { type: "text", text: "firstsecond" };
+		const previous = {
+			...base,
+			content: [text],
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				dt: true,
+				items: [original],
+			},
+		};
+		const placeholder = "[dropped §2§]";
+		const edited = { ...previous, content: [{ ...text, text: placeholder }] };
+		rewriteNativeAssistantTexts(edited, previous, undefined, {
+			unsignedEdits: true,
+		});
+		const receipt = prepared(edited);
+		const body = wire(...edited.providerPayload.items);
+		expect(piNativeDropWireMismatch(body, receipt.nativeDrops)).toBeUndefined();
+		expect(
+			piPreparedStructureMismatch(body, receipt.structure),
+		).toBeUndefined();
+		expect(edited.providerPayload.items).toEqual([
+			{ ...original, content: [{ ...first, text: placeholder }] },
+		]);
+		expect(
+			previous.providerPayload.items[0].content.map((part) => part.text),
+		).toEqual(["first", "second"]);
+	});
+}
+
+const privateText = "private😀firstsecond";
+const changedText = "private😀firstseconD";
+function diagnose(...items: Item[]): string[] {
+	const receipt = prepared({
+		...base,
+		content: [block(privateText), block("tail", "msg_2")],
+	});
+	const body = wire(...items);
+	const mismatch = piPreparedStructureMismatch(body, receipt.structure);
+	const lines: string[] = [];
+	if (mismatch)
+		logPiDispatchMismatch(body, receipt.structure, mismatch, (line) =>
+			lines.push(line),
+		);
+	return lines;
+}
+
+test("Responses phase-only diagnostic reports matching hashes, different phases and real row counts", () => {
+	const [row, entries] = diagnose(
+		item(["private😀first", "second"], "final_answer"),
+		item(["tail"], "commentary", "msg_2"),
+	);
+	expect(row).toContain(
+		"expectedCurrent role=assistant parts=2 kinds=1 chars=24",
+	);
+	expect(row).toContain(
+		"actualCurrent role=assistant parts=3 kinds=1 chars=24",
+	);
+	expect(row).toContain("comparison=assistant text");
+	expect(entries).toContain(
+		"firstEntry=0 difference=phase expectedCount=2 actualCount=2",
+	);
+	expect(entries).toContain(
+		"expectedEntries[utf16/phase/sha256-8]=20/commentary/21374087,4/commentary/0c62f876",
+	);
+	expect(entries).toContain(
+		"actualEntries[utf16/phase/sha256-8]=20/final_answer/21374087,4/commentary/0c62f876",
+	);
+});
+
+test("Responses text-change diagnostic reports different hashes but never the input text", () => {
+	const lines = diagnose(
+		item([changedText]),
+		item(["tail"], "commentary", "msg_2"),
+	);
+	const diagnostic = lines.join("\n");
+	expect(diagnostic).toContain(
+		"firstEntry=0 difference=text expectedCount=2 actualCount=2",
+	);
+	expect(diagnostic).toContain("20/commentary/21374087");
+	expect(diagnostic).toContain("20/commentary/6c1ace5f");
+	expect(diagnostic).not.toContain(privateText);
+	expect(diagnostic).not.toContain(changedText);
+	const report = new IssuePrivacy({}).logLine(
+		`[2026-11-10T20:00:00.000Z] ${lines[1]}`,
+	);
+	expect(report).toContain("difference=text");
+	expect(report).not.toContain("21374087");
+	expect(report).not.toContain("6c1ace5f");
+});
+
+test("Responses text-count diagnostic points to the first missing item", () => {
+	const [, entries] = diagnose(item([privateText]));
+	expect(entries).toContain(
+		"firstEntry=1 difference=count expectedCount=2 actualCount=1",
+	);
+});

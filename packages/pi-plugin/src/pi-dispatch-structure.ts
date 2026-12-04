@@ -1528,6 +1528,16 @@ function payloadStructure(
 		) {
 			const previous = rows[rows.length - 1];
 			previous.calls.push(...row.calls);
+			const before = rowDiagnostics.get(previous);
+			const added = rowDiagnostics.get(row);
+			if (before && added)
+				rowDiagnostics.set(previous, {
+					role: "assistant",
+					parts: before.parts + added.parts,
+					kinds: before.kinds | added.kinds,
+					chars: before.chars + added.chars,
+					injector: "none",
+				});
 			if (trackRows) {
 				previous.wireRows ??= [];
 				previous.wireRows.push(value);
@@ -1693,12 +1703,16 @@ function matchesUserText(
 
 type StructureComparison =
 	| "role"
+	| "call count"
+	| "result count"
 	| "call id"
 	| "result id"
 	| "name"
 	| "count"
 	| "timestamp"
 	| "content"
+	| "assistant text"
+	| "images"
 	| "alignment"
 	| "exception";
 
@@ -1977,6 +1991,7 @@ export function piPreparedStructureMismatch(
 		trimmed: number;
 	}) => void,
 	onAlignment?: (rows: readonly PiDispatchAlignedRow[]) => void,
+	onComparedRows?: ComparedRows,
 ): string | undefined {
 	const receipt = prepared && preparedSources.get(prepared);
 	const sourceByCalls =
@@ -2039,6 +2054,7 @@ export function piPreparedStructureMismatch(
 		undefined,
 		undefined,
 		aligned,
+		onComparedRows,
 	);
 	if (!mismatch) return mismatch;
 	try {
@@ -2083,6 +2099,7 @@ export function piPreparedStructureMismatch(
 						undefined,
 						undefined,
 						aligned,
+						onComparedRows,
 					);
 		}
 		const messages = object(payload)?.messages;
@@ -2141,11 +2158,17 @@ export function piPreparedStructureMismatch(
 			wire,
 			plan.firstUser,
 			aligned,
+			onComparedRows,
 		);
 	} catch {
 		return mismatch;
 	}
 }
+
+type ComparedRows = (
+	expected: readonly MessageStructure[],
+	actual: readonly MessageStructure[],
+) => void;
 
 function preparedStructureMismatch(
 	payload: unknown,
@@ -2159,6 +2182,7 @@ function preparedStructureMismatch(
 	reminderWire?: readonly MessageStructure[],
 	firstUser?: number,
 	onAlignment?: (rows: StructureAlignment) => void,
+	onComparedRows?: ComparedRows,
 ): string | undefined {
 	// Where the comparison was when something threw, plus the built-in error
 	// class. Both are fixed vocabularies, so an exception's message or a
@@ -2245,6 +2269,7 @@ function preparedStructureMismatch(
 		if (!rows || !expectedRows)
 			return structureDetail(0, expectedRows, rows, "count");
 		if (!body) return structureDetail(0, expectedRows, rows, "count");
+		onComparedRows?.(expectedRows, rows);
 		stage = "row comparison";
 		const google = !!piGoogleConversation(payload);
 		const anthropic =
@@ -2287,7 +2312,7 @@ function preparedStructureMismatch(
 				imageProjection &&
 				!piMatchesImages(actual.images ?? [], expected.images ?? [])
 			)
-				return "content";
+				return "images";
 			if (
 				expected.responseTexts !== undefined &&
 				(expected.responseTexts.length !== actual.responseTexts?.length ||
@@ -2295,40 +2320,41 @@ function preparedStructureMismatch(
 						(text, index) => text !== actual.responseTexts?.[index],
 					))
 			)
-				return "content";
+				return "assistant text";
 			if (
 				expected.exactText !== undefined ||
 				expected.exactImages !== undefined
 			) {
 				if (actual.wireRole !== "user") return "role";
 				if (
-					(expected.exactText !== undefined &&
-						!matchesUserText(
+					expected.exactText !== undefined &&
+					!matchesUserText(
+						actual.wireContent,
+						expected.exactText,
+						prepared?.api,
+						responses,
+						google || body.inferenceConfig !== undefined,
+					) &&
+					!expected.exactTextAlternatives?.some((text) =>
+						matchesUserText(
 							actual.wireContent,
-							expected.exactText,
+							text,
 							prepared?.api,
 							responses,
 							google || body.inferenceConfig !== undefined,
-						) &&
-						!expected.exactTextAlternatives?.some((text) =>
-							matchesUserText(
-								actual.wireContent,
-								text,
-								prepared?.api,
-								responses,
-								google || body.inferenceConfig !== undefined,
-							),
-						)) ||
-					(expected.exactImages !== undefined &&
-						!piMatchesChatImages(actual.wireContent, expected.exactImages))
+						),
+					)
 				)
 					return "content";
+				if (
+					expected.exactImages !== undefined &&
+					!piMatchesChatImages(actual.wireContent, expected.exactImages)
+				)
+					return "images";
 			}
-			if (
-				actual.calls.length !== expected.calls.length ||
-				actual.results.length !== expected.results.length
-			)
-				return "count";
+			if (actual.calls.length !== expected.calls.length) return "call count";
+			if (actual.results.length !== expected.results.length)
+				return "result count";
 			if (
 				actual.timestamp !== undefined &&
 				actual.timestamp !== expected.timestamp
@@ -2531,6 +2557,7 @@ export function piDispatchMismatchDiagnostic(
 	row: number;
 	expected: PiDispatchRowDiagnostic[];
 	actual: PiDispatchRowDiagnostic[];
+	assistantText?: { expected: readonly string[]; actual: readonly string[] };
 	firstInjectorRow: number;
 	firstInjectorKind: PiDispatchRowDiagnostic["injector"];
 } {
@@ -2542,13 +2569,33 @@ export function piDispatchMismatchDiagnostic(
 		const value = rows?.[index];
 		if (!value)
 			return piDispatchRowDiagnostic(rows ? "missing" : "unknown", undefined);
-		return (
-			rowDiagnostics.get(value) ??
-			piDispatchRowDiagnostic(value.role, value.wireContent ?? value.exactText)
+		const recorded = rowDiagnostics.get(value);
+		if (recorded) return recorded;
+		if (value.responseTexts !== undefined) {
+			// Responses plans copy and merge rows. Their modeled entries and calls
+			// describe the projected row, whereas the old raw counters do not.
+			return {
+				role: "assistant",
+				parts: value.responseTexts.length + value.calls.length,
+				kinds:
+					(value.responseTexts.length ? 1 : 0) | (value.calls.length ? 4 : 0),
+				chars: value.responseTexts.reduce(
+					(total, pair) => total + JSON.parse(pair)[0].length,
+					0,
+				),
+				injector: "none",
+			};
+		}
+		return piDispatchRowDiagnostic(
+			value.role,
+			value.wireContent ?? value.exactText,
 		);
 	};
-	let expected = prepared?.messages;
-	let actual: MessageStructure[] | undefined;
+	let expected: readonly MessageStructure[] | undefined = prepared?.messages;
+	let actual: readonly MessageStructure[] | undefined;
+	let assistantText:
+		| { expected: readonly string[]; actual: readonly string[] }
+		| undefined;
 	try {
 		const body = object(payload);
 		const responses =
@@ -2566,6 +2613,26 @@ export function piDispatchMismatchDiagnostic(
 			prepared?.api === "ollama-chat",
 			responses && !!prepared?.responsesMessages,
 		);
+		if (/ comparison=assistant text(?:;|$)/u.test(mismatch)) {
+			// The comparator may select a replay alternative or remove provider
+			// reminder rows. Use the rows it actually compared, not the main plan.
+			const comparison = piPreparedStructureMismatch(
+				payload,
+				prepared,
+				undefined,
+				undefined,
+				(e, a) => {
+					expected = e;
+					actual = a;
+				},
+			);
+			if (comparison?.endsWith(" comparison=assistant text")) {
+				assistantText = {
+					expected: expected?.[row]?.responseTexts ?? [],
+					actual: actual?.[row]?.responseTexts ?? [],
+				};
+			}
+		}
 	} catch {
 		// A diagnostic must not replace the original fail-closed refusal.
 	}
@@ -2578,6 +2645,7 @@ export function piDispatchMismatchDiagnostic(
 		row,
 		expected: indices.map((index) => summarize(expected, index)),
 		actual: indices.map((index) => summarize(actual, index)),
+		assistantText,
 		firstInjectorRow,
 		firstInjectorKind:
 			firstInjectorRow < 0

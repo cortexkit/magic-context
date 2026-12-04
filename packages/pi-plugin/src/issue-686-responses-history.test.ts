@@ -156,7 +156,7 @@ for (const [name, index] of [
 		body.input.splice(index, 1);
 		h.dispatch(body);
 		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("comparison=content");
+		expect(h.refusals[0]).toContain("comparison=assistant text");
 	});
 }
 
@@ -167,7 +167,7 @@ test("issue 686 Responses text-item guard: reordered text refuses", async () => 
 	[body.input[1], body.input[2]] = [body.input[2], body.input[1]];
 	h.dispatch(body);
 	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.refusals[0]).toContain("comparison=assistant text");
 });
 
 test("issue 686 Responses text-item guard: changed phase refuses", async () => {
@@ -177,7 +177,7 @@ test("issue 686 Responses text-item guard: changed phase refuses", async () => {
 	body.input[1] = item("§2§ signed commentary", "final_answer");
 	h.dispatch(body);
 	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.refusals[0]).toContain("comparison=assistant text");
 });
 
 for (const field of [
@@ -213,7 +213,7 @@ for (const field of [
 			body.input[2] = item("cached commentary", "final_answer");
 		h.dispatch(body);
 		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("comparison=content");
+		expect(h.refusals[0]).toContain("comparison=assistant text");
 	});
 }
 
@@ -226,7 +226,7 @@ test("issue 686 Responses native replay guard: truncated text payload refuses", 
 	body.input.splice(2, 1);
 	h.dispatch(body);
 	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.refusals[0]).toContain("comparison=assistant text");
 });
 
 for (const boundary of ["user", "toolResult"] as const) {
@@ -440,7 +440,7 @@ test("issue 686 Responses grouping guard: thinking exemption retains every prepa
 			],
 		});
 		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("comparison=content");
+		expect(h.refusals[0]).toContain("comparison=assistant text");
 	}
 });
 

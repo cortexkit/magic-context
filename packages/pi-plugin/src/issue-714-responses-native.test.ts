@@ -247,7 +247,7 @@ test("issue 714 Codex native replay guard: cached text the prepared block does n
 		wire(nativeWire("UNMANAGED cached text")),
 	);
 	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.refusals[0]).toContain("comparison=assistant text");
 });
 
 test("issue 714 Codex native replay guard: an extra cached message refuses", async () => {
@@ -265,7 +265,7 @@ test("issue 714 Codex native replay guard: an extra cached message refuses", asy
 		wire([reasoning, text, wireText("UNMANAGED extra", "final_answer"), call]),
 	);
 	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.refusals[0]).toContain("comparison=assistant text");
 });
 
 test("issue 714 Codex native replay guard: a cached user item refuses", async () => {
@@ -299,7 +299,7 @@ test("issue 714 Codex native replay guard: a cached user item refuses", async ()
 test("issue 714 Codex native replay guard: a replacement cache without dt refuses", async () => {
 	const h = await dispatch(prepared(codexToolTurn({ dt: false })), wire());
 	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.refusals[0]).toContain("comparison=assistant text");
 });
 
 test("issue 714 Codex native replay guard: a cached call the prepared turn lacks refuses", async () => {
@@ -366,5 +366,5 @@ test("issue 714 cross-model Responses history guard: a phase OMP never sends ref
 		wire(foreignWire("final_answer")),
 	);
 	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.refusals[0]).toContain("comparison=assistant text");
 });

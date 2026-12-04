@@ -342,7 +342,7 @@ for (const encoder of encoders) {
 					{ input: sent.input },
 					sent.prepared.structure,
 				),
-			).toContain("comparison=content");
+			).toContain("comparison=assistant text");
 		});
 
 		test("a hook-cleaned reply sends its placeholder and passes under the skip", () => {

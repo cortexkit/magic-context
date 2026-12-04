@@ -496,7 +496,9 @@ describe("an edit is written into the replayed native item", () => {
 							entry.type === "message" && entry.role === "assistant",
 					);
 					item.content[0].text = stored;
-					expect(request.mismatch(stale)).toContain("comparison=content");
+					expect(request.mismatch(stale)).toContain(
+						"comparison=assistant text",
+					);
 				});
 });
 
@@ -671,6 +673,6 @@ describe("unsigned replies the hook cannot explain stay refused", () => {
 				const request = prepare(history(message));
 				const input = encode(host, request.messages);
 				check.wire?.(input);
-				expect(request.mismatch(input)).toContain("comparison=content");
+				expect(request.mismatch(input)).toContain("comparison=assistant text");
 			});
 });

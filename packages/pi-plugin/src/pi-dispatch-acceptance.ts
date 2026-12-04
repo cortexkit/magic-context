@@ -30,7 +30,7 @@ export function piCheckPreparedDispatch(
 	// need the conservative reader instead; the hint never proves admission.
 	const countHint =
 		rowCounts &&
-		mismatch.includes("comparison=count") &&
+		/comparison=(?:count|call count|result count)$/u.test(mismatch) &&
 		!prepared?.anthropicOptional &&
 		!prepared?.responsesAlternatives &&
 		!prepared?.imageBudget
