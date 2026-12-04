@@ -436,6 +436,9 @@ impl Session {
             .map(entry_removed_tokens)
             .sum();
         self.summarizing = true;
+        if let Some(wait) = &mut self.account_wait {
+            wait.retried = true;
+        }
         self.wrapup_attempt = false;
         self.wrapup_charged_retry = false;
         if let Some(retry) = &mut self.wrapup_retry {

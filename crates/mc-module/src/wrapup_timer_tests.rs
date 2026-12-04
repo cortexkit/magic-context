@@ -310,6 +310,11 @@ async fn quiet_wrapup_spends_six_tries_then_waits_for_a_notice() {
     let module = f.start().await;
     f.command(&module).await;
     let times = [1, 6, 21, 51, 111, 171].map(|minutes| minutes * MS_PER_MINUTE);
+    let first = f.status(&module).await;
+    assert_eq!(first["state"], "paused");
+    assert_eq!(first["until_ms"], EPOCH + times[0]);
+    assert_eq!(first["wrapup"]["done_messages"], 0);
+    assert!(first["wrapup"].get("ended").is_none());
     for (i, time) in times.into_iter().enumerate() {
         f.at(&module, time - 1).await;
         assert_eq!(f.script.empty_reads.lock().unwrap().len(), i + 1);
@@ -319,6 +324,8 @@ async fn quiet_wrapup_spends_six_tries_then_waits_for_a_notice() {
     let status = f.status(&module).await;
     assert_eq!(status["state"], "paused");
     assert!(status.get("until_ms").is_none());
+    assert_eq!(status["wrapup"]["runs_done"], 0);
+    assert!(status["wrapup"].get("ended").is_none());
     assert!(f.saved().wrapup_retry.unwrap().next().is_none());
     assert_eq!(capture.count("ck-mc: wrap-up retry started"), 6);
     assert_eq!(capture.count("ck-mc: wrap-up retry tries spent"), 1);
@@ -340,6 +347,126 @@ async fn quiet_wrapup_spends_six_tries_then_waits_for_a_notice() {
     f.idle(&module).await;
     assert_eq!(f.sends().len(), 1, "an eligible notice still starts a run");
     assert_eq!(f.status(&module).await["wrapup"]["ended"], "finished");
+}
+
+async fn publish_after_checkpoint(f: &Fixture) -> crate::store::Durable {
+    let module = f.start().await;
+    f.command(&module).await;
+    let checkpoint = f.saved();
+    f.mode(Mode::Publish);
+    f.at(&module, MS_PER_MINUTE).await;
+    let row = f.status(&module).await;
+    assert_eq!(row["wrapup"]["runs_done"], 1);
+    assert_eq!(row["wrapup"]["through_message_id"], "m22");
+    checkpoint
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_next_setup_reconciles_committed_coverage_and_hints() {
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let checkpoint = publish_after_checkpoint(&f).await;
+    // Keep the committed context.db summaries but restore the sessions.db
+    // checkpoint from before the publication.
+    f.store.save(f.key(), &checkpoint).unwrap();
+    let module = f.new_module();
+    let mut watch = module
+        .app_watch("desktop".into(), json!({"sessions":[f.key()]}))
+        .await
+        .unwrap();
+    assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    let before = f.status(&module).await;
+    assert_eq!(before["wrapup"]["done_messages"], 0);
+    assert!(before["wrapup"].get("ended").is_none());
+
+    TEST_CLOCK
+        .scope((EPOCH, f.script.at), async {
+            module.setup(f.route.clone(), f.setup.clone()).unwrap();
+        })
+        .await;
+    f.idle(&module).await;
+    let after = f.status(&module).await;
+    assert_eq!(
+        after["wrapup"]["started_ms"],
+        before["wrapup"]["started_ms"]
+    );
+    assert_eq!(after["wrapup"]["total_messages"], 22);
+    assert_eq!(after["wrapup"]["done_messages"], 22);
+    assert_eq!(after["wrapup"]["runs_done"], 0);
+    assert_eq!(after["wrapup"]["ended"], "finished");
+    assert_eq!(after["wrapup"]["through_message_id"], "m22");
+    assert!(f.saved().wrapup_target.is_none());
+    let hint = watch
+        .recv()
+        .now_or_never()
+        .expect("Setup change hint")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint["sessions"], json!([f.key()]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_setup_recovers_a_legacy_target_from_remaining_work() {
+    for (until, last_mid, remaining) in [(25, "m24", 2), (23, "m22", 0)] {
+        let f = Fixture::new(Mode::Empty).await;
+        let mut checkpoint = publish_after_checkpoint(&f).await;
+        checkpoint.summarizer_status = None;
+        checkpoint.wrapup_retry = None;
+        checkpoint.wrapup_target = Some(crate::session::wrapup::Target {
+            until,
+            last_mid: last_mid.into(),
+        });
+        f.store.save(f.key(), &checkpoint).unwrap();
+
+        let module = f.start().await;
+        let row = f.status(&module).await;
+        let wrapup = &row["wrapup"];
+        assert_eq!(wrapup["started_ms"], EPOCH + MS_PER_MINUTE);
+        assert_eq!(wrapup["total_messages"], remaining);
+        assert_eq!(wrapup["done_messages"], 0);
+        assert_eq!(wrapup["runs_done"], 0);
+        let saved = f.saved();
+        if remaining == 0 {
+            assert_eq!(wrapup["ended"], "finished");
+            assert_eq!(wrapup["through_message_id"], "m22");
+            assert!(saved.wrapup_target.is_none());
+            assert!(saved.wrapup_retry.is_none());
+        } else {
+            assert!(wrapup.get("ended").is_none());
+            assert_eq!(row["state"], "paused");
+            assert_eq!(saved.summarizer_status.unwrap().wrapup.unwrap().from, 23);
+            f.at(&module, 2 * MS_PER_MINUTE).await;
+            let finished = f.status(&module).await;
+            assert_eq!(finished["wrapup"]["done_messages"], 2);
+            assert_eq!(finished["wrapup"]["runs_done"], 1);
+            assert_eq!(finished["wrapup"]["through_message_id"], "m24");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_setup_stops_wrapup_when_the_preset_has_no_summarizer() {
+    let mut f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    assert!(f.saved().wrapup_retry.unwrap().next().is_some());
+    f.setup.preset = "worker".into();
+    TEST_CLOCK
+        .scope((EPOCH, f.script.at), async {
+            module.setup(f.route.clone(), f.setup.clone()).unwrap();
+        })
+        .await;
+    f.idle(&module).await;
+    let row = f.status(&module).await;
+    assert_eq!(row["state"], "idle");
+    assert_eq!(row["wrapup"]["ended"], "stopped");
+    assert_eq!(row["wrapup"]["reason"], "summarizer_off");
+    assert_eq!(row["wrapup"]["ended_ms"], EPOCH);
+    assert!(row["wrapup"].get("through_message_id").is_none());
+    let saved = f.saved();
+    assert!(saved.wrapup_target.is_none());
+    assert!(saved.wrapup_retry.is_none());
 }
 
 #[tokio::test(start_paused = true)]

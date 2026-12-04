@@ -423,6 +423,7 @@ enum Command {
     Publish(Box<Snapshot>),
     Update(Update, Option<summarizer::Projection>),
     Summarizer(SessionRef, summarizer::Projection),
+    SummarizerSaved(SessionRef),
     ForgetSession(SessionRef, ForgetScope),
     /// The session's worker saved its projection and stopped: see
     /// [`Replica::release`].
@@ -623,6 +624,7 @@ impl AppRead {
                                 replica.watches.changed(key);
                             }
                         }
+                        Command::SummarizerSaved(key) => replica.summarizers.invalidate_saved(&key),
                         Command::ForgetSession(key, scope) => replica.forget_session(&key, scope),
                         Command::Release(key) => replica.release(&key),
                         Command::Read(method, params, reply) => {
@@ -688,6 +690,10 @@ impl AppRead {
 
     pub(crate) fn summarizer_changed(&self, key: &SessionRef, projection: summarizer::Projection) {
         let _ = self.tx.send(Command::Summarizer(key.clone(), projection));
+    }
+
+    pub(crate) fn summarizer_saved(&self, key: &SessionRef) {
+        let _ = self.tx.send(Command::SummarizerSaved(key.clone()));
     }
 
     pub(crate) fn observe_exit(&self) -> mpsc::Receiver<()> {

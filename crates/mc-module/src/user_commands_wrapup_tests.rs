@@ -672,6 +672,29 @@ fn summarizer_row(session: &mut Session, now: i64) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn summarizer_omits_live_counts_when_the_index_refresh_fails() {
+    let (mut session, _, _) = ready();
+    session.index_ready = true;
+    let before = summarizer_row(&mut session, 100_000);
+    assert_eq!(before["unsummarized_messages"], 24);
+    assert_eq!(before["unsummarized_tokens"], 2400);
+
+    session.index.extend([text(25, &"a".repeat(400))]);
+    session.index_ready = false;
+    let after = summarizer_row(&mut session, 100_000);
+    assert!(after.get("unsummarized_messages").is_none());
+    assert!(after.get("unsummarized_tokens").is_none());
+    let checkpoint = session.durable().summarizer_status.unwrap();
+    assert_eq!(checkpoint.unsummarized_messages, Some(24));
+    assert_eq!(checkpoint.unsummarized_tokens, Some(2400));
+
+    session.index_ready = true;
+    let refreshed = summarizer_row(&mut session, 100_000);
+    assert_eq!(refreshed["unsummarized_messages"], 25);
+    assert_eq!(refreshed["unsummarized_tokens"], 2500);
+}
+
+#[tokio::test(start_paused = true)]
 async fn summarizer_status_counts_each_published_wrapup_run_and_matches_the_preview() {
     let (mut session, client, settings) = ready();
     session.conditions.context_window = 1_000;
@@ -804,6 +827,35 @@ async fn summarizer_status_stops_only_for_a_missing_anchor() {
             assert_eq!(stopped["wrapup"]["done_messages"], 0);
             assert_eq!(stopped["unsummarized_messages"], 21);
             assert!(session.durable().wrapup_target.is_none());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_sign_in_wait_ends_when_an_emergency_run_starts() {
+    use crate::summary::account_wait::{AccountWait, SendKind, TEST_NOW_MS};
+    use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
+    use cortexkit_role_llm_runner::run::{states, RunResult};
+
+    let (mut session, client, settings) = ready();
+    let now = 100_000_i64;
+    let mut result = RunResult::new("child", states::PAUSED);
+    result.awaits = Some(RunAwaits::new(AwaitParty::Person, now as u64));
+    let wait = AccountWait::of_person(&result, SendKind::TurnOne, now).unwrap();
+    TEST_NOW_MS
+        .scope(now, async {
+            session.account_refused(wait.clone());
+            assert_eq!(summarizer_row(&mut session, now)["on"], "person");
+            session.begin_summary(&settings, 1, 5, true, false);
+            assert_eq!(summarizer_row(&mut session, now)["state"], "running");
+            session
+                .summary_finished(&client, &settings, Ok(None), now)
+                .await;
+            assert!(session.account_wait.as_ref().unwrap().holds(now));
+            assert_eq!(summarizer_row(&mut session, now)["state"], "idle");
+
+            session.account_refused(wait);
+            assert_eq!(summarizer_row(&mut session, now)["on"], "person");
         })
         .await;
 }
@@ -957,6 +1009,37 @@ async fn wrapup_notices_keep_both_message_clock_holds() {
             .summary
             .expect("new message releases the hold");
         assert_eq!(run.trigger, Some("wrapup"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_publication_uses_current_target_attribution_without_a_local_launch() {
+    for belongs_to_current_target in [false, true] {
+        let (mut session, client, settings) = ready();
+        let now = 100_000;
+        session.index_ready = true;
+        schedule(&mut session, &client, &settings, 0).await;
+        assert!(!session.summarizing);
+        session.drain.record_failure(session.clock());
+        // A reattached child comes with an association, not a local start.
+        session.wrapup_attempt = belongs_to_current_target;
+        publish(&mut session, &client, &settings, 1, 5).await;
+        let first = summarizer_row(&mut session, now);
+        let credited = u64::from(belongs_to_current_target);
+        assert_eq!(first["wrapup"]["runs_done"], credited);
+        assert_eq!(first["wrapup"]["done_messages"], 4);
+        assert_eq!(
+            session.drain.in_failure_backoff(session.clock()),
+            !belongs_to_current_target
+        );
+
+        // Coverage from another child still counts. It must not inherit the
+        // first child's association in the absence of a local begin_summary.
+        publish(&mut session, &client, &settings, 5, 25).await;
+        let second = summarizer_row(&mut session, now);
+        assert_eq!(second["wrapup"]["runs_done"], credited);
+        assert_eq!(second["wrapup"]["done_messages"], 24);
+        assert_eq!(second["wrapup"]["ended"], "finished");
     }
 }
 

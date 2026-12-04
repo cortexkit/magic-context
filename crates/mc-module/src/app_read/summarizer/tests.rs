@@ -88,6 +88,9 @@ async fn samples_v33() {
         let fixtures = [
             ("paused", Projection { retry: Some(retry), saved: Saved { wrapup: Some(wrapup), paused: true, ..base.saved.clone() }, ..base.clone() }),
             ("paused-no-timer", Projection { saved: Saved { paused: true, ..base.saved.clone() }, ..base.clone() }),
+            ("waiting-person-after-retry-floor", Projection { wait: Some((Party::Person, NOW - 1)), ..base.clone() }),
+            ("wrapup-stopped-summarizer-off", Projection { saved: Saved { wrapup: Some(ended(Ending::SummarizerOff)), ..base.saved.clone() }, ..base.clone() }),
+            ("wrapup-recovered", Projection { retry: Some({ let mut retry = Retry::default(); retry.arm_fixture(NOW); retry }), saved: Saved { wrapup: Some(Wrapup::new(NOW, 40, 30)), ..base.saved.clone() }, ..base.clone() }),
         ];
         assert!(samples.remove("summarizer-paused.json").is_some());
         assert!(samples.remove("summarizer-paused-until-passed.json").is_some());
@@ -146,6 +149,88 @@ fn summarizer_checkpoint_round_trips() {
     let expected = saved_checkpoint();
     store.save(&key, &expected).unwrap();
     assert_eq!(store.load(&key), Some(expected));
+
+    let recovered = crate::store::Durable {
+        summarizer_status: Some(Saved {
+            wrapup: Some(Wrapup::new(700_000, 850, 51)),
+            ..Default::default()
+        }),
+        ..saved_checkpoint()
+    };
+    let stopped = crate::store::Durable {
+        wrapup_target: None,
+        wrapup_retry: None,
+        summarizer_status: Some(Saved {
+            wrapup: Some(ended(Ending::SummarizerOff)),
+            ..Default::default()
+        }),
+        ..saved_checkpoint()
+    };
+    for (name, state) in [("recovered", recovered), ("off", stopped)] {
+        let key = SessionRef::new("rollback", "fixture", name);
+        store.save(&key, &state).unwrap();
+        assert_eq!(store.load(&key), Some(state));
+    }
+}
+
+#[tokio::test]
+async fn summarizer_cold_cache_reuses_the_checkpoint_and_invalidates_on_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sessions.db");
+    let mut store = crate::store::Store::open(&path).unwrap();
+    let key = SessionRef::new("rollback", "fixture", "status");
+    let mut checkpoint = saved_checkpoint();
+    store.save(&key, &checkpoint).unwrap();
+    let app = AppRead::new(Some(path.clone()), None);
+    store.notify_saves(app.clone());
+    let params = json!({"session":key,"section":"summarizer"});
+    let first = app.read("session_data.read", params.clone()).await.unwrap();
+    assert_eq!(first["row"]["summarizer"]["unsummarized_messages"], 1000);
+
+    // A second extraction would fail. Bypass the only writer deliberately
+    // for this probe, so the read can only use its cached checkpoint.
+    let conn = Connection::open(path).unwrap();
+    conn.execute("UPDATE sessions SET state='not JSON'", [])
+        .unwrap();
+    let repeated = app.read("session_data.read", params.clone()).await.unwrap();
+    assert_eq!(repeated["row"], first["row"]);
+
+    checkpoint
+        .summarizer_status
+        .as_mut()
+        .unwrap()
+        .unsummarized_messages = Some(999);
+    store.save(&key, &checkpoint).unwrap();
+    let updated = app.read("session_data.read", params).await.unwrap();
+    assert_eq!(updated["row"]["summarizer"]["unsummarized_messages"], 999);
+    assert_eq!(cache_stats(&app).await, (0, 0));
+}
+
+#[test]
+fn summarizer_cold_cache_is_bounded_by_least_recent_read_and_drops_on_setup() {
+    let mut replica = super::super::tests::replica(None);
+    let key = |n: usize| SessionRef::new("runner", "fixture", n.to_string());
+    for n in 0..COLD_LIMIT {
+        replica.read_summarizer(&key(n), &Map::new(), NOW).unwrap();
+    }
+    replica.read_summarizer(&key(0), &Map::new(), NOW).unwrap();
+    replica
+        .read_summarizer(&key(COLD_LIMIT), &Map::new(), NOW)
+        .unwrap();
+    let cold = &replica.summarizers.cold;
+    assert_eq!(cold.entries.len(), 512);
+    assert_eq!(cold.order.len(), 512);
+    assert!(
+        cold.entries.contains_key(&key(0)),
+        "a repeated read preserves the entry"
+    );
+    assert!(
+        !cold.entries.contains_key(&key(1)),
+        "the next least recently read leaves"
+    );
+    replica.seed_summarizer(&key(0), true);
+    assert!(!replica.summarizers.cold.entries.contains_key(&key(0)));
+    assert!(replica.summarizers.entries[&key(0)].active);
 }
 
 #[test]
@@ -486,6 +571,45 @@ async fn summarizer_retention_waits_for_both_conditions_and_hints_when_due() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn summarizer_sign_in_wait_does_not_expire_or_hint_at_the_retry_floor() {
+    use super::super::tests::{key, replica};
+
+    let key = key();
+    let mut replica = replica(None);
+    let mut watch = replica
+        .subscribe("desktop".into(), &json!({"sessions":[key]}))
+        .unwrap();
+    assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    let floor = NOW + 300_000;
+    let mut projection = fixture_projection();
+    projection.wait = Some((Party::Person, floor));
+    TEST_NOW_MS
+        .scope(NOW, async {
+            replica.update_projection(unchanged_delta(), Some(projection.clone()));
+            let _ = watch.recv().now_or_never().unwrap().unwrap().unwrap();
+            assert_eq!(status(&mut replica, &key)["on"], "person");
+            assert!(replica.summarizers.deadlines.is_empty());
+        })
+        .await;
+    TEST_NOW_MS
+        .scope(floor, async {
+            replica.summarizers.expire(floor, &mut replica.watches);
+            let row = status(&mut replica, &key);
+            assert_eq!(row["state"], "waiting");
+            assert_eq!(row["on"], "person");
+            assert!(row.get("until_ms").is_none());
+            assert!(replica.summarizers.deadlines.is_empty());
+            assert!(watch.recv().now_or_never().is_none());
+
+            projection.wait = Some((Party::Account, floor + 1_000));
+            replica.update_projection(unchanged_delta(), Some(projection.clone()));
+            assert_eq!(status(&mut replica, &key)["on"], "account");
+            assert!(watch.recv().now_or_never().is_some());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn summarizer_wait_expiry_hints_but_failure_pause_is_not_a_wall_clock_timer() {
     use super::super::tests::{key, replica};
     TEST_NOW_MS
@@ -583,4 +707,61 @@ async fn measure_summarizer_read_with_sixty_thousand_messages() {
         (0, 0),
         "cold reads never load transcript rows"
     );
+}
+
+#[tokio::test]
+#[ignore = "manual read-cost measurement, not a timing assertion"]
+async fn measure_summarizer_read_with_large_saved_state() {
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let key = SessionRef::new("measure", "fixture", "status");
+    let request = json!({"session":key,"section":"summarizer"});
+    store.save(&key, &saved_checkpoint()).unwrap();
+    for padding in [1_000_000, 8_000_000] {
+        conn.execute(
+            "UPDATE sessions SET state=json_set(state,'$.fixture_padding',?1)",
+            ["x".repeat(padding)],
+        )
+        .unwrap();
+        let bytes: i64 = conn
+            .query_row("SELECT length(state) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        for _ in 0..30 {
+            let app = AppRead::new(Some(path.clone()), None);
+            // Exclude the Replica thread's startup from the first request.
+            assert_eq!(cache_stats(&app).await, (0, 0));
+            let at = Instant::now();
+            let answer = app
+                .read("session_data.read", request.clone())
+                .await
+                .unwrap();
+            cold.push(at.elapsed().as_secs_f64() * 1_000_000.0);
+            assert_eq!(answer["row"]["summarizer"]["unsummarized_messages"], 1000);
+            for _ in 0..20 {
+                let at = Instant::now();
+                let answer = app
+                    .read("session_data.read", request.clone())
+                    .await
+                    .unwrap();
+                warm.push(at.elapsed().as_secs_f64() * 1_000_000.0);
+                assert_eq!(answer["row"]["summarizer"]["unsummarized_messages"], 1000);
+            }
+            assert_eq!(cache_stats(&app).await, (0, 0));
+        }
+        for (case, mut samples) in [("cold", cold), ("warm", warm)] {
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "{bytes} bytes {case}: {} reads median {:.1} µs, p95 {:.1} µs",
+                samples.len(),
+                samples[samples.len() / 2],
+                samples[samples.len() * 95 / 100]
+            );
+        }
+    }
 }

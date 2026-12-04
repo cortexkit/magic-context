@@ -370,7 +370,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         client: C,
         config: impl Into<Config>,
         db: Option<ContextDb>,
-        store: Option<Store>,
+        mut store: Option<Store>,
         journal: Arc<crate::agent_data::Journal>,
         agent_data: bool,
     ) -> Self {
@@ -433,6 +433,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         // declarations from the module.
         if let Some(db) = &db {
             db.notify(app_read.notifier());
+        }
+        if let Some(store) = &mut store {
+            store.notify_saves(app_read.clone());
         }
         app_read.attach(crate::app_read::sessions::Attachment {
             config: config.clone(),

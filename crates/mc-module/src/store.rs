@@ -193,6 +193,7 @@ pub struct Store {
     /// often writes identical state. Keep one successful value, not an unbounded
     /// per-session cache, so the second call need not encode or write it again.
     last_saved: Mutex<Option<(SessionRef, Durable)>>,
+    app_read: Option<crate::app_read::AppRead>,
     text_cache: Mutex<crate::store_text::Cache>,
     #[cfg(test)]
     legacy_v3: bool,
@@ -694,6 +695,7 @@ impl Store {
     fn from_connection(path: &Path, connection: Connection, lease: std::fs::File) -> Self {
         Self {
             last_saved: Mutex::new(None),
+            app_read: None,
             text_cache: Mutex::new(Default::default()),
             #[cfg(test)]
             legacy_v3: false,
@@ -712,6 +714,10 @@ impl Store {
             _lease: lease,
             path: path.to_owned(),
         }
+    }
+
+    pub(crate) fn notify_saves(&mut self, app_read: crate::app_read::AppRead) {
+        self.app_read = Some(app_read);
     }
 
     /// Detect occupied destination keys without decoding state. Malformed
@@ -1005,6 +1011,9 @@ impl Store {
         if result.is_ok() {
             *saved = Some((key.clone(), state.clone()));
             *cached = next_cache;
+            if let Some(app) = &self.app_read {
+                app.summarizer_saved(key);
+            }
         }
         result.map(|_| true)
     }

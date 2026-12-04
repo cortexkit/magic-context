@@ -5,6 +5,7 @@ use rusqlite::OptionalExtension;
 use std::time::Duration;
 
 const RETENTION_MS: i64 = 10 * 60 * 1000;
+const COLD_LIMIT: usize = 512;
 
 /// A compact checkpoint, independent of the app's transcript projection.
 /// An in-flight attempt and account waits still belong to the live worker.
@@ -35,6 +36,7 @@ pub(crate) struct Wrapup {
 pub(crate) enum Ending {
     Finished { through_message_id: String },
     HistoryChanged,
+    SummarizerOff,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -97,6 +99,10 @@ impl Wrapup {
                     row["ended"] = json!("stopped");
                     row["reason"] = json!("history_changed");
                 }
+                Ending::SummarizerOff => {
+                    row["ended"] = json!("stopped");
+                    row["reason"] = json!("summarizer_off");
+                }
             }
         }
         row
@@ -106,6 +112,7 @@ impl Wrapup {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Projection {
     pub(crate) saved: Saved,
+    pub(crate) hide_counts: bool,
     pub(crate) running: bool,
     pub(crate) wait: Option<(Party, i64)>,
     pub(crate) retry: Option<Retry>,
@@ -120,13 +127,17 @@ impl Projection {
     }
 
     fn wait(&self, now: i64) -> Option<(Party, i64)> {
-        self.wait.filter(|(_, until)| {
-            !self.running && !self.retry.as_ref().is_some_and(Retry::stopped) && now < *until
+        self.wait.filter(|(party, until)| {
+            !self.running
+                && !self.retry.as_ref().is_some_and(Retry::stopped)
+                && (*party == Party::Person || now < *until)
         })
     }
 
     fn deadline(&self, now: i64) -> Option<i64> {
         self.wait(now)
+            // A retry floor does not tell us that a person has signed in.
+            .filter(|(party, _)| *party != Party::Person)
             .map(|(_, until)| until)
             .into_iter()
             .chain(self.wrapup(now).and_then(Wrapup::expires_ms))
@@ -154,7 +165,11 @@ impl Projection {
         } else {
             json!({"state":"idle"})
         };
-        if let Some(messages) = self.saved.unsummarized_messages {
+        if let Some(messages) = self
+            .saved
+            .unsummarized_messages
+            .filter(|_| !self.hide_counts)
+        {
             row["unsummarized_messages"] = json!(messages);
         }
         if let Some(wrapup) = self.wrapup(now) {
@@ -165,7 +180,7 @@ impl Projection {
 
     pub(crate) fn row(&self, now: i64) -> Value {
         let mut row = self.watch_row(now);
-        if let Some(tokens) = self.saved.unsummarized_tokens {
+        if let Some(tokens) = self.saved.unsummarized_tokens.filter(|_| !self.hide_counts) {
             row["unsummarized_tokens"] = json!(tokens);
         }
         json!({"summarizer":row})
@@ -178,17 +193,49 @@ struct Kept {
     active: bool,
 }
 
-/// A single deadline queue on the Replica thread, including waits/retention
-/// that expire after their worker is freed. Chats with neither a live worker
-/// nor a deadline are answered from SQLite.
+/// A single deadline queue on the Replica thread, including waits and
+/// retention that expire after their worker is freed. The cold cache keeps
+/// only the checkpoint, not the transcript or the worker's live state.
 #[derive(Default)]
 pub(super) struct Tracker {
     entries: HashMap<SessionRef, Kept>,
     deadlines: BTreeMap<i64, HashSet<SessionRef>>,
+    cold: ColdCache,
+}
+
+#[derive(Default)]
+struct ColdCache {
+    entries: HashMap<SessionRef, (u64, Projection)>,
+    order: BTreeMap<u64, SessionRef>,
+    seq: u64,
+}
+
+impl ColdCache {
+    fn remove(&mut self, key: &SessionRef) -> Option<Projection> {
+        let (seq, projection) = self.entries.remove(key)?;
+        self.order.remove(&seq);
+        Some(projection)
+    }
+
+    fn insert(&mut self, key: SessionRef, projection: Projection) {
+        self.remove(&key);
+        self.seq += 1;
+        self.order.insert(self.seq, key.clone());
+        self.entries.insert(key, (self.seq, projection));
+        if self.entries.len() > COLD_LIMIT {
+            let (_, oldest) = self.order.pop_first().expect("over capacity");
+            self.entries.remove(&oldest);
+        }
+    }
 }
 
 impl Tracker {
     pub(super) fn remove(&mut self, key: &SessionRef) {
+        self.cold.remove(key);
+        self.remove_tracked(key);
+    }
+
+    fn remove_tracked(&mut self, key: &SessionRef) {
         if let Some(deadline) = self.entries.remove(key).and_then(|kept| kept.deadline) {
             if let Some(keys) = self.deadlines.get_mut(&deadline) {
                 keys.remove(key);
@@ -199,8 +246,15 @@ impl Tracker {
         }
     }
 
+    pub(super) fn invalidate_saved(&mut self, key: &SessionRef) {
+        self.cold.remove(key);
+        if self.entries.get(key).is_some_and(|kept| !kept.active) {
+            self.remove_tracked(key);
+        }
+    }
+
     fn install(&mut self, key: SessionRef, projection: Projection, active: bool, now: i64) {
-        self.remove(&key);
+        self.remove_tracked(&key);
         let deadline = projection.deadline(now);
         if let Some(deadline) = deadline {
             self.deadlines
@@ -220,14 +274,22 @@ impl Tracker {
         }
     }
 
-    pub(super) fn release(&mut self, key: &SessionRef) {
-        if let Some(kept) = self.entries.get_mut(key) {
-            if kept.deadline.is_some() {
-                kept.active = false;
-            } else {
-                self.entries.remove(key);
+    pub(super) fn release(&mut self, key: &SessionRef, now: i64) -> bool {
+        if let Some(kept) = self.entries.get(key) {
+            let mut projection = kept.projection.clone();
+            projection.running = false;
+            projection.hide_counts = false;
+            if projection
+                .wait
+                .is_some_and(|(party, _)| party == Party::Person)
+            {
+                projection.wait = projection.retry.as_ref().and_then(Retry::waiting);
             }
+            let changed = projection.watch_row(now) != kept.projection.watch_row(now);
+            self.install(key.clone(), projection, false, now);
+            return changed;
         }
+        false
     }
 
     pub(super) fn sleep(&self, now: i64) -> Duration {
@@ -287,7 +349,7 @@ fn load(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Projection> {
             saved: state.saved.unwrap_or_default(),
             wait: state.retry.as_ref().and_then(Retry::waiting),
             retry: state.retry,
-            running: false,
+            ..Default::default()
         })
     })
 }
@@ -311,7 +373,16 @@ impl Replica {
     pub(super) fn seed_summarizer(&mut self, key: &SessionRef, active: bool) {
         if let Some(kept) = self.summarizers.entries.get_mut(key) {
             kept.active |= active;
-        } else if let Ok(projection) = self.cold_summarizer(key) {
+            if active {
+                self.summarizers.cold.remove(key);
+            }
+            return;
+        }
+        if !active && self.summarizers.cold.entries.contains_key(key) {
+            return;
+        }
+        let cached = self.summarizers.cold.remove(key);
+        if let Ok(projection) = cached.map_or_else(|| self.cold_summarizer(key), Ok) {
             self.summarizers
                 .install(key.clone(), projection, active, status_now());
         }
@@ -319,11 +390,17 @@ impl Replica {
 
     pub(super) fn update_summarizer(&mut self, key: &SessionRef, projection: Projection) -> bool {
         let now = status_now();
-        let old = self.summarizers.entries.get_mut(key).map(|kept| {
-            kept.active = true;
-            &kept.projection
-        });
-        if old == Some(&projection) {
+        let cold = self.summarizers.cold.remove(key);
+        let old = self
+            .summarizers
+            .entries
+            .get_mut(key)
+            .map(|kept| {
+                kept.active = true;
+                &kept.projection
+            })
+            .or(cold.as_ref());
+        if cold.is_none() && old == Some(&projection) {
             return false;
         }
         let changed =
@@ -339,12 +416,23 @@ impl Replica {
         now: i64,
     ) -> Result<Value, Refusal> {
         let row = if let Some(kept) = self.summarizers.entries.get(key) {
-            kept.projection.row(now)
+            let row = kept.projection.row(now);
+            if let Some(cached) = self.summarizers.cold.remove(key) {
+                self.summarizers.cold.insert(key.clone(), cached);
+            }
+            row
         } else {
-            let projection = self.cold_summarizer(key)?;
+            let projection = self
+                .summarizers
+                .cold
+                .remove(key)
+                .map_or_else(|| self.cold_summarizer(key), Ok)?;
             let row = projection.row(now);
-            self.summarizers
-                .install(key.clone(), projection, false, now);
+            if projection.deadline(now).is_some() {
+                self.summarizers
+                    .install(key.clone(), projection.clone(), false, now);
+            }
+            self.summarizers.cold.insert(key.clone(), projection);
             row
         };
         let mut result = conditional(params, &row)?;

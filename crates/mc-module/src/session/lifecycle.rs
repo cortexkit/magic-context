@@ -580,6 +580,9 @@ impl Session {
         let late = std::mem::take(&mut self.late_statements);
         self.set_up(client, settings, route, request, features)
             .await;
+        if !self.summaries_unread {
+            self.restore_wrapup_progress(crate::summary::account_wait::now_ms());
+        }
         let read = self.runner_reads.since(before);
         tracing::info!(
             session = %self.key.session,

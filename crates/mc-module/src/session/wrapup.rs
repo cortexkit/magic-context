@@ -319,6 +319,7 @@ impl Session {
     fn end_wrapup(&mut self, ending: Ending, now: i64) {
         self.wrapup_target = None;
         self.wrapup_retry = None;
+        self.wrapup_attempt = false;
         if let Some(wrapup) = self
             .summarizer_status
             .as_mut()
@@ -332,16 +333,18 @@ impl Session {
     }
 
     pub(super) fn advance_wrapup(&mut self, published: bool, now: i64) {
+        // Consume attribution only after storage succeeds, including when a
+        // child was reattached rather than started by this process.
+        let for_current_wrapup = published && std::mem::take(&mut self.wrapup_attempt);
         let Some(target) = &self.wrapup_target else {
             return;
         };
+        if for_current_wrapup {
+            // A timer can publish without a new message to advance the drain
+            // clock. The successful wrap-up no longer needs that hold.
+            self.drain.clear_live_failure(self.clock());
+        }
         if published {
-            if self.wrapup_attempt {
-                // A timer can publish without a new message to advance the
-                // drain clock. The successful wrap-up no longer needs that hold.
-                let clock = self.clock();
-                self.drain.clear_live_failure(clock);
-            }
             if let Some(retry) = &mut self.wrapup_retry {
                 retry.published();
             }
@@ -355,7 +358,7 @@ impl Session {
             wrapup.done_messages = wrapup
                 .done_messages
                 .max(from.saturating_sub(wrapup.from).min(wrapup.total_messages));
-            if published && self.wrapup_attempt {
+            if for_current_wrapup {
                 wrapup.runs_done = wrapup.runs_done.saturating_add(1);
             }
         }
@@ -378,6 +381,19 @@ impl Session {
         saved.legacy_pause = None;
     }
 
+    pub(super) fn restore_wrapup_progress(&mut self, now: i64) {
+        let Some(target) = &self.wrapup_target else {
+            return;
+        };
+        let from = self.summarized_through().map_or(1, |n| n + 1);
+        // An older writer saved the endpoint but not the original start.
+        // Only the work still uncovered when Setup sees it can count here.
+        self.summarizer_status
+            .get_or_insert_default()
+            .wrapup
+            .get_or_insert_with(|| Wrapup::new(now, from, target.until.saturating_sub(from)));
+    }
+
     pub(crate) fn settle_wrapup_status(&mut self) {
         if self
             .summarizer_status
@@ -388,6 +404,10 @@ impl Session {
             return;
         }
         let now = crate::summary::account_wait::now_ms();
+        if self.wrapup_target.is_some() && !self.features.summarizer {
+            self.end_wrapup(Ending::SummarizerOff, now);
+            return;
+        }
         self.advance_wrapup(false, now);
         if self.index_ready
             && self.wrapup_target.as_ref().is_some_and(|target| {
@@ -397,7 +417,6 @@ impl Session {
             })
         {
             self.end_wrapup(Ending::HistoryChanged, now);
-            self.wrapup_attempt = false;
         }
     }
 
@@ -411,10 +430,17 @@ impl Session {
     pub(crate) fn summarizer_projection(&self) -> Projection {
         Projection {
             saved: self.summarizer_status.clone().unwrap_or_default(),
+            // A failed refresh doesn't erase the last successful checkpoint,
+            // but its counts no longer describe the live transcript.
+            hide_counts: !self.index_ready,
             running: self.summarizing || self.has_pending_publication(),
             wait: self
                 .account_wait
                 .as_ref()
+                .filter(|wait| {
+                    !wait.retried
+                        || wait.refusal.party() != crate::summary::account_wait::Party::Person
+                })
                 .map(|wait| (wait.refusal.party(), wait.refusal.until_ms))
                 .or_else(|| {
                     self.wrapup_retry

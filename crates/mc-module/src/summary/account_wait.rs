@@ -588,6 +588,9 @@ pub fn until(now_ms: i64, retry_after_secs: Option<f64>, resets_at_ms: Option<u6
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub refusal: AccountWait,
+    /// An admitted run supersedes the sign-in indication. The scheduler may
+    /// still need the old refusal to bound further emergency attempts.
+    pub(crate) retried: bool,
     /// A run skipped because of this wait has been logged.
     pub skip_logged: bool,
     /// The newest message when a run last started inside this wait at
@@ -600,6 +603,7 @@ impl Waiting {
     pub fn new(refusal: AccountWait, emergency_at: Option<String>) -> Self {
         Self {
             refusal,
+            retried: false,
             skip_logged: false,
             emergency_at,
         }
