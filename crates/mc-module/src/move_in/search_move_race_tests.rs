@@ -186,6 +186,94 @@ fn local_move_serializes_append_reconcile_and_newest_replacement() {
     }
 }
 
+struct OpenIndexTransaction {
+    release: std::sync::mpsc::Sender<()>,
+    committed: std::sync::mpsc::Receiver<bool>,
+}
+
+thread_local! {
+    static OPEN_INDEX_TRANSACTION: RefCell<Option<OpenIndexTransaction>> = const { RefCell::new(None) };
+}
+
+fn wait_for_index_commit(_: i32) -> bool {
+    OPEN_INDEX_TRANSACTION
+        .with_borrow_mut(Option::take)
+        .is_some_and(|open| {
+            // SQLite only retries the mover's BEGIN after the indexer has committed.
+            open.release.send(()).is_ok() && open.committed.recv() == Ok(true)
+        })
+}
+
+#[test]
+fn local_move_activation_waits_for_an_open_index_append() {
+    use std::{rc::Rc, sync::mpsc::channel};
+
+    let (fixture, req) = begin_indexed_move();
+    let path = fixture.path("context.db");
+    let db = ContextDb::open_for_move(&path).unwrap();
+    db.with_connection(|conn| conn.busy_handler(Some(wait_for_index_commit)))
+        .unwrap();
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    let writer = Rc::new(RefCell::new(None));
+    let writer_slot = Rc::clone(&writer);
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let (opened, begin_ready) = channel();
+            let (release, can_commit) = channel();
+            let (committed, wait_commit) = channel();
+            *writer_slot.borrow_mut() = Some(std::thread::spawn(move || {
+                let mut conn = Connection::open(path).unwrap();
+                conn.commit_hook(Some(move || {
+                    opened.send(()).is_err() || can_commit.recv().is_err()
+                }))
+                .unwrap();
+                let result = crate::search::messages::index(
+                    &mut conn,
+                    "opencode2",
+                    SOURCE,
+                    &[message(
+                        7,
+                        "open-at-activation",
+                        "late text held in an open transaction",
+                    )],
+                );
+                let _ = committed.send(result.is_ok());
+                result
+            }));
+            begin_ready
+                .recv()
+                .expect("index writer reached its commit hook");
+            OPEN_INDEX_TRANSACTION.with_borrow_mut(|open| {
+                assert!(open
+                    .replace(OpenIndexTransaction {
+                        release,
+                        committed: wait_commit
+                    })
+                    .is_none());
+            });
+        }));
+    });
+    let result = move_in(db, &store, &crate::pass::Settings::default().into(), &req);
+    let sqlite_waited = OPEN_INDEX_TRANSACTION.with_borrow_mut(|open| open.take().is_none());
+    let indexed = writer
+        .borrow_mut()
+        .take()
+        .expect("the mover reached activation")
+        .join()
+        .unwrap();
+    assert!(
+        sqlite_waited,
+        "activation did not encounter the already-open index write"
+    );
+    indexed.unwrap();
+    let moved = result.unwrap();
+    assert!(
+        moved.source_advanced,
+        "the committed late row was not seen at finalization"
+    );
+    assert!(old_index(&fixture.context()).iter().all(Vec::is_empty));
+}
+
 #[test]
 fn parked_local_move_blocks_late_search_rows() {
     let (fixture, req) = begin_indexed_move();
