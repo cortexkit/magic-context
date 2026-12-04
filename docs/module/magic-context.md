@@ -486,7 +486,7 @@ Default: not set. Set by: you.
 
 ### `/dreamer`
 
-**Background maintenance.** The dreamer's scheduled background tasks. Tasks that can pick up from saved progress go on a few minutes after a restart, with the tokens counted before the restart still charged to the same budget. The dreamer sends the model work that was in flight again instead of waiting for the old answer.
+**Background maintenance.** The dreamer's scheduled background tasks. Tasks that can pick up from saved progress usually go on a few minutes after a restart, with the tokens counted before the restart still charged to the same budget. The dreamer sends the model work that was in flight again instead of waiting for the old answer.
 
 ### `/dreamer/enabled`
 
