@@ -105,6 +105,8 @@ export interface PiPreparedStructure {
 	messages: readonly MessageStructure[];
 	chatMessages?: readonly MessageStructure[];
 	responsesMessages?: readonly MessageStructure[];
+	/** An unknown phase makes the prepared Responses side unreadable, not exempt from comparison. */
+	responsesPhaseUnreadable?: true;
 	responsesAlternatives?: readonly (readonly MessageStructure[])[];
 	api?: string;
 	googleFunctionIds?: boolean;
@@ -1069,6 +1071,7 @@ function buildPiPreparedStructure(
 	const fallbackMessages: MessageStructure[] = [];
 	const coldMessages: MessageStructure[] = [];
 	let unsignedAlternatives = false;
+	let responsesPhaseUnreadable = false;
 	type TextPlan = {
 		pairs: readonly string[];
 		alternatives?: PiResponsesTextChoices;
@@ -1127,7 +1130,8 @@ function buildPiPreparedStructure(
 				alternatives,
 			);
 			if (!texts) {
-				responsesMessages = undefined;
+				responsesPhaseUnreadable = alternatives.unreadablePhase === true;
+				if (!responsesPhaseUnreadable) responsesMessages = undefined;
 				break;
 			}
 			// OpenAI Responses encodes assistant text and calls as separate input
@@ -1246,6 +1250,7 @@ function buildPiPreparedStructure(
 				: {}),
 		...(chatMessages ? { chatMessages } : {}),
 		...(responsesMessages ? { responsesMessages } : {}),
+		...(responsesPhaseUnreadable ? { responsesPhaseUnreadable: true } : {}),
 		// OMP 17.1.7 openai-shared.ts:1691-1719 chooses replay per request.
 		// 18.12.x :2267-2271 additionally replays cold-safe turns (:2098-2107).
 		// Each alternative is a complete fallback or cold message list for the
@@ -2273,6 +2278,8 @@ function preparedStructureMismatch(
 			body.input === undefined &&
 			body.inferenceConfig === undefined;
 		stage = "prepared rows";
+		if (responses && prepared?.responsesPhaseUnreadable)
+			return structureDetail(0, undefined, rows, "count");
 		expectedRows =
 			responses && prepared?.responsesMessages
 				? prepared.responsesMessages

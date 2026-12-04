@@ -666,6 +666,8 @@ test("Responses accepts a native partial_answer pair with its exact phase", () =
 test("Responses refuses a different phase on the native partial_answer pair", () => {
 	const { phase: _phase, ...phaseLess } = partialNative;
 	const receipt = partialReceipt().structure;
+	// An older host may omit the phase only on the exact prepared typed text,
+	// not on the unlabelled text carried by the native replay.
 	expect(piPreparedStructureMismatch(wire(phaseLess), receipt)).toContain(
 		"comparison=assistant text",
 	);
@@ -710,6 +712,43 @@ test("an unrecognized fourth Responses phase is still unreadable", () => {
 			partialReceipt().structure,
 		),
 	).toContain("actualRows=unreadable");
+});
+
+test("an unknown prepared signature phase does not become an absent phase", () => {
+	const native = item(["visible"], "new_phase");
+	const receipt = prepared(
+		signedTurn({ item: native, preparedText: "§2§ visible" }),
+	).structure;
+	const { phase: _phase, ...phaseLess } = native;
+	expect(receipt?.structuralSkipReason).toBeUndefined();
+	expect(receipt?.responsesMessages).toBeDefined();
+	expect(piPreparedStructureMismatch(wire(phaseLess), receipt)).toContain(
+		"expectedRows=unreadable actualRows=3",
+	);
+});
+
+test("an unknown typed signature stays unreadable without native history", () => {
+	const receipt = prepared({
+		...base,
+		content: [block("visible", "msg_1", "new_phase")],
+	}).structure;
+	const { phase: _phase, ...phaseLess } = item(["visible"]);
+	expect(piPreparedStructureMismatch(wire(phaseLess), receipt)).toContain(
+		"expectedRows=unreadable actualRows=3",
+	);
+});
+
+test("an unknown stored native phase cannot be hidden by a phase-less typed signature", () => {
+	const native = item(["visible"], "new_phase");
+	const turn = signedTurn({ item: native, preparedText: "§2§ visible" });
+	turn.content[0].textSignature = JSON.stringify({ v: 1, id: native.id });
+	const receipt = prepared(turn).structure;
+	const { phase: _phase, ...phaseLess } = item(["§2§ visible"]);
+	expect(receipt?.structuralSkipReason).toBeUndefined();
+	expect(receipt?.responsesMessages).toBeDefined();
+	expect(piPreparedStructureMismatch(wire(phaseLess), receipt)).toContain(
+		"expectedRows=unreadable actualRows=3",
+	);
 });
 
 test("a partial_answer native text rewrite preserves the phase and discards stale text", () => {

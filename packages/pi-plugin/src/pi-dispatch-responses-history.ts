@@ -10,6 +10,7 @@ import {
 	concatenateOutputText,
 	isPiResponsesTextPhase,
 	MAX_TEXT_UNITS,
+	type PiResponsesTextPhase,
 } from "./pi-responses-output-text";
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -25,8 +26,17 @@ function wellFormed(text: string): string {
 	);
 }
 
-function textIdentity(text: string, phase: unknown): string {
-	return JSON.stringify([text, isPiResponsesTextPhase(phase) ? phase : null]);
+function readablePhase(
+	phase: unknown,
+): phase is PiResponsesTextPhase | null | undefined {
+	return phase === undefined || phase === null || isPiResponsesTextPhase(phase);
+}
+
+function textIdentity(
+	text: string,
+	phase: PiResponsesTextPhase | null | undefined,
+): string {
+	return JSON.stringify([text, phase ?? null]);
 }
 
 function signaturePhase(block: Record<string, unknown>): unknown {
@@ -64,6 +74,14 @@ export interface PiResponsesTextAlternatives {
 	cold?: readonly string[];
 	primaryChoices?: PiResponsesTextChoices;
 	rebuiltChoices?: PiResponsesTextChoices;
+	unreadablePhase?: true;
+}
+
+function unreadablePhase(
+	alternatives: PiResponsesTextAlternatives | undefined,
+): undefined {
+	if (alternatives) alternatives.unreadablePhase = true;
+	return undefined;
 }
 
 /** Cold replay is safe only for plaintext reasoning with no surviving server state. */
@@ -160,6 +178,7 @@ export function piResponsesAssistantTexts(
 		if (units > MAX_TEXT_UNITS) return undefined;
 		const text = wellFormed(block.text);
 		const phase = sameModel ? signaturePhase(block) : undefined;
+		if (!readablePhase(phase)) return unreadablePhase(alternatives);
 		// Oh My Pi before 18.22.1 parses a v1 signature's id but omits the
 		// partial_answer phase when rebuilding the text. Native replay retains it.
 		// We do not know the host version here: accept both exact typed pairs
@@ -257,7 +276,10 @@ export function piResponsesAssistantTexts(
 		// comparison for the request; the native-drop check at dispatch still
 		// covers its dropped parts.
 		if (item?.type !== "message") return undefined;
-		if (item.role !== "assistant" || !Array.isArray(item.content)) return texts;
+		if (item.role !== "assistant") return texts;
+		const phase = item.phase;
+		if (!readablePhase(phase)) return unreadablePhase(alternatives);
+		if (!Array.isArray(item.content)) return texts;
 		if (item.content.length === 0) continue;
 		const text = concatenateOutputText(item.content);
 		const block = blocks[bound];
@@ -305,7 +327,7 @@ export function piResponsesAssistantTexts(
 		output = true;
 		// Phase belongs to the item, not its parts, and still distinguishes entries
 		// with the same visible text.
-		const native = textIdentity(wellFormed(text), item.phase);
+		const native = textIdentity(wellFormed(text), phase);
 		if (
 			alternatives &&
 			allowUnsigned &&
@@ -364,8 +386,7 @@ export function piResponsesWireTexts(
 	value: unknown,
 	phase?: unknown,
 ): readonly string[] | undefined {
-	if (phase !== undefined && phase !== null && !isPiResponsesTextPhase(phase))
-		return undefined;
+	if (!readablePhase(phase)) return undefined;
 	if (typeof value === "string") return [textIdentity(value, phase)];
 	if (!Array.isArray(value)) return undefined;
 	if (value.length === 0) return [];
