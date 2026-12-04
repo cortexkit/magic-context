@@ -418,19 +418,29 @@ export function piNativeDropExpectations(
 }
 
 /** Every assistant output text in a Responses request body, or undefined without input items. */
-function wireAssistantTexts(payload: unknown): Set<string> | undefined {
+function wireAssistantTexts(
+	payload: unknown,
+): { parts: Set<string>; joined: Set<string> } | undefined {
 	const input = isRecord(payload) ? payload.input : undefined;
 	if (!Array.isArray(input)) return undefined;
-	const texts = new Set<string>();
+	const parts = new Set<string>();
+	const joined = new Set<string>();
 	for (const item of input) {
 		if (!isRecord(item) || item.role !== "assistant") continue;
-		if (typeof item.content === "string") texts.add(item.content);
-		else if (Array.isArray(item.content))
+		if (typeof item.content === "string") parts.add(item.content);
+		else if (Array.isArray(item.content)) {
+			const outputs = item.content.filter(
+				(part) => isRecord(part) && part.type === "output_text",
+			);
+			const text =
+				outputs.length > 1 ? concatenateOutputText(outputs) : undefined;
+			if (text !== undefined) joined.add(text);
 			for (const part of item.content)
 				if (isRecord(part) && typeof part.text === "string")
-					texts.add(part.text);
+					parts.add(part.text);
+		}
 	}
-	return texts;
+	return { parts, joined };
 }
 
 /**
@@ -450,8 +460,11 @@ export function piNativeDropWireMismatch(
 	const texts = wireAssistantTexts(payload);
 	for (const expected of expectations)
 		if (
-			!texts?.has(expected.placeholder) ||
-			(expected.stale !== undefined && texts.has(expected.stale))
+			!texts?.parts.has(expected.placeholder) ||
+			// Check joined text for stale native replay without accepting a split
+			// placeholder: the drop rewrite still emits one exact part.
+			(expected.stale !== undefined &&
+				(texts.parts.has(expected.stale) || texts.joined.has(expected.stale)))
 		)
 			return `message=${expected.message} comparison=native_drop`;
 	return undefined;

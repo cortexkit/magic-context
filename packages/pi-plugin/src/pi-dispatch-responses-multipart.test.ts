@@ -252,6 +252,56 @@ test("a prepared native item with no parts does not consume the next signed bloc
 	).toBeUndefined();
 });
 
+for (const staleParts of [["firstsecond"], ["first", "second"]]) {
+	test(`native-drop check rejects stale text in ${staleParts.length} part(s) even if an unmodeled request quotes the placeholder`, () => {
+		const native = item(staleParts);
+		const placeholder = "[dropped §2§]";
+		const search = { type: "web_search_call", id: "ws_1", status: "completed" };
+		const dropped = signedTurn({ item: native, preparedText: placeholder });
+		const quoted = item([placeholder], "commentary", "msg_copy");
+		const receipt = preparePiDispatch(
+			[
+				preparedUser("first"),
+				{
+					...dropped,
+					providerPayload: {
+						...dropped.providerPayload,
+						items: [search, native],
+					},
+				},
+				preparedUser("second"),
+				signedTurn({ item: quoted, preparedText: `I saw ${placeholder}` }),
+				preparedUser("third"),
+			],
+			model,
+			true,
+		);
+		const body = {
+			input: [
+				wireUser("first"),
+				search,
+				native,
+				wireUser("second"),
+				quoted,
+				wireUser("third"),
+			],
+		};
+		expect(receipt.structure?.structuralSkipReason).toBeDefined();
+		expect(piNativeDropWireMismatch(body, receipt.nativeDrops)).toBe(
+			"message=1 comparison=native_drop",
+		);
+	});
+}
+
+test("the native-drop check still requires the placeholder in a single part", () => {
+	const native = item(["[dropped ", "§2§]"]);
+	expect(
+		piNativeDropWireMismatch(wire(native), [
+			{ message: 1, placeholder: "[dropped §2§]" },
+		]),
+	).toBe("message=1 comparison=native_drop");
+});
+
 const privateText = "private😀firstsecond";
 const changedText = "private😀firstseconD";
 function diagnose(...items: Item[]): string[] {
