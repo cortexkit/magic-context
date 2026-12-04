@@ -39,7 +39,7 @@ Paths are under `crates/mc-module/src/`.
 | `signed_floor.rs`, `move_floor.rs` | Two entries a view must respect. The signed floor: some models sign their reasoning against the bytes before it, so the runner strips that reasoning up to a recorded entry whenever the request's tool list changes, and ck-mc must not count or edit what is already gone. The move floor: the entry a moved session's first view cut through. |
 | `move_in.rs`, `move_renumber.rs`, `rekey.rs` | Offline tools: move a session from a standalone host or another runner, and rename a runner in the store. |
 | `agent_data/` | The `agent-data/v1` participant: moving a runner session's data to another machine (below). |
-| `harness_switch.rs`, `harness_switch/` | The `mc-harness-switch/v1` service, admitted only to Prefrontal: `move.check` and `move.run` run the `move_in` mover on its own task and connections, for a move list read page by page from the runner that sealed it, while both chat names are held in the agent-data gate. A finished move's answer is the mover's receipt in `sessions.db`; which switch asked is remembered only in the running process. |
+| `harness_switch.rs`, `harness_switch/` | The `mc-harness-switch/v1` service, admitted only to Prefrontal: `move.check` and `move.run` run the `move_in` mover on its own task and connections, for a move list read page by page from the runner that sealed it, while both chat names are held in the agent-data gate. Before the mover starts, the chats' workers finish their jobs and are discarded, and the serving store refuses their saves while the move holds them. A finished move's answer is the mover's receipt in `sessions.db`. A `mc_harness_switch:<harness>:<session>` row in `schema_migrations_meta` ties a started move to its list's SHA-256. Which switch asked is remembered only in the running process. |
 | `calibration.rs`, `count.rs`, `tokens.rs`, `prompt_notes.rs` | Token estimates and window geometry, including the notes a runner sends outside the transcript. |
 
 `crates/mc-tokenizer` is the token estimator. `crates/mc-mock-runner` is a runner used only by tests. `crates_old/` holds the 0.49.x module (the retired Rust transform mode and its store); nothing builds it into a release.
@@ -104,6 +104,8 @@ The mover stages an executable plan without changing the chat, then rechecks the
 ### What the operator does on each outcome
 
 Both chats stay held from before `move-in` until the last step of this table: the operator's tooling stops new turns and sends for the old chat and does not start the new one, so that nothing writes to either while the move runs. The table is for a move to a new harness/session key.
+
+Do not run `ck-mc move-in` for a chat that the app is moving to another harness (the `mc-harness-switch/v1` service). The command cannot see that service's hold on the chat. Between the two, the mover's guarded staging write decides which goes first. The service will not finish or answer for a move the command started: it answers `chat_held` (cause `started_outside_service`) for an unfinished one and `session_already_moved` for a finished one.
 
 | Outcome of `ck-mc move-in` | What it means | What to do |
 | --- | --- | --- |
