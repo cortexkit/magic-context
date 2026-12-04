@@ -906,6 +906,7 @@ const TEMPLATE_DATA = [
 "rust compaction-marker drain: retryable failure after module row \x01; pending target retained \x01",
 "transform: clearing detected limit \x01 and overflow recovery recorded for \x01; outgoing model is \x01\x021m",
 "ck-mc: another ck-mc process holds the serving lock of these stores; waiting for it to end",
+"ck-mc: retire: overwrote prepared move batches with no progress record for the closed chat",
 "ck-mc: retire: reading the chats being deleted failed; they are finished at the next check",
 "ck-mc: session: saved state is ahead of context.db's summaries; rebuilding from context.db",
 "ck-mc: session: views publish again: the cut reaches past the history without part numbers",
