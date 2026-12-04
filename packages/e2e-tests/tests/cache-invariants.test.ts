@@ -319,9 +319,13 @@ async function waitForLeaseFree(sessionId: string, label: string): Promise<void>
     );
 }
 
+function findScenarioBusts(requests: Parameters<typeof findBusts>[0]) {
+    return findBusts(requests, { ompAnthropic: h.host === "omp" });
+}
+
 function assertNoBusts(label: string): void {
     const requests = mainAgentRequests(h.mock.requests());
-    const busts = findBusts(requests);
+    const busts = findScenarioBusts(requests);
     if (busts.length > 0) {
         // Surface the exact wire divergence so a CI failure is actionable.
         console.error(`[cache-invariant:${label}] ${busts.length} bust(s):\n${formatBustReport(busts)}`);
@@ -397,7 +401,7 @@ forEachHost(import.meta.url, null, (host) => {
                 //#then — analyze only the post-execute defer window
                 const deferRequests = mainAgentRequests(h.mock.requests().slice(firstDeferIndex));
                 expect(deferRequests.length).toBeGreaterThanOrEqual(4);
-                const busts = findBusts(deferRequests);
+                const busts = findScenarioBusts(deferRequests);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:A2-post-execute-defer] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -583,7 +587,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                     // Whole-wire no-bust is asserted only over the trailing defer
                     // pair. The surface request may legitimately bust once.
                     const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                    const busts = findBusts(replayPair);
+                    const busts = findScenarioBusts(replayPair);
                     if (busts.length > 0) {
                         console.error(
                             `[cache-invariant:B9-soft-publish] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -673,7 +677,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 setDefer("B10 replay 2");
                 await h.sendPrompt(sessionId, "B10 turn 7: defer replay again.");
                 const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                const busts = findBusts(replayPair);
+                const busts = findScenarioBusts(replayPair);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:B10-additive-memory] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -777,7 +781,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 setDefer("B11 replay 2");
                 await h.sendPrompt(sessionId, "B11 turn 7: defer replay again.");
                 const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                const busts = findBusts(replayPair);
+                const busts = findScenarioBusts(replayPair);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:B11-supersede-delta] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -878,7 +882,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 const after = mainAgentRequests(h.mock.requests()).slice(refoldIdx);
                 expect(new Set(after.map((r) => extractM0(r.body))).size).toBe(1);
                 const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                const busts = findBusts(replayPair);
+                const busts = findScenarioBusts(replayPair);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:B12-hard-refold] ${busts.length} bust(s):\n${formatBustReport(busts)}`,

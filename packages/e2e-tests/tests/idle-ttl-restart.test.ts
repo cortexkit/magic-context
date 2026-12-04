@@ -34,6 +34,10 @@ import { PLUGIN_ENTRY } from "../src/opencode-runner/spawn";
 import { TestHarness } from "../src/harness";
 import { PiTestHarness } from "../src/pi-harness";
 import { OpenCode } from "@opencode/client";
+import {
+	normalizeOmpAnthropicSystem,
+	normalizeOmpAnthropicUserText,
+} from "../src/cache-analysis";
 
 const IDLE = 16.5 * 60 * 60 * 1000;
 const RUST_MODE = process.env.MC_E2E_MODE === "rust";
@@ -80,9 +84,13 @@ const serialize = (value: unknown) => JSON.stringify(durable(value));
 const hash = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
 
-function prefixComparison(first: CapturedRequest, second: CapturedRequest) {
-	const a = serialize(first.body.messages);
-	const b = serialize(
+function prefixComparison(first: CapturedRequest, second: CapturedRequest, ompAnthropic = false) {
+	const messages = (value: unknown) => JSON.stringify(ompAnthropic && Array.isArray(value)
+		? (durable(value) as unknown[]).map(normalizeOmpAnthropicUserText)
+		: durable(value));
+	const system = (value: unknown) => serialize(ompAnthropic ? normalizeOmpAnthropicSystem(value) : value);
+	const a = messages(first.body.messages);
+	const b = messages(
 		second.body.messages?.slice(0, first.body.messages?.length),
 	);
 	let commonChars = 0;
@@ -94,7 +102,7 @@ function prefixComparison(first: CapturedRequest, second: CapturedRequest) {
 	return {
 		identicalMessages: a === b,
 		identicalSystem:
-			serialize(first.body.system) === serialize(second.body.system),
+			system(first.body.system) === system(second.body.system),
 		identicalTools:
 			serialize(first.body.tools) === serialize(second.body.tools),
 		sharedMessageBytes: Buffer.byteLength(a.slice(0, commonChars)),
@@ -109,29 +117,12 @@ function prefixComparison(first: CapturedRequest, second: CapturedRequest) {
 function assertReplay(
 	first: CapturedRequest,
 	second: CapturedRequest,
-	ompBilling = false,
+	ompAnthropic = false,
 ) {
-	const comparison = prefixComparison(first, second);
+	const comparison = prefixComparison(first, second, ompAnthropic);
 	// This compares the whole previous request, not merely the synthetic head.
 	expect(comparison.identicalMessages).toBe(true);
-	if (ompBilling) {
-		// OMP adds a per-request Claude Code billing checksum outside MC. Keep
-		// that raw difference in the evidence, but compare every instruction.
-		const instructions = (value: unknown) =>
-			Array.isArray(value)
-				? value.filter(
-						(block) =>
-							!String((block as { text?: string }).text ?? "").startsWith(
-								"x-anthropic-billing-header:",
-							),
-					)
-				: value;
-		expect(serialize(instructions(second.body.system))).toBe(
-			serialize(instructions(first.body.system)),
-		);
-	} else {
-		expect(comparison.identicalSystem).toBe(true);
-	}
+	expect(comparison.identicalSystem).toBe(true);
 	expect(comparison.identicalTools).toBe(true);
 }
 
