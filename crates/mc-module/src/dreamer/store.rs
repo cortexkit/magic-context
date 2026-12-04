@@ -294,6 +294,22 @@ pub fn settle_slot(
     Ok(changed == 1)
 }
 
+/// A finished row and its next due time must become visible together. After
+/// an account wait, the next run needs both to carry forward the tokens used.
+pub fn finish_slot(
+    conn: &mut Connection,
+    due: &Due,
+    run: i64,
+    end: &RunEnd,
+    settled: &Settled,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    finish_run(&tx, run, end, now)?;
+    settle_slot(&tx, due, settled, None, now)?;
+    tx.commit()
+}
+
 /// Take `owner`'s lock for `holder` until `expires_at`. Free, lapsed, or
 /// already this holder's: taken. Held by another writer and unexpired:
 /// `false`, and nothing changes.
@@ -801,6 +817,23 @@ pub fn settle_once(
         ],
     )
     .map(drop)
+}
+
+/// A once-per-workspace run's record must agree with the outcome used to
+/// decide whether it will be tried again.
+pub fn finish_once(
+    conn: &mut Connection,
+    owner: &OwnerKey,
+    task: &str,
+    workspace: &str,
+    run: i64,
+    end: &RunEnd,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    finish_run(&tx, run, end, now)?;
+    settle_once(&tx, owner, task, workspace, Some(run), end, now)?;
+    tx.commit()
 }
 
 #[cfg(test)]

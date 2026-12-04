@@ -983,7 +983,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
         status.reason = reason;
         client.status = Some(status);
         let start = tokio::time::Instant::now();
-        engine
+        let end = engine
             .run_task(
                 &db,
                 &client,
@@ -1001,6 +1001,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
                 &[],
             )
             .await;
+        engine.finish_due(&db, &due, Some(run_id), &end);
         let (outcome, class, error): (String, String, String) = db
             .with_connection(|conn| {
                 conn.query_row(

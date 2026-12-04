@@ -490,6 +490,62 @@ fn restart_counts_interruptions_across_an_account_wait_but_does_not_count_the_wa
 }
 
 #[test]
+fn restart_wait_settlement_cannot_lose_the_spend_lineage() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    conn.execute(
+        "UPDATE dream_task_runs SET input_tokens = 20 WHERE id = ?1",
+        [first],
+    )
+    .unwrap();
+    recover(&mut conn, START, |_| true).unwrap();
+    let waiting_due = due(&conn, &owner, CLASSIFY);
+    let at = waiting_due.next_due_at;
+    let wait = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
+    let reset = at + 60_000;
+    let end = store::RunEnd {
+        outcome: "waiting".into(),
+        input_tokens: 5,
+        batches: vec![serde_json::json!({"wait_until": reset, "resumed_run": first})],
+        ..store::RunEnd::default()
+    };
+    let settlement = store::Settled::Waiting {
+        until: reset,
+        reason: "full".into(),
+    };
+    conn.execute_batch(
+        "CREATE TRIGGER reject_wait BEFORE UPDATE OF next_due_at ON dream_schedules
+          BEGIN SELECT RAISE(ABORT, 'wait settlement rejected'); END;",
+    )
+    .unwrap();
+    assert!(store::finish_slot(&mut conn, &waiting_due, wait, &end, &settlement, at).is_err());
+    let ended: Option<i64> = conn
+        .query_row(
+            "SELECT ended_at FROM dream_task_runs WHERE id = ?1",
+            [wait],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ended, None,
+        "there must not be a committed wait without its schedule"
+    );
+    conn.execute_batch("DROP TRIGGER reject_wait;").unwrap();
+    store::finish_slot(&mut conn, &waiting_due, wait, &end, &settlement, at).unwrap();
+    recover(&mut conn, at + 1, |_| true).unwrap();
+    let next = due(&conn, &owner, CLASSIFY);
+    assert_eq!(next.next_due_at, reset);
+    let run = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, reset);
+    assert_eq!(
+        store::resumed_budget(&conn, &next, run).unwrap().carry,
+        Some((wait, 25))
+    );
+}
+
+#[test]
 fn restart_checkpoints_only_the_current_writer_of_an_open_run() {
     let mut conn = ContextDb::fresh_in_memory();
     let owner = OwnerKey::project("pj-a");

@@ -1473,8 +1473,9 @@ impl Engine {
             });
         }
         let ended = now_ms();
-        if let Err(error) = db.with_connection(|conn| {
-            store::settle_once(conn, &owner, task, workspace, run, &end, ended)
+        if let Err(error) = db.with_connection(|conn| match run {
+            Some(run) => store::finish_once(conn, &owner, task, workspace, run, &end, ended),
+            None => store::settle_once(conn, &owner, task, workspace, None, &end, ended),
         }) {
             tracing::warn!(
                 %task,
@@ -1674,34 +1675,39 @@ impl Engine {
             close(leases).await;
             return;
         }
-        let end = match begin_run(db, &due, &kind, profile, Some(&self.holder)) {
+        let (run, end) = match begin_run(db, &due, &kind, profile, Some(&self.holder)) {
             Ok(run_id) => {
-                self.run_task(
-                    db,
-                    client,
-                    settings,
-                    &due,
-                    carrier,
-                    &kind,
-                    &declaration,
-                    root,
-                    profile,
-                    run_id,
-                    members.as_deref(),
-                    std::slice::from_ref(&due.owner),
-                    reader.as_deref(),
-                    &leases,
-                )
-                .await
+                let end = self
+                    .run_task(
+                        db,
+                        client,
+                        settings,
+                        &due,
+                        carrier,
+                        &kind,
+                        &declaration,
+                        root,
+                        profile,
+                        run_id,
+                        members.as_deref(),
+                        std::slice::from_ref(&due.owner),
+                        reader.as_deref(),
+                        &leases,
+                    )
+                    .await;
+                (Some(run_id), end)
             }
-            Err(error) => RunEnd {
-                outcome: "failed".into(),
-                error: Some(error),
-                ..RunEnd::default()
-            },
+            Err(error) => (
+                None,
+                RunEnd {
+                    outcome: "failed".into(),
+                    error: Some(error),
+                    ..RunEnd::default()
+                },
+            ),
         };
         close(leases).await;
-        self.finish_due(db, &due, &end);
+        self.finish_due(db, &due, run, &end);
     }
 
     /// The workspace and its projects a run of `kind` for `owner` is given
@@ -1781,9 +1787,8 @@ impl Engine {
         }
     }
 
-    /// Settle a finished run's schedule as its outcome says, then release
-    /// the owner's lock.
-    fn finish_due(&self, db: &ContextDb, due: &store::Due, end: &RunEnd) {
+    /// Record the run and its schedule together, then release the owner's lock.
+    fn finish_due(&self, db: &ContextDb, due: &store::Due, run: Option<i64>, end: &RunEnd) {
         if end.outcome != "waiting" || end.error.as_deref() != Some(ROUTING_NOT_READY) {
             self.clear_routing_refusals(due);
         }
@@ -1824,9 +1829,11 @@ impl Engine {
         // otherwise (skipped by a later round because its project lost its
         // pack meanwhile, or settled by another process) leaves that result
         // as it is.
-        if let Err(error) =
-            db.with_connection(|conn| store::settle_slot(conn, due, &settled, None, now_ms()))
-        {
+        let now = now_ms();
+        if let Err(error) = db.with_connection(|conn| match run {
+            Some(run) => store::finish_slot(conn, due, run, end, &settled, now),
+            None => store::settle_slot(conn, due, &settled, None, now).map(drop),
+        }) {
             tracing::warn!(
                 task = %due.task,
                 owner_id = %due.owner.owner_id,
@@ -2032,13 +2039,13 @@ impl Engine {
                     }
                     // The run is already recorded, so it ends as skipped,
                     // as one whose tools are missing does.
-                    Err(reason) => end_skipped(&db, run_id, &due, reason),
+                    Err(reason) => end_skipped(run_id, &due, reason),
                 },
                 // The run is already recorded, so it ends as skipped, which
                 // settles its schedule as a scheduled run's skip does.
-                Err(missing) => end_skipped(&db, run_id, &due, missing),
+                Err(missing) => end_skipped(run_id, &due, missing),
             };
-            engine.finish_due(&db, &due, &end);
+            engine.finish_due(&db, &due, Some(run_id), &end);
             engine
                 .running
                 .lock()
@@ -2048,7 +2055,7 @@ impl Engine {
         Ok((task, run_id))
     }
 
-    /// Run one task to its end and record the end in its run's row.
+    /// Run one task to its end; the caller records the outcome with its schedule.
     /// `carrier` is the project the run runs with ([`Self::carrier_refused`]),
     /// checked before planning, before each batch, and by the write gate at
     /// each write ([`Self::commit`]).
@@ -2082,15 +2089,6 @@ impl Engine {
             _ => {
                 end.outcome = "failed".into();
                 end.error = Some(format!("no task kind {kind}"));
-                if let Err(error) =
-                    db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
-                {
-                    tracing::warn!(
-                        %run_id,
-                        %error,
-                        "ck-mc: dreamer: recording the end of a run failed"
-                    );
-                }
                 return end;
             }
         };
@@ -2110,15 +2108,6 @@ impl Engine {
         if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
             end.outcome = "skipped".into();
             end.error = Some(reason);
-            if let Err(error) =
-                db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
-            {
-                tracing::warn!(
-                    %run_id,
-                    %error,
-                    "ck-mc: dreamer: recording the end of a run failed"
-                );
-            }
             return end;
         }
         let embedding = match (&owner, &self.embedding) {
@@ -2249,15 +2238,6 @@ impl Engine {
             tokens = %end.input_tokens + end.output_tokens,
             "ck-mc: dreamer: a task run ended"
         );
-        if let Err(error) =
-            db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
-        {
-            tracing::warn!(
-                %run_id,
-                %error,
-                "ck-mc: dreamer: recording the end of a run failed"
-            );
-        }
         end
     }
 
@@ -2767,7 +2747,7 @@ async fn close(leases: Vec<Lease>) {
 /// End run `run_id`, already recorded, as skipped for `reason`: a run the
 /// person started that can't run on this stack or whose role this computer
 /// doesn't hold. Its schedule settles as a scheduled run's skip does.
-fn end_skipped(db: &ContextDb, run_id: i64, due: &store::Due, reason: String) -> RunEnd {
+fn end_skipped(run_id: i64, due: &store::Due, reason: String) -> RunEnd {
     let end = RunEnd {
         outcome: "skipped".into(),
         error: Some(reason),
@@ -2780,9 +2760,6 @@ fn end_skipped(db: &ContextDb, run_id: i64, due: &store::Due, reason: String) ->
         reason = %end.error.as_deref().unwrap_or_default(),
         "ck-mc: dreamer: a task run was skipped"
     );
-    if let Err(error) = db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms())) {
-        tracing::warn!(%run_id, %error, "ck-mc: dreamer: recording the end of a run failed");
-    }
     end
 }
 
