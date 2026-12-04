@@ -864,6 +864,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					: undefined;
 				const hint =
 					readHint &&
+					context === undefined &&
 					belowFloorProducerHint({
 						context: deps.resolveHostContextLimit?.(key),
 						output: deps.resolveHostOutputLimit?.(key),

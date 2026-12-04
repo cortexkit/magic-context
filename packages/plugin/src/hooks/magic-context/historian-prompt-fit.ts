@@ -111,7 +111,11 @@ export function resolveHistorianProducerWindow(
             ? getSdkOutputLimit(modelKey.slice(0, slash), modelKey.slice(slash + 1))
             : undefined;
     const hint =
-        readBelowFloorHint && modelKey && slash > 0
+        readBelowFloorHint &&
+        limits.context === undefined &&
+        limits.input === undefined &&
+        modelKey &&
+        slash > 0
             ? getSdkBelowFloorProducerHint(modelKey.slice(0, slash), modelKey.slice(slash + 1))
             : undefined;
     return {
@@ -345,8 +349,8 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
         const system = systemLocal;
         return {
             modelKey: window.modelKey,
-            // A hint with no usable input still cannot hold the prompt. It can
-            // only steer to another candidate, never cause a refusal on its own.
+            // A hint with no usable input can steer to a later candidate. It
+            // does not supply a trusted limit for sizing or prompt admission.
             limit: limit ?? 0,
             mass: (proseLocal: number) =>
                 providerMass({ prose: proseLocal, system }, calibration, true),

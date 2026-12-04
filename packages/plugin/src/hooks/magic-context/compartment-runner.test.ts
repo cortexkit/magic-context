@@ -4275,6 +4275,9 @@ describe("historian prompt sized to the producer window", () => {
 
     async function runCatalogChain(args: {
         limits: Record<string, { context: number; output: number }>;
+        modes?: Record<string, Record<string, unknown>>;
+        refresh?: Record<string, { context: number; output: number }>;
+        sourceRepetitions?: number;
         primary?: string;
         fallbacks?: string[];
         refuseFirstRequest?: boolean;
@@ -4285,7 +4288,10 @@ describe("historian prompt sized to the producer window", () => {
         __resetNotificationStateForTests();
         createOpenCodeDb(
             sessionId,
-            sevenMessages("chain", `${"eligible source ".repeat(1200)}SOURCE_END`),
+            sevenMessages(
+                "chain",
+                `${"eligible source ".repeat(args.sourceRepetitions ?? 1200)}SOURCE_END`,
+            ),
         );
         const db = openDatabase();
         const { client, prompt, create } = sizedClient("catalog");
@@ -4294,25 +4300,34 @@ describe("historian prompt sized to the producer window", () => {
                 throw new Error("context_length_exceeded");
             });
         }
-        await refreshModelLimitsFromApi({
-            config: {
-                providers: async () => ({
-                    data: {
-                        providers: [
-                            {
-                                id: "issue-window",
-                                models: Object.fromEntries(
-                                    Object.entries(args.limits).map(([id, limit]) => [
-                                        id,
-                                        { limit },
-                                    ]),
-                                ),
+        const publish = (limits: typeof args.limits, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(
+                {
+                    config: {
+                        providers: async () => ({
+                            data: {
+                                providers: [
+                                    {
+                                        id: "issue-window",
+                                        models: Object.fromEntries(
+                                            Object.entries(limits).map(([id, limit]) => [
+                                                id,
+                                                {
+                                                    limit,
+                                                    experimental: { modes: args.modes?.[id] },
+                                                },
+                                            ]),
+                                        ),
+                                    },
+                                ],
                             },
-                        ],
+                        }),
                     },
-                }),
-            },
-        });
+                },
+                { mode },
+            );
+        await publish(args.limits, "replace");
+        if (args.refresh) await publish(args.refresh, "merge");
         const holderId = "catalog-chain-holder";
         expect(acquireCompartmentLease(db, sessionId, holderId)).not.toBeNull();
         let started = 0;
@@ -4372,6 +4387,53 @@ describe("historian prompt sized to the producer window", () => {
     const hint = { context: 16_384, output: 2_048 };
     const large = { context: 120_000, output: 16_384 };
     const knownSmall = { context: 32_000, output: 2_048 };
+
+    it("keeps sane sizing and failure notices after a torn merge or a mode collision", async () => {
+        for (const context of [34_000, 40_000, 48_000, 64_000]) {
+            for (const fallbacks of [[], ["issue-window/large"]]) {
+                const known = { context, output: 4_096 };
+                const torn = { context: 6_748, output: 4_096 };
+                const capture = async (args: Parameters<typeof runCatalogChain>[0]) => {
+                    const run = await runCatalogChain(args);
+                    return {
+                        bytes: JSON.stringify(run.requests),
+                        models: run.models,
+                        notices: run.notices,
+                        failures: run.failure.failureCount,
+                        reason: run.failure.lastError,
+                    };
+                };
+                const merge = {
+                    primary: "issue-window/mid",
+                    fallbacks,
+                    limits: { mid: known, large },
+                    sourceRepetitions: 250,
+                };
+                const exact = {
+                    primary: "issue-window/mid-fast",
+                    fallbacks,
+                    limits: { "mid-fast": known, large },
+                    sourceRepetitions: 250,
+                };
+                const baseline = await capture(merge);
+                if (context === 34_000 && fallbacks.length === 0) {
+                    expect(baseline.failures).toBe(1);
+                    expect(baseline.notices[0]).toContain("MC-H05");
+                } else {
+                    expect(baseline.models).toEqual([context === 34_000 ? "large" : "mid"]);
+                    expect(baseline.failures).toBe(0);
+                }
+                expect(await capture({ ...merge, refresh: { mid: torn } })).toEqual(baseline);
+                expect(
+                    await capture({
+                        ...exact,
+                        limits: { ...exact.limits, mid: { context: 8_192, output: 2_048 } },
+                        modes: { mid: { fast: {} } },
+                    }),
+                ).toEqual(await capture(exact));
+            }
+        }
+    }, 30_000);
 
     it("skips a below-floor hint for a fitting fallback without charging a failure", async () => {
         const args = {

@@ -471,11 +471,28 @@ describe("models-dev-cache (SDK-only)", () => {
         const geometry = getSdkWindowGeometry("local", "model");
         expect(geometry?.derivation.window).toBe(100_000);
         await publish(6_748, "merge");
-        expect(getSdkBelowFloorProducerHint("local", "model")?.context).toBe(6_748);
+        expect(getSdkBelowFloorProducerHint("local", "model")).toBeUndefined();
         expect(getSdkWindowGeometry("local", "model")).toEqual(geometry);
         await publish(0, "merge");
         expect(getSdkBelowFloorProducerHint("local", "model")).toBeUndefined();
         expect(getSdkWindowGeometry("local", "model")).toEqual(geometry);
+    });
+
+    test("an exact catalog row owns its key even when a parent declares a mode with that name", async () => {
+        const parent = {
+            limit: { context: 8_192 },
+            experimental: { modes: { fast: {}, slow: {} } },
+        };
+        const exact = { limit: { context: 9_000 } };
+        const publish = (models: Record<string, unknown>, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(makeClient([{ id: "local", models }]), { mode });
+        // The parent arrives after the exact model, both in the same response and on a merge.
+        await publish({ "model-fast": exact, model: parent }, "replace");
+        expect(getSdkBelowFloorProducerHint("local", "model-fast")?.context).toBe(9_000);
+        expect(getSdkBelowFloorProducerHint("local", "model-slow")?.context).toBe(8_192);
+        await publish({ model: { ...parent, limit: { context: 7_000 } } }, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model-fast")?.context).toBe(9_000);
+        expect(getSdkBelowFloorProducerHint("local", "model-slow")?.context).toBe(7_000);
     });
 
     test("a synthesized draft row is not a host catalog hint", async () => {

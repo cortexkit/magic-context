@@ -6,10 +6,16 @@ import {
 import type { Memory } from "../../features/magic-context/memory/types";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
+import * as catalog from "../../shared/models-dev-cache";
 import { Database } from "../../shared/sqlite";
 import { buildCompartmentAgentPrompt, COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
 import { calibrationForModelKey, providerMass } from "./decision-calibration";
-import { fitHistorianPrompt, type HistorianPromptFitArgs } from "./historian-prompt-fit";
+import * as budgets from "./derive-budgets";
+import {
+    fitHistorianPrompt,
+    type HistorianPromptFitArgs,
+    resolveHistorianProducerWindow,
+} from "./historian-prompt-fit";
 import { materializeM0 } from "./inject-compartments";
 import {
     PRODUCER_WINDOW_REFUSAL_MARGIN,
@@ -93,12 +99,36 @@ function limitOf(input: HistorianPromptFitArgs): number {
 }
 
 describe("fitHistorianPrompt", () => {
+    test("consults a catalog hint only when neither trusted input nor context is published", () => {
+        const hint = spyOn(catalog, "getSdkBelowFloorProducerHint").mockReturnValue({
+            context: 16_384,
+        });
+        const limits = spyOn(budgets, "resolveHistorianProducerLimits");
+        try {
+            for (const known of [{ context: 40_000 }, { input: 24_000 }]) {
+                limits.mockReturnValue(known);
+                expect(
+                    resolveHistorianProducerWindow(MODEL, undefined, 120_000, true).belowFloorHint,
+                ).toBeUndefined();
+            }
+            expect(hint).not.toHaveBeenCalled();
+            limits.mockReturnValue({});
+            expect(
+                resolveHistorianProducerWindow(MODEL, undefined, 120_000, true).belowFloorHint
+                    ?.context,
+            ).toBe(16_384);
+            expect(hint).toHaveBeenCalledTimes(1);
+        } finally {
+            limits.mockRestore();
+            hint.mockRestore();
+        }
+    });
+
     test("a fitting below-floor hint neither skips nor sizes the request", () => {
         const fit = fitHistorianPrompt(
             args({
                 window: {
                     modelKey: MODEL,
-                    contextLimitTokens: 25_000,
                     maxOutputTokens: 0,
                     belowFloorHint: { context: 16_384, output: 2_048, reserve: 2_048 },
                 },

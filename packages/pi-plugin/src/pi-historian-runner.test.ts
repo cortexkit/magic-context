@@ -1818,6 +1818,41 @@ it("persists a boundary-only marker for a fully filtered Pi head without spawnin
 });
 
 describe("Pi historian prompt sized to the producer window", () => {
+	it("keeps known Pi sizing when the registry advertises a below-floor hint", async () => {
+		const capture = async (window: number | undefined, fallbacks: string[]) => {
+			const notices: string[] = [];
+			const { db, runner } = await runHistorianWith({
+				outputs: [successXml()],
+				historianModel: "test/parity-known",
+				fallbackModels: fallbacks,
+				historianContextLimit: 40_000,
+				producerContextLimits: new Map(),
+				resolveHostContextLimit: (key) =>
+					key.endsWith("known") ? window : 120_000,
+				resolveHostOutputLimit: () => 2_048,
+				notifyIssue: (notice) => {
+					notices.push(notice);
+				},
+			});
+			try {
+				return {
+					requests: JSON.stringify(runner.run.mock.calls),
+					models: attemptedModels(runner),
+					notices,
+					failures: getHistorianFailureState(db, "ses-historian").failureCount,
+				};
+			} finally {
+				closeQuietly(db);
+			}
+		};
+		for (const fallbacks of [[], ["test/parity-large"]]) {
+			const baseline = await capture(undefined, fallbacks);
+			expect(baseline.models).toEqual(["test/parity-known"]);
+			expect(baseline.failures).toBe(0);
+			expect(await capture(16_384, fallbacks)).toEqual(baseline);
+		}
+	});
+
 	it("skips a below-floor Pi registry hint and uses the configured fallback", async () => {
 		const runner = runnerReturning([successXml(), successXml()]);
 		const notifyIssue = mock(async (_message: string) => {});

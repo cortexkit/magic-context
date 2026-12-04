@@ -123,6 +123,7 @@ let apiCache: Map<string, CachedModelMetadata> | null = null;
 // Live catalog only. Keep an exact row that has no hint so a similarly named
 // model's tagless hint cannot replace its own metadata.
 let producerHints = new Map<string, ModelLimit | null>();
+let producerModeHints = new Map<string, ModelLimit | null>();
 let apiLoadedAt = 0;
 // An OpenCode 2 draft is evidence for that exact model's window, not a new
 // catalog snapshot or evidence about another model's capabilities.
@@ -512,6 +513,7 @@ async function refreshModelLimitsOnce(
 
         const map = new Map<string, CachedModelMetadata>();
         const hints = new Map<string, ModelLimit | null>();
+        const modeHints = new Map<string, ModelLimit | null>();
         for (const entry of providers) {
             const p = entry as {
                 id?: string;
@@ -532,7 +534,8 @@ async function refreshModelLimitsOnce(
                 hints.set(key, hint);
                 const modes = model?.experimental?.modes;
                 if (modes && typeof modes === "object") {
-                    for (const mode of Object.keys(modes)) hints.set(`${key}-${mode}`, hint);
+                    // A derived key cannot replace metadata from an exact catalog row.
+                    for (const mode of Object.keys(modes)) modeHints.set(`${key}-${mode}`, hint);
                 }
             }
         }
@@ -545,9 +548,15 @@ async function refreshModelLimitsOnce(
             v2DraftModelLimits.clear();
         }
         if (merge) {
-            for (const [key, hint] of hints) producerHints.set(key, hint);
+            // The sane cache can retain an earlier window when a catalog refresh is torn.
+            for (const [key, hint] of hints)
+                producerHints.set(key, apiCache?.has(key) ? null : hint);
+            for (const [key, hint] of modeHints) {
+                producerModeHints.set(key, apiCache?.has(key) ? null : hint);
+            }
         } else {
             producerHints = hints;
+            producerModeHints = modeHints;
         }
         apiLoadedAt = Date.now();
         // Persist the freshly-resolved (sane-filtered) limits so the next process
@@ -776,10 +785,13 @@ export function getSdkBelowFloorProducerHint(
     modelID: string,
 ): ModelLimit | undefined {
     const exact = `${providerID}/${modelID}`;
-    if (producerHints.has(exact)) return producerHints.get(exact) ?? undefined;
+    const hintFor = (key: string) =>
+        producerHints.has(key) ? producerHints.get(key) : producerModeHints.get(key);
+    const hint = hintFor(exact);
+    if (hint !== undefined) return hint ?? undefined;
     const colon = modelID.lastIndexOf(":");
     return colon > 0
-        ? (producerHints.get(`${providerID}/${modelID.slice(0, colon)}`) ?? undefined)
+        ? (hintFor(`${providerID}/${modelID.slice(0, colon)}`) ?? undefined)
         : undefined;
 }
 
@@ -825,6 +837,7 @@ function lookupMetadataWithTagFallback(
 export function clearModelsDevCache(): void {
     apiCache = null;
     producerHints.clear();
+    producerModeHints.clear();
     v2DraftModelLimits.clear();
     apiLoadedAt = 0;
     persistSeedLoaded = false;
