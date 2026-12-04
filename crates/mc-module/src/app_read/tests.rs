@@ -1450,6 +1450,49 @@ fn samples_v30() {
     check_tagged_samples(&testdata, "v30", samples);
 }
 
+#[test]
+fn samples_v31() {
+    use super::fixture_tests::{head, Fixture, PROJECT, T};
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v30"));
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let method = "notes.page";
+    let params = json!({"project":PROJECT,"session":head(),"type":"session","status":"active"});
+    let mut result = replica.read(method, &params).unwrap();
+    result["as_of_ms"] = json!(T);
+    let notes = result["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["session"], params["session"]);
+    assert_eq!(notes[0]["type"], "session");
+    assert_eq!(notes[0]["status"], "active");
+
+    let mut without_runner = params.clone();
+    without_runner["session"]
+        .as_object_mut()
+        .unwrap()
+        .remove("runner");
+    let refusal = replica.read(method, &without_runner).unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(refusal.detail, Some(json!({"field":"runner"})));
+
+    for (name, params, response) in [
+        ("notes-page-session", params, json!({"result":result})),
+        (
+            "notes-page-session-without-runner",
+            without_runner,
+            json!({"error":refusal}),
+        ),
+    ] {
+        let sample =
+            json!({"name":name,"request":{"method":method,"params":params},"response":response});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        assert!(samples.insert(format!("{name}.json"), bytes).is_none());
+    }
+    check_tagged_samples(&testdata, "v31", samples);
+}
+
 fn sample_dreamer_status(replica: &mut Replica, params: &Value) -> Value {
     let mut result = replica.read("dreamer.status", params).unwrap();
     result["as_of_ms"] = json!(super::fixture_tests::T);

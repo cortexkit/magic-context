@@ -9,16 +9,19 @@ import {
     type RunnerMeterStep,
     type RunnerViewRewrite,
 } from "./cache-bust-runner-classification";
-import { classifyRunnerFeedStep } from "./cache-bust-runner-cause";
+import { classifyRunnerFeedStep, type RunnerFeedPromptChange } from "./cache-bust-runner-cause";
 import {
     formatRunnerCacheChain,
+    newestRunnerWarmTouch,
     runnerCacheChainSchema,
     runnerFeedRow,
     runnerStepFacts,
     runnerStepFactsSchema,
+    runnerWarmTouchSchema,
     type RunnerCacheChain,
     type RunnerFeedRow,
     type RunnerMeterSource,
+    type RunnerWarmTouch,
 } from "./cache-bust-runner-feed";
 import { parseRunnerLogLine, type RunnerDecision } from "./cache-bust-runner-log";
 import {
@@ -111,7 +114,7 @@ interface PendingRow {
     row: RunnerFeedRow;
     firstRun: number;
 }
-export interface RunnerObservation extends RunnerClassification {
+export interface RunnerObservation extends RunnerClassification, RunnerFeedPromptChange {
     step: string;
     at: number;
     read: number;
@@ -123,6 +126,7 @@ export interface RunnerObservation extends RunnerClassification {
 }
 interface HeadState {
     last?: RunnerMeterStep;
+    warmTouch?: RunnerWarmTouch;
     rebuildChain?: RunnerViewRewrite[];
     viewAttribution?: RunnerViewAttributionState;
     seen: Record<string, { at: number; read: number; write: number; cursor: string }>;
@@ -134,6 +138,7 @@ interface HeadState {
 interface RateSample {
     at: number;
     healthy: boolean;
+    cold?: { session: string; idleMs: number };
 }
 interface RateState {
     buckets: Record<string, RateSample[]>;
@@ -204,6 +209,7 @@ const observationSchema = z.object({
     viewAcceptedAt: nonnegative.optional(),
     zeroReadWaveStartedAt: nonnegative.optional(),
     cause: z.string().optional(),
+    promptAlsoChanged: z.literal(true).optional(),
     step: z.string(),
     at: nonnegative,
     read: nonnegative,
@@ -234,6 +240,7 @@ const monitorSchema = z.object({
         z.string(),
         z.object({
             last: meterStepSchema.optional(),
+            warmTouch: runnerWarmTouchSchema.optional(),
             rebuildChain: z.array(viewRewriteSchema).optional(),
             viewAttribution: z.object({
                 views: z.array(z.object({
@@ -267,7 +274,11 @@ const monitorSchema = z.object({
         z.object({
             buckets: z.record(
                 z.string(),
-                z.array(z.object({ at: nonnegative, healthy: z.boolean() })),
+                z.array(z.object({
+                    at: nonnegative,
+                    healthy: z.boolean(),
+                    cold: z.object({ session: z.string(), idleMs: nonnegative }).optional(),
+                })),
             ),
             episode: nonnegative.optional(),
             updatedAt: nonnegative,
@@ -413,6 +424,7 @@ export async function scanRunnerFeed(args: {
                 // The missing interval cannot supply a trustworthy predecessor.
                 for (const head of Object.values(state.heads)) {
                     delete head.last;
+                    delete head.warmTouch;
                     delete head.rebuildChain;
                     head.pending = {};
                 }
@@ -469,7 +481,7 @@ export async function scanRunnerFeed(args: {
             );
             const barrier = ordered.findIndex(([, pending]) => pending.firstRun >= state.run);
             if (barrier >= 0) for (const [, { row }] of ordered.slice(barrier)) {
-                if (heads.has(row.session) && row.provider === "anthropic" && row.model && row.prompt &&
+                if (!row.warm_up && heads.has(row.session) && row.provider === "anthropic" && row.model && row.prompt &&
                     row.cache_read === 0 && (row.cache_write ?? 0) >= 20_000) {
                     settlingWaveAt = Math.min(settlingWaveAt, row.occurred_at_ms);
                     break;
@@ -514,6 +526,11 @@ export async function scanRunnerFeed(args: {
             const closesAt = runnerWaveClosesAt(state.wave.open);
             if (settlingWaveAt < closesAt && row.occurred_at_ms >= closesAt) break;
         }
+        if (row.warm_up) {
+            head.warmTouch = newestRunnerWarmTouch(row, head.last?.model, head.warmTouch);
+            delete head.pending[id];
+            continue;
+        }
         if (!row.prompt || row.provider !== "anthropic" ||
             row.cache_read === undefined || row.cache_write === undefined || !row.model) {
             delete head.pending[id];
@@ -540,6 +557,8 @@ export async function scanRunnerFeed(args: {
         if (previous && step.at > previous.at) await advanceWave(step.at);
         delete head.pending[id];
         if (previous && step.at <= previous.at) continue;
+        const warmTouch = head.warmTouch;
+        delete head.warmTouch;
         head.last = step;
         head.seen[id] = { at: step.at, read: step.read, write: step.write, cursor: row.cursor };
         const viewAttribution = head.viewAttribution ??= emptyRunnerViewAttribution();
@@ -560,11 +579,11 @@ export async function scanRunnerFeed(args: {
             await args.emit(event);
             return true;
         };
-        const decided = classifyRunnerFeedStep(previous, step, facts.decisions, { viewAttribution }, row.cause);
-        const classified: RunnerClassification = decided.classification;
+        const decided = classifyRunnerFeedStep(previous, step, facts.decisions, { viewAttribution }, row.cause, warmTouch);
+        const classified: RunnerClassification & RunnerFeedPromptChange = decided.classification;
         // Use the step's own classification before a zero-read wave can explain it.
         const unexplainedHistoryChange = historyChanged && classified.class === "unexplained";
-        // Compare Astrocyte's cause with the log-timing guess it replaced.
+        // Record when the timing guess differs or a warm read disproves expiry.
         if (decided.disagreement) args.log?.(JSON.stringify({
             kind: "runner_cause_disagreement", session: row.session, step: row.step_ref,
             harness: row.harness, at: step.at, ...decided.disagreement, ...chainEvidence,
@@ -687,13 +706,17 @@ export async function scanRunnerFeed(args: {
             }
         }
         const idle = step.at - previous.at;
-        if (idle > HOUR && idle < 20 * HOUR) {
+        // A rewrite with another cause (even a prompt change alongside expiry)
+        // would have happened with a live cache, so it tells us nothing about warming.
+        if (idle > HOUR && idle < 20 * HOUR &&
+            (classified.healthy || (classified.class === "expired" && !classified.promptAlsoChanged))) {
             const key = JSON.stringify([source.id, row.harness, row.provider]);
             const rate = (state.rates[key] ??= { buckets: {}, updatedAt: now });
             rate.updatedAt = now;
             (rate.buckets[String(Math.floor(step.at / HOUR))] ??= []).push({
                 at: step.at,
                 healthy: classified.healthy,
+                ...(!classified.healthy ? { cold: { session: row.session, idleMs: idle } } : {}),
             });
             const samples = Object.values(rate.buckets).flat();
             const current = samples.filter(
@@ -712,11 +735,14 @@ export async function scanRunnerFeed(args: {
                 baseline.length >= 8 &&
                 share(baseline) >= 0.8
             ) {
+                const cold = current.flatMap((sample) => sample.cold ? [{ at: sample.at, ...sample.cold }] : [])
+                    .sort((a, b) => b.at - a.at).slice(0, 8)
+                    .map(({ session, idleMs }) => `${session} ${(idleMs / 60_000).toFixed(1)} min`);
                 const emitted = await emit({
                     ...alert,
                     id: `runner-rate:${key}:${step.at}`,
                     class: "rate_break",
-                    detail: `${alert.detail}; rate_break source=${source.id} harness=${row.harness} provider=${row.provider}; 3h warm=${current.filter((sample) => sample.healthy).length}/${current.length}; previous 24h warm=${baseline.filter((sample) => sample.healthy).length}/${baseline.length}`,
+                    detail: `${alert.detail}; rate_break source=${source.id} harness=${row.harness} provider=${row.provider}; 3h warm=${current.filter((sample) => sample.healthy).length}/${current.length}; previous 24h warm=${baseline.filter((sample) => sample.healthy).length}/${baseline.length}; cold returns (3h): ${cold.join(", ") || "unavailable"}`,
                 });
                 if (emitted) rate.episode = step.at;
             }

@@ -153,6 +153,118 @@ async fn assert_unknown_method(handler: &Handler, caller: &AppCaller, method: &s
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn app_read_refusal_logs_only_its_shape_and_rate_limits_repeats() {
+    use crate::test_log::logged_async;
+    const LINE: &str = "ck-mc: app read refused";
+
+    let fixture = Fixture::new();
+    let handler = handler(&fixture);
+    let caller = bound_caller(
+        &handler,
+        operator_app_tests::with_desktop_stamp(bind(internal(), Principal::Direct, DESKTOP)),
+    )
+    .await;
+    let bad = serde_json::to_vec(&json!({"method":"notes.page","params":{
+        "project":PROJECT,"session":{"harness":"private-harness","session":"private-session"},
+        "type":"session","status":"active"
+    }}))
+    .unwrap();
+
+    let (answer, first) = logged_async(handler.app_dispatch(&bad, &caller)).await;
+    let Err(refusal) = answer else {
+        panic!("a session without a runner was accepted");
+    };
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(refusal.detail, Some(json!({"field":"runner"})));
+    assert_eq!(first.lines().count(), 1, "{first}");
+    assert!(
+        first.starts_with(" INFO ") || first.starts_with("INFO "),
+        "{first}"
+    );
+    assert_eq!(
+        first.split_once(LINE).unwrap().1.trim(),
+        r#"op="notes.page" code="invalid_params" field="runner" caller_kind="direct" app="alfonso-desktop" suppressed=0"#
+    );
+
+    let (answer, repeated) = logged_async(handler.app_dispatch(&bad, &caller)).await;
+    assert!(answer.is_err());
+    assert!(repeated.is_empty(), "{repeated}");
+
+    let good = json!({"method":"notes.page","params":{"project":PROJECT,"session":head()}});
+    let (answer, success) = logged_async(reply(&handler, &caller, &good)).await;
+    assert!(answer["result"].is_object());
+    assert!(success.is_empty(), "{success}");
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let (answer, resumed) = logged_async(handler.app_dispatch(&bad, &caller)).await;
+    assert!(answer.is_err());
+    assert_eq!(resumed.lines().count(), 1, "{resumed}");
+    assert!(
+        resumed.contains(LINE) && resumed.trim_end().ends_with(" suppressed=1"),
+        "{resumed}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn app_read_refusal_keys_use_only_known_operations_and_do_not_mix_fields() {
+    use crate::test_log::logged_async;
+    const LINE: &str = "ck-mc: app read refused";
+
+    let fixture = Fixture::new();
+    let handler = handler(&fixture);
+    let caller = bound_caller(&handler, bind(management(), callosum(), PHONE)).await;
+    for (body, fields) in [
+        (
+            br#"{"method":"context.states","params":{"session":{"harness":"h","session":"s"}}}"#
+                .as_slice(),
+            r#"op="context.states" code="invalid_params" field="runner" caller_kind="phone" suppressed=0"#,
+        ),
+        (
+            br#"{"method":"context.states","params":{"session":{"runner":"r","session":"s"}}}"#
+                .as_slice(),
+            r#"op="context.states" code="invalid_params" field="harness" caller_kind="phone" suppressed=0"#,
+        ),
+        (
+            br#"{"method":"context.search","params":[]}"#.as_slice(),
+            r#"op="context.search" code="invalid_params" field="params" caller_kind="phone" suppressed=0"#,
+        ),
+        (
+            br#"{"method":"notes.page","params":{}}"#.as_slice(),
+            r#"op="notes.page" code="unknown_method" caller_kind="phone" suppressed=0"#,
+        ),
+        (
+            br#"{"method":"private-method","params":{}}"#.as_slice(),
+            r#"op="unknown" code="unknown_method" caller_kind="phone" suppressed=0"#,
+        ),
+    ] {
+        let (answer, log) = logged_async(handler.app_dispatch(body, &caller)).await;
+        assert!(answer.is_err());
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert_eq!(log.split_once(LINE).unwrap().1.trim(), fields);
+    }
+    let other = br#"{"method":"different-private-method","params":{}}"#;
+    let (answer, log) = logged_async(handler.app_dispatch(other, &caller)).await;
+    assert!(answer.is_err());
+    assert!(log.is_empty(), "{log}");
+}
+
+#[tokio::test]
+async fn app_read_store_unavailable_does_not_log_a_second_time() {
+    let fixture = Fixture::new();
+    fixture.context().execute_batch("DROP TABLE notes").unwrap();
+    let handler = handler(&fixture);
+    let caller = bound_caller(&handler, bind(internal(), callosum(), DESKTOP)).await;
+    let body =
+        serde_json::to_vec(&json!({"method":"notes.page","params":{"project":PROJECT}})).unwrap();
+    let (answer, log) = crate::test_log::logged_async(handler.app_dispatch(&body, &caller)).await;
+    let Err(refusal) = answer else {
+        panic!("notes.page succeeded with no notes table");
+    };
+    assert_eq!(refusal.code, "store_unavailable");
+    assert!(!log.contains("ck-mc: app read refused"), "{log}");
+}
+
 #[tokio::test]
 async fn relayed_app_reads_follow_the_caller_on_both_surfaces() {
     let fixture = Fixture::new();

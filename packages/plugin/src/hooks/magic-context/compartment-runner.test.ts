@@ -34,6 +34,7 @@ import {
     getOrCreateSessionMeta,
     getPendingOps,
     getTagsBySession,
+    incrementHistorianFailure,
     loadProtectedTailMeta,
     openDatabase,
     recordOverflowDetected,
@@ -43,6 +44,7 @@ import {
 import {
     getOverflowState,
     isEmergencyRecoveryArmed,
+    recordHistorianDrainFailure,
     resetEmergencyRecoveryRegistryForTest,
 } from "../../features/magic-context/storage-meta-persisted";
 import { rebaseSessionCoordinates } from "../../features/magic-context/store-generation-rebase";
@@ -65,7 +67,8 @@ import {
 } from "./compartment-runner";
 import { runValidatedHistorianPass } from "./compartment-runner-historian";
 import { clearHistorianAlertState } from "./compartment-runner-incremental";
-import type { HiddenCompletionExecutor } from "./compartment-runner-types";
+import { type HiddenCompletionExecutor, HiddenCompletionRefusal } from "./compartment-runner-types";
+import { checkCompartmentTrigger } from "./compartment-trigger";
 import { resolveHistorianProducerWindow } from "./historian-prompt-fit";
 import { renderHistorianMemoryBlock } from "./inject-compartments";
 import { producerPromptFailureReason } from "./producer-window-guard";
@@ -1459,6 +1462,140 @@ function _getHistorianDumpContents(sessionId: string): string[] {
 }
 
 describe("runCompartmentAgent", () => {
+    it.each([
+        ["first", 3],
+        ["repair", 1],
+    ] as const)("retries after reload cancels the %s historian pass without counting failures", async (pass, cancellations) => {
+        useTempDataHome("compartment-runner-reload-");
+        const sessionId = `ses-historian-reload-${pass}`;
+        createOpenCodeDb(sessionId, [
+            { id: "m-1", role: "user", text: "older request ".repeat(2_000) },
+            { id: "m-2", role: "assistant", text: "older response ".repeat(2_000) },
+            ...Array.from({ length: 5 }, (_, i) => ({
+                id: `m-${i + 3}`,
+                role: "user",
+                text: `protected ${i}`,
+            })),
+        ]);
+        const db = openDatabase();
+        const usage = { percentage: 80, inputTokens: 80_000 };
+        const budget = 10_000;
+        const model = "test/fixture-historian";
+        if (pass === "repair") {
+            incrementHistorianFailure(db, sessionId, "previous provider failure");
+            recordHistorianDrainFailure(db, sessionId);
+        }
+        const originalFailureState = getHistorianFailureState(db, sessionId);
+        const { historianDrainFailureAt } = loadProtectedTailMeta(db, sessionId);
+        expect(await prepareRawSessionOrdinals(sessionId)).toBe(true);
+
+        const reservedAtPrompt: number[] = [];
+        const runAtTrigger = async (dispose: boolean) => {
+            const trigger = checkCompartmentTrigger(
+                db,
+                sessionId,
+                getOrCreateSessionMeta(db, sessionId),
+                usage,
+                usage.percentage,
+                65,
+                budget,
+                undefined,
+                { enabled: false, min_clusters: 3 },
+                [],
+                100_000,
+            );
+            expect(trigger.shouldFire).toBe(true);
+            expect(trigger.boundarySnapshot).toBeDefined();
+            const cancelOnAttempt = pass === "repair" ? 2 : 1;
+            const attempt = mock(async () => {
+                reservedAtPrompt.push(
+                    loadProtectedTailMeta(db, sessionId).protectedTailDrainTokens,
+                );
+                if (dispose && attempt.mock.calls.length === cancelOnAttempt) {
+                    throw new HiddenCompletionRefusal("hidden_instance_disposed", "Reloaded", true);
+                }
+            });
+            const executor: HiddenCompletionExecutor = {
+                capabilities: { tools: false, harness: "opencode2" },
+                open: async () => ({ id: "historian-child", childSessionId: "historian-child" }),
+                attempt,
+                collect: async () => ({
+                    text: dispose
+                        ? "not compartment XML"
+                        : '<compartment start="1" end="2" title="Recovered"><p1>Summary</p1></compartment>',
+                    lengthCapped: false,
+                    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                }),
+                close: async () => {},
+            };
+            startCompartmentAgent({
+                db,
+                sessionId,
+                hiddenCompletionExecutor: executor,
+                model,
+                directory: "/tmp",
+                historianChunkTokens: budget,
+                currentContextLimit: 100_000,
+                boundarySnapshot: trigger.boundarySnapshot,
+            });
+            const run = getActiveCompartmentRun(sessionId);
+            expect(run).toBeDefined();
+            await run?.promise;
+            expect(attempt).toHaveBeenCalledTimes(dispose ? cancelOnAttempt : 1);
+        };
+
+        const sessionLog = spyOn(logger, "sessionLog");
+        try {
+            for (let i = 0; i < cancellations; i++) await runAtTrigger(true);
+
+            expect(getHistorianFailureState(db, sessionId)).toEqual(originalFailureState);
+            expect(reservedAtPrompt.every((tokens) => tokens > 0)).toBe(true);
+            expect(loadProtectedTailMeta(db, sessionId)).toMatchObject({
+                protectedTailDrainTokens: 0,
+                historianDrainFailureAt,
+            });
+            expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(false);
+            expect(getCompartments(db, sessionId)).toEqual([]);
+            const runs = db.prepare(
+                `SELECT status, failure_reason, compartments_produced FROM historian_runs
+                 WHERE session_id = ? ORDER BY id`,
+            );
+            expect(runs.all(sessionId)).toEqual(
+                Array.from({ length: cancellations }, () => ({
+                    status: "noop",
+                    failure_reason: "hidden_instance_disposed",
+                    compartments_produced: 0,
+                })),
+            );
+            const attempts = db.prepare(
+                "SELECT status FROM subagent_invocations WHERE session_id = ? AND status != 'completed' ORDER BY id",
+            );
+            expect(attempts.all(sessionId)).toEqual(
+                Array.from({ length: cancellations }, () => ({ status: "aborted" })),
+            );
+            const messages = sessionLog.mock.calls
+                .filter(([id]) => id === sessionId)
+                .map(([, message]) => String(message));
+            expect(messages.filter((message) => message.includes("run cancelled"))).toHaveLength(
+                cancellations,
+            );
+            expect(messages.join("\n")).not.toMatch(
+                /historian (?:failure: source=validation|failure recorded|prompt failed)/,
+            );
+            expect(drainNotifications(0, sessionId).filter(({ type }) => type === "toast")).toEqual(
+                [],
+            );
+
+            await runAtTrigger(false);
+            expect(getCompartments(db, sessionId)).toMatchObject([
+                { startMessage: 1, endMessage: 2 },
+            ]);
+        } finally {
+            sessionLog.mockRestore();
+            clearHistorianAlertState(sessionId);
+        }
+    });
+
     it("keeps historian writes outside the foreground pass that launched it", async () => {
         useTempDataHome("compartment-runner-background-scope-");
         const db = openDatabase();

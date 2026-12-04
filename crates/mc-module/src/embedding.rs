@@ -714,6 +714,7 @@ pub(crate) fn client_for(endpoint: &str) -> Option<reqwest::Client> {
     if let Some(client) = clients.get(key) {
         return Some(client.clone());
     }
+    crate::tls::ensure_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

@@ -795,6 +795,7 @@ async fn pull_one_run_end(
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(run_end_pull_peer(listener, deliveries, None));
+    crate::tls::ensure_provider();
     let connection = NatsConnection::connect(
         addr.to_string(),
         async_nats::ConnectOptions::new(),

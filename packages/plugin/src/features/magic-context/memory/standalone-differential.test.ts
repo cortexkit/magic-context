@@ -1,6 +1,14 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+    chmodSync,
+    mkdirSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -434,8 +442,11 @@ async function runHost(
     const isolation = join(scratch, `${runtime}-${mode}-${root === repo ? "head" : "base"}`);
     mkdirSync(isolation, { recursive: true });
     const storage = join(isolation, "cortexkit", "magic-context");
+    const installCache = join(isolation, "bun-install-cache");
+    mkdirSync(installCache);
     const env = {
         ...process.env,
+        BUN_INSTALL_CACHE_DIR: installCache,
         XDG_DATA_HOME: isolation,
         XDG_CONFIG_HOME: join(isolation, "config"),
         XDG_STATE_HOME: join(isolation, "state"),
@@ -447,6 +458,9 @@ async function runHost(
     const child = Bun.spawn(
         [
             process.execPath,
+            // Bun can install a missing optional module from this generated entry
+            // outside node_modules. Packaged Pi resolves it locally or reports it missing.
+            "--no-install",
             runtime === "opencode2-fold" ? foldHost : host,
             root,
             fixture,
@@ -491,6 +505,7 @@ async function runHost(
             output += new TextDecoder().decode(next.value);
         }
         expect(await child.exited, await stderr).toBe(0);
+        expect(readdirSync(installCache), "fixture must not auto-install modules").toEqual([]);
         const result = output.split("\n").find((line) => line.startsWith("RESULT "));
         if (!result) throw new Error(`missing host transcript: ${output}`);
         return JSON.parse(result.slice(7)) as { transcript: Sample[]; failedProbes: number };

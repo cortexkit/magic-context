@@ -17,6 +17,9 @@ check windows-nextest-inventory-tests python3 scripts/ci/rust-windows-lib-invent
 check artifact-wait-self-test python3 scripts/wait-ci-artifact.py --self-test
 check artifact-download-self-test python3 scripts/download-ci-artifact.py --self-test
 check install-retry-tests python3 scripts/ci/retry-install.test.py -v
+check docker-npm-install-retry-tests python3 tests/docker/npm-install-retry.test.py -v
+check dashboard-apt-tests python3 scripts/ci/rust-dashboard-install-linux-dependencies.test.py -v
+check unit-shard-runner-tests python3 -B scripts/ci/run-unit-shard.test.py -v
 check opencode-installer-tests python3 tests/docker/install-opencode.test.py
 check opencode-docker-lane-tests python3 tests/docker/test-opencode-lane.test.py -v
 check pi-tokenizer-docker-lane-tests python3 tests/docker/test-pi-tokenizer-lane.test.py -v

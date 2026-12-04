@@ -39,10 +39,14 @@ function providerWithScriptedWorker(onEmbed: (reject: (reason: string) => void) 
     // pending requests and abort listener without waiting for inference.
     const send = spyOn(Worker.prototype, "postMessage").mockImplementation(function (
         this: Worker,
-        message: { stop?: true; id: number; texts?: string[] },
+        message: { stop?: true; cancel?: number; id: number; texts?: string[] },
         transferList,
     ) {
         if (message.stop) return postMessage.call(this, message, transferList);
+        if (message.cancel !== undefined) {
+            this.emit("message", { id: message.cancel, loaded: false });
+            return;
+        }
         const reply = (fields: Omit<EmbeddingWorkerReply, "id">) =>
             this.emit("message", { id: message.id, ...fields });
         if (message.texts) {
@@ -83,6 +87,31 @@ async function waitForIdle(client: EmbeddingWorkerClient): Promise<void> {
 describe("embedding worker transport", () => {
     for (const transport of ["thread", "child"] as const) {
         const inProcess = async () => transport === "thread";
+        test(`${transport} cancel skips queued inference without stopping the worker`, async () => {
+            const client = new EmbeddingWorkerClient(
+                { cancellationProbe: true },
+                entry,
+                3000,
+                inProcess,
+            );
+            const controller = new AbortController();
+            try {
+                await client.request();
+                const first = client.request(["hold"]);
+                const cancelled = client.request(["skip"], controller.signal);
+                const third = client.request(["third"]);
+                // Let the client dispatch all three requests before sending the cancel.
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                controller.abort();
+                await expect(cancelled).rejects.toThrow("embedding request aborted");
+
+                const replies = await Promise.all([first, third, client.request(["release"])]);
+                expect(replies.map((reply) => reply.vectors?.[0]?.[0])).toEqual([1, 2, 3]);
+            } finally {
+                await client.dispose();
+            }
+        });
+
         test(`${transport} idle shutdown releases the owner and restarts with identical vector bytes`, async () => {
             const client = new EmbeddingWorkerClient({}, entry, undefined, inProcess, 80);
             try {

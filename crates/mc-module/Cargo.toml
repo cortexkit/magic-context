@@ -91,7 +91,9 @@ cortexkit-agent-identity = "=0.1.7"
 cortexkit-project-identity = "=0.1.6"
 # Profile versions compare as semantic versions.
 semver = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Keep reqwest's WebPKI roots and use the process's rustls provider.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 # The module publishes its bus events itself, as Plexus does (`bus.rs`): a
 # NATS credential from ck-bus, a JetStream publish, the fleet's subject names.
 cortexkit-bus-nats = "=0.5.10"
@@ -144,6 +146,7 @@ subc-jsonc = "=0.1.5"
 subc-control = { workspace = true }
 subc-transport = { workspace = true }
 cortexkit-test-support = "=0.1.14"
+webpki-roots = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-doctor-conformance = "=0.4.0"

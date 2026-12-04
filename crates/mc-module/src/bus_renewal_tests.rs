@@ -197,6 +197,7 @@ fn local_bus_at(
 }
 
 async fn registry_bucket(server: &LocalNats) -> async_nats::jetstream::kv::Store {
+    crate::tls::ensure_provider();
     use crate::entorhinal_changes::{BUCKET, OWNER};
     let client = async_nats::connect(server.addr.to_string()).await.unwrap();
     let bucket = account().module_bucket_name(OWNER, BUCKET).unwrap();
@@ -587,6 +588,7 @@ async fn run_end_stream_with_ack_wait(
     server: &LocalNats,
     ack_wait: Duration,
 ) -> async_nats::jetstream::Context {
+    crate::tls::ensure_provider();
     let jetstream =
         async_nats::jetstream::new(async_nats::connect(server.addr.to_string()).await.unwrap());
     let account = account();

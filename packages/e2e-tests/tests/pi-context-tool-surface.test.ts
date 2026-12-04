@@ -12,7 +12,7 @@ import { CTX_REDUCE_DESCRIPTION } from "../../plugin/src/tools/ctx-reduce/consta
 import { FULL_PARAMETER_DESCRIPTIONS } from "../../plugin/src/tools/parameter-descriptions";
 import { PiTestHarness } from "../src/pi-harness";
 import type { CapturedRequest } from "../src/mock-provider/server";
-import { resolvePiHostInvocation } from "../src/pi-runner/spawn";
+import { expectedPiHostVersion, resolvePiHostInvocation } from "../src/pi-runner/spawn";
 import { forEachHost } from "../src/scenario-hosts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -24,13 +24,16 @@ function hash(value: string): string {
 }
 
 /**
- * Pi 0.87.1's exact tool list with required memory/note arguments, and OMP
+ * Each pinned Pi release's exact tool list with required memory/note arguments, and Oh My Pi (OMP)
  * 18.12.3's historical list before enabling the context tools listed below.
  * The OMP historical pin remains an inequality check, not a current snapshot.
  */
 const TOOL_BYTES_SHA256 = {
 	omp: "76a6eb5bf46e2fc43a9ab84640ed7257bc5d1c63b2242f3f464cf3cec8a8280b",
-	pi: "df0fc7a9dbefc7757037414a1aa4914136765d0708a71804d363934e85c1319f",
+	pi: new Map([
+		["0.87.1", "df0fc7a9dbefc7757037414a1aa4914136765d0708a71804d363934e85c1319f"],
+		["1.8.0", "1641f202034bb2e7dc87bce9c9067c71dda51ce9b0c7db7f7f1bd71b0ff21c33"],
+	]),
 } as const;
 
 const CONTEXT_TOOL_NAMES = [
@@ -156,7 +159,7 @@ forEachHost(import.meta.url, null, (host) => {
 			const hostVersion = JSON.parse(
 				await Bun.file(invocation.packageJson).text(),
 			) as { version: string };
-			expect(hostVersion.version).toBe(host === "omp" ? "18.12.3" : "0.87.1");
+			expect(hostVersion.version).toBe(host === "omp" ? "18.12.3" : expectedPiHostVersion());
 			console.log(`[real host] ${host} ${hostVersion.version}`);
 			harness = await PiTestHarness.create({
 				host,
@@ -244,7 +247,9 @@ forEachHost(import.meta.url, null, (host) => {
 			expect(toolHashes[1]).toBe(toolHashes[0]);
 			expect(toolBytes[1]).toBe(toolBytes[0]);
 			if (host === "pi") {
-				expect(toolHashes[0]).toBe(TOOL_BYTES_SHA256.pi);
+				const expectedHash = TOOL_BYTES_SHA256.pi.get(hostVersion.version);
+				if (!expectedHash) throw new Error(`Missing tool-list snapshot for Pi ${hostVersion.version}`);
+				expect(toolHashes[0]).toBe(expectedHash);
 				for (const request of captured) {
 					const tools = Array.isArray(request.body.tools) ? request.body.tools : [];
 					for (const tool of tools.filter(isRecord)) {

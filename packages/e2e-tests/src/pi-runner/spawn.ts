@@ -30,6 +30,10 @@ const HOST_PACKAGES: Record<PiRunnerHost, string> = {
   omp: "@oh-my-pi/pi-coding-agent",
 };
 
+export function expectedPiHostVersion(): string {
+  return process.env.MC_E2E_PI_VERSION ?? "0.87.1";
+}
+
 export function resolvePiPackageJson(host: PiRunnerHost = "pi"): string {
   const packageName = HOST_PACKAGES[host];
   // Host-version comparisons (for example a control run on an older Pi) pin
@@ -40,8 +44,8 @@ export function resolvePiPackageJson(host: PiRunnerHost = "pi"): string {
     : process.env.MC_E2E_OMP_PACKAGE_JSON;
   if (explicitPackageJson) return explicitPackageJson;
   if (host === "pi") {
-    // Host fixtures assert Pi 0.87.1; adding unit-test aliases must not silently move the lane.
-    const pinnedVersion = process.env.MC_E2E_PI_VERSION ?? "0.87.1";
+    // Adding an alias must not silently change the default host.
+    const pinnedVersion = expectedPiHostVersion();
     if (pinnedVersion) {
       const bunModules = join(REPO_ROOT, "node_modules/.bun");
       const prefix = `${packageName.replace("/", "+")}@${pinnedVersion}+`;

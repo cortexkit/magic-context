@@ -191,7 +191,10 @@ export function clearEmbeddingsForProject(
     return getClearAllEmbeddingsStatement(db).run(projectPath).changes;
 }
 
-/** Active memories for a project, and how many are embedded under `modelId`.
+export const EMBEDDABLE_MEMORIES_FOR_PROJECT = `FROM memories m
+    WHERE m.project_path = ? AND m.status IN ('active', 'permanent')`;
+
+/** Active and permanent memories for a project, and how many are embedded under `modelId`.
  *  Drives the `/ctx-embed` status `embedded / total` memory line. */
 export function getMemoryEmbedCoverage(
     db: Database,
@@ -206,8 +209,7 @@ export function getMemoryEmbedCoverage(
                    SELECT 1 FROM memory_embeddings e
                    WHERE e.memory_id = m.id AND e.model_id = ?
                ) THEN 1 ELSE 0 END) AS embedded
-             FROM memories m
-             WHERE m.project_path = ? AND m.status = 'active'`,
+             ${EMBEDDABLE_MEMORIES_FOR_PROJECT}`,
         )
         .get(modelId, projectPath) as { total?: number; embedded?: number } | undefined;
     return {

@@ -7,6 +7,7 @@ use subc_client_rs::config::{
 use subc_protocol::{ErrorBody, Frame, FrameType, ModuleHelloAckBody, PROTOCOL_VERSION};
 use subc_transport::{authenticate_server, read_frame, write_frame, ConnectionInfo, Endpoint};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::time::{self, timeout, Instant as TestInstant};
 
 const PROJECT: &str = "pj-catalog";
@@ -44,11 +45,25 @@ fn assert_elapsed(start: TestInstant, seconds: u64) {
 }
 
 async fn next(wire: &mut TcpStream) -> Frame {
-    timeout(Duration::from_secs(2), read_frame(wire))
+    read_frame(wire).await.unwrap().unwrap()
+}
+
+async fn next_with_deadline(wire: &mut TcpStream) -> Frame {
+    timeout(Duration::from_secs(2), next(wire))
         .await
         .expect("module frame deadline")
-        .unwrap()
-        .unwrap()
+}
+
+fn hold_catalog_clock() -> oneshot::Sender<()> {
+    time::pause();
+    // Paused Tokio time can still jump to the catalog deadline while the
+    // socket waits for the OS. A blocking task prevents auto-advance until
+    // the test drops the sender; the fake daemon decides when settings arrive.
+    let (release, hold) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = hold.blocking_recv();
+    });
+    release
 }
 
 async fn reply(wire: &mut TcpStream, frame: &Frame, ty: FrameType, body: impl serde::Serialize) {
@@ -130,7 +145,7 @@ async fn catalog_fixture(advertise_projects: bool) -> CatalogFixture {
     )
     .await
     .unwrap();
-    let hello = next(&mut wire).await;
+    let hello = next_with_deadline(&mut wire).await;
     assert_eq!(hello.header.ty, FrameType::Hello);
     let mut capabilities = vec!["config.gate".into()];
     if advertise_projects {
@@ -151,7 +166,7 @@ async fn catalog_fixture(advertise_projects: bool) -> CatalogFixture {
     )
     .await;
     let (handle, serve) = register.await.unwrap();
-    let declare = next(&mut wire).await;
+    let declare = next_with_deadline(&mut wire).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&declare.body).unwrap()["op"],
         "config.declare"
@@ -163,7 +178,7 @@ async fn catalog_fixture(advertise_projects: bool) -> CatalogFixture {
         json!({"op":"config.declare"}),
     )
     .await;
-    let user = next(&mut wire).await;
+    let user = next_with_deadline(&mut wire).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&user.body).unwrap(),
         json!({"op":"config.get"})
@@ -415,6 +430,7 @@ async fn setup_still_answers_immediately_after_a_project_refusal() {
 async fn sdk_passes_the_project_refusal_and_later_catalogs_still_queue_a_refresh() {
     let mut fixture = catalog_fixture(true).await;
     let request = head_catalog();
+    let _hold_clock = hold_catalog_clock();
     let CatalogFixture {
         handler,
         handle,
@@ -424,6 +440,7 @@ async fn sdk_passes_the_project_refusal_and_later_catalogs_still_queue_a_refresh
     let call = |channel| handler.dispatch_at(channel, &request, Instant::now(), Some(handle));
     let mut waiting = Box::pin(call(1));
     let get = tokio::select! {
+        biased;
         _ = &mut waiting => panic!("catalog answered before the project refresh"),
         get = next(wire) => get,
     };
@@ -432,6 +449,7 @@ async fn sdk_passes_the_project_refusal_and_later_catalogs_still_queue_a_refresh
         serde_json::from_slice::<Value>(&get.body).unwrap(),
         project_get
     );
+    assert!(waiting.as_mut().now_or_never().is_none());
     reply(
         wire,
         &get,
@@ -456,6 +474,7 @@ async fn cold_scoped_catalog_waits_for_project_settings_without_setup() {
     let view = fixture.project_view(Some(
         json!({"memory":{"enabled":false},"prompt_surface":{"default":"light"}}),
     ));
+    let _hold_clock = hold_catalog_clock();
     let CatalogFixture {
         handler,
         handle,
@@ -469,6 +488,7 @@ async fn cold_scoped_catalog_waits_for_project_settings_without_setup() {
     let answer = handler.dispatch_at(1, &request, Instant::now(), Some(handle));
     tokio::pin!(answer);
     let project = tokio::select! {
+        biased;
         answer = &mut answer => panic!("cold catalog answered before fetching project settings: {:?}", answer.map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap()["tools"].as_array().unwrap().iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>())),
         project = next(wire) => project,
     };
@@ -527,10 +547,7 @@ async fn cold_scoped_catalog_waits_for_project_settings_without_setup() {
     )
     .await
     .unwrap();
-    timeout(Duration::from_secs(2), serve)
-        .await
-        .unwrap()
-        .unwrap();
+    serve.await.unwrap();
 }
 
 #[tokio::test]

@@ -213,15 +213,29 @@ jobs:
 
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file plugin shard
+        id: unit-shard
         env:
           UNIT_MODE: ${{ matrix.mode }}
         run: bash scripts/ci/unit-plugin-run-whole-file-plugin-shard.sh "${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
         with:
           name: unit-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
           path: unit-junit.xml
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && steps.unit-shard.outcome == 'failure' }}
+        # The report only diagnoses the test failure; an upload error must not
+        # change the result already determined by the shard.
+        continue-on-error: true
+        with:
+          name: unit-plugin-hang-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-hang-report.txt
+          if-no-files-found: ignore
 
   slow-unit:
     name: Slow unit (${{ matrix.mode }})
@@ -261,16 +275,30 @@ jobs:
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - uses: ./.github/actions/restore-ci-dists
       - name: Run whole-file Pi shard
+        id: unit-shard
         env:
           UNIT_MODE: ${{ matrix.mode }}
         # Assertion shards keep one worker and the existing 60-second timeout.
         run: bash scripts/ci/unit-pi-plugin-run-whole-file-pi-shard.sh "${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
         with:
           name: unit-pi-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
           path: unit-junit.xml
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && steps.unit-shard.outcome == 'failure' }}
+        # The report only diagnoses the test failure; an upload error must not
+        # change the result already determined by the shard.
+        continue-on-error: true
+        with:
+          name: unit-pi-plugin-hang-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: unit-hang-report.txt
+          if-no-files-found: ignore
 
   check-plugin:
     name: Check (plugin)
@@ -470,8 +498,14 @@ jobs:
         run: bash scripts/ci/e2e-host-opencode-run-pinned-degraded-pass.sh
 
   e2e-host-pi:
-    name: E2E (Pi, host behavior)
+    name: E2E (Pi ${{ matrix.version }}, host behavior)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [0.87.1, 1.8.0]
+    env:
+      MC_E2E_PI_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
@@ -480,9 +514,8 @@ jobs:
         with:
           bun-version: latest
 
-      # Pi tests resolve the Pi binary via createRequire against
-      # @earendil-works/pi-coding-agent, which is a workspace dep of
-      # packages/pi-plugin. `bun install` brings it in.
+      # The host resolver selects the exact matrix version from the
+      # pi-plugin workspace aliases installed by Bun.
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
@@ -522,7 +555,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
-        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2, 2.4.3]
+        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2, 2.4.3, 2.4.4]
     env:
       MC_E2E_OPENCODE2_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
@@ -663,7 +696,8 @@ jobs:
   rust-dashboard:
     name: Rust (dashboard)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Two APT sources, each with three 90s index attempts and three 420s download attempts, can precede the build.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
@@ -677,8 +711,38 @@ jobs:
             ~/.cargo/git
             packages/dashboard/src-tauri/target
           key: ${{ runner.os }}-dashboard-cargo-${{ hashFiles('packages/dashboard/src-tauri/Cargo.lock') }}
+      # A slow Ubuntu mirror once exhausted three attempts while downloading dashboard packages.
+      - name: Prepare dashboard APT cache
+        id: dashboard-apt-cache
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --prepare-cache
+      - name: Restore dashboard APT archives
+        if: steps.dashboard-apt-cache.outputs.prefix != ''
+        uses: actions/cache/restore@v4
+        # A cache service failure only costs another package download.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-cache.outputs.prefix }}lookup
+          restore-keys: |
+            ${{ steps.dashboard-apt-cache.outputs.prefix }}
+            ${{ steps.dashboard-apt-cache.outputs.image }}
+            ${{ steps.dashboard-apt-cache.outputs.runner }}
       - name: Install dashboard Linux dependencies
         run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh
+      - name: Derive dashboard APT cache save key
+        id: dashboard-apt-save
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --save-cache-key
+      - name: Save dashboard APT archives
+        if: ${{ !cancelled() && steps.dashboard-apt-save.outputs.key != '' }}
+        uses: actions/cache/save@v4
+        # Keep packages that finished even if others failed; an upload error must not fail the job.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-save.outputs.key }}
       # Backend tests create schema fixtures through the sibling TypeScript packages.
       - name: Install dependencies
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -751,6 +815,10 @@ jobs:
         run: bash scripts/ci/rust-mc-module-lib-check-every-selected-test-executed.sh "${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
         with:
           name: rust-lib-results-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml

@@ -95,7 +95,9 @@ cd "$TEST_ROOT/mc-opencode"
 # Preserve npm's resolver error instead of diagnosing a missing DB much later.
 PLUGIN_TARBALL=$(npm pack --ignore-scripts --silent)
 mkdir -p "$TEST_ROOT/mc-install"
-if ! npm install --prefix "$TEST_ROOT/mc-install" --no-audit --no-fund \
+if ! npm-install-retry "OpenCode 1 plugin tarball" "$TEST_ROOT/mc-install/node_modules" \
+    test -f "$TEST_ROOT/mc-install/node_modules/@cortexkit/opencode-magic-context/dist/index.js" -- \
+    --prefix "$TEST_ROOT/mc-install" --no-audit --no-fund \
     "$TEST_ROOT/mc-opencode/$PLUGIN_TARBALL"; then
     echo "Magic Context dependency installation failed; the file: plugin cannot load."
     exit 1

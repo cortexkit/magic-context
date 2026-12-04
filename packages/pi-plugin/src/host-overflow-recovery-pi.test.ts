@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { detectOverflow } from "@magic-context/core/features/magic-context/overflow-detection";
@@ -7,12 +7,14 @@ import {
 	isProviderOverflowReconfirmed,
 	resetEmergencyRecoveryRegistryForTest,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
+import * as logger from "@magic-context/core/shared/logger";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import {
 	__setPiHostOverflowModuleLoaderForTests,
 	loadPiHostOverflowCheck,
 } from "./host-overflow-check-pi";
 import { handlePiSessionBeforeCompact } from "./index";
+import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { handlePiProviderFailure } from "./provider-error-recovery-pi";
 import { createTestDb } from "./test-utils.test";
 
@@ -195,6 +197,31 @@ describe("provider-overflow recovery from the host's overflow check", () => {
 		await Promise.all([loadPiHostOverflowCheck(), loadPiHostOverflowCheck()]);
 		await loadPiHostOverflowCheck();
 		expect(imports).toBe(1);
+	});
+
+	it.each([
+		[
+			"pi",
+			"[magic-context] host overflow check is not reachable from an extension on Pi; using Pi's overflow announcement instead",
+		],
+		[
+			"omp",
+			"[magic-context] host overflow check unavailable: @earendil-works/pi-ai did not load (test import failure); using Magic Context's overflow patterns only",
+		],
+	] as const)("logs the unavailable check once on %s", async (host, expected) => {
+		__setPiHarnessKindForTesting(host);
+		__setPiHostOverflowModuleLoaderForTests(async () => {
+			throw new Error("test import failure");
+		});
+		const log = spyOn(logger, "log").mockImplementation(() => {});
+		try {
+			expect(await loadPiHostOverflowCheck()).toBeUndefined();
+			expect(await loadPiHostOverflowCheck()).toBeUndefined();
+			expect(log.mock.calls).toEqual([[expected]]);
+		} finally {
+			log.mockRestore();
+			__setPiHarnessKindForTesting(undefined);
+		}
 	});
 });
 

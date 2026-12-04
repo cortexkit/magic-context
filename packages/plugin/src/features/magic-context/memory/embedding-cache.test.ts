@@ -7,7 +7,12 @@ import { Database, type Statement } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import { initializeDatabase } from "../storage-db";
-import { keepWorkerMemoryEmbeddings, maintainKeptWorkerMemoryEmbeddings } from "./embedding-cache";
+import {
+    getEmbeddingCacheSizeForTests,
+    keepWorkerMemoryEmbeddings,
+    maintainKeptWorkerMemoryEmbeddings,
+    peekProjectEmbeddings,
+} from "./embedding-cache";
 import {
     getProjectEmbeddings,
     resetEmbeddingCacheForTests,
@@ -84,6 +89,40 @@ describe("embedding-cache", () => {
             now += 10;
             const afterExpiry = getProjectEmbeddings(db, "/repo/project", "mock:model");
             expect(toNumbers(afterExpiry.get(memory.id))).toEqual([0, 1]);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it("evicts expired vectors of other projects on a cache hit or load", () => {
+        db = createTestDb();
+        setEmbeddingCacheTtlForTests(10);
+        const model = "mock:model";
+        const project = "/repo/live";
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "ARCHITECTURE_DECISIONS",
+            content: "Keep the live project's cached vectors.",
+        });
+        saveEmbedding(db, memory.id, new Float32Array([1, 0]), model);
+
+        let now = Date.now();
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
+        try {
+            getProjectEmbeddings(db, "/repo/old", model);
+            now += 1;
+            const live = getProjectEmbeddings(db, project, model);
+            expect(getEmbeddingCacheSizeForTests()).toBe(2);
+
+            now += 9;
+            expect(peekProjectEmbeddings(project, model)).toBe(live);
+            expect(toNumbers(live.get(memory.id))).toEqual([1, 0]);
+            expect(getEmbeddingCacheSizeForTests()).toBe(1);
+
+            now += 1;
+            const next = getProjectEmbeddings(db, "/repo/next", model);
+            expect(getEmbeddingCacheSizeForTests()).toBe(1);
+            expect(peekProjectEmbeddings("/repo/next", model)).toBe(next);
         } finally {
             clock.mockRestore();
         }

@@ -1,6 +1,6 @@
 {
 	"name": "@cortexkit/pi-magic-context",
-	"version": "0.49.102",
+	"version": "0.49.104",
 	"type": "module",
 	"description": "Pi and OMP coding agent extension for Magic Context — cross-session memory and context management",
 	"main": "dist/index.js",
@@ -90,6 +90,7 @@
 		"pi-coding-agent-086": "npm:@earendil-works/pi-coding-agent@0.86.0",
 		"pi-coding-agent-087": "npm:@earendil-works/pi-coding-agent@0.87.1",
 		"pi-coding-agent-130": "npm:@earendil-works/pi-coding-agent@1.3.0",
+		"pi-coding-agent-180": "npm:@earendil-works/pi-coding-agent@1.8.0",
 		"typebox": "^1.3.1",
 		"typescript": "^5.8.0"
 	},

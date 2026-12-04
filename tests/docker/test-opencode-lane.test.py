@@ -54,6 +54,7 @@ class OpenCodeLaneTests(unittest.TestCase):
             fixture.chmod(0o755)
             for command in ("npm", "magic-context", "node", "curl", "opencode", "sqlite3", "sleep"):
                 (root / "bin" / command).symlink_to(fixture.name)
+            (root / "bin/npm-install-retry").symlink_to(LANE.with_name("npm-install-retry.sh"))
             env = dict(os.environ, HOME=str(root / "home"), TMPDIR=str(root / "tmp"),
                        PATH=f"{root}/bin:{os.environ['PATH']}", MC_E2E_TEST_ROOT=str(root / "test"), CI="true")
             for var in ("CONFIG", "DATA", "CACHE", "STATE", "RUNTIME"):
@@ -77,7 +78,16 @@ class OpenCodeLaneTests(unittest.TestCase):
 COMMANDS = r'''#!/usr/bin/env bash
 set -euo pipefail
 case "${0##*/}" in
-    npm) if [[ "$1" == pack ]]; then echo fixture.tgz; fi ;;
+    npm)
+        if [[ "$1" == pack ]]; then
+            echo fixture.tgz
+        else
+            while [[ "$1" != --prefix ]]; do shift; done
+            plugin="$2/node_modules/@cortexkit/opencode-magic-context/dist"
+            mkdir -p "$plugin"
+            touch "$plugin/index.js"
+        fi
+        ;;
     magic-context)
         printf '%s\n' 'Magic Context is not installed there (run setup to add it)' \
             'OpenCode session database not yet created' 'Everything looks good!'

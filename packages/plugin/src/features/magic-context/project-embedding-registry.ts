@@ -62,6 +62,7 @@ import {
     logLocalEmbeddingPoolingUnavailableOnce,
 } from "./memory/local-embedding-pooling";
 import {
+    EMBEDDABLE_MEMORIES_FOR_PROJECT,
     getMemoryEmbedCoverage,
     saveEmbeddingIfHashMatches,
 } from "./memory/storage-memory-embeddings";
@@ -2885,8 +2886,7 @@ function isUnembeddedMemoryRow(row: unknown): row is UnembeddedMemoryRow {
     );
 }
 
-const UNEMBEDDED_MEMORIES_FOR_PROJECT = `FROM memories m
-    WHERE m.project_path = ? AND m.status IN ('active', 'permanent')
+const UNEMBEDDED_MEMORIES_FOR_PROJECT = `${EMBEDDABLE_MEMORIES_FOR_PROJECT}
       AND NOT EXISTS (
           SELECT 1 FROM memory_embeddings me WHERE me.memory_id = m.id AND me.model_id = ?
       )`;
@@ -2924,9 +2924,9 @@ export type EmbedMemoriesOutcome =
     /** No active or permanent memory in this project is missing a vector for the current model. */
     | { kind: "done" }
     /** A batch ran; `count` rows were saved. More rows may still be pending. */
-    | { kind: "embedded"; count: number }
-    /** The provider produced no result for the batch (for example, it is not loaded). */
-    | { kind: "unavailable" }
+    | { kind: "embedded"; count: number; missingCount?: number }
+    /** A busy host deferred the batch, or the provider produced no result. */
+    | { kind: "unavailable"; reason: "busy" | "provider"; missingCount?: number }
     /** The provider call threw. The error has already been logged. */
     | { kind: "failed"; error: unknown };
 
@@ -2945,15 +2945,20 @@ export async function embedUnembeddedMemoriesForProjectOutcome(
     projectIdentity: string,
     batchSize = 10,
 ): Promise<EmbedMemoriesOutcome> {
-    if (isEmbeddingHostBusy()) return { kind: "unavailable" };
+    if (isEmbeddingHostBusy()) return { kind: "unavailable", reason: "busy" };
     const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
     if (!snapshot?.enabled) return { kind: "disabled" };
 
     const normalizedBatchSize = Math.max(1, Math.floor(batchSize));
-    const memories = getLoadUnembeddedMemoriesStatement(db)
-        .all(projectIdentity, snapshot.modelId, normalizedBatchSize)
-        .filter(isUnembeddedMemoryRow);
+    const rows = getLoadUnembeddedMemoriesStatement(db).all(
+        projectIdentity,
+        snapshot.modelId,
+        normalizedBatchSize,
+    );
+    const memories = rows.filter(isUnembeddedMemoryRow);
     if (memories.length === 0) return { kind: "done" };
+    // A full batch cannot tell us whether more memories are missing.
+    const backlog = rows.length < normalizedBatchSize ? { missingCount: rows.length } : {};
 
     try {
         const result = await embedItemsForProject(
@@ -2967,7 +2972,7 @@ export async function embedUnembeddedMemoriesForProjectOutcome(
             db,
             projectIdentity,
         );
-        if (!result) return { kind: "unavailable" };
+        if (!result) return { kind: "unavailable", reason: "provider", ...backlog };
 
         let embeddedCount = 0;
         db.transaction(() => {
@@ -2994,9 +2999,14 @@ export async function embedUnembeddedMemoriesForProjectOutcome(
                 .filter((memory) => result.vectors.has(`memory:${memory.id}`))
                 .map((memory) => String(memory.id)),
         );
-        return { kind: "embedded", count: embeddedCount };
+        return { kind: "embedded", count: embeddedCount, ...(embeddedCount === 0 ? backlog : {}) };
     } catch (error) {
-        log("[magic-context] failed to proactively embed missing memories:", error);
+        const missing =
+            backlog.missingCount === undefined ? "" : ` (${backlog.missingCount} missing at check)`;
+        log(
+            `[magic-context] proactive memory embedding failed for project ${projectIdentity}${missing}:`,
+            error,
+        );
         return { kind: "failed", error };
     }
 }
@@ -3755,7 +3765,7 @@ export interface EmbeddingCoverageStatus {
     synapseDescriptor?: SynapseLaneDescriptor;
     /** This session's compartment-chunk coverage. */
     session: { embedded: number; total: number };
-    /** Project-wide active-memory coverage. `memoryEnabled: false` means memory
+    /** Project-wide active and permanent memory coverage. `memoryEnabled: false` means memory
      *  is turned off, so no memory rows are embedded. */
     memories: { embedded: number; total: number; memoryEnabled?: boolean };
     /** Project-wide git-commit coverage (only meaningful when gitEnabled). */

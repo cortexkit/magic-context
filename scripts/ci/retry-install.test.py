@@ -40,6 +40,8 @@ if mode == 'stall' or (mode == 'stall-once' and count == 1):
     time.sleep(float(stall_delay))
 if mode == 'fail-twice' and count < 3:
     sys.exit(9)
+if mode == 'permanent-error':
+    sys.exit(64)
 if mode == 'dirty':
     partial = Path('partial')
     if count == 1:
@@ -86,6 +88,11 @@ class RetryInstallTests(unittest.TestCase):
         self.check_attempts(result, 3)
         for number in (1, 2):
             self.assertIn(f"attempt {number}/3 failed (exit code 9); retrying", result.stderr)
+
+    def test_permanent_error_is_not_retried(self):
+        result = self.run_stub("permanent-error", "--no-retry-exit", "64")
+        self.assertEqual(result.returncode, 64, result.stderr)
+        self.check_attempts(result, 1)
 
     def test_always_stalling_fails_after_three_attempts(self):
         start = time.monotonic()

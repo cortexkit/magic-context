@@ -127,11 +127,42 @@ jobs:
         with:
           targets: ${{ matrix.settings.target }}
 
-      - name: Install Linux dependencies
+      # A slow Ubuntu mirror once exhausted three attempts while downloading dashboard packages.
+      - name: Prepare dashboard APT cache
+        id: dashboard-apt-cache
         if: contains(matrix.settings.host, 'ubuntu')
         # xdg-utils: the AppImage bundler copies xdg-open in for the opener plugin
         # (help links open in the browser). The x64 image ships it; ARM64 does not.
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --prepare-cache xdg-utils
+      - name: Restore dashboard APT archives
+        if: steps.dashboard-apt-cache.outputs.prefix != ''
+        uses: actions/cache/restore@v4
+        # A cache service failure only costs another package download.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-cache.outputs.prefix }}lookup
+          restore-keys: |
+            ${{ steps.dashboard-apt-cache.outputs.prefix }}
+            ${{ steps.dashboard-apt-cache.outputs.image }}
+            ${{ steps.dashboard-apt-cache.outputs.runner }}
+      - name: Install Linux dependencies
+        if: contains(matrix.settings.host, 'ubuntu')
         run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh xdg-utils
+      - name: Derive dashboard APT cache save key
+        id: dashboard-apt-save
+        if: ${{ !cancelled() && contains(matrix.settings.host, 'ubuntu') }}
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --save-cache-key
+      - name: Save dashboard APT archives
+        if: ${{ !cancelled() && steps.dashboard-apt-save.outputs.key != '' }}
+        uses: actions/cache/save@v4
+        # Keep packages that finished even if others failed; an upload error must not fail the job.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-save.outputs.key }}
 
       - name: Install dependencies
         shell: bash
