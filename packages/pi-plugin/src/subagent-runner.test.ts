@@ -90,10 +90,20 @@ function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
 	stdinStream.setEncoding("utf8");
 	const stdoutStream = stdout ? new PassThrough() : null;
 	const stderrStream = new PassThrough();
+	const reading = Promise.withResolvers<void>();
+	stdoutStream?.on("newListener", (event) => {
+		if (event === "data") reading.resolve();
+	});
 	let stdinText = "";
+	const stdinWaiters = new Map<string, () => void>();
 	const stdinEnded = new Promise<void>((resolve) => {
 		stdinStream.on("data", (chunk) => {
 			stdinText += chunk;
+			for (const [part, wake] of stdinWaiters) {
+				if (!stdinText.includes(part)) continue;
+				stdinWaiters.delete(part);
+				wake();
+			}
 		});
 		stdinStream.on("end", () => resolve());
 	});
@@ -159,10 +169,20 @@ function createMockChild({ stdout = true }: { stdout?: boolean } = {}) {
 			stderrStream.write(text);
 		},
 		waitForStdinEnd: () => stdinEnded,
+		reading: reading.promise,
+		waitForStdinText(part: string) {
+			if (stdinText.includes(part)) return Promise.resolve();
+			return new Promise<void>((resolve) => stdinWaiters.set(part, resolve));
+		},
 		killSignals,
 	};
 
 	return child;
+}
+
+async function awaitChildSignal(signal: Promise<void>, run: Promise<unknown>) {
+	const event = await Promise.race([signal.then(() => "signal"), run]);
+	expect(event).toBe("signal");
 }
 
 function runnerWith(
@@ -325,7 +345,11 @@ describe("subagent-runner pure helpers", () => {
 	it("returns null text when no assistant message exists", () => {
 		expect(
 			__test.extractFinalAssistant([{ role: "user", content: [] }, null]),
-		).toEqual({ text: null, stopReason: null, errorMessage: null });
+		).toEqual({
+			text: null,
+			stopReason: null,
+			errorMessage: null,
+		});
 	});
 
 	it.each([
@@ -4013,8 +4037,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			model: "anthropic/primary",
 			fallbackModels: ["openai/fallback"],
 			cwd: "/workspace/project",
-			timeoutMs: 500,
 		});
+		await awaitChildSignal(child.reading, resultPromise);
 		child.writeStdoutLine(
 			agentEnd([
 				{ role: "assistant", content: [{ type: "text", text: "done" }] },
@@ -4141,7 +4165,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			]),
 		);
 		first.emitClose(0);
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		await awaitChildSignal(second.reading, resultPromise);
 		second.writeStdoutLine(
 			agentEnd([
 				{
@@ -4320,7 +4344,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			]),
 		);
 		first.emitClose(0);
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		await awaitChildSignal(second.reading, resultPromise);
 		second.writeStdoutLine(
 			agentEnd([
 				{
@@ -4346,15 +4370,23 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
 
-		const result = await runner.run({ ...baseOptions, timeoutMs: 20 });
-
-		expect(result.ok).toBe(false);
-		if (!result.ok) {
-			expect(result.reason).toBe("timeout");
-			expect(result.error).toContain("20ms");
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+		try {
+			const run = runner.run({ ...baseOptions, timeoutMs: 20 });
+			await awaitChildSignal(child.reading, run);
+			jest.advanceTimersByTime(19);
+			expect(child.killSignals).toEqual([]);
+			jest.advanceTimersByTime(1);
+			const result = await run;
+			expect(result).toMatchObject({
+				ok: false,
+				reason: "timeout",
+				error: expect.stringContaining("20ms"),
+			});
+			expect(child.killSignals).toEqual(["SIGTERM"]);
+		} finally {
+			jest.useRealTimers();
 		}
-		expect(child.kill).toHaveBeenCalledWith("SIGTERM");
-		expect(child.killSignals).toEqual(["SIGTERM"]);
 	});
 
 	it("returns abort without spawning when caller signal is already aborted", async () => {
@@ -4532,7 +4564,7 @@ describe("child observability", () => {
 				const child = createMockChild();
 				const { runner } = runnerWith(child);
 				const run = runner.run(baseOptions);
-				await new Promise((resolve) => setTimeout(resolve, 10));
+				await awaitChildSignal(child.reading, run);
 				const text = changed ? "another persona" : baseOptions.systemPrompt;
 				const event = {
 					type: "mc_system_prompt",
@@ -4568,7 +4600,7 @@ describe("child observability", () => {
 			const child = createMockChild();
 			const { runner } = runnerWith(child);
 			const run = runner.run(baseOptions);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await awaitChildSignal(child.reading, run);
 			const messages = [
 				{
 					role: "assistant",
@@ -4625,7 +4657,7 @@ describe("child observability", () => {
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
 		const run = runner.run({ ...baseOptions, agent: "dreamer-classifier" });
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await awaitChildSignal(child.reading, run);
 		for (let n = 0; n < 5; n++)
 			child.writeStdoutLine({
 				type: "message_end",
@@ -4647,7 +4679,7 @@ it("accepts provenance redirected to chunked stderr by Pi's output guard", async
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
 		const run = runner.run(baseOptions);
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await awaitChildSignal(child.reading, run);
 		const line = `${JSON.stringify({
 			type: "mc_system_prompt",
 			...promptFingerprint("replacement"),
@@ -4686,8 +4718,7 @@ describe("Pi dreamer prompt-token budget", () => {
 			agent: "dreamer-memory-mapper",
 			tokenBudget: 100,
 		});
-		for (let i = 0; i < 100 && spawnImpl.mock.calls.length === 0; i++)
-			await new Promise((resolve) => setTimeout(resolve, 1));
+		await awaitChildSignal(child.reading, run);
 		expect(spawnImpl.mock.calls[0]?.[1]).toContain("json");
 		child.writeStdoutLine({
 			type: "message_end",
@@ -4721,12 +4752,7 @@ describe("Pi dreamer prompt-token budget", () => {
 			agent: "dreamer-memory-mapper",
 			tokenBudget,
 		});
-		for (
-			let i = 0;
-			i < 100 && !child.stdinText.includes("dreamer-initial");
-			i++
-		)
-			await new Promise((resolve) => setTimeout(resolve, 1));
+		await awaitChildSignal(child.waitForStdinText("dreamer-initial"), run);
 		expect(child.stdinText).toContain("dreamer-initial");
 		expect(spawnImpl.mock.calls[0]?.[1]).toContain("rpc");
 		return { child, run, spawnImpl };
@@ -4747,12 +4773,9 @@ describe("Pi dreamer prompt-token budget", () => {
 			agent: "dreamer-memory-mapper",
 			tokenBudget: 100,
 		});
-		for (
-			let i = 0;
-			i < 100 && !kids[0]?.stdinText.includes("dreamer-initial");
-			i++
-		)
-			await new Promise((resolve) => setTimeout(resolve, 1));
+		const starter = kids[0];
+		if (!starter) throw new Error("missing dreamer child fixture");
+		await awaitChildSignal(starter.waitForStdinText("dreamer-initial"), run);
 		kids[0]?.writeStdoutLine({
 			type: "response",
 			command: "prompt",
@@ -4767,8 +4790,9 @@ describe("Pi dreamer prompt-token budget", () => {
 			"No API key found for openai-codex.",
 			2,
 		);
-		for (let i = 0; i < 100 && spawnImpl.mock.calls.length < 2; i++)
-			await new Promise((resolve) => setTimeout(resolve, 1));
+		const fallback = kids[1];
+		if (!fallback) throw new Error("missing fallback dreamer child fixture");
+		await awaitChildSignal(fallback.reading, run);
 		kids[1]?.writeStdoutLine({
 			type: "message_end",
 			message: {
@@ -4860,7 +4884,7 @@ describe("Pi dreamer prompt-token budget", () => {
 				content: [{ type: "toolCall", name: "read" }],
 			},
 		});
-		await new Promise((resolve) => setTimeout(resolve, 5));
+		await awaitChildSignal(child.waitForStdinText("dreamer-finalize"), run);
 		expect(child.stdinText.match(/dreamer-finalize/g)).toHaveLength(1);
 		expect(child.stdinText).toContain("no more tool calls");
 		expect(JSON.stringify(spawnImpl.mock.calls[0]?.[1])).toBe(argsBefore);
