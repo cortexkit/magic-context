@@ -399,19 +399,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             let settings = config.clone();
             let mural_settings = config.clone();
             Arc::new(
-                crate::dreamer::engine::Engine::new(
-                    format!("ck-mc:{}", std::process::id()),
-                    crate::dreamer::tasks(),
-                )
-                .with_embedding(Arc::new(move |root: &str| {
-                    settings.resolve(Some(root), "", 0).embedding
-                }))
-                .with_mural_enabled(Arc::new(move |root, project| {
-                    mural_settings
-                        .resolve_for_project(Some(root), Some(project), "", 0)
-                        .mural_enabled
-                }))
-                .with_leases(client.role_leases()),
+                crate::dreamer::engine::Engine::for_process(crate::dreamer::tasks())
+                    .with_embedding(Arc::new(move |root: &str| {
+                        settings.resolve(Some(root), "", 0).embedding
+                    }))
+                    .with_mural_enabled(Arc::new(move |root, project| {
+                        mural_settings
+                            .resolve_for_project(Some(root), Some(project), "", 0)
+                            .mural_enabled
+                    }))
+                    .with_leases(client.role_leases()),
             )
         });
         // The app reads hear of every change the module's writers make to
@@ -1484,8 +1481,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .inner
                     .dreamer_enabled
                     .store(settings.is_some(), Ordering::Relaxed);
-                if let Some(settings) = settings {
-                    let now = now_ms();
+                let now = now_ms();
+                let recovered = engine.start(&db, now);
+                if let Some(settings) = settings.filter(|_| recovered) {
                     engine.retain_projects(&settings);
                     // Finding each project's folder runs git, so it runs off
                     // the async threads.

@@ -26,10 +26,12 @@ impl Task for FromApplied {
 }
 
 fn restarting_engine(holder: &str, db: &ContextDb, settings: &Settings) -> Arc<Engine> {
-    let engine = Arc::new(
-        Engine::new(holder, vec![Box::new(FromApplied)])
-            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
-    );
+    let mut engine = Engine::new(holder, vec![Box::new(FromApplied)])
+        .with_leases(crate::dreamer::lease_double::SampleLeases::granting());
+    if holder == OLD_HOLDER {
+        engine.pid = i32::MAX as u32;
+    }
+    let engine = Arc::new(engine);
     engine.see_project(db, PROJECT, FOLDER, profile(), settings, 1);
     engine
 }
@@ -56,6 +58,90 @@ fn spend(db: &ContextDb) -> Vec<Spend> {
         .collect::<rusqlite::Result<_>>()
     })
     .unwrap()
+}
+
+#[test]
+fn restart_same_pid_does_not_mean_same_lock_holder() {
+    let first = process_holder(1);
+    let second = process_holder(1);
+    assert_ne!(first, second);
+    assert!(first.starts_with("ck-mc:") && second.starts_with("ck-mc:"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_retries_recovery_before_dispatch_or_manual_admission() {
+    let (_dir, db) = fixture();
+    let settings = Settings::default();
+    let engine = restarting_engine("new", &db, &settings);
+    let now = now_ms();
+    make_due(&db);
+    let owner = OwnerKey::project(PROJECT);
+    let old = db.with_connection(|conn| {
+        let run = store::start_run(conn, &owner, KIND, KIND, "swe", now).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_interruption BEFORE UPDATE OF outcome ON dream_task_runs
+              WHEN NEW.outcome = 'interrupted' BEGIN SELECT RAISE(ABORT, 'cut rejected'); END;",
+        )
+        .unwrap();
+        run
+    });
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[
+            Ends::Spent("ok", 1),
+            Ends::Spent("ok", 1),
+            Ends::Spent("ok", 1),
+        ],
+    ));
+    let logs = crate::test_log::capture();
+    assert!(!engine.start(&db, now));
+    engine.tick(&db, &client, &settings, now);
+    settled(&engine).await;
+    assert!(matches!(
+        engine.run_now_check(&db, PROJECT, KIND, now),
+        Err(RunNowRefused::Recovering)
+    ));
+    assert!(matches!(
+        engine.run_now(&db, &client, &settings, PROJECT, KIND),
+        Err(RunNowRefused::Recovering)
+    ));
+    assert!(client.children().is_empty());
+    assert_eq!(spend(&db), [(None, None, 0, None)]);
+    let failure = "ck-mc: dreamer: closing interrupted runs failed";
+    assert_eq!(logs.count(failure), 1);
+
+    db.with_connection(|conn| conn.execute_batch("BEGIN IMMEDIATE;").unwrap());
+    engine.tick(&db, &client, &settings, now);
+    assert_eq!(
+        logs.count(failure),
+        2,
+        "a different SQLite failure class is reported"
+    );
+    db.with_connection(|conn| {
+        conn.execute_batch("ROLLBACK; DROP TRIGGER reject_interruption;")
+            .unwrap()
+    });
+    engine.tick(&db, &client, &settings, now);
+    settled(&engine).await;
+    let rows = spend(&db);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].0.as_deref(), rows[0].1),
+        (Some("interrupted"), Some(now))
+    );
+    assert_eq!(rows[1].0.as_deref(), Some("applied"));
+    assert_eq!(client.children().len(), 3);
+
+    let later = db
+        .with_connection(|conn| store::start_run(conn, &owner, KIND, KIND, "swe", now))
+        .unwrap();
+    assert_ne!(old, later);
+    engine.tick(&db, &client, &settings, now);
+    assert_eq!(
+        spend(&db)[2],
+        (None, None, 0, None),
+        "a successful recovery must not be repeated"
+    );
 }
 
 #[tokio::test(start_paused = true)]

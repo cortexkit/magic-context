@@ -669,7 +669,15 @@ async fn restart_waits_out_the_dead_roles_lease_and_a_later_lease_loss_is_not_a_
                 start,
                 start + LOCK_MS
             )?);
-            restart::start_run(conn, &due, "classify-memories", "swe", start, holder)
+            restart::start_run(
+                conn,
+                &due,
+                "classify-memories",
+                "swe",
+                start,
+                holder,
+                i32::MAX as u32,
+            )
         })
         .unwrap();
     db.with_connection(|conn| {

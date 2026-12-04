@@ -303,10 +303,14 @@ pub fn finish_slot(
     end: &RunEnd,
     settled: &Settled,
     now: i64,
+    holder: &str,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(due) = restart::finish_claim(&tx, due, run, holder, now)? else {
+        return Ok(());
+    };
     finish_run(&tx, run, end, now)?;
-    settle_slot(&tx, due, settled, None, now)?;
+    settle_slot(&tx, &due, settled, None, now)?;
     tx.commit()
 }
 
@@ -560,7 +564,11 @@ pub(super) fn resumed_budget(
 ) -> rusqlite::Result<RunBudget> {
     let journal = restart::journal_predecessor(conn, run)?;
     let prior = match journal {
-        Some(Some(_)) if !same_slot(conn, due)? => None,
+        Some(Some(_))
+            if !same_slot(conn, due)? && !restart::same_redirected_slot(conn, due, run)? =>
+        {
+            None
+        }
         Some(prior) => prior,
         None => resume_predecessor(conn, due, Some(run), false)?,
     };

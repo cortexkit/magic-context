@@ -61,8 +61,8 @@ use crate::routing::{Router, DREAM_DEMANDS};
 use crate::summary::account_wait::ROUTING_NOT_READY;
 use crate::workspace_members::{Lookup, WorkspaceMembers};
 
-/// How long a lock lasts without renewal: longer than one batch may take,
-/// so a live run always renews it before it lapses.
+/// How long a lock lasts without renewal: longer than one model batch.
+/// A stalled writer can still be alive when its lock expires.
 const LOCK_MS: i64 = run::RUN_TIMEOUT.as_millis() as i64 + 5 * 60_000;
 
 /// How often the engine looks for due tasks. A schedule names minutes, so a
@@ -254,10 +254,24 @@ struct Project {
     settings: Settings,
 }
 
+#[derive(Default)]
+struct StartupRecovery {
+    ready: bool,
+    reported: Vec<RecoveryFailure>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryFailure {
+    Sqlite(rusqlite::ErrorCode),
+    StoreRead,
+}
+
 /// The dreamer of one module process.
 pub struct Engine {
     /// Names this process in the locks it holds.
     holder: String,
+    pid: u32,
+    recovery: Mutex<StartupRecovery>,
     tasks: Vec<Box<dyn Task>>,
     projects: Mutex<HashMap<String, Project>>,
     /// Where the person's own tasks run ([`Task::global`]): the first project
@@ -308,11 +322,25 @@ pub type EmbeddingSource = Arc<dyn Fn(&str) -> Option<crate::embedding::Provider
 type MuralEnabled = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 impl Engine {
+    /// Two processes with the same numeric PID must still be distinct lock
+    /// holders when they share the store across process namespaces.
+    pub(crate) fn for_process(tasks: Vec<Box<dyn Task>>) -> Self {
+        static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        Self::new(
+            HOLDER
+                .get_or_init(|| process_holder(std::process::id()))
+                .clone(),
+            tasks,
+        )
+    }
+
     /// An engine whose runs open no lease until [`Self::with_leases`] gives
     /// it Entorhinal: until then every run is skipped as unanswered.
     pub fn new(holder: impl Into<String>, tasks: Vec<Box<dyn Task>>) -> Self {
         Self {
             holder: holder.into(),
+            pid: std::process::id(),
+            recovery: Mutex::default(),
             tasks,
             projects: Mutex::default(),
             global: Mutex::default(),
@@ -381,15 +409,26 @@ impl Engine {
         }
     }
 
-    /// Close the runs a stopped process left open and recover eligible slots.
-    /// Called once at start, before dispatch can read the schedules.
-    pub fn start(&self, db: &ContextDb, now: i64) {
-        match db.with_connection(|conn| restart::recover(conn, now, restart::holder_is_gone)) {
+    /// Recover before dispatch. If the startup attempt fails, a later round
+    /// or Run Now can try again, but a successful pass is never repeated.
+    pub fn start(&self, db: &ContextDb, now: i64) -> bool {
+        let mut state = self.recovery.lock().expect("dreamer recovery");
+        if state.ready {
+            return true;
+        }
+        match db.with_connection(|conn| {
+            restart::recover(
+                conn,
+                now,
+                restart::pid_namespace().as_deref(),
+                restart::probe_pid,
+            )
+        }) {
             Ok(recovery) => {
                 if recovery.closed > 0 {
                     tracing::info!(
                         closed_count = %recovery.closed,
-                        "ck-mc: dreamer: runs left open by a stopped process were marked interrupted"
+                        "ck-mc: dreamer: open runs were marked interrupted during startup recovery"
                     );
                 }
                 for retry in recovery.retries {
@@ -406,15 +445,25 @@ impl Engine {
                         "ck-mc: dreamer: an interrupted task reached the same-slot resume limit"
                     );
                 }
-                for kind in recovery.unproven {
+                for kind in recovery.alive {
                     tracing::info!(
                         %kind,
-                        "ck-mc: dreamer: an interrupted task could not resume because its previous writer was not proven stopped"
+                        "ck-mc: dreamer: an interrupted task did not resume because its previous writer is still running"
                     );
                 }
+                state.ready = true;
+                true
             }
             Err(error) => {
-                tracing::warn!(%error, "ck-mc: dreamer: closing interrupted runs failed")
+                let class = match error {
+                    rusqlite::Error::SqliteFailure(code, _) => RecoveryFailure::Sqlite(code.code),
+                    _ => RecoveryFailure::StoreRead,
+                };
+                if !state.reported.contains(&class) {
+                    tracing::warn!(?class, "ck-mc: dreamer: closing interrupted runs failed");
+                    state.reported.push(class);
+                }
+                false
             }
         }
     }
@@ -949,6 +998,9 @@ impl Engine {
         settings: &Settings,
         now: i64,
     ) {
+        if !self.start(db, now) {
+            return;
+        }
         let due = match db.with_connection(|conn| store::due(conn, now)) {
             Ok(due) => due,
             Err(error) => {
@@ -1675,7 +1727,7 @@ impl Engine {
             close(leases).await;
             return;
         }
-        let (run, end) = match begin_run(db, &due, &kind, profile, Some(&self.holder)) {
+        let (run, end) = match begin_run(db, &due, &kind, profile, Some((&self.holder, self.pid))) {
             Ok(run_id) => {
                 let end = self
                     .run_task(
@@ -1831,7 +1883,7 @@ impl Engine {
         // as it is.
         let now = now_ms();
         if let Err(error) = db.with_connection(|conn| match run {
-            Some(run) => store::finish_slot(conn, due, run, end, &settled, now),
+            Some(run) => store::finish_slot(conn, due, run, end, &settled, now, &self.holder),
             None => store::settle_slot(conn, due, &settled, None, now).map(drop),
         }) {
             tracing::warn!(
@@ -1856,8 +1908,8 @@ impl Engine {
     }
 
     /// Why the person can't start `kind` for `project` now, or the profile's
-    /// task id it would run with the project's schedule row. Reads only: the
-    /// preview of a run-now asks this, and the run asks it again.
+    /// task id it would run with the project's schedule row. Recovery must
+    /// succeed before the preview or the run reads the schedule.
     pub fn run_now_check(
         &self,
         db: &ContextDb,
@@ -1865,6 +1917,9 @@ impl Engine {
         kind: &str,
         now: i64,
     ) -> Result<store::Due, RunNowRefused> {
+        if !self.start(db, now) {
+            return Err(RunNowRefused::Recovering);
+        }
         // The admission a scheduled run takes: a project whose memory pack
         // was refused runs no nightly task. Such a project is also forgotten
         // as seen, and the person is told the same.
@@ -2696,6 +2751,8 @@ fn write_locked<T>(
 /// Why a person's run-now can't start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunNowRefused {
+    /// Startup could not yet recover the runs and schedules left by a restart.
+    Recovering,
     /// No session of the project has been set up in this process, so the
     /// engine doesn't know its folder or profile; or the project's memory
     /// pack was refused, so it runs no nightly task.
@@ -2722,10 +2779,12 @@ fn begin_run(
     due: &store::Due,
     kind: &str,
     profile: &Profile,
-    scheduled_holder: Option<&str>,
+    scheduled_writer: Option<(&str, u32)>,
 ) -> Result<i64, String> {
-    match db.with_connection(|conn| match scheduled_holder {
-        Some(holder) => restart::start_run(conn, due, kind, &profile.name, now_ms(), holder),
+    match db.with_connection(|conn| match scheduled_writer {
+        Some((holder, pid)) => {
+            restart::start_run(conn, due, kind, &profile.name, now_ms(), holder, pid)
+        }
         None => store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms()),
     }) {
         Ok(id) => {
@@ -2734,6 +2793,12 @@ fn begin_run(
         }
         Err(error) => Err(format!("recording the run failed: {error}")),
     }
+}
+
+fn process_holder(pid: u32) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let nonce = RandomState::new().hash_one((pid, std::time::SystemTime::now()));
+    format!("ck-mc:{pid}:{nonce:016x}")
 }
 
 /// Close every watch of `leases`, releasing their roles, and wait until

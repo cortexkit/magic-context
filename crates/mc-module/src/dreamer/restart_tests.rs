@@ -5,7 +5,31 @@ use crate::dreamer::engine::Engine;
 const START: i64 = 1_800_000_000_000;
 const CRON: &str = "0 5 * * *";
 const HOLDER: &str = "ck-mc:2147483647";
+const DEAD_PID: u32 = i32::MAX as u32;
 const CLASSIFY: &str = tasks::classify::KIND;
+
+fn start_run(
+    conn: &mut Connection,
+    due: &Due,
+    kind: &str,
+    profile: &str,
+    now: i64,
+    holder: &str,
+) -> rusqlite::Result<i64> {
+    super::start_run(conn, due, kind, profile, now, holder, DEAD_PID)
+}
+
+fn recover(
+    conn: &mut Connection,
+    now: i64,
+    probe: impl Fn(u32) -> Liveness,
+) -> rusqlite::Result<Recovery> {
+    super::recover(conn, now, pid_namespace().as_deref(), probe)
+}
+
+fn dead(_: u32) -> Liveness {
+    Liveness::Gone
+}
 
 fn claim(conn: &mut Connection, owner: &OwnerKey, task: &str, kind: &str, now: i64) -> i64 {
     let due = store::schedule_of(conn, owner, task).unwrap().unwrap();
@@ -80,13 +104,11 @@ fn restart_two_retries_then_next_cron_starts_a_new_occurrence() {
     store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
     for (offset, number) in [(0, 1), (DELAY_MS, 2)] {
         claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START + offset);
-        let recovery = recover(&mut conn, START + offset, |_| true).unwrap();
+        let recovery = recover(&mut conn, START + offset, dead).unwrap();
         assert_eq!(recovery.retries[0].number, number);
         assert_eq!(slot(&conn, &owner, CLASSIFY), START + offset + DELAY_MS);
         assert_eq!(
-            recover(&mut conn, START + offset + 1, |_| true)
-                .unwrap()
-                .closed,
+            recover(&mut conn, START + offset + 1, dead).unwrap().closed,
             0
         );
         assert_eq!(slot(&conn, &owner, CLASSIFY), START + offset + DELAY_MS);
@@ -95,16 +117,277 @@ fn restart_two_retries_then_next_cron_starts_a_new_occurrence() {
     }
     let third = START + 2 * DELAY_MS;
     claim(&mut conn, &owner, CLASSIFY, CLASSIFY, third);
-    let recovery = recover(&mut conn, third, |_| true).unwrap();
+    let recovery = recover(&mut conn, third, dead).unwrap();
     assert!(recovery.retries.is_empty());
     assert_eq!(recovery.limited, [CLASSIFY]);
     let next = cron::next_due(CRON, third).unwrap();
     assert_eq!(slot(&conn, &owner, CLASSIFY), next);
     let fourth = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, next);
     assert_eq!(journal_predecessor(&conn, fourth).unwrap(), Some(None));
+    assert_eq!(recover(&mut conn, next, dead).unwrap().retries[0].number, 1);
+}
+
+#[test]
+fn restart_backward_clock_cannot_rearm_the_limited_occurrence() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    let occurrence = cron::next_due(CRON, START).unwrap();
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    claim(&mut conn, &owner, CLASSIFY, CLASSIFY, occurrence);
+    let set_back = occurrence - 60 * 60_000;
+    for (at, number) in [(set_back, 1), (set_back + DELAY_MS, 2)] {
+        assert_eq!(
+            recover(&mut conn, at, dead).unwrap().retries[0].number,
+            number
+        );
+        claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at + DELAY_MS);
+    }
+    let third = recover(&mut conn, set_back + 2 * DELAY_MS, dead).unwrap();
+    assert_eq!(third.limited, [CLASSIFY]);
     assert_eq!(
-        recover(&mut conn, next, |_| true).unwrap().retries[0].number,
-        1
+        slot(&conn, &owner, CLASSIFY),
+        cron::next_due(CRON, occurrence).unwrap()
+    );
+}
+
+#[test]
+fn restart_does_not_release_a_foreign_namespace_lock() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    store::lock(
+        &mut conn,
+        &owner,
+        HOLDER,
+        CLASSIFY,
+        START,
+        START + 1_000_000,
+    )
+    .unwrap();
+    claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    let recovery = super::recover(&mut conn, START, Some("another-namespace"), dead).unwrap();
+    assert_eq!(recovery.closed, 1);
+    assert_eq!(recovery.retries[0].number, 1);
+    assert_eq!(
+        store::lock_holder(&conn, &owner, START).unwrap().unwrap().0,
+        HOLDER
+    );
+}
+
+#[test]
+fn restart_schedules_unproven_writers_after_the_later_of_lock_end_and_startup_delay() {
+    let mut conn = ContextDb::fresh_in_memory();
+    for (project, term, expected) in [("long", 1_000_000, 1_005_000), ("short", 1_000, DELAY_MS)] {
+        let owner = OwnerKey::project(project);
+        store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+        store::lock(&mut conn, &owner, HOLDER, CLASSIFY, START, START + term).unwrap();
+        claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+        let recovered = super::recover(&mut conn, START, None, dead).unwrap();
+        assert_eq!(recovered.retries[0].number, 1);
+        let at = slot(&conn, &owner, CLASSIFY);
+        assert_eq!(at, START + expected);
+        let next_holder = "ck-mc:2147483647:another-instance";
+        assert!(store::renew(&conn, &owner, HOLDER, at + 1).unwrap());
+        assert!(
+            !store::lock(&mut conn, &owner, next_holder, CLASSIFY, at, at + 1_000_000).unwrap()
+        );
+        assert!(store::lock(
+            &mut conn,
+            &owner,
+            next_holder,
+            CLASSIFY,
+            at + 1,
+            at + 1_000_000
+        )
+        .unwrap());
+        assert!(!store::renew(&conn, &owner, HOLDER, at + 1_000_000).unwrap());
+    }
+}
+
+#[test]
+fn restart_surviving_writer_settles_its_delayed_retry_when_it_finishes() {
+    let mut conn = ContextDb::fresh_in_memory();
+    for (project, waiting) in [("applied", false), ("waiting", true)] {
+        let owner = OwnerKey::project(project);
+        store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+        let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+        conn.execute(
+            "UPDATE dream_task_runs SET input_tokens = 20 WHERE id = ?1",
+            [first],
+        )
+        .unwrap();
+        recover(&mut conn, START, dead).unwrap();
+        let due = due(&conn, &owner, CLASSIFY);
+        let at = due.next_due_at;
+        store::lock(&mut conn, &owner, HOLDER, CLASSIFY, at, at + 1_000_000).unwrap();
+        let survivor = start_run(&mut conn, &due, CLASSIFY, "swe", at, HOLDER).unwrap();
+        super::recover(&mut conn, at + 1, None, dead).unwrap();
+        let deferred = slot(&conn, &owner, CLASSIFY);
+        assert_eq!(deferred, at + 1_005_000);
+        assert_eq!(
+            store::resumed_budget(&conn, &due, survivor).unwrap().carry,
+            Some((first, 20))
+        );
+        let finish = at + 2;
+        let reset = finish + 60_000;
+        let (end, settlement) = if waiting {
+            (
+                store::RunEnd {
+                    outcome: "waiting".into(),
+                    input_tokens: 5,
+                    batches: vec![serde_json::json!({"wait_until": reset, "resumed_run": first})],
+                    ..store::RunEnd::default()
+                },
+                store::Settled::Waiting {
+                    until: reset,
+                    reason: "full".into(),
+                },
+            )
+        } else {
+            (
+                store::RunEnd {
+                    outcome: "applied".into(),
+                    input_tokens: 5,
+                    ..store::RunEnd::default()
+                },
+                store::Settled::Ran { status: "applied" },
+            )
+        };
+        store::finish_slot(&mut conn, &due, survivor, &end, &settlement, finish, HOLDER).unwrap();
+        store::unlock(&conn, &owner, HOLDER).unwrap();
+        assert!(journal_predecessor(&conn, survivor).unwrap().is_none());
+        assert!(recover(&mut conn, finish + 1, dead)
+            .unwrap()
+            .retries
+            .is_empty());
+        if waiting {
+            assert_eq!(slot(&conn, &owner, CLASSIFY), reset);
+            let next_due = store::schedule_of(&conn, &owner, CLASSIFY)
+                .unwrap()
+                .unwrap();
+            let next = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, reset);
+            assert_eq!(
+                store::resumed_budget(&conn, &next_due, next).unwrap().carry,
+                Some((survivor, 25))
+            );
+        } else {
+            assert_eq!(
+                slot(&conn, &owner, CLASSIFY),
+                cron::next_due(CRON, finish).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn restart_stale_writer_cannot_finish_after_its_retry_moved_or_took_the_lock() {
+    let mut conn = ContextDb::fresh_in_memory();
+    for (project, moved) in [("moved", true), ("new-writer", false)] {
+        let owner = OwnerKey::project(project);
+        store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+        let due = due(&conn, &owner, CLASSIFY);
+        store::lock(
+            &mut conn,
+            &owner,
+            HOLDER,
+            CLASSIFY,
+            START,
+            START + 1_000_000,
+        )
+        .unwrap();
+        let survivor = start_run(&mut conn, &due, CLASSIFY, "swe", START, HOLDER).unwrap();
+        super::recover(&mut conn, START, None, dead).unwrap();
+        let deferred = slot(&conn, &owner, CLASSIFY);
+        let (finish, target, newer) = if moved {
+            store::due_at(&conn, &owner, CLASSIFY, deferred + 1).unwrap();
+            (START + 1, deferred + 1, None)
+        } else {
+            let next_holder = "ck-mc:2147483647:another-instance";
+            assert!(store::lock(
+                &mut conn,
+                &owner,
+                next_holder,
+                CLASSIFY,
+                deferred,
+                deferred + 1_000_000
+            )
+            .unwrap());
+            let next_due = store::schedule_of(&conn, &owner, CLASSIFY)
+                .unwrap()
+                .unwrap();
+            let next =
+                start_run(&mut conn, &next_due, CLASSIFY, "swe", deferred, next_holder).unwrap();
+            (deferred + 1, deferred, Some(next))
+        };
+        store::finish_slot(
+            &mut conn,
+            &due,
+            survivor,
+            &store::RunEnd {
+                outcome: "applied".into(),
+                ..store::RunEnd::default()
+            },
+            &store::Settled::Ran { status: "applied" },
+            finish,
+            HOLDER,
+        )
+        .unwrap();
+        assert_eq!(slot(&conn, &owner, CLASSIFY), target);
+        let outcome = |run| {
+            conn.query_row(
+                "SELECT outcome FROM dream_task_runs WHERE id = ?1",
+                [run],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(outcome(survivor).as_deref(), Some("interrupted"));
+        if let Some(newer) = newer {
+            assert_eq!(outcome(newer), None);
+        }
+    }
+}
+
+#[test]
+fn restart_adopts_the_waiting_retry_after_an_older_build_closed_its_run() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    conn.execute(
+        "UPDATE dream_task_runs SET input_tokens = 20, output_tokens = 5 WHERE id = ?1",
+        [first],
+    )
+    .unwrap();
+    recover(&mut conn, START, dead).unwrap();
+    let at = START + DELAY_MS;
+    let second = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
+    conn.execute(
+        "UPDATE dream_task_runs SET input_tokens = 2 WHERE id = ?1",
+        [second],
+    )
+    .unwrap();
+    assert_eq!(store::close_interrupted(&conn, at + 1).unwrap(), 1);
+    let recovered = recover(&mut conn, at + 2, dead).unwrap();
+    assert_eq!(recovered.closed, 0);
+    assert_eq!(recovered.retries[0].number, 2);
+    assert_eq!(slot(&conn, &owner, CLASSIFY), at);
+    assert!(recover(&mut conn, at + 3, dead).unwrap().retries.is_empty());
+    let third = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at + 4);
+    assert_eq!(
+        store::resumed_budget(&conn, &due(&conn, &owner, CLASSIFY), third)
+            .unwrap()
+            .carry,
+        Some((second, 27))
+    );
+    assert_eq!(
+        recover(&mut conn, at + 5, dead).unwrap().limited,
+        [CLASSIFY]
     );
 }
 
@@ -126,7 +409,7 @@ fn restart_requires_the_same_claimed_schedule_even_when_another_slot_is_due() {
             store::due_at(&conn, &owner, task, START - 2).unwrap();
         }
     }
-    let recovery = recover(&mut conn, START, |_| true).unwrap();
+    let recovery = recover(&mut conn, START, dead).unwrap();
     assert_eq!(recovery.closed, 2);
     assert!(recovery.retries.is_empty());
     assert_eq!(slot(&conn, &owner, "new-cron"), START - 1);
@@ -151,7 +434,7 @@ fn restart_does_not_requeue_an_open_row_superseded_by_a_newer_run() {
         START,
     )
     .unwrap();
-    let recovery = recover(&mut conn, START, |_| true).unwrap();
+    let recovery = recover(&mut conn, START, dead).unwrap();
     assert_eq!(recovery.closed, 1);
     assert!(recovery.retries.is_empty());
     assert_eq!(slot(&conn, &owner, CLASSIFY), START - 1);
@@ -164,7 +447,7 @@ fn restart_does_not_carry_an_interruption_to_another_due_time() {
     store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
     store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
     claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
-    recover(&mut conn, START, |_| true).unwrap();
+    recover(&mut conn, START, dead).unwrap();
     let next = START + DELAY_MS + 1;
     store::due_at(&conn, &owner, CLASSIFY, next).unwrap();
     let run = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, next);
@@ -183,7 +466,7 @@ fn restart_does_not_carry_spend_after_the_schedule_changes_during_planning() {
         [first],
     )
     .unwrap();
-    recover(&mut conn, START, |_| true).unwrap();
+    recover(&mut conn, START, dead).unwrap();
     let retry = due(&conn, &owner, CLASSIFY);
     let run = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, retry.next_due_at);
     assert_eq!(
@@ -218,7 +501,7 @@ fn restart_cannot_publish_a_retry_without_closing_the_cut_run() {
           WHEN NEW.outcome = 'interrupted' BEGIN SELECT RAISE(ABORT, 'cut rejected'); END;",
     )
     .unwrap();
-    assert!(recover(&mut conn, START, |_| true).is_err());
+    assert!(recover(&mut conn, START, dead).is_err());
     assert_eq!(slot(&conn, &owner, CLASSIFY), START - 1);
     assert_eq!(
         store::lock_holder(&conn, &owner, START).unwrap().unwrap().0,
@@ -251,7 +534,7 @@ fn restart_releases_only_the_dead_exact_holder_of_the_interrupted_task() {
         .unwrap();
         let id = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
         if project == "live" {
-            conn.execute("UPDATE dream_task_runs SET batches_json = json_set(batches_json, '$[0].scheduled_run.holder', 'ck-mc:live') WHERE id = ?1", [id]).unwrap();
+            conn.execute("UPDATE dream_task_runs SET batches_json = json_set(batches_json, '$[0].scheduled_run.holder', 'ck-mc:live', '$[0].scheduled_run.pid', 1) WHERE id = ?1", [id]).unwrap();
             conn.execute(
                 "UPDATE dream_locks SET holder = 'ck-mc:live' WHERE owner_id = ?1",
                 [project],
@@ -259,7 +542,14 @@ fn restart_releases_only_the_dead_exact_holder_of_the_interrupted_task() {
             .unwrap();
         }
     }
-    recover(&mut conn, START, |holder| holder != "ck-mc:live").unwrap();
+    recover(&mut conn, START, |pid| {
+        if pid == 1 {
+            Liveness::Alive
+        } else {
+            Liveness::Gone
+        }
+    })
+    .unwrap();
     for (project, _, _, _) in cases {
         let owner = OwnerKey::project(project);
         assert_eq!(
@@ -272,45 +562,45 @@ fn restart_releases_only_the_dead_exact_holder_of_the_interrupted_task() {
 
 #[cfg(unix)]
 #[test]
-fn restart_leaves_the_schedule_alone_for_live_and_inconclusive_writers() {
+fn restart_leaves_the_schedule_alone_for_live_writers_even_after_they_die() {
     let mut conn = ContextDb::fresh_in_memory();
-    let live_holder = format!("ck-mc:{}", std::process::id());
-    let inconclusive = "ck-mc:unknown";
-    for (project, holder) in [
-        ("live", live_holder.as_str()),
-        ("inconclusive", inconclusive),
-    ] {
-        let owner = OwnerKey::project(project);
-        store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
-        store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
-        store::lock(
-            &mut conn,
-            &owner,
-            holder,
-            CLASSIFY,
-            START,
-            START + 1_000_000,
-        )
-        .unwrap();
-        let due = due(&conn, &owner, CLASSIFY);
-        start_run(&mut conn, &due, CLASSIFY, "swe", START, holder).unwrap();
-        assert!(!holder_is_gone(holder));
-    }
-    let result = recover(&mut conn, START, holder_is_gone).unwrap();
-    assert_eq!(result.closed, 2);
-    assert_eq!(result.unproven, [CLASSIFY, CLASSIFY]);
+    let live_holder = "ck-mc:live:opaque";
+    let owner = OwnerKey::project("pj-live");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
+    store::lock(
+        &mut conn,
+        &owner,
+        live_holder,
+        CLASSIFY,
+        START,
+        START + 1_000_000,
+    )
+    .unwrap();
+    let due = due(&conn, &owner, CLASSIFY);
+    super::start_run(
+        &mut conn,
+        &due,
+        CLASSIFY,
+        "swe",
+        START,
+        live_holder,
+        std::process::id(),
+    )
+    .unwrap();
+    let result = recover(&mut conn, START, probe_pid).unwrap();
+    assert_eq!(result.closed, 1);
+    assert_eq!(result.alive, [CLASSIFY]);
     assert!(result.retries.is_empty());
-    for (project, holder) in [
-        ("live", live_holder.as_str()),
-        ("inconclusive", inconclusive),
-    ] {
-        let owner = OwnerKey::project(project);
-        assert_eq!(slot(&conn, &owner, CLASSIFY), START - 1);
-        assert_eq!(
-            store::lock_holder(&conn, &owner, START).unwrap().unwrap().0,
-            holder
-        );
-    }
+    assert!(recover(&mut conn, START + 1, dead)
+        .unwrap()
+        .retries
+        .is_empty());
+    assert_eq!(slot(&conn, &owner, CLASSIFY), START - 1);
+    assert_eq!(
+        store::lock_holder(&conn, &owner, START).unwrap().unwrap().0,
+        live_holder
+    );
 }
 
 #[test]
@@ -338,7 +628,7 @@ fn restart_old_and_excluded_runs_keep_their_base_schedule_and_lock() {
         [run],
     )
     .unwrap();
-    let result = recover(&mut conn, START, |_| true).unwrap();
+    let result = recover(&mut conn, START, dead).unwrap();
     assert_eq!(result.closed, 3);
     assert!(result.retries.is_empty());
     assert_eq!(slot(&conn, &unknown, "task"), START - 1);
@@ -418,7 +708,7 @@ fn restart_keeps_every_finished_outcomes_base_schedule() {
     );
     let mut resumed = seed();
     assert_eq!(
-        recover(&mut resumed, START + DELAY_MS, |_| true)
+        recover(&mut resumed, START + DELAY_MS, dead)
             .unwrap()
             .closed,
         0
@@ -439,7 +729,7 @@ fn restart_counts_interruptions_across_an_account_wait_but_does_not_count_the_wa
     )
     .unwrap();
     assert_eq!(
-        recover(&mut conn, START, |_| true).unwrap().retries[0].number,
+        recover(&mut conn, START, dead).unwrap().retries[0].number,
         1
     );
 
@@ -473,10 +763,7 @@ fn restart_counts_interruptions_across_an_account_wait_but_does_not_count_the_wa
         at,
     )
     .unwrap();
-    assert!(recover(&mut conn, reset, |_| true)
-        .unwrap()
-        .retries
-        .is_empty());
+    assert!(recover(&mut conn, reset, dead).unwrap().retries.is_empty());
 
     let retry = due(&conn, &owner, CLASSIFY);
     let current = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, reset);
@@ -484,7 +771,7 @@ fn restart_counts_interruptions_across_an_account_wait_but_does_not_count_the_wa
     assert_eq!(carry.carry, Some((wait, 25)));
     assert!(carry.last_waited);
     assert_eq!(
-        recover(&mut conn, reset, |_| true).unwrap().retries[0].number,
+        recover(&mut conn, reset, dead).unwrap().retries[0].number,
         2
     );
 }
@@ -501,7 +788,7 @@ fn restart_wait_settlement_cannot_lose_the_spend_lineage() {
         [first],
     )
     .unwrap();
-    recover(&mut conn, START, |_| true).unwrap();
+    recover(&mut conn, START, dead).unwrap();
     let waiting_due = due(&conn, &owner, CLASSIFY);
     let at = waiting_due.next_due_at;
     let wait = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
@@ -521,7 +808,9 @@ fn restart_wait_settlement_cannot_lose_the_spend_lineage() {
           BEGIN SELECT RAISE(ABORT, 'wait settlement rejected'); END;",
     )
     .unwrap();
-    assert!(store::finish_slot(&mut conn, &waiting_due, wait, &end, &settlement, at).is_err());
+    assert!(
+        store::finish_slot(&mut conn, &waiting_due, wait, &end, &settlement, at, HOLDER).is_err()
+    );
     let ended: Option<i64> = conn
         .query_row(
             "SELECT ended_at FROM dream_task_runs WHERE id = ?1",
@@ -534,14 +823,59 @@ fn restart_wait_settlement_cannot_lose_the_spend_lineage() {
         "there must not be a committed wait without its schedule"
     );
     conn.execute_batch("DROP TRIGGER reject_wait;").unwrap();
-    store::finish_slot(&mut conn, &waiting_due, wait, &end, &settlement, at).unwrap();
-    recover(&mut conn, at + 1, |_| true).unwrap();
+    store::finish_slot(&mut conn, &waiting_due, wait, &end, &settlement, at, HOLDER).unwrap();
+    recover(&mut conn, at + 1, dead).unwrap();
     let next = due(&conn, &owner, CLASSIFY);
     assert_eq!(next.next_due_at, reset);
     let run = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, reset);
     assert_eq!(
         store::resumed_budget(&conn, &next, run).unwrap().carry,
         Some((wait, 25))
+    );
+}
+
+#[test]
+fn restart_once_settlement_cannot_leave_a_committed_run_without_its_record() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    let task = tasks::lift_workspace::KIND;
+    let run = store::start_run(&conn, &owner, task, task, "swe", START).unwrap();
+    let end = store::RunEnd {
+        outcome: "applied".into(),
+        ..store::RunEnd::default()
+    };
+    conn.execute_batch(
+        "CREATE TRIGGER reject_once BEFORE INSERT ON dream_schedules
+          BEGIN SELECT RAISE(ABORT, 'once settlement rejected'); END;",
+    )
+    .unwrap();
+    assert!(store::finish_once(&mut conn, &owner, task, "workspace", run, &end, START).is_err());
+    let outcome = || {
+        conn.query_row(
+            "SELECT outcome FROM dream_task_runs WHERE id = ?1",
+            [run],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(outcome(), None);
+    conn.execute_batch("DROP TRIGGER reject_once;").unwrap();
+    store::finish_once(&mut conn, &owner, task, "workspace", run, &end, START).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT outcome FROM dream_task_runs WHERE id = ?1",
+            [run],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "applied"
+    );
+    assert_eq!(
+        store::once_record(&conn, &owner, task)
+            .unwrap()
+            .done_for
+            .as_deref(),
+        Some("workspace")
     );
 }
 

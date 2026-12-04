@@ -104,8 +104,11 @@ pub(crate) fn task_title(kind: &str) -> String {
         .unwrap_or_default()
 }
 
+const RECOVERING: &str = "Nightly maintenance is still recovering. Try again shortly.";
+
 fn refused_reason(refused: &RunNowRefused) -> Option<&'static str> {
     Some(match refused {
+        RunNowRefused::Recovering => RECOVERING,
         RunNowRefused::NotSeen => "project_not_seen",
         RunNowRefused::NotDeclared => "task_not_declared",
         RunNowRefused::Disabled => "task_disabled",
@@ -135,6 +138,15 @@ where
         .to_owned();
     let now = crate::memory_writes::now_ms();
     let owner = OwnerKey::project(&project);
+    // Recovery can move the due time, which is part of the preview version.
+    if context.dreamer_settings.is_some()
+        && context.dreamer.is_some_and(|engine| !engine.start(db, now))
+    {
+        return Ok(Plan::unavailable(
+            stamp(json!({"reason": RECOVERING})),
+            RECOVERING,
+        ));
+    }
     // The version covers what decides whether and how the task starts: the
     // project's lock, its newest run and its schedules.
     let state = read(db, |conn| {

@@ -1,6 +1,8 @@
 //! Recovery for a cron run whose task can plan again from committed work.
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use std::borrow::Cow;
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -8,6 +10,7 @@ use super::{cron, store, tasks};
 use store::{Due, OwnerKey};
 
 pub(super) const DELAY_MS: i64 = 120_000;
+const LOCK_GRACE_MS: i64 = 5_000;
 const MAX_RESUMES: i64 = 2;
 
 /// A kind must already keep a durable position for the work it applies.
@@ -37,10 +40,34 @@ struct ScheduledRun {
     due_at: i64,
     predecessor: Option<i64>,
     holder: String,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid_namespace: Option<String>,
     /// When startup made this exact slot due again. A schedule edit or
     /// settlement must not pick up a previous occurrence's budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disposition: Option<Disposition>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Disposition {
+    RetryScheduled,
+    LimitReached,
+    HolderAlive,
+    HolderNotProvenGone,
+    SlotChanged,
+    NotResumable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Liveness {
+    Gone,
+    Alive,
+    Unknown,
 }
 
 pub(super) fn start_run(
@@ -50,6 +77,7 @@ pub(super) fn start_run(
     profile: &str,
     now: i64,
     holder: &str,
+    pid: u32,
 ) -> rusqlite::Result<i64> {
     if !eligible(kind) {
         return store::start_run(conn, &due.owner, &due.task, kind, profile, now);
@@ -64,7 +92,10 @@ pub(super) fn start_run(
             due_at: due.next_due_at,
             predecessor,
             holder: holder.to_owned(),
+            pid: Some(pid),
+            pid_namespace: pid_namespace(),
             resume_at: None,
+            disposition: None,
         },
     }])
     .expect("a scheduled run header contains only strings and integers");
@@ -103,6 +134,86 @@ pub(super) fn journal_predecessor(
     Ok(header(batches.as_deref()).map(|run| run.predecessor))
 }
 
+/// A surviving writer still plans for the same occurrence when recovery has
+/// only delayed the retry. A settings edit or a different slot is not a retry.
+pub(super) fn same_redirected_slot(
+    conn: &Connection,
+    due: &Due,
+    run: i64,
+) -> rusqlite::Result<bool> {
+    let batches: Option<String> = conn
+        .query_row(
+            "SELECT batches_json FROM dream_task_runs WHERE id = ?1 AND outcome = 'interrupted'",
+            [run],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(at) = header(batches.as_deref()).and_then(|journal| {
+        (journal.disposition == Some(Disposition::HolderNotProvenGone)
+            && journal.schedule == due.schedule)
+            .then_some(journal.resume_at)
+            .flatten()
+    }) {
+        return store::same_slot(
+            conn,
+            &Due {
+                next_due_at: at,
+                ..due.clone()
+            },
+        );
+    }
+    Ok(false)
+}
+
+/// A writer that survived recovery may settle its delayed retry only while
+/// it still holds the exact lock and nobody has moved that retry's slot.
+pub(super) fn finish_claim<'a>(
+    conn: &Connection,
+    due: &'a Due,
+    run: i64,
+    holder: &str,
+    now: i64,
+) -> rusqlite::Result<Option<Cow<'a, Due>>> {
+    let interrupted: Option<Option<String>> = conn
+        .query_row(
+            "SELECT batches_json FROM dream_task_runs WHERE id = ?1 AND outcome = 'interrupted'",
+            [run],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(journal) = header(interrupted.as_ref().and_then(|batches| batches.as_deref())) else {
+        return Ok(Some(Cow::Borrowed(due)));
+    };
+    // A visible live writer kept its original due time and finishes normally.
+    let Some(disposition) = journal.disposition else {
+        return Ok(Some(Cow::Borrowed(due)));
+    };
+    if disposition == Disposition::HolderAlive {
+        return Ok(Some(Cow::Borrowed(due)));
+    }
+    let Some(resume_at) = journal
+        .resume_at
+        .filter(|_| disposition == Disposition::HolderNotProvenGone)
+    else {
+        return Ok(None);
+    };
+    if journal.schedule != due.schedule || journal.due_at != due.next_due_at {
+        return Ok(None);
+    }
+    let held = store::lock_holder(conn, &due.owner, now)?;
+    if journal.holder != holder
+        || !held.is_some_and(|(writer, task)| writer == holder && task == due.task)
+    {
+        return Ok(None);
+    }
+    let redirected = Due {
+        next_due_at: resume_at,
+        ..due.clone()
+    };
+    Ok(store::same_slot(conn, &redirected)?.then_some(Cow::Owned(redirected)))
+}
+
 /// Checkpoint observed spend before applying a reply. This is bookkeeping,
 /// not a task write: it can count an answer discarded by the role fence,
 /// but it cannot write to a run this process no longer owns.
@@ -129,6 +240,7 @@ pub(super) struct History {
     pub tokens: u64,
     pub interruptions: i64,
     pub last_waited: bool,
+    first_claimed_at: Option<i64>,
 }
 
 /// Follow only links to earlier runs of the same owner and task. Waits
@@ -140,27 +252,32 @@ pub(super) fn history(
     prior: i64,
 ) -> rusqlite::Result<History> {
     conn.query_row(
-        "WITH RECURSIVE lineage(id, outcome, spent, predecessor) AS (
+        "WITH RECURSIVE lineage(id, outcome, spent, predecessor, due_at) AS (
             SELECT id, outcome, input_tokens + output_tokens,
                    CASE outcome WHEN 'waiting' THEN json_extract(batches_json, '$[#-1].resumed_run')
-                       ELSE json_extract(batches_json, '$[0].scheduled_run.predecessor') END
+                       ELSE json_extract(batches_json, '$[0].scheduled_run.predecessor') END,
+                   json_extract(batches_json, '$[0].scheduled_run.due_at')
               FROM dream_task_runs WHERE id = ?1 AND level = ?2 AND owner_id = ?3 AND task = ?4
                AND outcome IN ('waiting', 'interrupted')
             UNION ALL
             SELECT r.id, r.outcome, r.input_tokens + r.output_tokens,
                    CASE r.outcome WHEN 'waiting' THEN json_extract(r.batches_json, '$[#-1].resumed_run')
-                       ELSE json_extract(r.batches_json, '$[0].scheduled_run.predecessor') END
+                        ELSE json_extract(r.batches_json, '$[0].scheduled_run.predecessor') END,
+                   json_extract(r.batches_json, '$[0].scheduled_run.due_at')
               FROM lineage l JOIN dream_task_runs r ON r.id = l.predecessor
              WHERE r.id < l.id AND r.level = ?2 AND r.owner_id = ?3 AND r.task = ?4
                AND r.outcome IN ('waiting', 'interrupted')
          ) SELECT COALESCE(SUM(spent), 0), COUNT(CASE WHEN outcome = 'interrupted' THEN 1 END),
-                  COALESCE(MAX(CASE WHEN id = ?1 THEN outcome = 'waiting' END), 0) FROM lineage",
+                   COALESCE(MAX(CASE WHEN id = ?1 THEN outcome = 'waiting' END), 0),
+                   (SELECT due_at FROM lineage WHERE due_at IS NOT NULL ORDER BY id LIMIT 1)
+              FROM lineage",
         params![prior, owner.level, owner.owner_id, task],
         |row| {
             Ok(History {
                 tokens: crate::store::read_unsigned(row, 0)?,
                 interruptions: row.get(1)?,
                 last_waited: row.get(2)?,
+                first_claimed_at: row.get(3)?,
             })
         },
     )
@@ -170,7 +287,7 @@ pub(super) struct Recovery {
     pub closed: usize,
     pub retries: Vec<Retry>,
     pub limited: Vec<String>,
-    pub unproven: Vec<String>,
+    pub alive: Vec<String>,
 }
 
 pub(super) struct Retry {
@@ -183,16 +300,22 @@ pub(super) struct Retry {
 pub(super) fn recover(
     conn: &mut Connection,
     now: i64,
-    is_gone: impl Fn(&str) -> bool,
+    namespace: Option<&str>,
+    probe: impl Fn(u32) -> Liveness,
 ) -> rusqlite::Result<Recovery> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let open = {
+    let candidates = {
         let mut stmt = tx.prepare(
-            "SELECT id, kind, level, owner_id, task, batches_json FROM dream_task_runs r
-              WHERE ended_at IS NULL AND batches_json IS NOT NULL AND NOT EXISTS (
+            "SELECT id, kind, level, owner_id, task, batches_json, ended_at IS NOT NULL, EXISTS (
                 SELECT 1 FROM dream_task_runs newer WHERE newer.id > r.id
                  AND newer.level = r.level AND newer.owner_id = r.owner_id AND newer.task = r.task
-              )",
+               ) FROM dream_task_runs r
+              WHERE batches_json IS NOT NULL AND (ended_at IS NULL OR (
+                outcome = 'interrupted' AND CASE WHEN json_valid(batches_json) THEN
+                  json_type(batches_json, '$[0].scheduled_run') = 'object'
+                  AND json_extract(batches_json, '$[0].scheduled_run.disposition') IS NULL
+                  AND json_extract(batches_json, '$[0].scheduled_run.resume_at') IS NULL END
+              ))",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -204,40 +327,80 @@ pub(super) fn recover(
                 },
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, bool>(6)?,
+                row.get::<_, bool>(7)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut retries = Vec::new();
     let mut limited = Vec::new();
-    let mut unproven = Vec::new();
-    for (id, kind, owner, task, batches) in open {
-        let Some(run) = header(Some(&batches)).filter(|_| eligible(&kind)) else {
+    let mut alive = Vec::new();
+    for (id, kind, owner, task, batches, closed, superseded) in candidates {
+        let Some(run) = header(Some(&batches)) else {
             continue;
         };
-        let gone = cfg!(unix) && is_gone(&run.holder);
-        if cfg!(unix) && !gone {
-            // A live writer must still be able to settle the due time it
-            // claimed. PID reuse and inconclusive probes leave it alone too.
+        if !eligible(&kind) || superseded {
+            if !closed {
+                let disposition = if superseded {
+                    Disposition::SlotChanged
+                } else {
+                    Disposition::NotResumable
+                };
+                mark(&tx, id, disposition, None)?;
+            }
+            continue;
+        }
+        let writer = match (namespace, run.pid_namespace.as_deref(), run.pid) {
+            (Some(here), Some(there), Some(pid)) if here == there => probe(pid),
+            _ => Liveness::Unknown,
+        };
+        if writer == Liveness::Alive {
+            // A visible writer can still finish and settle the slot it took.
             if store::schedule_of(&tx, &owner, &task)?.is_some_and(|due| {
                 !due.schedule.is_empty()
                     && due.schedule == run.schedule
                     && due.next_due_at == run.due_at
             }) {
-                unproven.push(kind);
+                mark(&tx, id, Disposition::HolderAlive, None)?;
+                alive.push(kind);
+            } else if !closed {
+                mark(&tx, id, Disposition::SlotChanged, None)?;
             }
             continue;
         }
-        let interruptions = run
+        let past = run
             .predecessor
             .map(|prior| history(&tx, &owner, &task, prior))
-            .transpose()?
-            .map_or(0, |history| history.interruptions);
+            .transpose()?;
+        let interruptions = past.as_ref().map_or(0, |history| history.interruptions);
         let retry = interruptions < MAX_RESUMES;
         let next = if retry {
-            Some(now.saturating_add(DELAY_MS))
+            // An older build closed this row but did not change its due time.
+            let earliest = if closed {
+                run.due_at
+            } else {
+                now.saturating_add(DELAY_MS)
+            };
+            let lock_end = if writer == Liveness::Unknown {
+                tx.query_row(
+                    "SELECT expires_at FROM dream_locks WHERE level = ?1 AND owner_id = ?2
+                      AND task = ?3 AND holder = ?4 AND expires_at > ?5",
+                    params![owner.level, owner.owner_id, task, run.holder, now],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            Some(lock_end.map_or(earliest, |end| {
+                earliest.max(end.saturating_add(LOCK_GRACE_MS))
+            }))
         } else {
-            cron::next_due(&run.schedule, now)
+            let occurrence = past
+                .and_then(|history| history.first_claimed_at)
+                .unwrap_or(run.due_at);
+            cron::next_due(&run.schedule, now.max(occurrence))
         };
         let matched = tx.execute(
             "UPDATE dream_schedules SET next_due_at = ?6
@@ -253,25 +416,30 @@ pub(super) fn recover(
             ],
         )?;
         if matched == 0 {
+            if !closed {
+                mark(&tx, id, Disposition::SlotChanged, None)?;
+            }
             continue;
         }
-        if gone {
+        if writer == Liveness::Gone {
             tx.execute(
                 "DELETE FROM dream_locks WHERE level = ?1 AND owner_id = ?2 AND task = ?3 AND holder = ?4",
                 params![owner.level, owner.owner_id, task, run.holder],
             )?;
         }
         if retry {
-            tx.execute(
-                "UPDATE dream_task_runs SET batches_json = json_set(batches_json, '$[0].scheduled_run.resume_at', ?2)
-                  WHERE id = ?1",
-                params![id, next],
-            )?;
+            let disposition = if writer == Liveness::Gone {
+                Disposition::RetryScheduled
+            } else {
+                Disposition::HolderNotProvenGone
+            };
+            mark(&tx, id, disposition, next)?;
             retries.push(Retry {
                 kind,
                 number: interruptions + 1,
             });
         } else {
+            mark(&tx, id, Disposition::LimitReached, None)?;
             limited.push(kind);
         }
     }
@@ -281,25 +449,54 @@ pub(super) fn recover(
         closed,
         retries,
         limited,
-        unproven,
+        alive,
     })
 }
 
-pub(super) fn holder_is_gone(holder: &str) -> bool {
-    #[cfg(unix)]
-    if let Some(pid) = holder
-        .strip_prefix("ck-mc:")
-        .and_then(|pid| pid.parse::<nix::libc::pid_t>().ok())
-        .filter(|pid| *pid > 0)
+fn mark(
+    conn: &Connection,
+    run: i64,
+    disposition: Disposition,
+    resume_at: Option<i64>,
+) -> rusqlite::Result<()> {
+    let name = serde_json::to_value(disposition).expect("a disposition is a closed word");
+    conn.execute(
+        "UPDATE dream_task_runs SET batches_json = json_set(batches_json,
+          '$[0].scheduled_run.disposition', ?2, '$[0].scheduled_run.resume_at', ?3) WHERE id = ?1",
+        params![run, name.as_str(), resume_at],
+    )
+    .map(drop)
+}
+
+pub(super) fn pid_namespace() -> Option<String> {
+    #[cfg(target_os = "linux")]
     {
+        std::fs::read_link("/proc/self/ns/pid")
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some("system".to_owned())
+    }
+}
+
+pub(super) fn probe_pid(pid: u32) -> Liveness {
+    #[cfg(unix)]
+    if let Some(pid) = nix::libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) {
         // A probe that sends no signal distinguishes a missing process from
         // an inconclusive answer such as permission denied.
-        return nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
-            == Err(nix::errno::Errno::ESRCH);
+        return match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+            Err(nix::errno::Errno::ESRCH) => Liveness::Gone,
+            Ok(()) => Liveness::Alive,
+            _ => Liveness::Unknown,
+        };
     }
     #[cfg(not(unix))]
-    let _ = holder;
-    false
+    let _ = pid;
+    Liveness::Unknown
 }
 
 #[cfg(test)]
