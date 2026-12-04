@@ -170,7 +170,7 @@ for (const [name, userMessage] of prompts) {
 				historianCalibrationEntryPath: null,
 			},
 		);
-		expect(args.at(-1)).toBe(userMessage);
-		expect(args.at(-1)?.[0]).not.toBe("@");
+		expect(userMessage[0]).not.toBe("@");
+		expect(args.join(" ")).not.toContain(firstMessage);
 	});
 }

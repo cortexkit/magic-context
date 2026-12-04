@@ -672,7 +672,7 @@ describe("subagent-runner pure helpers", () => {
 			`Windows PATHEXT resolved ${expectedPath}`,
 		);
 	});
-	it("builds argv with system prompt, primary model, and prompt last", () => {
+	it("builds argv with the system prompt path and primary model, without the message", () => {
 		expect(
 			buildArgsForTest({
 				...baseOptions,
@@ -699,7 +699,6 @@ describe("subagent-runner pure helpers", () => {
 			// so Pi's own resolution handles it (correct for Anthropic).
 			// Users on providers like GitHub Copilot should set
 			// historian.thinking_level in their Pi magic-context.jsonc.
-			"summarize this session",
 		]);
 	});
 
@@ -725,12 +724,11 @@ describe("subagent-runner pure helpers", () => {
 			thinkingLevel: "high",
 		});
 
-		expect(args.slice(-5)).toEqual([
+		expect(args.slice(-4)).toEqual([
 			"--model",
 			"github-copilot/gpt-5",
 			"--thinking",
 			"high",
-			"summarize this session",
 		]);
 	});
 
@@ -1103,7 +1101,6 @@ describe("subagent-runner pure helpers", () => {
 		expect(args).not.toContain("--models");
 		expect(args).toContain("anthropic/primary");
 		expect(args).not.toContain("openai/fallback");
-		expect(args.at(-1)).toBe("summarize this session");
 	});
 
 	it("translates the canonical (OpenCode) provider to Pi's form at --model", () => {
@@ -1127,17 +1124,6 @@ describe("subagent-runner pure helpers", () => {
 		expect(
 			buildArgsForTest({ ...baseOptions, model: "anthropic/claude-opus-4-8" }),
 		).toEqual(expect.arrayContaining(["--model", "anthropic/claude-opus-4-8"]));
-	});
-
-	it("passes prompt last without a -- sentinel", () => {
-		const args = buildArgsForTest({
-			...baseOptions,
-			model: "anthropic/claude-sonnet",
-			userMessage: "ordinary prompt",
-		});
-
-		expect(args.at(-1)).toBe("ordinary prompt");
-		expect(args).not.toContain("--");
 	});
 
 	it("locks dreamer-retrospective to --tools ctx_search (no built-ins) and never --no-tools", () => {
@@ -1533,7 +1519,11 @@ describe("subagent-runner pure helpers", () => {
 
 describe("PiSubagentRunner spawn lifecycle", () => {
 	for (const harness of ["omp", "pi"] as const) {
-		for (const delivery of ["argv", "windows-stdin", "large-stdin"] as const) {
+		for (const delivery of [
+			"linux-stdin",
+			"windows-stdin",
+			"large-stdin",
+		] as const) {
 			it(`${harness} ${delivery} keeps transcript mentions literal only on OMP`, async () => {
 				const child = createMockChild();
 				const { runner, spawnImpl } = runnerWith(child, {
@@ -1548,8 +1538,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 				const pending = runner.run({ ...baseOptions, userMessage: text });
 				await nextTick();
 				const args = spawnImpl.mock.calls[0]?.[1] as unknown as string[];
-				const delivered = delivery === "argv" ? args.at(-1) : child.stdinText;
-				expect(delivered).toBe(
+				expect(args.join(" ")).not.toContain("see ");
+				expect(child.stdinText).toBe(
 					harness === "omp" ? text.replaceAll(" @", " \u2060@") : text,
 				);
 				const reply = {
@@ -1581,8 +1571,8 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		const args = spawnImpl.mock.calls[0]?.[1] as unknown as string[];
 		expect(args).toContain("--print");
 		expect(args).not.toContain("rpc");
-		expect(args.at(-1)).toBe("see \u2060@skill://name");
-		expect(child.stdinText).toBe("");
+		expect(args.join(" ")).not.toContain("@skill://name");
+		expect(child.stdinText).toBe("see \u2060@skill://name");
 		const configPath = args[args.indexOf("--config") + 1];
 		expect(readFileSync(configPath, "utf8")).toBe(
 			"tools:\n  xdev: false\nplan:\n  enabled: false\n  defaultOnStartup: false\n",
@@ -2526,7 +2516,7 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 					MAGIC_CONTEXT_HISTORIAN_MAX_OUTPUT_TOKENS: "32000",
 					PATH: process.env.PATH,
 				}),
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe"],
 			}),
 		);
 		expect(result).toEqual({
@@ -3032,38 +3022,6 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		expect(spawnArgs).not.toContain(userMessage);
 		expect(child.stdinText).toBe(userMessage);
 		expect(spawnOptions?.stdio).toEqual(["pipe", "pipe", "pipe"]);
-
-		child.writeStdoutLine(
-			agentEnd([
-				{
-					role: "assistant",
-					content: [{ type: "text", text: "done" }],
-					stopReason: "stop",
-				},
-			]),
-		);
-		child.emitClose(0);
-		await resultPromise;
-	});
-
-	it("keeps small linux user messages positional", async () => {
-		const child = createMockChild();
-		const { runner, spawnImpl } = runnerWith(child, { platform: "linux" });
-		const userMessage = "small linux prompt";
-
-		const resultPromise = runner.run({
-			...baseOptions,
-			model: "anthropic/claude-sonnet",
-			userMessage,
-		});
-
-		const spawnArgs = spawnImpl.mock.calls[0]?.[1] as string[] | undefined;
-		const spawnOptions = spawnImpl.mock.calls[0]?.[2] as
-			| { stdio?: [string, string, string] }
-			| undefined;
-		expect(spawnArgs?.at(-1)).toBe(userMessage);
-		expect(child.stdinText).toBe("");
-		expect(spawnOptions?.stdio).toEqual(["ignore", "pipe", "pipe"]);
 
 		child.writeStdoutLine(
 			agentEnd([
@@ -4073,7 +4031,6 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 			"--model",
 			"anthropic/primary",
 			// No --thinking: thinkingLevel not set in options above.
-			"summarize this session",
 		]);
 		const spawnOptions = spawnImpl.mock.calls[0]?.[2] as
 			| { env?: NodeJS.ProcessEnv }

@@ -145,6 +145,7 @@ export default function(pi) {
 				XDG_CACHE_HOME: join(root, "cache"),
 				XDG_STATE_HOME: join(root, "state"),
 				XDG_RUNTIME_DIR: join(root, "runtime"),
+				OPENCODE_DB: join(root, "data", "opencode", "opencode.db"),
 				PI_CODING_AGENT_DIR: agentDir,
 				MAGIC_CONTEXT_STORAGE_DIR: join(root, "storage"),
 				MAGIC_CONTEXT_LOG_PATH: logPath,
@@ -222,12 +223,13 @@ export default function(pi) {
 						}
 						return null;
 					});
+					const userMessage = "Tool boundary probe";
 					const args = buildArgs(
 						{
 							agent,
 							model: "mock/mock-model",
 							systemPrompt: "Reply once.",
-							userMessage: "Tool boundary probe",
+							userMessage,
 						},
 						{
 							targetHarness: host,
@@ -243,6 +245,7 @@ export default function(pi) {
 					const child = Bun.spawn([process.execPath, cli, ...args], {
 						cwd: workdir,
 						env,
+						stdin: new Blob([userMessage]),
 						stdout: "pipe",
 						stderr: "pipe",
 						timeout: 30000,
@@ -331,7 +334,7 @@ export default function(pi) {
 								agent,
 								model: "mock/mock-model",
 								systemPrompt: "Reply once.",
-								userMessage: "Tool boundary probe",
+								userMessage,
 								cwd: workdir,
 								timeoutMs: 30000,
 							});

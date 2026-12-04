@@ -3,11 +3,13 @@
 // event waits until every process holding the child's stdout/stderr has let
 // go, and only a real process tree shows that. The fake Pi here is a shell
 // script that prints the same JSON event stream Pi print mode writes.
-import { afterEach, describe, expect, it, jest } from "bun:test";
+import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Writable } from "node:stream";
+import * as logger from "@magic-context/core/shared/logger";
 import type { SubagentRunOptions } from "@magic-context/core/shared/subagent-runner";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import { PiSubagentRunner } from "./subagent-runner";
@@ -50,12 +52,12 @@ function fakePi(body: (dir: string) => string) {
 			prefixArgs: [script],
 			targetHarness: "pi",
 		},
-		// Keep stdin open for the fixture's release command. The real process,
-		// stderr, stdout and their exit/close events are otherwise unmodified.
+		// Use a separate pipe for the fixture's release command: the runner closes
+		// stdin after writing the prompt, before the fixture reaches its gate.
 		spawnImpl: (command, args, settings) => {
 			const running = spawn(command, args, {
 				...settings,
-				stdio: ["pipe", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe", "pipe"],
 				windowsHide: true,
 			});
 			child = running;
@@ -76,7 +78,7 @@ function fakePi(body: (dir: string) => string) {
 		closed: () => closed,
 		signals,
 		release() {
-			child?.stdin?.write("continue\n");
+			(child?.stdio[3] as Writable).write("continue\n");
 		},
 		async run(test: (runner: PiSubagentRunner) => Promise<void>) {
 			let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -110,6 +112,76 @@ const options: SubagentRunOptions = {
 	userMessage: "summarize this session",
 	timeoutMs: 60_000,
 };
+
+const marker = "PRIVATE-CHILD-MESSAGE-9d4c";
+
+describe("PiSubagentRunner message on stdin", () => {
+	for (const [label, userMessage] of [
+		["short multiline", ` ${marker}\nsecond line\r\n`],
+		["option-like", `--${marker}`],
+		["non-ASCII", `${marker}: İstanbul 日本語 🐈`],
+		["over 1 MiB", `${marker}\n${"abcé".repeat(220_000)}`],
+		["empty", ""],
+	]) {
+		it(`sends the ${label} message only on stdin and closes it`, async () => {
+			const dir = createTestTempDirFromPath(
+				join(tmpdir(), "mc-pi-child-stdin-"),
+			);
+			tempDirs.push(dir);
+			const script = join(dir, "read-message.mjs");
+			const stdinPath = join(dir, "stdin.bin");
+			const argvPath = join(dir, "argv.json");
+			writeFileSync(
+				script,
+				`import { readFileSync, writeFileSync } from "node:fs";
+const input = readFileSync(0);
+writeFileSync(${JSON.stringify(stdinPath)}, input);
+writeFileSync(${JSON.stringify(argvPath)}, JSON.stringify(process.argv.slice(2)));
+const messages = [{ role: "assistant", content: [{ type: "text", text: "input read" }], stopReason: "stop" }];
+if (input.length < 4096) messages.unshift({ role: "user", content: [{ type: "text", text: input.toString("utf8") }] });
+console.log(JSON.stringify({ type: "agent_end", messages }));
+`,
+			);
+			const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
+			try {
+				for (const targetHarness of ["pi", "omp"] as const) {
+					const runner = new PiSubagentRunner({
+						invocation: {
+							command: process.execPath,
+							prefixArgs: [script],
+							targetHarness,
+						},
+					});
+					let spawnedArgs: readonly string[] | undefined;
+					const result = await runner.run({
+						...options,
+						userMessage,
+						onProgress: (event) => {
+							if (event.type === "spawned") spawnedArgs = event.argv;
+						},
+					});
+					expect(result).toMatchObject({
+						ok: true,
+						assistantText: "input read",
+					});
+					expect(spawnedArgs).toBeDefined();
+					const argv = readFileSync(argvPath, "utf8");
+					expect(JSON.parse(argv)).toEqual(spawnedArgs);
+					expect(argv).not.toContain(marker);
+					expect(spawnedArgs).not.toContain("");
+					expect(readFileSync(stdinPath).equals(Buffer.from(userMessage))).toBe(
+						true,
+					);
+				}
+				const logs = JSON.stringify(log.mock.calls);
+				expect(logs).toContain("subagent_telemetry");
+				expect(logs).not.toContain(marker);
+			} finally {
+				log.mockRestore();
+			}
+		});
+	}
+});
 
 function runObserved(runner: PiSubagentRunner, timeoutMs = options.timeoutMs) {
 	const events = new Map<
@@ -166,7 +238,7 @@ describe.skipIf(isWindows)("PiSubagentRunner with a real child process", () => {
 				}),
 				// Pi print mode sometimes idles after the final turn; the
 				// runner's drain timer is what ends it.
-				"read release",
+				"read release <&3",
 			].join("\n");
 		});
 
@@ -216,7 +288,7 @@ describe.skipIf(isWindows)("PiSubagentRunner with a real child process", () => {
 					delayMs: 2000,
 					errorMessage: failed.errorMessage,
 				}),
-				"read release || exit 1",
+				"read release <&3 || exit 1",
 				jsonLine({ type: "message_start", message: { role: "assistant" } }),
 				jsonLine({ type: "message_end", message: answered }),
 				jsonLine({ type: "auto_retry_end", success: true, attempt: 1 }),
@@ -254,7 +326,7 @@ describe.skipIf(isWindows)("PiSubagentRunner with a real child process", () => {
 		const pi = fakePi(() =>
 			[
 				jsonLine({ type: "message_end", message: failed }),
-				"read release || exit 1",
+				"read release <&3 || exit 1",
 				jsonLine({ type: "agent_end", messages: [failed], willRetry: true }),
 				jsonLine({
 					type: "auto_retry_start",
@@ -263,7 +335,7 @@ describe.skipIf(isWindows)("PiSubagentRunner with a real child process", () => {
 					delayMs: 2000,
 					errorMessage: failed.errorMessage,
 				}),
-				"read finish",
+				"read finish <&3",
 			].join("\n"),
 		);
 

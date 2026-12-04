@@ -987,7 +987,6 @@ export class PiSubagentRunner implements SubagentRunner {
 	 */
 	private readonly invocation: PiInvocation;
 	private readonly spawnImpl: typeof childProcess.spawn;
-	private readonly platform: NodeJS.Platform;
 	private readonly extraArgs: readonly string[];
 	/** `undefined` means preserve Pi's normal extension discovery behavior. */
 	private readonly subagentExtensions: readonly string[] | undefined;
@@ -1022,7 +1021,6 @@ export class PiSubagentRunner implements SubagentRunner {
 					}
 				: resolvePiInvocation({ platform: options.platform }));
 		this.spawnImpl = options.spawnImpl ?? childProcess.spawn;
-		this.platform = options.platform ?? process.platform;
 		this.extraArgs = options.extraArgs ?? [];
 		this.subagentExtensions =
 			options.subagentExtensions ?? configuredSubagentExtensions;
@@ -1224,10 +1222,8 @@ export class PiSubagentRunner implements SubagentRunner {
 		runMode: PiRunMode,
 		modelRefOverride?: string,
 	): Promise<SubagentRunResult> {
-		// Transform once before argv, stdin, and the RPC prompt field, and before
-		// the byte-limit choice. OMP expands transcript mentions on every one of
-		// those paths even with skills and rules disabled. RPC mode itself is
-		// Pi-only; OMP children stay on print mode.
+		// OMP expands transcript mentions from stdin even with skills and rules
+		// disabled. Neutralize them before sending the message to the child.
 		if (this.invocation.targetHarness === "omp") {
 			options = {
 				...options,
@@ -1365,14 +1361,6 @@ export class PiSubagentRunner implements SubagentRunner {
 			);
 		}
 
-		// Large prompts (e.g. a ~50K-token historian chunk ≈ 200 KB) overflow
-		// Linux's per-argv-entry limit (MAX_ARG_STRLEN, 128 KiB) and make spawn()
-		// fail with E2BIG. Windows is stricter: CreateProcess caps the ENTIRE
-		// command line at 32,767 chars, so even small user prompts should stay out
-		// of argv there to leave room for flags and the temp-file system prompt.
-		// Pi's print mode concatenates stdin into the initial message, so when we
-		// pipe the prompt we must omit the positional argv to avoid duplication.
-		const promptBytes = Buffer.byteLength(options.userMessage, "utf8");
 		const budgetToolGuardAvailable =
 			SUBAGENT_ENTRY_PATH !== undefined ||
 			this.subagentExtensions?.some(
@@ -1382,9 +1370,6 @@ export class PiSubagentRunner implements SubagentRunner {
 			options.tokenBudget !== undefined &&
 			this.invocation.targetHarness === "pi" &&
 			budgetToolGuardAvailable;
-		const deliverViaStdin =
-			!rpcBudget &&
-			(promptBytes > PROMPT_ARGV_MAX_BYTES || this.platform === "win32");
 		let systemPromptTempDir: string | undefined;
 		let systemPromptPath: string | undefined;
 		let ompToolConfigPath: string | undefined;
@@ -1459,7 +1444,6 @@ export class PiSubagentRunner implements SubagentRunner {
 			disableDiscoveredExtensions: runMode.disableDiscoveredExtensions,
 			subagentExtensions: this.subagentExtensions,
 			hostToolNames: this.readHostToolNames(),
-			omitPositionalMessage: deliverViaStdin || rpcBudget,
 			systemPromptPath,
 			ompToolConfigPath,
 			modelRef: modelRefOverride,
@@ -1677,16 +1661,9 @@ export class PiSubagentRunner implements SubagentRunner {
 											),
 										}),
 							},
-							// stdout = JSON events; stderr = diagnostics. stdin is a pipe
-							// when we deliver the user message there (always on Windows, or
-							// for oversized prompts elsewhere). Otherwise it stays closed
-							// because the message rides in argv and print-mode would block
-							// reading an open, idle stdin.
-							stdio: [
-								deliverViaStdin || rpcBudget ? "pipe" : "ignore",
-								"pipe",
-								"pipe",
-							],
+							// Process arguments are readable by other local processes and
+							// size-limited, so the child receives the message only on stdin.
+							stdio: ["pipe", "pipe", "pipe"],
 						},
 					),
 				);
@@ -1714,9 +1691,6 @@ export class PiSubagentRunner implements SubagentRunner {
 
 			emitProgress({ type: "spawned", argv: args, pid: child.pid });
 
-			// Stdin-delivery path: feed the message through stdin, then close it so
-			// Pi's print-mode stdin read resolves (it waits for EOF). Guarded by
-			// child.stdin presence (only opened when deliverViaStdin).
 			if (rpcBudget && child.stdin) {
 				child.stdin.on("error", (error) => {
 					terminateChild(child);
@@ -1736,7 +1710,7 @@ export class PiSubagentRunner implements SubagentRunner {
 						id: "dreamer-initial",
 					})}\n`,
 				);
-			} else if (deliverViaStdin && child.stdin) {
+			} else if (child.stdin) {
 				// A pipe failure (child exited early / was terminated mid-write)
 				// surfaces as an async "error" event on the stream, NOT via the
 				// try/catch around .end(). Without a listener, an EPIPE would
@@ -1747,6 +1721,7 @@ export class PiSubagentRunner implements SubagentRunner {
 					// EPIPE / destroyed-stream: non-fatal runner noise.
 				});
 				try {
+					// Print mode waits for EOF before it can use the message.
 					child.stdin.end(options.userMessage, "utf8");
 				} catch {
 					// Synchronous throw (e.g. already-destroyed stream); exit/stderr
@@ -2760,35 +2735,13 @@ function isProviderCredentialFailure(
 	return false;
 }
 
-/**
- * Max bytes we will pass as the positional message argv argument. Linux caps a
- * SINGLE argv entry at MAX_ARG_STRLEN (128 KiB); a historian chunk clamps to
- * ~50K tokens (~200 KB), which overflows that limit and makes spawn() fail with
- * E2BIG on Linux. Above this threshold the prompt is delivered via piped stdin
- * instead (Pi's print mode concatenates stdin into the initial message — see
- * buildInitialMessage), and the positional arg is omitted to avoid duplication.
- * Set well below 128 KiB for multibyte/encoding headroom.
- */
-export const PROMPT_ARGV_MAX_BYTES = 96 * 1024;
-
-/**
- * Build the argv for one `pi --print --mode json` invocation.
- *
- * Argument ordering matters: print mode treats positional args as
- * messages, so the user prompt must come last.
- *
- * When `omitPositionalMessage` is set, the user prompt is NOT appended as a
- * positional — the caller delivers it via piped stdin instead (oversized prompt
- * path, or all win32 runs). Pi concatenates stdin + positional, so the
- * positional MUST be omitted when piping or the prompt would be duplicated.
- */
+/** Build the startup arguments for one Pi or OMP child invocation. */
 export function buildArgs(
 	options: SubagentRunOptions,
 	opts?: {
 		targetHarness?: PiHarnessKind;
 		disableDiscoveredExtensions?: boolean;
 		subagentExtensions?: readonly string[];
-		omitPositionalMessage?: boolean;
 		subagentEntryPath?: string;
 		systemPromptPath?: string;
 		modelRef?: string;
@@ -3004,18 +2957,6 @@ export function buildArgs(
 	// this must set `historian.thinking_level` in their Pi magic-context.jsonc.
 	if (options.thinkingLevel) {
 		args.push("--thinking", options.thinkingLevel);
-	}
-
-	// Positional message argument MUST come last in print-mode argv.
-	// Pi 0.7x parses print-mode prompts after all known flags without needing
-	// a `--` sentinel; newer builds hard-fail on that sentinel as an unknown
-	// option, so pass the prompt directly.
-	//
-	// Omitted whenever the caller pipes the message via stdin (oversized prompt
-	// path, or all win32 runs). Pi concatenates stdin + positional, so including
-	// both would duplicate it.
-	if (!opts?.omitPositionalMessage) {
-		args.push(options.userMessage);
 	}
 
 	return args;
