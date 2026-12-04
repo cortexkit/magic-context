@@ -32,9 +32,10 @@ export function observeSqliteBusy(
         try {
             return operation();
         } catch (error) {
-            // Some callers handle BUSY internally and return a refusal or a
-            // replay. Keep every native error, and report a busy or locked one
-            // at once, before a wrapper translates it.
+            // Some callers catch a busy error themselves and answer with
+            // something else (a "not written" value, or the previous request
+            // sent again). Keep every native error, and report a busy or
+            // locked one at once, so a test sees it before it is translated.
             errors.push(error);
             const code = (error as { code?: unknown })?.code;
             if (

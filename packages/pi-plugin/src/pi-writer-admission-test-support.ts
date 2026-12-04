@@ -19,9 +19,11 @@ export function observePiWriterAdmission(
 			acquire(db, operation, {
 				...options,
 				beforeRetry(error) {
-					// Recovery can attempt its own writes on the same connection. Keep
-					// them nonblocking under the fixture lock, but don't count them as
-					// admission. The adapter can also throw to replay the last request.
+					// The caller's own recovery step can write on the same connection.
+					// Keep those writes nonblocking under the fixture's lock, but do not
+					// count them as attempts to be admitted as the writer. The recovery
+					// step may also throw, which is how the Pi context handler asks to
+					// send the previous request again; that error passes through.
 					const recovery = scope.run(false, () =>
 						options?.beforeRetry?.(error),
 					);
