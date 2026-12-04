@@ -4911,7 +4911,6 @@ export function createTransform(deps: TransformDeps) {
                 // Preserve ordinary publication timing. Recovery already published
                 // dirty before returning, so its fence stays dirty until this save lands.
                 afterCapture(sessionId, "deferred last-good save", () => {
-                    if (disposingLastGood) return;
                     const capturedSlot = getInMemorySlot(sessionId);
                     const identity = getInMemorySlotIdentity(sessionId);
                     if (!capturedSlot || !identity) return;

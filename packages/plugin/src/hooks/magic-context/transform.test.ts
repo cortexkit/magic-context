@@ -79,7 +79,8 @@ import type { MarkerUpdateOutcome } from "./compaction-marker-manager";
 import { getActiveCompartmentRun, registerActiveCompartmentRun } from "./compartment-runner";
 import { createToolExecuteAfterHook } from "./hook-handlers";
 import { injectM0M1 } from "./inject-compartments";
-import { captureSlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
+import { loadPersistedLkgSlot } from "./lkg-persist";
+import { captureSlot, getInMemorySlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
 import { onNoteTrigger } from "./note-nudger";
 import { requestPendingMaterialization } from "./pending-materialization";
 import { __ignoredNotificationTest } from "./send-session-notification";
@@ -1596,6 +1597,42 @@ describe("createTransform", () => {
             },
         ]);
         expect(rows[0]?.materialize_reason).not.toBe(rows[1]?.materialize_reason);
+    });
+
+    it("a pass that captures after the last-good drain still gets its ordinary save", async () => {
+        useTempDataHome("last-good-after-drain-");
+        const db = openDatabase()!;
+        const sessionId = "last-good-after-drain";
+        const transform = createTransform({
+            db,
+            tagger: createTagger(),
+            scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+            contextUsageMap: new Map(),
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+            trackLastGoodForDispose: true,
+        });
+        // The transform's drain must not suppress a deferred save if a pass
+        // reaches capture after the drain has run.
+        transform.disposeLastGood();
+        await transform(
+            {},
+            {
+                messages: [
+                    {
+                        info: { id: "late-user", role: "user", sessionID: sessionId },
+                        parts: [{ type: "text", text: "A request served after the drain." }],
+                    },
+                ],
+            },
+        );
+        const capture = getInMemorySlot(sessionId);
+        expect(capture?.lastInputMessageId).toBe("late-user");
+        await new Promise<void>((done) => setImmediate(done));
+        expect(loadPersistedLkgSlot(db, sessionId)).toEqual(capture);
     });
 
     it("captures distinct LKG prefixes and token telemetry consumed by sidebar snapshots", async () => {
