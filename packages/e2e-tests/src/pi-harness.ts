@@ -51,6 +51,7 @@ export interface PiTestHarnessOptions {
   hostArgs?: string[];
   /** Declare the session model as accepting images (see PiRunnerOptions.imageInput). */
   imageInput?: boolean;
+  ompMockApi?: "openai-responses";
 }
 
 const DEFAULT_MOCK_RESPONSE: MockResponse = {
@@ -259,6 +260,7 @@ export class PiTestHarness implements PiHostHarness {
       modelsCatalog: options.modelsCatalog,
       hostArgs: options.hostArgs,
       imageInput: options.imageInput,
+      ompMockApi: options.ompMockApi,
     });
 
     try {

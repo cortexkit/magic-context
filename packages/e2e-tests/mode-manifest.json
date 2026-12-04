@@ -107,6 +107,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-responses-multipart.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP replays a Responses message with two output_text parts unchanged, then sends one placeholder after ctx_reduce and /ctx-flush. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/pi-context-tool-surface.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

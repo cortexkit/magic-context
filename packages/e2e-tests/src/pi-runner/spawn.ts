@@ -144,6 +144,8 @@ export interface PiRunnerOptions {
    * description for a text-only model.
    */
   imageInput?: boolean;
+  /** Use Responses instead of the default Anthropic wire format for Oh My Pi's mock model. */
+  ompMockApi?: "openai-responses";
   /** Compatibility option from the old spawn-per-turn runner. RPC sessions persist naturally. */
   continueSession?: boolean;
 }
@@ -232,7 +234,7 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
     ? {
         providers: {
           mock: {
-            api: "anthropic-messages",
+            api: opts.ompMockApi ?? "anthropic-messages",
             baseUrl: opts.mockProviderURL,
             apiKey: "test-key-not-real",
             models: [
@@ -242,7 +244,7 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
                 input: opts.imageInput ? ["text", "image"] : ["text"],
                 contextWindow: opts.modelContextLimit ?? 200000,
                 maxTokens: 8192,
-                reasoning: false,
+                reasoning: opts.ompMockApi === "openai-responses",
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
               },
             ],
