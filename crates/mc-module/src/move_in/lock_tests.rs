@@ -19,6 +19,9 @@ mod translated_tests;
 #[path = "compat_tests.rs"]
 mod compat_tests;
 
+#[path = "runner_only_index_tests.rs"]
+mod runner_only_index_tests;
+
 #[path = "review_probe_tests.rs"]
 mod review_probe_tests;
 
@@ -26,11 +29,13 @@ mod review_probe_tests;
 mod memory_scan_measurement;
 
 pub(crate) type CheckpointSample = (Duration, i64, i64, i64, i64);
+type AfterCommit = (&'static str, Box<dyn FnOnce()>);
 
 thread_local! {
     static SAMPLES: RefCell<Vec<(String, Duration)>> = const { RefCell::new(Vec::new()) };
     static CRASH_AFTER: RefCell<Option<usize>> = const { RefCell::new(None) };
     static CRASH_PHASE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+    static INTERLEAVE: RefCell<Option<AfterCommit>> = const { RefCell::new(None) };
     static VERBOSE: RefCell<Option<(String,Instant)>> = const { RefCell::new(None) };
     static CHECKPOINT_TARGET: RefCell<Option<i64>> = const { RefCell::new(None) };
     static CHECKPOINTS: RefCell<Vec<CheckpointSample>> = const { RefCell::new(Vec::new()) };
@@ -80,6 +85,16 @@ fn checkpoint_report(mapped: bool, target: i64, phase: &str) {
 
 pub(crate) fn after_commit(phase: &str) -> Result<(), String> {
     writer::after_commit(phase)?;
+    let interleave = INTERLEAVE.with_borrow_mut(|hook| {
+        if hook.as_ref().is_some_and(|(wanted, _)| *wanted == phase) {
+            hook.take()
+        } else {
+            None
+        }
+    });
+    if let Some((_, run)) = interleave {
+        run();
+    }
     if CRASH_PHASE.with_borrow_mut(|wanted| {
         if *wanted == Some(phase) {
             *wanted = None;

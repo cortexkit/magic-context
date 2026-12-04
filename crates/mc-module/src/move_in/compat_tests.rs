@@ -141,7 +141,7 @@ fn compare_pin<const N: usize>(capture: &str, expected: &str, bytes: [(&str, Vec
     }
 }
 
-fn runner_only_request() -> MoveRequest {
+pub(super) fn runner_only_request() -> MoveRequest {
     serde_json::from_value(json!({
         "session":{"runner":"target-runner","harness":"opencode2","session":"shared"},
         "source_runner_entries":true,
