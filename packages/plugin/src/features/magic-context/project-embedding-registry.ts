@@ -1961,17 +1961,21 @@ function shadowBackfillCandidateBatch(
     primaryModelId: string,
     shadow: ShadowEmbeddingRegistration,
     limit: number,
+    excludedIds?: ReadonlySet<string>,
 ): { ids: string[]; signature: string } {
     const shadowModelId = shadowModelIdForScope(shadow, scope);
-    const ids = shadowBackfillMissingIds(
+    const candidates = shadowBackfillMissingIds(
         db,
         projectIdentity,
         scope,
         primaryModelId,
         shadowModelId,
-        limit,
+        limit + (excludedIds?.size ?? 0),
         shadowMaxInputTokensFor(shadow),
     );
+    const ids = excludedIds
+        ? candidates.filter((id) => !excludedIds.has(id)).slice(0, limit)
+        : candidates;
     return {
         ids,
         signature: sha256Prefix(
@@ -1993,7 +1997,7 @@ function hasPendingShadowBackfill(projectIdentity?: string): boolean {
     return scopes !== undefined && scopes.size > 0;
 }
 
-function pumpShadowBackfill(): void {
+function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
     for (const [projectIdentity, scopes] of pendingShadowBackfills) {
         const db = dbForShadowQueue.get(projectIdentity);
         const shadow = shadowRegistrations.get(projectIdentity);
@@ -2014,6 +2018,15 @@ function pumpShadowBackfill(): void {
                 shadowBackfillLastWriteOutcomes.delete(stallKey);
                 continue;
             }
+            const excludedIds = new Set(deferred?.ids);
+            for (const item of shadowQueue) {
+                if (item.projectIdentity !== projectIdentity || item.scope !== scope) continue;
+                for (const id of item.ids) excludedIds.add(id);
+            }
+            if (inFlight?.projectIdentity === projectIdentity && inFlight.scope === scope) {
+                for (const id of inFlight.ids) excludedIds.add(id);
+            }
+            // Keep a row with its current lane, including deferred IDs in a retry wait.
             const batch = shadowBackfillCandidateBatch(
                 db,
                 projectIdentity,
@@ -2021,6 +2034,7 @@ function pumpShadowBackfill(): void {
                 primaryModelId,
                 shadow,
                 SHADOW_MAX_ITEMS_PER_TICK,
+                excludedIds,
             );
             if (batch.ids.length === 0) {
                 shadowBackfillStopReasons.set(stallKey, "drained");
@@ -2681,9 +2695,9 @@ function logShadowWriteFailure(error: unknown): void {
     log("[magic-context] Synapse shadow write failed:", error);
 }
 
-function pumpShadowBackfillSafely(): void {
+function pumpShadowBackfillSafely(inFlight?: ShadowQueueItem): void {
     try {
-        pumpShadowBackfill();
+        pumpShadowBackfill(inFlight);
     } catch (error) {
         logShadowWriteFailure(error);
         for (const [projectIdentity, scopes] of pendingShadowBackfills) {
@@ -2705,11 +2719,12 @@ function pumpShadowBackfillSafely(): void {
     }
 }
 
+let preferDeferred = false;
+
 async function runShadowWorker(): Promise<void> {
     const startedAt = Date.now();
     let processed = 0;
     let processedBytes = 0;
-    let preferDeferred = false;
     for (;;) {
         if (
             processed >= SHADOW_MAX_ITEMS_PER_TICK ||
@@ -2718,7 +2733,7 @@ async function runShadowWorker(): Promise<void> {
             break;
         }
         const deferred = nextDeferredShadowScope();
-        // A ready deferred batch gets a turn after at most one live batch in a pass.
+        // A ready deferred batch gets a turn after at most one live batch, across passes too.
         if (deferred && (preferDeferred || shadowQueue.length === 0)) {
             preferDeferred = false;
             processed += await processDeferredShadowScope(deferred);
@@ -2744,7 +2759,7 @@ async function runShadowWorker(): Promise<void> {
             !shadowQueue.some((queued) => queued.historical) &&
             [...deferredShadowScopes.values()].some((scope) => scope.scanActive)
         ) {
-            pumpShadowBackfillSafely();
+            pumpShadowBackfillSafely(item);
         }
         // A worker item may outlive its registration: retirement or a re-arm can
         // land while the provider call is in flight. Publishing the outcome then
@@ -2773,7 +2788,7 @@ async function runShadowWorker(): Promise<void> {
             }
             logShadowWriteFailure(error);
         }
-        preferDeferred = true;
+        preferDeferred = shadowRegistrations.size > 0;
         processed += item.ids.length;
         processedBytes += itemBytes;
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2820,6 +2835,7 @@ export function unregisterProjectShadowEmbedding(projectIdentity: string): void 
     const shadow = shadowRegistrations.get(projectIdentity);
     clearShadowOverflowRetries(projectIdentity, true);
     shadowRegistrations.delete(projectIdentity);
+    if (shadowRegistrations.size === 0) preferDeferred = false;
     dbForShadowQueue.delete(projectIdentity);
     pendingShadowBackfills.delete(projectIdentity);
     for (let index = shadowQueue.length - 1; index >= 0; index -= 1) {
@@ -2847,6 +2863,7 @@ export function unregisterProjectEmbedding(projectIdentity: string): Promise<voi
     clearShadowOverflowRetries(projectIdentity, true);
     projectRegistrations.delete(projectIdentity);
     shadowRegistrations.delete(projectIdentity);
+    if (shadowRegistrations.size === 0) preferDeferred = false;
     dbForShadowQueue.delete(projectIdentity);
     globalRegistrationGeneration += 1;
     return Promise.all([
@@ -4213,6 +4230,7 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
     projectRegistrations.clear();
     projectContextUsers.clear();
     shadowRegistrations.clear();
+    preferDeferred = false;
     shadowQueue.length = 0;
     pendingShadowBackfills.clear();
     for (const deferred of deferredShadowScopes.values()) {

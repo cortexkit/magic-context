@@ -873,6 +873,147 @@ describe("shadow embedding historical backfill", () => {
         expect(getShadowBackfillRemaining(db, project).memory).toBe(changing ? 6 : 1);
     }
 
+    async function expectDeferredTurn(budget: "row limit" | "wall clock") {
+        const db = useTempDb();
+        const live = "git:pass-turn-live";
+        const deferred = "git:pass-turn-deferred";
+        const target = "deferred across passes";
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let clock = 100_000;
+        let liveCalls = 0;
+        let liveCallsAtTarget = Infinity;
+        const queued: string[][] = [];
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes(target)) {
+                liveCallsAtTarget = liveCalls;
+            } else {
+                liveCalls += 1;
+                if (liveCalls === 1) {
+                    entered.resolve();
+                    await release.promise;
+                }
+                const next = queued.shift();
+                if (next) enqueueShadowEmbeddingItems(live, "memory", next);
+                if (budget === "wall clock") clock += 2_000;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, live);
+        probeRegister(db, deferred);
+        const size = budget === "row limit" ? 64 : 1;
+        const batch = (n: number) =>
+            Array.from({ length: size }, (_, index) =>
+                probeAddMemory(db, live, `live turn ${n} row ${index}`),
+            );
+        const first = batch(0);
+        const second = batch(1);
+        const id = probeAddMemory(db, deferred, target);
+        queued.push(batch(2), batch(3), batch(4));
+        const now = spyOn(Date, "now").mockImplementation(() => clock);
+        try {
+            enqueueShadowEmbeddingItems(live, "memory", first);
+            await entered.promise;
+            enqueueShadowEmbeddingItems(live, "memory", second);
+            enqueueShadowEmbeddingItems(deferred, "memory", Array(65).fill(id));
+        } finally {
+            release.resolve();
+            try {
+                await flushShadowEmbeddingBacklog();
+            } finally {
+                now.mockRestore();
+            }
+        }
+        expect(liveCalls).toBe(5);
+        expect(liveCallsAtTarget).toBe(1);
+        const vectors = loadAllEmbeddings(db, deferred, shadowModelId(deferred));
+        expect(vectors.has(Number(id))).toBe(true);
+    }
+
+    async function expectHistoricalSpill(mode: "healthy" | "partial reply") {
+        const db = useTempDb();
+        const project = "git:spill-owned-ids";
+        const busy = "git:spill-owned-busy";
+        const held = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const retryText = "spill input 0";
+        let retryTextCalls = 0;
+        const submissions: string[][] = [];
+        _setShadowBackfillNowForTests(() => 100_000);
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes("spill owned blocker")) {
+                held.resolve();
+                await release.promise;
+            }
+            if (texts.some((text) => text.startsWith("spill input"))) {
+                submissions.push([...texts]);
+            }
+            return texts.map((text) => {
+                if (text === retryText) {
+                    retryTextCalls += 1;
+                    if (mode === "partial reply") return null;
+                }
+                return new Float32Array([1, 1]);
+            });
+        });
+        probeRegister(db, project);
+        probeRegister(db, busy);
+        const insert = db.transaction(() => {
+            return Array.from({ length: 4_097 }, (_, index) =>
+                probeAddMemory(db, project, `spill input ${index}`),
+            );
+        });
+        const ids = insert.immediate();
+        const blocker = probeAddMemory(db, busy, "spill owned blocker");
+        const live = probeAddMemory(db, project, "spill input already queued");
+        const schedule = spyOn(globalThis, "setTimeout");
+        try {
+            enqueueShadowEmbeddingItems(busy, "memory", [blocker]);
+            await held.promise;
+            enqueueShadowEmbeddingItems(project, "memory", ids);
+            for (let i = 0; i < 4; i++) {
+                const filler = probeAddMemory(db, busy, `spill live filler ${i}`);
+                enqueueShadowEmbeddingItems(busy, "memory", [filler]);
+            }
+            enqueueShadowEmbeddingItems(project, "memory", [live]);
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+            const vectors = loadAllEmbeddings(db, project, shadowModelId(project));
+            const retries = schedule.mock.calls.filter(([, delay]) => delay === 3_600_000);
+            if (mode === "healthy") {
+                expect(retries).toEqual([]);
+                expect(vectors.size).toBe(4_098);
+            } else {
+                expect(retryTextCalls).toBe(1);
+                expect(vectors.has(Number(ids[0]))).toBe(false);
+                expect(retries).toHaveLength(1);
+            }
+            expect(vectors.has(Number(ids[4_096]))).toBe(true);
+            expect(
+                submissions.flat().filter((text) => text === "spill input already queued"),
+            ).toHaveLength(1);
+        } finally {
+            release.resolve();
+            schedule.mockRestore();
+        }
+    }
+
+    it("gives deferred work a turn across the row limit", async () => {
+        await expectDeferredTurn("row limit");
+    });
+
+    it("gives deferred work a turn across the wall clock limit", async () => {
+        await expectDeferredTurn("wall clock");
+    });
+
+    it("keeps deferred IDs out of historical spill with a healthy provider", async () => {
+        await expectHistoricalSpill("healthy");
+    });
+
+    it("keeps deferred IDs out of historical spill with a partial reply", async () => {
+        await expectHistoricalSpill("partial reply");
+    });
+
     it("gives the 65th deferred ID a turn on the second attempt", async () => {
         const db = useTempDb();
         const project = "git:deferred-id-rotation";
