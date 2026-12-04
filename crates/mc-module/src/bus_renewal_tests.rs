@@ -1216,10 +1216,11 @@ async fn fresh_answer_during_terminal_renewal_issues_before_the_terminal_deadlin
 
     // The next fresh issue must have a distinct identity in this fixture.
     let key = "UFRESH";
-    let mut repeat = provider.repeat.lock().unwrap();
-    repeat.credential_public = key.into();
-    repeat.inbox_prefix = ConnectConfig::new(key).unwrap().inbox_prefix();
-    drop(repeat);
+    {
+        let mut repeat = provider.repeat.lock().unwrap();
+        repeat.credential_public = key.into();
+        repeat.inbox_prefix = ConnectConfig::new(key).unwrap().inbox_prefix();
+    }
     // The installed socket's own reconnect gets a definitive key refusal
     // long before the terminal renewal's sixty-second retry deadline.
     lease.record_sign(Some(answer("ckbus_credential_superseded")));
