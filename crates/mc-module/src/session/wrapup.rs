@@ -336,6 +336,12 @@ impl Session {
             return;
         };
         if published {
+            if self.wrapup_attempt {
+                // A timer can publish without a new message to advance the
+                // drain clock. The successful wrap-up no longer needs that hold.
+                let clock = self.clock();
+                self.drain.clear_live_failure(clock);
+            }
             if let Some(retry) = &mut self.wrapup_retry {
                 retry.published();
             }

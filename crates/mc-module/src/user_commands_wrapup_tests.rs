@@ -1049,6 +1049,20 @@ async fn quiet_wrapup_older_publication_keeps_the_immediate_continuation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn quiet_wrapup_ordinary_publication_leaves_a_live_failure_mark_alone() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    session.begin_summary(&settings, 1, 5, false, false);
+    schedule(&mut session, &client, &settings, 0).await;
+    let clock = session.clock();
+    session.drain.record_failure(clock);
+    publish(&mut session, &client, &settings, 1, 5).await;
+    assert_eq!(session.drain.failure_at, clock);
+    assert!(session.drain.in_failure_backoff(clock));
+    assert!(session.wrapup_retry_deadline().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_wrapup_yields_to_numbers_floor_and_charges_the_firing() {
     let (mut session, _, settings) = ready();
     session.index_ready = true;

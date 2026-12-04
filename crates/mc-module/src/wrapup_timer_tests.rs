@@ -246,6 +246,54 @@ async fn quiet_wrapup_retries_failed_run_by_wall_time() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn quiet_wrapup_preview_and_status_recover_after_a_timer_publication() {
+    let f = Fixture::new(Mode::Failed).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let caller = subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    };
+    // The completed wrap-up leaves two messages raw, so a fresh preview
+    // with keep=0 still has a Summarizer fact to compare with the app's status.
+    let params = wrapup::request(&f.original, Some(0));
+    let body = serde_json::to_vec(&json!({"method":"commands.preview", "params":params})).unwrap();
+    let preview_state = || async {
+        let preview: wire::Preview =
+            serde_json::from_value(module.command_request(&caller, &body).await.unwrap()).unwrap();
+        preview
+            .facts
+            .expect("raw history remains")
+            .into_iter()
+            .find(|fact| fact.label == "Summarizer")
+            .unwrap()
+            .data
+            .state
+            .unwrap()
+    };
+    assert_eq!(preview_state().await, "paused");
+    let status = f.status(&module).await;
+    assert_eq!(status["state"], "paused");
+    assert_eq!(status["until_ms"], EPOCH + MS_PER_MINUTE);
+    f.mode(Mode::Publish);
+    f.at(&module, MS_PER_MINUTE).await;
+    let status = f.status(&module).await;
+    assert_eq!(status["wrapup"]["ended"], "finished");
+    let preview = preview_state().await;
+    assert!(
+        matches!(preview.as_str(), "building" | "ready"),
+        "preview {preview}, status {status}"
+    );
+    assert_eq!(
+        status["state"],
+        if preview == "building" {
+            "running"
+        } else {
+            "idle"
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_wrapup_retries_empty_result_without_new_history() {
     retry_hold(Mode::Empty, MS_PER_MINUTE).await;
 }

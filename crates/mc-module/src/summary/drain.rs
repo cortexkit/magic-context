@@ -173,6 +173,12 @@ impl Drain {
     pub fn record_failure(&mut self, now: i64) {
         self.failure_at = now;
     }
+
+    pub(crate) fn clear_live_failure(&mut self, now: i64) {
+        if self.in_failure_backoff(now) {
+            self.failure_at = 0;
+        }
+    }
 }
 
 #[cfg(test)]
