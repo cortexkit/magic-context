@@ -148,8 +148,26 @@ commands! {
     },
     Doctor => Spec {
         kind: Kind::Delegate,
+        synopsis: "<manifest|check|fix>",
         writes: "The fix form can write repairs to Magic Context stores and files.",
         ..Spec::level("doctor", Command::Root, "Show diagnostic metadata, check an installation, or repair reported problems.")
+    },
+    DoctorManifest => Spec {
+        kind: Kind::Delegate,
+        ..Spec::level("manifest", Command::Doctor, "Print the doctor manifest.")
+    },
+    DoctorCheck => Spec {
+        kind: Kind::Delegate,
+        synopsis: "[--full] --json",
+        options: &[("--full", "Run the full check."), ("--json", "Write findings as JSON.")],
+        ..Spec::level("check", Command::Doctor, "Check Magic Context for findings.")
+    },
+    DoctorFix => Spec {
+        kind: Kind::Delegate,
+        synopsis: "<id> --digest <sha256:…> [--full]",
+        writes: "Applies the selected repair to Magic Context files or stores.",
+        options: &[("--digest <sha256:…>", "Select the fix plan by digest."), ("--full", "Recheck in full mode before fixing.")],
+        ..Spec::level("fix", Command::Doctor, "Apply a fix for a finding.")
     },
     Serve => Spec {
         kind: Kind::Serve,

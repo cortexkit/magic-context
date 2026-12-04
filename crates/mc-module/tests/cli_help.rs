@@ -4,19 +4,25 @@
 mod commands;
 
 use commands::{Command, Kind, Spec, COMMANDS, HELP_OPTION, JSON_OPTION};
+use std::path::Path;
 use std::process::{Command as Process, Output, Stdio};
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_ck-mc");
+
+fn executable_name() -> &'static str {
+    Path::new(PROGRAM).file_name().unwrap().to_str().unwrap()
+}
+
 fn levels() -> impl Iterator<Item = (Command, &'static Spec)> {
-    // The pinned doctor crate owns its parser and currently provides no help.
-    COMMANDS
-        .iter()
-        .filter_map(|(id, spec)| (spec.kind == Kind::Level).then_some((*id, spec)))
+    COMMANDS.iter().filter_map(|(id, spec)| {
+        matches!(spec.kind, Kind::Level | Kind::Delegate).then_some((*id, spec))
+    })
 }
 
 fn invoke(id: Command, args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let path = id.path();
-    let output = Process::new(env!("CARGO_BIN_EXE_ck-mc"))
+    let output = Process::new(PROGRAM)
         .args(path.split_whitespace().skip(1))
         .args(args)
         .current_dir(dir.path())
@@ -32,24 +38,53 @@ fn invoke(id: Command, args: &[&str]) -> Output {
 }
 
 #[test]
-fn every_local_level_prints_its_own_help_before_using_arguments() {
+fn every_command_level_prints_its_own_help() {
     for (id, spec) in levels() {
         let path = id.path();
         for help in ["--help", "-h"] {
-            for args in [
-                vec![help],
-                vec!["--unknown-census", "--json", help, "extra"],
-            ] {
+            let mixed = (spec.kind != Kind::Delegate).then_some(vec![
+                "--unknown-census",
+                "--json",
+                help,
+                "extra",
+            ]);
+            for args in std::iter::once(vec![help]).chain(mixed) {
                 let output = invoke(id, &args);
                 assert_eq!(output.status.code(), Some(0), "{path} {args:?}: {output:?}");
                 assert!(output.stderr.is_empty(), "{path} {args:?}: {output:?}");
                 let text = std::str::from_utf8(&output.stdout).unwrap();
-                let mut header = format!("Usage: {path}");
+                let mut header = if spec.kind == Kind::Delegate {
+                    format!("Usage: {}{}", executable_name(), &path["ck-mc".len()..])
+                } else {
+                    format!("Usage: {path}")
+                };
                 if !spec.synopsis.is_empty() {
                     header.push(' ');
                     header.push_str(spec.synopsis);
                 }
                 assert_eq!(text.lines().next(), Some(header.as_str()));
+                // The shared doctor crate controls the option and command prose.
+                if spec.kind == Kind::Delegate {
+                    assert!(
+                        text.lines().any(|line| line.starts_with("  -h, --help  ")),
+                        "{text}"
+                    );
+                    for (name, _) in spec.options {
+                        assert!(
+                            text.lines()
+                                .any(|line| line.starts_with(&format!("  {name}  "))),
+                            "{text}"
+                        );
+                    }
+                    for (_, child) in id.children() {
+                        assert!(
+                            text.lines()
+                                .any(|line| line.starts_with(&format!("  {}  ", child.name))),
+                            "{text}"
+                        );
+                    }
+                    continue;
+                }
                 assert!(text.lines().any(|line| line == spec.description), "{text}");
                 if !spec.writes.is_empty() {
                     assert!(text.lines().any(|line| line == spec.writes), "{text}");
@@ -106,6 +141,9 @@ fn every_local_level_names_an_unknown_option_and_points_to_help() {
         assert_eq!(lines[1], format!("Try `{path} --help`."));
     };
     for (id, spec) in levels() {
+        if spec.kind == Kind::Delegate {
+            continue;
+        }
         assert_refusal(
             id,
             "--unknown-census",
@@ -122,4 +160,51 @@ fn every_local_level_names_an_unknown_option_and_points_to_help() {
         }
     }
     assert_refusal(Command::Root, "unknown-command", 2, "unknown-command");
+}
+
+#[test]
+fn doctor_usage_errors_name_the_argument_and_keep_the_shared_help_hint() {
+    let usage = format!("{} doctor --help", executable_name());
+    let assert_error = |id: Command, args: &[&str], error: &str| {
+        let output = invoke(id, args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{} {args:?}: {output:?}",
+            id.path()
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("{error}; run {usage:?} for usage\n"),
+            "{} {args:?}",
+            id.path()
+        );
+    };
+    for (id, _) in levels().filter(|(_, s)| s.kind == Kind::Delegate) {
+        let (option, error) = if id == Command::DoctorFix {
+            // A plain hyphenated word can be a valid finding ID, even with a leading --.
+            (
+                "--unknown-census!",
+                "\"--unknown-census!\" is not a valid finding id",
+            )
+        } else {
+            ("--unknown-census", "unknown argument \"--unknown-census\"")
+        };
+        // The shared parser recognizes help only in the bare forms, not when
+        // another argument would fail validation.
+        for args in [vec![option], vec![option, "--help"], vec![option, "-h"]] {
+            assert_error(id, &args, error);
+        }
+    }
+    assert_error(
+        Command::DoctorFix,
+        &["--unknown-census"],
+        "fix needs --digest",
+    );
+    assert_error(
+        Command::DoctorFix,
+        &["--unknown-census", "--help"],
+        "unknown argument \"--help\"",
+    );
 }

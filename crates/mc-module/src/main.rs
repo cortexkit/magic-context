@@ -84,6 +84,7 @@ fn main() -> CliResult {
 }
 
 fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
+    let original_args = args;
     let mut command = Command::Root;
     while let Some((id, _)) = command.children().find(|(_, spec)| {
         matches!(spec.kind, Kind::Level | Kind::Delegate)
@@ -174,7 +175,9 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
-        Command::Doctor => return Ok(mc_module::doctor::run(args)),
+        Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
+            return Ok(mc_module::doctor::run(&original_args[1..]))
+        }
         Command::TagFloor => {
             let (harness, session) = match tag_floor_args(args) {
                 Ok(parsed) => parsed,
