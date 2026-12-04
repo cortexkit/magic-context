@@ -765,7 +765,7 @@ pub(crate) fn transaction<T>(
     transaction_measured(conn, phase, write).map(|(value, _)| value)
 }
 
-fn transaction_measured<T>(
+pub(crate) fn transaction_measured<T>(
     conn: &mut Connection,
     phase: &str,
     write: impl FnOnce(&Connection) -> Result<T, String>,

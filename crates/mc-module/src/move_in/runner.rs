@@ -598,7 +598,7 @@ fn run(
     if let Some(previous_move) = previous_move {
         fence["previous_move"] = previous_move;
     }
-    let (late, finalized) = db.with_connection(|conn| {
+    let ((late, finalized), fence_hold) = db.with_connection(|conn| {
         // The original plugin fence is deliberately not removed. Updating the
         // source-runner fence records its outgoing move and prevents a repeat.
         if !guarded {
@@ -620,7 +620,7 @@ fn run(
                 request.translates_ids(),
             )?;
         }
-        move_batches::transaction(conn, "fence", |tx| {
+        move_batches::transaction_measured(conn, "fence", |tx| {
             if guarded {
                 if let Some(existing) = move_batches::record(tx, from_fence)?
                     .filter(|record| record["state"] == "moved")
@@ -685,11 +685,15 @@ fn run(
             Ok((late, true))
         })
     })?;
+    let removed_search_rows = late.removed_search_rows;
+    let report_late = late.any() || removed_search_rows != 0;
     if late.any() {
         late.attach(&mut reply);
-        if finalized {
-            tracing::warn!(session=session_id, rows=?reply.late_source_rows, advanced=reply.source_advanced, "ck-mc move-in: the old worker left rows while the chat was moving");
-        }
+    }
+    if report_late && finalized {
+        tracing::warn!(session=session_id, rows=?reply.late_source_rows, advanced=reply.source_advanced,
+            removed_search_rows, hold_ms=fence_hold.as_secs_f64()*1000.0,
+            "ck-mc move-in: the old worker left rows while the chat was moving");
     }
     if let Some(removed) = progress["removed_stale_stretches"].as_u64() {
         tracing::info!(

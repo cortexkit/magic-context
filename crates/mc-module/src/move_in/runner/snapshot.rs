@@ -24,6 +24,8 @@ pub(super) struct LateSource {
     rows: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     advanced: bool,
+    #[serde(skip)]
+    pub(super) removed_search_rows: usize,
 }
 
 impl LateSource {
@@ -66,7 +68,8 @@ pub(super) fn clean_late_source(
         }
     }
     if source != target.session {
-        late.advanced = clean_mapped_search(conn, source, &mids, &ordinals)?;
+        (late.advanced, late.removed_search_rows) =
+            clean_mapped_search(conn, source, &mids, &ordinals)?;
     }
     for (table, owner, harness) in tables(conn)? {
         if matches!(
@@ -184,7 +187,7 @@ fn clean_mapped_search(
     source: &str,
     mids: &HashSet<&str>,
     ordinals: &HashSet<i64>,
-) -> Result<bool, String> {
+) -> Result<(bool, usize), String> {
     let mut statement = conn.prepare("SELECT m.message_ordinal, f.message_id FROM message_fts_rowid_map m
          LEFT JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1").map_err(sql_error)?;
     let rows = statement
@@ -200,18 +203,19 @@ fn clean_mapped_search(
     }
     // The map bounds the FTS lookups. A dangling map row does not grant
     // ownership of the physical rowid it points to.
-    conn.execute(
-        "DELETE FROM message_history_fts WHERE rowid IN (
+    let removed = conn
+        .execute(
+            "DELETE FROM message_history_fts WHERE rowid IN (
          SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1) AND session_id=?1",
-        [source],
-    )
-    .map_err(sql_error)?;
+            [source],
+        )
+        .map_err(sql_error)?;
     conn.execute(
         "DELETE FROM message_fts_rowid_map WHERE session_id=?1",
         [source],
     )
     .map_err(sql_error)?;
-    Ok(advanced)
+    Ok((advanced, removed))
 }
 
 fn sql_error(error: rusqlite::Error) -> String {
