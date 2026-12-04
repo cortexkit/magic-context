@@ -18,6 +18,7 @@ import {
 	spawnOpencode2,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { openTestDb } from "../../src/test-db";
 
 const probeName = "mc-hidden-run-notifications-probe";
 const model = { providerID: "openai", id: "mock-model" };
@@ -372,19 +373,33 @@ test.skipIf(rootOnlyHost)(
 				text: "A user turn before the nightly run",
 			});
 			await client.session.wait({ sessionID: user.id });
-			const openReader = () =>
-				new V2StoreReader(
-					join(host.env.XDG_DATA_HOME!, "opencode", "opencode2.db"),
-				);
+			const storePath = join(host.env.XDG_DATA_HOME!, "opencode", "opencode2.db");
+			const openReader = () => new V2StoreReader(storePath);
 			expect(findV2DreamParentSession(openReader, host.cwd)).toBe(user.id);
-			await Bun.sleep(1100);
+			// Make the real user's session older than any new background holder.
+			// Otherwise equal timestamps can let the user win on the ID tie-breaker.
+			const store = openTestDb(storePath);
+			const userUpdatedAt = Date.now() - 60_000;
+			try {
+				store.exec("PRAGMA busy_timeout = 5000");
+				expect(store.query("UPDATE session_v2 SET time_updated = ? WHERE id = ?").run(userUpdatedAt, user.id).changes).toBe(1);
+			} finally { store.close(true); }
 			const drive = control(host);
+			const holders = new Set<string>();
 			for (const [seq, kind] of runKinds.entries()) {
 				const notice = respondToHiddenRun(host, seq, kind);
 				const result = await drive.start(seq, user.id, kind).done();
 				expect(result).toMatchObject({ ok: true, text: notice });
 				expect(result.parentID).toStartWith("ses_mc_bg_");
+				holders.add(result.parentID!);
 			}
+			const read = openTestDb(storePath, { readonly: true });
+			try {
+				const updatedAt = (id: string) => (read.query("SELECT time_updated FROM session_v2 WHERE id = ?").get(id) as { time_updated: number }).time_updated;
+				for (const holderID of holders) {
+					expect(updatedAt(holderID)).toBeGreaterThan(updatedAt(user.id));
+				}
+			} finally { read.close(true); }
 			expect(findV2DreamParentSession(openReader, host.cwd)).toBe(user.id);
 		} finally {
 			await host.stop();
