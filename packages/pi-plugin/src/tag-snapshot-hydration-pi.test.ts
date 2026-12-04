@@ -13,6 +13,11 @@ import {
 } from "@magic-context/core/features/magic-context/storage-tags";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { getWorkerShutdownStats } from "@magic-context/core/shared/worker-shutdown";
+import {
+	hostTurn,
+	track,
+} from "../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import { PiContextBudget } from "./pi-context-budget";
 import {
@@ -39,6 +44,7 @@ import {
 	type PiHydrationRequest,
 	startPiTagSnapshotWorker,
 } from "./tag-snapshot-worker-client-pi";
+import { holdTagSnapshotCredit } from "./tag-snapshot-worker-credit.fixture";
 
 function fixture(journalMode?: "WAL" | "DELETE") {
 	const root = createTestTempDirFromPath(join(tmpdir(), "pi-tag-hydration-"));
@@ -531,7 +537,9 @@ it("worker hydrates full active and fallback projections with bounded credited p
 		db.prepare("UPDATE tags SET tool_name = ? WHERE tag_number = 2").run(
 			longName,
 		);
-		const job = startPiTagSnapshotWorker(requestFor(path));
+		const job = startPiTagSnapshotWorker(requestFor(path), {
+			entry: new URL("./tag-snapshot-worker-clock.fixture.ts", import.meta.url),
+		});
 		const result = await job.result;
 		await job.released;
 		expect(result.candidate.tags).toEqual(getTagsBySession(db, "s"));
@@ -543,6 +551,8 @@ it("worker hydrates full active and fallback projections with bounded credited p
 			2, 8,
 		]);
 		expect(result.telemetry.packetCount).toBeGreaterThan(2);
+		// The worker fixture supplies logical ticks; native SQLite bookkeeping
+		// may also read that clock inside a page transaction.
 		expect(result.telemetry.maxReadTransactionMs).toBeGreaterThan(0);
 	} finally {
 		close();
@@ -573,8 +583,16 @@ it("worker finishes module evaluation before it needs its first packet ACK", asy
 				bytes ? [bytes] : [],
 			);
 		};
-		const outcome = await new Promise<string>((resolve) => {
-			const timer = setTimeout(() => resolve("no completion"), 5_000);
+		const outcome = await new Promise<string>((resolve, reject) => {
+			const timer = setTimeout(
+				() =>
+					reject(
+						new Error(
+							"watchdog waiting for worker evaluation and credited packet completion",
+						),
+					),
+				50_000,
+			);
 			worker.on(
 				"message",
 				(message: PiHydrationMessage | { type: "evaluated" }) => {
@@ -597,14 +615,14 @@ it("worker finishes module evaluation before it needs its first packet ACK", asy
 		await worker.terminate();
 		close();
 	}
-});
+}, 60_000);
 
 it("worker releases read transactions before slow acknowledgments in WAL and rollback journal modes", async () => {
 	for (const mode of ["WAL", "DELETE"] as const) {
 		const { db, foreign, path, close } = fixture(mode);
 		try {
 			seed(db);
-			foreign.exec("PRAGMA busy_timeout = 10");
+			foreign.exec("PRAGMA busy_timeout = 0");
 			let writes = 0;
 			const job = startPiTagSnapshotWorker(requestFor(path), {
 				beforeAck: async () => {
@@ -612,7 +630,6 @@ it("worker releases read transactions before slow acknowledgments in WAL and rol
 						foreign.exec(
 							"UPDATE tags SET status = 'dropped' WHERE tag_number = 8",
 						);
-						await new Promise((resolve) => setTimeout(resolve, 20));
 					}
 				},
 			});
@@ -805,21 +822,39 @@ it("worker advances raw keysets across rejected legacy rows and rollback leaves 
 
 it("worker deadline and cancellation wait for release and never return a candidate", async () => {
 	const { path, close } = fixture();
+	const clock = startSqliteRetryClock();
+	const credit = holdTagSnapshotCredit();
+	const timedOut = startPiTagSnapshotWorker(requestFor(path), {
+		deadlineMs: 10,
+		beforeAck: credit.beforeAck,
+	});
+	const result = track(timedOut.result);
 	try {
-		const timedOut = startPiTagSnapshotWorker(
-			{ ...requestFor(path), test: { pageDelayMs: 500 } },
-			{ deadlineMs: 10 },
-		);
+		await Promise.race([credit.reached, result.promise]);
+		await clock.advance(9);
+		expect(result.settled()).toBe(false);
+		await clock.advance(1);
+		await hostTurn();
+		expect(result.settled()).toBe(true);
 		await expect(timedOut.result).rejects.toThrow("job deadline");
 		await timedOut.released;
-		const cancelled = startPiTagSnapshotWorker({
-			...requestFor(path),
-			test: { pageDelayMs: 500 },
+		const cancelCredit = holdTagSnapshotCredit();
+		const cancelled = startPiTagSnapshotWorker(requestFor(path), {
+			beforeAck: cancelCredit.beforeAck,
 		});
-		cancelled.cancel();
-		await expect(cancelled.result).rejects.toThrow("cancelled");
-		await cancelled.released;
+		try {
+			await Promise.race([cancelCredit.reached, cancelled.result]);
+			cancelled.cancel();
+			await expect(cancelled.result).rejects.toThrow("cancelled");
+			await cancelled.released;
+		} finally {
+			cancelCredit.release();
+		}
 	} finally {
+		timedOut.cancel();
+		credit.release();
+		clock.restore();
+		await timedOut.released;
 		close();
 	}
 });
@@ -831,15 +866,18 @@ it("a cancelled job closes its connection and exits instead of being terminated"
 			graceful: 0,
 			forced: 0,
 		};
-		// The page delay pauses the job before its first page read, with its
-		// connection already open.
-		const cancelled = startPiTagSnapshotWorker({
-			...requestFor(path),
-			test: { pageDelayMs: 500 },
+		const credit = holdTagSnapshotCredit();
+		const cancelled = startPiTagSnapshotWorker(requestFor(path), {
+			beforeAck: credit.beforeAck,
 		});
-		cancelled.cancel();
-		await expect(cancelled.result).rejects.toThrow("cancelled");
-		await cancelled.released;
+		try {
+			await Promise.race([credit.reached, cancelled.result]);
+			cancelled.cancel();
+			await expect(cancelled.result).rejects.toThrow("cancelled");
+			await cancelled.released;
+		} finally {
+			credit.release();
+		}
 		expect(getWorkerShutdownStats().get("pi-tag-snapshot")).toEqual({
 			graceful: before.graceful + 1,
 			forced: before.forced,

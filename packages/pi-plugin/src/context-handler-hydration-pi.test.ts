@@ -12,6 +12,11 @@ import {
 	resetLkgSlotsForTest,
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { Database } from "@magic-context/core/shared/sqlite";
+import {
+	hostTurn,
+	track,
+} from "../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	__test,
@@ -114,15 +119,22 @@ function harness(messages = [userMessage("Deterministic first prompt.", 1)]) {
 		if (!blocked) dispatches++;
 		return result;
 	};
-	const slowWorker = (openDelayMs: number) => {
+	const holdWorker = (heldSession = sessionId) => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
 		__setPiTagSnapshotWorkerForTests(db, (request, cached) => {
-			const job = startPiTagSnapshotWorker(
-				{ ...request, test: { openDelayMs } },
-				{ cached },
-			);
+			const job = startPiTagSnapshotWorker(request, {
+				cached,
+				beforeAck: async () => {
+					if (request.sessionId !== heldSession) return;
+					entered.resolve();
+					await release.promise;
+				},
+			});
 			jobs.push(job);
 			return job;
 		});
+		return { entered: entered.promise, release: release.resolve };
 	};
 	cleanups.push(async () => {
 		clearContextHandlerSession(sessionId);
@@ -139,7 +151,7 @@ function harness(messages = [userMessage("Deterministic first prompt.", 1)]) {
 		foreign,
 		sessionId,
 		call,
-		slowWorker,
+		holdWorker,
 		refusals,
 		messages,
 		track: (job: ReturnType<typeof startPiTagSnapshotWorker>) => {
@@ -214,23 +226,23 @@ for (const mode of [
 	});
 }
 
-it("a five second cold load waits asynchronously and serves normally", async () => {
+it("a cold load waits asynchronously for worker credit and serves normally", async () => {
 	const h = harness();
-	h.slowWorker(5000);
-	let heartbeats = 0;
-	const heartbeat = setInterval(() => {
-		heartbeats++;
-	}, 10);
+	const worker = h.holdWorker();
+	const pass = track(h.call());
 	try {
-		await h.call();
+		await Promise.race([worker.entered, pass.promise]);
+		await hostTurn();
+		expect(pass.settled()).toBe(false);
 		expect(h.starts).toBe(1);
-		expect(h.dispatches).toBe(1);
-		expect(h.refusals).toEqual([]);
-		expect(heartbeats).toBeGreaterThan(100);
+		expect(h.dispatches).toBe(0);
 	} finally {
-		clearInterval(heartbeat);
+		worker.release();
+		await pass.promise;
 	}
-}, 15000);
+	expect(h.dispatches).toBe(1);
+	expect(h.refusals).toEqual([]);
+});
 
 it("not-ready hydration refuses even with a valid LKG", async () => {
 	const h = harness();
@@ -248,23 +260,32 @@ it("not-ready hydration refuses even with a valid LKG", async () => {
 			.all(h.sessionId),
 	);
 	const slot = getInMemorySlot(h.sessionId);
-	h.slowWorker(5000);
-	const started = performance.now();
-	const elapsed = spyOn(
+	const worker = h.holdWorker();
+	const clock = startSqliteRetryClock();
+	const allowance = 500;
+	const preparation =
+		PI_CONTEXT_BUDGET.workMs -
+		PI_CONTEXT_BUDGET.completionReserveMs -
+		allowance;
+	const elapsed = PiContextBudget.prototype.elapsed;
+	const withPreparation = spyOn(
 		PiContextBudget.prototype,
 		"elapsed",
-	).mockImplementation(
-		() =>
-			PI_CONTEXT_BUDGET.workMs -
-			PI_CONTEXT_BUDGET.completionReserveMs -
-			500 +
-			performance.now() -
-			started,
-	);
+	).mockImplementation(function (this: PiContextBudget) {
+		return elapsed.call(this) + preparation;
+	});
+	const pass = track(h.call());
 	try {
-		await h.call();
+		await Promise.race([worker.entered, pass.promise]);
+		await clock.advance(allowance - 1);
+		await hostTurn();
+		expect(pass.settled()).toBe(false);
+		await clock.advance(1);
+		await pass.promise;
 	} finally {
-		elapsed.mockRestore();
+		worker.release();
+		withPreparation.mockRestore();
+		clock.restore();
 	}
 	expect(h.starts).toBe(1);
 	expect(h.dispatches).toBe(1);
@@ -316,7 +337,9 @@ it("hydration never serves a partial tag snapshot", async () => {
 	const pending = h.call();
 	try {
 		await first;
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		// Any early dispatch based on the first packet would have run by now:
+		// the worker cannot make progress until it receives our credit.
+		await hostTurn();
 		expect(h.dispatches).toBe(0);
 		expect(() => getPiTagSnapshotView(h.db, h.sessionId)).toThrow("not ready");
 	} finally {
@@ -329,30 +352,53 @@ it("hydration never serves a partial tag snapshot", async () => {
 	);
 });
 
-it("cold hydration preserves main-thread heartbeat", async () => {
-	const h = harness();
-	h.slowWorker(200);
-	const gaps = new Float64Array(1000);
-	let count = 0;
-	let last = performance.now();
-	const heartbeat = setInterval(() => {
-		const now = performance.now();
-		gaps[count++] = now - last;
-		last = now;
-	}, 5);
-	try {
-		await ensurePiTagSnapshotReady(h.db, h.sessionId, new PiContextBudget());
-		expect(h.starts).toBe(1);
-		expect(count).toBeGreaterThan(10);
-		expect(
-			Math.max(performance.now() - last, ...gaps.subarray(0, count)),
-		).toBeLessThan(50);
-	} finally {
-		clearInterval(heartbeat);
-	}
-	await h.call();
-	expect(h.dispatches).toBe(1);
-});
+for (const rows of [1, 600]) {
+	it(`cold hydration of ${rows} rows uses the worker instead of a foreground tag scan`, async () => {
+		const h = harness();
+		const insert = h.db.prepare(
+			"INSERT INTO tags(session_id, tag_number, message_id, type, status, byte_size) VALUES (?, ?, ?, 'message', 'active', 13)",
+		);
+		h.db.transaction(() => {
+			for (let n = 1; n <= rows; n++) insert.run(h.sessionId, n, `older-${n}`);
+		})();
+		const worker = h.holdWorker();
+		const prepare = h.db.prepare.bind(h.db);
+		const reads: string[] = [];
+		const statements = spyOn(h.db, "prepare").mockImplementation((sql) => {
+			const statement = prepare(sql);
+			if (/\bFROM\s+tags\b/i.test(sql)) {
+				const all = statement.all.bind(statement);
+				statement.all = (...args) => {
+					reads.push(sql);
+					return all(...args);
+				};
+			}
+			return statement;
+		});
+		const ready = track(
+			Promise.resolve(
+				ensurePiTagSnapshotReady(h.db, h.sessionId, new PiContextBudget()),
+			),
+		);
+		try {
+			await Promise.race([worker.entered, ready.promise]);
+			await hostTurn();
+			expect(ready.settled()).toBe(false);
+			expect(h.starts).toBe(1);
+		} finally {
+			worker.release();
+			try {
+				await ready.promise;
+				expect(reads).toEqual([]);
+			} finally {
+				statements.mockRestore();
+			}
+		}
+		expect(getPiTagSnapshotView(h.db, h.sessionId)).toHaveLength(rows);
+		await h.call();
+		expect(h.dispatches).toBe(1);
+	});
+}
 
 it("warm hydration serves baseline-identical bytes", async () => {
 	const h = harness();
@@ -461,10 +507,18 @@ it("a stale hydration retries with a fresh worker and serves the turn", async ()
 
 it("a clone prewarm queues behind the active session and its first turn is served", async () => {
 	const h = harness();
-	h.slowWorker(100);
+	const worker = h.holdWorker();
 	prewarmPiTagSnapshot(h.db, h.sessionId, "pass");
 	prewarmPiTagSnapshot(h.db, "startup-clone", "pass");
-	await h.call();
+	const pass = track(h.call());
+	try {
+		await Promise.race([worker.entered, pass.promise]);
+		expect(h.starts).toBe(1);
+		expect(pass.settled()).toBe(false);
+	} finally {
+		worker.release();
+		await pass.promise;
+	}
 	expect(h.refusals).toEqual([]);
 	expect(h.dispatches).toBe(1);
 	expect(getPiTagSnapshotView(h.db, h.sessionId)).toEqual(
@@ -484,13 +538,15 @@ it("an independently cancelled prewarm retries and serves the first turn", async
 	const h = harness();
 	let starts = 0;
 	__setPiTagSnapshotWorkerForTests(h.db, (request, cached) => {
+		const first = ++starts === 1;
 		const job = h.track(
-			startPiTagSnapshotWorker(
-				{ ...request, test: { openDelayMs: 100 } },
-				{ cached },
-			),
+			startPiTagSnapshotWorker(request, {
+				cached,
+				beforeAck: async () => {
+					if (first) job.cancel();
+				},
+			}),
 		);
-		if (++starts === 1) setImmediate(() => job.cancel());
 		return job;
 	});
 	prewarmPiTagSnapshot(h.db, h.sessionId);
@@ -508,16 +564,16 @@ for (const kind of ["cancel", "abort"] as const) {
 		budget.signal = controller.signal;
 		__setPiTagSnapshotWorkerForTests(h.db, (request, cached) => {
 			const job = h.track(
-				startPiTagSnapshotWorker(
-					{ ...request, test: { openDelayMs: 100 } },
-					{ cached },
-				),
+				startPiTagSnapshotWorker(request, {
+					cached,
+					beforeAck: async () => {
+						if (h.starts !== 1) return;
+						if (kind === "cancel") budget.cancel();
+						else controller.abort(new Error("user abort"));
+						job.cancel();
+					},
+				}),
 			);
-			setImmediate(() => {
-				if (kind === "cancel") budget.cancel();
-				else controller.abort(new Error("user abort"));
-				job.cancel();
-			});
 			return job;
 		});
 		await expect(
