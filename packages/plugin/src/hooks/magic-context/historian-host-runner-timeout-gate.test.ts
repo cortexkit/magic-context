@@ -18,7 +18,8 @@ import { HistorianHostRunner, type HistorianHostRunnerDeps } from "./historian-h
  * This test claims the same run from a host configured with a short per-attempt
  * timeout and from one with none, lets the first model outlast the request's
  * timeout, and compares their terminal reports at the same deadline. It does so for a
- * completion executor that waits inside `attempt` (OpenCode 1 and 2) and for one that returns
+ * completion executor that waits inside `attempt` (as the OpenCode 1 and OpenCode 2
+ * hosts do) and for one that returns
  * from `attempt` at once and waits inside `collect`.
  *
  * A claim from a module that predates the field carries no timeout, and then each

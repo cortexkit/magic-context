@@ -319,7 +319,7 @@ describe("auto-search-runner", () => {
             await new Promise<void>((resolve) => setImmediate(resolve));
             expect(register).toHaveBeenCalledTimes(1);
             preparation.resolve();
-            // Drain the registration's promise continuation with the deadline still frozen.
+            // Drain the registration's promise continuation without advancing the fake timers.
             await new Promise<void>((resolve) => setImmediate(resolve));
             expect(spy).toHaveBeenCalledTimes(0);
             expect(JSON.stringify(messages)).toBe(before);

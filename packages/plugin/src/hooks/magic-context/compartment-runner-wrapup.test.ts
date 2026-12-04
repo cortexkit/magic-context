@@ -958,7 +958,8 @@ describe("runCompartmentAgent wrapup controls", () => {
             } finally {
                 unregister();
             }
-            // History embedding can finish after the publish returns, even with no provider.
+            // History embedding can finish after the publish returns, so wait for it
+            // before reading the counters.
             await embeddingsFinished.promise;
 
             const counters = getV2StoreReaderDebugCounters();
