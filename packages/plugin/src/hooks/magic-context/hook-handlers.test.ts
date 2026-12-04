@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, jest, mock, spyOn, test } from "bun:test";
 
 import { __resetMessageIndexAsyncForTests } from "../../features/magic-context/message-index-async";
 import { runMigrations } from "../../features/magic-context/migrations";
@@ -350,6 +350,7 @@ describe("createEventHook incremental indexing", () => {
         const db = createTestDb();
         const sessionId = "ses-streaming-index";
         let partReads = 0;
+        const read = Promise.withResolvers<void>();
         const rawMessage = {
             id: "msg-streaming",
             ordinal: 1,
@@ -376,13 +377,16 @@ describe("createEventHook incremental indexing", () => {
             lastHeuristicsTurnId: new Map(),
             readIncrementalMessage: () => {
                 partReads += 1;
+                read.resolve();
                 return rawMessage;
             },
             client: undefined as never,
         });
 
         try {
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
             for (let index = 0; index < 8; index += 1) {
+                if (index > 0) jest.advanceTimersByTime(20);
                 await hook({
                     event: {
                         type: "message.updated",
@@ -396,12 +400,18 @@ describe("createEventHook incremental indexing", () => {
                         },
                     },
                 });
-                await new Promise((resolve) => setTimeout(resolve, 20));
             }
-            await new Promise((resolve) => setTimeout(resolve, 140));
+            // The whole burst exceeded one settle window, but the latest update
+            // is what sets the deadline for the authoritative read.
+            jest.advanceTimersByTime(99);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(partReads).toBe(0);
+            jest.advanceTimersByTime(1);
+            await read.promise;
 
             expect(partReads).toBe(1);
         } finally {
+            jest.useRealTimers();
             clearProvider();
             __resetMessageIndexAsyncForTests();
             closeQuietly(db);
