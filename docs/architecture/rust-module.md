@@ -15,7 +15,7 @@ The Rust workspace in `crates/` re-implements the cache-stability transform and 
 - `packages/plugin/src/hooks/magic-context/rust-mode-transform.ts`: the TypeScript coordinator.
 - `packages/plugin/src/hooks/magic-context/module-transport.ts`, `module-wire.ts`, `module-state-sync.ts`: transport, ordinal mapping, state sync.
 - `packages/plugin/src/hooks/magic-context/lkg-slot.ts`, `lkg-replay.ts`, `rust-refusal-recovery.ts`: fallback and recovery.
-- `packages/plugin/src/features/magic-context/context-authority.ts`, `packages/plugin/src/plugin/rust-tool-backends.ts`, `rust-note-backend.ts`, `memory-id-translation.ts`: authority handoff and tool routing.
+- `packages/plugin/src/hooks/magic-context/module-tool-backends.ts`: routes OpenCode drop requests to the module.
 
 ## Enabling Rust transform mode
 
@@ -25,7 +25,7 @@ The Rust workspace in `crates/` re-implements the cache-stability transform and 
 
 In Rust mode the TypeScript transform still runs every pass, but it does not compute the output. For each pass it:
 
-1. **Syncs state** (`module-state-sync.ts`). The host keeps a set of watermarks per session: compartment sequence, newest memory id, `m[0]` mutation id, memory-mutation id, todo-state hash, project memory epoch, user-profile version, workspace fingerprint and reasoning-cleared-through tag. When they match what the module last acknowledged, nothing is sent. Otherwise the changed rows go to the module, paged to stay under the subc frame limit (64 MiB body, 16 MiB envelope headroom, 64 KiB continuation chunks for large values). A pending `m[0]` mutation is reported separately because it forces a fold. While the module holds memory authority (below), the host does not send its own view of memories; it only mirrors the module's changes back.
+1. **Syncs state** (`module-state-sync.ts`). The host keeps a set of watermarks per session: compartment sequence, newest memory id, `m[0]` mutation id, memory-mutation id, todo-state hash, project memory epoch, user-profile version, workspace fingerprint and reasoning-cleared-through tag. When they match what the module last acknowledged, nothing is sent. Otherwise the changed rows go to the module, paged to stay under the subc frame limit (64 MiB body, 16 MiB envelope headroom, 64 KiB continuation chunks for large values). A pending `m[0]` mutation is reported separately because it forces a fold.
 2. **Maps ordinals** (`module-wire.ts`, `resolveOrdinalsForModule`). The module addresses messages by absolute ordinal in the host store. The coordinator keeps a per-session memo from message id to ordinal with page checkpoints. A warm memo that covers every wire id is trusted without a store read; new ids are resolved by reading ordinal pages of 500 rows after the last anchor; if the store count no longer adds up (a message was removed), the walk resumes from progressively older checkpoints instead of re-reading the session. A lifecycle event such as a message removal sets a verify flag so the next pass checks the store even when the memo looks complete. A conflict the rewind cannot repair clears the memo and fails the pass loudly.
 3. **Sends the transform** over subc (`module-transport.ts`, using `SubcClient` and `RouteHandle` from `@cortexkit/subc-client`). Requests for one session are serialised on a per-session lane. When a request stalls, the coordinator probes module health; a healthy answer does not prove the original request stopped, so the original keeps its single deadline and no duplicate mutating transform is sent. Connection backoff escalates from 1 s to 30 s; a pass waits through at most 12 s of remaining backoff before failing.
 4. **Serves the output**, captures it as the new last-known-good representation, and advances the OpenCode compaction marker from the boundary the module reports through the same compare-and-set path the TypeScript transform uses.
@@ -44,13 +44,11 @@ A module that refuses its store because the store is ahead of it (see [Rollback]
 
 `rust-refusal-recovery.ts` handles a refused turn. It arms a per-session watcher that probes module health every 2 s for up to 5 minutes and, once the module answers and persisted history still ends at the refused user message (an unfinished assistant reply to it still counts), sends a synthetic continue prompt so the turn resumes. It stands down when compaction is off or when a provider-proven emergency is in force.
 
-## Module store and authority handoff
+## Module store and shared data
 
 The module keeps its own store, `store.db`, in the same data directory as `context.db` (`~/.local/share/cortexkit/magic-context/`). `crates/mc-store` owns its schema through its own migration chain, independent of the `context.db` versions, and every durable transition is a compare-and-set on a row version. Notable tables are `mc_pass_trace` (a durable audit of receive, complete and reject events per pass) and `mc_reduce_command_ledger` (command-id idempotency for `ctx_reduce` drops). `context.db` and `store.db` form one consistency unit: restore both from the same backup or neither.
 
-Memories and notes are project-scoped data that both engines can write. Before the shared-store migration, exactly one engine owned each pool at a time. `context-authority.ts` tracked an authority state per project and domain (`memories`, `notes`): `TS`, `PREPARING`, `MODULE`, `DRAINING`. Moving to `MODULE` seeded the module from the host; while `MODULE` held, the module wrote and the host pulled a changefeed ("mirror") back into `context.db` so dashboards, search and other hosts could still see current rows. The Rust transform pass pulled up to 20 pages of up to 1,000 rows per pass (`TRANSFORM_MEMORY_MIRROR_PAGE_BUDGET`). Overlapping pulls were coalesced, an incomplete pull continued on the next pass, and writes checked the host row's `updated_at` and `classified_at` so a stale module snapshot could not roll back a newer host state. In 0.49, `magic-context doctor single-store migrate` moves the old Rust mode data to `context.db` and clears the old authority state; there is no separate Magic Context CLI command to drain one project's authority.
-
-Agent-visible memory ids on host-backed harnesses are host (`context.db`) ids. The module records the host id for each of its memories (`host_row_id`), `memory-id-translation.ts` classifies an id at the tool boundary (own mirrored row → module, a foreign workspace-shared row → host, a row whose mirror is still pending → retry advice, otherwise unknown), and `m[0]`/`m[1]` render host ids. Claude Code sessions keep module ids.
+Memories and notes live in the shared `context.db`. Older Rust-mode installations kept them in `store.db` under per-project authority state. `magic-context doctor single-store migrate` moves that data and clears the old state. There is no separate command to drain one project's authority.
 
 ### Rollback
 
@@ -69,7 +67,7 @@ A store that is older than the binary still migrates forward on open, and a stor
 
 ## Tool facades
 
-On OpenCode in Rust mode, the tool registry passes `rustToolBackends` to three tools. `ctx_reduce` queues drops through the module's `agent_drops.append` operation, keyed by the host tool-call id for idempotency. `ctx_memory` and `ctx_note` route to the module only after that domain's authority reports `MODULE`; `ctx_note` maps module note ids to host ids and shows `(id pending)` (`NOTE_ID_PENDING`) for a note the mirror has not yet assigned an id. `ctx_search` and `ctx_expand` stay host-served.
+On OpenCode in Rust mode, `ctx_reduce` queues drops through the module's `agent_drops.append` operation, keyed by the host tool-call ID so a retry cannot queue the same drop twice. The host's `ctx_memory` and `ctx_note` use `context.db` directly. `ctx_search` and `ctx_expand` stay host-served.
 
 The module itself exposes MCP-style facades for all five tools (`ctx_memory`, `ctx_search`, `ctx_expand`, `ctx_reduce`, `ctx_note`), which is how Claude Code reaches them.
 

@@ -345,8 +345,27 @@ test("every registered command refuses unknown options before doing work and acc
             for (const label of [HELP_OPTION, ...Object.keys(COMMAND_HELP[path]?.options ?? {})]) {
                 for (const spec of label.split(", ")) {
                     const [flag, placeholder] = spec.split(" ");
+                    if (placeholder) {
+                        const argv = [...words, flag, "-test-value"];
+                        const context = JSON.stringify(argv);
+                        calls.length = stdout.length = stderr.length = 0;
+                        configLoad.mockClear();
+                        expect(await main(argv), context).toBe(status);
+                        const missing =
+                            flag === "--report"
+                                ? "--report needs a path"
+                                : `Missing value for ${flag}`;
+                        expect(stderr, context).toEqual([
+                            `${missing} (${invocation})`,
+                            `Run \`${invocation} --help\` for usage.`,
+                            `If the value starts with a dash, write ${flag}=<value>.`,
+                        ]);
+                        expect(stdout, context).toEqual([]);
+                        expect(calls, context).toEqual([]);
+                        expect(configLoad, context).not.toHaveBeenCalled();
+                    }
                     const forms = placeholder
-                        ? [[flag, "--test-value"], [`${flag}=--test-value`]]
+                        ? [[flag, "test-value"], [`${flag}=--test-value`]]
                         : [[flag]];
                     for (const form of forms) {
                         const argv = [...words, ...form];
@@ -431,6 +450,7 @@ test("missing report paths and extra root arguments are refused before dispatch"
         ] as const) {
             stderr.length = 0;
             expect(await main([...argv])).toBe(1);
+            expect(stderr).toHaveLength(2);
             expect(stderr[0]).toBe(error);
             expect(stderr[1]).toContain(hint);
         }
@@ -443,37 +463,69 @@ test("missing report paths and extra root arguments are refused before dispatch"
     }
 });
 
-test("doctor consumes flag-shaped report paths without enabling those flags", async () => {
-    const { calls, stderr, restore } = recordCli();
+test("doctor refuses a separate dash-leading value but accepts it with equals", async () => {
+    const { calls, stdout, stderr, restore } = recordCli();
+    const configLoad = spyOn(config, "loadPluginConfig");
     try {
-        for (const [tail, path] of [
-            [["--report", "--force"], "--force"],
-            [["--report", "--prune-discovery"], "--prune-discovery"],
-            [["--report=--fix"], "--fix"],
+        for (const [path, flag, next, error] of [
+            ["doctor", "--report", "--force", "--report needs a path"],
+            ["doctor", "--report", "--prune-discovery", "--report needs a path"],
+            [
+                "doctor",
+                "--rekey-v22-dir-identity",
+                "--force",
+                "Missing value for --rekey-v22-dir-identity",
+            ],
+            ["doctor migrate-session", "--session", "--dry-run", "Missing value for --session"],
         ] as const) {
-            calls.length = 0;
+            stderr.length = 0;
+            expect(await main([...path.split(" "), flag, next])).toBe(1);
+            expect(stderr).toEqual([
+                `${error} (magic-context ${path})`,
+                `Run \`magic-context ${path} --help\` for usage.`,
+                `If the value starts with a dash, write ${flag}=<value>.`,
+            ]);
+        }
+        expect(calls).toEqual([]);
+        expect(stdout).toEqual([]);
+        expect(configLoad).not.toHaveBeenCalled();
+
+        for (const [flag, value, options] of [
+            ["--report", "--force", { issue: true, report: "--force" }],
+            ["--report", "--prune-discovery", { issue: true, report: "--prune-discovery" }],
+            ["--rekey-v22-dir-identity", "--force", { rekeyV22DirIdentity: "--force" }],
+        ] as const) {
+            calls.length = stderr.length = 0;
+            const tail = [`${flag}=${value}`];
             expect(await main(["doctor", ...tail])).toBe(0);
             expect(calls).toEqual([
                 ["sqlite preflight"],
-                ["doctor", { ...doctorDefaults, issue: true, report: path, argv: tail }],
+                ["doctor", { ...doctorDefaults, ...options, argv: tail }],
             ]);
+            expect(stderr).toEqual([]);
         }
-        expect(stderr).toEqual([]);
     } finally {
+        configLoad.mockRestore();
         restore();
     }
 });
 
-test("migration and merge parsers keep inline and dash-leading values intact", () => {
-    expect(
+test("migration and merge parsers require equals for dash-leading values", () => {
+    expect(() =>
         migrate.parseMigrateArgs(["--from=opencode", "--session", "--dry-run", "--to=pi"]),
-    ).toEqual({
-        from: "opencode",
-        session: "--dry-run",
-        to: "pi",
-    });
-    expect(
+    ).toThrow("Missing value for --session");
+    expect(migrate.parseMigrateArgs(["--from=opencode", "--session=--dry-run", "--to=pi"])).toEqual(
+        {
+            from: "opencode",
+            session: "--dry-run",
+            to: "pi",
+        },
+    );
+    expect(() =>
         mergeIdentity.parseMergeIdentityArgs(["--from", "--apply", "--to=dir:destination"]),
+    ).toThrow("--from requires a value");
+    expect(
+        mergeIdentity.parseMergeIdentityArgs(["--from=--apply", "--to=dir:destination"]),
     ).toMatchObject({
         from: "--apply",
         to: "dir:destination",

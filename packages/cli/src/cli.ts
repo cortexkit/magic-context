@@ -65,6 +65,9 @@ function checkOptions(path: string, args: string[]): number | undefined {
         console.error(
             `${helpHint(path)}${versionHint ? " `magic-context --version` prints the version." : ""}`,
         );
+        if (token.kind === "option" && token.followedByDash) {
+            console.error(`If the value starts with a dash, write ${token.name}=<value>.`);
+        }
         // Preserve the git-fts-map exit status that callers already get for invalid arguments.
         return path === "doctor git-fts-map" ? 2 : 1;
     }
@@ -116,13 +119,16 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     }
     if (unknownChild) return unknownSubcommand(namedPath, next, true);
 
-    // The prune selector can appear anywhere, but not as a value or under a named leaf.
-    const prune =
-        namedPath === "doctor" &&
-        commandTokens(namedPath, tail).some(
-            (token) => token.kind === "unknown" && token.raw === pruneSelector,
-        );
-    const path = prune ? `doctor ${pruneSelector}` : namedPath;
+    // A selector after a missing value must not hide that error on the default doctor.
+    const selectorOrMissingValue =
+        namedPath === "doctor"
+            ? commandTokens(namedPath, tail).find(
+                  (token) =>
+                      (token.kind === "unknown" && token.raw === pruneSelector) ||
+                      (token.kind === "option" && token.takesValue && !token.value),
+              )
+            : undefined;
+    const path = selectorOrMissingValue?.kind === "unknown" ? `doctor ${pruneSelector}` : namedPath;
     const code = checkOptions(path, tail);
     if (code !== undefined) return code;
 

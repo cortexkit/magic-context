@@ -520,6 +520,13 @@ export async function runMigrateSessionCli(args: string[]): Promise<number> {
         return 0;
     }
     const options = commandTokens("doctor migrate-session", args);
+    for (const token of options) {
+        if (token.kind === "option" && token.takesValue && !token.value) {
+            console.error(`Missing value for ${token.name}`);
+            printMigrateSessionHelp();
+            return 1;
+        }
+    }
     const sessionId = findOption(options, "--session")?.value;
     const toDir = findOption(options, "--to")?.value;
     const dryRun = Boolean(findOption(options, "--dry-run"));

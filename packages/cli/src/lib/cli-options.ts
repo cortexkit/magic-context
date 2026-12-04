@@ -1,7 +1,14 @@
 import { COMMAND_HELP, HELP_OPTION } from "./cli-help";
 
 type CommandToken =
-    | { kind: "option"; raw: string; name: string; takesValue: boolean; value?: string }
+    | {
+          kind: "option";
+          raw: string;
+          name: string;
+          takesValue: boolean;
+          value?: string;
+          followedByDash: boolean;
+      }
     | { kind: "unknown" | "argument" | "switch-value"; raw: string };
 
 export function commandTokens(path: string, args: readonly string[]): CommandToken[] {
@@ -31,8 +38,15 @@ export function commandTokens(path: string, args: readonly string[]): CommandTok
         if (takesValue === undefined) tokens.push({ kind: "unknown", raw });
         else if (!takesValue && equals >= 0) tokens.push({ kind: "switch-value", raw });
         else {
-            const value = takesValue ? (equals < 0 ? args[++i] : raw.slice(equals + 1)) : undefined;
-            tokens.push({ kind: "option", raw, name, takesValue, value });
+            let value: string | undefined;
+            let followedByDash = false;
+            if (takesValue) {
+                if (equals >= 0) value = raw.slice(equals + 1);
+                // Don't swallow the next option when the user omitted a value.
+                else if (args[i + 1]?.startsWith("-")) followedByDash = true;
+                else value = args[++i];
+            }
+            tokens.push({ kind: "option", raw, name, takesValue, value, followedByDash });
         }
     }
     return tokens;
