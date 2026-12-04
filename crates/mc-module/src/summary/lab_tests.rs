@@ -442,7 +442,7 @@ async fn pinned_lab_uses_the_same_turn_one_prompt_as_a_live_run() {
     assert_eq!(params, live[0].1.runner_params);
     assert_eq!(live[0].1.session_class.as_deref(), Some("summary"));
     db.with_connection(|conn| {
-        assert_eq!(conn.query_row("SELECT count(*) FROM memory_stage_attempts WHERE stage='turn_one' AND state='sending'", [], |row| row.get::<_, i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM memory_stage_attempts WHERE stage='turn_one' AND state='dispatched'", [], |row| row.get::<_, i64>(0)).unwrap(),1);
         assert_eq!(conn.query_row("SELECT count(*) FROM memory_publications", [], |row| row.get::<_, i64>(0)).unwrap(),1);
     });
 }
