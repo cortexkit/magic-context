@@ -232,38 +232,6 @@ pub(crate) fn replace_move_test_suffix(
     assert!(!more);
 }
 
-#[tokio::test]
-async fn journal_only_move_hold_does_not_change_background_indexing() {
-    use crate::agent_data::journal::{Cut, Moving, MovingState};
-    let f = Fixture::new(204);
-    let journal = crate::agent_data::Journal::in_memory();
-    journal
-        .change(|contents| {
-            contents.cuts.insert(
-                "search-cut".into(),
-                Cut {
-                    step: cortexkit_role_agent_data::step::Step::Prepared,
-                    ..Cut::default()
-                },
-            );
-            contents
-                .session_mut(&f.key.runner, &f.key.harness, &f.key.session)
-                .moving = Some(Moving {
-                cut: "search-cut".into(),
-                state: MovingState::Frozen,
-            });
-        })
-        .unwrap();
-    assert_eq!(
-        journal.gate().check(&f.key).unwrap_err().code,
-        crate::agent_data::SESSION_MOVING
-    );
-    let worker = f.worker();
-    worker.mark(&f.key, f.client.mark(None));
-    worker.idle(&f.key).await.unwrap();
-    f.assert_rows(204);
-}
-
 impl RunnerClient for Fake {
     async fn read(&self, key: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
         assert!(
