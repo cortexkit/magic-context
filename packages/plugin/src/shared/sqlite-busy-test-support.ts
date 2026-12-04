@@ -1,5 +1,4 @@
 import { Database as NativeDatabase, type SQLQueryBindings } from "bun:sqlite";
-import { spyOn } from "bun:test";
 
 type Method = "exec" | "prepare" | "run" | "get" | "all" | "values" | "iterate.next";
 
@@ -14,6 +13,9 @@ export function observeSqliteBusy(
     onAttempt?: (timeout: number, sql: string) => void,
 ) {
     const timeouts: number[] = [];
+    // Some callers swallow BUSY and return a refusal value. Keep the native
+    // errors too so those tests can distinguish contention from another failure.
+    const errors: unknown[] = [];
     const prototype = NativeDatabase.prototype;
     const { exec, prepare } = prototype;
     const execProperty = Object.getOwnPropertyDescriptor(prototype, "exec");
@@ -27,12 +29,14 @@ export function observeSqliteBusy(
         pragma.finalize();
         timeouts.push(timeout);
         onAttempt?.(timeout, sql);
-        if (timeout === 0) return operation();
-        exec.call(db, "PRAGMA busy_timeout=0");
+        if (timeout !== 0) exec.call(db, "PRAGMA busy_timeout=0");
         try {
             return operation();
+        } catch (error) {
+            errors.push(error);
+            throw error;
         } finally {
-            exec.call(db, `PRAGMA busy_timeout=${timeout}`);
+            if (timeout !== 0) exec.call(db, `PRAGMA busy_timeout=${timeout}`);
         }
     }
     const testExec: typeof exec = function (this: NativeDatabase, sql, ...params) {
@@ -76,6 +80,7 @@ export function observeSqliteBusy(
     Object.defineProperty(prototype, "prepare", { ...prepareProperty, value: testPrepare });
     return {
         timeouts,
+        errors,
         restore() {
             active = false;
             Object.defineProperty(prototype, "prepare", prepareProperty);
@@ -86,6 +91,9 @@ export function observeSqliteBusy(
 
 /** Freeze the monotonic clock and advance retry timers one boundary at a time. */
 export function startSqliteRetryClock() {
+    // Load the test runner only for the clock. Real worker entry fixtures can
+    // install the SQLite probe without running inside `bun test` themselves.
+    const { spyOn } = require("bun:test") as typeof import("bun:test");
     let now = 0;
     let nextId = 0;
     const pending = new Map<number, { due: number; fire: () => void }>();
