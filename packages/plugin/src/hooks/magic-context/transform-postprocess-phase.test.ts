@@ -167,9 +167,15 @@ function createOpenCodeDbWithoutMessages(prefix: string): void {
 /** Wait, starting nothing, for marker discovery that an earlier pass started in
  * the background: the time between turns that a real session gives it. */
 async function waitForMarkerDiscovery(sessionId: string): Promise<void> {
-    const deadline = Date.now() + 5_000;
-    while (!isCompactionMarkerDiscoveryReady(sessionId) && Date.now() < deadline)
+    const watchdogMs = 20_000;
+    const deadline = Date.now() + watchdogMs;
+    while (!isCompactionMarkerDiscoveryReady(sessionId)) {
+        if (Date.now() >= deadline)
+            throw new Error(
+                `marker discovery for ${sessionId} did not finish within ${watchdogMs} ms`,
+            );
         await Bun.sleep(10);
+    }
 }
 
 afterEach(() => {
@@ -3941,8 +3947,6 @@ describe("deferred compaction marker CAS drain", () => {
         );
         const logs = spyOn(loggerModule, "sessionLog");
         const release = () => writeFileSync(`${hostPath}.release`, "go");
-        // Without a release from the test, the stand-in discovery takes 3 s.
-        const timer = setTimeout(release, 3_000);
         const pass = async () => {
             const messages = [
                 {
@@ -3951,7 +3955,6 @@ describe("deferred compaction marker CAS drain", () => {
                 },
             ] as MessageLike[];
             const passOutcome = createPassOutcome();
-            const startedAt = performance.now();
             await runPostTransformPhase(
                 basePostTransformArgs(db, sessionId, messages, {
                     fullFeatureMode: false,
@@ -3970,7 +3973,7 @@ describe("deferred compaction marker CAS drain", () => {
                     } as PostTransformArgs["pendingCompartmentInjection"],
                 }),
             );
-            return { elapsedMs: performance.now() - startedAt, messages, passOutcome };
+            return { messages, passOutcome };
         };
         const hostRows = () => {
             const reader = new Database(hostPath, { readonly: true });
@@ -3999,7 +4002,6 @@ describe("deferred compaction marker CAS drain", () => {
                     ),
                 ).length,
             restore() {
-                clearTimeout(timer);
                 release();
                 prepare.mockRestore();
                 logs.mockRestore();
@@ -4007,21 +4009,11 @@ describe("deferred compaction marker CAS drain", () => {
         };
     }
 
-    // A deferring pass takes a few milliseconds in this fixture (2.5 ms and 0.7 ms
-    // on the Linux runner) and the stand-in discovery is held for 3 s, so a
-    // 200 ms bound separates "served now" from "waited for discovery" with a wide
-    // margin either way.
-    const NO_WAIT_PASS_BOUND_MS = 200;
-
     it("defers at once while discovery runs, starting one discovery, then applies after it finishes", async () => {
         const f = noWaitDrainFixture("held", "scan");
         try {
             for (const attempt of [1, 2]) {
-                const { elapsedMs, messages, passOutcome } = await f.pass();
-                console.log(
-                    `no-wait marker drain: deferring pass ${attempt} took ${elapsedMs.toFixed(1)}ms`,
-                );
-                expect(elapsedMs).toBeLessThan(NO_WAIT_PASS_BOUND_MS);
+                const { messages, passOutcome } = await f.pass();
                 expect(passOutcome.degradations).toEqual([]);
                 expect(JSON.stringify(messages)).toContain("fresh rebuilt turn");
                 expect(getPendingCompactionMarkerState(db, f.sessionId)).toEqual(f.pending);
@@ -4059,7 +4051,6 @@ describe("deferred compaction marker CAS drain", () => {
         try {
             const before = f.hostRows();
             const first = await f.pass();
-            expect(first.elapsedMs).toBeLessThan(NO_WAIT_PASS_BOUND_MS);
             expect(f.released()).toBe(false);
             f.release();
             // The background discovery reports its failure; nothing was certified.
@@ -4481,8 +4472,12 @@ describe("postprocess emergency drop accounting", () => {
 describe("dropped-token telemetry", () => {
     const LARGE_ARRAY_THRESHOLD = 9 * 1024 * 1024;
 
-    function largeMessageArray(sessionId: string, droppedMessage: MessageLike): MessageLike[] {
-        const payload = "large telemetry fixture ".repeat(70_000);
+    function largeMessageArray(
+        sessionId: string,
+        droppedMessage: MessageLike,
+        repetitions = 70_000,
+    ): MessageLike[] {
+        const payload = "large telemetry fixture ".repeat(repetitions);
         return [
             droppedMessage,
             ...Array.from({ length: 7 }, (_, index) => ({
@@ -4624,12 +4619,10 @@ describe("dropped-token telemetry", () => {
         expect(deferResult.droppedTokens).toBe(0);
     });
 
-    it("keeps the event loop responsive across a 10 MB pending-operation pass", async () => {
-        db = new Database(":memory:");
-        initializeDatabase(db);
-        const sessionId = "ses-dropped-token-responsive";
+    async function runResponsivePendingOpPass(repetitions: number) {
+        const sessionId = `ses-dropped-token-responsive-${repetitions}`;
         const droppedMessage = makeToolMessage("responsive-drop");
-        const messages = largeMessageArray(sessionId, droppedMessage);
+        const messages = largeMessageArray(sessionId, droppedMessage, repetitions);
         insertKnownToolTag(sessionId, "responsive-drop", 1, 41);
         queuePendingOp(db, sessionId, 1, "drop", 1);
 
@@ -4645,8 +4638,14 @@ describe("dropped-token telemetry", () => {
                 get: () => delayedResponse({ agent: "test-agent", permission: [] }),
             },
         } as never;
-        const tickTimes: number[] = [];
-        const timer = setInterval(() => tickTimes.push(performance.now()), 5);
+        const stringify = JSON.stringify;
+        let serializedTailCharacters = 0;
+        const serialize = spyOn(JSON, "stringify").mockImplementation((...args) => {
+            const result = stringify(...args);
+            if (typeof result === "string" && result.includes("large telemetry fixture "))
+                serializedTailCharacters += result.length;
+            return result;
+        });
         let loopTurns = 0;
         let counting = true;
         const countTurns = () => {
@@ -4656,10 +4655,8 @@ describe("dropped-token telemetry", () => {
         };
 
         try {
-            await new Promise<void>((resolve) => setImmediate(resolve));
             setImmediate(countTurns);
-            const passStartedAt = performance.now();
-            await runPostTransformPhase(
+            const outcome = await runPostTransformPhase(
                 basePostTransformArgs(db, sessionId, messages, {
                     schedulerDecision: "execute",
                     pendingMaterializationSessions: new Set([sessionId]),
@@ -4670,40 +4667,21 @@ describe("dropped-token telemetry", () => {
                     activeAgent: "test-agent",
                 }),
             );
-            const passFinishedAt = performance.now();
-            counting = false;
-            await new Promise<void>((resolve) => setImmediate(resolve));
-
             expect(loopTurns).toBeGreaterThanOrEqual(4);
-            const observedTimes = [
-                passStartedAt,
-                ...tickTimes.filter((time) => time >= passStartedAt && time <= passFinishedAt),
-                passFinishedAt,
-            ].sort((left, right) => left - right);
-            let maxGapMs = 0;
-            for (let index = 1; index < observedTimes.length; index += 1) {
-                maxGapMs = Math.max(
-                    maxGapMs,
-                    (observedTimes[index] ?? 0) - (observedTimes[index - 1] ?? 0),
-                );
-            }
-            const passDurationMs = passFinishedAt - passStartedAt;
-            // The yield count above is the load-invariant proof that the pass never runs as one
-            // synchronous stretch. The timer-gap bound is wall-clock: on a loaded CI runner a 5 ms
-            // interval timer is simply not scheduled for tens of milliseconds even while the loop
-            // yields (release r1 of 0.42.4 read a 42 ms gap on a 43 ms pass), so it is asserted
-            // only under the explicit perf gate and recorded otherwise.
-            if (process.env.MC_PERF_GATE === "1") {
-                expect(maxGapMs).toBeLessThanOrEqual(Math.max(passDurationMs / 2, 20));
-            } else {
-                console.log(
-                    `dropped-token responsiveness: loopTurns=${loopTurns} maxGapMs=${maxGapMs.toFixed(1)} passMs=${passDurationMs.toFixed(1)} (perf gate off)`,
-                );
-            }
+            expect(outcome.droppedTokens).toBe(41);
+            // Pending-op telemetry needs the dropped tag, not a serialization of
+            // the unrelated tail. Increasing those bytes must not add work here.
+            expect(serializedTailCharacters).toBe(0);
         } finally {
             counting = false;
-            clearInterval(timer);
+            serialize.mockRestore();
         }
+    }
+
+    it("yields during a pending-operation pass without serializing unrelated tail payloads", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        for (const repetitions of [7_000, 70_000]) await runResponsivePendingOpPass(repetitions);
     }, 30_000);
 
     it("serves a busting pass without waiting for the log-only ctx_reduce permission read", async () => {
@@ -4735,13 +4713,16 @@ describe("dropped-token telemetry", () => {
             session: { get: () => slowHost({ agent: "test-agent", permission: [] }) },
         } as never;
         const logged: string[] = [];
+        const denial = Promise.withResolvers<void>();
         const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(
             (_session, ...values) => {
-                logged.push(values.map(String).join(" "));
+                const line = values.map(String).join(" ");
+                logged.push(line);
+                if (line.includes("ctx_reduce permission is denied")) denial.resolve();
             },
         );
         try {
-            const pass = runPostTransformPhase(
+            await runPostTransformPhase(
                 basePostTransformArgs(db, sessionId, [message], {
                     schedulerDecision: "execute",
                     pendingMaterializationSessions: new Set([sessionId]),
@@ -4755,11 +4736,6 @@ describe("dropped-token telemetry", () => {
                     todowriteAvailability: { callable: false, frozen: true },
                 }),
             );
-            const outcome = await Promise.race([
-                pass.then(() => "served" as const),
-                new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 2_000)),
-            ]);
-            expect(outcome).toBe("served");
             expect(hostCalls).toBe(2);
             expect(getTagsBySession(db, sessionId)[0]?.status).toBe("dropped");
             expect(logged.some((line) => line.includes("ctx_reduce permission is denied"))).toBe(
@@ -4768,9 +4744,7 @@ describe("dropped-token telemetry", () => {
 
             // The read still completes in the background and logs the deny once.
             answerHost?.();
-            for (let turn = 0; turn < 10; turn += 1) {
-                await new Promise<void>((resolve) => setImmediate(resolve));
-            }
+            await denial.promise;
             expect(
                 logged.filter((line) => line.includes("ctx_reduce permission is denied")),
             ).toHaveLength(1);
@@ -11041,7 +11015,7 @@ describe("prefix preflight persistence pins", () => {
     });
 });
 
-it("off-wire m1 preflight on 2000-message execute reports p50 and p95", async () => {
+it("off-wire m1 preflight executes once per pass independent of live tail size", async () => {
     db = new Database(":memory:");
     initializeDatabase(db);
     const sessionId = "ses-preflight-benchmark";
@@ -11072,20 +11046,19 @@ it("off-wire m1 preflight on 2000-message execute reports p50 and p95", async ()
             content: "New published detail ".repeat(100),
         },
     ]);
-    const samples: number[] = [];
     const original = compartmentInjection.injectM0M1;
+    let preflights = 0;
     const injection = spyOn(compartmentInjection, "injectM0M1").mockImplementation((options) => {
-        const start = performance.now();
-        const result = original(options);
-        if (!options.messages) samples.push(performance.now() - start);
-        return result;
+        if (!options.messages) preflights += 1;
+        return original(options);
     });
     try {
-        for (let pass = 0; pass < 30; pass++) {
-            const messages: MessageLike[] = Array.from({ length: 2000 }, (_, index) => ({
+        for (const count of [200, 2000]) {
+            const messages: MessageLike[] = Array.from({ length: count }, (_, index) => ({
                 info: { id: `message-${index}`, role: index % 2 ? "assistant" : "user" },
                 parts: [{ type: "text", text: `Message ${index}: ${"raw tail text ".repeat(40)}` }],
             }));
+            preflights = 0;
             await runPostTransformPhase(
                 basePostTransformArgs(db, sessionId, messages, {
                     m0M1,
@@ -11093,16 +11066,8 @@ it("off-wire m1 preflight on 2000-message execute reports p50 and p95", async ()
                     schedulerDecision: "execute",
                 }),
             );
+            expect(preflights).toBe(1);
         }
-        expect(samples).toHaveLength(30);
-        const sorted = samples.slice(5).sort((a, b) => a - b);
-        const p50 = sorted[Math.floor(sorted.length * 0.5)]!;
-        const p95 = sorted[Math.floor(sorted.length * 0.95)]!;
-        console.log(
-            `m1-preflight 2000-message execute p50=${p50.toFixed(3)}ms p95=${p95.toFixed(3)}ms samples=${sorted.length} baselineCompartments=20 deltaCompartments=1`,
-        );
-        expect(p50).toBeGreaterThan(0);
-        expect(p95).toBeGreaterThanOrEqual(p50);
     } finally {
         injection.mockRestore();
     }
@@ -12166,14 +12131,14 @@ describe("postprocess defer instrumentation and scaling", () => {
         }
     });
 
-    it("keeps defer per-message cost load-invariant between 200 and 2000 messages", async () => {
+    it("bounds defer traversal work between 200 and 2000 messages", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
         const log = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
         const previousEnv = process.env.NODE_ENV;
         process.env.NODE_ENV = "production";
         try {
-            const medians: number[] = [];
+            const visitsPerMessage: number[] = [];
             for (const count of [200, 2000]) {
                 const input = Array.from({ length: count }, (_, index) => ({
                     info: { id: `load-${index}`, role: index % 2 ? "assistant" : "user" },
@@ -12186,18 +12151,23 @@ describe("postprocess defer instrumentation and scaling", () => {
                     channel1StateBySession: state,
                     resolvedProviderID: "anthropic",
                 });
-                const times: number[] = [];
-                for (let pass = 0; pass < 25; pass += 1) {
-                    args.messages = cloneMessages(input);
-                    const start = performance.now();
-                    await runPostTransformPhase(args);
-                    if (pass >= 5) times.push(performance.now() - start);
-                }
-                times.sort((a, b) => a - b);
-                medians.push(times[Math.floor(times.length / 2)]);
+                args.messages = cloneMessages(input);
+                await runPostTransformPhase(args);
+
+                let visits = 0;
+                args.messages = new Proxy(cloneMessages(input), {
+                    get(target, key, receiver) {
+                        if (typeof key === "string" && /^\d+$/.test(key)) visits += 1;
+                        return Reflect.get(target, key, receiver);
+                    },
+                });
+                await runPostTransformPhase(args);
+                expect(state.has(`load-${count}`)).toBe(true);
+                expect(visits).toBeGreaterThanOrEqual(count);
+                visitsPerMessage.push(visits / count);
             }
-            expect(medians[1] / 2000 / (medians[0] / 200)).toBeLessThan(3);
-            if (process.env.MC_PERF_GATE === "1") expect(medians[1]).toBeLessThan(10);
+            expect(visitsPerMessage[1] / visitsPerMessage[0]).toBeLessThan(3);
+            expect(visitsPerMessage[1]).toBeLessThanOrEqual(32);
         } finally {
             if (previousEnv === undefined) delete process.env.NODE_ENV;
             else process.env.NODE_ENV = previousEnv;
@@ -14624,7 +14594,6 @@ it("a first render reproducing the served pair keeps all signed thinking", async
 });
 
 import {
-    getPreparedCompactionMarkerSummaryIds,
     isCompactionMarkerDiscoveryReady,
     prepareCompactionMarkerCandidates,
 } from "../../features/magic-context/compaction-marker";
@@ -15573,14 +15542,7 @@ describe("marker no-wait review witnesses", () => {
 
             f.publish(2, "u2");
             await f.ordinaryPass();
-            // This store is scanned in milliseconds; allow background discovery
-            // up to 3 s to finish before the next history rebuild.
-            const deadline = Date.now() + 3_000;
-            while (
-                getPreparedCompactionMarkerSummaryIds(f.sessionId) === undefined &&
-                Date.now() < deadline
-            )
-                await new Promise((resolve) => setTimeout(resolve, 25));
+            await waitForMarkerDiscovery(f.sessionId);
             await f.consumingPass(2, "u2");
             expect(getPersistedCompactionMarkerState(db, f.sessionId)?.boundaryMessageId).toBe(
                 "u2",
