@@ -1,9 +1,9 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as sqlite from "@magic-context/core/shared/sqlite";
 import {
 	indexCoordinationInput,
 	withIndexChunk,
 } from "@magic-context/core/shared/sqlite";
-import * as sqlite from "@magic-context/core/shared/sqlite";
 import {
 	hostTurn,
 	track,
