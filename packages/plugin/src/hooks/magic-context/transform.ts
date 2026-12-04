@@ -5333,7 +5333,6 @@ export function createTransform(deps: TransformDeps) {
             for (const sessionId of loadedSessions) {
                 const queued = queuedLastGood?.get(sessionId);
                 if (queued?.isCurrent()) {
-                    queued.publication.handledByDispose = true;
                     captures.push({
                         sessionId,
                         slot: queued.slot,
@@ -5345,7 +5344,6 @@ export function createTransform(deps: TransformDeps) {
                     if (!publication) continue;
                     const slot = getInMemorySlot(sessionId);
                     if (!slot) continue;
-                    publication.handledByDispose = true;
                     captures.push({ sessionId, slot, publication });
                 }
             }
@@ -5353,6 +5351,8 @@ export function createTransform(deps: TransformDeps) {
             // eviction and a failed save both occurred, the next start rebuilds once.
             withoutSqliteTransformPass(() => {
                 for (const { sessionId, slot, publication } of captures) {
+                    // A busy writer stops this drain; deferred saves for untried sessions stay queued.
+                    publication.handledByDispose = true;
                     try {
                         saveLkgSlotToDb(deps.db, sessionId, slot, undefined, {
                             ...publication.fence,

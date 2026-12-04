@@ -624,6 +624,60 @@ test("dispose gives up once with the writer held and the cold pass strips thinki
     }
 }, 60000);
 
+test("busy disposal stops after its first session and leaves the next session's save queued", async () => {
+    const f = await oc2ContextFixture(11597, boundModel);
+    const saves = holdLastGoodSaves();
+    const sibling = `${f.session}-sibling`;
+    try {
+        await f.pass();
+        // Give the same context hook a second session with its own messages in the host store.
+        f.raw
+            .prepare(
+                "INSERT INTO session_v2(id,directory) SELECT ?,directory FROM session_v2 WHERE id=?",
+            )
+            .run(sibling, f.session);
+        f.raw
+            .prepare(`INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+            SELECT id || '-sibling', ?, type, seq, time_created, time_updated, data
+            FROM session_message WHERE session_id=?`)
+            .run(sibling, f.session);
+        await f.pass((draft) => {
+            draft.sessionID = sibling;
+            for (const message of draft.messages) if (message.id) message.id += "-sibling";
+        });
+        expect(saves.pending).toHaveLength(2);
+        const siblingCapture = getInMemorySlot(sibling)!;
+        expect(siblingCapture).toBeDefined();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toBeUndefined();
+        expect(loadPersistedLkgSlot(f.db, sibling)).toBeUndefined();
+
+        const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
+        const { timeout } = f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+        const competing = openTestDb(file);
+        const logStart = f.sessionLogs().length;
+        try {
+            competing.exec("BEGIN IMMEDIATE");
+            f.db.exec("PRAGMA busy_timeout = 0");
+            await f.disposeHook();
+            const giveUps = f
+                .sessionLogs()
+                .slice(logStart)
+                .filter((line) => line.includes("publication given up"));
+            expect(giveUps).toHaveLength(1);
+            expect(giveUps[0]).toContain(`${f.session} Last-good dispose publication given up:`);
+        } finally {
+            competing.close();
+            f.db.exec(`PRAGMA busy_timeout = ${timeout}`);
+        }
+        for (const save of saves.pending.splice(0)) save();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toBeUndefined();
+        expect(loadPersistedLkgSlot(f.db, sibling)).toEqual(siblingCapture);
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
 test("dispose does not replace a different request already stored at a later capture time", async () => {
     const f = await oc2ContextFixture(11534, boundModel);
     const saves = holdLastGoodSaves();
