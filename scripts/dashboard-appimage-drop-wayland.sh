@@ -64,6 +64,12 @@ offset="$("$appimage" --appimage-offset)"
 head -c "$offset" "$appimage" >"$work/runtime"
 (cd "$work" && "$appimage" --appimage-extract >/dev/null)
 appdir="$work/squashfs-root"
+# The extracted root directory can come out with mode 0700 (seen on a Linux
+# ARM64 release build). The packer refuses such a root ("this directory has
+# mode 0700"), because an AppImage is run by users other than the one who
+# packed it and they could not enter it. Only the root directory is opened up;
+# the files inside keep the modes they were extracted with.
+chmod a+rx "$appdir"
 
 mapfile -t bundled < <(cd "$appdir" && find . -name 'libwayland-*' \( -type f -o -type l \) | sort)
 if [[ ${#bundled[@]} -eq 0 ]]; then
