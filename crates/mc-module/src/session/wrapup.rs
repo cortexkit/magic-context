@@ -1,5 +1,6 @@
 use super::user_commands::{number, outcome_unknown, wall_now, MAX_ANSWERS};
 use super::*;
+use crate::app_read::summarizer::{Ending, Projection, Wrapup};
 use cortexkit_role_user_commands::{
     ErrorBody, Fact, FactValue, ModuleRunRequest, Preview, RunReply,
 };
@@ -183,6 +184,23 @@ impl Session {
             until,
             last_mid: last.mid.clone(),
         });
+        let started_ms = crate::summary::account_wait::now_ms();
+        let from = self.summarized_through().map_or(1, |n| n + 1);
+        let entries = self.index.entries();
+        let first = entries.partition_point(|entry| entry.ordinal < from);
+        let end = entries.partition_point(|entry| entry.ordinal < until);
+        self.summarizer_status.get_or_insert_default().wrapup = Some(Wrapup::new(
+            started_ms,
+            entries[first].ordinal,
+            (end - first) as u64,
+        ));
+        // A run already under way did not start for this new target.
+        self.wrapup_attempt = false;
+        let raw = &entries[first..];
+        self.refresh_summarizer_status(Some((
+            raw.len() as u64,
+            raw.iter().map(entry_tokens).sum(),
+        )));
         self.no_progress = None;
         let mut reply = RunReply::new("scheduled");
         reply.facts = preview.facts;
@@ -216,13 +234,19 @@ impl Session {
         let target = self.wrapup_target.as_ref()?;
         let from = self.summarized_through().map_or(1, |n| n + 1);
         if from >= target.until
-            || !self
+            || self
                 .index
-                .entries()
-                .iter()
-                .any(|e| e.ordinal + 1 == target.until && e.mid == target.last_mid)
+                .at(target.until.saturating_sub(1))
+                .is_none_or(|entry| entry.mid != target.last_mid)
         {
-            self.wrapup_target = None;
+            let ending = if from >= target.until {
+                Ending::Finished {
+                    through_message_id: target.last_mid.clone(),
+                }
+            } else {
+                Ending::HistoryChanged
+            };
+            self.end_wrapup(ending, crate::summary::account_wait::now_ms());
             return None;
         }
         let target_until = target.until;
@@ -262,7 +286,98 @@ impl Session {
             emergency: usage >= 95.0,
         });
         let mut request = self.begin_summary(settings, from, until, false, until == target_until);
+        self.wrapup_attempt = true;
         request.trigger = Some("wrapup");
         Some(request)
+    }
+
+    fn end_wrapup(&mut self, ending: Ending, now: i64) {
+        self.wrapup_target = None;
+        if let Some(wrapup) = self
+            .summarizer_status
+            .as_mut()
+            .and_then(|status| status.wrapup.as_mut())
+        {
+            if matches!(ending, Ending::Finished { .. }) {
+                wrapup.done_messages = wrapup.total_messages;
+            }
+            wrapup.end(ending, now);
+        }
+    }
+
+    pub(super) fn advance_wrapup(&mut self, published: bool, now: i64) {
+        let Some(target) = &self.wrapup_target else {
+            return;
+        };
+        let from = self.summarized_through().map_or(1, |n| n + 1);
+        if let Some(wrapup) = self
+            .summarizer_status
+            .as_mut()
+            .and_then(|status| status.wrapup.as_mut())
+        {
+            wrapup.done_messages = wrapup
+                .done_messages
+                .max(from.saturating_sub(wrapup.from).min(wrapup.total_messages));
+            if published && self.wrapup_attempt {
+                wrapup.runs_done = wrapup.runs_done.saturating_add(1);
+            }
+        }
+        if from >= target.until {
+            let ending = Ending::Finished {
+                through_message_id: target.last_mid.clone(),
+            };
+            self.end_wrapup(ending, now);
+        }
+    }
+
+    pub(crate) fn refresh_summarizer_status(&mut self, counts: Option<(u64, u64)>) {
+        let pause = self.drain.failure_deadline(self.clock());
+        let saved = self.summarizer_status.get_or_insert_default();
+        if let Some((messages, tokens)) = counts {
+            saved.unsummarized_messages = Some(messages);
+            saved.unsummarized_tokens = Some(tokens);
+        }
+        saved.pause_until_ms = pause;
+    }
+
+    pub(crate) fn settle_wrapup_status(&mut self) {
+        if self
+            .summarizer_status
+            .as_ref()
+            .and_then(|status| status.wrapup.as_ref())
+            .is_none()
+        {
+            return;
+        }
+        let now = crate::summary::account_wait::now_ms();
+        self.advance_wrapup(false, now);
+        if self.index_ready
+            && self.wrapup_target.as_ref().is_some_and(|target| {
+                self.index
+                    .at(target.until.saturating_sub(1))
+                    .is_none_or(|entry| entry.mid != target.last_mid)
+            })
+        {
+            self.end_wrapup(Ending::HistoryChanged, now);
+            self.wrapup_attempt = false;
+        }
+    }
+
+    pub(crate) fn record_summarizer_pre_user(&mut self, now: i64) -> bool {
+        self.summarizer_status
+            .as_mut()
+            .and_then(|status| status.wrapup.as_mut())
+            .is_some_and(|wrapup| wrapup.pre_user(now))
+    }
+
+    pub(crate) fn summarizer_projection(&self) -> Projection {
+        Projection {
+            saved: self.summarizer_status.clone().unwrap_or_default(),
+            running: self.summarizing || self.has_pending_publication(),
+            wait: self
+                .account_wait
+                .as_ref()
+                .map(|wait| (wait.refusal.party(), wait.refusal.until_ms)),
+        }
     }
 }

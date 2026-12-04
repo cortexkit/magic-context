@@ -44,6 +44,8 @@ pub struct Durable {
     /// Anchored manual summary boundary, retained until summaries cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_target: Option<crate::session::wrapup::Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarizer_status: Option<crate::app_read::summarizer::Saved>,
     #[serde(default)]
     pub app: crate::app_read::SessionState,
     /// Compaction features and conditions, for a tool arriving before Setup

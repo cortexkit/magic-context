@@ -436,6 +436,7 @@ impl Session {
             .map(entry_removed_tokens)
             .sum();
         self.summarizing = true;
+        self.wrapup_attempt = false;
         tracing::info!(
             session = %self.key.session,
             first_ordinal = %from,
@@ -1139,6 +1140,7 @@ impl Session {
                 stored
             }));
         if !validated.compartments.is_empty() {
+            self.advance_wrapup(true, now_ms);
             // Storage succeeded even if the runner cannot show the summaries yet.
             self.app.failures_since_success = 0;
             self.summary_unshown = true;

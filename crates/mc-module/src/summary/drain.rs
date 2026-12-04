@@ -93,6 +93,11 @@ impl Drain {
         self.failure_at > 0 && self.failure_at <= now && now - self.failure_at < FAILURE_BACKOFF_MS
     }
 
+    pub(crate) fn failure_deadline(&self, now: i64) -> Option<i64> {
+        self.in_failure_backoff(now)
+            .then(|| self.failure_at.saturating_add(FAILURE_BACKOFF_MS))
+    }
+
     /// Whether the current window is spent and the latch lets nothing past
     /// it, so the trigger need not look at the history at all.
     pub fn exhausted(&mut self, usage: &Usage) -> bool {

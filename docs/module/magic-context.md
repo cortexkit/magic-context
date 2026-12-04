@@ -67,11 +67,13 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 
 **In the apps.** The Magic Context place shows, for each project:
 
-- A session's context: what the next request contains, what was dropped or summarized, and why the cache was last rewritten.
+- A session's context: what the next request contains, what was dropped or summarized, why the cache was last rewritten, and whether the summarizer is working or waiting.
 - Memories at every level. You can edit a memory, archive it (agents no longer see it), restore it, delete it for good, and undo one change from its history.
 - Observations about how you work, which you can save as a memory or dismiss.
 - Notes, which you can edit, dismiss or delete.
 - The dreamer: each task's schedule, its last runs and what each run did to each memory. You can run a task now, undo everything one run changed, and set a proposed document update aside.
+
+Apps read one chat's status with `session_data.read`, section `summarizer`, and can reread it when `context.watch` names the chat. The status is `idle`, `running`, `waiting`, or `paused` after a failed or stopped attempt. When waiting, `on: "account"` means a model account hit its limit, `on: "person"` means a person must sign in, and `on: "capacity"` means no model can take the run right now and no one needs to act. Account and capacity waits show `until_ms` when known; person waits do not. In `paused`, `until_ms` means “not before this time”: the summarizer tries again at the chat's first activity after it. The exact raw message and token counts may be absent until the chat has activity after the module is updated. The read also shows the progress of “Summarize history” and keeps its result until both the next user turn and ten minutes after it ended. After the module restarts, a finished “Summarize history” can stay readable past the chat's next message, until the chat is set up again and gets another one.
 
 **Common tasks.**
 

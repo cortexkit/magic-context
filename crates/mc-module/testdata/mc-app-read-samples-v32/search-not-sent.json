@@ -1,0 +1,66 @@
+{
+  "name": "search-not-sent",
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "file",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-not-sent"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "result": {
+      "agent_resolution": "client",
+      "as_of_ms": 1700000000000,
+      "complete": true,
+      "diagnostics": {
+        "omitted_sessions": 0,
+        "project_resolution": {
+          "status": "ok"
+        }
+      },
+      "hits": [
+        {
+          "agent_id": null,
+          "agent_resolution": "client",
+          "at_ms": 1700000000002,
+          "compartment_id": null,
+          "match_ranges": [
+            [
+              40,
+              44
+            ]
+          ],
+          "message_id": "cut-reply",
+          "ordinal": 2,
+          "project": null,
+          "project_source": null,
+          "ref": null,
+          "role": "assistant",
+          "score": 1.0,
+          "session": {
+            "harness": "opencode2",
+            "runner": "thalamus-harness",
+            "session": "s-not-sent"
+          },
+          "snippet": "(not sent to the model)\nI will read the file.",
+          "source": "message"
+        }
+      ],
+      "next_cursor": null,
+      "op": "context.search",
+      "schema": 1,
+      "source_status": {
+        "message": "ok"
+      }
+    }
+  }
+}

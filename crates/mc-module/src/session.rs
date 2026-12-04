@@ -61,6 +61,8 @@ pub struct Session {
     build_move_hold: Option<crate::agent_data::Gated>,
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
+    summarizer_status: Option<crate::app_read::summarizer::Saved>,
+    wrapup_attempt: bool,
     app: crate::app_read::SessionState,
     app_projection: app_projection::Projection,
     app_decisions: Vec<Value>,

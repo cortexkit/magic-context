@@ -2224,8 +2224,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     },
                 };
                 let settings = &settings;
+                let mut publication_settled = false;
                 if on_summaries && !matches!(&job, Job::SummaryFinished(..)) {
-                    if let Some(session) = &mut session {
+                    if let Some(session) = session.as_mut().filter(|s| s.has_pending_publication())
+                    {
                         if let Some(continuation) = session
                             .retry_summary_publication(inner.client.as_ref(), now_ms())
                             .await
@@ -2234,6 +2236,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 start_turn_two(&inner, own.clone(), job, &held_key);
                             }
                         }
+                        publication_settled = !session.has_pending_publication();
                     }
                 }
                 let publish_app = !matches!(
@@ -2343,7 +2346,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 r.get("outcome").and_then(Value::as_str) == Some("scheduled")
                             });
                         let _ = reply.send(result);
-                        if read_only {
+                        if read_only && !publication_settled {
                             continue;
                         }
                         if starts_wrapup {
@@ -2630,6 +2633,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                             session = Some(resumed);
                         }
+                        if let Some(session) = session.as_mut() {
+                            if session
+                                .record_summarizer_pre_user(i64::try_from(now).unwrap_or(i64::MAX))
+                            {
+                                inner
+                                    .app_read
+                                    .summarizer_changed(&held_key, session.summarizer_projection());
+                            }
+                        }
                     }
                     Job::Recent { budget, reply } => {
                         if session.is_none() {
@@ -2690,6 +2702,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     stretches.ordinary_changed();
                 }
                 if let Some(session) = session.as_mut().filter(|_| publish_app) {
+                    session.settle_wrapup_status();
                     session.publish_app(&inner.app_read, app_checkpoint);
                     if refresh_search && session.search_enabled() {
                         if let Some(search) = &inner.search {

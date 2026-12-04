@@ -2246,6 +2246,7 @@ fn never_ran(code: &str, send: SendKind) -> SummaryError {
         until_ms: at_ms.saturating_add(backoff(MAX_RETRIES - 1).as_millis() as i64),
         send,
         refusal: None,
+        cause: crate::summary::account_wait::Cause::RetryFloor,
         person_ending: None,
     })
 }

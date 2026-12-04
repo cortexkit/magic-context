@@ -1,0 +1,65 @@
+{
+  "name": "dreamer-run-actions",
+  "request": {
+    "method": "dreamer.run",
+    "params": {
+      "id": 5
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "op": "dreamer.run",
+      "run": {
+        "applied": 6,
+        "batches": [],
+        "changed_memories": [
+          {
+            "action": "merged",
+            "id": 5,
+            "into": 6
+          },
+          {
+            "action": "rewritten",
+            "id": 6
+          },
+          {
+            "action": "archived",
+            "id": 8
+          },
+          {
+            "action": "added",
+            "id": 9
+          }
+        ],
+        "changed_memory_ids": [
+          5,
+          6,
+          8,
+          9
+        ],
+        "changes": {
+          "archived": 1,
+          "merged": 1,
+          "written": 4
+        },
+        "dropped": [],
+        "duration_ms": 1000,
+        "ended_at": 1700020001000,
+        "id": 5,
+        "kind": "curate",
+        "models": [],
+        "outcome": "applied",
+        "project": "pj-sample",
+        "proposed": 6,
+        "started_at": 1700020000000,
+        "task": "swe:curate",
+        "tokens": {
+          "input": 0,
+          "output": 0
+        }
+      },
+      "schema": 1
+    }
+  }
+}

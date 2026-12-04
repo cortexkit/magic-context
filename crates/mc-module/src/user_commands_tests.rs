@@ -661,6 +661,7 @@ async fn user_commands_status_waits_and_project_memory_count_use_contract_units(
                 until_ms: now + 60_000,
                 send: crate::summary::account_wait::SendKind::TurnOne,
                 refusal: None,
+                cause: crate::summary::account_wait::Cause::AccountLimit,
                 person_ending: None,
             },
             None,

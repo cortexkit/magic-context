@@ -579,6 +579,47 @@ async fn app_reads_require_a_daemon_stamped_operator_app() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the daemon and mock runner binaries; run through scripts/wire-gate.sh"]
+async fn desktop_app_reads_idle_summarizer_over_the_real_wire() {
+    let stack = start_stack();
+    let config = config("worker");
+    let session = config.session.clone();
+    let report = play(
+        &stack,
+        &PlayRequest {
+            config,
+            steps: vec![answer()],
+        },
+    )
+    .await;
+    assert!(report.call_errors.is_empty(), "{:?}", report.call_errors);
+    let consumer = SubcConsumer::connect(&stack.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let reply = call_app_read(
+        &consumer,
+        RouteTarget::InternalService {
+            module_id: PROVIDER.into(),
+            service_id: "mc-app-read".into(),
+        },
+        OPERATOR_APP_HARNESS,
+        &session,
+        "summarizer",
+        START_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    let result = &reply["result"];
+    assert_eq!(result["section"], "summarizer");
+    assert_eq!(result["state"], "ready");
+    let row = &result["row"]["summarizer"];
+    assert_eq!(row["state"], "idle");
+    assert!(row.get("wrapup").is_none());
+    assert!(row.get("on").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the daemon and mock runner binaries; run through scripts/wire-gate.sh"]
 async fn wire_observations_are_opt_in_and_capture_real_calls() {
     let stack = start_stack();
     let plain = play(

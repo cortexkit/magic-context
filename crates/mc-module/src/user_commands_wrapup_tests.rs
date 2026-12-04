@@ -619,6 +619,7 @@ async fn wrapup_waits_for_account_and_failures_pause_without_losing_target() {
                 code: "account_limit_exhausted".into(),
                 send: SendKind::TurnOne,
                 refusal: None,
+                cause: crate::summary::account_wait::Cause::AccountLimit,
                 person_ending: None,
             })),
             now,
@@ -658,8 +659,245 @@ fn wait_until(until_ms: i64) -> crate::summary::account_wait::AccountWait {
         code: "account_limit_exhausted".into(),
         send: crate::summary::account_wait::SendKind::TurnOne,
         refusal: None,
+        cause: crate::summary::account_wait::Cause::AccountLimit,
         person_ending: None,
     }
+}
+
+fn summarizer_row(session: &mut Session, now: i64) -> Value {
+    session.settle_wrapup_status();
+    session.app_update();
+    session.app_refresh_summarizer_checkpoint();
+    session.summarizer_projection().row(now)["summarizer"].clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_status_counts_each_published_wrapup_run_and_matches_the_preview() {
+    let (mut session, client, settings) = ready();
+    session.conditions.context_window = 1_000;
+    session.conditions.output_reserve = 0;
+    session.index_ready = true;
+    let now = 100_000;
+    let preview = preview_keep(&mut session, &client, &settings, Some(0)).await;
+    let facts = preview.facts.unwrap();
+    let idle = summarizer_row(&mut session, now);
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["unsummarized_messages"].as_f64(), facts[0].data.value);
+    assert_eq!(idle["unsummarized_tokens"].as_f64(), facts[1].data.value);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(now, async {
+            schedule(&mut session, &client, &settings, 0).await;
+            session.index.extend([text(25, "arrived after acceptance")]);
+            let accepted = summarizer_row(&mut session, now);
+            assert_eq!(
+                accepted["wrapup"],
+                json!({"started_ms":now,"total_messages":24,"done_messages":0,"runs_done":0})
+            );
+            let mut runs_done = 0;
+            let mut through = 0;
+            while let Some(run) = session.pending_wrapup_summary(&settings) {
+                let running = summarizer_row(&mut session, now);
+                assert_eq!(running["state"], "running");
+                assert_eq!(running["wrapup"]["done_messages"], through);
+                assert_eq!(running["wrapup"]["runs_done"], runs_done);
+                runs_done += 1;
+                assert!(runs_done <= 24);
+                through = run.until - 1;
+                publish(&mut session, &client, &settings, run.from, run.until).await;
+                let published = summarizer_row(&mut session, now);
+                assert_eq!(published["state"], "idle");
+                assert_eq!(published["wrapup"]["done_messages"], through);
+                assert_eq!(published["wrapup"]["runs_done"], runs_done);
+                assert_eq!(published["wrapup"]["total_messages"], 24);
+                assert_eq!(published["unsummarized_messages"], 25 - through);
+            }
+            assert!(runs_done > 1);
+            let finished = summarizer_row(&mut session, now);
+            assert_eq!(finished["wrapup"]["ended"], "finished");
+            assert_eq!(finished["wrapup"]["through_message_id"], "m24");
+            assert!(finished["wrapup"].get("reason").is_none());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_status_keeps_wrapup_during_wait_failure_and_session_stop() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let now = 100_000;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(now, async {
+            schedule(&mut session, &client, &settings, 0).await;
+            assert!(session.pending_wrapup_summary(&settings).is_some());
+            let initial = summarizer_row(&mut session, now)["wrapup"].clone();
+            session
+                .summary_finished(
+                    &client,
+                    &settings,
+                    Err(run::SummaryError::AccountWait(wait_until(now + 100))),
+                    now,
+                )
+                .await;
+            let waiting = summarizer_row(&mut session, now);
+            assert_eq!(waiting["state"], "waiting");
+            assert_eq!(waiting["on"], "account");
+            assert_eq!(waiting["until_ms"], now + 100);
+            assert_eq!(waiting["wrapup"], initial);
+            assert!(session.pending_wrapup_summary(&settings).is_none());
+            session.account_wait.as_mut().unwrap().refusal.until_ms = now;
+            assert!(session.pending_wrapup_summary(&settings).is_some());
+            assert_eq!(summarizer_row(&mut session, now)["state"], "running");
+            session
+                .summary_finished(
+                    &client,
+                    &settings,
+                    Err(run::SummaryError::Failed("not for the apps".into())),
+                    now,
+                )
+                .await;
+            let paused = summarizer_row(&mut session, now);
+            assert_eq!(paused["state"], "paused");
+            assert_eq!(paused["wrapup"], initial);
+            assert!(paused["until_ms"].as_i64().is_some());
+            assert!(!paused.to_string().contains("not for the apps"));
+            let mut next = text(25, "new history");
+            next.written_at = paused["until_ms"].as_u64().unwrap() + 1;
+            session.index.extend([next]);
+            assert!(session.pending_wrapup_summary(&settings).is_some());
+            session
+                .summary_finished(
+                    &client,
+                    &settings,
+                    Err(run::SummaryError::SessionStopped(Box::new(
+                        run::SummaryError::Failed("stopped".into()),
+                    ))),
+                    now,
+                )
+                .await;
+            let stopped = summarizer_row(&mut session, now);
+            assert_eq!(stopped["state"], "paused");
+            assert_eq!(stopped["wrapup"], initial);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_status_stops_only_for_a_missing_anchor() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let now = 100_000;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(now, async {
+            schedule(&mut session, &client, &settings, 2).await;
+            assert_eq!(
+                summarizer_row(&mut session, now)["wrapup"]["total_messages"],
+                22
+            );
+            session.index.truncate(22);
+            let stopped = summarizer_row(&mut session, now);
+            assert_eq!(stopped["wrapup"]["ended"], "stopped");
+            assert_eq!(stopped["wrapup"]["reason"], "history_changed");
+            assert!(stopped["wrapup"].get("through_message_id").is_none());
+            assert_eq!(stopped["wrapup"]["ended_ms"], now);
+            assert_eq!(stopped["wrapup"]["done_messages"], 0);
+            assert_eq!(stopped["unsummarized_messages"], 21);
+            assert!(session.durable().wrapup_target.is_none());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_status_distinguishes_sign_in_from_a_timed_account_wait() {
+    use crate::summary::account_wait::{AccountWait, SendKind};
+    use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
+    use cortexkit_role_llm_runner::run::{states, RunResult};
+
+    let (mut session, client, settings) = ready();
+    let now = 100_000;
+    session.begin_summary(&settings, 1, 5, false, false);
+    let running = summarizer_row(&mut session, now);
+    assert_eq!(running["state"], "running");
+    assert!(running.get("wrapup").is_none());
+
+    let mut result = RunResult::new("child", states::PAUSED);
+    result.awaits = Some(RunAwaits::new(AwaitParty::Person, now as u64));
+    let wait = AccountWait::of_person(&result, SendKind::TurnOne, now).unwrap();
+    assert!(
+        wait.person_ending.is_none(),
+        "sign-in does not require an error ending"
+    );
+    session
+        .summary_finished(
+            &client,
+            &settings,
+            Err(run::SummaryError::AccountWait(wait)),
+            now,
+        )
+        .await;
+    let waiting = summarizer_row(&mut session, now);
+    assert_eq!(waiting["state"], "waiting");
+    assert_eq!(waiting["on"], "person");
+    assert!(waiting.get("until_ms").is_none());
+    assert!(waiting.get("wrapup").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_replacement_uses_its_own_start_counts_and_run_attribution() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::Store::open(&temp.path().join("sessions.db")).unwrap());
+    session.set_store(Some(store.clone()));
+    let start = 10;
+    let replace = 60;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(start, async {
+            schedule(&mut session, &client, &settings, 0).await;
+            assert!(session.pending_wrapup_summary(&settings).is_some());
+        })
+        .await;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(replace, async {
+            let preview = preview_keep(&mut session, &client, &settings, Some(2)).await;
+            let run = wire::ModuleRunRequest::new(
+                request(&session, Some(2)),
+                preview.version,
+                "replacement",
+            );
+            assert_eq!(
+                session
+                    .command_run(&client, &settings, &run)
+                    .await
+                    .unwrap()
+                    .outcome,
+                "scheduled"
+            );
+            let accepted = summarizer_row(&mut session, replace);
+            assert_eq!(
+                accepted["wrapup"],
+                json!({"started_ms":replace,"total_messages":22,"done_messages":0,"runs_done":0})
+            );
+            let saved = store.load(&session.key).unwrap();
+            let checkpoint = saved.summarizer_status.unwrap().wrapup.unwrap();
+            assert_eq!(checkpoint.started_ms, replace);
+            assert_eq!(checkpoint.total_messages, 22);
+            publish(&mut session, &client, &settings, 1, 5).await;
+            let after_previous_run = summarizer_row(&mut session, replace);
+            assert_eq!(after_previous_run["wrapup"]["done_messages"], 4);
+            assert_eq!(after_previous_run["wrapup"]["runs_done"], 0);
+            session.save().unwrap();
+            let saved = store.load(&session.key).unwrap();
+            assert_eq!(
+                saved
+                    .summarizer_status
+                    .unwrap()
+                    .wrapup
+                    .unwrap()
+                    .done_messages,
+                4
+            );
+        })
+        .await;
 }
 
 #[tokio::test]

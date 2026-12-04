@@ -29,6 +29,7 @@ mod search;
 pub(crate) mod sessions;
 mod states;
 pub(crate) mod summaries;
+pub(crate) mod summarizer;
 mod watch;
 pub(crate) use watch::Change;
 pub use watch::Subscription;
@@ -420,7 +421,8 @@ enum Command {
     Activate(SessionRef, oneshot::Sender<()>),
     #[cfg(test)]
     Publish(Box<Snapshot>),
-    Update(Update),
+    Update(Update, Option<summarizer::Projection>),
+    Summarizer(SessionRef, summarizer::Projection),
     ForgetSession(SessionRef, ForgetScope),
     /// The session's worker saved its projection and stopped: see
     /// [`Replica::release`].
@@ -519,6 +521,7 @@ struct Replica {
     message_index: Option<Arc<crate::search::messages::IndexGeneration>>,
     message_coverage: std::cell::RefCell<crate::search::messages::Coverage>,
     watches: watch::Hub,
+    summarizers: summarizer::Tracker,
     heads: HashMap<SessionRef, head::ReadState>,
     idle_heads: std::cell::RefCell<HashMap<SessionRef, idle::KeptHead>>,
     head_warnings: std::cell::RefCell<HashSet<(SessionRef, u64)>>,
@@ -570,6 +573,7 @@ impl AppRead {
                     message_index,
                     message_coverage: Default::default(),
                     watches: watch::Hub::new(),
+                    summarizers: Default::default(),
                     heads: HashMap::new(),
                     idle_heads: Default::default(),
                     head_warnings: Default::default(),
@@ -579,11 +583,16 @@ impl AppRead {
                 replica.load();
                 loop {
                     replica.evict_idle(std::time::Instant::now());
-                    let command = match rx.recv_timeout(cache::SWEEP_EVERY) {
+                    let now = summarizer::status_now();
+                    replica.summarizers.expire(now, &mut replica.watches);
+                    let command = match rx.recv_timeout(replica.summarizers.sleep(now)) {
                         Ok(command) => command,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    replica
+                        .summarizers
+                        .expire(summarizer::status_now(), &mut replica.watches);
                     match command {
                         #[cfg(test)]
                         Command::CacheStats(reply) => {
@@ -601,11 +610,19 @@ impl AppRead {
                         Command::ObserveExit(waiter) => exit_waiters.push(waiter),
                         Command::Activate(key, reply) => {
                             replica.activate(&key);
+                            replica.seed_summarizer(&key, true);
                             let _ = reply.send(());
                         }
                         #[cfg(test)]
                         Command::Publish(snapshot) => replica.publish(*snapshot),
-                        Command::Update(update) => replica.update(update),
+                        Command::Update(update, summarizer) => {
+                            replica.update_projection(update, summarizer)
+                        }
+                        Command::Summarizer(key, projection) => {
+                            if replica.update_summarizer(&key, projection) {
+                                replica.watches.changed(key);
+                            }
+                        }
                         Command::ForgetSession(key, scope) => replica.forget_session(&key, scope),
                         Command::Release(key) => replica.release(&key),
                         Command::Read(method, params, reply) => {
@@ -656,8 +673,21 @@ impl AppRead {
         let _ = self.tx.send(Command::Publish(Box::new(snapshot)));
     }
 
+    pub(crate) fn update_with_summarizer(
+        &self,
+        update: Update,
+        projection: summarizer::Projection,
+    ) {
+        let _ = self.tx.send(Command::Update(update, Some(projection)));
+    }
+
+    #[cfg(test)]
     pub(crate) fn update(&self, update: Update) {
-        let _ = self.tx.send(Command::Update(update));
+        let _ = self.tx.send(Command::Update(update, None));
+    }
+
+    pub(crate) fn summarizer_changed(&self, key: &SessionRef, projection: summarizer::Projection) {
+        let _ = self.tx.send(Command::Summarizer(key.clone(), projection));
     }
 
     pub(crate) fn observe_exit(&self) -> mpsc::Receiver<()> {
@@ -831,6 +861,7 @@ impl Replica {
             self.boundaries.remove(&session);
             self.summaries_unread.borrow_mut().remove(&session);
             self.known.remove(&session);
+            self.summarizers.remove(&session);
             let checkpoint = self.cache.checkpoints.remove(&session);
             self.cache.active.remove(&session);
             self.cache.used.remove(&session);
@@ -973,9 +1004,19 @@ impl Replica {
         }
     }
 
+    #[cfg(test)]
     fn update(&mut self, update: Update) {
+        self.update_projection(update, None);
+    }
+
+    fn update_projection(&mut self, update: Update, summarizer: Option<summarizer::Projection>) {
+        let status_changed =
+            summarizer.is_some_and(|projection| self.update_summarizer(&update.key, projection));
         self.activate(&update.key);
         if self.ensure_loaded(&update.key).is_err() {
+            if status_changed {
+                self.watches.changed(update.key.clone());
+            }
             self.cache
                 .pending
                 .entry(update.key.clone())
@@ -983,10 +1024,10 @@ impl Replica {
                 .push(update);
             return;
         }
-        self.apply_update(update);
+        self.apply_update(update, status_changed);
     }
 
-    fn apply_update(&mut self, update: Update) {
+    fn apply_update(&mut self, update: Update, status_changed: bool) {
         let _timing = crate::notice_cost_timing::span("app.replica");
         let key = update.key;
         self.cache.checkpoints.insert(key.clone());
@@ -1004,7 +1045,8 @@ impl Replica {
             messages: BTreeMap::new(),
             decisions: Vec::new(),
         });
-        let mut changed = snapshot.base != h.base
+        let mut changed = status_changed
+            || snapshot.base != h.base
             || snapshot.newest != h.newest
             || snapshot.ready != h.ready
             || snapshot.meta != h.meta
@@ -1169,6 +1211,11 @@ impl Replica {
             head::SectionRequest::parse(params)?;
         }
         self.identity(&key)?;
+        if method == "session_data.read"
+            && p.get("section").and_then(Value::as_str) == Some("summarizer")
+        {
+            return self.read_summarizer(&key, p, summarizer::status_now());
+        }
         let loaded = self.ensure_loaded(&key);
         self.retry_summaries(&key);
         let snapshot = match loaded.and_then(|()| self.locate(&key)) {
