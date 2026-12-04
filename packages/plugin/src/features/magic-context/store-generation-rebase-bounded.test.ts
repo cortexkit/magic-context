@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
 import { Database } from "../../shared/sqlite";
@@ -204,17 +204,9 @@ function measure(turns: number) {
     return { outcome, second, reads, counters, queuedDrops };
 }
 
-/** Pages of `size` messages that each take `delayMs` of synchronous work to produce. */
-function* slowPages(
-    messages: RawMessage[],
-    size: number,
-    delayMs: number,
-): Generator<RawMessage[]> {
+function* pages(messages: RawMessage[], size: number, onPage: () => void): Generator<RawMessage[]> {
     for (let start = 0; start < messages.length; start += size) {
-        const until = performance.now() + delayMs;
-        while (performance.now() < until) {
-            // Stands in for decoding a page of host rows.
-        }
+        onPage();
         yield messages.slice(start, start + size);
     }
 }
@@ -225,45 +217,53 @@ test("the async rebase lets other work run while it reads the history, and match
         initializeDatabase(db);
         runMigrations(db);
         const { v2 } = buildFixture(db, 60);
+        let logicalTime = 0;
+        const clock = spyOn(performance, "now").mockImplementation(() => logicalTime);
         let ticks = 0;
         let readFinished = false;
         let stampedBeforeReadFinished = false;
-        const timer = setInterval(() => {
-            ticks += 1;
-            if (!readFinished && readCoordinateGeneration(db, SESSION) === "v2") {
-                stampedBeforeReadFinished = true;
-            }
-        }, 1);
         const args = {
             db,
             sessionId: SESSION,
             generation: "v2" as const,
             readMessages: () => v2,
             readMessagePages: function* () {
-                yield* slowPages(v2, 10, 25);
+                yield* pages(v2, 10, () => {
+                    logicalTime += 25;
+                    setImmediate(() => {
+                        if (readFinished) return;
+                        ticks++;
+                        stampedBeforeReadFinished ||=
+                            readCoordinateGeneration(db, SESSION) === "v2";
+                    });
+                });
                 readFinished = true;
             },
         };
-        const outcome = useAsync
-            ? await rebaseSessionCoordinatesAsync(args)
-            : rebaseSessionCoordinates(args);
-        clearInterval(timer);
-        const rows = ["compartments", "tags", "pending_ops", "message_history_source"].map(
-            (table) =>
-                db
-                    .prepare(`SELECT * FROM ${table} WHERE session_id = ? ORDER BY 1`)
-                    .all(SESSION)
-                    .map((row) => {
-                        const {
-                            updated_at: _ignored,
-                            queued_at: _alsoIgnored,
-                            ...kept
-                        } = row as Record<string, unknown>;
-                        return kept;
-                    }),
-        );
-        db.close();
-        return { outcome, ticks, stampedBeforeReadFinished, rows };
+        try {
+            const outcome = useAsync
+                ? await rebaseSessionCoordinatesAsync(args)
+                : rebaseSessionCoordinates(args);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            const rows = ["compartments", "tags", "pending_ops", "message_history_source"].map(
+                (table) =>
+                    db
+                        .prepare(`SELECT * FROM ${table} WHERE session_id = ? ORDER BY 1`)
+                        .all(SESSION)
+                        .map((row) => {
+                            const {
+                                updated_at: _ignored,
+                                queued_at: _alsoIgnored,
+                                ...kept
+                            } = row as Record<string, unknown>;
+                            return kept;
+                        }),
+            );
+            return { outcome, ticks, stampedBeforeReadFinished, rows };
+        } finally {
+            clock.mockRestore();
+            db.close();
+        }
     };
     const sync = await run(false);
     const sliced = await run(true);
@@ -283,6 +283,8 @@ test("two async rebases of one session run one after the other and the second fi
     runMigrations(db);
     const { v2 } = buildFixture(db, 30);
     let reads = 0;
+    let logicalTime = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => logicalTime);
     const args = {
         db,
         sessionId: SESSION,
@@ -290,17 +292,23 @@ test("two async rebases of one session run one after the other and the second fi
         readMessages: () => v2,
         readMessagePages: () => {
             reads += 1;
-            return slowPages(v2, 10, 10);
+            return pages(v2, 10, () => {
+                logicalTime += 25;
+            });
         },
     };
-    const [first, second] = await Promise.all([
-        rebaseSessionCoordinatesAsync(args),
-        rebaseSessionCoordinatesAsync(args),
-    ]);
-    db.close();
-    expect(first.status).toBe("rebased");
-    expect(second.status).toBe("unchanged");
-    expect(reads).toBe(1);
+    try {
+        const [first, second] = await Promise.all([
+            rebaseSessionCoordinatesAsync(args),
+            rebaseSessionCoordinatesAsync(args),
+        ]);
+        expect(first.status).toBe("rebased");
+        expect(second.status).toBe("unchanged");
+        expect(reads).toBe(1);
+    } finally {
+        clock.mockRestore();
+        db.close();
+    }
 });
 
 test("a rebase that rebuilds the index reads the history once", () => {
