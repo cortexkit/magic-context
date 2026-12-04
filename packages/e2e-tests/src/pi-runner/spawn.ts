@@ -248,8 +248,8 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
 
   const settings = {
     packages: [env.pluginDir],
-    // Scripted provider replies call tools directly, not through OMP's xd:// transport.
-    ...(host === "omp" ? { tools: { xdev: false, intentTracing: false } } : {}),
+    // Scripted replies use direct calls. OMP renamed the shell transport setting from xdev to commands.
+    ...(host === "omp" ? { tools: { xdev: false, commands: false, intentTracing: false } } : {}),
     defaultProvider: host === "omp" ? "mock" : "anthropic",
     defaultModel: modelRef.slice(modelRef.indexOf("/") + 1),
     enabledModels: host === "omp" && opts.ompMockModels
