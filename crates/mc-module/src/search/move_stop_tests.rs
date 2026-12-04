@@ -103,3 +103,43 @@ async fn parked_move_does_not_publish_already_indexed_activity() {
     );
     assert!(matches!(result, Progress::Stopped(LocalMoveHold::Moving)));
 }
+
+#[tokio::test]
+async fn held_move_notice_skips_runner_read_and_write_transaction() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static IMMEDIATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let f = Fixture::new(4);
+    let mut conn = Connection::open(&f.path).unwrap();
+    moving(&conn, &f.key);
+    IMMEDIATE.set(0);
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event: TraceEvent<'_>| {
+            if matches!(event, TraceEvent::Stmt(stmt, _) if stmt.sql().trim() == "BEGIN IMMEDIATE")
+            {
+                IMMEDIATE.set(IMMEDIATE.get() + 1);
+            }
+        }),
+    )
+    .unwrap();
+
+    let result = batch(
+        f.client.as_ref(),
+        &mut conn,
+        &Default::default(),
+        &f.key,
+        &mut f.client.mark(None),
+        &mut Activity::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (f.client.reads.load(Ordering::SeqCst), IMMEDIATE.get()),
+        (0, 0),
+        "a held notice reached the runner or the write lock"
+    );
+    assert!(matches!(result, Progress::Stopped(LocalMoveHold::Moving)));
+}

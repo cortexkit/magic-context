@@ -464,6 +464,12 @@ async fn batch<C: RunnerClient>(
     mark: &mut Mark,
     activity: &mut Activity,
 ) -> Result<Progress<bool>, String> {
+    // Avoid reading the runner or taking SQLite's write lock when the chat
+    // already has a move fence. If the mover publishes a fence after this
+    // read, the check inside the write transaction sees it.
+    if let Some(hold) = write_hold(conn, &key.harness, &key.session).map_err(|e| e.to_string())? {
+        return Ok(Progress::Stopped(hold));
+    }
     let progress = index_batch(client, conn, index, key, mark, activity).await?;
     if matches!(progress, Progress::Stopped(_)) {
         return Ok(progress);
