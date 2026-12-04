@@ -676,10 +676,21 @@ async fn account_wait_sign_in_and_a_provider_failure_count_only_the_real_failure
             telemetry::Record::start(writer.historian_writer(), job.session.clone(), job.trigger);
 
         let result = run::run_tracked(client.as_ref(), Some(&db), &job, Some(record)).await;
+        let last_route_waited = failed_route != 3;
+        let (error, kept_wait) = match &result {
+            Err(run::SummaryError::PaidThenWait { error, wait }) => (error, Some(wait)),
+            Err(run::SummaryError::Failed(error)) => (error, None),
+            other => panic!("expected a paid failure, got {other:?}"),
+        };
         assert!(
-            matches!(&result, Err(run::SummaryError::Failed(error)) if error.starts_with(&format!("the run ended error: {PROVIDER_FAILURE}")) && error.contains(SIGN_IN)),
+            error.starts_with(&format!("the run ended error: {PROVIDER_FAILURE}"))
+                && error.contains(SIGN_IN),
             "expected the real failure with sign-in context, got {result:?}"
         );
+        assert_eq!(kept_wait.is_some(), last_route_waited);
+        if let Some(wait) = kept_wait {
+            assert_eq!(wait.person_ending.as_deref(), Some(SIGN_IN));
+        }
         session
             .summary_finished(client.as_ref(), &settings, result, run::now_ms())
             .await;
@@ -696,7 +707,7 @@ async fn account_wait_sign_in_and_a_provider_failure_count_only_the_real_failure
         assert!(session
             .drain
             .in_failure_backoff(session.drain.failure_at + 59_999));
-        assert!(session.account_wait.is_none());
+        assert_eq!(session.account_wait.is_some(), last_route_waited);
         let mut reports = vec![Outcome::Cancelled; 3];
         reports[failed_route - 1] = Outcome::Failed;
         assert_eq!(*client.reports.lock().unwrap(), reports);

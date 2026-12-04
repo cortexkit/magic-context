@@ -783,9 +783,9 @@ impl Session {
             _ => false,
         };
         match &mut result {
-            Err(run::SummaryError::NeverRan(wait))
-                if wait.code == crate::summary::account_wait::ROUTING_NOT_READY =>
-            {
+            Err(
+                run::SummaryError::NeverRan(wait) | run::SummaryError::PaidThenWait { wait, .. },
+            ) if wait.code == crate::summary::account_wait::ROUTING_NOT_READY => {
                 wait.back_off_routing_retry(self.routing_not_ready_streak);
                 self.routing_not_ready_streak = self.routing_not_ready_streak.saturating_add(1);
             }

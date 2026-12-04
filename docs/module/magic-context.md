@@ -77,6 +77,8 @@ Apps read one chat's status with `session_data.read`, section `summarizer`, and 
 
 On a quiet chat, “Summarize history” can retry a failed or empty run, or retry storing a held result without another model run. The timer can start at most six paid runs between publications. Any publication resets that count. Runs refused before a model is called back off too, and all timer retries stop 24 hours after acceptance or the latest publication, whichever is later. Apps do not receive past retry times; a retry may fire late after a computer sleep. A stop during a move is kept in memory and applied if the chat stays, but a module restart before the move ends loses that stop along with the other held jobs.
 
+A run that reports token counts and ends in a wait keeps the wait and counts as a failed summarizer attempt without a result. It keeps its reservation spent and starts the short failure hold, even for an ordinary summary started by chat activity. Without reported token counts, the existing routing rules decide the outcome; unreported steps alone do not count as usage. If the first model's failure takes precedence over a later fallback wait, the app shows that failure rather than a fallback sign-in prompt. That lets the first model try again after the short failure hold instead of waiting for another account. Free retries are spaced out and the timer still gives up 24 hours after acceptance or the latest publication. Stopping a wrap-up disables its retries without hiding a wait the summarizer has reported.
+
 **Common tasks.**
 
 - *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.

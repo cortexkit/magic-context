@@ -36,7 +36,7 @@ struct Runner {
     reports: Mutex<Vec<Outcome>>,
     report_bytes: Mutex<Vec<String>>,
     selects: Mutex<usize>,
-    stop_after_first_selection: bool,
+    selection_limit: usize,
     queued: bool,
     send_answers: Mutex<VecDeque<Result<SendReply, ClientError>>>,
     sent_ids: Mutex<Vec<String>>,
@@ -67,7 +67,7 @@ impl Runner {
             reports: Mutex::new(Vec::new()),
             report_bytes: Mutex::default(),
             selects: Mutex::new(0),
-            stop_after_first_selection: false,
+            selection_limit: usize::MAX,
             queued: false,
             send_answers: Mutex::default(),
             sent_ids: Mutex::default(),
@@ -202,7 +202,7 @@ impl Router for Runner {
             *selects += 1;
             *selects
         };
-        if self.stop_after_first_selection && selection > 1 {
+        if selection > self.selection_limit {
             return Err(routing::RouteError {
                 code: "no_route".into(),
                 message: "fixture has no fallback".into(),
@@ -228,30 +228,31 @@ impl Router for Runner {
 
 const SAME_SEND_WAIT_NOW: i64 = 1_800_000_000_000;
 
-async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
-    use crate::summary::account_wait::TEST_NOW_MS;
-    use serde_json::json;
-    use std::sync::Arc;
-
-    let job = account_wait_send_tests::job();
+fn waited_run(paid: bool, code: &str) -> RunResult {
     let mut result = RunResult::new("r1", states::ERROR).with_error(RunError::new(
         "provider",
-        "fixture account wait",
-        "account_limit_exhausted",
+        "fixture wait",
+        code,
     ));
     if paid {
         result.usage = Some(
-            serde_json::from_value(json!({
+            serde_json::from_value(serde_json::json!({
                 "steps":1, "unreported_steps":0, "input_tokens":100, "output_tokens":20,
                 "cached_input_tokens":50, "cache_write_tokens":5,
             }))
             .unwrap(),
         );
     }
-    let client = Arc::new(Runner {
-        stop_after_first_selection: true,
-        ..Runner::ended(result)
-    });
+    result
+}
+
+async fn observe_wait_run(client: Runner) -> (Result<bool, SummaryError>, serde_json::Value) {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let job = account_wait_send_tests::job();
+    let client = Arc::new(client);
     let temp = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&temp.path().join("context.db")).unwrap();
     let writer = crate::search::background::Background::new(
@@ -264,11 +265,11 @@ async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
         job.session.clone(),
         Some("wrapup"),
     );
-    let error = TEST_NOW_MS
+    let result = TEST_NOW_MS
         .scope(SAME_SEND_WAIT_NOW, async {
             run_tracked(client.as_ref(), Some(&db), &job, Some(telemetry))
                 .await
-                .unwrap_err()
+                .map(|summary| summary.is_some())
         })
         .await;
     writer
@@ -276,8 +277,6 @@ async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
         .await
         .expect("one observed batch")
         .unwrap();
-    assert_eq!(*client.sends.lock().unwrap(), 1);
-    assert_eq!(*client.reports.lock().unwrap(), [Outcome::Cancelled]);
     let observed = db.with_connection(|conn| {
         let invocations = crate::historian_telemetry_reader::get_subagent_invocations(conn, &job.session.session).unwrap();
         let record: (String, Option<String>, i64, Option<i64>, Option<i64>) = conn.query_row(
@@ -287,7 +286,16 @@ async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
         ).unwrap();
         json!({"routing_reports": *client.report_bytes.lock().unwrap(), "invocations": invocations, "run_record": record})
     });
-    (error, observed)
+    (result, observed)
+}
+
+async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
+    let (result, observed) = observe_wait_run(Runner {
+        selection_limit: 1,
+        ..Runner::ended(waited_run(paid, "account_limit_exhausted"))
+    })
+    .await;
+    (result.unwrap_err(), observed)
 }
 
 #[tokio::test(start_paused = true)]
@@ -324,6 +332,260 @@ async fn same_send_wait_preserves_routing_reports_and_observed_run_bytes() {
     // paid run's final reason now comes from its observed provider failure.
     assert_eq!(baseline[1]["run_record"][1], "account_wait");
     baseline[1]["run_record"][1] = "provider_error".into();
+    assert_eq!(
+        bytes,
+        format!("{}\n", serde_json::to_string_pretty(&baseline).unwrap())
+    );
+}
+
+fn sign_in_runner(paid: bool) -> Runner {
+    let mut run = waited_run(paid, "auth_required");
+    run.awaits = Some(RunAwaits::new(
+        AwaitParty::Person,
+        SAME_SEND_WAIT_NOW as u64,
+    ));
+    Runner {
+        selection_limit: 1,
+        ..Runner::ended(run)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_no_token_route_failure_keeps_the_legacy_flattened_result() {
+    let failed = RunResult::new("r1", states::ERROR).with_error(RunError::new(
+        "provider",
+        "fixture model failure",
+        "provider_error",
+    ));
+    let runner = Runner {
+        selection_limit: 2,
+        ..Runner::ended(failed)
+    };
+    let mut sign_in = waited_run(false, "auth_required");
+    sign_in.awaits = Some(RunAwaits::new(
+        AwaitParty::Person,
+        SAME_SEND_WAIT_NOW as u64,
+    ));
+    runner.results.lock().unwrap().push_back(sign_in);
+
+    let (result, observed) = observe_wait_run(runner).await;
+    let SummaryError::Failed(error) = result.unwrap_err() else {
+        panic!("the first model's failure must still win when no send reported tokens");
+    };
+    assert!(error.starts_with("the run ended error: fixture model failure"));
+    assert!(error.contains("another attempt waited for a person (auth_required)"));
+    assert_eq!(
+        observed["routing_reports"],
+        serde_json::json!([
+            "{\"decision_id\":\"decision-1\",\"outcome\":\"failed\"}",
+            "{\"decision_id\":\"decision-2\",\"outcome\":\"cancelled\"}",
+        ])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_paid_wait_keeps_a_real_earlier_failure_without_token_counts() {
+    use crate::summary::account_wait::Party;
+
+    let failed = RunResult::new("r1", states::ERROR).with_error(RunError::new(
+        "provider",
+        "fixture model failure",
+        "provider_error",
+    ));
+    let runner = Runner {
+        selection_limit: 2,
+        ..Runner::ended(failed)
+    };
+    runner
+        .results
+        .lock()
+        .unwrap()
+        .push_back(waited_run(false, "account_limit_exhausted"));
+    let (result, observed) = observe_wait_run(runner).await;
+    let SummaryError::PaidThenWait { error, wait } = result.unwrap_err() else {
+        panic!("a real failure still spends the attempt before the later wait");
+    };
+    assert!(error.contains("fixture model failure"));
+    assert_eq!(wait.party(), Party::Account);
+    let reports = observed["routing_reports"].as_array().unwrap();
+    assert_eq!(reports.len(), 2);
+    for (report, outcome) in reports.iter().zip(["failed", "cancelled"]) {
+        let report: serde_json::Value = serde_json::from_str(report.as_str().unwrap()).unwrap();
+        assert_eq!(report["outcome"], outcome);
+        assert!(report.get("usage").is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_paid_wait_with_one_reported_and_one_unreported_step_is_charged() {
+    use crate::summary::account_wait::Party;
+
+    let mut run = waited_run(true, "account_limit_exhausted");
+    let usage = run.usage.as_mut().unwrap();
+    usage.steps = 2;
+    usage.unreported_steps = 1;
+    let (result, observed) = observe_wait_run(Runner {
+        selection_limit: 1,
+        ..Runner::ended(run)
+    })
+    .await;
+    let SummaryError::PaidThenWait { wait, .. } = result.unwrap_err() else {
+        panic!("a reported step is still paid when another step is unreported");
+    };
+    assert_eq!(wait.party(), Party::Account);
+    assert_eq!(observed["invocations"][0]["output_tokens"], 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_paid_sign_in_keeps_the_person_wait() {
+    use crate::summary::account_wait::Party;
+
+    for paid in [false, true] {
+        let (result, _) = observe_wait_run(sign_in_runner(paid)).await;
+        let wait = match (paid, result.unwrap_err()) {
+            (false, SummaryError::AccountWait(wait))
+            | (true, SummaryError::PaidThenWait { wait, .. }) => wait,
+            (_, other) => panic!("lost the sign-in wait or its charge for paid={paid}: {other:?}"),
+        };
+        assert_eq!(wait.party(), Party::Person);
+        assert_eq!(wait.code, "auth_required");
+        assert!(wait.person_ending.is_some());
+    }
+}
+
+fn fallback_runner(last: &str) -> Runner {
+    let runner = Runner {
+        selection_limit: 2,
+        ..Runner::ended(waited_run(true, "account_limit_exhausted"))
+    };
+    match last {
+        "completed" => {
+            let mut run = RunResult::new("r1", states::COMPLETED);
+            run.final_message = Some(cortexkit_role_llm_runner::run::FinalMessage {
+                ordinal: 1,
+                mid: "answer".into(),
+                text: mc_mock_runner::child::turn_one_reply("<output><compartments><compartment start=\"1\" end=\"4\" title=\"Earlier work\" episode_type=\"feature\" importance=\"50\"><p1>Earlier work.</p1><p2>Work.</p2><p3>Work.</p3><p4 /></compartment></compartments><meta><unprocessed_from>5</unprocessed_from></meta></output>"),
+            });
+            runner.results.lock().unwrap().push_back(run);
+        }
+        "waiting" => runner
+            .results
+            .lock()
+            .unwrap()
+            .push_back(waited_run(false, "concurrency_full")),
+        "never_ran" => {
+            let mut reply = SendReply::new(states::ACTIVE);
+            reply.run_id = Some("r1".into());
+            runner.send_answers.lock().unwrap().extend([
+                Ok(reply),
+                Err(ClientError::refused(
+                    "module_reloading",
+                    "fixture declined the send",
+                )),
+            ]);
+        }
+        _ => unreachable!(),
+    }
+    runner
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_paid_wait_does_not_label_a_later_provider_failure_as_waiting() {
+    let mut runner = sign_in_runner(true);
+    runner.selection_limit = 2;
+    runner
+        .results
+        .lock()
+        .unwrap()
+        .push_back(
+            RunResult::new("r1", states::ERROR).with_error(RunError::new(
+                "provider",
+                "fixture failed on fallback",
+                "provider_error",
+            )),
+        );
+    let (result, observed) = observe_wait_run(runner).await;
+    assert_eq!(observed["routing_reports"].as_array().unwrap().len(), 2);
+    assert!(
+        matches!(result, Err(SummaryError::Failed(error)) if error.contains("fixture failed on fallback"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_paid_wait_does_not_change_fallback_selection_and_keeps_its_last_wait() {
+    use crate::summary::account_wait::Party;
+
+    for last in ["completed", "waiting", "never_ran"] {
+        let (result, observed) = observe_wait_run(fallback_runner(last)).await;
+        assert_eq!(observed["routing_reports"].as_array().unwrap().len(), 2);
+        match last {
+            "completed" => assert_eq!(result, Ok(true)),
+            "waiting" | "never_ran" => {
+                let SummaryError::PaidThenWait { wait, .. } = result.unwrap_err() else {
+                    panic!("the paid run must keep the fallback's {last} wait");
+                };
+                assert_eq!(wait.party(), Party::Capacity);
+                assert_eq!(
+                    wait.code,
+                    if last == "waiting" {
+                        "concurrency_full"
+                    } else {
+                        "module_reloading"
+                    }
+                );
+                assert!(wait.until_ms > SAME_SEND_WAIT_NOW);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_wait_classification_preserves_route_and_invocation_bytes() {
+    use serde_json::json;
+
+    let mut cases = serde_json::Map::new();
+    for (name, runner) in [
+        ("person_free", sign_in_runner(false)),
+        ("person_paid", sign_in_runner(true)),
+        ("fallback_completed", fallback_runner("completed")),
+        ("fallback_waiting", fallback_runner("waiting")),
+        ("fallback_never_ran", fallback_runner("never_ran")),
+    ] {
+        let (result, observed) = observe_wait_run(runner).await;
+        let kind = match result {
+            Ok(true) => "summarized",
+            Ok(false) => "empty",
+            Err(SummaryError::AccountWait(_)) => "account_wait",
+            Err(SummaryError::NeverRan(_)) => "never_ran",
+            Err(SummaryError::PaidThenWait { .. }) => "paid_then_wait",
+            Err(other) => panic!("unexpected final result for {name}: {other:?}"),
+        };
+        cases.insert(
+            name.to_owned(),
+            json!({
+                "result": kind,
+                "routing_reports": observed["routing_reports"],
+                "invocations": observed["invocations"],
+                "observation_counts": &observed["run_record"].as_array().unwrap()[2..],
+            }),
+        );
+    }
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(path) = std::env::var_os("MC_TERMINAL_WAIT_BASELINE_OUT") {
+        std::fs::write(path, &bytes).unwrap();
+        return;
+    }
+    let mut baseline: serde_json::Value =
+        serde_json::from_str(include_str!("../../testdata/terminal-wait-baseline.json")).unwrap();
+    for (name, old) in [
+        ("person_paid", "account_wait"),
+        ("fallback_waiting", "account_wait"),
+        ("fallback_never_ran", "never_ran"),
+    ] {
+        assert_eq!(baseline[name]["result"], old);
+        baseline[name]["result"] = "paid_then_wait".into();
+    }
     assert_eq!(
         bytes,
         format!("{}\n", serde_json::to_string_pretty(&baseline).unwrap())

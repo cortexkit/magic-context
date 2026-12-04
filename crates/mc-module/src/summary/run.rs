@@ -261,7 +261,10 @@ pub(crate) async fn run_tracked<C: RunnerClient + Router>(
     job: &Request,
     telemetry: Option<super::telemetry::Record>,
 ) -> Result<Option<Summarized>, SummaryError> {
-    let mut result = run_inner(client, db, job, telemetry.as_ref()).await;
+    let mut accounting = RunAccounting::default();
+    let mut result = run_inner(client, db, job, telemetry.as_ref(), &mut accounting)
+        .await
+        .map_err(|error| accounting.classify(error));
     if let Some(telemetry) = telemetry {
         match &mut result {
             Ok(Some(summary)) => {
@@ -275,11 +278,67 @@ pub(crate) async fn run_tracked<C: RunnerClient + Router>(
     result
 }
 
+#[derive(Default)]
+struct RunAccounting {
+    recorded_usage: Vec<StepUsage>,
+    // The ladder can prefer an earlier failure over a terminal refusal. Keep
+    // the refusal for the session without changing how the ladder chose it.
+    terminal_wait: Option<AccountWait>,
+}
+
+impl RunAccounting {
+    fn remember_wait(&mut self, wait: Option<&AccountWait>) {
+        self.terminal_wait = wait.cloned();
+    }
+
+    fn reported_model_usage(&self) -> bool {
+        // Routing also keeps records of unreported steps. An entry without
+        // any token counts does not prove that the send used the model.
+        self.recorded_usage.iter().any(|usage| {
+            [
+                usage.prompt_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+                usage.output_tokens,
+                usage.reasoning_tokens,
+            ]
+            .into_iter()
+            .any(|count| count.is_some())
+        })
+    }
+
+    fn classify(self, error: SummaryError) -> SummaryError {
+        if !self.reported_model_usage() {
+            return error;
+        }
+        let (error, stopped) = error.split_stop();
+        let result = match error {
+            SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait) => {
+                SummaryError::PaidThenWait {
+                    error: "the summarizer reached a wait after using the model".into(),
+                    wait,
+                }
+            }
+            SummaryError::Failed(error) => match self.terminal_wait {
+                Some(wait) => SummaryError::PaidThenWait { error, wait },
+                None => SummaryError::Failed(error),
+            },
+            error => error,
+        };
+        if stopped {
+            result.interrupted_by_stop()
+        } else {
+            result
+        }
+    }
+}
+
 async fn run_inner<C: RunnerClient + Router>(
     client: &C,
     db: Option<&ContextDb>,
     job: &Request,
     telemetry: Option<&super::telemetry::Record>,
+    accounting: &mut RunAccounting,
 ) -> Result<Option<Summarized>, SummaryError> {
     // The same deadline covers preparation, retries and route fallbacks.
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
@@ -371,6 +430,14 @@ async fn run_inner<C: RunnerClient + Router>(
                         }
                     }
                     // No route left after a failure: the failure is what to report.
+                    if accounting.terminal_wait.is_none() {
+                        let now = now_ms();
+                        accounting.terminal_wait =
+                            AccountWait::of_routing_not_ready(&error, SendKind::TurnOne, now)
+                                .or_else(|| {
+                                    AccountWait::of_routing(&error, SendKind::TurnOne, now)
+                                });
+                    }
                     return Err(exhausted_routes(
                         paid_failure.or(failure),
                         person_ending,
@@ -436,17 +503,16 @@ async fn run_inner<C: RunnerClient + Router>(
                 failure.routing_outcome(!usage.is_empty())
             });
         settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
-        // Route settlement and per-call telemetry describe the runner's wait.
-        // Retry accounting must still charge a send that reported model usage.
-        let outcome = match outcome {
-            Err(Failure::AccountWait(wait) | Failure::NeverRan(wait)) if !usage.is_empty() => {
-                Err(Failure::PaidThenWait {
-                    error: "the summarizer reached a wait after using the model".into(),
-                    wait,
-                })
-            }
-            outcome => outcome,
-        };
+        accounting
+            .recorded_usage
+            .extend(usage.into_iter().map(|(_, counts)| counts));
+        // An older sign-in refusal is not the reason a later send failed.
+        // Keep it only when the ladder didn't get a new send outcome.
+        if !matches!(&outcome, Ok(None))
+            && !matches!(&outcome, Err(Failure::Stopped(error)) if matches!(error.bookkeeping(), SummaryError::StoppedBeforeSend))
+        {
+            accounting.terminal_wait = None;
+        }
         let (wait, failed_on_route) = match outcome {
             Ok(None) if failure.is_none() && paid_failure.is_none() && person_ending.is_some() => {
                 break;
@@ -455,11 +521,13 @@ async fn run_inner<C: RunnerClient + Router>(
             // Sign-in on one provider does not prevent another route from
             // serving the summary. Walk the ordinary fallback ladder first.
             Err(Failure::AccountWait(wait)) if wait.person_ending.is_some() => {
+                accounting.remember_wait(Some(&wait));
                 tried.push(answer.route.route_key());
                 person_ending = Some(wait);
                 continue;
             }
             Err(Failure::PaidThenWait { error, wait }) if wait.person_ending.is_some() => {
+                accounting.remember_wait(Some(&wait));
                 tried.push(answer.route.route_key());
                 paid_failure = Some(error);
                 person_ending = Some(wait);
@@ -467,6 +535,7 @@ async fn run_inner<C: RunnerClient + Router>(
             }
             Err(Failure::AccountWait(wait)) => (wait, None),
             Err(Failure::NeverRan(wait)) => {
+                accounting.remember_wait(Some(&wait));
                 return Err(paid_failure.map_or(SummaryError::NeverRan(wait), |error| {
                     SummaryError::Failed(with_person_ending(error, person_ending.as_ref()))
                 }));
@@ -479,6 +548,11 @@ async fn run_inner<C: RunnerClient + Router>(
                 )))
             }
             Err(Failure::Stopped(error)) => {
+                if let SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait) =
+                    error.bookkeeping()
+                {
+                    accounting.remember_wait(Some(wait));
+                }
                 let error = match *error {
                     SummaryError::StoppedBeforeSend => {
                         return Err(stopped_before_summary_send(
@@ -533,6 +607,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 paid_failure = failed_on_route.or(paid_failure);
             }
             Err(wait) => {
+                accounting.remember_wait(Some(&wait));
                 let with_sign_in = |error| with_person_ending(error, person_ending.as_ref());
                 return Err(match failed_on_route {
                     Some(error) => SummaryError::PaidThenWait {
@@ -619,7 +694,7 @@ pub enum SummaryError {
     /// The stop ended this wait. The inner error carries deadline bookkeeping,
     /// not a failure read from the runner.
     SessionStopped(Box<SummaryError>),
-    /// A retry met a wait after a previous request already used the route.
+    /// The run reached a wait after a send used the model.
     PaidThenWait { error: String, wait: AccountWait },
     /// Any other failure, as text.
     Failed(String),
