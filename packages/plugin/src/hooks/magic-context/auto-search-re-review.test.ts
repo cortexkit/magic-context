@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,8 @@ import {
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage-meta-session";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import { Database } from "../../shared/sqlite";
+import { observeSqliteBusy, startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { createCtxSearchTools } from "../../tools/ctx-search/tools";
 import { clearAutoSearchTimeoutForSession } from "./auto-search-deadline";
@@ -138,12 +140,15 @@ for (const finding of [
     });
 }
 
-test("owner decisions retain master's exact JSON and older-reader replay", async () => {
+test("owner decisions retain master's exact JSON and older-reader replay", () => {
     const { db } = fixture();
     const decision = { messageId: "user", decision: "hint" as const, text: "served" };
-    expect((await persistAutoSearchDecision(db, "owner", decision, performance.now()))?.ok).toBe(
-        true,
-    );
+    const clock = spyOn(performance, "now").mockReturnValue(0);
+    try {
+        expect(persistAutoSearchDecision(db, "owner", decision, 0)?.ok).toBe(true);
+    } finally {
+        clock.mockRestore();
+    }
     expect(olderGetter()(db, "owner")).toEqual([decision]);
     expect(
         db
@@ -155,26 +160,41 @@ test("owner decisions retain master's exact JSON and older-reader replay", async
 });
 
 test("re-review control: exhausted publication budget returns no hint without waiting for a writer", async () => {
+    const probe = observeSqliteBusy(
+        (sql, method) =>
+            method === "run" &&
+            (sql.startsWith("INSERT OR IGNORE INTO session_meta") ||
+                sql.startsWith("UPDATE session_meta SET auto_search_hint_decisions")),
+    );
     const { db, path } = fixture();
-    const writer = new Database(path);
-    dbs.push(writer);
-    writer.exec("BEGIN IMMEDIATE");
+    db.exec("PRAGMA busy_timeout=5000");
+    probe.timeouts.length = 0;
+    const locker = await startGatedSqliteWriteLocker(path);
+    const clock = startSqliteRetryClock();
+    const decision = { messageId: "user", decision: "hint" as const, text: "fresh hint" };
     try {
-        const start = performance.now();
-        const result = await persistAutoSearchDecision(
-            db,
-            "spent",
-            {
-                messageId: "user",
-                decision: "hint",
-                text: "never published",
-            },
-            start - 3001,
-        );
-        expect(result).toBeNull();
-        expect(performance.now() - start).toBeLessThan(100);
+        await clock.advance(999);
+        expect(persistAutoSearchDecision(db, "before", decision, 0)).toEqual({
+            ok: false,
+            kind: "storage-busy",
+        });
+        expect(probe.timeouts).toEqual([5000]);
+        expect(probe.errors).toEqual([expect.objectContaining({ code: "SQLITE_BUSY" })]);
+        await clock.advance(1);
+        expect(persistAutoSearchDecision(db, "spent", decision, 0)).toBeNull();
+        expect(probe.timeouts).toEqual([5000]);
+        expect(getAutoSearchHintDecisions(db, "before")).toEqual([]);
+        expect(getAutoSearchHintDecisions(db, "spent")).toEqual([]);
+
+        locker.release();
+        expect(await locker.exited).toBe(0);
+        expect(persistAutoSearchDecision(db, "fresh", decision, 1000)?.ok).toBe(true);
+        expect(getAutoSearchHintDecisions(db, "fresh")).toEqual([decision]);
     } finally {
-        writer.exec("ROLLBACK");
+        clock.restore();
+        locker.release();
+        await locker.exited;
+        probe.restore();
     }
 });
 
