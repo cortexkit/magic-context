@@ -499,6 +499,15 @@ db.close();
                 a.release();
                 await a.expectPhase("saved", round);
                 checkClean(`A${round}`);
+                if (round === publicationsPerActor - 1) {
+                    // After its last save, A closes its database and exits. On exit Bun
+                    // checkpoints the write-ahead log (TRUNCATE mode), which holds SQLite's
+                    // writer lock while it runs. These children have no busy timeout, so a
+                    // save by B during that checkpoint fails at once with SQLITE_BUSY. Waiting
+                    // for A's exit keeps B's last save strictly after A's shutdown, as
+                    // every earlier B save is strictly after A's save.
+                    expect(await a.child.exited, await a.stderr).toBe(0);
+                }
                 b.release();
                 await b.expectPhase("saved", round);
                 checkClean(`B${round}`);
