@@ -4,10 +4,16 @@ export const MODEL_CATALOGS_CACHE_KEY = "magic-context.model-catalogs";
 
 export function createCatalogGeneration() {
   let latest = 0;
+  let latestLegacy = 0;
   return () => {
     const generation = ++latest;
-    return (commit: () => void) => {
-      if (generation === latest) commit();
+    return (commit: () => void, hasLegacyModels = false) => {
+      if (hasLegacyModels && generation >= latestLegacy) {
+        latestLegacy = generation;
+        commit();
+      } else if (!hasLegacyModels && generation === latest) {
+        commit();
+      }
     };
   };
 }

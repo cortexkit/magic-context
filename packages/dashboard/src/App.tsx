@@ -61,6 +61,8 @@ export default function App() {
       const fresh = await getModelCatalogs();
       ifCurrent(() => {
         setModelCatalogs((previous) => retainLoadedCatalogs(previous, fresh, localStorage));
+      }, fresh.opencode.length > 0);
+      ifCurrent(() => {
         setCatalogError(
           fresh.opencodeError ?? (fresh.opencode.length ? null : "OpenCode returned no models"),
         );
@@ -88,7 +90,7 @@ export default function App() {
     }
   };
   onCleanup(() => {
-    startCatalogGeneration();
+    startCatalogGeneration()(() => {}, true);
     if (catalogRetry) clearTimeout(catalogRetry);
   });
 

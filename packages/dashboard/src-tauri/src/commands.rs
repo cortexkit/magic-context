@@ -1197,27 +1197,158 @@ fn is_opencode_v2(version: &str) -> bool {
 }
 
 async fn read_opencode_v2_catalog(
+    command: tokio::process::Command,
+    limit: usize,
+    deadline: Instant,
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Option<OpencodeCatalog> {
+    let stdout = run_enrichment_command(command, limit, deadline, cancel).await?;
+    parse_opencode_v2_catalog(std::str::from_utf8(&stdout).ok()?)
+}
+
+async fn run_enrichment_command(
     mut command: tokio::process::Command,
     limit: usize,
-) -> Option<OpencodeCatalog> {
+    deadline: Instant,
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Option<Vec<u8>> {
+    if Instant::now() >= deadline
+        || !matches!(
+            cancel.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let mut stdout = Vec::new();
-    child
-        .stdout
-        .take()?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut stdout)
-        .await
-        .ok()?;
-    if stdout.len() > limit || !child.wait().await.ok()?.success() {
-        return None;
+    let pid = child.id()?;
+    let mut pipe = child.stdout.take()?.take(limit as u64 + 1);
+    let output = tokio::select! {
+        biased;
+        _ = cancel => None,
+        output = tokio::time::timeout_at(deadline, async {
+            let mut stdout = Vec::new();
+            pipe.read_to_end(&mut stdout).await.ok()?;
+            if stdout.len() > limit {
+                return None;
+            }
+            let status = child.wait().await.ok()?;
+            Some(status.success().then_some(stdout))
+        }) => output.ok().flatten(),
+    };
+    if output.is_none() {
+        terminate_enrichment_tree(&mut child, pid).await;
     }
-    parse_opencode_v2_catalog(std::str::from_utf8(&stdout).ok()?)
+    output.flatten()
+}
+
+const ENRICHMENT_CLEANUP_LIMIT: Duration = Duration::from_secs(2);
+const ENRICHMENT_CLEANUP_WARNING: &str =
+    "OpenCode enrichment process tree did not stop before the cleanup limit";
+
+async fn finish_enrichment_cleanup(
+    cleanup: impl std::future::Future<Output = std::io::Result<()>>,
+    warn: impl FnOnce(&str),
+) {
+    if !matches!(
+        tokio::time::timeout(ENRICHMENT_CLEANUP_LIMIT, cleanup).await,
+        Ok(Ok(()))
+    ) {
+        warn(ENRICHMENT_CLEANUP_WARNING);
+    }
+}
+
+async fn terminate_enrichment_tree(child: &mut tokio::process::Child, pid: u32) {
+    finish_enrichment_cleanup(
+        async {
+            #[cfg(unix)]
+            let result = {
+                // The child started a new process group with its PID as the group ID.
+                let rc = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                let error = std::io::Error::last_os_error();
+                if rc == 0 || error.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            };
+            #[cfg(windows)]
+            let result = async {
+                let root = std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .filter(|root| root.is_absolute())
+                    .ok_or_else(|| std::io::Error::other("SystemRoot is not absolute"))?;
+                let status = taskkill_command(&root, pid).status().await?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("taskkill failed"))
+                }
+            }
+            .await;
+            if result.is_err() {
+                let _ = child.start_kill();
+            }
+            child.wait().await?;
+            result?;
+            #[cfg(unix)]
+            while enrichment_group_has_live_members(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        },
+        |warning| eprintln!("{warning}"),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn enrichment_group_has_live_members(pid: u32) -> bool {
+    // Signal zero checks whether the group exists without changing process state.
+    if unsafe { libc::killpg(pid as libc::pid_t, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(processes) = std::fs::read_dir("/proc") {
+        // A container's PID 1 may not reap zombies. Zombies cannot interfere with a probe.
+        return processes.filter_map(Result::ok).any(|entry| {
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                return false;
+            };
+            let Some((_, fields)) = stat.rsplit_once(") ") else {
+                return false;
+            };
+            let mut fields = fields.split_whitespace();
+            let state = fields.next();
+            let group = fields.nth(1).and_then(|field| field.parse::<u32>().ok());
+            group == Some(pid) && !matches!(state, Some("Z" | "X"))
+        });
+    }
+    true
+}
+
+#[cfg(any(windows, test))]
+fn taskkill_command(system_root: &Path, pid: u32) -> tokio::process::Command {
+    let mut command =
+        tokio::process::Command::new(system_root.join("System32").join("taskkill.exe"));
+    command
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .no_window()
+        .kill_on_drop(true);
+    command
 }
 
 fn opencode_v2_catalog_command(bin: &str, cwd: &Path) -> Option<tokio::process::Command> {
@@ -1229,39 +1360,52 @@ fn opencode_v2_catalog_command(bin: &str, cwd: &Path) -> Option<tokio::process::
     ))
 }
 
-async fn probe_opencode_v2_catalog(bin: &str, cwd: &Path) -> Option<OpencodeCatalog> {
-    let version = run_bounded_command(
-        opencode_probe_command(bin, &["--version"], cwd),
-        PROBE_TIMEOUT,
-    )
-    .await?;
+async fn enrich_with_probes<V, A>(
+    deadline: Instant,
+    version: impl FnOnce(Instant) -> V,
+    api: impl FnOnce(Instant) -> A,
+) -> Option<OpencodeCatalog>
+where
+    V: std::future::Future<Output = Option<Vec<u8>>>,
+    A: std::future::Future<Output = Option<OpencodeCatalog>>,
+{
+    let version = version(deadline.min(Instant::now() + PROBE_TIMEOUT)).await?;
     if !is_opencode_v2(&String::from_utf8_lossy(&version)) {
         return None;
     }
-    read_opencode_v2_catalog(
-        opencode_v2_catalog_command(bin, cwd)?,
-        OPENCODE_API_STDOUT_LIMIT,
-    )
-    .await
+    api(deadline).await
 }
 
-#[cfg(unix)]
-async fn probe_login_shell_opencode_v2_catalog(shell: &str, cwd: &Path) -> Option<OpencodeCatalog> {
-    let version = run_bounded_command(
-        login_shell_command(shell, "exec opencode --version", Some(cwd)),
-        PROBE_TIMEOUT,
+async fn probe_opencode_v2_catalog(
+    bin: &str,
+    cwd: &Path,
+    deadline: Instant,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Option<OpencodeCatalog> {
+    // Both stages share the same cancellation signal and absolute deadline.
+    let cancel = &tokio::sync::Mutex::new(&mut cancel);
+    enrich_with_probes(
+        deadline,
+        |deadline| async move {
+            run_enrichment_command(
+                opencode_probe_command(bin, &["--version"], cwd),
+                OPENCODE_API_STDOUT_LIMIT,
+                deadline,
+                &mut *cancel.lock().await,
+            )
+            .await
+        },
+        |deadline| async move {
+            read_opencode_v2_catalog(
+                opencode_v2_catalog_command(bin, cwd)?,
+                OPENCODE_API_STDOUT_LIMIT,
+                deadline,
+                &mut *cancel.lock().await,
+            )
+            .await
+        },
     )
-    .await?;
-    if !is_opencode_v2(&String::from_utf8_lossy(&version)) {
-        return None;
-    }
-    let mut command = login_shell_command(
-        shell,
-        r#"exec opencode api model.list --param "directory=$MC_OPENCODE_PROBE_DIR""#,
-        Some(cwd),
-    );
-    command.env("MC_OPENCODE_PROBE_DIR", cwd.to_str()?);
-    read_opencode_v2_catalog(command, OPENCODE_API_STDOUT_LIMIT).await
+    .await
 }
 
 async fn probe_opencode_catalog(
@@ -1322,21 +1466,16 @@ fn merge_opencode_catalog(mut legacy: OpencodeCatalog, api: &OpencodeCatalog) ->
 enum OpencodeProbe {
     Direct(String),
     #[cfg(unix)]
-    LoginShell(String),
+    LoginShell,
 }
 
 impl OpencodeProbe {
-    async fn enrich(&self, cwd: &Path, deadline: Instant) -> Option<OpencodeCatalog> {
-        tokio::time::timeout_at(deadline, async {
-            match self {
-                Self::Direct(bin) => probe_opencode_v2_catalog(bin, cwd).await,
-                #[cfg(unix)]
-                Self::LoginShell(shell) => probe_login_shell_opencode_v2_catalog(shell, cwd).await,
-            }
-        })
-        .await
-        .ok()
-        .flatten()
+    fn enrichment_binary(self) -> Option<String> {
+        match self {
+            Self::Direct(bin) => Some(bin),
+            #[cfg(unix)]
+            Self::LoginShell => None,
+        }
     }
 }
 
@@ -1348,11 +1487,16 @@ struct EnrichmentResults {
     requests: BTreeMap<u64, EnrichmentReceiver>,
 }
 
-struct RunningEnrichment(tokio::task::JoinHandle<()>);
+struct RunningEnrichment {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
 
 impl Drop for RunningEnrichment {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
     }
 }
 
@@ -1370,31 +1514,60 @@ impl OpencodeEnrichment {
         legacy: impl std::future::Future<Output = Result<(OpencodeCatalog, OpencodeProbe), String>>,
         budget: Duration,
     ) -> Result<(OpencodeCatalog, Option<String>), String> {
+        self.discover_with(
+            cwd,
+            legacy,
+            budget,
+            |bin, cwd, deadline, cancel| async move {
+                probe_opencode_v2_catalog(&bin, &cwd, deadline, cancel).await
+            },
+        )
+        .await
+    }
+
+    async fn discover_with<F>(
+        &self,
+        cwd: PathBuf,
+        legacy: impl std::future::Future<Output = Result<(OpencodeCatalog, OpencodeProbe), String>>,
+        budget: Duration,
+        enrich: impl FnOnce(String, PathBuf, Instant, tokio::sync::oneshot::Receiver<()>) -> F,
+    ) -> Result<(OpencodeCatalog, Option<String>), String>
+    where
+        F: std::future::Future<Output = Option<OpencodeCatalog>> + Send + 'static,
+    {
         // Legacy scans can run together. Cancel enrichment before a new scan so the CLI can list models alone.
         let scan = {
             let mut running = self.running.lock().await;
-            if let Some(mut task) = running.take() {
-                task.0.abort();
-                let _ = (&mut task.0).await;
+            if let Some(probe) = running.as_mut() {
+                if let Some(cancel) = probe.cancel.take() {
+                    let _ = cancel.send(());
+                }
+                let _ = (&mut probe.task).await;
+                *running = None;
             }
             self.scans.read().await
         };
         let (catalog, probe) = legacy.await?;
         let mut running = self.running.lock().await;
         drop(scan);
-        let request = self.scans.clone().try_write_owned().ok().map(|slot| {
-            let (id, sender) = self.reserve(Duration::from_secs(60));
-            let deadline = Instant::now() + budget;
-            let legacy = catalog.clone();
-            *running = Some(RunningEnrichment(tokio::spawn(async move {
-                let _slot = slot;
-                let merged = probe
-                    .enrich(&cwd, deadline)
-                    .await
-                    .map(|api| merge_opencode_catalog(legacy, &api));
-                let _ = sender.send(merged);
-            })));
-            id.to_string()
+        let request = probe.enrichment_binary().and_then(|bin| {
+            self.scans.clone().try_write_owned().ok().map(|slot| {
+                let (id, sender) = self.reserve(Duration::from_secs(60));
+                let deadline = Instant::now() + budget;
+                let legacy = catalog.clone();
+                let (cancel, cancelled) = tokio::sync::oneshot::channel();
+                let enrich = enrich(bin, cwd, deadline, cancelled);
+                let task = tokio::spawn(async move {
+                    let _slot = slot;
+                    let merged = enrich.await.map(|api| merge_opencode_catalog(legacy, &api));
+                    let _ = sender.send(merged);
+                });
+                *running = Some(RunningEnrichment {
+                    cancel: Some(cancel),
+                    task,
+                });
+                id.to_string()
+            })
         });
         Ok((catalog, request))
     }
@@ -1493,7 +1666,7 @@ async fn discover_opencode_models_in(
                         models,
                         ..Default::default()
                     },
-                    OpencodeProbe::LoginShell(shell),
+                    OpencodeProbe::LoginShell,
                 ));
             }
         }
@@ -2749,30 +2922,23 @@ esac
         }
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn opencode_catalog_stalled_api_does_not_hold_up_legacy_probe() {
-        let budget = std::time::Duration::from_secs(2);
-        let (catalog, calls) = tokio::time::timeout(
-            budget * 2,
-            discover_with_catalog_stub(
-                "opencode v2.0.12",
-                "until [ -f legacy-ready ]; do sleep 0.01; done\nprintf '%s\\n' api-saw-legacy >> calls\nexec sleep 60",
-                "touch legacy-ready; exit 1",
-                budget,
-            ),
+        let start = super::Instant::now();
+        let deadline = start + super::OPENCODE_ENRICHMENT_BUDGET;
+        let result = super::enrich_with_probes(
+            deadline,
+            |_| async { Some(b"2.0.12".to_vec()) },
+            |deadline| async move {
+                tokio::time::timeout_at(deadline, std::future::pending())
+                    .await
+                    .ok()
+            },
         )
-        .await
-        .expect("the stalled API must stop at the enrichment deadline");
-        assert_eq!(
-            catalog.models,
-            ["anthropic/claude-opus-5-5", "custom/legacy-only"]
-        );
-        assert!(catalog.variants.is_empty());
-        assert!(
-            calls.lines().any(|call| call == "api-saw-legacy"),
-            "{calls:?}"
-        );
+        .await;
+        assert!(result.is_none());
+        assert!((deadline..=deadline + std::time::Duration::from_millis(1))
+            .contains(&super::Instant::now()));
     }
 
     #[test]
@@ -2799,7 +2965,7 @@ esac
         assert_eq!(catalog.variants["p/legacy"], ["low"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn opencode_catalog_failed_legacy_candidate_does_not_wait_for_api() {
         let store = super::OpencodeEnrichment::default();
         let result = tokio::time::timeout(
@@ -2848,111 +3014,296 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn opencode_catalog_legacy_response_does_not_wait_for_enrichment() {
+    async fn review_catalog_cancelled_enrichment_descendant_can_shrink_next_legacy_list() {
+        use std::{io::Write, os::unix::ffi::OsStrExt};
         let cwd = tempfile::tempdir().unwrap();
+        let fifo = cwd.path().join("release");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        struct Release(std::fs::File);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = self.0.write_all(b"stop\n");
+            }
+        }
+        let _release = Release(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .unwrap(),
+        );
         let shim = crate::test_bin::write_test_executable(
             "opencode",
             r#"#!/bin/sh
 case "$1" in
   --version) printf '2.0.12\n' ;;
-  api) printf '%s\n' "$$" > api-pid; exec sleep 60 ;;
-  models) touch legacy-done; printf '%s\n' p/a p/b ;;
-  *) exit 2 ;;
+  api) "$0" worker & wait ;;
+  worker) echo "$$" > worker-active; read -r stop < release; rm worker-active ;;
+  models)
+    printf 'p/a\n'
+    if [ ! -s worker-active ] || ! ps -o state= -p "$(cat worker-active)" | grep -q '^[^Z]'; then
+      printf 'p/b\n'
+    fi ;;
 esac
 "#,
             "",
         );
+        let bin = shim.to_str().unwrap();
         let store = super::OpencodeEnrichment::default();
-        let (result, id) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            store.discover(
+        let legacy = || async {
+            Ok((
+                super::probe_legacy_opencode_catalog(bin, cwd.path()).await?,
+                super::OpencodeProbe::Direct(bin.into()),
+            ))
+        };
+        let (master_before, _) = legacy().await.unwrap();
+        let (first, first_id) = store
+            .discover(
+                cwd.path().to_owned(),
+                legacy(),
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.models, master_before.models);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(cwd.path().join("worker-active")) {
+                    if text.trim().parse::<libc::pid_t>().is_ok() {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let second = store
+            .discover(
                 cwd.path().to_owned(),
                 async {
-                    let catalog =
-                        super::probe_legacy_opencode_catalog(shim.to_str().unwrap(), cwd.path())
-                            .await?;
+                    let (catalog, _) = legacy().await?;
                     Ok((
                         catalog,
-                        super::OpencodeProbe::Direct(shim.to_str().unwrap().into()),
+                        super::OpencodeProbe::Direct(
+                            cwd.path().join("missing").to_string_lossy().into(),
+                        ),
                     ))
                 },
                 super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await;
+        assert!(store.take(&first_id.unwrap()).await.is_none());
+        assert_eq!(
+            second.unwrap().0.models,
+            ["p/a", "p/b"],
+            "a descendant survived into the legacy scan"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_catalog_login_shell_can_mix_alias_ids_and_path_variants() {
+        let cwd = tempfile::tempdir().unwrap();
+        let exe = crate::test_bin::write_test_executable(
+            "opencode",
+            r#"#!/bin/sh
+case "$1" in
+  --version) printf '2.0.12\n' ;;
+  api) printf '%s\n' '[{"providerID":"p","id":"a","variants":[{"id":"path-only-level"}]}]' ;;
+esac
+"#,
+            "",
+        );
+        std::os::unix::fs::symlink(exe, cwd.path().join("opencode")).unwrap();
+        let alias = crate::test_bin::write_test_executable(
+            "alias-opencode",
+            "#!/bin/sh\n[ \"$1\" = models ] || exit 2\nprintf '%s\\n' p/a p/alias-only\n",
+            "",
+        );
+        std::os::unix::fs::symlink(alias, cwd.path().join("alias-opencode")).unwrap();
+        let shell = crate::test_bin::write_test_executable(
+            "login-shell",
+            r#"#!/bin/sh
+PATH=.; export PATH
+alias opencode=./alias-opencode
+eval "$3"
+"#,
+            "",
+        );
+        let store = super::OpencodeEnrichment::default();
+        let (first, id) = store
+            .discover(
+                cwd.path().to_owned(),
+                async {
+                    let text = super::run_bounded_command(
+                        super::login_shell_command(
+                            shell.to_str().unwrap(),
+                            super::LEGACY_LOGIN_SHELL_MODEL_COMMAND,
+                            Some(cwd.path()),
+                        ),
+                        super::PROBE_TIMEOUT,
+                    )
+                    .await
+                    .unwrap();
+                    Ok((
+                        super::parse_opencode_catalog(&String::from_utf8_lossy(&text)),
+                        super::OpencodeProbe::LoginShell,
+                    ))
+                },
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.models, ["p/a", "p/alias-only"]);
+        assert!(first.variants.is_empty());
+        assert!(
+            id.is_none(),
+            "the alias catalog must not get a PATH enrichment request"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_legacy_response_does_not_wait_for_enrichment() {
+        let store = super::OpencodeEnrichment::default();
+        let started = super::Instant::now();
+        let (result, id) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.discover_with(
+                PathBuf::new(),
+                async {
+                    Ok((
+                        super::parse_opencode_catalog("p/a\np/b\n"),
+                        super::OpencodeProbe::Direct("/nonexistent/opencode-test".into()),
+                    ))
+                },
+                super::OPENCODE_ENRICHMENT_BUDGET,
+                |_, _, _, cancelled| async {
+                    let _ = cancelled.await;
+                    None
+                },
             ),
         )
         .await
         .expect("legacy list must not wait for the stalled API")
         .unwrap();
         assert_eq!(result.models, ["p/a", "p/b"]);
-        let id = id.unwrap();
-        let pid = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if let Ok(pid) = std::fs::read_to_string(cwd.path().join("api-pid")) {
-                    if let Ok(pid) = pid.trim().parse::<u32>() {
-                        break pid;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let _ = store
-            .discover(
-                cwd.path().to_owned(),
-                std::future::ready(Err("no models".into())),
-                super::OPENCODE_ENRICHMENT_BUDGET,
-            )
-            .await;
-        assert!(store.take(&id).await.is_none());
-        #[cfg(target_os = "linux")]
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while Path::new(&format!("/proc/{pid}")).exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the aborted API child was not reaped");
-        #[cfg(not(target_os = "linux"))]
-        let _ = pid;
+        assert!(id.is_some());
+        assert_eq!(super::Instant::now(), started);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn opencode_catalog_drops_unclaimed_enrichment() {
         let store = super::OpencodeEnrichment::default();
-        let (id, sender) = store.reserve(std::time::Duration::ZERO);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while !sender.is_closed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let ttl = std::time::Duration::from_secs(1);
+        let (id, mut sender) = store.reserve(ttl);
+        tokio::time::timeout(ttl * 2, sender.closed())
+            .await
+            .unwrap();
         assert!(store.take(&id.to_string()).await.is_none());
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_next_scan_waits_for_cleanup_or_its_bound() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for stalled in [false, true] {
+            let store = super::OpencodeEnrichment::default();
+            let warning = std::sync::Arc::new(AtomicBool::new(false));
+            let reported = warning.clone();
+            let cleaned = std::sync::Arc::new(AtomicBool::new(false));
+            let finished = cleaned.clone();
+            let start = super::Instant::now();
+            store
+                .discover_with(
+                    PathBuf::new(),
+                    async {
+                        Ok((
+                            super::parse_opencode_catalog("p/a\np/b\n"),
+                            super::OpencodeProbe::Direct("unused".into()),
+                        ))
+                    },
+                    super::OPENCODE_ENRICHMENT_BUDGET,
+                    move |_, _, _, cancelled| async move {
+                        let _ = cancelled.await;
+                        super::finish_enrichment_cleanup(
+                            async {
+                                if stalled {
+                                    std::future::pending::<()>().await;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                finished.store(true, Ordering::SeqCst);
+                                Ok(())
+                            },
+                            |message| {
+                                assert_eq!(message, super::ENRICHMENT_CLEANUP_WARNING);
+                                reported.store(true, Ordering::SeqCst);
+                            },
+                        )
+                        .await;
+                        None
+                    },
+                )
+                .await
+                .unwrap();
+            let (catalog, _) = store
+                .discover(
+                    PathBuf::new(),
+                    async {
+                        assert_eq!(warning.load(Ordering::SeqCst), stalled);
+                        assert_eq!(cleaned.load(Ordering::SeqCst), !stalled);
+                        let delay = if stalled {
+                            super::ENRICHMENT_CLEANUP_LIMIT
+                        } else {
+                            std::time::Duration::from_secs(1)
+                        };
+                        assert!(super::Instant::now() >= start + delay);
+                        Ok((
+                            super::parse_opencode_catalog("p/a\np/b\n"),
+                            super::OpencodeProbe::Direct("/nonexistent/opencode-test".into()),
+                        ))
+                    },
+                    super::OPENCODE_ENRICHMENT_BUDGET,
+                )
+                .await
+                .unwrap();
+            assert_eq!(catalog.models, ["p/a", "p/b"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn opencode_catalog_version_and_api_share_one_deadline() {
-        let cwd = tempfile::tempdir().unwrap();
-        let shim = crate::test_bin::write_test_executable(
-            "opencode",
-            r#"#!/bin/sh
-case "$1" in
-  --version) sleep 1; printf '2.0.12\n' ;;
-  api) touch api-started; sleep 1; printf '%s\n' '[{"providerID":"p","id":"a"}]' ;;
-esac
-"#,
-            "",
-        );
-        let probe = super::OpencodeProbe::Direct(shim.to_str().unwrap().into());
-        let deadline = super::Instant::now() + std::time::Duration::from_millis(1600);
-        assert!(probe.enrich(cwd.path(), deadline).await.is_none());
-        assert!(cwd.path().join("api-started").exists());
+        let second = std::time::Duration::from_secs(1);
+        let start = super::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(1600);
+        let api_started = &std::cell::Cell::new(false);
+        let result = super::enrich_with_probes(
+            deadline,
+            |_| async {
+                tokio::time::sleep(second).await;
+                Some(b"2.0.12".to_vec())
+            },
+            |api_deadline| async move {
+                api_started.set(true);
+                tokio::time::timeout_at(api_deadline, async {
+                    tokio::time::sleep(second).await;
+                    super::parse_opencode_v2_catalog(r#"[{"providerID":"p","id":"a"}]"#)
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(api_started.get());
+        assert!((deadline..=deadline + std::time::Duration::from_millis(1))
+            .contains(&super::Instant::now()));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn opencode_catalog_login_shell_replaces_itself_and_preserves_directory() {
+    async fn opencode_catalog_direct_enrichment_preserves_directory() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("project & (team)'s $notes");
         std::fs::create_dir(&cwd).unwrap();
@@ -2960,7 +3311,6 @@ esac
         let bin = crate::test_bin::write_test_executable(
             "opencode",
             r#"#!/bin/sh
-[ "$$" = "$MC_LOGIN_PID" ] || exit 3
 if [ "$1" = '--version' ]; then printf 'opencode v2.0.12\n'; exit; fi
 [ "$#" -eq 4 ] && [ "$1" = 'api' ] && [ "$2" = 'model.list' ] && [ "$3" = '--param' ] || exit 2
 printf '%s' "$4" > received-argument
@@ -2968,27 +3318,25 @@ printf '%s\n' '[{"providerID":"p","id":"m"}]'
 "#,
             "",
         );
-        std::os::unix::fs::symlink(bin, cwd.join("opencode")).unwrap();
-        let shell = crate::test_bin::write_test_executable(
-            "login-shell",
-            r#"#!/bin/sh
-[ "$#" -eq 3 ] && [ "$1" = '-l' ] && [ "$2" = '-c' ] || exit 2
-MC_LOGIN_PID=$$ PATH=.:$PATH exec /bin/sh -c "$3; exit \$?"
-"#,
-            "",
-        );
-        let catalog = tokio::time::timeout(
-            super::OPENCODE_ENRICHMENT_BUDGET,
-            super::probe_login_shell_opencode_v2_catalog(shell.to_str().unwrap(), &cwd),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let catalog = probe_uninterrupted(bin.to_str().unwrap(), &cwd)
+            .await
+            .unwrap();
         assert_eq!(catalog.models, ["p/m"]);
         assert_eq!(
             std::fs::read_to_string(cwd.join("received-argument")).unwrap(),
             format!("directory={}", cwd.display())
         );
+    }
+
+    async fn probe_uninterrupted(bin: &str, cwd: &Path) -> Option<super::OpencodeCatalog> {
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        super::probe_opencode_v2_catalog(
+            bin,
+            cwd,
+            super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
+            cancelled,
+        )
+        .await
     }
 
     #[test]
@@ -3006,6 +3354,20 @@ MC_LOGIN_PID=$$ PATH=.:$PATH exec /bin/sh -c "$3; exit \$?"
                 "--param",
                 r"directory=C:\Projects\team & (dev)'s notes"
             ]
+        );
+    }
+
+    #[test]
+    fn opencode_catalog_windows_cleanup_uses_absolute_taskkill_and_tree_arguments() {
+        let root = Path::new(r"C:\Windows");
+        let command = super::taskkill_command(root, 12345);
+        assert_eq!(
+            command.as_std().get_program(),
+            root.join("System32").join("taskkill.exe")
+        );
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            ["/T", "/F", "/PID", "12345"]
         );
     }
 
@@ -3046,14 +3408,14 @@ echo [{"providerID":"p","id":"m","variants":[{"id":"high"}]}]
                     std::fs::read_to_string(received).unwrap().trim_end(),
                     format!("MC_RECEIVED=directory={}", cwd.display())
                 );
-                let api = super::probe_opencode_v2_catalog(shim, &cwd).await.unwrap();
+                let api = probe_uninterrupted(shim, &cwd).await.unwrap();
                 let merged = super::merge_opencode_catalog(catalog, &api);
                 assert_eq!(merged.variants["p/m"], ["high"]);
             }
             Err(error) => {
                 assert!(is_windows_cmd_argument_refusal(&error), "{error:?}");
                 assert!(!received.exists());
-                assert!(super::probe_opencode_v2_catalog(shim, &cwd).await.is_none());
+                assert!(probe_uninterrupted(shim, &cwd).await.is_none());
                 assert!(catalog.variants.is_empty());
             }
         }
@@ -3090,10 +3452,16 @@ echo [{"providerID":"p","id":"m","variants":[{"id":"high"}]}]
             command
                 .args(["-c", "printf '%s' \"$1\"", "sh", reply])
                 .kill_on_drop(true);
+            let (_cancel, mut cancelled) = tokio::sync::oneshot::channel();
             assert_eq!(
-                super::read_opencode_v2_catalog(command, limit)
-                    .await
-                    .is_some(),
+                super::read_opencode_v2_catalog(
+                    command,
+                    limit,
+                    super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
+                    &mut cancelled
+                )
+                .await
+                .is_some(),
                 succeeds
             );
         }
