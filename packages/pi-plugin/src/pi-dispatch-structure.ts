@@ -1253,8 +1253,10 @@ function buildPiPreparedStructure(
 		...(responsesPhaseUnreadable ? { responsesPhaseUnreadable: true } : {}),
 		// OMP 17.1.7 openai-shared.ts:1691-1719 chooses replay per request.
 		// 18.12.x :2267-2271 additionally replays cold-safe turns (:2098-2107).
-		// Each alternative is a complete fallback or cold message list for the
-		// whole request; individual rows cannot choose different alternatives.
+		// For text blocks without signatures, compare complete request plans for
+		// native replay, rebuilding, or replaying only cold-safe turns. Calls and
+		// their results are ordered across rows, so unsigned rows cannot mix plans.
+		// Signed text choices are exact alternatives on individual items.
 		...(responsesMessages && (unsignedAlternatives || replays)
 			? {
 					responsesAlternatives: [
