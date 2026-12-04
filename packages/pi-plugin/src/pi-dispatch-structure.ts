@@ -76,7 +76,12 @@ interface MessageStructure {
 	idlessResults?: boolean[];
 	/** JSON [text, phase] pairs for every assistant text block, retained in wire order. */
 	responseTexts?: string[];
-	/** Exact alternate [text, phase] pairs at signed item slots, independent of call replay. */
+	/**
+	 * For a text block that carries a provider signature: the other exact
+	 * [text, phase] pairs the host may send in its place, keyed by the block's
+	 * position in `responseTexts`. They are chosen per item, whichever plan
+	 * orders the tool calls of the request.
+	 */
 	responseTextAlternatives?: Map<number, readonly string[]>;
 	images?: readonly PiInputImage[];
 	/**
@@ -1252,11 +1257,13 @@ function buildPiPreparedStructure(
 		...(responsesMessages ? { responsesMessages } : {}),
 		...(responsesPhaseUnreadable ? { responsesPhaseUnreadable: true } : {}),
 		// OMP 17.1.7 openai-shared.ts:1691-1719 chooses replay per request.
-		// 18.12.x :2267-2271 additionally replays cold-safe turns (:2098-2107).
+		// 18.12.x :2267-2271 additionally replays, without a provider session,
+		// the turns whose stored items need none (:2098-2107).
 		// For text blocks without signatures, compare complete request plans for
-		// native replay, rebuilding, or replaying only cold-safe turns. Calls and
+		// native replay, rebuilding, or replaying only those turns. Calls and
 		// their results are ordered across rows, so unsigned rows cannot mix plans.
-		// Signed text choices are exact alternatives on individual items.
+		// A text block that carries a provider signature is different: each such
+		// item may arrive in its stored or its rebuilt form on its own.
 		...(responsesMessages && (unsignedAlternatives || replays)
 			? {
 					responsesAlternatives: [

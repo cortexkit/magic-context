@@ -336,7 +336,10 @@ export function piResponsesAssistantTexts(
 			signature !== undefined &&
 			(signature.phase == null || isPiResponsesTextPhase(signature.phase))
 		) {
-			// With cold provider state the host can rebuild even a signed item.
+			// The host replays a stored item only while it still holds the provider
+			// session that produced it. After a model switch or in a freshly loaded
+			// session it has none, and it rebuilds the message from the visible
+			// block instead, even when the block carries a provider signature.
 			// That form carries the exact prepared block, edits and label included,
 			// so it cannot reintroduce an earlier version of the text.
 			const rebuilt = texts[blockIndex];

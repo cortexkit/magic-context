@@ -60,8 +60,10 @@ test("OMP Responses sends signed history after switching models and after a fres
 		host = await PiTestHarness.create({
 			host: "omp",
 			ompMockApi: "openai-responses",
-			// Use a connection-bound model here so a new provider session really
-			// rebuilds the old turn rather than replaying it while cold.
+			// Use a model whose stored reply items are tied to the provider session
+			// that produced them, so that after a new provider session the host has
+			// to rebuild the old turn from its visible blocks and cannot replay the
+			// stored items.
 			ompMockModels: [
 				{
 					id: A,
