@@ -396,21 +396,23 @@ test("I6 v2 adapter served contributions equal the v1 fixture transform golden",
 });
 
 test("I9b update event subscription terminates on teardown without a dangling iterator", async () => {
-	let entered = false;
-	let closed = false;
-	let finish = () => {};
+	const subscribed = Promise.withResolvers<AbortSignal>();
+	const finish = Promise.withResolvers<void>();
+	const closing = Promise.withResolvers<void>();
+	const close = Promise.withResolvers<void>();
+	const events: string[] = [];
 	const context = {
 		event: {
 			async *subscribe({ signal }: { signal: AbortSignal }) {
-				entered = true;
+				subscribed.resolve(signal);
 				try {
-					await new Promise<void>((resolve) => {
-						finish = resolve;
-						signal.addEventListener("abort", () => resolve(), { once: true });
-					});
+					signal.addEventListener("abort", () => finish.resolve(), { once: true });
+					await finish.promise;
 					if (!signal.aborted) yield {};
 				} finally {
-					closed = true;
+					closing.resolve();
+					await close.promise;
+					events.push("iterator closed");
 				}
 			},
 		},
@@ -418,15 +420,17 @@ test("I9b update event subscription terminates on teardown without a dangling it
 	};
 	const checks = startUpdateChecks(context, async () => null);
 	try {
-		expect(entered).toBe(true);
-		const disposed = await Promise.race([
-			checks.dispose().then(() => true),
-			new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 100)),
-		]);
-		expect(disposed).toBe(true);
-		expect(closed).toBe(true);
+		const signal = await subscribed.promise;
+		const disposed = checks.dispose().then(() => events.push("dispose resolved"));
+		expect(signal.aborted).toBe(true);
+		// A subscriber can still be closing after it receives the abort signal.
+		await closing.promise;
+		close.resolve();
+		await disposed;
+		expect(events).toEqual(["iterator closed", "dispose resolved"]);
 	} finally {
-		finish();
+		finish.resolve();
+		close.resolve();
 		await checks.done;
 	}
 });
