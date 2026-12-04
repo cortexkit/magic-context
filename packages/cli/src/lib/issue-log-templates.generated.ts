@@ -1250,6 +1250,7 @@ const TEMPLATE_DATA = [
 "request tools release not recorded: the end strip order could not be written",
 "store projection rebase failed before system prompt (retrying in transform):",
 "system-prompt-hash skipped (matched system_prompt_injection.skip_signatures)",
+"historian: trying \x01 during retry-after until \x01: no other usable model is ready\x020m",
 "transform: compartment await timed out after \x01ms — proceeding without waiting",
 "host SQLite runtime harness=\x01 sqlite=\x01 runtime=Bun version=\x01 binding=bun:sqlite",
 "OMP context counts session=\x01 side_contexts=\x01 context_passes=\x01 dispatch_fence=on",

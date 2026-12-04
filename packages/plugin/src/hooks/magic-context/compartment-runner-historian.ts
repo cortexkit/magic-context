@@ -63,6 +63,7 @@ import {
 import { resolveHistorianProducerLimits } from "./derive-budgets";
 import {
     type HistorianWindowSkip,
+    logSkippedHistorianWindow,
     logSkippedHistorianWindows,
     PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
 } from "./historian-prompt-fit";
@@ -404,10 +405,10 @@ interface HistorianWindowDecisions {
 }
 
 function dispatchHistorianWindows(
-    args: { model?: ModelInput; fallbackModels?: readonly ModelInput[] },
+    args: { parentSessionId: string; model?: ModelInput; fallbackModels?: readonly ModelInput[] },
     selected: ReturnType<typeof selectHiddenModelStart>,
     decisions: HistorianWindowDecisions,
-    note: (message: string) => void,
+    logRetryAfter: (message: string) => void,
 ) {
     const known = new Map(
         Array.from(decisions.skipped?.values() ?? [], (skip) => [skip.modelKey, skip]),
@@ -415,7 +416,7 @@ function dispatchHistorianWindows(
     const hints = new Map(
         Array.from(decisions.unfitHints?.values() ?? [], (skip) => [skip.modelKey, skip]),
     );
-    const cooling = new Set(hiddenModelCooldowns.live().map((entry) => entry.model));
+    const cooling = new Map(hiddenModelCooldowns.live().map((entry) => [entry.model, entry]));
 
     // Keep the normal retry-after selection. Skip known-unfit windows in its
     // suffix. A hint can be wrong, so defer it only to a later, different model
@@ -439,7 +440,7 @@ function dispatchHistorianWindows(
                 skipped.set(index, hint);
             } else if (!cooling.has(model)) ready.add(model);
         }
-        return { ...start, fallbackChain, skipped };
+        return { ...start, fallbackChain, skipped, reselected: false };
     };
     const initial = plan(selected);
     if (
@@ -455,9 +456,44 @@ function dispatchHistorianWindows(
             return model !== undefined && parseModelOverride(model) !== null && !known.has(model);
         },
     );
-    return eligible.length > 0
-        ? plan(selectHiddenModelStart(eligible[0], eligible.slice(1), note))
-        : initial;
+    if (eligible.length === 0) return initial;
+
+    // Report why the original suffix was discarded before the retry-after
+    // lines for the replacement. A variant of a cooling model can still occur
+    // later in that suffix, so don't claim we're skipping an eligible model.
+    const retryNotes: { model: string; message: string }[] = [];
+    const rerun = plan(
+        selectHiddenModelStart(
+            eligible[0],
+            eligible.slice(1),
+            () => {},
+            (message, entry) => retryNotes.push({ model: entry.model, message }),
+        ),
+    );
+    const attempts = new Set(
+        [toModelEntry(rerun.primary), ...rerun.fallbackChain].flatMap((entry, index) =>
+            entry && parseModelOverride(entry.model) && !rerun.skipped.has(index)
+                ? [entry.model]
+                : [],
+        ),
+    );
+    const [nextModel] = attempts;
+    if (nextModel) {
+        for (const skip of initial.skipped.values()) {
+            logSkippedHistorianWindow(args.parentSessionId, skip, nextModel);
+        }
+    }
+    for (const { model, message } of retryNotes) {
+        if (!attempts.has(model)) logRetryAfter(message);
+    }
+    const retry = nextModel && cooling.get(nextModel);
+    if (retry && retry.until > Date.now()) {
+        shared.sessionLog(
+            args.parentSessionId,
+            `historian: trying ${retry.model} during retry-after until ${new Date(retry.until).toISOString()}: no other usable model is ready`,
+        );
+    }
+    return { ...rerun, reselected: true };
 }
 
 export async function runValidatedHistorianPass(args: {
@@ -497,14 +533,16 @@ export async function runValidatedHistorianPass(args: {
 }): Promise<ValidatedHistorianPassResult> {
     const logHistorianRetryAfter = (message: string) =>
         shared.sessionLog(args.parentSessionId, message);
-    const selected = selectHiddenModelStart(
-        args.model,
-        args.fallbackModels,
-        logHistorianRetryAfter,
+    const initialRetryNotes: string[] = [];
+    const selected = selectHiddenModelStart(args.model, args.fallbackModels, (message) =>
+        initialRetryNotes.push(message),
     );
     const dispatchPlan =
         args.windowDecisions &&
         dispatchHistorianWindows(args, selected, args.windowDecisions, logHistorianRetryAfter);
+    if (!dispatchPlan?.reselected) {
+        for (const message of initialRetryNotes) logHistorianRetryAfter(message);
+    }
     const start = dispatchPlan ?? selected;
     args = { ...args, model: start.primary, fallbackModels: start.fallbacks };
     const skippedPrimary = dispatchPlan?.skipped.get(0);

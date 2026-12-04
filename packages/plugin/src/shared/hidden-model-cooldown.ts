@@ -14,6 +14,8 @@ export interface HiddenModelCooldown {
     reason: string;
 }
 
+type CooldownNote = (message: string, entry: HiddenModelCooldown) => void;
+
 /** Process-local provider evidence, shared by hidden agents but never by user requests. */
 export class HiddenModelCooldowns {
     private readonly entries = new Map<string, HiddenModelCooldown>();
@@ -44,7 +46,11 @@ export class HiddenModelCooldowns {
         return [...this.entries.values()];
     }
 
-    startIndex(models: readonly string[], log: (message: string) => void): number {
+    startIndex(
+        models: readonly string[],
+        log: (message: string) => void,
+        onSkip?: CooldownNote,
+    ): number {
         const live = new Map(this.live().map((entry) => [entry.model, entry]));
         let start = models.findIndex((model) => !live.has(model));
         // Even a fully exhausted chain must try a model, rather than suppress work.
@@ -62,9 +68,9 @@ export class HiddenModelCooldowns {
         for (const model of models.slice(0, start)) {
             const entry = live.get(model);
             if (entry && !logged.has(model)) {
-                log(
-                    `skipping ${model} until ${new Date(entry.until).toISOString()}: provider said to retry later`,
-                );
+                const message = `skipping ${model} until ${new Date(entry.until).toISOString()}: provider said to retry later`;
+                if (onSkip) onSkip(message, entry);
+                else log(message);
                 logged.add(model);
             }
         }
@@ -112,12 +118,14 @@ export function selectHiddenModelStart(
     primary: ModelInput | undefined,
     fallbacks: readonly ModelInput[] = [],
     note: (message: string) => void,
+    onSkip?: CooldownNote,
 ): { primary: ModelInput | undefined; fallbacks: readonly ModelInput[] } {
     if (!primary) return { primary, fallbacks };
     const chain = [primary, ...fallbacks];
     const start = hiddenModelCooldowns.startIndex(
         chain.map((entry) => toModelEntry(entry)?.model ?? ""),
         note,
+        onSkip,
     );
     return { primary: chain[start], fallbacks: chain.slice(start + 1) };
 }

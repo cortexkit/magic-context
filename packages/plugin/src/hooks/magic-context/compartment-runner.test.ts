@@ -4390,13 +4390,7 @@ describe("historian prompt sized to the producer window", () => {
                 )
                 .filter(({ body }) => !body.noReply)
                 .map(({ body }) => body);
-            if (process.env.MC_1068_WIRE_REPORT === "1") {
-                const digest = new Bun.CryptoHasher("sha256")
-                    .update(JSON.stringify(requests))
-                    .digest("hex");
-                console.log(`historian wire digest ${digest}`);
-            }
-            return {
+            const result = {
                 requests,
                 models: requests.map((body) => body.model?.modelID),
                 children: create.mock.calls.length,
@@ -4408,6 +4402,39 @@ describe("historian prompt sized to the producer window", () => {
                 failure: getHistorianFailureState(db, sessionId),
                 notices: getRpcNotificationTexts(prompt),
             };
+            if (process.env.MC_1068_WIRE_REPORT === "1") {
+                const digest = new Bun.CryptoHasher("sha256")
+                    .update(JSON.stringify(requests))
+                    .digest("hex");
+                const { children, started, compartments, failure, notices } = result;
+                const accounting = db
+                    .prepare(
+                        `SELECT harness, subagent, task, provider_id, model_id, status, input_tokens,
+                            output_tokens, cache_read_tokens, cache_write_tokens, error, parent_invocation_id
+                     FROM subagent_invocations WHERE session_id = ? ORDER BY id`,
+                    )
+                    .all(sessionId);
+                const runs = db
+                    .prepare(
+                        `SELECT status, failure_reason, compartments_produced FROM historian_runs
+                     WHERE session_id = ? ORDER BY id`,
+                    )
+                    .all(sessionId);
+                console.log(`historian wire digest ${digest}`);
+                console.log(
+                    `historian outcome ${JSON.stringify({
+                        children,
+                        started,
+                        compartments,
+                        failureCount: failure.failureCount,
+                        lastError: failure.lastError,
+                        notices,
+                        accounting,
+                        runs,
+                    })}`,
+                );
+            }
+            return result;
         } finally {
             for (const model of Object.keys(args.cooldown ?? {}))
                 hiddenModelCooldowns.succeeded(model);
@@ -4421,6 +4448,81 @@ describe("historian prompt sized to the producer window", () => {
     const hint = { context: 16_384, output: 2_048 };
     const large = { context: 120_000, output: 16_384 };
     const knownSmall = { context: 32_000, output: 2_048 };
+
+    async function observeSelectionLog(args: Parameters<typeof runCatalogChain>[0]) {
+        const log = spyOn(logger, "sessionLog");
+        try {
+            const run = await runCatalogChain(args);
+            const notes = log.mock.calls
+                .map(([, message]) => message)
+                .filter((message) =>
+                    /^(skipping .*: provider said to retry later|historian: skipping |historian: trying )/.test(
+                        message,
+                    ),
+                );
+            return { ...run, notes };
+        } finally {
+            log.mockRestore();
+        }
+    }
+
+    for (const shape of ["FFS", "HFS"]) {
+        it(`explains the ${shape} cooldown reselection without discarding its window diagnosis`, async () => {
+            const provider = `case-${shape.toLowerCase()}`;
+            const c0 = `c0${shape[0]}`;
+            const run = await observeSelectionLog({
+                providerId: provider,
+                primary: `${provider}/${c0}`,
+                fallbacks: [`${provider}/c1F`, `${provider}/c2S`],
+                limits: { [c0]: shape === "FFS" ? large : hint, c1F: large, c2S: knownSmall },
+                cooldown: { [`${provider}/${c0}`]: 120_000, [`${provider}/c1F`]: 90_000 },
+                failing: shape === "FFS" ? ["c1F"] : [],
+            });
+            expect(run.models).toEqual(["c1F"]);
+            expect(run.failure.failureCount).toBe(shape === "FFS" ? 1 : 0);
+            expect(run.notes).toEqual([
+                `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30574 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
+                `skipping ${provider}/${c0} until 2027-01-15T08:02:00.000Z: provider said to retry later`,
+                `historian: trying ${provider}/c1F during retry-after until 2027-01-15T08:01:30.000Z: no other usable model is ready`,
+            ]);
+        });
+    }
+
+    it("keeps the original retry-after log when the selected suffix does not need reselection", async () => {
+        const run = await observeSelectionLog({
+            primary: "issue-window/cooling",
+            fallbacks: ["issue-window/large"],
+            limits: { cooling: large, large },
+            cooldown: { "issue-window/cooling": 120_000 },
+        });
+        expect(run.models).toEqual(["large"]);
+        expect(run.notes).toEqual([
+            "skipping issue-window/cooling until 2027-01-15T08:02:00.000Z: provider said to retry later",
+        ]);
+    });
+
+    it("does not log a cooling model as skipped when a later variant can still be tried", async () => {
+        const provider = "case-variants";
+        const variantModel = `${provider}/c0F`;
+        const run = await observeSelectionLog({
+            providerId: provider,
+            primary: { model: variantModel, qualifier: "low" },
+            fallbacks: [
+                `${provider}/c1F`,
+                { model: variantModel, qualifier: "high" },
+                `${provider}/c2S`,
+            ],
+            limits: { c0F: large, c1F: large, c2S: knownSmall },
+            cooldown: { [variantModel]: 120_000, [`${provider}/c1F`]: 90_000 },
+            failing: ["c1F"],
+        });
+        expect(run.models).toEqual(["c1F", "c0F"]);
+        expect(run.requests[1]?.variant).toBe("high");
+        expect(run.notes).toEqual([
+            `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30574 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
+            `historian: trying ${provider}/c1F during retry-after until 2027-01-15T08:01:30.000Z: no other usable model is ready`,
+        ]);
+    });
 
     it("keeps the configured prompt fit when dispatch starts on a fallback in cooldown selection", async () => {
         const run = await runCatalogChain({

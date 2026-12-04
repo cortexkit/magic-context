@@ -279,20 +279,22 @@ export function logSkippedHistorianWindows(
     for (let index = nextIndex - 1; index >= 0; index--) {
         const skip = skipped.get(index);
         if (!skip) break;
-        const { modelKey, published, belowFloor, reason } = skip;
-        const key = JSON.stringify([
-            modelKey,
-            published.context,
-            published.input,
-            published.output,
-        ]);
-        if (loggedWindowSkips.has(key)) continue;
-        loggedWindowSkips.add(key);
-        sessionLog(
-            sessionId,
-            `historian: skipping ${modelKey ?? "unknown"}: ${reason}; published context=${published.context ?? "unknown"} input=${published.input ?? "unknown"} output=${published.output ?? "unknown"}${belowFloor ? " is below the plausibility floor and treated as a hint" : ""}; using ${nextModel}`,
-        );
+        logSkippedHistorianWindow(sessionId, skip, nextModel);
     }
+}
+
+export function logSkippedHistorianWindow(
+    sessionId: string,
+    { modelKey, published, belowFloor, reason }: HistorianWindowSkip,
+    nextModel: string,
+): void {
+    const key = JSON.stringify([modelKey, published.context, published.input, published.output]);
+    if (loggedWindowSkips.has(key)) return;
+    loggedWindowSkips.add(key);
+    sessionLog(
+        sessionId,
+        `historian: skipping ${modelKey ?? "unknown"}: ${reason}; published context=${published.context ?? "unknown"} input=${published.input ?? "unknown"} output=${published.output ?? "unknown"}${belowFloor ? " is below the plausibility floor and treated as a hint" : ""}; using ${nextModel}`,
+    );
 }
 
 export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromptFit {
