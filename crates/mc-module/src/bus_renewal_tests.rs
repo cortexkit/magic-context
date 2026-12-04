@@ -138,7 +138,7 @@ impl Drop for ReconnectProxy {
 
 struct LocalCredential {
     first: Mutex<Option<Credential>>,
-    repeat: Credential,
+    repeat: Mutex<Credential>,
     issues: AtomicU64,
     pause_issue: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
     script: Mutex<CkbusScript>,
@@ -214,7 +214,7 @@ impl CredentialProvider for LocalCredential {
             .lock()
             .unwrap()
             .take()
-            .unwrap_or_else(|| self.repeat.clone()))
+            .unwrap_or_else(|| self.repeat.lock().unwrap().clone()))
     }
 
     async fn renewal(&self, credential: &Credential) -> Result<Renewal, CredentialError> {
@@ -340,7 +340,7 @@ fn counted_local_bus(
     };
     let provider = Arc::new(LocalCredential {
         first: Mutex::new(Some(first)),
-        repeat,
+        repeat: Mutex::new(repeat),
         issues: 0.into(),
         pause_issue: pause_issue.then(Default::default),
         script: Mutex::default(),
@@ -997,6 +997,42 @@ async fn fresh_answer_to_a_terminal_sign_retry_issues_without_another_pause() {
         .await
         .is_ok());
     assert_eq!(provider.calls(), ["issue", "sign", "sign", "issue", "sign"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_answer_during_terminal_renewal_issues_before_the_terminal_deadline() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(answer("ckbus_grant_refused"));
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable).await,
+        Ok(None)
+    ));
+
+    // The next fresh issue must have a distinct identity in this fixture.
+    let key = "UFRESH";
+    let mut repeat = provider.repeat.lock().unwrap();
+    repeat.credential_public = key.into();
+    repeat.inbox_prefix = ConnectConfig::new(key).unwrap().inbox_prefix();
+    drop(repeat);
+    // The installed socket's own reconnect gets a definitive key refusal
+    // long before the terminal renewal's sixty-second retry deadline.
+    lease.record_sign(Some(answer("ckbus_credential_superseded")));
+    let replacement = open_owner_at(&mut owner, &provider, ready, || {
+        SocketStatus::Down(None)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!replacement.same_key(&lease));
+    assert_eq!(provider.calls(), ["issue", "renew", "issue"]);
 }
 
 #[tokio::test(start_paused = true)]
