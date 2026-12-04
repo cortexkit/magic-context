@@ -663,20 +663,35 @@ async fn a_child_or_run_the_runner_no_longer_knows_is_given_up_unread() {
     }
 }
 
+/// Messages that changed since the send, in their words or only in their
+/// ids, are another chunk: given up before the prompt is compared.
 #[tokio::test(start_paused = true)]
 async fn a_chunk_whose_messages_changed_is_given_up() {
-    let (_dir, db) = store();
-    let runner = Runner::new(End::Completed);
-    let job = job();
-    send_and_stop(&runner, &db, &job).await;
-    *runner.entries.lock().unwrap() = entries("about the release");
-    let request = following(&db, &job).unwrap();
-    assert!(run::run(&runner, Some(&db), &request)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(states_of(&db), ["superseded"]);
-    assert!(runner.reports().is_empty());
+    for change in ["words", "ids"] {
+        let (_dir, db) = store();
+        let runner = Runner::new(End::Completed);
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        let mut changed = entries("about the build");
+        if change == "words" {
+            changed = entries("about the release");
+        } else {
+            changed[1].mid = "another message".into();
+        }
+        *runner.entries.lock().unwrap() = changed;
+        let log = crate::test_log::capture();
+        let request = following(&db, &job).unwrap();
+        assert!(
+            run::run(&runner, Some(&db), &request)
+                .await
+                .unwrap()
+                .is_none(),
+            "{change}"
+        );
+        assert_eq!(states_of(&db), ["superseded"], "{change}");
+        assert!(runner.reports().is_empty(), "{change}");
+        assert!(log.text().contains("reason=chunk_changed"), "{change}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
