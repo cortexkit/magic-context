@@ -11,23 +11,6 @@ use crate::store::{lock_store, session_tables, SCHEMA_VERSION};
 
 mod process_check;
 
-pub const HELP: &str = "Usage: ck-mc rekey-runner --from <module> --to <module> --harness <h> --session <id> [--session <id> ...] [--dry-run] [--ignore-pid <pid> ...]
-
-Re-key existing sessions in sessions.db without migrating either database.
-ck-mc must be stopped, with automatic restarts disabled: this command refuses a
-store held open by another process.
-Linux checks /proc for open files; macOS requires lsof. MAGIC_CONTEXT_SESSIONS_STORE
-overrides the store path, as for move-in. context.db (MAGIC_CONTEXT_DB) is checked read-only:
-summary_in_flight means historian stage attempts must finish before re-keying.
-Move records in context.db or agent-data/journal.json also prevent re-keying.
-On Linux, store_check_incomplete lists same-user processes whose files cannot be
-inspected, with their pid, comm and cmdline. Check each process before repeating
---ignore-pid <pid> for unrelated processes only. This waives an unreadable-process
-check, not a readable holder: store_in_use always refuses, even for an ignored pid.
-Never ignore a process that could hold the store. Pids can be reused; check again
-before each invocation. --ignore-pid is Linux-only.
---dry-run reports the same row counts without writes.";
-
 #[derive(Clone, Debug)]
 pub struct Request {
     pub from: String,
@@ -47,6 +30,7 @@ impl Request {
         let mut ignore_pids = BTreeSet::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--json" => {}
                 "--dry-run" => dry_run = true,
                 "--ignore-pid" => {
                     let pid = args
@@ -107,7 +91,7 @@ impl Request {
             || self.sessions.iter().any(String::is_empty)
         {
             return Err(
-                "invalid_arguments: nonempty runners, harness and sessions are required".into(),
+                "invalid_arguments: --from, --to, --harness and --session must be nonempty".into(),
             );
         }
         Ok(())

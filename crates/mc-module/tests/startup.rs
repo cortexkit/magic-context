@@ -64,6 +64,22 @@ fn probes_need_no_connection_and_create_no_files() {
         }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
+    let templates = command(root.path())
+        .arg("--print-templates")
+        .output()
+        .unwrap();
+    // scripts/place-ck-mc.sh adds --version so older engines that lack the
+    // template probe print the version instead of opening the stores.
+    let with_fallback = command(root.path())
+        .args(["--print-templates", "--version"])
+        .output()
+        .unwrap();
+    assert!(templates.status.success(), "{templates:?}");
+    assert!(!templates.stdout.is_empty());
+    assert_eq!(with_fallback.status, templates.status);
+    assert_eq!(with_fallback.stdout, templates.stdout);
+    assert_eq!(with_fallback.stderr, templates.stderr);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -86,7 +102,12 @@ fn startup_creates_a_missing_context_db() {
     let data = root.path().join("data/cortexkit/magic-context");
     // The missing connection ends startup after the stores are ready.
     let output = command(root.path())
-        .args(["--subc", "missing-connection.json"])
+        .args([
+            "--subc",
+            "missing-connection.json",
+            "--extra-launch-arg",
+            "value",
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());

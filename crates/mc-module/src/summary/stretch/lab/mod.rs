@@ -10,31 +10,16 @@ mod files;
 #[cfg(unix)]
 mod replay;
 
-#[cfg(unix)]
 use std::io::Write;
-#[cfg(unix)]
 use std::path::PathBuf;
 
-const HELP: &str =
-    "Usage: ck-mc lab history --store DIR --session ID --harness H --model PROVIDER/MODEL \
---budget N [--budget N ...] --out DIR [--texts FILE] [--export-inputs] [--runner R]\n\
-Replay history offline on Unix (macOS or Linux). Pass a quiescent copy of context.db and, \
-optionally, sessions.db, with their SQLite sidecars. The output directory must not exist.";
-
-/// Handle `ck-mc lab history` before the daemon-backed lab command or module startup.
+/// Replay history offline after the binary has handled shared CLI options.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let args: Vec<_> = args.into_iter().collect();
-    if let [help] = args.as_slice() {
-        if help == OsStr::new("--help") || help == OsStr::new("-h") {
-            println!("{HELP}");
-            return ExitCode::SUCCESS;
-        }
-    }
     run_platform(args)
 }
 
 #[cfg(unix)]
-fn run_platform(args: Vec<OsString>) -> ExitCode {
+fn run_platform(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     invoke(
         args,
         || {
@@ -50,8 +35,20 @@ fn run_platform(args: Vec<OsString>) -> ExitCode {
 }
 
 #[cfg(not(unix))]
-fn run_platform(_args: Vec<OsString>) -> ExitCode {
-    refuse_platform(&mut std::io::stderr().lock())
+fn run_platform(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let mut stderr = std::io::stderr().lock();
+    match Args::parse(args) {
+        Ok(_) => refuse_platform(&mut stderr),
+        Err(error) => argument_error(&mut stderr, &error),
+    }
+}
+
+fn argument_error(stderr: &mut impl Write, error: &str) -> ExitCode {
+    let _ = writeln!(
+        stderr,
+        "ck-mc lab history: {error}\nTry `ck-mc lab history --help`."
+    );
+    ExitCode::FAILURE
 }
 
 #[cfg(any(not(unix), test))]
@@ -67,8 +64,11 @@ fn invoke(
     mut stdout: impl Write,
     mut stderr: impl Write,
 ) -> ExitCode {
+    let args = match Args::parse(args) {
+        Ok(args) => args,
+        Err(error) => return argument_error(&mut stderr, &error),
+    };
     let result = (|| {
-        let args = Args::parse(args)?;
         let paths = files::Paths::check(&args.store, &args.out, args.texts.as_deref(), roots()?)?;
         let out = paths.create_output()?;
         let result = replay::run(&args, &paths, &out);
@@ -100,7 +100,7 @@ fn invoke(
     }
 }
 
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))] // The unsupported platform still validates the CLI, but never opens the replay inputs.
 struct Args {
     store: PathBuf,
     session: String,
@@ -113,7 +113,6 @@ struct Args {
     runner: Option<String>,
 }
 
-#[cfg(unix)]
 impl Args {
     fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut args = args.into_iter();
@@ -131,9 +130,13 @@ impl Args {
                     .filter(|value| {
                         !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
                     })
-                    .ok_or(HELP.to_owned())
+                    .ok_or_else(|| format!("{} needs a value", flag.to_string_lossy()))
             };
-            let mut text = || value()?.into_string().map_err(|_| HELP.to_owned());
+            let mut text = || {
+                value()?
+                    .into_string()
+                    .map_err(|_| format!("{} needs a UTF-8 value", flag.to_string_lossy()))
+            };
             match flag.to_str() {
                 Some("--store") if store.is_none() => store = Some(PathBuf::from(value()?)),
                 Some("--out") if out.is_none() => out = Some(PathBuf::from(value()?)),
@@ -163,19 +166,25 @@ impl Args {
                         budgets.push(budget);
                     }
                 }
-                _ => return Err(HELP.into()),
+                Some(
+                    "--store" | "--out" | "--texts" | "--session" | "--harness" | "--runner"
+                    | "--model" | "--export-inputs",
+                ) => {
+                    return Err(format!("repeated {}", flag.to_string_lossy()));
+                }
+                _ => return Err(format!("unknown argument {:?}", flag.to_string_lossy())),
             }
         }
         if budgets.is_empty() {
-            return Err(HELP.into());
+            return Err("missing --budget".into());
         }
         Ok(Self {
-            store: store.ok_or(HELP)?,
-            session: session.ok_or(HELP)?,
-            harness: harness.ok_or(HELP)?,
-            model: model.ok_or(HELP)?,
+            store: store.ok_or("missing --store")?,
+            session: session.ok_or("missing --session")?,
+            harness: harness.ok_or("missing --harness")?,
+            model: model.ok_or("missing --model")?,
             budgets,
-            out: out.ok_or(HELP)?,
+            out: out.ok_or("missing --out")?,
             texts,
             export_inputs,
             runner,
