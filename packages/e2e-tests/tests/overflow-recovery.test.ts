@@ -66,7 +66,10 @@ import { FOLD_SKIP_REASON } from "../src/rust-scenario-support";
 const HISTORIAN_MARKER = "the hippocampus of a long-running coding agent";
 const AUTH_MARKER = "Test provider rejected the API key";
 
-/** Record each error carrier after the plugin's own event handler returns. */
+/**
+ * Record each provider error the host delivers (as a `session.error` or a
+ * `message.updated` event) after the plugin's own event handler returns.
+ */
 function observeOpenCodeErrors(root: string) {
     const trace = join(root, "events.ndjson");
     const wrapper = join(root, "observe-errors.ts");
@@ -389,8 +392,9 @@ forEachHost(import.meta.url, "context overflow recovery", (host) => {
                 timeoutMs: 60_000,
             })).rejects.toThrow(AUTH_MARKER);
 
-            // Both OpenCode carriers may classify a terminal error. A retry status
-            // is not one of them: the host does not surface a retried 429 here.
+            // The host reports a terminal error through `session.error` and through
+            // `message.updated`, and the plugin classifies both. A retry status is
+            // not one of them: the host does not surface a retried 429 here.
             await h.waitFor(() => {
                 const types = observer!.events().filter(([session]) => session === sessionId)
                     .map(([, type]) => type);

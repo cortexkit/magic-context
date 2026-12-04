@@ -218,7 +218,8 @@ forEachHost(import.meta.url, "idle past the cache TTL keeps queued drops until a
         const { sessionId, served } = await turnWithQueuedDrop("failed");
 
         // A warm request fails the way a spent quota does: the provider refuses
-        // it and serves nothing. The pass building it defers.
+        // it and serves nothing. The pass that builds that request leaves the
+        // queued drop pending.
         if (host === "opencode2") await sleep(CACHE_TTL_MS / 2);
         const servedClock = responseClock(sessionId);
         expect(servedClock).toBeGreaterThan(0);
