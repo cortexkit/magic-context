@@ -3,10 +3,20 @@ import {
     isHostInstructionRetentionOn,
     setHostInstructionRetentionEnabledForTests,
 } from "../../features/magic-context/storage-host-instruction-retention";
+import { __test as decisionLog } from "../../features/magic-context/transform-decision-log";
+import { getServedCheckCountersForTest } from "../../hooks/magic-context/served-check";
 import * as models from "../../shared/models-dev-cache";
+import { openTestDb } from "../../shared/test-db";
 import { foldDigest } from "../fold/owner";
 import * as restore from "../fold/restore";
-import { installBusyAdmission, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import {
+    capturedLastGoodDigest,
+    drainLastGoodSaves,
+    durableLastGoodDigest,
+    installBusyAdmission,
+    type Oc2ContextFixture,
+    oc2ContextFixture,
+} from "./__tests__/oc2-context.fixture";
 
 const options = {
     area: "checkpoint-instruction-epoch",
@@ -202,8 +212,8 @@ const boundModel = {
     provider: "anthropic",
     limit: { context: 302_000 },
 };
-function addThinking(f: Awaited<ReturnType<typeof oc2ContextFixture>>, tokens: number) {
-    f.respond(1, tokens);
+function addThinking(f: Oc2ContextFixture, tokens: number, { storeThinking = false } = {}) {
+    f.respond(1, tokens, storeThinking ? thinking : undefined);
     const id = f.rows.at(-1)!.id;
     return () =>
         f.pass((draft) => {
@@ -217,6 +227,57 @@ function addThinking(f: Awaited<ReturnType<typeof oc2ContextFixture>>, tokens: n
         });
 }
 
+const newlyCoveredNotice = "Unmarked notice served after the checkpoint's original floor.";
+const newHeadSystem = "Independent system change while publishing history.";
+
+async function serveNoticeBeforeCheckpoint(f: Oc2ContextFixture, earlierSummary: boolean) {
+    if (earlierSummary) f.compartment(4);
+    f.instruction(newlyCoveredNotice);
+    f.user("The next summary covers this turn.", 1000);
+    const boundary = f.rows.length - 1;
+    f.respond();
+    f.user("Keep this live tail after the summary.", 1000);
+    const before = await f.pass();
+    expect(before.bytes).toContain(newlyCoveredNotice);
+    return boundary;
+}
+
+async function publishHistoryOverNotice(
+    f: Oc2ContextFixture,
+    boundary: number,
+    fullRebuild: boolean,
+    manual: boolean,
+) {
+    await f.nativeFold(3, 0, "", manual ? "manual" : undefined);
+    f.compartment(boundary);
+    f.respond(1, 211_000);
+    if (fullRebuild) f.setSystem(newHeadSystem);
+    return f.pass();
+}
+
+async function failPendingLastGoodSave(f: Oc2ContextFixture) {
+    const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
+    const { timeout } = f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+    const competing = openTestDb(file);
+    try {
+        // Take the writer lock after the pass returns, while its save is still queued.
+        const before = f.sessionLogs().length;
+        competing.exec("BEGIN IMMEDIATE");
+        try {
+            f.db.exec("PRAGMA busy_timeout = 0");
+            await drainLastGoodSaves();
+        } finally {
+            competing.exec("ROLLBACK");
+            f.db.exec(`PRAGMA busy_timeout = ${timeout}`);
+        }
+        expect(f.sessionLogs().slice(before)).toContainEqual(
+            expect.stringMatching(/LKG snapshot persistence failed .*database is locked/),
+        );
+    } finally {
+        competing.close();
+    }
+}
+
 for (const [i, earlierSummary] of [false, true].entries()) {
     for (const [j, fullRebuild] of [false, true].entries()) {
         for (const [k, route] of ["timed", "manual"].entries()) {
@@ -225,21 +286,13 @@ for (const [i, earlierSummary] of [false, true].entries()) {
             test(`${route} checkpoint from ${floor}: ${rebuild} keeps a newly covered notice through defer`, async () => {
                 const f = await oc2ContextFixture(11520 + 4 * i + 2 * j + k, boundModel);
                 try {
-                    if (earlierSummary) f.compartment(4);
-                    const notice = "Unmarked notice served after the checkpoint's original floor.";
-                    f.instruction(notice);
-                    f.user("The next summary covers this turn.", 1000);
-                    const boundary = f.rows.length - 1;
-                    f.respond();
-                    f.user("Keep this live tail after the summary.", 1000);
-                    const before = await f.pass();
-                    expect(before.bytes).toContain(notice);
-                    await f.nativeFold(3, 0, "", route === "manual" ? "manual" : undefined);
-                    f.compartment(boundary);
-                    f.respond(1, 211_000);
-                    if (fullRebuild)
-                        f.setSystem("Independent system change while publishing history.");
-                    const advance = await f.pass();
+                    const boundary = await serveNoticeBeforeCheckpoint(f, earlierSummary);
+                    const advance = await publishHistoryOverNotice(
+                        f,
+                        boundary,
+                        fullRebuild,
+                        route === "manual",
+                    );
                     expect(advance.logs).toContainEqual(
                         expect.stringContaining(
                             fullRebuild
@@ -247,7 +300,7 @@ for (const [i, earlierSummary] of [false, true].entries()) {
                                 : "ride=publishedHistory",
                         ),
                     );
-                    expect(advance.bytes).toContain(notice);
+                    expect(advance.bytes).toContain(newlyCoveredNotice);
 
                     const pass = addThinking(f, 211_000);
                     const held = await pass();
@@ -255,12 +308,16 @@ for (const [i, earlierSummary] of [false, true].entries()) {
                         expect.stringContaining("rewrite permission: allowed=false"),
                     );
                     expect(held.logs.filter((line) => line.includes("served check:"))).toEqual([]);
-                    expect(held.bytes).toContain(notice);
+                    expect(held.bytes).toContain(newlyCoveredNotice);
                     expect(held.bytes).toContain(thinking);
                     expect(held.draft.system).toEqual(advance.draft.system);
                     expect(held.draft.messages.slice(0, advance.draft.messages.length)).toEqual(
                         advance.draft.messages,
                     );
+                    // A cold pass checks the saved request's history head. Verify the
+                    // new head has reached disk before expecting the held bytes back.
+                    await drainLastGoodSaves();
+                    expect(durableLastGoodDigest(f)).toBe(capturedLastGoodDigest(f));
                     await f.restart();
                     const replay = await pass();
                     expect(replay.bytes).toBe(held.bytes);
@@ -274,7 +331,7 @@ for (const [i, earlierSummary] of [false, true].entries()) {
                     expect(retired.logs).toContainEqual(
                         expect.stringContaining("rewrite permission: allowed=true"),
                     );
-                    expect(retired.bytes).not.toContain(notice);
+                    expect(retired.bytes).not.toContain(newlyCoveredNotice);
                     expect(retired.bytes).not.toContain(thinking);
                     expect((await pass()).bytes).toBe(retired.bytes);
                 } finally {
@@ -284,6 +341,100 @@ for (const [i, earlierSummary] of [false, true].entries()) {
         }
     }
 }
+
+test("a restart before the new head's last-good request was saved drops the kept thinking once", async () => {
+    const f = await oc2ContextFixture(11509, boundModel);
+    try {
+        const boundary = await serveNoticeBeforeCheckpoint(f, false);
+        await drainLastGoodSaves();
+        const oldDigest = capturedLastGoodDigest(f);
+        expect(durableLastGoodDigest(f)).toBe(oldDigest);
+
+        const advance = await publishHistoryOverNotice(f, boundary, true, false);
+        await failPendingLastGoodSave(f);
+        expect(advance.logs).toContainEqual(
+            expect.stringContaining("m[0] HARD fold decision: reason=system_hash executed=true"),
+        );
+
+        const pass = addThinking(f, 211_000, { storeThinking: true });
+        const held = await pass();
+        await failPendingLastGoodSave(f);
+        expect(held.logs).toContainEqual(
+            expect.stringContaining("rewrite permission: allowed=false"),
+        );
+        expect(held.bytes).toContain(thinking);
+        expect(durableLastGoodDigest(f)).toBe(oldDigest);
+        expect(capturedLastGoodDigest(f)).not.toBe(oldDigest);
+
+        const rawRows = () =>
+            f.raw
+                .prepare("SELECT * FROM session_message WHERE session_id = ? ORDER BY seq")
+                .all(f.session);
+        const compartments = () =>
+            f.db
+                .prepare("SELECT * FROM compartments WHERE session_id = ? ORDER BY sequence")
+                .all(f.session);
+        const hostRowsBefore = rawRows();
+        expect(JSON.stringify(hostRowsBefore)).toContain(thinking);
+        const compartmentsBefore = compartments();
+        expect(compartmentsBefore).toHaveLength(1);
+
+        // An older saved head cannot yet prove the current head was served.
+        // Stripping the signed block is safe today; expect to keep it once the cold
+        // pass can distinguish a served head from a head a refused pass wrote.
+        await f.restart();
+        const replay = await pass();
+        const messagesWithoutThinking = held.draft.messages.map((message) => ({
+            ...message,
+            content: message.content.filter(
+                (part) => part.type !== "reasoning" || part.text !== thinking,
+            ),
+        }));
+        expect(replay.bytes).toBe(
+            JSON.stringify({ system: held.draft.system, messages: messagesWithoutThinking }),
+        );
+        expect(replay.bytes).toContain(newlyCoveredNotice);
+        expect(replay.bytes).toContain(newHeadSystem);
+        expect(replay.logs).toContainEqual(
+            expect.stringContaining(
+                "restart: the history head differs from the saved last-good request's; stripping signed thinking",
+            ),
+        );
+        expect(rawRows()).toEqual(hostRowsBefore);
+        expect(compartments()).toEqual(compartmentsBefore);
+
+        // Decisions are logged against the reply to each served request.
+        f.respond(1, 211_000);
+        const replayReply = f.rows.at(-1)!.id;
+        const steady = await pass();
+        expect(steady.draft.system).toEqual(replay.draft.system);
+        expect(steady.draft.messages.slice(0, replay.draft.messages.length)).toEqual(
+            replay.draft.messages,
+        );
+        expect(steady.bytes).not.toContain(thinking);
+        f.respond(1, 211_000);
+        const steadyReply = f.rows.at(-1)!.id;
+        await pass();
+        await decisionLog.waitForWrites(f.session);
+        const decisions = f.db
+            .prepare(
+                `SELECT message_id, materialize_reason FROM transform_decisions
+             WHERE session_id = ? AND message_id IN (?, ?)`,
+            )
+            .all(f.session, replayReply, steadyReply);
+        expect(decisions).toEqual([
+            {
+                message_id: replayReply,
+                materialize_reason: expect.stringMatching(
+                    /^lkg_frozen_release:lkg_restart_head_changed(?:;|$)/,
+                ),
+            },
+        ]);
+        expect(getServedCheckCountersForTest(f.session)).toMatchObject({ commits: 3, refused: 0 });
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
 
 test("an unchanged checkpoint preserves the legacy wire before the first upgraded rebuild", async () => {
     const f = await oc2ContextFixture(11528, boundModel);

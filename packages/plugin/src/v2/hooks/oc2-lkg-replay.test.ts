@@ -3,6 +3,7 @@ import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import * as models from "../../shared/models-dev-cache";
 import { scaleTest } from "../../shared/slow-test";
 import {
+    drainLastGoodSaves,
     type HostVersion,
     installBusyAdmission,
     installTransientFailure,
@@ -65,14 +66,6 @@ async function withBusyControls<T>(body: (busy: (kind: Busy) => void) => Promise
         limit.mockRestore();
     }
 }
-
-/**
- * Let deferred work queued by a pass run, as it does in the time between two
- * requests on a real host (saving the copy to disk runs in setImmediate).
- */
-const settle = async () => {
-    for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => setImmediate(resolve));
-};
 
 const served = (attempt: Attempt) => attempt.logs.some((line) => /\blkg_replay_served$/.test(line));
 
@@ -329,7 +322,7 @@ async function runBusyDifferential(host: HostVersion, seeds: number[], steps: nu
             const ordinary = async () => {
                 envelope.boundary = restoreBoundary();
                 const pass = await f.pass();
-                await settle();
+                await drainLastGoodSaves();
                 stats.passes++;
                 const key = slotKey(f.session);
                 history.push(`pass:${lkgEvents(pass.logs)}`);
@@ -345,7 +338,7 @@ async function runBusyDifferential(host: HostVersion, seeds: number[], steps: nu
                 const matches = saved !== undefined && bytes(saved.envelope) === bytes(envelope);
                 arm(kind);
                 const attempt = await f.attempt();
-                await settle();
+                await drainLastGoodSaves();
                 stats.passes++;
                 const label = `${host} seed ${seed} ${where} busy=${kind} lkg=${lkgEvents(attempt.logs)} saved=${saved ? bytes(saved.envelope) : "none"} now=${bytes(envelope)} recent=${history.slice(-14).join(";")}`;
                 history.push(`busy:${kind}:${served(attempt) ? "served" : "declined"}`);
