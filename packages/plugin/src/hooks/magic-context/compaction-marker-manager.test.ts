@@ -924,7 +924,8 @@ describe("applyDeferredCompactionMarker — outcomes", () => {
                 method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
         );
         // Candidate discovery must be ready before we test writer admission.
-        // Park its watchdog so discovery settles only through the worker reply.
+        // The controlled clock stops its watchdog, so discovery can only
+        // finish with the worker's reply and never by a timeout.
         const clock = startSqliteRetryClock();
         let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
         const logged = spyOn(logger, "log").mockImplementation(() => {});

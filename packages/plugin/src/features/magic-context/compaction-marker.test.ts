@@ -63,8 +63,9 @@ const busy = expect.objectContaining({ code: "SQLITE_BUSY" });
 
 describe("marker removal acquisition isolation", () => {
     let clock: ReturnType<typeof startSqliteRetryClock>;
-    // Let discovery reply on its real worker port without racing its startup
-    // watchdog. These tests are about the writer allowance after discovery.
+    // The controlled clock stops the discovery watchdog, so candidate
+    // discovery can only finish with its worker's reply and never by a
+    // timeout. These tests are about the writer allowance after discovery.
     beforeEach(() => {
         clock = startSqliteRetryClock();
     });

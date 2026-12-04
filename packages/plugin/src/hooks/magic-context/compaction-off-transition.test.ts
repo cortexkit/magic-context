@@ -613,8 +613,9 @@ describe("reconcileCompactionMode — transition algebra", () => {
             expect(dumpRows(ocDb, "ses-1")).toEqual(originalRows);
             locker.release();
             expect(await locker.exited).toBe(0);
-            // Reopening the host-store handle must not lose the transition
-            // that the refused pass persisted before attempting cleanup.
+            // The refused pass saved "compaction is being turned off" in
+            // Magic Context's store before it tried the cleanup. Closing and
+            // reopening the connection to OpenCode's database must not lose it.
             closeCompactionMarkerDb();
             const retry = reconcileCompactionMode(args);
             expect(retry.markerCleanup).toMatchObject({ verified: true, removedRows: 3 });
