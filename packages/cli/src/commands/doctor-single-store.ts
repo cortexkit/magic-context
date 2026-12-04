@@ -10,6 +10,7 @@ import {
     resolveDatabasePath,
 } from "@magic-context/core/features/magic-context/storage-db";
 import { helpHint } from "../lib/cli-help";
+import { commandTokens } from "../lib/cli-options";
 import { openExistingDatabase } from "../lib/database-access";
 import { availableDiskBytes, checkDiskSpace, existingDirectoryAncestor } from "../lib/disk-space";
 import { probeHostProcessesUsing } from "./doctor-opencode2-cache";
@@ -374,8 +375,13 @@ export function runDoctorSingleStoreCli(args: string[]): number {
         }
         return 1;
     }
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
+    for (const token of commandTokens("doctor single-store migrate", args)) {
+        const arg = token.kind === "option" ? token.name : token.raw;
+        if (token.kind !== "option") {
+            console.error(`Unknown option: ${arg}`);
+            console.error(helpHint("doctor single-store migrate"));
+            return 1;
+        }
         if (arg === "--dry-run") options.dryRun = true;
         else if (arg === "--skip-foreign") options.skipForeign = true;
         else if (arg === "--accept-id-change") options.acceptIdChange = true;
@@ -385,8 +391,8 @@ export function runDoctorSingleStoreCli(args: string[]): number {
             arg === "--prefer" ||
             arg === "--prefer-history"
         ) {
-            const value = args[++i];
-            if (!value || value.startsWith("--")) {
+            const { value } = token;
+            if (!value) {
                 console.error(`Missing value for ${arg}`);
                 console.error(helpHint("doctor single-store migrate"));
                 return 1;

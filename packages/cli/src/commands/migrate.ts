@@ -6,6 +6,7 @@ import { assertOpenCodeStoreGeneration } from "@magic-context/core/shared/openco
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 import { writeFileAtomic } from "../lib/atomic-write";
 import { helpHint, renderHelp } from "../lib/cli-help";
+import { commandTokens } from "../lib/cli-options";
 import {
     getPersistedSchemaVersion,
     openExistingContextDatabase,
@@ -1578,11 +1579,11 @@ export function migrateOpenCodeSessionToPi(
 
 export function parseMigrateArgs(args: string[]): MigrateCliOptions {
     const opts: MigrateCliOptions = {};
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
+    for (const token of commandTokens("doctor migrate", args)) {
+        if (token.kind !== "option") throw new Error(`Unknown migrate flag: ${token.raw}`);
+        const { name: arg, value } = token;
         const readValue = (flag: string): string => {
-            const value = args[++i];
-            if (!value || value.startsWith("--")) throw new Error(`Missing value for ${flag}`);
+            if (!value) throw new Error(`Missing value for ${flag}`);
             return value;
         };
         if (arg === "--from") opts.from = readValue(arg);

@@ -1,7 +1,9 @@
 import { createRequire } from "node:module";
 import { loadPluginConfig } from "@magic-context/core/config";
 import { setStoragePrivatePermissionEnforcement } from "@magic-context/core/shared/storage-permissions";
-import { childCommands, hasHelpFlag, renderHelp } from "./lib/cli-help";
+import { HARNESS_NAMES, isHarnessKind } from "./adapters/types";
+import { childCommands, hasHelpFlag, helpHint, renderHelp } from "./lib/cli-help";
+import { commandTokens, findOption } from "./lib/cli-options";
 import { isPromptCancelledError } from "./lib/prompts";
 import { runSqlitePreflight } from "./lib/sqlite-preflight";
 
@@ -23,45 +25,106 @@ function getVersion(): string {
     return "0.0.0";
 }
 
-function valueAfter(args: string[], flag: string): string | null {
-    const index = args.indexOf(flag);
-    if (index === -1) return null;
-    // Reject a flag-shaped value so `--rekey-v22-dir-identity --force` doesn't
-    // consume `--force` as the project path (see doctor-pi.ts valueAfter).
-    const next = args[index + 1];
-    if (next === undefined || next.startsWith("--")) return null;
-    return next;
+const pruneSelector = "--prune-discovery";
+
+function unknownSubcommand(path: string, word: string, suggestHarness: boolean): number {
+    console.error(`Unknown subcommand: ${path} ${word}`);
+    if (suggestHarness && path === "doctor" && isHarnessKind(word)) {
+        console.error(
+            `To check ${HARNESS_NAMES[word]}, run: magic-context doctor --harness ${word}`,
+        );
+    }
+    console.log(renderHelp(path));
+    return 1;
+}
+
+function checkOptions(path: string, args: string[]): number | undefined {
+    for (const token of commandTokens(path, args)) {
+        let error: string;
+        switch (token.kind) {
+            case "unknown":
+                error = `Unknown option: ${token.raw}`;
+                break;
+            case "argument":
+                error = `Unexpected argument: ${token.raw}`;
+                break;
+            case "switch-value":
+                error = `Option does not take a value: ${token.raw}`;
+                break;
+            case "option":
+                if (!token.takesValue || token.value) continue;
+                error =
+                    token.name === "--report"
+                        ? `${token.raw} needs a path`
+                        : `Missing value for ${token.raw}`;
+                break;
+        }
+        const invocation = path ? `magic-context ${path}` : "magic-context";
+        console.error(`${error} (${invocation})`);
+        const versionHint = path === "help" && ["--version", "-v"].includes(token.raw);
+        console.error(
+            `${helpHint(path)}${versionHint ? " `magic-context --version` prints the version." : ""}`,
+        );
+        // Preserve the git-fts-map exit status that callers already get for invalid arguments.
+        return path === "doctor git-fts-map" ? 2 : 1;
+    }
+    return undefined;
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
     const [command, ...rest] = argv;
-    if (command === undefined || hasHelpFlag([command]) || command === "help") {
+    if (command === undefined || hasHelpFlag([command])) {
+        console.log(renderHelp(""));
+        return 0;
+    }
+    if (command === "help") {
+        if (!hasHelpFlag(rest)) {
+            const code = checkOptions("help", rest);
+            if (code !== undefined) return code;
+        }
         console.log(renderHelp(""));
         return 0;
     }
 
-    if (command === "--version" || command === "-v") {
-        console.log(getVersion());
-        return 0;
+    const [namedPath, depth] = matchCommand(argv);
+    if (!namedPath) {
+        if (command.startsWith("-")) {
+            const code = checkOptions("", argv);
+            if (code !== undefined) return code;
+            console.log(getVersion());
+            return 0;
+        }
+        console.error(`Unknown command: ${command}`);
+        console.log(renderHelp(""));
+        return 1;
     }
 
-    const [namedPath, depth] = matchCommand(argv);
-    // The prune flag can appear anywhere, but never overrides a named subcommand.
-    const path =
-        namedPath === "doctor" && rest.includes("--prune-discovery")
-            ? "doctor --prune-discovery"
-            : namedPath;
+    const tail = argv.slice(depth);
+    const next = tail[0];
+    const unknownChild = next && !next.startsWith("-") && childCommands(namedPath).length > 0;
     // Help must not load configuration, probe SQLite, or import a runner.
-    if (path && hasHelpFlag(rest)) {
-        const next = argv[depth];
-        if (next && !next.startsWith("-") && childCommands(namedPath).length > 0) {
-            console.error(`Unknown subcommand: ${namedPath} ${next}`);
-            console.log(renderHelp(namedPath));
-            return 1;
-        }
-        console.log(renderHelp(path));
+    if (hasHelpFlag(rest)) {
+        if (unknownChild) return unknownSubcommand(namedPath, next, false);
+        console.log(
+            renderHelp(
+                namedPath === "doctor" && rest.includes(pruneSelector)
+                    ? `doctor ${pruneSelector}`
+                    : namedPath,
+            ),
+        );
         return 0;
     }
+    if (unknownChild) return unknownSubcommand(namedPath, next, true);
+
+    // The prune selector can appear anywhere, but not as a value or under a named leaf.
+    const prune =
+        namedPath === "doctor" &&
+        commandTokens(namedPath, tail).some(
+            (token) => token.kind === "unknown" && token.raw === pruneSelector,
+        );
+    const path = prune ? `doctor ${pruneSelector}` : namedPath;
+    const code = checkOptions(path, tail);
+    if (code !== undefined) return code;
 
     try {
         setStoragePrivatePermissionEnforcement(
@@ -70,19 +133,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         // Await here, inside the try: returning the command's promise directly
         // would let a cancelled prompt reject past this handler, so the
         // process-level handler printed "Cancelled." again and exited 1.
-        const run = DISPATCH[path];
-        if (run) {
-            if (command === "doctor" && !(await runSqlitePreflight())) return 1;
-            return await run(rest);
-        }
+        if (command === "doctor" && !(await runSqlitePreflight())) return 1;
+        return await DISPATCH[path](rest);
     } catch (error) {
         if (isPromptCancelledError(error)) return 0;
         throw error;
     }
-
-    console.error(`Unknown command: ${command}`);
-    console.log(renderHelp(""));
-    return 1;
 }
 
 function matchCommand(argv: readonly string[]): [string, number] {
@@ -117,18 +173,20 @@ export const DISPATCH: Readonly<Record<string, (rest: string[]) => Promise<numbe
     },
     doctor: async (rest) => {
         const { runDoctor } = await import("./commands/doctor");
-        const rekeyV22DirIdentity = valueAfter(rest, "--rekey-v22-dir-identity");
-        const report = valueAfter(rest, "--report");
+        const options = commandTokens("doctor", rest);
+        const has = (name: string) => Boolean(findOption(options, name));
+        const rekeyV22DirIdentity = findOption(options, "--rekey-v22-dir-identity")?.value;
+        const report = findOption(options, "--report")?.value;
         return runDoctor({
-            force: rest.includes("--force"),
-            fix: rest.includes("--fix"),
-            issue: rest.includes("--issue") || report !== null,
-            ...(report !== null ? { report } : {}),
-            clear: rest.includes("--clear"),
-            verbose: rest.includes("--verbose"),
-            checkV22Backfill: rest.includes("--check-v22-backfill"),
-            retryV22Backfill: rest.includes("--retry-v22-backfill"),
-            ...(rekeyV22DirIdentity !== null ? { rekeyV22DirIdentity } : {}),
+            force: has("--force"),
+            fix: has("--fix"),
+            issue: has("--issue") || report !== undefined,
+            ...(report !== undefined ? { report } : {}),
+            clear: has("--clear"),
+            verbose: has("--verbose"),
+            checkV22Backfill: has("--check-v22-backfill"),
+            retryV22Backfill: has("--retry-v22-backfill"),
+            ...(rekeyV22DirIdentity !== undefined ? { rekeyV22DirIdentity } : {}),
             argv: rest,
         });
     },

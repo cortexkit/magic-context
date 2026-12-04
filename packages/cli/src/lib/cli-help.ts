@@ -1,3 +1,5 @@
+import { HARNESS_NAMES } from "../adapters/types";
+
 interface CommandHelp {
     description: string;
     writes?: string;
@@ -6,7 +8,7 @@ interface CommandHelp {
     required?: string;
 }
 
-const harnessOption = "--harness <opencode|pi|omp>";
+const harnessOption = `--harness <${Object.keys(HARNESS_NAMES).join("|")}>`;
 const selectHarness = "Target OpenCode (1 or 2), Pi, or Oh My Pi. Omit to detect installed hosts.";
 
 const mergeIdentityHelp: CommandHelp = {
@@ -212,5 +214,5 @@ export function renderHelp(path: string): string {
 }
 
 export function helpHint(path: string): string {
-    return `Run \`magic-context ${path} --help\` for usage.`;
+    return `Run \`${["magic-context", path, "--help"].filter(Boolean).join(" ")}\` for usage.`;
 }

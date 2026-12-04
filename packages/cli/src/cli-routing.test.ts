@@ -51,8 +51,7 @@ const doctorFlags = [
 ];
 const mergeFlags = ["--from", "dir:old", "--to", "git:new", "--apply", "--force"];
 
-// These are runner inputs, not parser results: even invalid tails must reach
-// the same runner unchanged so its existing validation still applies.
+// For valid invocations, check the exact inputs at the runner boundary.
 const invocations: Invocation[] = [
     {
         path: ["setup"],
@@ -192,12 +191,18 @@ function recordCli() {
 }
 
 test("dispatch preserves the runner and exact inputs for non-help invocations", async () => {
-    const { calls, restore } = recordCli();
+    const { calls, stderr, restore } = recordCli();
 
     async function check(argv: string[], code: number, expected: unknown[][]) {
         calls.length = 0;
         expect(await main(argv), JSON.stringify(argv)).toBe(code);
         expect(calls, JSON.stringify(argv)).toEqual(expected);
+    }
+
+    async function refuse(argv: string[], code: number, message: string) {
+        stderr.length = 0;
+        await check(argv, code, []);
+        expect(stderr[0], JSON.stringify(argv)).toContain(message);
     }
 
     try {
@@ -206,8 +211,22 @@ test("dispatch preserves the runner and exact inputs for non-help invocations", 
                 ? [[], flags, ["--json"], ["extra"]]
                 : [[], ["--json"], ["extra"]];
             for (const tail of tails) {
+                const argv = [...path, ...tail];
+                const name = path.join(" ");
+                const usageCode = name === "doctor git-fts-map" ? 2 : 1;
+                if (tail[0] === "--json") {
+                    await refuse(argv, usageCode, `Unknown option: --json (magic-context ${name})`);
+                    continue;
+                }
+                if (tail[0] === "extra") {
+                    const message = ["doctor", "doctor store", "doctor single-store"].includes(name)
+                        ? `Unknown subcommand: ${name} extra`
+                        : `Unexpected argument: extra (magic-context ${name})`;
+                    await refuse(argv, usageCode, message);
+                    continue;
+                }
                 const preflights = path[0] === "doctor" ? [["sqlite preflight"]] : [];
-                await check([...path, ...tail], 0, [...preflights, [handler, ...args(tail)]]);
+                await check(argv, 0, [...preflights, [handler, ...args(tail)]]);
             }
         }
         for (const tail of [
@@ -217,14 +236,16 @@ test("dispatch preserves the runner and exact inputs for non-help invocations", 
         ]) {
             await check(["doctor", ...tail], 0, [["sqlite preflight"], ["prune-discovery", tail]]);
         }
-        await check(["doctor", "migrate", "--prune-discovery"], 0, [
-            ["sqlite preflight"],
-            ["migrate", ["--prune-discovery"]],
-        ]);
-        await check(["doctor", "--fix", "migrate"], 0, [
-            ["sqlite preflight"],
-            ["doctor", { ...doctorDefaults, fix: true, argv: ["--fix", "migrate"] }],
-        ]);
+        await refuse(
+            ["doctor", "migrate", "--prune-discovery"],
+            1,
+            "Unknown option: --prune-discovery (magic-context doctor migrate)",
+        );
+        await refuse(
+            ["doctor", "--fix", "migrate"],
+            1,
+            "Unexpected argument: migrate (magic-context doctor)",
+        );
         await check(["does-not-exist"], 1, []);
         await check([], 0, []);
     } finally {
@@ -295,53 +316,168 @@ test("every dispatched command has its own side-effect-free help", async () => {
     }
 });
 
-test("existing option refusals name the option and point to command help", async () => {
-    const errors: string[] = [];
-    const stderr = spyOn(console, "error").mockImplementation((line) => errors.push(line));
-    const sqlite = spyOn(preflight, "runSqlitePreflight").mockResolvedValue(true);
+test("every registered command refuses unknown options before doing work and accepts its listed options", async () => {
+    const { calls, stdout, stderr, restore } = recordCli();
+    const configLoad = spyOn(config, "loadPluginConfig");
     try {
-        const results = [];
-        for (const [path, status] of [
-            ["doctor store", 1],
-            ["doctor store init", 1],
-            ["doctor single-store", 1],
-            ["doctor single-store migrate", 1],
-            ["doctor single-store repair-history", 1],
-            ["doctor merge-identities", 1],
-            ["doctor migrate", 1],
-            ["doctor git-fts-map", 2],
-            ["doctor --prune-discovery", 1],
-        ] as const) {
-            for (const option of ["--json", "--not-an-option"]) {
-                errors.length = 0;
-                const code = await main([...path.split(" "), option]).catch((error: unknown) => {
-                    // The executable prints thrown errors and exits 1.
-                    errors.push(error instanceof Error ? error.message : String(error));
-                    return 1;
-                });
-                const text = errors.join("\n");
-                results.push({
-                    path,
-                    option,
-                    status,
-                    code,
-                    namesOption: text.includes(option),
-                    pointsToHelp: text.includes(`magic-context ${path} --help`),
-                });
+        for (const path of [...Object.keys(COMMAND_HELP), "help"]) {
+            const words = path ? path.split(" ") : [];
+            const invocation = ["magic-context", ...words].join(" ");
+            const status = path === "doctor git-fts-map" ? 2 : 1;
+            for (const option of [
+                "--definitely-not-an-option",
+                "--definitely-not-an-option=typed",
+                "--json",
+            ]) {
+                const argv = [...words, option];
+                const label = JSON.stringify(argv);
+                calls.length = stdout.length = stderr.length = 0;
+                configLoad.mockClear();
+                expect(await main(argv), label).toBe(status);
+                expect(stderr, label).toEqual([
+                    `Unknown option: ${option} (${invocation})`,
+                    `Run \`${invocation} --help\` for usage.`,
+                ]);
+                expect(stdout, label).toEqual([]);
+                expect(calls, label).toEqual([]);
+                expect(configLoad, label).not.toHaveBeenCalled();
+            }
+            for (const label of [HELP_OPTION, ...Object.keys(COMMAND_HELP[path]?.options ?? {})]) {
+                for (const spec of label.split(", ")) {
+                    const [flag, placeholder] = spec.split(" ");
+                    const forms = placeholder
+                        ? [[flag, "--test-value"], [`${flag}=--test-value`]]
+                        : [[flag]];
+                    for (const form of forms) {
+                        const argv = [...words, ...form];
+                        calls.length = stdout.length = stderr.length = 0;
+                        expect(await main(argv), JSON.stringify(argv)).toBe(0);
+                        expect(stderr, JSON.stringify(argv)).toEqual([]);
+                        if (flag === "--help" || flag === "-h" || !path)
+                            expect(stdout, JSON.stringify(argv)).not.toEqual([]);
+                        else
+                            expect(
+                                calls[words[0] === "doctor" ? 1 : 0],
+                                JSON.stringify(argv),
+                            ).toBeDefined();
+                    }
+                }
             }
         }
-        expect(results).toEqual(
-            results.map(({ path, option, status }) => ({
-                path,
-                option,
-                status,
-                code: status,
-                namesOption: true,
-                pointsToHelp: true,
-            })),
-        );
     } finally {
-        sqlite.mockRestore();
-        stderr.mockRestore();
+        configLoad.mockRestore();
+        restore();
     }
+});
+
+test("doctor refuses a bare harness word and shows the supported selector", async () => {
+    const { calls, stdout, stderr, restore } = recordCli();
+    const configLoad = spyOn(config, "loadPluginConfig");
+    try {
+        for (const [name, display] of [
+            ["opencode", "OpenCode"],
+            ["pi", "Pi"],
+            ["omp", "Oh My Pi"],
+        ]) {
+            stdout.length = stderr.length = 0;
+            expect(await main(["doctor", name])).toBe(1);
+            expect(stderr).toEqual([
+                `Unknown subcommand: doctor ${name}`,
+                `To check ${display}, run: magic-context doctor --harness ${name}`,
+            ]);
+            for (const child of ["store", "single-store", "--prune-discovery", "migrate-session"])
+                expect(stdout[0]).toContain(`\n  ${child}  `);
+
+            stdout.length = stderr.length = 0;
+            expect(await main(["doctor", "--harness", name, "--definitely-not-an-option"])).toBe(1);
+            expect(stderr[0]).toBe(
+                "Unknown option: --definitely-not-an-option (magic-context doctor)",
+            );
+            expect(stdout).toEqual([]);
+        }
+        expect(calls).toEqual([]);
+        expect(configLoad).not.toHaveBeenCalled();
+    } finally {
+        configLoad.mockRestore();
+        restore();
+    }
+});
+
+test("missing report paths and extra root arguments are refused before dispatch", async () => {
+    const { calls, stderr, stdout, restore } = recordCli();
+    const configLoad = spyOn(config, "loadPluginConfig");
+    try {
+        for (const [argv, error, hint] of [
+            [
+                ["doctor", "--report"],
+                "--report needs a path (magic-context doctor)",
+                "magic-context doctor --help",
+            ],
+            [
+                ["doctor", "--report="],
+                "--report= needs a path (magic-context doctor)",
+                "magic-context doctor --help",
+            ],
+            [
+                ["--version", "--typo"],
+                "Unknown option: --typo (magic-context)",
+                "magic-context --help",
+            ],
+            [
+                ["help", "--version"],
+                "Unknown option: --version (magic-context help)",
+                "magic-context --version",
+            ],
+        ] as const) {
+            stderr.length = 0;
+            expect(await main([...argv])).toBe(1);
+            expect(stderr[0]).toBe(error);
+            expect(stderr[1]).toContain(hint);
+        }
+        expect(calls).toEqual([]);
+        expect(stdout).toEqual([]);
+        expect(configLoad).not.toHaveBeenCalled();
+    } finally {
+        configLoad.mockRestore();
+        restore();
+    }
+});
+
+test("doctor consumes flag-shaped report paths without enabling those flags", async () => {
+    const { calls, stderr, restore } = recordCli();
+    try {
+        for (const [tail, path] of [
+            [["--report", "--force"], "--force"],
+            [["--report", "--prune-discovery"], "--prune-discovery"],
+            [["--report=--fix"], "--fix"],
+        ] as const) {
+            calls.length = 0;
+            expect(await main(["doctor", ...tail])).toBe(0);
+            expect(calls).toEqual([
+                ["sqlite preflight"],
+                ["doctor", { ...doctorDefaults, issue: true, report: path, argv: tail }],
+            ]);
+        }
+        expect(stderr).toEqual([]);
+    } finally {
+        restore();
+    }
+});
+
+test("migration and merge parsers keep inline and dash-leading values intact", () => {
+    expect(
+        migrate.parseMigrateArgs(["--from=opencode", "--session", "--dry-run", "--to=pi"]),
+    ).toEqual({
+        from: "opencode",
+        session: "--dry-run",
+        to: "pi",
+    });
+    expect(
+        mergeIdentity.parseMergeIdentityArgs(["--from", "--apply", "--to=dir:destination"]),
+    ).toMatchObject({
+        from: "--apply",
+        to: "dir:destination",
+        dryRun: true,
+        yes: false,
+    });
 });

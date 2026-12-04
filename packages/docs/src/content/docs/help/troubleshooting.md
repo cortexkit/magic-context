@@ -13,6 +13,8 @@ Add `--force` to auto-fix what it can. Add `--issue` to generate a sanitized bug
 
 To list the available checks and repairs without running them, use `npx @cortexkit/magic-context@latest doctor --help`. Each subcommand has its own help; for example, `npx @cortexkit/magic-context@latest doctor store init --help` explains when the command creates a database, and `npx @cortexkit/magic-context@latest doctor --prune-discovery --help` explains which connection records it can remove.
 
+A mistyped or unknown option stops the command before any checks or repairs run. The error names the option and points you to the command's help. For example, `doctor repair-db --dry-rnu` stops without starting a repair; `repair-db` does not have a dry-run option.
+
 ---
 
 ## Plugin not loading
