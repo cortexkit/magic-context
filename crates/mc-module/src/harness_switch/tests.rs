@@ -22,6 +22,9 @@ use rusqlite::{Connection, OpenFlags};
 use super::*;
 use crate::client::{Child, ClientError};
 
+#[path = "broca_tests.rs"]
+mod broca_tests;
+
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
 /// The same chats, with a message the store does not know: the mover
 /// refuses it before any write (`ordinal_mismatch`).

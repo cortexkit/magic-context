@@ -1,0 +1,1 @@
+{"code":"compaction_not_permitted","message":"the caller is not this session's compaction provider","detail":{"reason":"provider_mismatch"}}
