@@ -4,6 +4,9 @@ use cortexkit_role_compaction::{
     read::{Entry, Role},
 };
 
+#[path = "legacy_fts_tests.rs"]
+mod legacy_fts_tests;
+
 fn indexed_fixture(sizes: &[usize]) -> (Fixture, MoveRequest) {
     let fixture = Fixture::new();
     let mut conn = fixture.context();
@@ -86,7 +89,7 @@ fn finish_and_measure(fixture: &Fixture, request: &MoveRequest) -> (Moved, Vec<(
     (moved, transactions)
 }
 
-fn same_finished_move(got: (&Fixture, Moved), uncapped: (&Fixture, Moved)) {
+fn same_finished_move(got: (&Fixture, &Moved), uncapped: (&Fixture, &Moved)) {
     assert_eq!(
         serde_json::to_value(got.1).unwrap(),
         serde_json::to_value(uncapped.1).unwrap()
@@ -155,7 +158,7 @@ fn mover_caps_fts_replay_and_preserves_the_uncapped_finished_move() {
         ],
         "mover replay text budget"
     );
-    same_finished_move((&source, moved), (&uncapped, expected));
+    same_finished_move((&source, &moved), (&uncapped, &expected));
 }
 
 #[test]
@@ -172,5 +175,5 @@ fn mover_resumes_old_row_cut_fts_units_without_a_format_change() {
         [(32, 384_000), (2, 24_000)],
         "an older oversized unit must run alone"
     );
-    same_finished_move((&source, moved), (&uncapped, expected));
+    same_finished_move((&source, &moved), (&uncapped, &expected));
 }

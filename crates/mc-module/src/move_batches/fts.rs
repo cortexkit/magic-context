@@ -48,12 +48,13 @@ pub(crate) fn body_bytes(conn: &Connection, rowid: i64) -> rusqlite::Result<usiz
 
 /// A guarded move reads these sizes after activation, outside the write
 /// lock. The old indexer can no longer replace the rows named in the plan.
+/// An unknown spelling has no size; a known statement that misses has size zero.
 pub(super) fn replay_body_bytes(
     conn: &Connection,
     original_sql: &str,
     args: &[Value],
     ordinal_update: &'static str,
-) -> Result<usize, String> {
+) -> Result<Option<usize>, String> {
     let sql = if is_ordinal_update(original_sql) {
         replay_ordinal_update(original_sql, ordinal_update)
     } else {
@@ -66,10 +67,12 @@ pub(super) fn replay_body_bytes(
         PUBLIC_UPDATE => args.get(1..5),
         LEGACY_PUBLIC_UPDATE => {
             let id = args.get(1).and_then(Value::as_i64).ok_or_else(invalid)?;
-            return body_bytes(conn, id).map_err(|error| error.to_string());
+            return body_bytes(conn, id)
+                .map(Some)
+                .map_err(|error| error.to_string());
         }
-        CONTENT_UPDATE | LEGACY_CONTENT_UPDATE | DELETE => return Ok(0),
-        _ => return Err(invalid()),
+        CONTENT_UPDATE | LEGACY_CONTENT_UPDATE | DELETE => return Ok(Some(0)),
+        _ => return Ok(None),
     }
     .ok_or_else(invalid)?;
     let id = identity[0].as_i64().ok_or_else(invalid)?;
@@ -86,8 +89,11 @@ pub(super) fn replay_body_bytes(
         })
         .map_err(|error| error.to_string())?;
     match (sql, len) {
-        (REKEY_CONTENT, Some(_)) => args[3].as_str().map(str::len).ok_or_else(invalid),
-        (_, len) => Ok(len.unwrap_or(0)),
+        (REKEY_CONTENT, Some(_)) => args[3]
+            .as_str()
+            .map(|text| Some(text.len()))
+            .ok_or_else(invalid),
+        (_, len) => Ok(Some(len.unwrap_or(0))),
     }
 }
 
@@ -223,6 +229,23 @@ fn tokens(sql: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_sizes_a_missing_known_fts_row_as_zero_without_hiding_errors() {
+        use serde_json::json;
+
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        let args = json!(["destination", 1, "new", 404, "source", "old", 1]);
+        let args = args.as_array().unwrap();
+        assert_eq!(
+            replay_body_bytes(&conn, REKEY, args, PUBLIC_UPDATE).unwrap(),
+            Some(0)
+        );
+        assert!(replay_body_bytes(&conn, REKEY, &args[..4], PUBLIC_UPDATE).is_err());
+        conn.execute_batch("DROP TABLE message_history_fts")
+            .unwrap();
+        assert!(replay_body_bytes(&conn, REKEY, args, PUBLIC_UPDATE).is_err());
+    }
 
     #[test]
     fn move_replay_body_size_reads_use_the_fts_rowid_constraint() {

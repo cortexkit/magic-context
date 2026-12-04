@@ -651,6 +651,11 @@ pub(crate) fn saved_unit_json(conn: &Connection, key: &str, index: usize) -> Val
     record(conn, &batch_key(key, index)).unwrap().unwrap()
 }
 
+#[cfg(test)]
+pub(crate) fn replace_saved_unit_json(conn: &Connection, key: &str, index: usize, unit: &Value) {
+    save(conn, &batch_key(key, index), unit).unwrap();
+}
+
 pub(crate) fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {
     conn.query_row(
         "SELECT value FROM schema_migrations_meta WHERE key=?1",
@@ -736,12 +741,17 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     let mut writer = checkpoints::Writer::new(conn)?;
     let mut pending = std::collections::VecDeque::<ReplayBatch>::new();
     let mut loaded = next;
+    let mut unsized_units = 0;
     while next < total {
         if pending.is_empty() {
             pending.push_back(ReplayBatch::read(&writer, key, loaded, ordinal_update)?);
             loaded += 1;
         }
         let phase = pending.front().unwrap().batch.phase.clone();
+        if phase != FTS_PHASE {
+            log_unsized_search_units(std::mem::take(&mut unsized_units));
+        }
+        let unsized_first = pending.front().unwrap().unsized_fts;
         let adaptive_limit = writer.limit(&phase);
         let mut limit = 0;
         let mut body_bytes = 0usize;
@@ -754,13 +764,19 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
                 break;
             };
             let proposed = body_bytes.saturating_add(unit.body_bytes);
-            if limit != 0 && proposed > text_limit() {
+            if limit != 0 && (unit.unsized_fts || proposed > text_limit()) {
                 break;
             }
             // A unit is already durable: replay cannot split it even when
             // its text has grown or it was cut by a build without a byte cap.
             limit += 1;
             body_bytes = proposed;
+            // Older SQL may have no known byte cost. Keep that saved unit
+            // atomic, without a cap inside it, just as before byte sizing.
+            // It gets its own transaction even beside a unit with zero bytes.
+            if unit.unsized_fts {
+                break;
+            }
         }
         let expected = progress.clone();
         let completed = writer.grouped(&phase, |tx| {
@@ -826,18 +842,32 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
             save(tx, key, &progress)?;
             Ok(count)
         })?;
+        unsized_units += usize::from(unsized_first);
         next += completed;
     }
+    log_unsized_search_units(unsized_units);
     progress["state"] = "done".into();
     writer.transaction("finish", |tx| save(tx, key, &progress))?;
     writer.finish()?;
     Ok(true)
 }
 
+fn log_unsized_search_units(unsized_unit_count: usize) {
+    // Earlier runs may have committed and removed units before interruption.
+    // Count only units replayed by this invocation, not the whole move.
+    if unsized_unit_count > 0 {
+        tracing::info!(
+            unsized_unit_count,
+            "ck-mc move-in: this run replayed older search units without a text-size estimate"
+        );
+    }
+}
+
 struct ReplayBatch {
     index: usize,
     batch: Batch,
     body_bytes: usize,
+    unsized_fts: bool,
     #[cfg(any(test, feature = "context-db-timing"))]
     write_sizes: Vec<usize>,
 }
@@ -851,11 +881,15 @@ impl ReplayBatch {
     ) -> Result<Self, String> {
         let batch = read_batch(conn, key, index)?;
         let mut body_bytes = 0usize;
+        let mut unsized_fts = false;
         #[cfg(any(test, feature = "context-db-timing"))]
         let mut write_sizes = Vec::new();
         if batch.phase == FTS_PHASE {
             for write in &batch.writes {
                 let bytes = fts::replay_body_bytes(conn, &write.sql, &write.args, ordinal_update)?;
+                unsized_fts |= bytes.is_none();
+                // Unknown sizes are not estimates of actual text worked.
+                let bytes = bytes.unwrap_or(0);
                 body_bytes = body_bytes.saturating_add(bytes);
                 #[cfg(any(test, feature = "context-db-timing"))]
                 write_sizes.push(bytes);
@@ -864,7 +898,12 @@ impl ReplayBatch {
         Ok(Self {
             index,
             batch,
-            body_bytes,
+            body_bytes: if unsized_fts {
+                text_limit()
+            } else {
+                body_bytes
+            },
+            unsized_fts,
             #[cfg(any(test, feature = "context-db-timing"))]
             write_sizes,
         })
