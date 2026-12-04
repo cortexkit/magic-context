@@ -75,7 +75,11 @@ export function piCheckPreparedDispatch(
 				: reason === "not-text-user" || reason === "tool-pair"
 					? 2
 					: 1;
+	const sessionContentDetail =
+		foreign.count > 0
+			? "; another extension added a message identical to session content"
+			: "; a message in the request matches session content at another position; no added message was identified";
 	return {
-		mismatch: `${mismatch}; foreign rule=${rule} reason=${reason} count=${foreign.count} chars=${foreign.chars}${reason === "ambiguous-rewrite" ? ` gapPrepared=${foreign.gapPrepared ?? 0} gapWire=${foreign.gapWire ?? 0} gapChars=${foreign.gapChars ?? 0}; another extension is adding messages beside a rewritten untagged prepared row (maximum 4 rows, 32768 characters)` : reason === "search-limit" ? "; another extension is adding messages after Magic Context's pass; bounded reconciliation search exhausted (maximum 64 comparator runs)" : reason === "limit" ? "; another extension is adding messages after Magic Context's pass (maximum 4 rows, 32768 characters)" : reason === "unreadable-branch" ? "; the host's complete session entries could not be read" : reason === "session-content" ? "; another extension added a message identical to session content" : ""}`,
+		mismatch: `${mismatch}; foreign rule=${rule} reason=${reason} count=${foreign.count} chars=${foreign.chars}${reason === "ambiguous-rewrite" ? ` gapPrepared=${foreign.gapPrepared ?? 0} gapWire=${foreign.gapWire ?? 0} gapChars=${foreign.gapChars ?? 0}; another extension is adding messages beside a rewritten untagged prepared row (maximum 4 rows, 32768 characters)` : reason === "search-limit" ? "; another extension is adding messages after Magic Context's pass; bounded reconciliation search exhausted (maximum 64 comparator runs)" : reason === "limit" ? "; another extension is adding messages after Magic Context's pass (maximum 4 rows, 32768 characters)" : reason === "unreadable-branch" ? "; the host's complete session entries could not be read" : reason === "session-content" ? sessionContentDetail : ""}`,
 	};
 }
