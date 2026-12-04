@@ -295,7 +295,9 @@ function holdLastGoodSaves() {
     const immediate = globalThis.setImmediate;
     const pending: (() => void)[] = [];
     const scheduler = spyOn(globalThis, "setImmediate").mockImplementation((callback, ...args) => {
-        // Also recognize the anonymous callback used before disposal could publish captures.
+        // The deferred save is a named function in the current code. Match it by its
+        // body too, so that this helper also holds the save when the test file is run
+        // against sources in which that callback has no name.
         if (
             callback.name !== "saveDeferredLastGood" &&
             !String(callback).includes("saveLkgSlotToDb(db, sessionId, capturedSlot")

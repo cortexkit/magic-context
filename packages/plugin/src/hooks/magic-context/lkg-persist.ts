@@ -252,7 +252,9 @@ function persistLkgSlot(
                 // Dispose can race another instance. Let the upsert decide before touching any
                 // slices, and keep the stored copy on equal times. Wall-clock rollback or a
                 // newer identical save that did not refresh the stored timestamp can still
-                // leave an older copy; startup then takes the same safe path as a lost save.
+                // leave an older copy. The next process start then finds that the stored copy
+                // is not the request it last served, removes the session's kept thinking once
+                // and rebuilds, exactly as when a save was lost.
                 const writeSlotRow = () =>
                     db
                         .prepare(
