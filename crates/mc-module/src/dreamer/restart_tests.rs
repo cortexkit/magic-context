@@ -393,7 +393,22 @@ fn restart_adopts_the_waiting_retry_after_an_older_build_closed_its_run() {
 
 #[test]
 fn restart_second_upgrade_keeps_lineage_when_a_live_process_reuses_the_pid() {
-    for (term, holder) in [(1, HOLDER), (1_000, HOLDER), (1_000, "foreign-holder")] {
+    for (case, liveness, holder, term) in [
+        ("alive-held", Liveness::Alive, HOLDER, 1_000),
+        ("alive-expired", Liveness::Alive, HOLDER, 1),
+        ("alive-foreign", Liveness::Alive, "foreign-holder", 1_000),
+        ("unknown-held", Liveness::Unknown, HOLDER, 1_000),
+        ("unknown-expired", Liveness::Unknown, HOLDER, 1),
+        (
+            "unknown-foreign",
+            Liveness::Unknown,
+            "foreign-holder",
+            1_000,
+        ),
+        ("gone-held", Liveness::Gone, HOLDER, 1_000),
+        ("gone-expired", Liveness::Gone, HOLDER, 1),
+        ("gone-foreign", Liveness::Gone, "foreign-holder", 1_000),
+    ] {
         let mut conn = ContextDb::fresh_in_memory();
         let owner = OwnerKey::project("rollback-pid-reuse");
         store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
@@ -408,7 +423,7 @@ fn restart_second_upgrade_keeps_lineage_when_a_live_process_reuses_the_pid() {
 
         let at = START + DELAY_MS;
         let expires = at + term;
-        store::lock(&mut conn, &owner, holder, CLASSIFY, at, expires).unwrap();
+        assert!(store::lock(&mut conn, &owner, holder, CLASSIFY, at, expires).unwrap());
         let second = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
         conn.execute(
             "UPDATE dream_task_runs SET input_tokens = 2, output_tokens = 1 WHERE id = ?1",
@@ -417,9 +432,53 @@ fn restart_second_upgrade_keeps_lineage_when_a_live_process_reuses_the_pid() {
         .unwrap();
         assert_eq!(store::close_interrupted(&conn, at + 1).unwrap(), 1);
 
-        let reused = recover(&mut conn, at + 2, |_| Liveness::Alive).unwrap();
+        let recovered = recover(&mut conn, at + 2, |_| liveness).unwrap();
+        assert!(recovered.alive.is_empty(), "{case}");
+        assert_eq!(recovered.retries.len(), 1, "{case}");
+        assert_eq!(recovered.retries[0].number, 2, "{case}");
+        let gone = liveness == Liveness::Gone;
+        let marked: String = conn
+            .query_row(
+                "SELECT json_extract(batches_json, '$[0].scheduled_run.disposition')
+                   FROM dream_task_runs WHERE id = ?1",
+                [second],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected_mark = if gone {
+            "retry_scheduled"
+        } else {
+            "holder_not_proven_gone"
+        };
+        assert_eq!(marked, expected_mark, "{case}");
+        let stored_holder: Option<String> = conn
+            .query_row(
+                "SELECT holder FROM dream_locks WHERE level = ?1 AND owner_id = ?2",
+                params![owner.level, owner.owner_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            stored_holder.as_deref(),
+            (!gone || holder != HOLDER).then_some(holder),
+            "{case}"
+        );
+
         let later = recover(&mut conn, at + 3, dead).unwrap();
+        assert!(later.retries.is_empty(), "{case}");
         let pending = due(&conn, &owner, CLASSIFY);
+        let expected = if !gone && term > 2 && holder == HOLDER {
+            expires + LOCK_GRACE_MS
+        } else {
+            at
+        };
+        assert_eq!(pending.next_due_at, expected, "{case}");
+        assert_eq!(
+            pending_retry(&conn, &pending, CLASSIFY).unwrap(),
+            Some(second),
+            "{case}"
+        );
         let dispatch = pending.next_due_at.max(expires);
         assert!(store::lock(
             &mut conn,
@@ -433,17 +492,9 @@ fn restart_second_upgrade_keeps_lineage_when_a_live_process_reuses_the_pid() {
         let next = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, dispatch);
         assert_eq!(
             store::resumed_budget(&conn, &pending, next).unwrap().carry,
-            Some((second, 28))
+            Some((second, 28)),
+            "{case}"
         );
-        assert!(reused.alive.is_empty());
-        assert_eq!(reused.retries[0].number, 2);
-        assert!(later.retries.is_empty());
-        let expected = if term > 2 && holder == HOLDER {
-            expires + LOCK_GRACE_MS
-        } else {
-            at
-        };
-        assert_eq!(pending.next_due_at, expected);
     }
 }
 
@@ -550,6 +601,58 @@ fn restart_manual_start_refuses_a_moved_retry_but_does_not_journal_an_ordinary_s
         None
     );
     assert_eq!(conn.last_insert_rowid(), first);
+}
+
+#[test]
+fn restart_manual_start_in_an_account_wait_is_not_journaled() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("manual-account-wait");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    recover(&mut conn, START, dead).unwrap();
+
+    let retry = due(&conn, &owner, CLASSIFY);
+    let at = retry.next_due_at;
+    let wait = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
+    let reset = at + 1;
+    store::finish_slot(
+        &mut conn,
+        &retry,
+        wait,
+        &store::RunEnd {
+            outcome: "waiting".into(),
+            input_tokens: 5,
+            batches: vec![serde_json::json!({"wait_until": reset, "resumed_run": first})],
+            ..store::RunEnd::default()
+        },
+        &store::Settled::Waiting {
+            until: reset,
+            reason: "full".into(),
+        },
+        at,
+        HOLDER,
+    )
+    .unwrap();
+
+    let waiting_due = due(&conn, &owner, CLASSIFY);
+    assert_eq!(waiting_due.next_due_at, reset);
+    assert_eq!(pending_retry(&conn, &waiting_due, CLASSIFY).unwrap(), None);
+    let manual = start_manual(
+        &mut conn,
+        &waiting_due,
+        CLASSIFY,
+        "swe",
+        reset,
+        (HOLDER, DEAD_PID),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(journal_predecessor(&conn, manual).unwrap(), None);
+    let budget = store::resumed_budget(&conn, &waiting_due, manual).unwrap();
+    assert!(budget.last_waited);
+    assert_eq!(budget.carry, Some((wait, 5)));
 }
 
 #[test]
