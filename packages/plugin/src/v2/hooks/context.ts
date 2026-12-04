@@ -1170,6 +1170,8 @@ function coveredInstructionRows(
 // Shutdown order matters: interrupt hidden runs before joining the event workers,
 // and keep the reader pool available until those workers have finished.
 const contextDisposalOrder = [
+    // Take ownership of pending last-good writes before a cleanup can yield.
+    "lastGood",
     "sweep",
     "backfill",
     "idle",
@@ -1916,6 +1918,7 @@ async function setupContext(
         : undefined;
     const lkgSystems = new V2LkgSystemReplay();
     let transform: ReturnType<typeof createTransform> | undefined;
+    cleanup.lastGood = () => transform?.disposeLastGood();
     cleanup.transform = () => transform?.disposeRust();
     let systemPrompt: ReturnType<typeof createSystemPromptHashHandler> | undefined;
     const systemPromptRefreshSessions = new Set<string>();
@@ -3154,6 +3157,7 @@ async function setupContext(
             cacheTtlConfigured: config.cacheTtlConfigured,
             sampleCacheTtlConfig: () => liveConfigReader.poll().effective,
             db: database,
+            trackLastGoodForDispose: true,
             tagger,
             ...createV2ThresholdDeps(config),
             contextUsageMap: usage,

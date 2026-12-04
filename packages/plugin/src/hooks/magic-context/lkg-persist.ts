@@ -219,9 +219,9 @@ function slotFingerprint(slot: LkgSlot, metadata = serializeSlotMetadata(slot)):
 }
 
 /**
- * Persist a slot for the session, replacing any prior row. Returns false on
- * failure; callers decide whether memory-only replay is sufficient. Pi requires
- * a successful commit before installing the request and mirroring its identities.
+ * Persist a slot for the session. Ordinary saves replace any prior row; only
+ * disposal can skip a different copy by capture time. Pi requires a successful
+ * commit before installing the request and mirroring its identities.
  *
  * Only the prefix slices whose hash differs from the stored slice's hash are
  * written. Comparing against the stored hashes, not a hash this process
@@ -234,39 +234,29 @@ function persistLkgSlot(
     db: Database,
     sessionId: string,
     slot: LkgSlot,
-    publishMetadata?: () => void,
-): boolean {
+    publishMetadata: (() => void) | undefined,
+    onlyIfNewer: boolean,
+): "committed" | "skipped" | "failed" {
     // Prepare metadata before BEGIN so a different connection can get the write lock.
     // Callers must receive errors that occur before the write.
     const metadata = serializeSlotMetadata(slot);
     const fingerprint = slotFingerprint(slot, metadata);
     if (!publishMetadata && persistedFingerprints.get(db)?.get(sessionId) === fingerprint) {
         const durable = loadPersistedLkgSlot(db, sessionId);
-        if (durable && slotFingerprint(durable) === fingerprint) return true;
+        if (durable && slotFingerprint(durable) === fingerprint) return "committed";
     }
     const layout = layoutLkgPrefix(slot.jsonPrefix);
     try {
-        db.transaction(() => {
-            const storedHashes = new Map<unknown, unknown>();
-            for (const row of db
-                .prepare("SELECT chunk, hash FROM lkg_slot_chunks WHERE session_id = ?")
-                .all(sessionId) as Array<{ chunk: unknown; hash: unknown }>) {
-                storedHashes.set(row.chunk, row.hash);
-            }
-            const upsertChunk = db.prepare(
-                `INSERT INTO lkg_slot_chunks (session_id, chunk, hash, body) VALUES (?, ?, ?, ?)
-                ON CONFLICT(session_id, chunk) DO UPDATE SET hash = excluded.hash, body = excluded.body`,
-            );
-            for (let index = 0; index < layout.chunks.length; index += 1) {
-                if (storedHashes.get(index) === layout.chunkHashes[index]) continue;
-                upsertChunk.run(sessionId, index, layout.chunkHashes[index], layout.chunks[index]);
-            }
-            db.prepare("DELETE FROM lkg_slot_chunks WHERE session_id = ? AND chunk >= ?").run(
-                sessionId,
-                layout.chunks.length,
-            );
-            db.prepare(
-                `INSERT INTO lkg_slots (
+        const committed = db
+            .transaction(() => {
+                // Dispose can race another instance. Let the upsert decide before touching any
+                // slices, and keep the stored copy on equal times. Wall-clock rollback or a
+                // newer identical save that did not refresh the stored timestamp can still
+                // leave an older copy; startup then takes the same safe path as a lost save.
+                const writeSlotRow = () =>
+                    db
+                        .prepare(
+                            `INSERT INTO lkg_slots (
                     session_id, json_prefix_chars, json_prefix_chunks, json_prefix_hash,
                     input_id_seq, input_content_digests, input_content_signatures,
                     last_input_message_id, model_key, provider_key,
@@ -284,28 +274,59 @@ function persistLkgSlot(
                     provider_key = excluded.provider_key,
                     captured_at = excluded.captured_at,
                     row_version = excluded.row_version,
-                    capture_sequence = excluded.capture_sequence`,
-            ).run(
-                sessionId,
-                layout.chars,
-                layout.chunks.length,
-                layout.hash,
-                metadata.inputIdSeq,
-                metadata.inputContentDigests,
-                metadata.inputContentSignatures,
-                slot.lastInputMessageId,
-                slot.modelKey,
-                slot.providerKey,
-                slot.capturedAt,
-                slot.rowVersion ?? null,
-                slot.captureSequence ?? null,
-            );
-            // Safety metadata must share the request's commit, not a later callback.
-            publishMetadata?.();
-        }).immediate();
+                    capture_sequence = excluded.capture_sequence${onlyIfNewer ? " WHERE lkg_slots.captured_at < excluded.captured_at" : ""}`,
+                        )
+                        .run(
+                            sessionId,
+                            layout.chars,
+                            layout.chunks.length,
+                            layout.hash,
+                            metadata.inputIdSeq,
+                            metadata.inputContentDigests,
+                            metadata.inputContentSignatures,
+                            slot.lastInputMessageId,
+                            slot.modelKey,
+                            slot.providerKey,
+                            slot.capturedAt,
+                            slot.rowVersion ?? null,
+                            slot.captureSequence ?? null,
+                        );
+                if (onlyIfNewer && writeSlotRow().changes === 0) return false;
+                const storedHashes = new Map<unknown, unknown>();
+                for (const row of db
+                    .prepare("SELECT chunk, hash FROM lkg_slot_chunks WHERE session_id = ?")
+                    .all(sessionId) as Array<{ chunk: unknown; hash: unknown }>) {
+                    storedHashes.set(row.chunk, row.hash);
+                }
+                const upsertChunk = db.prepare(
+                    `INSERT INTO lkg_slot_chunks (session_id, chunk, hash, body) VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id, chunk) DO UPDATE SET hash = excluded.hash, body = excluded.body`,
+                );
+                for (let index = 0; index < layout.chunks.length; index += 1) {
+                    if (storedHashes.get(index) === layout.chunkHashes[index]) continue;
+                    upsertChunk.run(
+                        sessionId,
+                        index,
+                        layout.chunkHashes[index],
+                        layout.chunks[index],
+                    );
+                }
+                db.prepare("DELETE FROM lkg_slot_chunks WHERE session_id = ? AND chunk >= ?").run(
+                    sessionId,
+                    layout.chunks.length,
+                );
+                if (!onlyIfNewer) writeSlotRow();
+                // Safety metadata must share the request's commit, not a later callback.
+                publishMetadata?.();
+                return true;
+            })
+            .immediate();
+        if (!committed) return "skipped";
         rememberFingerprint(db, sessionId, fingerprint);
-        return true;
+        return "committed";
     } catch (error) {
+        // Dispose handles the error and stops the drain on a busy writer.
+        if (onlyIfNewer) throw error;
         // Paired Pi publication reports its optional failure once per session/reason.
         if (!publishMetadata)
             sessionLog(
@@ -313,7 +334,7 @@ function persistLkgSlot(
                 "LKG snapshot persistence failed (in-memory slot retained):",
                 error,
             );
-        return false;
+        return "failed";
     }
 }
 
@@ -330,16 +351,24 @@ export function saveLkgSlotToDb(
         cleanDigest?: string;
         onCommitted?: () => void;
         isLoadDeadline?: (error: unknown) => boolean;
+        onlyIfNewer?: boolean;
     } = {},
 ): boolean {
-    const { isLoadDeadline, ...publicationFence } = fence;
-    return commitLkgWithRecoveryFence({
+    const { isLoadDeadline, onlyIfNewer = false, ...publicationFence } = fence;
+    let skipped = false;
+    const committed = commitLkgWithRecoveryFence({
         sessionId,
         slot,
         ...publicationFence,
         load: () => loadPersistedLkgSlot(db, sessionId, true, isLoadDeadline),
-        commit: () => persistLkgSlot(db, sessionId, slot, publishMetadata),
+        commit: () => {
+            const result = persistLkgSlot(db, sessionId, slot, publishMetadata, onlyIfNewer);
+            // A skipped write must not certify this instance's recovery capture.
+            skipped = result === "skipped";
+            return result === "committed";
+        },
     });
+    return committed || skipped;
 }
 
 export function clearPersistedLkgSlot(db: Database, sessionId: string): void {

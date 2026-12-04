@@ -318,8 +318,19 @@ export async function oc2ContextFixture(
     // release's module graph loaded by a test (see `useRelease`).
     let release: (context: V2Context) => ReturnType<typeof registerContext> = registerContext;
     const cleanups: (() => Promise<void> | void)[] = [];
-    const startHook = async () => {
-        await duties?.dispose();
+    const disposeHook = async () => {
+        const current = duties;
+        duties = undefined;
+        await current?.dispose();
+    };
+    const startHook = async (afterKill = false) => {
+        if (afterKill) {
+            // Drop the process's state without giving it a chance to publish. The
+            // test still owns its resources, so release them at fixture cleanup.
+            if (duties) cleanups.push(duties.dispose);
+        } else {
+            await disposeHook();
+        }
         resetCtxReduceRegisteredGloballyForTest();
         resetLkgSlotsForTest();
         hooks = new Map();
@@ -373,7 +384,9 @@ export async function oc2ContextFixture(
         hostSession: hostContext.session,
         sessionLogs: () => logs.mock.calls.map((args) => args.map(String).join(" ")),
         /** A new plugin process over the same stores (an upgrade restart). */
-        restart: startHook,
+        restart: () => startHook(),
+        restartAfterKill: () => startHook(true),
+        disposeHook,
         /** The settings this fixture wrote, before this release's schema parsed them. */
         configInput,
         /**
@@ -764,7 +777,7 @@ export async function oc2ContextFixture(
             persist();
         },
         async cleanup() {
-            await duties?.dispose();
+            await disposeHook();
             for (const cleanup of cleanups.splice(0)) await cleanup();
             logs.mockRestore();
             probe?.mockRestore();

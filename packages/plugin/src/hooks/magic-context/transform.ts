@@ -77,7 +77,7 @@ import type { ModelInput } from "../../shared/model-resolution";
 import { getSdkContextLimit } from "../../shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "../../shared/prompt-surface-runtime";
-import { withoutSqliteTransformPass } from "../../shared/sqlite";
+import { isTransientSqliteError, withoutSqliteTransformPass } from "../../shared/sqlite";
 import { canConsumeDeferredOnThisPass } from "./cache-busting-signals";
 import type { CavemanWordRules } from "./caveman";
 import { replayCavemanCompression } from "./caveman-cleanup";
@@ -183,7 +183,13 @@ import {
     readPersistedLkgUntaggedInputIds,
 } from "./lkg-recovery-prefix";
 import { captureLkgSlot, createLkgEntryProjector, resolveLkgModelKeys } from "./lkg-replay";
-import { beginLkgPass, dropSlot, getInMemorySlot, lkgInputIdentity } from "./lkg-slot";
+import {
+    beginLkgPass,
+    dropSlot,
+    getInMemorySlot,
+    getInMemorySlotIdentity,
+    lkgInputIdentity,
+} from "./lkg-slot";
 import { createLocalWireReadings } from "./local-wire-reading";
 import { onNoteTrigger } from "./note-nudger";
 import { logNudgeEvaluation } from "./nudge-evaluation-log";
@@ -543,6 +549,7 @@ export interface TransformDeps {
     };
     hiddenCompletionExecutor?: import("./compartment-runner-types").HiddenCompletionExecutor;
     isHistorianInstanceDisposed?: () => boolean;
+    trackLastGoodForDispose?: boolean;
     /** Host marker lifecycle; omission preserves OpenCode 1 marker writes and replay. */
     compactionMarkerStrategy?: CompactionMarkerStrategy & {
         setPending?: typeof import("../../features/magic-context/storage").setPendingCompactionMarkerState;
@@ -919,6 +926,13 @@ export function createTransform(deps: TransformDeps) {
     const finalWireUsage = createFinalWireUsageTracker();
     const host = resolveTransformHostSeams(deps);
     const loadedSessions = new Set<string>();
+    type LastGoodFence = NonNullable<Parameters<typeof saveLkgSlotToDb>[4]>;
+    // Keep ownership and the save options, not another copy of the request. The
+    // slot cache can still evict large captures without this instance pinning them.
+    const lastGoodPublications = deps.trackLastGoodForDispose
+        ? new WeakMap<object, { fence: LastGoodFence; handledByDispose: boolean }>()
+        : undefined;
+    let disposingLastGood = false;
     const prefixHoldLogTurnIds = new Map<string, string | null>();
     const thinkingFitRetries = new Set<string>();
     // Sessions whose compaction mode changed in this process and that have not
@@ -4888,8 +4902,10 @@ export function createTransform(deps: TransformDeps) {
                 // Preserve ordinary publication timing. Recovery already published
                 // dirty before returning, so its fence stays dirty until this save lands.
                 afterCapture(sessionId, "deferred last-good save", () => {
+                    if (disposingLastGood) return;
                     const capturedSlot = getInMemorySlot(sessionId);
-                    if (!capturedSlot) return;
+                    const identity = getInMemorySlotIdentity(sessionId);
+                    if (!capturedSlot || !identity) return;
                     const revision =
                         lkgDirtyRevision(sessionId) ??
                         dirtyLkgRecoveryRevision(sessionId, capturedSlot);
@@ -4903,10 +4919,14 @@ export function createTransform(deps: TransformDeps) {
                         retainDirtyRevision:
                             recovery.prefix && !recoveryReleaseReason ? revision : undefined,
                     };
+                    const publication = { fence, handledByDispose: false };
+                    lastGoodPublications?.set(identity, publication);
+                    // Even a brief wait for SQLite must not delay the request.
                     withoutSqliteTransformPass(() =>
-                        setImmediate(() => {
-                            // Ordinary saves preserve base's ordered deferred callbacks.
-                            // Recovery certification additionally rejects superseded captures.
+                        setImmediate(function saveDeferredLastGood() {
+                            // An older capture must never undo a newer publication.
+                            if (getInMemorySlotIdentity(sessionId) !== identity) return;
+                            if (publication.handledByDispose) return;
                             if (fence.requiredRevision) {
                                 const latest = getInMemorySlot(sessionId);
                                 if (
@@ -5264,6 +5284,36 @@ export function createTransform(deps: TransformDeps) {
         });
     return Object.assign(timedTransform, {
         clearSessionLogState,
+        disposeLastGood(): void {
+            if (!lastGoodPublications || disposingLastGood) return;
+            disposingLastGood = true;
+            const captures: { sessionId: string; fence: LastGoodFence }[] = [];
+            for (const sessionId of loadedSessions) {
+                const identity = getInMemorySlotIdentity(sessionId);
+                const publication = identity && lastGoodPublications.get(identity);
+                if (!publication) continue;
+                publication.handledByDispose = true;
+                captures.push({ sessionId, fence: publication.fence });
+            }
+            // A reload can cancel the immediate, or the immediate may already have
+            // lost to a busy writer. Give each still-held request its final save here.
+            withoutSqliteTransformPass(() => {
+                for (const { sessionId, fence } of captures) {
+                    const slot = getInMemorySlot(sessionId);
+                    if (!slot) continue;
+                    try {
+                        saveLkgSlotToDb(deps.db, sessionId, slot, undefined, {
+                            ...fence,
+                            onlyIfNewer: true,
+                        });
+                    } catch (error) {
+                        sessionLog(sessionId, "Last-good dispose publication given up:", error);
+                        // Do not pay the connection's busy wait again for every session.
+                        if (isTransientSqliteError(error)) break;
+                    }
+                }
+            });
+        },
         invalidateRustWireState(sessionId: string): void {
             rustModeTransform?.invalidateWireState(sessionId);
         },

@@ -4,6 +4,8 @@ import {
     setHostInstructionRetentionEnabledForTests,
 } from "../../features/magic-context/storage-host-instruction-retention";
 import { __test as decisionLog } from "../../features/magic-context/transform-decision-log";
+import { loadPersistedLkgSlot, saveLkgSlotToDb } from "../../hooks/magic-context/lkg-persist";
+import { getInMemorySlot } from "../../hooks/magic-context/lkg-slot";
 import { getServedCheckCountersForTest } from "../../hooks/magic-context/served-check";
 import * as models from "../../shared/models-dev-cache";
 import { openTestDb } from "../../shared/test-db";
@@ -229,6 +231,8 @@ function addThinking(f: Oc2ContextFixture, tokens: number, { storeThinking = fal
 
 const newlyCoveredNotice = "Unmarked notice served after the checkpoint's original floor.";
 const newHeadSystem = "Independent system change while publishing history.";
+const restartStripLog =
+    "restart: the history head differs from the saved last-good request's; stripping signed thinking";
 
 async function serveNoticeBeforeCheckpoint(f: Oc2ContextFixture, earlierSummary: boolean) {
     if (earlierSummary) f.compartment(4);
@@ -276,6 +280,50 @@ async function failPendingLastGoodSave(f: Oc2ContextFixture) {
     } finally {
         competing.close();
     }
+}
+
+function holdLastGoodSaves() {
+    const immediate = globalThis.setImmediate;
+    const pending: (() => void)[] = [];
+    const scheduler = spyOn(globalThis, "setImmediate").mockImplementation((callback, ...args) => {
+        if (callback.name !== "saveDeferredLastGood") return immediate(callback, ...args);
+        // Isolate only the last-good writes. All other event-loop work runs as usual.
+        pending.push(() => callback(...args));
+        return immediate(() => {});
+    });
+    return { pending, restore: () => scheduler.mockRestore() };
+}
+
+async function serveHeldWithPendingSaves(
+    f: Oc2ContextFixture,
+    pending: ReturnType<typeof holdLastGoodSaves>["pending"],
+) {
+    const boundary = await serveNoticeBeforeCheckpoint(f, false);
+    expect(pending).toHaveLength(1);
+    pending.shift()!();
+    const old = loadPersistedLkgSlot(f.db, f.session)!;
+    expect(old.jsonPrefix).toBe(getInMemorySlot(f.session)?.jsonPrefix);
+    await publishHistoryOverNotice(f, boundary, true, false);
+    const pass = addThinking(f, 211_000, { storeThinking: true });
+    const held = await pass();
+    const latest = getInMemorySlot(f.session)!;
+    expect(held.bytes).toContain(thinking);
+    expect(held.logs).toContainEqual(expect.stringContaining("held=true reason=heavy_reasoning"));
+    expect(latest.jsonPrefix).not.toBe(old.jsonPrefix);
+    expect(latest.capturedAt).toBeGreaterThan(old.capturedAt);
+    expect(durableLastGoodDigest(f)).toBe(foldDigest(old.jsonPrefix));
+    expect(pending).toHaveLength(2);
+    return { old, latest, pass, held };
+}
+
+async function expectColdStripOnce(pass: ReturnType<typeof addThinking>) {
+    const replay = await pass();
+    expect(replay.bytes).not.toContain(thinking);
+    expect(replay.bytes).toContain(newlyCoveredNotice);
+    expect(replay.logs.filter((line) => line.includes(restartStripLog))).toHaveLength(1);
+    const next = await pass();
+    expect(next.bytes).toBe(replay.bytes);
+    expect(next.logs.filter((line) => line.includes(restartStripLog))).toHaveLength(0);
 }
 
 for (const [i, earlierSummary] of [false, true].entries()) {
@@ -342,7 +390,122 @@ for (const [i, earlierSummary] of [false, true].entries()) {
     }
 }
 
-test("a restart before the new head's last-good request was saved drops the kept thinking once", async () => {
+test("graceful dispose saves the queued last-good request before a cold replay", async () => {
+    const f = await oc2ContextFixture(11531, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { latest, pass, held } = await serveHeldWithPendingSaves(f, saves.pending);
+        await f.restart();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(latest);
+        expect(saves.pending).toHaveLength(2);
+        const cold = await pass();
+        expect(cold.bytes).toBe(held.bytes);
+        expect(cold.logs.some((line) => line.includes(restartStripLog))).toBe(false);
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a superseded deferred last-good callback cannot replace the disposed request", async () => {
+    const f = await oc2ContextFixture(11532, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { latest } = await serveHeldWithPendingSaves(f, saves.pending);
+        await f.disposeHook();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(latest);
+        saves.pending.shift()!();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(latest);
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("dispose gives up once with the writer held and the cold pass strips thinking once", async () => {
+    const f = await oc2ContextFixture(11533, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { old, pass } = await serveHeldWithPendingSaves(f, saves.pending);
+        const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
+        const { timeout } = f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+        const competing = openTestDb(file);
+        const logStart = f.sessionLogs().length;
+        try {
+            competing.exec("BEGIN IMMEDIATE");
+            // SQLite supplies the bounded attempt. Release the lock only after dispose
+            // signals completion, and then run the queued saves to check they do not retry.
+            await f.disposeHook();
+            expect(f.db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout });
+            expect(
+                f
+                    .sessionLogs()
+                    .slice(logStart)
+                    .filter((line) => line.includes("publication given up")),
+            ).toEqual([
+                expect.stringMatching(
+                    /Last-good dispose publication given up:.*database is locked/,
+                ),
+            ]);
+        } finally {
+            competing.close();
+        }
+        for (const save of saves.pending.splice(0)) save();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(old);
+        await f.restart();
+        await expectColdStripOnce(pass);
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("dispose does not replace a different request already stored at a later capture time", async () => {
+    const f = await oc2ContextFixture(11534, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { old, latest } = await serveHeldWithPendingSaves(f, saves.pending);
+        const other = {
+            ...old,
+            jsonPrefix: old.jsonPrefix.replace(newlyCoveredNotice, "The other instance's notice."),
+            capturedAt: latest.capturedAt + 1,
+        };
+        expect(saveLkgSlotToDb(f.db, f.session, other)).toBe(true);
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(other);
+        await f.disposeHook();
+        for (const save of saves.pending.splice(0)) save();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(other);
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("ordering limit: a later identical save does not advance the stored time, so a cold pass can still strip thinking once", async () => {
+    const f = await oc2ContextFixture(11535, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { old, latest, pass } = await serveHeldWithPendingSaves(f, saves.pending);
+        // Use the two actual captured heads, and place the distinct capture between
+        // two identical publications from another writer in the wall-clock ordering.
+        const first = { ...latest, capturedAt: 1 };
+        const disposed = { ...old, capturedAt: 2 };
+        expect(saveLkgSlotToDb(f.db, f.session, first)).toBe(true);
+        expect(saveLkgSlotToDb(f.db, f.session, { ...first, capturedAt: 3 })).toBe(true);
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(first);
+        expect(saveLkgSlotToDb(f.db, f.session, disposed, undefined, { onlyIfNewer: true })).toBe(
+            true,
+        );
+        expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(disposed);
+        await f.restartAfterKill();
+        await expectColdStripOnce(pass);
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a kill before the new head's last-good request was saved drops the kept thinking once", async () => {
     const f = await oc2ContextFixture(11509, boundModel);
     try {
         const boundary = await serveNoticeBeforeCheckpoint(f, false);
@@ -385,9 +548,8 @@ test("a restart before the new head's last-good request was saved drops the kept
         // bytes before it; resending it behind a head the provider may not
         // have seen risks a rejected request, so the cold pass removes it
         // (the request is still sent, only without that block). This test
-        // pins that behaviour. It should change to "kept" once a cold pass
-        // can tell a head that was served from one a refused pass wrote.
-        await f.restart();
+        // pins that behaviour when there was no orderly dispose.
+        await f.restartAfterKill();
         const replay = await pass();
         const messagesWithoutThinking = held.draft.messages.map((message) => ({
             ...message,

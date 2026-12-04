@@ -752,6 +752,11 @@ export function getInMemorySlot(sessionId: string): LkgSlot | undefined {
     return entry ? copySlotForRead(entry.slot) : undefined;
 }
 
+/** Identify a single capture without exposing its mutable slot or hydrating from disk. */
+export function getInMemorySlotIdentity(sessionId: string): object | undefined {
+    return lkgHeapHolder.entries.get(sessionId);
+}
+
 export function getSlot(sessionId: string): LkgSlot | undefined {
     const entry = lkgHeapHolder.entries.get(sessionId);
     if (!entry) {

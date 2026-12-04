@@ -202,6 +202,84 @@ describe("LKG durable write discipline", () => {
         }
     });
 
+    it("the dispose upsert replaces an older capture with one conditional row statement", () => {
+        const { db, raw } = fixture();
+        try {
+            const latest = { ...slot, capturedAt: 2, jsonPrefix: '[{"text":"new"}]' };
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            const prepare = spyOn(db, "prepare");
+            try {
+                expect(saveLkgSlotToDb(db, "ses", latest, undefined, { onlyIfNewer: true })).toBe(
+                    true,
+                );
+                const rowStatements = prepare.mock.calls
+                    .map(([sql]) => sql)
+                    .filter((sql) => /\blkg_slots\b/.test(sql));
+                expect(rowStatements).toEqual([
+                    expect.stringMatching(
+                        /^INSERT INTO lkg_slots[\s\S]*WHERE lkg_slots\.captured_at < excluded\.captured_at$/,
+                    ),
+                ]);
+            } finally {
+                prepare.mockRestore();
+            }
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(latest);
+        } finally {
+            raw.close();
+        }
+    });
+
+    it("the dispose upsert skips newer and same-time captures without touching their slices", () => {
+        const { db, raw } = fixture();
+        try {
+            const saved = { ...slot, capturedAt: 2, jsonPrefix: '[{"text":"stored"}]' };
+            expect(saveLkgSlotToDb(db, "ses", saved)).toBe(true);
+            const changes = raw.query("SELECT total_changes() AS count");
+            const before = changes.get();
+            const prepare = spyOn(db, "prepare");
+            try {
+                expect(saveLkgSlotToDb(db, "ses", slot, undefined, { onlyIfNewer: true })).toBe(
+                    true,
+                );
+                expect(
+                    saveLkgSlotToDb(db, "ses", { ...slot, capturedAt: 2 }, undefined, {
+                        onlyIfNewer: true,
+                    }),
+                ).toBe(true);
+                const rowStatements = prepare.mock.calls
+                    .map(([sql]) => sql)
+                    .filter((sql) => /\blkg_slots\b/.test(sql));
+                expect(rowStatements).toEqual([
+                    expect.stringMatching(
+                        /^INSERT INTO lkg_slots[\s\S]*WHERE lkg_slots\.captured_at < excluded\.captured_at$/,
+                    ),
+                    expect.stringMatching(
+                        /^INSERT INTO lkg_slots[\s\S]*WHERE lkg_slots\.captured_at < excluded\.captured_at$/,
+                    ),
+                ]);
+            } finally {
+                prepare.mockRestore();
+            }
+            expect(changes.get()).toEqual(before);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(saved);
+        } finally {
+            raw.close();
+        }
+    });
+
+    it("an ordinary save still replaces a different slot with an explicit earlier capture time", () => {
+        const { db, raw } = fixture();
+        try {
+            expect(saveLkgSlotToDb(db, "ses", { ...slot, capturedAt: 2, jsonPrefix: "[]" })).toBe(
+                true,
+            );
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(slot);
+        } finally {
+            raw.close();
+        }
+    });
+
     it("bounds LKG pruning to 25 slices and resumes orphan cleanup without a replayable partial prefix", () => {
         const { db, raw } = fixture();
         try {
