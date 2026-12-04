@@ -3465,6 +3465,9 @@ describe("runCompartmentAgent", () => {
             { id: "m-2", role: "assistant", text: `eligible head two ${"detail ".repeat(150)}` },
             { id: "m-3", role: "user", text: `tail ${"context ".repeat(3000)}` },
         ]);
+        // The transform prepares ordinal ranks before triggering the historian.
+        // This direct runner call needs the same prerequisite to test the stale boundary.
+        await warmRecompFixtureOrdinals("ses-stale-tail");
         const db = openDatabase();
 
         // Tag the eligible head so a successful publish also queues drop ops —
@@ -3549,6 +3552,131 @@ describe("runCompartmentAgent", () => {
         // accumulated pending ops can finally drain (no starvation).
         expect(getPendingOps(db, "ses-stale-tail").length).toBeGreaterThan(0);
         expect(getOrCreateSessionMeta(db, "ses-stale-tail").compartmentInProgress).toBe(false);
+    });
+
+    it("defers a cold ordinal warm-up and summarizes on the next eligible run", async () => {
+        useTempDataHome("compartment-runner-cold-ordinals-");
+        const sessionId = "ses-historian-cold-ordinals";
+        createOpenCodeDb(sessionId, [
+            { id: "m-1", role: "user", text: `eligible request ${"detail ".repeat(150)}` },
+            { id: "m-2", role: "assistant", text: `eligible response ${"detail ".repeat(150)}` },
+            { id: "m-3", role: "user", text: `current request ${"context ".repeat(3000)}` },
+        ]);
+        const db = openDatabase();
+        const get = mock(async () => ({ data: { directory: "/tmp/cold-ordinals" } }));
+        const create = mock(async () => ({ data: { id: "ses-agent-cold-ordinals" } }));
+        const prompt = mock(async () => ({}));
+        const messages = mock(async () => ({
+            data: [
+                {
+                    info: { role: "assistant", time: { created: 1 } },
+                    parts: [
+                        {
+                            type: "text",
+                            text: '<compartment start="1" end="2" title="Eligible head"><p1>Head summary</p1></compartment>',
+                        },
+                    ],
+                },
+            ],
+        }));
+        const client = {
+            session: { get, create, prompt, messages, delete: mock(async () => ({})) },
+        } as unknown as PluginContext["client"];
+        const runAtTrigger = () => {
+            const boundarySnapshot = resolveOpenCodeProtectedTailBoundary({
+                db,
+                sessionId,
+                mode: "trigger",
+                contextLimit: 8_000,
+                executeThresholdPercentage: 65,
+                usage: { percentage: 95, inputTokens: 7_600 },
+                usageSource: "live",
+            });
+            expect(hasRunnableCompartmentWindow(boundarySnapshot)).toBe(true);
+            return runCompartmentAgentWithLease({
+                client,
+                db,
+                sessionId,
+                directory: "/tmp",
+                historianChunkTokens: 10_000,
+                boundarySnapshot,
+            });
+        };
+
+        const enteredWarmup = Promise.withResolvers<void>();
+        const releaseWarmup = Promise.withResolvers<void>();
+        const prepare = rawOrdinalWarmup.prewarmRawSessionOrdinalsForDb;
+        const warming = releaseWarmup.promise.then(() =>
+            withReadOnlySessionDb((reader) => prepare(reader, sessionId)),
+        );
+        const warmup = spyOn(rawOrdinalWarmup, "prewarmRawSessionOrdinalsForDb").mockImplementation(
+            () => {
+                enteredWarmup.resolve();
+                return warming;
+            },
+        );
+        // Fire only the ordinal preparation deadline while its result is held.
+        const deadline: { fire?: () => void } = {};
+        const schedule = globalThis.setTimeout;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+            callback: (...args: unknown[]) => void,
+            delay?: number,
+            ...args: unknown[]
+        ) => {
+            if (delay !== 250) return schedule(callback, delay, ...args);
+            const handle = schedule(() => {}, 0);
+            clearTimeout(handle);
+            deadline.fire = () => callback(...args);
+            return handle;
+        }) as typeof setTimeout);
+        const log = spyOn(logger, "sessionLog");
+        const runs = db.prepare(
+            `SELECT status, failure_reason, compartments_produced FROM historian_runs
+             WHERE session_id = ? ORDER BY id`,
+        );
+        let run: Promise<void> | undefined;
+        try {
+            run = runAtTrigger();
+            await Promise.race([enteredWarmup.promise, run]);
+            expect(deadline.fire).toBeDefined();
+            deadline.fire?.();
+            await run;
+
+            expect(runs.all(sessionId)).toEqual([
+                {
+                    status: "noop",
+                    failure_reason: "ordinals_not_ready: ordinal warm-up still running",
+                    compartments_produced: 0,
+                },
+            ]);
+            expect(log).toHaveBeenCalledWith(
+                sessionId,
+                expect.stringContaining("historian deferred: exact ordinals not ready"),
+            );
+            expect(get).not.toHaveBeenCalled();
+            expect(create).not.toHaveBeenCalled();
+            expect(prompt).not.toHaveBeenCalled();
+            expect(messages).not.toHaveBeenCalled();
+            expect(getCompartments(db, sessionId)).toHaveLength(0);
+            expect(getHistorianFailureState(db, sessionId).failureCount).toBe(0);
+            expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(false);
+        } finally {
+            log.mockRestore();
+            timer.mockRestore();
+            warmup.mockRestore();
+            releaseWarmup.resolve();
+            try {
+                expect(await warming).toBe("warm");
+            } finally {
+                await run;
+            }
+        }
+
+        await runAtTrigger();
+        expect(messages).toHaveBeenCalledTimes(1);
+        expect(getCompartments(db, sessionId)).toMatchObject([
+            { startMessage: 1, endMessage: 2, title: "Eligible head" },
+        ]);
     });
 
     // Regression: a synchronous runner no-op (stale/empty snapshot, nothing to
