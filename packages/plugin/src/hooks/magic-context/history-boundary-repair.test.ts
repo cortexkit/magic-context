@@ -120,6 +120,44 @@ function captureBoundaryRead(database: Database) {
 }
 
 describe("repairMissingHistoryBoundary", () => {
+    it.each([
+        "store",
+        "committed revert",
+    ] as const)("prepares %s retirement before BEGIN IMMEDIATE and applies it in the transaction", (path) => {
+        const database = seed();
+        const trace: string[] = [];
+        const exec = database.exec.bind(database);
+        const execSpy = spyOn(database, "exec").mockImplementation((sql) => {
+            trace.push(sql);
+            return exec(sql);
+        });
+        try {
+            const result = repairMissingHistoryBoundary({
+                db: database,
+                sessionId: SESSION,
+                isInHostStore: store(["m-2", "m-4"]),
+                removedByCommittedRevert:
+                    path === "committed revert" ? new Set(["m-6"]) : undefined,
+                onRetire: () => {
+                    trace.push("prepare host retirement");
+                    return () => {
+                        trace.push("apply retirement");
+                        return undefined;
+                    };
+                },
+            });
+            expect(result.kind).toBe("repaired");
+            expect(trace).toEqual([
+                "prepare host retirement",
+                "BEGIN IMMEDIATE",
+                "apply retirement",
+                "COMMIT",
+            ]);
+        } finally {
+            execSpy.mockRestore();
+        }
+    });
+
     it("store checks transfer only sequence and end id, not compartment bodies", () => {
         const database = seed();
         database

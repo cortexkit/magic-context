@@ -664,7 +664,7 @@ export function checkHistoryBoundary(
             sessionId: sessionID,
             isInHostStore: (messageId) =>
                 storeHasSession ? reader.sequenceForId(sessionID, messageId) !== undefined : null,
-            onRetire: () => {
+            onRetire: () => () => {
                 clearRecompStaging(db, sessionID);
                 return undefined;
             },
