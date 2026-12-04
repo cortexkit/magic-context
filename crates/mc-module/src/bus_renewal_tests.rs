@@ -2372,6 +2372,72 @@ async fn a_kept_socket_ends_its_outage_on_reconnect_without_a_session_call() {
 }
 
 #[tokio::test]
+async fn a_reconnect_hidden_from_the_state_observer_restarts_the_disconnect_clock() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let proxy = ReconnectProxy::start(&server).await;
+    let (bus, provider) = counted_local_bus(proxy.addr, proxy.addr, None, false);
+    // Hold only the production observer task. The real NATS connection and
+    // its callbacks keep running, so its state watch coalesces the reconnect.
+    let observer = bus.reachability.hold_observer();
+    let (connection, lease) = {
+        let session = bus.session().await.unwrap();
+        (
+            session.connection.as_ref().unwrap().clone(),
+            session.lease.as_ref().unwrap().clone(),
+        )
+    };
+    let mut state = connection.connection_state();
+    enter_renewal_window(&bus, proxy.addr).await;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(answer("ckbus_new_reason"));
+
+    proxy.cut.send(()).unwrap();
+    tokio::time::timeout(
+        NATS_IO,
+        state.wait_for(|state| *state == NatsConnectionState::Disconnected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bus.session().await.err().as_deref(),
+        Some("ckbus_new_reason")
+    );
+    let first = bus.reachability.outage_since().unwrap();
+
+    proxy.allow.send(()).unwrap();
+    tokio::time::timeout(
+        NATS_IO,
+        state.wait_for(|state| *state == NatsConnectionState::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    proxy.cut.send(()).unwrap();
+    tokio::time::timeout(
+        NATS_IO,
+        state.wait_for(|state| *state == NatsConnectionState::Disconnected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // No observer sample saw the intervening Connected state. The second
+    // disconnect timestamp on the connection must still replace the first.
+    let second = bus.reachability.outage_since().unwrap();
+    assert!(second > first, "the second outage inherited the first clock");
+    assert_eq!(lease.disconnected_at(), Some(second));
+    assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
+    observer.notify_one();
+}
+
+#[tokio::test]
 async fn reinstalling_a_kept_socket_preserves_its_continuity() {
     let Some(server) = LocalNats::start().await else {
         return;

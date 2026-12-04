@@ -11,7 +11,11 @@ const DEGRADE_AFTER: Duration = Duration::from_secs(60);
 /// The health hook can sample the installed connection without taking the
 /// session lock, which publishers and renewal may hold across network I/O.
 #[derive(Clone)]
-pub(super) struct Reachability(Arc<Mutex<State>>);
+pub(super) struct Reachability {
+    state: Arc<Mutex<State>>,
+    #[cfg(test)]
+    observer_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+}
 
 struct State {
     observed: Option<Observed>,
@@ -64,11 +68,24 @@ impl State {
 
 impl Reachability {
     pub(super) fn new(started: Instant) -> Self {
-        Self(Arc::new(Mutex::new(State {
-            observed: None,
-            published: false,
-            since: Some(started),
-        })))
+        Self {
+            state: Arc::new(Mutex::new(State {
+                observed: None,
+                published: false,
+                since: Some(started),
+            })),
+            #[cfg(test)]
+            observer_gate: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_observer(&self) -> Arc<tokio::sync::Notify> {
+        // Let connection callbacks run while this observer waits. Tokio's
+        // state watch can then coalesce a complete reconnect between samples.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.observer_gate.lock().unwrap() = Some(gate.clone());
+        gate
     }
 
     pub(super) fn install(
@@ -76,14 +93,20 @@ impl Reachability {
         connection: Option<&NatsConnection>,
         lease: Option<&Arc<LocalLease>>,
     ) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.sample();
         let nats =
             connection.map(|connection| (connection.client(), connection.connection_state()));
         let observer = nats.as_ref().map(|(_, events)| {
             let mut events = events.clone();
-            let current = Arc::downgrade(&self.0);
+            let current = Arc::downgrade(&self.state);
+            #[cfg(test)]
+            let observer_gate = self.observer_gate.lock().unwrap().clone();
             tokio::spawn(async move {
+                #[cfg(test)]
+                if let Some(gate) = observer_gate {
+                    gate.notified().await;
+                }
                 while events.changed().await.is_ok() {
                     let Some(current) = current.upgrade() else {
                         break;
@@ -106,14 +129,14 @@ impl Reachability {
     /// Stop reporting a session as available to callers without losing the
     /// observation of the socket it still holds.
     pub(super) fn unpublish(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.sample();
         state.published = false;
     }
 
     #[cfg(test)]
     pub(super) fn discard(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.sample();
         state.observed = None;
         state.published = false;
@@ -122,7 +145,7 @@ impl Reachability {
 
     /// `(session installed or its kept socket reachable, continuously unreachable for at least a minute)`.
     pub(super) fn health(&self) -> (bool, bool) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let reachable = state.sample();
         (
             state.published || reachable,
@@ -133,13 +156,13 @@ impl Reachability {
     }
 
     pub(super) fn outage_since(&self) -> Option<Instant> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.sample();
         state.since
     }
 
     #[cfg(test)]
     pub(super) fn recorded_outage_start(&self) -> Option<Instant> {
-        self.0.lock().unwrap().since
+        self.state.lock().unwrap().since
     }
 }
