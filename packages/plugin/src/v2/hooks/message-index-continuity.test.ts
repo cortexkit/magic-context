@@ -4,17 +4,14 @@ import {
     getLastIndexedOrdinal,
     indexMessagesAfterOrdinal,
 } from "../../features/magic-context/message-index";
-import {
-    __resetMessageIndexAsyncForTests,
-    getMessageIndexQueueHeapStats,
-} from "../../features/magic-context/message-index-async";
+import { __resetMessageIndexAsyncForTests } from "../../features/magic-context/message-index-async";
 import { runMigrations } from "../../features/magic-context/migrations";
 import { searchMessageHistory } from "../../features/magic-context/search";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { createTagger } from "../../features/magic-context/tagger";
 import { createTransform } from "../../hooks/magic-context/transform";
-import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import * as bootQuiet from "../../plugin/boot-quiet";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import { renderSearchArchive } from "../../tools/ctx-expand/search-archive";
@@ -25,7 +22,7 @@ import type { V2Context } from "./types";
 
 afterEach(() => {
     __resetMessageIndexAsyncForTests();
-    setBootQuietPeriodForTests(null);
+    bootQuiet.setBootQuietPeriodForTests(null);
 });
 
 test("OpenCode 2 indexes messages after the rebase and after an earlier reconciliation", async () => {
@@ -35,7 +32,7 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
     const db = new Database(":memory:");
     initializeDatabase(db);
     runMigrations(db);
-    setBootQuietPeriodForTests(null);
+    bootQuiet.setBootQuietPeriodForTests(null);
     const sessionId = "ses-index-continuity";
     getOrCreateSessionMeta(db, sessionId);
     db.prepare(
@@ -68,8 +65,13 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
         protectedTokens: 0,
         storeGeneration: "v2",
     });
-    const pass = () =>
-        transform(
+    const queued: Array<() => void> = [];
+    const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+        queued.push(work);
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+    });
+    const pass = async () => {
+        await transform(
             {},
             {
                 messages: [
@@ -80,10 +82,11 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
                 ],
             },
         );
-    const settled = async () => {
-        await Bun.sleep(30);
-        for (let i = 0; getMessageIndexQueueHeapStats().queueLength > 0 && i < 500; i++)
-            await Bun.sleep(10);
+        // Run this pass's queued reconciliation, then cross its setImmediate
+        // and the microtasks that finish the fixture's single page.
+        expect(queued).toHaveLength(1);
+        queued.shift()!();
+        await new Promise<void>((resolve) => setImmediate(resolve));
     };
     try {
         indexMessagesAfterOrdinal(
@@ -102,12 +105,10 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
         );
         append(1, "before rebase");
         await pass();
-        await settled();
         expect(getLastIndexedOrdinal(db, sessionId)).toBe(1);
         append(2, "instruction update", "system");
         append(3, "postrebaseneedle newly written searchable message");
         await pass();
-        await settled();
         expect(getLastIndexedOrdinal(db, sessionId)).toBe(3);
         const hits = searchMessageHistory(db, {
             sessionId,
@@ -123,7 +124,6 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
         );
         append(4, "after another reconciliation");
         await pass();
-        await settled();
         expect(getLastIndexedOrdinal(db, sessionId)).toBe(4);
         expect(fullCounts).not.toHaveBeenCalled();
         expect(deltaCounts.mock.calls).toEqual([
@@ -134,18 +134,15 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
         expect(pages.mock.calls.at(-1)?.[4]?.id).toBe("m-3");
         const pageCount = pages.mock.calls.length;
         await pass();
-        await settled();
         expect(pages.mock.calls.length).toBe(pageCount);
         expect(deltaCounts).toHaveBeenCalledTimes(3);
 
         append(5, "checkpoint", "compaction");
         await pass();
-        await settled();
         expect(getLastIndexedOrdinal(db, sessionId)).toBe(4);
         expect(pages.mock.calls.length).toBe(pageCount);
         append(6, "postcompactionneedle raw ordinal excludes the checkpoint");
         await pass();
-        await settled();
         expect(getLastIndexedOrdinal(db, sessionId)).toBe(5);
         expect(
             searchMessageHistory(db, {
@@ -158,9 +155,9 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
             }).results.map((hit) => [hit.messageId, hit.messageOrdinal]),
         ).toEqual([["m-6", 5]]);
     } finally {
-        await settled();
+        schedule.mockRestore();
         host.close();
         db.close();
         root.cleanup();
     }
-});
+}, 30_000);

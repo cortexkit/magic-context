@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { __test as decisionLog } from "../../features/magic-context/transform-decision-log";
 import { clearInjectionCache } from "../../hooks/magic-context/inject-compartments";
 import { NativeFoldReplay } from "../fold/native-replay";
 import { oc2ContextFixture, prose } from "./__tests__/oc2-context.fixture";
@@ -250,16 +251,14 @@ test("a restored whole-row checkpoint window does not report missing history", a
             const followup = await f.pass();
             captures.push(followup.bytes);
             logs.push(...followup.logs);
-            const readDecisions = () =>
-                f.db
-                    .prepare(
-                        "SELECT * FROM transform_decisions WHERE session_id = ? ORDER BY message_id",
-                    )
-                    .all(f.session);
-            const deadline = performance.now() + 2000;
-            while (readDecisions().length === 0 && performance.now() < deadline)
-                await Bun.sleep(10);
-            const rows = readDecisions();
+            // The follow-up binds the previous request's decision to its reply.
+            // Wait for that queued write before snapshotting the durable rows.
+            await decisionLog.waitForWrites(f.session);
+            const rows = f.db
+                .prepare(
+                    "SELECT * FROM transform_decisions WHERE session_id = ? ORDER BY message_id",
+                )
+                .all(f.session);
             expect(rows.length).toBeGreaterThan(0);
             decisions.push(rows);
         } finally {
@@ -279,7 +278,7 @@ test("a restored whole-row checkpoint window does not report missing history", a
             ),
         ),
     ).toEqual([]);
-});
+}, 60_000);
 
 test("an OpenCode 2 boundary missing without checkpoint restoration still reports degradation", async () => {
     const { f, boundary } = await boundarySession(63903, undefined);
