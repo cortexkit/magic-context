@@ -1309,6 +1309,13 @@ const BOX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BOX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 /// The session with rows in every moved table.
 const MOVED: &str = "wire-moved";
+
+/// The session an app refusal names in its detail. A refusal for a moving or
+/// moved chat says which session it is about, because one app request can name
+/// several.
+fn app_session(session: &str) -> Value {
+    json!({"harness": HARNESS, "runner": RUNNER, "session": session})
+}
 /// A session with no `context.db` rows at all.
 const EMPTY: &str = "wire-empty";
 /// A session whose only snapshot is one no store can hold.
@@ -1480,7 +1487,10 @@ async fn a_session_moves_to_another_machine_and_back_over_the_real_wire() {
     );
     assert_eq!(
         b.app_read(MOVED).await.unwrap_err(),
-        ("session_moving".to_owned(), Some(json!({"cut": CUT})))
+        (
+            "session_moving".to_owned(),
+            Some(json!({"cut": CUT, "session": app_session(MOVED)}))
+        )
     );
     let report = b.play("wire-b-other").await.unwrap();
     assert!(report.call_errors.is_empty(), "{:?}", report.call_errors);
@@ -1494,7 +1504,10 @@ async fn a_session_moves_to_another_machine_and_back_over_the_real_wire() {
     assert_eq!(released, json!({"enforced": true}));
     assert_eq!(
         a.app_read(MOVED).await.unwrap_err(),
-        ("session_moved".to_owned(), Some(json!({"holder": BOX_B})))
+        (
+            "session_moved".to_owned(),
+            Some(json!({"holder": BOX_B, "session": app_session(MOVED)}))
+        )
     );
     let refused = a.play(MOVED).await.unwrap_err();
     assert!(
@@ -1621,7 +1634,10 @@ async fn a_session_moves_to_another_machine_and_back_over_the_real_wire() {
     not_gated(a.app_read(MOVED).await);
     assert_eq!(
         b.app_read(MOVED).await.unwrap_err(),
-        ("session_moved".to_owned(), Some(json!({"holder": BOX_A})))
+        (
+            "session_moved".to_owned(),
+            Some(json!({"holder": BOX_A, "session": app_session(MOVED)}))
+        )
     );
     eprintln!(
         "wire time: a_session_moves_to_another_machine_and_back_over_the_real_wire took {:.1}s",
