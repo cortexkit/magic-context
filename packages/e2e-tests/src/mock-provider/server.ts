@@ -85,6 +85,14 @@ export interface MockResponse {
     openaiOutput?: unknown[];
     /** Simulate the Responses API ending at the provider's output-token limit. */
     openaiIncomplete?: boolean;
+    /**
+     * Test-only: stream each Responses `output_text` as several deltas, cut at
+     * these UTF-16 offsets (offsets outside the text are ignored). By default
+     * the whole text goes out as one delta. Used to check that a host that
+     * parses tags in the streamed text gets the same result when a tag is
+     * split across deltas.
+     */
+    openaiTextDeltaCuts?: readonly number[];
     /** Stop reason reported to the caller. */
     stop_reason?: "end_turn" | "tool_use" | "max_tokens" | "stop_sequence";
     /**
@@ -822,15 +830,26 @@ export class MockProvider {
                                 contentPart.type === "output_text" &&
                                 typeof contentPart.text === "string"
                             ) {
-                                send({
-                                    type: "response.output_text.delta",
-                                    sequence_number: sequenceNumber++,
-                                    item_id: item.id,
-                                    output_index: outputIndex,
-                                    content_index: contentIndex,
-                                    delta: contentPart.text,
-                                    logprobs: [],
-                                });
+                                const text = contentPart.text;
+                                const cuts = [
+                                    0,
+                                    ...(scripted.openaiTextDeltaCuts ?? []).filter(
+                                        (cut) => cut > 0 && cut < text.length,
+                                    ),
+                                    text.length,
+                                ].sort((a, b) => a - b);
+                                for (let piece = 0; piece + 1 < cuts.length; piece++) {
+                                    if (cuts[piece] === cuts[piece + 1] && text.length > 0) continue;
+                                    send({
+                                        type: "response.output_text.delta",
+                                        sequence_number: sequenceNumber++,
+                                        item_id: item.id,
+                                        output_index: outputIndex,
+                                        content_index: contentIndex,
+                                        delta: text.slice(cuts[piece], cuts[piece + 1]),
+                                        logprobs: [],
+                                    });
+                                }
                                 send({
                                     type: "response.output_text.done",
                                     sequence_number: sequenceNumber++,
