@@ -1000,6 +1000,104 @@ async fn cancelled_callers_cannot_bypass_the_dial_pause() {
     assert_eq!(attempts.into_inner().unwrap(), [0, 5, 15]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancelled_attempts_never_error_a_usable_socket() {
+    let mut errors = Vec::new();
+    let provider = credentials();
+    let route = provider.clone() as Arc<dyn CredentialProvider>;
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, ready).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let dials = std::cell::Cell::new(0);
+    for second in 0..=180u64 {
+        let tick = start + Duration::from_secs(second);
+        tokio::time::advance(tick.saturating_duration_since(tokio::time::Instant::now())).await;
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            owner.open(
+                std::future::ready(Ok(route.clone())),
+                |_| {
+                    dials.set(dials.get() + 1);
+                    std::future::pending::<Result<Arc<LocalLease>, String>>()
+                },
+                || SocketStatus::Usable,
+            ),
+        )
+        .await;
+        if let Ok(Err(error)) = result {
+            errors.push(("dial", second, error));
+        }
+    }
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+    assert_eq!(dials.get(), 6);
+
+    let slow = Arc::new(SlowRenewal {
+        inner: credentials(),
+        starts: Mutex::default(),
+    });
+    let route = slow.clone() as Arc<dyn CredentialProvider>;
+    let mut owner = LeaseOwner::default();
+    let lease = owner
+        .open(std::future::ready(Ok(route.clone())), ready, || {
+            SocketStatus::Down(None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    let start = tokio::time::Instant::now();
+    for second in 0..=180u64 {
+        let tick = start + Duration::from_secs(second);
+        tokio::time::advance(tick.saturating_duration_since(tokio::time::Instant::now())).await;
+        if let Ok(Err(error)) = tokio::time::timeout(
+            Duration::from_millis(500),
+            owner.open(std::future::ready(Ok(route.clone())), ready, || {
+                SocketStatus::Usable
+            }),
+        )
+        .await
+        {
+            errors.push(("renew", second, error));
+        }
+    }
+    // Cancellation never turns a working socket into a caller-visible error,
+    // whether the caller starts I/O or arrives inside its reserved pause.
+    assert!(errors.is_empty(), "errors on a usable socket: {errors:?}");
+    assert_eq!(slow.inner.issues.load(Ordering::SeqCst), 1);
+    let renewals: Vec<u64> = slow
+        .starts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|at| (*at - start).as_secs())
+        .collect();
+    assert_eq!(renewals, [0, 5, 15, 35, 75, 135]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_first_dial_reports_the_placeholder_code() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, ready).await.unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        open_owner_at(
+            &mut owner,
+            &provider,
+            |_| std::future::pending::<Result<Arc<LocalLease>, String>>(),
+            || SocketStatus::Down(None),
+        ),
+    )
+    .await;
+    // The cancelled dial supplied no result to save in its reserved pause.
+    // A down caller inside that pause gets the placeholder, not a made-up
+    // result from an attempt that never completed.
+    let code = open_owner_at(&mut owner, &provider, ready, || SocketStatus::Down(None))
+        .await
+        .err();
+    assert_eq!(code.as_deref(), Some("nats_connect_backoff"));
+}
+
 #[tokio::test]
 async fn failed_renewal_does_not_retire_the_working_socket() {
     let Some(server) = LocalNats::start().await else {
@@ -2373,6 +2471,37 @@ async fn terminal_nonce_refusal_is_named_only_by_the_lease_owner() {
     }
     assert_eq!(provider.calls(), ["issue", "sign"]);
     assert_eq!(log.count("ckbus_grant_refused"), 1, "{}", log.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn nonce_signing_refusal_follows_answer_class() {
+    let cases = [
+        (CredentialError::Transport("timeout".into()), false),
+        (answer("route_busy"), false),
+        (answer("ckbus_not_ready"), false),
+        (answer("ckbus_grant_refused"), false),
+        (CredentialError::Invalid("ckbus_invalid_signature".into()), true),
+        (answer("ckbus_new_reason"), true),
+        (answer("ckbus_credential_superseded"), true),
+    ];
+    for (error, refuses) in cases {
+        let provider = credentials();
+        let mut owner = LeaseOwner::default();
+        let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+        assert!(!lease.refuses_nonce());
+        lease.record_sign(Some(error.clone()));
+        assert_eq!(lease.refuses_nonce(), refuses, "{}", error.code());
+        lease.record_sign(None);
+        // A granted signature clears the socket-local answer. A fresh-class
+        // answer remains in the shared key cell because the key itself is gone.
+        let fresh = refusal_class(&error) == Some(RefusalClass::Fresh);
+        assert_eq!(
+            lease.refuses_nonce(),
+            fresh,
+            "after a granted signature: {}",
+            error.code()
+        );
+    }
 }
 
 #[tokio::test]
