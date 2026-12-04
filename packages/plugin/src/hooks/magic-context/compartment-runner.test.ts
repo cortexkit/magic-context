@@ -2055,6 +2055,14 @@ describe("runCompartmentAgent", () => {
         const db = openDatabase();
         const projectDirectory = "/tmp/post-commit-registration";
         const onPublished = mock(() => undefined);
+        const registrationFailed = Promise.withResolvers<void>();
+        const sessionLog = spyOn(logger, "sessionLog").mockImplementation((sid, message) => {
+            if (
+                sid === "ses-post-commit-registration" &&
+                message === "project registration after publish failed:"
+            )
+                registrationFailed.resolve();
+        });
         const ensureProjectRegistered = mock(async () => {
             throw new Error("embedding provider unavailable");
         });
@@ -2081,16 +2089,20 @@ describe("runCompartmentAgent", () => {
             },
         } as unknown as PluginContext["client"];
 
-        await runCompartmentAgentWithLease({
-            client,
-            db,
-            sessionId: "ses-post-commit-registration",
-            historianChunkTokens: 10_000,
-            directory: "/tmp",
-            ensureProjectRegistered,
-            onCompartmentStatePublished: onPublished,
-        });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        try {
+            await runCompartmentAgentWithLease({
+                client,
+                db,
+                sessionId: "ses-post-commit-registration",
+                historianChunkTokens: 10_000,
+                directory: "/tmp",
+                ensureProjectRegistered,
+                onCompartmentStatePublished: onPublished,
+            });
+            await registrationFailed.promise;
+        } finally {
+            sessionLog.mockRestore();
+        }
 
         expect(getCompartments(db, "ses-post-commit-registration")).toHaveLength(1);
         expect(loadProtectedTailMeta(db, "ses-post-commit-registration").priorBoundaryOrdinal).toBe(
@@ -3768,18 +3780,16 @@ describe("registerActiveCompartmentRun", () => {
             resolveCompressor = resolve;
         });
 
-        registerActiveCompartmentRun(sessionId, pending);
+        const active = registerActiveCompartmentRun(sessionId, pending);
 
         // While the compressor is still running, a later historian-start check
         // must see the active run and know to bail out. This is the whole
         // point of the race fix — without registration, historian could start
         // on top of the compressor and both would write compartments.
-        expect(getActiveCompartmentRun(sessionId)).toBeDefined();
+        expect(getActiveCompartmentRun(sessionId)).toBe(active);
 
         resolveCompressor?.();
-        await pending;
-        // Give the .finally() callback a tick to run.
-        await new Promise((r) => setTimeout(r, 0));
+        await active.promise;
 
         expect(getActiveCompartmentRun(sessionId)).toBeUndefined();
     });
@@ -3798,12 +3808,11 @@ describe("registerActiveCompartmentRun", () => {
             // Simulate the caller-side swallow (matches real compressor dispatch).
         });
 
-        registerActiveCompartmentRun(sessionId, pending);
-        expect(getActiveCompartmentRun(sessionId)).toBeDefined();
+        const active = registerActiveCompartmentRun(sessionId, pending);
+        expect(getActiveCompartmentRun(sessionId)).toBe(active);
 
         rejectCompressor?.(new Error("simulated compressor failure"));
-        await getActiveCompartmentRun(sessionId);
-        await new Promise((r) => setTimeout(r, 0));
+        await active.promise;
 
         expect(getActiveCompartmentRun(sessionId)).toBeUndefined();
     });
@@ -3819,21 +3828,20 @@ describe("registerActiveCompartmentRun", () => {
         const first = new Promise<void>((resolve) => {
             resolveFirst = resolve;
         });
-        registerActiveCompartmentRun(sessionId, first);
+        const original = registerActiveCompartmentRun(sessionId, first);
 
         const second = new Promise<void>((resolve) => {
             // Never resolve during test
             void resolve;
         });
-        registerActiveCompartmentRun(sessionId, second);
+        const replacement = registerActiveCompartmentRun(sessionId, second);
 
         resolveFirst?.();
-        await first;
-        await new Promise((r) => setTimeout(r, 0));
+        await original.promise;
 
         // The second registration must still be surfaced — the first's
         // finally must not have stomped it.
-        expect(getActiveCompartmentRun(sessionId)).toBeDefined();
+        expect(getActiveCompartmentRun(sessionId)).toBe(replacement);
     });
 });
 
