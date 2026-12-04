@@ -18,6 +18,21 @@
 //! followed. A record still in `sending` (the process stopped before the
 //! runner named the run) is never followed.
 //!
+//! The answer is used only for the question this build would ask now. The
+//! send record keeps the identity of what was sent ([`run::send_identity`]:
+//! the system prompt, the complete fitted prompt, the parameters that shape
+//! the answer and the validation options). The follow builds the same send
+//! from the store as it is now, with the code a send uses, and gives the
+//! record up when the identities differ: a new build's texts, a changed
+//! setting, or an earlier summary changed since all do that.
+//!
+//! A retry's run (a child named `…:retryN`) is never followed. The sending
+//! process reports all runs of a routing decision together when it ends,
+//! and the record names only the newest, so a follower could not report
+//! the earlier ones as the sender would have. After a restart during a
+//! retry, that decision's usage is not reported to routing, as for any run
+//! a restart interrupted before runs were followed.
+//!
 //! A followed run's outcome is reported to routing exactly as the process
 //! that sent it reports it: the same decision, the same usage run id, the
 //! same outcome and the same token counts. Routing counts a report once per
@@ -209,13 +224,25 @@ pub(crate) fn inherited(
         supersede(db, session, &record.send.stage_key, reason);
         None
     };
+    // The sending process reports every run of a routing decision together
+    // at its end, and the record names only the newest one. A retry's
+    // earlier runs cannot be reported as the sender would have, so a retry
+    // is never followed: its usage goes unreported, as for any run a
+    // restart interrupts, and the next pass sends again.
+    if retry_of(&record.child) > 0 {
+        return give_up("retry_run");
+    }
     if record.visits >= turn_two::UNKNOWN_MAX_VISITS {
         return give_up("too_many_visits");
     }
     if run::now_ms() - record.started_at >= turn_two::UNREACHABLE_MAX_AGE_MS {
         return give_up("too_old");
     }
-    let Some(shape) = record.shape.clone() else {
+    let Some(shape) = record
+        .shape
+        .clone()
+        .filter(|_| record.send_digest.is_some())
+    else {
         return give_up("record_incomplete");
     };
     if record.send.chunk.0 != from || cut.is_some_and(|cut| cut >= from) {
@@ -300,13 +327,10 @@ fn recorded_model(model: &Value, shape: &Shape) -> Option<(ModelRef, String)> {
 }
 
 /// The id a summary run's usage is reported under: the one the process that
-/// sent it would have used for the child that answered.
+/// sent it would have used for the child that answered, the first of its
+/// routing decision.
 fn usage_id(child: &str) -> String {
-    let root = run::summary_run_id(child);
-    match retry_of(child) {
-        0 => format!("{root}:turn1"),
-        retry => format!("{root}:turn1:retry{retry}"),
-    }
+    format!("{}:turn1", run::summary_run_id(child))
 }
 
 /// Which attempt of its routing decision `child` was: 0 for the first, `n`
@@ -320,16 +344,9 @@ fn retry_of(child: &str) -> usize {
 }
 
 /// How a followed run ended, for routing: the outcome the process that sent
-/// it reports for the same end ([`Failure::routing_outcome`]), and whether
-/// that outcome is the run's own. A wait after a retry is reported by the
-/// sending process as the earlier attempt's failure, which a follower cannot
-/// see; it is not reported by the follower.
-fn routing_end(failure: &Failure, has_usage: bool) -> (Outcome, bool) {
-    let own = !matches!(
-        failure,
-        Failure::AccountWait(_) | Failure::NeverRan(_) | Failure::PaidThenWait { .. }
-    );
-    (failure.routing_outcome(has_usage), own)
+/// it reports for the same end ([`Failure::routing_outcome`]).
+fn routing_end(failure: &Failure, has_usage: bool) -> Outcome {
+    failure.routing_outcome(has_usage)
 }
 
 /// Why a follow ends before it reads the run's answer.
@@ -374,62 +391,60 @@ async fn run_state<C: RunnerClient>(
     }
 }
 
-/// The chunk the record names, rebuilt from `entries` and cut as it was
-/// sent, when it is the same chunk asked the same way.
+/// The chunk the record names, rebuilt from `entries` by the code a send
+/// uses, when it is the same chunk asked the same question.
 struct Rebuilt {
     entries: Vec<Entry>,
     chunk: chunk::Chunk,
     input: String,
 }
 
-fn rebuild(
+async fn rebuild<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
     entries: Vec<Entry>,
     follow: &Follow,
     job: &Request,
-    prompts: &SummaryPrompts,
+    recorded: run::Recorded<'_>,
+    prompts: &Arc<SummaryPrompts>,
 ) -> Result<Rebuilt, &'static str> {
     let Follow { record, shape, .. } = follow;
-    let counter = crate::count::Counter::for_model(Some(&shape.route_key));
     let (start, end) = record.send.chunk;
-    let mut chunk = chunk::build_with(&entries, u64::MAX, chunk::Lines::PerMessage, counter)
-        .filter(|chunk| {
-            chunk.validation.start_index == start
-                && chunk.validation.end_index == end
-                && turn_one::source_digest(&entries, start, end) == shape.source_digest
-        })
-        .ok_or("chunk_changed")?;
-    chunk.has_more = shape.has_more;
-    // A new build or changed settings may ask another question; its answer
-    // to the old one is not used.
-    if run::prompt_digest(job, &chunk, prompts) != shape.prompt_digest {
+    let built = match run::rebuild_turn_one(client, db, job, &entries, recorded, prompts).await {
+        Ok(Some(built)) => built,
+        Ok(None) => return Err("chunk_changed"),
+        Err(_) => return Err("prompts_unavailable"),
+    };
+    if built.chunk.validation.start_index != start
+        || built.chunk.validation.end_index != end
+        || turn_one::source_digest(&entries, start, end) != shape.source_digest
+    {
+        return Err("chunk_changed");
+    }
+    // A new build, a changed setting or a changed store would send another
+    // question; the answer to the old one is not used.
+    if record.send_digest.as_deref() != Some(built.identity.as_str()) {
         return Err("prompts_changed");
     }
-    let input = run::truncate_to(&chunk.input, shape.chunk_tokens, counter);
     Ok(Rebuilt {
         entries,
-        chunk,
-        input,
+        chunk: built.chunk,
+        input: built.input,
     })
 }
 
-/// Report the run's outcome to routing as the process that sent it does,
-/// when this process can: a retry's run is reported only with its own usage
-/// and outcome, which the sending process reports the same way. A refusal is
-/// logged once and changes nothing else; a duplicate is no refusal.
-#[allow(clippy::too_many_arguments)]
+/// Report the run's outcome to routing as the process that sent it does. A
+/// refusal is logged once and changes nothing else; a duplicate is no
+/// refusal.
 async fn report<C: Router>(
     client: &C,
     session: &SessionRef,
     stage: &str,
-    child: &str,
     decision_id: &str,
     deadline: tokio::time::Instant,
-    (outcome, own): (Outcome, bool),
+    outcome: Outcome,
     usage: &[(String, StepUsage)],
 ) {
-    if retry_of(child) > 0 && (usage.is_empty() || !own) {
-        return;
-    }
     for refusal in run::settle_route_answered(client, decision_id, deadline, outcome, usage).await {
         let refusal = match refusal.code.as_str() {
             "report_conflict" => "report_conflict",
@@ -482,11 +497,13 @@ pub(super) async fn run<C: RunnerClient + Router>(
     let Ok(prompts) = SummaryPrompts::for_context(job.memory_context.as_ref()) else {
         return give_up("prompts_unavailable");
     };
-    // The reply is checked with the options it was asked under.
+    // The reply is checked with the options it was asked under, and the
+    // send is rebuilt from the same messages it was built from.
     let mut asked_job = job.clone();
     asked_job.emergency = shape.emergency;
     asked_job.force_keep_last_compartment = shape.force_keep_last_compartment;
     asked_job.auto_promote = shape.auto_promote;
+    asked_job.until = shape.until;
     let child = Child {
         session: SessionRef::new(
             session.runner.clone(),
@@ -494,6 +511,18 @@ pub(super) async fn run<C: RunnerClient + Router>(
             record.child.clone(),
         ),
         project_root: job.project_root.clone(),
+    };
+    let window = fit::Window {
+        counter: crate::count::Counter::for_model(Some(&shape.route_key)),
+        context_window: shape.context_window,
+    };
+    let recorded = run::Recorded {
+        child: &child,
+        model: &model,
+        decision_id: &decision_id,
+        route_key: &shape.route_key,
+        output_tokens: shape.output_tokens,
+        window,
     };
     let run_id = record.run_id.clone();
     // A stop is watched from before the first read of the runner, and ends
@@ -528,21 +557,24 @@ pub(super) async fn run<C: RunnerClient + Router>(
         run_state = %state.as_deref().unwrap_or("unread"),
         "ck-mc: historian: following a first turn sent before a restart"
     );
-    // The messages the record names, read again in full: the same lines,
-    // cut the same way, are what the reply is checked against. After a stop
-    // they are read once the run's end is known.
+    // The messages the send was built from, read again in full, and the
+    // send built from them again: the same lines, cut the same way, are what
+    // the reply is checked against. After a stop they are read once the
+    // run's end is known.
     let mut rebuilt = None;
     if state.is_some() {
         let read = tokio::select! {
             biased;
             () = Reading::requested(reading.as_ref()) => None,
-            read = tokio::time::timeout_at(deadline, run::read_range(client, job)) => Some(read),
+            read = tokio::time::timeout_at(deadline, run::read_range(client, &asked_job)) => Some(read),
         };
         match read {
-            Some(Ok(Ok(entries))) => match rebuild(entries, follow, &asked_job, &prompts) {
-                Ok(chunk) => rebuilt = Some(chunk),
-                Err(reason) => return give_up(reason),
-            },
+            Some(Ok(Ok(entries))) => {
+                match rebuild(client, db, entries, follow, &asked_job, recorded, &prompts).await {
+                    Ok(chunk) => rebuilt = Some(chunk),
+                    Err(reason) => return give_up(reason),
+                }
+            }
             Some(_) => return kept("unread"),
             None => {}
         }
@@ -585,15 +617,14 @@ pub(super) async fn run<C: RunnerClient + Router>(
             result.as_ref().err().map(CallError::telemetry_class),
         );
     }
-    let settle = |end| {
+    let settle = |outcome| {
         report(
             client,
             session,
             stage,
-            &record.child,
             &decision_id,
             deadline,
-            end,
+            outcome,
             &usage,
         )
     };
@@ -612,29 +643,31 @@ pub(super) async fn run<C: RunnerClient + Router>(
         }
     };
     if reply.length_capped {
-        settle((Outcome::Failed, true)).await;
+        settle(Outcome::Failed).await;
         return give_up("reply_cut_off");
     }
     let rebuilt = match rebuilt {
         Some(rebuilt) => rebuilt,
         // Stopped before the messages were read, and the run had ended.
-        None => match tokio::time::timeout_at(deadline, run::read_range(client, job)).await {
-            Ok(Ok(entries)) => match rebuild(entries, follow, &asked_job, &prompts) {
-                Ok(rebuilt) => rebuilt,
-                Err(reason) => return give_up(reason),
-            },
-            _ => return kept("unread"),
-        },
+        None => {
+            match tokio::time::timeout_at(deadline, run::read_range(client, &asked_job)).await {
+                Ok(Ok(entries)) => {
+                    match rebuild(client, db, entries, follow, &asked_job, recorded, &prompts).await
+                    {
+                        Ok(rebuilt) => rebuilt,
+                        Err(reason) => return give_up(reason),
+                    }
+                }
+                _ => return kept("unread"),
+            }
+        }
     };
     let asked = Asked {
-        child,
-        model,
+        child: child.clone(),
+        model: model.clone(),
         decision_id: decision_id.clone(),
         output_tokens: shape.output_tokens,
-        window: fit::Window {
-            counter: crate::count::Counter::for_model(Some(&shape.route_key)),
-            context_window: shape.context_window,
-        },
+        window,
         system_tokens: shape.system_tokens,
         prompt_tokens: shape.prompt_tokens,
         prompts: &prompts,
@@ -652,7 +685,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         telemetry,
     ) {
         Ok(summarized) => {
-            settle((Outcome::Completed, true)).await;
+            settle(Outcome::Completed).await;
             validated()
                 .lock()
                 .expect("validated follows")
@@ -661,7 +694,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
             Ok(Some(summarized))
         }
         Err(_) => {
-            settle((Outcome::Failed, true)).await;
+            settle(Outcome::Failed).await;
             give_up("reply_invalid")
         }
     }
@@ -675,7 +708,7 @@ async fn ended_without_reply<R, G, K>(
     error: CallError,
     has_usage: bool,
     child: &str,
-    report: impl FnOnce((Outcome, bool)) -> R,
+    report: impl FnOnce(Outcome) -> R,
     give_up: G,
     kept: K,
 ) -> Result<Option<Summarized>, SummaryError>

@@ -937,50 +937,122 @@ struct BuiltTurnOne {
 /// during an ongoing turn.
 const MID_TURN_NOTE: &str = "\n\n`U (mid-turn):` marks words the person spoke during an ongoing turn. Include them in the preceding compartment: do not start a compartment or set `<unprocessed_from>` at that message unless it is the first message in this chunk.";
 
-/// A digest of everything a first turn asks besides the chat itself: the
-/// profile's texts, the system prompt with its language, the first-turn
-/// prompt's frame built around an empty chunk, the reply format, the
-/// second turn's text and the options its reply is validated with. A new
-/// build or a changed setting that would ask a different question gives a
-/// different digest; the same build and settings always give the same one.
-/// A process that follows another's run uses the answer only when the
-/// digests agree ([`super::follow`]).
-pub(super) fn prompt_digest(
-    job: &Request,
-    chunk: &chunk::Chunk,
-    prompts: &SummaryPrompts,
+/// The identity of a first turn's question: a sha256 over exactly what the
+/// runner is sent that shapes the answer, and the options the answer is
+/// validated with. `prompt` is the complete fitted first-turn prompt and
+/// `params` the summarizer parameters sent beside it ([`run_params`]: the
+/// model, the system prompt, the output limit, the temperature, the steps
+/// and the tools). The send's id, the routing decision, the session class,
+/// the cache and retention policies only say how the runner keeps and bills
+/// the run, so they are left out. The sending process records it with the
+/// run's id; a later process that follows the run rebuilds the same send
+/// ([`rebuild_turn_one`]) and uses the answer only when the identities agree
+/// ([`super::follow`]).
+pub(super) fn send_identity(
+    prompt: &str,
+    params: &Map<String, Value>,
+    mut options: ValidateOptions,
 ) -> String {
     use sha2::{Digest, Sha256};
+    // The offset numbers the session's summaries; it is not part of the
+    // question.
+    options.sequence_offset = 0;
+    let mut digest = Sha256::new();
+    for part in [
+        prompt.as_bytes().to_vec(),
+        serde_json::to_vec(params).expect("parameters serialize"),
+        serde_json::to_vec(&options).expect("options serialize"),
+    ] {
+        // Each part is preceded by its length, so no two different sends
+        // hash the same bytes.
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(&part);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// What a first turn's send record says about how it was asked, which a
+/// later process needs to build the same send again.
+#[derive(Clone, Copy)]
+pub(super) struct Recorded<'a> {
+    /// The child the turn ran in.
+    pub child: &'a Child,
+    pub model: &'a ModelRef,
+    pub decision_id: &'a str,
+    pub route_key: &'a str,
+    pub output_tokens: u64,
+    pub window: fit::Window,
+}
+
+/// A first turn built again by a later process.
+pub(super) struct RebuiltTurnOne {
+    pub chunk: chunk::Chunk,
+    /// The chunk's text as the prompt carries it.
+    pub input: String,
+    /// [`send_identity`] of the send this build makes from the same store.
+    pub identity: String,
+}
+
+/// The first turn this build would send for `job` over `entries` with the
+/// model and limits `recorded` names, built by the same code a send uses
+/// ([`build_turn_one`], [`run_params`]) and nothing sent. The references
+/// are read from `db` as they are now. `Ok(None)` when the entries make no
+/// chunk; `Err` names why no prompt could be built.
+pub(super) async fn rebuild_turn_one<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Request,
+    entries: &[cortexkit_role_compaction::read::Entry],
+    recorded: Recorded<'_>,
+    prompts: &Arc<SummaryPrompts>,
+) -> Result<Option<RebuiltTurnOne>, String> {
+    let references = fit::references(
+        &job.summaries,
+        prompts,
+        &job.session.session,
+        job.from,
+        Some((
+            db,
+            job.session.harness.as_str(),
+            job.session.session.as_str(),
+        )),
+    )?;
     let system = two_pass_system(
         &prompts.system,
         job.language.as_deref(),
         &prompts.categories,
     );
-    let frame = build_compartment_agent_prompt(&CompartmentPromptInputs {
-        seed_examples: "",
-        session_references: "",
-        project_memory: "",
-        input_source: "",
-        memory_enabled: job.memory_enabled,
-        user_observations_requested: false,
-        extraction_free: false,
-        anchored_facts: job.memory_enabled,
-        turn_one_instruction: &prompts.turn_one,
-    });
-    // The offset numbers the session's summaries; it is not part of the
-    // question.
-    let (_, mut options) = validation_inputs(job, chunk);
-    options.sequence_offset = 0;
-    let parts = json!([
-        prompts.digest,
-        system,
-        frame,
-        turn_one::FORMAT_INSTRUCTION,
-        MID_TURN_NOTE,
-        prompts.turn_two(&[]),
-        options,
-    ]);
-    format!("{:x}", Sha256::digest(parts.to_string().as_bytes()))
+    let target = Target {
+        model: recorded.model.clone(),
+        decision_id: recorded.decision_id.to_owned(),
+        output_tokens: recorded.output_tokens,
+        route_key: recorded.route_key.to_owned(),
+    };
+    let call = Call {
+        target: &target,
+        child_harness: &recorded.child.session.harness,
+        window: recorded.window,
+        deadline: tokio::time::Instant::now() + RUN_TIMEOUT,
+        system: &system,
+        prompts,
+        references: &references,
+        keep_child: job.keep_subagents,
+        attribution: None,
+    };
+    let built = match build_turn_one(job, entries, &call) {
+        Ok(Some(built)) => built,
+        Ok(None) => return Ok(None),
+        Err(Failure::NotSent(error)) => return Err(error),
+        Err(_) => return Err("the prompt could not be built".into()),
+    };
+    let temperature = client.child_temperature(recorded.child).await;
+    let params = run_params(&call.first_model(), temperature);
+    let (_, options) = validation_inputs(job, &built.chunk);
+    Ok(Some(RebuiltTurnOne {
+        identity: send_identity(&built.prompt, &params, options),
+        chunk: built.chunk,
+        input: built.input,
+    }))
 }
 
 /// Build the first turn before any send or publication can take place.
@@ -1133,7 +1205,7 @@ async fn summarize_on<C: RunnerClient>(
                 prompt_tokens,
                 memory_pack: call.prompts.categories.pack().map(str::to_owned),
                 source_digest: turn_one::source_digest(entries, chunk_range.0, chunk_range.1),
-                prompt_digest: prompt_digest(job, &chunk, call.prompts),
+                until: job.until,
             };
             Some(
                 records
@@ -1165,6 +1237,7 @@ async fn summarize_on<C: RunnerClient>(
         .map(|(send, records)| turn_one::Dispatch {
             db: records.db,
             stage_key: &send.stage_key,
+            options: validation_inputs(job, &chunk).1,
         });
     // A run this process waited for and could not use is given up here, so
     // no later module process follows it again.
@@ -2240,9 +2313,11 @@ async fn send_and_wait_inner<C: RunnerClient>(
         reading.named(&run_id);
     }
     // Kept before the wait starts, so a module process that starts after
-    // this one stops can follow the run instead of sending again.
+    // this one stops can follow the run instead of sending again, with the
+    // identity of what this send asked.
     if let Some(dispatch) = dispatch {
-        dispatch.record(&child.session.session, &run_id);
+        let identity = send_identity(prompt, &request.runner_params, dispatch.options);
+        dispatch.record(&child.session.session, &run_id, &identity);
     }
     follow_named_run(
         client,

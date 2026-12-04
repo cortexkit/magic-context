@@ -58,7 +58,7 @@ fn keep_dispatched(session: &Session) {
                 },
                 run::now_ms(),
             )?;
-            turn_one::dispatched(conn, &send.stage_key, "child", "run-1")?;
+            turn_one::dispatched(conn, &send.stage_key, "child", "run-1", "identity")?;
             conn.execute(
                 "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.moduleRun', 'an earlier process')",
                 [],

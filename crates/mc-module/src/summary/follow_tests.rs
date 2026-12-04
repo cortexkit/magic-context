@@ -44,6 +44,9 @@ enum End {
     AccountWait,
     /// Ended transient, with the runner's next try past the run's deadline.
     RetryLater,
+    /// Ended transient, with a retry allowed at once: the sender retries in
+    /// another child, whose run ends as `retry_end` says.
+    RetryNow,
 }
 
 /// A report as routing keys it: its decision and its delivery key.
@@ -72,6 +75,15 @@ struct Runner {
     cancels: Mutex<Vec<String>>,
     /// Whether the runner accepts a cancel; refused by default.
     cancel_accepted: Mutex<bool>,
+    /// Hold the run of the first retry active, and signal `retry_read` when
+    /// the module reads it: the sending process is then lost during a retry.
+    hold_retry: Mutex<bool>,
+    retry_read: tokio::sync::Notify,
+    /// How a retry's run ends after a [`End::RetryNow`].
+    retry_end: Mutex<End>,
+    /// The usage a run reports, by run id, instead of the usual numbers;
+    /// `None` reports none.
+    usage_by_run: Mutex<HashMap<String, Option<Value>>>,
     selects: Mutex<usize>,
     /// Every report body received, in order.
     received: Mutex<Vec<Value>>,
@@ -97,6 +109,10 @@ impl Runner {
             read: tokio::sync::Notify::new(),
             cancels: Mutex::default(),
             cancel_accepted: Mutex::new(false),
+            hold_retry: Mutex::new(false),
+            retry_read: tokio::sync::Notify::new(),
+            retry_end: Mutex::new(End::Completed),
+            usage_by_run: Mutex::default(),
             selects: Mutex::new(0),
             received: Mutex::default(),
             routed: Mutex::default(),
@@ -221,6 +237,11 @@ impl RunnerClient for Runner {
         sends.push((child.session.session.clone(), request));
         let mut reply = SendReply::new(states::ACTIVE);
         reply.run_id = Some(format!("run-{}", sends.len()));
+        if child.session.session.ends_with(":retry1")
+            && std::mem::take(&mut *self.hold_retry.lock().unwrap())
+        {
+            *self.active_reads.lock().unwrap() = None;
+        }
         Ok(reply)
     }
     async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
@@ -244,6 +265,9 @@ impl RunnerClient for Runner {
     ) -> Result<RunResult, ClientError> {
         *self.reads.lock().unwrap() += 1;
         self.read.notify_one();
+        if request.run_id == "run-2" {
+            self.retry_read.notify_one();
+        }
         {
             let mut active = self.active_reads.lock().unwrap();
             match active.as_mut() {
@@ -269,10 +293,19 @@ impl RunnerClient for Runner {
             ))
         };
         let facts = mc_mock_runner::child::facts_of(&prompt);
-        let mut result = match *self.end.lock().unwrap() {
+        let end = match *self.end.lock().unwrap() {
+            End::RetryNow if request.run_id != "run-1" => *self.retry_end.lock().unwrap(),
+            end => end,
+        };
+        let mut result = match end {
             End::Failed => failed("provider", "mock"),
             End::HostRefused => failed("host_refused", "host_refused"),
             End::AccountWait => failed("permanent", "account_limit_exhausted"),
+            End::RetryNow => {
+                let mut result = failed("transient", "transient");
+                result.error = result.error.map(|error| error.with_retry_after_secs(0.0));
+                result
+            }
             End::RetryLater => {
                 let mut result = failed("transient", "transient");
                 result.awaits = Some(
@@ -317,10 +350,16 @@ impl RunnerClient for Runner {
                 result
             }
         };
-        result.usage = Some(
-            serde_json::from_value(json!({"steps": 1, "unreported_steps": 0, "input_tokens": 900, "output_tokens": 40}))
-                .unwrap(),
-        );
+        let usage = self
+            .usage_by_run
+            .lock()
+            .unwrap()
+            .get(&request.run_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                Some(json!({"steps": 1, "unreported_steps": 0, "input_tokens": 900, "output_tokens": 40}))
+            });
+        result.usage = usage.map(|value| serde_json::from_value(value).unwrap());
         Ok(result)
     }
     async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
@@ -487,7 +526,8 @@ async fn a_named_run_is_kept_in_its_send_record_without_chat_text() {
         "systemTokens",
         "promptTokens",
         "sourceDigest",
-        "promptDigest",
+        "until",
+        "sendDigest",
         "moduleRun",
     ] {
         assert!(request.get(field).is_some(), "{field}: {request}");
@@ -848,14 +888,12 @@ async fn a_run_still_active_at_the_deadline_stays_recorded_for_a_later_visit() {
 }
 
 #[test]
-fn a_retry_childs_usage_keeps_its_retry_number() {
+fn a_retry_child_is_told_from_the_first_one() {
+    assert_eq!(retry_of("head:mc-summary:1-4:d:turn-one"), 0);
+    assert_eq!(retry_of("head:mc-summary:1-4:d:turn-one:retry2"), 2);
     assert_eq!(
         usage_id("head:mc-summary:1-4:d:turn-one"),
         "head:mc-summary:1-4:d:turn-one:turn1"
-    );
-    assert_eq!(
-        usage_id("head:mc-summary:1-4:d:turn-one:retry2"),
-        "head:mc-summary:1-4:d:turn-one:turn1:retry2"
     );
 }
 
@@ -877,7 +915,7 @@ fn a_shape_reads_back_as_written() {
         prompt_tokens: 20,
         memory_pack: Some("swe".into()),
         source_digest: "abc".into(),
-        prompt_digest: "def".into(),
+        until: 12,
     };
     let mut request = json!({"lane": "enabled"});
     shape.write(&mut request);
@@ -1264,7 +1302,7 @@ async fn an_answer_to_other_prompt_texts_is_given_up() {
             db.with_connection(|conn| {
                 conn.execute(
                     "UPDATE memory_stage_attempts
-                     SET request_json = json_set(request_json, '$.promptDigest', 'an older build')",
+                     SET request_json = json_set(request_json, '$.sendDigest', 'an older build')",
                     [],
                 )
             })
@@ -1334,35 +1372,85 @@ async fn a_followed_run_is_marked_recovered_in_its_run_record() {
     assert!(!sent.is_recovered());
 }
 
-/// A retry's run is reported only when its own usage and outcome are the
-/// whole report the sending process sends for it: a wait after a retry is
-/// reported by that process as the earlier attempt's failure, which a
-/// follower cannot see.
-#[tokio::test(start_paused = true)]
-async fn a_retry_run_is_reported_only_with_its_own_usage_and_outcome() {
-    for (end, reported) in [(End::AccountWait, false), (End::Completed, true)] {
-        let (_dir, db) = store();
-        let runner = Runner::new(end);
-        let job = job();
-        send_and_stop(&runner, &db, &job).await;
-        let root = runner.sends.lock().unwrap()[0].0.clone();
-        let child = format!("{root}:retry1");
-        db.with_connection(|conn| {
-            conn.execute(
-                "UPDATE memory_stage_attempts SET child_session_id = ?1",
-                [&child],
-            )
-        })
-        .unwrap();
-        let request = following(&db, &job).unwrap();
-        let _ = run::run(&runner, Some(&db), &request).await;
-        let expected = if reported {
-            vec![(Outcome::Completed, Some(format!("{root}:turn1:retry1")))]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(runner.reports(), expected, "{end:?}");
+/// The sending process is lost while the run of its first retry is active,
+/// before it reported anything: the record names the retry's child and run.
+async fn lose_during_retry(runner: &Runner, db: &ContextDb, job: &Request) {
+    *runner.hold_retry.lock().unwrap() = true;
+    tokio::select! {
+        biased;
+        () = runner.retry_read.notified() => {}
+        result = run::run(runner, Some(db), job) => {
+            panic!("the sender ended before it was lost: {result:?}")
+        }
     }
+    assert_eq!(runner.sends(), 2, "the first run and its retry");
+    assert!(records(db)[0].1.as_deref().unwrap().ends_with(":retry1"));
+    *runner.active_reads.lock().unwrap() = Some(0);
+    as_earlier_process(db);
+}
+
+/// A retry's run is given up when its chat is set up, before the runner is
+/// read; nothing is reported for its routing decision, and the next pass
+/// sends the chunk once.
+async fn assert_given_up_unread_and_sent_again_once(
+    runner: &Runner,
+    db: &ContextDb,
+    job: &Request,
+) {
+    let reads = *runner.reads.lock().unwrap();
+    let log = crate::test_log::capture();
+    assert!(
+        following(db, job).is_none(),
+        "a retry's run is not followed"
+    );
+    assert_eq!(states_of(db), ["superseded"]);
+    assert_eq!(
+        *runner.reads.lock().unwrap(),
+        reads,
+        "the runner is not read"
+    );
+    let text = log.text();
+    assert!(
+        text.contains("outcome=given_up") && text.contains("reason=retry_run"),
+        "{text}"
+    );
+    assert!(
+        runner.bodies("decision-1").is_empty(),
+        "nothing is reported"
+    );
+    *runner.end.lock().unwrap() = End::Completed;
+    assert!(run::run(runner, Some(db), job).await.unwrap().is_some());
+    assert_eq!(runner.sends(), 3, "the next pass sends once");
+    assert!(runner.bodies("decision-1").is_empty());
+}
+
+/// A first run that failed transient and paid, then a retry the process
+/// was lost during: the sending process would have reported both runs, so
+/// the retry is not followed.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_a_paid_first_run_is_given_up_unread_and_sent_again_once() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::RetryNow);
+    let job = job();
+    lose_during_retry(&runner, &db, &job).await;
+    assert_given_up_unread_and_sent_again_once(&runner, &db, &job).await;
+}
+
+/// An unpaid first run, then a paid retry that meets an account wait after
+/// the process was lost: not followed either.
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_met_an_account_wait_is_given_up_unread_and_sent_again_once() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::RetryNow);
+    *runner.retry_end.lock().unwrap() = End::AccountWait;
+    runner
+        .usage_by_run
+        .lock()
+        .unwrap()
+        .insert("run-1".into(), None);
+    let job = job();
+    lose_during_retry(&runner, &db, &job).await;
+    assert_given_up_unread_and_sent_again_once(&runner, &db, &job).await;
 }
 
 /// Routing refusing a follower's report is logged with a closed word and
@@ -1389,4 +1477,339 @@ async fn a_refused_report_is_logged_and_the_follow_goes_on() {
             && text.contains("refusal=report_conflict"),
         "{text}"
     );
+}
+
+/// Four messages from ordinal 5, each saying `topic`.
+fn entries_at_five(topic: &str) -> Vec<Entry> {
+    let mut entries = entries(topic);
+    for (offset, entry) in entries.iter_mut().enumerate() {
+        entry.ordinal = offset as u64 + 5;
+        entry.mid = format!("m{}", entry.ordinal);
+        entry.written_at = entry.ordinal;
+        for part in &mut entry.parts {
+            part.tag = Some(entry.ordinal);
+        }
+    }
+    entries
+}
+
+/// A job over messages 5 to 8 after one earlier summary of messages 1 to 4
+/// whose text is `text`: the first turn shows it as a session reference.
+fn job_after_summary(text: &str) -> Request {
+    let mut job = job();
+    job.from = 5;
+    job.until = 9;
+    job.summaries.push(crate::context_db::StoredCompartment {
+        sequence: 0,
+        start_message: 1,
+        end_message: 4,
+        start_message_id: "m1".into(),
+        end_message_id: "m4".into(),
+        title: "Earlier work".into(),
+        content: text.into(),
+        p1: Some(text.into()),
+        importance: 50,
+        ..crate::context_db::StoredCompartment::default()
+    });
+    job
+}
+
+/// An earlier summary shown beside the chunk is part of the question: an
+/// answer asked beside another text of it is given up, not used.
+#[tokio::test(start_paused = true)]
+async fn an_answer_asked_beside_another_reference_text_is_given_up() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    *runner.entries.lock().unwrap() = entries_at_five("the new chunk");
+    send_and_stop(&runner, &db, &job_after_summary("the old reference text")).await;
+    let log = crate::test_log::capture();
+    let request = following(&db, &job_after_summary("the replacement reference text"))
+        .expect("the record is followed");
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(states_of(&db), ["superseded"]);
+    assert_eq!(runner.sends(), 1, "nothing is sent");
+    assert!(runner.reports().is_empty());
+    assert!(log.text().contains("reason=prompts_changed"));
+}
+
+/// The routed model the scripted runner answers with.
+fn test_model() -> ModelRef {
+    ModelRef::new("test", "model")
+}
+
+/// The identity of the first turn this build sends for `job` over
+/// `entries` on `model` with `output_tokens`, built as a follower builds it.
+async fn identity_of(
+    db: &ContextDb,
+    job: &Request,
+    entries: &[Entry],
+    prompts: &Arc<SummaryPrompts>,
+    model: &ModelRef,
+    output_tokens: u64,
+) -> String {
+    let runner = Runner::new(End::Completed);
+    let child = Child {
+        session: SessionRef::new(
+            job.session.runner.clone(),
+            job.session.harness.clone(),
+            "child",
+        ),
+        project_root: None,
+    };
+    let recorded = run::Recorded {
+        child: &child,
+        model,
+        decision_id: "decision-1",
+        route_key: "test/model",
+        output_tokens,
+        window: fit::Window {
+            counter: crate::count::Counter::for_model(Some("test/model")),
+            context_window: 400_000,
+        },
+    };
+    run::rebuild_turn_one(&runner, db, job, entries, recorded, prompts)
+        .await
+        .unwrap()
+        .expect("a chunk")
+        .identity
+}
+
+fn prompts() -> Arc<SummaryPrompts> {
+    SummaryPrompts::for_context(None).unwrap()
+}
+
+#[tokio::test]
+async fn a_reference_text_is_part_of_the_identity() {
+    let (_dir, db) = store();
+    let entries = entries_at_five("the chunk");
+    let identity = |text: &'static str| {
+        let (db, entries) = (&db, &entries);
+        async move {
+            let job = job_after_summary(text);
+            identity_of(db, &job, entries, &prompts(), &test_model(), 32_000).await
+        }
+    };
+    assert_ne!(identity("one text").await, identity("another text").await);
+}
+
+#[tokio::test]
+async fn a_seed_example_is_part_of_the_identity() {
+    let (_dir, db) = store();
+    let (job, entries) = (job(), entries("the chunk"));
+    let shown = prompts();
+    assert!(
+        shown.seeds_per_call > 0 && !shown.seeds.is_empty(),
+        "the profile shows seed examples"
+    );
+    let mut changed = (*shown).clone();
+    for seed in &mut changed.seeds {
+        seed.block.push_str(" changed");
+    }
+    assert_ne!(
+        identity_of(&db, &job, &entries, &shown, &test_model(), 32_000).await,
+        identity_of(
+            &db,
+            &job,
+            &entries,
+            &Arc::new(changed),
+            &test_model(),
+            32_000
+        )
+        .await
+    );
+}
+
+/// A first turn carries no memory block: its facts are compared with the
+/// memories by the second turn. What memory changes in it is the memory
+/// setting, which asks for facts or for none.
+#[tokio::test]
+async fn the_memory_setting_is_part_of_the_identity() {
+    let (_dir, db) = store();
+    let entries = entries("the chunk");
+    let mut without = job();
+    without.memory_enabled = false;
+    assert_ne!(
+        identity_of(&db, &job(), &entries, &prompts(), &test_model(), 32_000).await,
+        identity_of(&db, &without, &entries, &prompts(), &test_model(), 32_000).await
+    );
+}
+
+/// Message 3 as words the person spoke during a turn: the prompt then marks
+/// them and carries the note on that mark.
+fn with_mid_turn_words(mut entries: Vec<Entry>) -> Vec<Entry> {
+    use cortexkit_role_compaction::read::HostFrame;
+    use cortexkit_role_llm_runner::attribution::host_frames::{
+        CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
+    };
+    entries[2] = Entry::new(
+        3,
+        "m3",
+        Role::System,
+        3,
+        vec![Part::new(
+            "words",
+            PartBody::Text {
+                text: format!(
+                    "{CLAUDE_CODE_MID_TURN_HEAD}message 3 the chunk{CLAUDE_CODE_MID_TURN_TAIL}"
+                )
+                .into(),
+            },
+        )
+        .with_tag(3)],
+    )
+    .with_host_frame(
+        HostFrame::new(
+            "words",
+            CLAUDE_CODE_MID_TURN,
+            CLAUDE_CODE_MID_TURN_HEAD.len() as u32,
+            CLAUDE_CODE_MID_TURN_TAIL.len() as u32,
+        ),
+        true,
+    )
+    .unwrap();
+    entries
+}
+
+#[tokio::test]
+async fn the_mid_turn_note_is_part_of_the_identity() {
+    let (_dir, db) = store();
+    let job = job();
+    let plain = entries("the chunk");
+    let framed = with_mid_turn_words(plain.clone());
+    let counter = crate::count::Counter::for_model(Some("test/model"));
+    let marks = |entries: &[Entry]| {
+        chunk::build_with(entries, u64::MAX, chunk::Lines::PerMessage, counter)
+            .unwrap()
+            .marks_mid_turn
+    };
+    assert!(marks(&framed) && !marks(&plain));
+    assert_ne!(
+        identity_of(&db, &job, &plain, &prompts(), &test_model(), 32_000).await,
+        identity_of(&db, &job, &framed, &prompts(), &test_model(), 32_000).await
+    );
+}
+
+#[tokio::test]
+async fn the_output_limit_is_part_of_the_identity() {
+    let (_dir, db) = store();
+    let (job, entries) = (job(), entries("the chunk"));
+    assert_ne!(
+        identity_of(&db, &job, &entries, &prompts(), &test_model(), 32_000).await,
+        identity_of(&db, &job, &entries, &prompts(), &test_model(), 16_000).await
+    );
+}
+
+#[tokio::test]
+async fn the_model_is_part_of_the_identity() {
+    let (_dir, db) = store();
+    let (job, entries) = (job(), entries("the chunk"));
+    assert_ne!(
+        identity_of(&db, &job, &entries, &prompts(), &test_model(), 32_000).await,
+        identity_of(
+            &db,
+            &job,
+            &entries,
+            &prompts(),
+            &ModelRef::new("test", "other"),
+            32_000
+        )
+        .await
+    );
+}
+
+/// The options a reply is validated with are not in the prompt, but an
+/// answer checked under other options is not the answer that was asked for.
+#[tokio::test]
+async fn the_validation_options_are_part_of_the_identity() {
+    let (_dir, db) = store();
+    let entries = entries("the chunk");
+    let mut emergency = job();
+    emergency.emergency = true;
+    assert_ne!(
+        identity_of(&db, &job(), &entries, &prompts(), &test_model(), 32_000).await,
+        identity_of(&db, &emergency, &entries, &prompts(), &test_model(), 32_000).await
+    );
+}
+
+/// Two module instances opened fresh over the store a send left build the
+/// identity the send recorded. (The prompt texts are cached per process, so
+/// both instances share them; the restart over the real wire is the proof
+/// across processes.)
+#[tokio::test(start_paused = true)]
+async fn two_fresh_module_instances_build_the_identity_the_send_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let (_, _, request) = records(&db).remove(0);
+    assert_eq!(request["routeKey"], "test/model");
+    assert_eq!(request["contextWindow"], 400_000);
+    let mut sent = job.clone();
+    sent.until = request["until"].as_u64().unwrap();
+    let entries = runner.entries.lock().unwrap().clone();
+    let output_tokens = request["outputTokens"].as_u64().unwrap();
+    let mut built = Vec::new();
+    for _ in 0..2 {
+        let fresh = ContextDb::open(&path).unwrap();
+        built.push(
+            identity_of(
+                &fresh,
+                &sent,
+                &entries,
+                &prompts(),
+                &test_model(),
+                output_tokens,
+            )
+            .await,
+        );
+    }
+    assert_eq!(built[0], built[1]);
+    assert_eq!(request["sendDigest"].as_str(), Some(built[0].as_str()));
+}
+
+/// Four messages, each larger than a chunk's whole budget.
+fn large_entries() -> Vec<Entry> {
+    (1..=4)
+        .map(|ordinal| {
+            let mut part = Part::new(
+                "p",
+                PartBody::Text {
+                    text: format!("message {ordinal} {}", "word ".repeat(60_000)).into(),
+                },
+            );
+            part.tag = Some(ordinal);
+            let role = if ordinal % 2 == 1 {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            Entry::new(ordinal, format!("m{ordinal}"), role, ordinal, vec![part])
+        })
+        .collect()
+}
+
+/// A chunk cut to its budget left messages out. The follower reads the
+/// messages up to where the send read them, so it builds the same send and
+/// uses the answer.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_cut_to_its_budget_is_followed_over_the_messages_it_was_built_from() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    *runner.entries.lock().unwrap() = large_entries();
+    let mut job = job();
+    job.force_keep_last_compartment = true;
+    send_and_stop(&runner, &db, &job).await;
+    let (_, _, recorded) = &records(&db)[0];
+    assert_eq!(recorded["hasMore"], true, "{recorded}");
+    assert!(recorded["chunkEnd"].as_u64().unwrap() < 4, "{recorded}");
+    let log = crate::test_log::capture();
+    let request = following(&db, &job).expect("the record is followed");
+    let followed = run::run(&runner, Some(&db), &request).await.unwrap();
+    assert!(followed.is_some(), "{}", log.text());
+    assert_eq!(runner.sends(), 1);
 }

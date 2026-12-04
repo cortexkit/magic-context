@@ -88,11 +88,10 @@ pub struct Shape {
     /// A digest of the chunk's messages (ordinal, id and content digest of
     /// each), so a later process can tell the same messages from changed ones.
     pub source_digest: String,
-    /// A digest of the prompt texts and validation options the turn was
-    /// asked with ([`crate::summary::run::prompt_digest`]): a later process,
-    /// usually a new build, uses the answer only when its own texts and
-    /// options give the same digest.
-    pub prompt_digest: String,
+    /// The first ordinal of the protected tail when the turn was built: the
+    /// messages were read up to it and the prompt was fitted with it, so a
+    /// later process rebuilds the same prompt from the same range.
+    pub until: u64,
 }
 
 impl Shape {
@@ -113,7 +112,7 @@ impl Shape {
             "promptTokens": self.prompt_tokens,
             "memoryPack": self.memory_pack,
             "sourceDigest": self.source_digest,
-            "promptDigest": self.prompt_digest,
+            "until": self.until,
             "moduleRun": module_run(),
         });
         if let (Some(request), Value::Object(fields)) = (request.as_object_mut(), fields) {
@@ -141,7 +140,7 @@ impl Shape {
             prompt_tokens: number("promptTokens")?,
             memory_pack: text("memoryPack"),
             source_digest: text("sourceDigest")?,
-            prompt_digest: text("promptDigest")?,
+            until: number("until")?,
         })
     }
 }
@@ -269,16 +268,21 @@ pub fn allocate(
 pub(crate) struct Dispatch<'a> {
     pub db: &'a crate::context_db::ContextDb,
     pub stage_key: &'a str,
+    /// The options the reply will be validated with: part of the identity
+    /// of the question that is recorded beside the run's id.
+    pub options: crate::summary::validate::ValidateOptions,
 }
 
 impl Dispatch<'_> {
-    /// Record that the runner named `run_id` for the send in `child`. One
-    /// single-row update; a failure is logged and leaves the record as it
-    /// was, so a later module process sends the chunk again as before.
-    pub(crate) fn record(&self, child: &str, run_id: &str) {
+    /// Record that the runner named `run_id` for the send in `child`, with
+    /// `send_digest`, the identity of what was sent
+    /// ([`crate::summary::run::send_identity`]). One single-row update; a
+    /// failure is logged and leaves the record as it was, so a later module
+    /// process sends the chunk again as before.
+    pub(crate) fn record(&self, child: &str, run_id: &str, send_digest: &str) {
         if let Err(error) = self
             .db
-            .with_connection(|conn| dispatched(conn, self.stage_key, child, run_id))
+            .with_connection(|conn| dispatched(conn, self.stage_key, child, run_id, send_digest))
         {
             tracing::warn!(
                 stage = %self.stage_key,
@@ -290,20 +294,22 @@ impl Dispatch<'_> {
 }
 
 /// The runner named `run_id` for the send of `stage_key` in `child`: keep
-/// both and mark the send `dispatched`. A retry in another child names a
-/// new run, which replaces the one before it.
+/// both, with the identity of what was sent, and mark the send
+/// `dispatched`. A retry in another child names a new run, which replaces
+/// the one before it.
 pub fn dispatched(
     conn: &Connection,
     stage_key: &str,
     child: &str,
     run_id: &str,
+    send_digest: &str,
 ) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE memory_stage_attempts
          SET state = 'dispatched', child_session_id = ?2,
-             request_json = json_set(request_json, '$.runId', ?3)
+             request_json = json_set(request_json, '$.runId', ?3, '$.sendDigest', ?4)
          WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
-        params![stage_key, child, run_id],
+        params![stage_key, child, run_id, send_digest],
     )
 }
 
@@ -323,6 +329,9 @@ pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
 pub struct Dispatched {
     pub send: Send,
     pub run_id: String,
+    /// The identity of what was sent, written with the run's id; `None` in a
+    /// record that lacks it.
+    pub send_digest: Option<String>,
     pub child: String,
     pub started_at: i64,
     /// The model and routing decision it ran on, as [`SendInput::model`].
@@ -395,6 +404,10 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
             chunk: (start, end),
         },
         run_id: run_id.to_owned(),
+        send_digest: request
+            .get("sendDigest")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         child,
         started_at,
         model: request["model"].clone(),
