@@ -42,6 +42,7 @@ import { createMessagesTransformHandler } from "../../plugin/messages-transform"
 import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import { forkCloneFilter } from "../../v2/fork-inheritance";
+import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
 import { loadPersistedLkgSlot } from "./lkg-persist";
 import { dropSlot, getInMemorySlot, resetLkgSlotsForTest } from "./lkg-slot";
 import { requestPendingMaterialization } from "./pending-materialization";
@@ -869,8 +870,7 @@ for (const host of HOSTS)
             ).toBe(true);
             const served = JSON.parse(JSON.stringify(out.messages));
             expect(JSON.parse(getInMemorySlot(sessionId)?.jsonPrefix ?? "null")).toEqual(served);
-            // The deferred save runs after the pass returns.
-            await new Promise((resolve) => setTimeout(resolve, 20));
+            await drainLastGoodSaves();
             expect(JSON.parse(loadPersistedLkgSlot(s.db, sessionId)?.jsonPrefix ?? "null")).toEqual(
                 served,
             );
