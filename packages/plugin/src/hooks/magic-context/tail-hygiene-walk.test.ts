@@ -977,17 +977,8 @@ describe("tail hygiene image content memoization", () => {
 
 describe("tail hygiene walk performance", () => {
     it("tokenizes each rendered character exactly once, whatever the rendered size", () => {
-        // This is the load-invariant half of the linear-cost claim, and it is the one
-        // that always runs. "One pass over the rendered text" is a statement about
-        // WORK, not about elapsed time: the walk must hand every rendered character to
-        // the tokenizer exactly once and must not re-scan the text as it grows. Both
-        // of those are exact counts, so a busy machine cannot change the answer — a
-        // wall-clock ratio can be moved by a single scheduler stall, which is how the
-        // ratio form of this test kept reading red on shared runners (10.66ms against
-        // a 10.31ms bound derived from a 1.29ms small sample).
-        //
-        // A regression that re-read the text per tag, per part, or per pass would show
-        // up here as more calls or more characters, at any load.
+        // The text work is bounded separately from the traversal of message objects.
+        // Each rendered character should reach the tokenizer exactly once.
         const tags = [tag(1, "perf:p0", "message")];
         const workAt = (tokens: number, marker: string) => {
             // The walk memoizes token counts by content, so each size needs content no
@@ -1023,32 +1014,27 @@ describe("tail hygiene walk performance", () => {
         );
     });
 
-    it("scales linearly with rendered size (250k tokens cost at most ~5x 50k)", () => {
-        // The wall-clock form of the same claim. Even measured as same-process medians
-        // the ratio starves on a loaded shared runner: the 50k sample is small enough
-        // (1–3ms) that one scheduler stall in the 250k sample moves the ratio past any
-        // honest bound. So the bound is asserted only where wall-clock budgets mean
-        // something and recorded otherwise; the count-based test above carries the
-        // invariant everywhere else.
-        const tags = [tag(1, "perf:p0", "message")];
-        const timeAt = (tokens: number): number => {
-            const messages = [textMessage("perf", "token ".repeat(tokens))];
-            const durations: number[] = [];
-            for (let iteration = 0; iteration < 25; iteration += 1) {
-                const start = performance.now();
-                measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() });
-                durations.push(performance.now() - start);
-            }
-            durations.sort((left, right) => left - right);
-            return durations[Math.floor(durations.length / 2)];
+    it("visits the message array a linear number of times as the rendered tail grows", () => {
+        const visitsAt = (count: number): number => {
+            let visits = 0;
+            const input = Array.from({ length: count }, (_, i) =>
+                textMessage(`perf-${i}`, "token ".repeat(1_000)),
+            );
+            const messages = new Proxy(input, {
+                get(target, key, receiver) {
+                    if (typeof key === "string" && /^\d+$/.test(key)) visits += 1;
+                    return Reflect.get(target, key, receiver);
+                },
+            });
+            const tags = input.map((_, i) => tag(i + 1, `perf-${i}:p0`, "message"));
+            expect(
+                measureTailHygiene({ messages, tags, protectedTagNumbers: new Set() }).parts,
+            ).toHaveLength(count);
+            expect(visits).toBeGreaterThanOrEqual(count);
+            expect(visits).toBeLessThanOrEqual(12 * count);
+            return visits;
         };
-        const small = timeAt(50_000);
-        const large = timeAt(250_000);
-        console.log(`tail-hygiene-walk p50: 50k=${small.toFixed(3)}ms 250k=${large.toFixed(3)}ms`);
-        if (process.env.MC_PERF_GATE) {
-            expect(large).toBeLessThan(Math.max(small, 0.2) * 8);
-            expect(large).toBeLessThan(30);
-        }
+        expect(visitsAt(250)).toBe(5 * visitsAt(50));
     });
 });
 
