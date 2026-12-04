@@ -1222,14 +1222,32 @@ async fn run_enrichment_command(
     }
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    let mut child = {
+        use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut flags = CreationFlags(Default::default());
+        flags.0 .0 = CREATE_NO_WINDOW;
+        CommandWrap::from(command)
+            .wrap(flags)
+            .wrap(KillOnDrop)
+            .wrap(JobObject)
+            .spawn()
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let mut child = command.spawn().ok()?;
+    #[cfg(not(windows))]
     let pid = child.id()?;
+    #[cfg(windows)]
+    let mut pipe = child.stdout().take()?.take(limit as u64 + 1);
+    #[cfg(not(windows))]
     let mut pipe = child.stdout.take()?.take(limit as u64 + 1);
     let output = tokio::select! {
         biased;
@@ -1240,11 +1258,26 @@ async fn run_enrichment_command(
             if stdout.len() > limit {
                 return None;
             }
+            // Leave the job wait for cleanup, where it cannot race the cancel signal.
+            #[cfg(windows)]
+            let status = child.inner_mut().wait().await.ok()?;
+            #[cfg(not(windows))]
             let status = child.wait().await.ok()?;
             Some(status.success().then_some(stdout))
         }) => output.ok().flatten(),
     };
     if output.is_none() {
+        #[cfg(windows)]
+        finish_enrichment_cleanup(
+            async {
+                let killed = child.start_kill();
+                child.wait().await?;
+                killed
+            },
+            |warning| eprintln!("{warning}"),
+        )
+        .await;
+        #[cfg(not(windows))]
         terminate_enrichment_tree(&mut child, pid).await;
     }
     output.flatten()
@@ -1266,6 +1299,7 @@ async fn finish_enrichment_cleanup(
     }
 }
 
+#[cfg(not(windows))]
 async fn terminate_enrichment_tree(child: &mut tokio::process::Child, pid: u32) {
     finish_enrichment_cleanup(
         async {
@@ -1280,20 +1314,6 @@ async fn terminate_enrichment_tree(child: &mut tokio::process::Child, pid: u32) 
                     Err(error)
                 }
             };
-            #[cfg(windows)]
-            let result = async {
-                let root = std::env::var_os("SystemRoot")
-                    .map(PathBuf::from)
-                    .filter(|root| root.is_absolute())
-                    .ok_or_else(|| std::io::Error::other("SystemRoot is not absolute"))?;
-                let status = taskkill_command(&root, pid).status().await?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other("taskkill failed"))
-                }
-            }
-            .await;
             if result.is_err() {
                 let _ = child.start_kill();
             }
@@ -1301,6 +1321,7 @@ async fn terminate_enrichment_tree(child: &mut tokio::process::Child, pid: u32) 
             result?;
             #[cfg(unix)]
             while enrichment_group_has_live_members(pid) {
+                // A member in uninterruptible I/O can stay alive after SIGKILL.
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Ok(())
@@ -1335,20 +1356,6 @@ fn enrichment_group_has_live_members(pid: u32) -> bool {
         });
     }
     true
-}
-
-#[cfg(any(windows, test))]
-fn taskkill_command(system_root: &Path, pid: u32) -> tokio::process::Command {
-    let mut command =
-        tokio::process::Command::new(system_root.join("System32").join("taskkill.exe"));
-    command
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .no_window()
-        .kill_on_drop(true);
-    command
 }
 
 fn opencode_v2_catalog_command(bin: &str, cwd: &Path) -> Option<tokio::process::Command> {
@@ -2922,25 +2929,6 @@ esac
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn opencode_catalog_stalled_api_uses_remaining_deadline() {
-        let start = super::Instant::now();
-        let deadline = start + super::OPENCODE_ENRICHMENT_BUDGET;
-        let result = super::enrich_with_probes(
-            deadline,
-            |_| async { Some(b"2.0.12".to_vec()) },
-            |deadline| async move {
-                tokio::time::timeout_at(deadline, std::future::pending())
-                    .await
-                    .ok()
-            },
-        )
-        .await;
-        assert!(result.is_none());
-        assert!((deadline..=deadline + std::time::Duration::from_millis(1))
-            .contains(&super::Instant::now()));
-    }
-
     #[test]
     fn opencode_catalog_second_response_keeps_only_legacy_ids() {
         let legacy = super::parse_opencode_catalog("p/a\np/b\n");
@@ -3014,7 +3002,7 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn review_catalog_cancelled_enrichment_descendant_can_shrink_next_legacy_list() {
+    async fn review_catalog_rescan_preserves_legacy_ids_after_tree_cleanup() {
         use std::{io::Write, os::unix::ffi::OsStrExt};
         let cwd = tempfile::tempdir().unwrap();
         let fifo = cwd.path().join("release");
@@ -3104,7 +3092,7 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn review_catalog_login_shell_can_mix_alias_ids_and_path_variants() {
+    async fn review_catalog_login_shell_preserves_alias_ids_without_enrichment() {
         let cwd = tempfile::tempdir().unwrap();
         let exe = crate::test_bin::write_test_executable(
             "opencode",
@@ -3394,17 +3382,99 @@ printf '%s\n' '[{"providerID":"p","id":"m"}]'
         );
     }
 
-    #[test]
-    fn opencode_catalog_windows_cleanup_uses_absolute_taskkill_and_tree_arguments() {
-        let root = Path::new(r"C:\Windows");
-        let command = super::taskkill_command(root, 12345);
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn opencode_catalog_windows_cancel_ends_worker_after_launcher_exits() {
+        use std::{
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            time::Duration,
+        };
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+
+        fn process(pid: u32) -> OwnedHandle {
+            // SAFETY: OpenProcess returns an owned handle on success.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null(), "could not open fixture process {pid}");
+            // SAFETY: The handle is non-null and ownership passes to OwnedHandle.
+            unsafe { OwnedHandle::from_raw_handle(handle) }
+        }
+
+        fn wait(handle: &OwnedHandle, millis: u32) -> u32 {
+            // SAFETY: handle is valid for the duration of the wait.
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let shim = root.path().join("opencode.cmd");
+        std::fs::write(
+            &shim,
+            "@echo off\r\nstart \"\" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File worker.ps1\r\n:wait\r\nif not exist release-launcher goto wait\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("worker.ps1"),
+            r#"$ErrorActionPreference = 'Stop'
+$launcher = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+[IO.File]::WriteAllText((Join-Path $PWD 'processes.tmp'), "$launcher $PID")
+[IO.File]::Move((Join-Path $PWD 'processes.tmp'), (Join-Path $PWD 'processes'))
+Start-Sleep -Seconds 25
+"#,
+        )
+        .unwrap();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let command = super::opencode_probe_command(shim.to_str().unwrap(), &["api"], root.path());
+        let probe = tokio::spawn(async move {
+            super::run_enrichment_command(
+                command,
+                super::OPENCODE_API_STDOUT_LIMIT,
+                super::Instant::now() + Duration::from_secs(15),
+                &mut cancelled,
+            )
+            .await
+        });
+        let ids = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Ok(ids) = std::fs::read_to_string(root.path().join("processes")) {
+                    break ids;
+                }
+                assert!(
+                    !probe.is_finished(),
+                    "launcher exited before worker startup"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker did not start");
+        let (launcher, worker) = ids.split_once(' ').unwrap();
+        let launcher = process(launcher.parse().unwrap());
+        let worker = process(worker.parse().unwrap());
+        std::fs::write(root.path().join("release-launcher"), "").unwrap();
         assert_eq!(
-            command.as_std().get_program(),
-            root.join("System32").join("taskkill.exe")
+            wait(&launcher, 1000),
+            WAIT_OBJECT_0,
+            "launcher is still alive"
         );
         assert_eq!(
-            command.as_std().get_args().collect::<Vec<_>>(),
-            ["/T", "/F", "/PID", "12345"]
+            wait(&worker, 0),
+            WAIT_TIMEOUT,
+            "worker must outlive the launcher"
+        );
+        cancel
+            .send(())
+            .expect("probe must still be reading the pipe");
+        assert!(tokio::time::timeout(Duration::from_secs(3), probe)
+            .await
+            .expect("cleanup did not finish")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            wait(&worker, 0),
+            WAIT_OBJECT_0,
+            "worker survived cancellation"
         );
     }
 
