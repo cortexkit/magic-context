@@ -2923,7 +2923,7 @@ esac
     }
 
     #[tokio::test(start_paused = true)]
-    async fn opencode_catalog_stalled_api_does_not_hold_up_legacy_probe() {
+    async fn opencode_catalog_stalled_api_uses_remaining_deadline() {
         let start = super::Instant::now();
         let deadline = start + super::OPENCODE_ENRICHMENT_BUDGET;
         let result = super::enrich_with_probes(
@@ -3271,34 +3271,71 @@ eval "$3"
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn opencode_catalog_version_and_api_share_one_deadline() {
-        let second = std::time::Duration::from_secs(1);
+        use std::{io::Write, os::unix::ffi::OsStrExt, time::Duration};
+
+        async fn wait_for_fixture(mut ready: impl FnMut() -> bool, failure: &str) {
+            let watchdog = std::time::Instant::now() + Duration::from_secs(4);
+            while !ready() {
+                assert!(std::time::Instant::now() < watchdog, "{failure}");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let fifo = cwd.path().join("release");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live, NUL-terminated path in the test's own folder.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut release = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap();
+        let bin = crate::test_bin::write_test_executable(
+            "opencode",
+            r#"#!/bin/sh
+case "$1" in
+  --version) : > version-started; read -r go < release; printf '2.0.12\n' ;;
+  api) : > api-started; read -r go < release; printf '%s\n' '[{"providerID":"p","id":"a"}]' ;;
+esac
+"#,
+            "",
+        );
         let start = super::Instant::now();
-        let deadline = start + std::time::Duration::from_millis(1600);
-        let api_started = &std::cell::Cell::new(false);
-        let result = super::enrich_with_probes(
-            deadline,
-            |_| async {
-                tokio::time::sleep(second).await;
-                Some(b"2.0.12".to_vec())
-            },
-            |api_deadline| async move {
-                api_started.set(true);
-                tokio::time::timeout_at(api_deadline, async {
-                    tokio::time::sleep(second).await;
-                    super::parse_opencode_v2_catalog(r#"[{"providerID":"p","id":"a"}]"#)
-                })
-                .await
-                .ok()
-                .flatten()
-            },
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let dir = cwd.path().to_owned();
+        let probe = tokio::spawn(async move {
+            super::probe_opencode_v2_catalog(
+                bin.to_str().unwrap(),
+                &dir,
+                start + super::OPENCODE_ENRICHMENT_BUDGET,
+                cancelled,
+            )
+            .await
+        });
+        wait_for_fixture(
+            || cwd.path().join("version-started").exists(),
+            "version did not start",
         )
         .await;
-        assert!(result.is_none());
-        assert!(api_started.get());
-        assert!((deadline..=deadline + std::time::Duration::from_millis(1))
-            .contains(&super::Instant::now()));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        release.write_all(b"go\n").unwrap();
+        wait_for_fixture(
+            || cwd.path().join("api-started").exists(),
+            "API did not start",
+        )
+        .await;
+        assert!(!probe.is_finished(), "API must run before the deadline");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        wait_for_fixture(
+            || probe.is_finished(),
+            "API was still pending after the shared deadline",
+        )
+        .await;
+        assert!(probe.await.unwrap().is_none());
     }
 
     #[cfg(unix)]
