@@ -81,47 +81,76 @@ describe("trimmed-message tag retirement", () => {
         }
     });
 
-    test("retires 100k tags with 4000 trimmed ids within two seconds", () => {
-        const db = fixture();
-        try {
-            const insert = db.prepare(
-                "INSERT INTO tags(id, session_id, message_id, tool_owner_message_id, status) VALUES (?, 's', ?, ?, ?)",
-            );
-            db.transaction(() => {
-                for (let i = 0; i < 100_000; i++) {
-                    insert.run(
-                        i + 1,
-                        i < 8000 ? `m${i % 4000}:p0` : `keep${i}`,
-                        i < 8000 ? `m${i % 4000}` : null,
-                        i % 3 === 0 ? "compacted" : i % 3 === 1 ? "active" : "dropped",
+    test("discovers trimmed tags once and writes only matching tags as history doubles", () => {
+        const run = (tagCount: number, idCount: number) => {
+            const db = fixture();
+            const matchingTagCount = idCount * 2;
+            try {
+                const insert = db.prepare(
+                    "INSERT INTO tags(id, session_id, message_id, tool_owner_message_id, status) VALUES (?, 's', ?, ?, ?)",
+                );
+                db.transaction(() => {
+                    for (let i = 0; i < tagCount; i++) {
+                        insert.run(
+                            i + 1,
+                            i < matchingTagCount ? `m${i % idCount}:p0` : `keep${i}:p0`,
+                            i < matchingTagCount ? `m${i % idCount}` : null,
+                            i % 3 === 0 ? "compacted" : i % 3 === 1 ? "active" : "dropped",
+                        );
+                    }
+                })();
+                const prepare = db.prepare.bind(db);
+                const work = { scans: 0, candidates: 0, updateCalls: 0 };
+                const observe = spyOn(db, "prepare").mockImplementation((sql: string) => {
+                    const stmt = prepare(sql);
+                    if (sql.includes("WITH ids AS MATERIALIZED")) {
+                        const all = stmt.all.bind(stmt);
+                        stmt.all = (...args) => {
+                            const rows = all(...args);
+                            work.scans++;
+                            work.candidates += rows.length;
+                            return rows;
+                        };
+                    } else if (sql.includes("UPDATE tags SET status = 'compacted'")) {
+                        const get = stmt.get.bind(stmt);
+                        stmt.get = (...args) => {
+                            work.updateCalls++;
+                            return get(...args);
+                        };
+                    }
+                    return stmt;
+                });
+                let changed: number;
+                try {
+                    changed = markTagsCompactedByMessageIds(
+                        db,
+                        "s",
+                        Array.from({ length: idCount }, (_, i) => `m${i}`),
                     );
+                } finally {
+                    observe.mockRestore();
                 }
-            })();
-            const start = performance.now();
-            expect(
-                markTagsCompactedByMessageIds(
-                    db,
-                    "s",
-                    Array.from({ length: 4000 }, (_, i) => `m${i}`),
-                ),
-            ).toBe(5333);
-            const elapsed = performance.now() - start;
-            // This full-state expectation is also checked against the legacy SQL
-            // on the identical fixture before replacing the quadratic loop.
-            const states = db.prepare("SELECT status FROM tags ORDER BY id").all() as {
-                status: string;
-            }[];
-            expect(states.map((row) => row.status)).toEqual(
-                Array.from({ length: 100_000 }, (_, i) =>
-                    i < 8000 || i % 3 === 0 ? "compacted" : i % 3 === 1 ? "active" : "dropped",
-                ),
-            );
-            console.log(`trim regression: 100000 tags, 4000 ids, ${elapsed.toFixed(1)}ms`);
-            expect(elapsed).toBeLessThan(2000);
-            expect(markTagsCompactedByMessageIds(db, "s", ["m1", "m1"])).toBe(0);
-        } finally {
-            db.close();
-        }
+                expect(changed).toBe(matchingTagCount - Math.ceil(matchingTagCount / 3));
+                const states = db.prepare("SELECT status FROM tags ORDER BY id").all() as {
+                    status: string;
+                }[];
+                expect(states.map((row) => row.status)).toEqual(
+                    Array.from({ length: tagCount }, (_, i) =>
+                        i < matchingTagCount || i % 3 === 0
+                            ? "compacted"
+                            : i % 3 === 1
+                              ? "active"
+                              : "dropped",
+                    ),
+                );
+                expect(markTagsCompactedByMessageIds(db, "s", ["m1", "m1"])).toBe(0);
+                return work;
+            } finally {
+                db.close();
+            }
+        };
+        expect(run(50_000, 2_000)).toEqual({ scans: 1, candidates: 2_666, updateCalls: 2_666 });
+        expect(run(100_000, 4_000)).toEqual({ scans: 1, candidates: 5_333, updateCalls: 5_333 });
     }, 600_000);
 
     test("matches legacy LIKE, exact-id and owner semantics, including nested delimiters", () => {
