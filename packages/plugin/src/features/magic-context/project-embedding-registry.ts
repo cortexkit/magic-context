@@ -253,8 +253,11 @@ const SHADOW_MAX_QUEUED_ENTRIES = 64;
 const SHADOW_MAX_ITEMS_PER_TICK = 64;
 const SHADOW_MAX_BYTES_PER_TICK = 512 * 1024;
 const SHADOW_MAX_WALL_CLOCK_MS = 2_000;
-// Overflow cannot re-arm a scope until 60 seconds after its saved stall.
-const SHADOW_OVERFLOW_RETRY_INTERVAL_MS = 60_000;
+// A failed deferred batch gets at most one automatic retry every 60 seconds for each scope.
+const SHADOW_DEFERRED_RETRY_INTERVAL_MS = 60_000;
+// Keep at most one full queue of IDs for each deferred scope before using the historical scan.
+// Beyond this limit, a historical batch that never succeeds can block later spill rows.
+const SHADOW_MAX_DEFERRED_IDS = SHADOW_MAX_QUEUED_ENTRIES * SHADOW_MAX_ITEMS_PER_TICK;
 const SHADOW_RESUBMIT_WINDOW_MS = 60 * 60 * 1000;
 const SHADOW_BACKFILL_PROVENANCE_KEY = "_magicContextShadowBackfill";
 
@@ -267,8 +270,17 @@ const SHADOW_BACKFILL_PROVENANCE_KEY = "_magicContextShadowBackfill";
  * (see pumpShadowBackfill). A scope drops out once its missing set is empty.
  */
 const pendingShadowBackfills = new Map<string, Set<ShadowScope>>();
-type ShadowOverflowRetryTimer = ReturnType<typeof setTimeout>;
-const shadowOverflowRetryTimers = new Map<string, Map<ShadowScope, ShadowOverflowRetryTimer>>();
+interface DeferredShadowScope {
+    projectIdentity: string;
+    scope: ShadowScope;
+    ids: Set<string>;
+    scanNeeded: boolean;
+    scanActive?: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+    wakeAfterFlush?: boolean;
+}
+const deferredShadowScopes = new Map<string, DeferredShadowScope>();
+let activeShadowFlushes = 0;
 /**
  * Last missing-id batch enqueued per `${projectIdentity}:${scope}`. Used as a
  * stall guard: if a pump produces the exact same id set as the previous one,
@@ -284,6 +296,8 @@ let shadowBackfillNow = (): number => Date.now();
 
 interface ShadowBackfillWriteOutcome {
     writes: number;
+    writtenIds?: string[];
+    retryAt?: number;
     refusalReason?: ShadowBackfillWriteRefusalReason;
 }
 
@@ -1645,10 +1659,14 @@ export function registerProjectShadowEmbedding(
 
 function startShadowWorker(): void {
     if (shadowWorker) return;
-    shadowWorker = runShadowWorker().finally(() => {
-        shadowWorker = null;
-        if (shadowQueue.length > 0 || hasPendingShadowBackfill()) startShadowWorker();
-    });
+    shadowWorker = Promise.resolve()
+        .then(runShadowWorker)
+        .finally(() => {
+            shadowWorker = null;
+            if (shadowQueue.length > 0 || hasPendingShadowBackfill() || nextDeferredShadowScope()) {
+                startShadowWorker();
+            }
+        });
 }
 
 export interface ShadowEmbeddingMeasurementCohort {
@@ -1712,59 +1730,82 @@ export function enqueueShadowEmbeddingItems(
 ): void {
     if (ids.length === 0 || !shadowRegistrations.has(projectIdentity)) return;
     if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES || ids.length > SHADOW_MAX_ITEMS_PER_TICK) {
-        armShadowOverflowBackfill(projectIdentity, scope);
-        return;
+        const key = `${projectIdentity}:${scope}`;
+        const deferred = deferredShadowScopes.get(key) ?? {
+            projectIdentity,
+            scope,
+            ids: new Set<string>(),
+            scanNeeded: false,
+        };
+        for (const id of ids) {
+            if (deferred.ids.size < SHADOW_MAX_DEFERRED_IDS) deferred.ids.add(id);
+            else if (!deferred.ids.has(id)) deferred.scanNeeded = true;
+        }
+        deferredShadowScopes.set(key, deferred);
+    } else {
+        shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
     }
-    shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
     startShadowWorker();
 }
 
-function clearShadowOverflowRetries(projectIdentity: string): void {
-    const timers = shadowOverflowRetryTimers.get(projectIdentity);
-    if (!timers) return;
-    for (const timer of timers.values()) clearTimeout(timer);
-    shadowOverflowRetryTimers.delete(projectIdentity);
+function clearShadowOverflowRetries(projectIdentity: string, discard = false): void {
+    for (const [key, deferred] of deferredShadowScopes) {
+        if (deferred.projectIdentity !== projectIdentity) continue;
+        if (deferred.timer !== undefined) clearTimeout(deferred.timer);
+        deferred.timer = undefined;
+        deferred.wakeAfterFlush = false;
+        if (discard) deferredShadowScopes.delete(key);
+    }
 }
 
-function armShadowOverflowBackfill(projectIdentity: string, scope: ShadowScope): void {
-    const db = dbForShadowQueue.get(projectIdentity);
-    const primary = projectRegistrations.get(projectIdentity);
-    const shadow = shadowRegistrations.get(projectIdentity);
-    if (!db || !primary || !shadow) return;
-    if (scope === "memory" && !primary.features.memoryEnabled) return;
-    if (shadowModelIdForScope(primary, scope) === "off") return;
-    const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
-    const timers =
-        shadowOverflowRetryTimers.get(projectIdentity) ??
-        new Map<ShadowScope, ShadowOverflowRetryTimer>();
-    if (pending.has(scope) || timers.has(scope)) return;
-
-    const modelId = shadowModelIdForScope(shadow, scope);
-    const state = getPersistedShadowBackfillState(db, projectIdentity, scope, modelId);
-    const stoppedAt = state?.stoppedAt;
-    if (state?.stopReason === "stalled_no_progress" && typeof stoppedAt === "number") {
-        const retryIn = stoppedAt + SHADOW_OVERFLOW_RETRY_INTERVAL_MS - shadowBackfillNow();
-        if (retryIn > 0) {
-            const timer = setTimeout(
-                () => {
-                    timers.delete(scope);
-                    if (timers.size === 0) shadowOverflowRetryTimers.delete(projectIdentity);
-                    armShadowOverflowBackfill(projectIdentity, scope);
-                },
-                Math.min(retryIn, SHADOW_OVERFLOW_RETRY_INTERVAL_MS),
-            );
-            (timer as { unref?: () => void }).unref?.();
-            timers.set(scope, timer);
-            shadowOverflowRetryTimers.set(projectIdentity, timers);
-            return;
+function nextDeferredShadowScope(): DeferredShadowScope | undefined {
+    for (const deferred of deferredShadowScopes.values()) {
+        if (
+            deferred.timer === undefined &&
+            !deferred.wakeAfterFlush &&
+            (deferred.ids.size > 0 || deferred.scanNeeded)
+        ) {
+            return deferred;
         }
     }
+}
 
-    // The primary lane stores the rows before enqueue. Clear the stall to let backfill run.
-    resetShadowBackfillProgress(db, projectIdentity, scope, modelId);
+function delayDeferredShadowScope(deferred: DeferredShadowScope, retryAt?: number): void {
+    const attemptedAt = shadowBackfillNow();
+    const delay = Math.max(SHADOW_DEFERRED_RETRY_INTERVAL_MS, (retryAt ?? 0) - attemptedAt);
+    const deadline = attemptedAt + delay;
+    const wake = () => {
+        const remaining = deadline - shadowBackfillNow();
+        if (remaining > 0) {
+            // A backward clock step must not start rapid timer wake-ups.
+            const wait = Math.min(SHADOW_DEFERRED_RETRY_INTERVAL_MS, Math.max(1_000, remaining));
+            deferred.timer = setTimeout(wake, wait);
+            deferred.timer.unref?.();
+            return;
+        }
+        deferred.timer = undefined;
+        // A drain waits for eligible work, not a failed batch's retry loop.
+        if (activeShadowFlushes > 0) {
+            deferred.wakeAfterFlush = true;
+            return;
+        }
+        startShadowWorker();
+    };
+    deferred.timer = setTimeout(wake, delay);
+    deferred.timer.unref?.();
+}
+
+function armShadowOverflowScan(
+    db: Database,
+    shadow: ShadowEmbeddingRegistration,
+    scope: ShadowScope,
+): void {
+    const projectIdentity = shadow.projectIdentity;
+    const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
+    if (pending.has(scope)) return;
+    resetShadowBackfillProgress(db, projectIdentity, scope, shadowModelIdForScope(shadow, scope));
     pending.add(scope);
     pendingShadowBackfills.set(projectIdentity, pending);
-    startShadowWorker();
 }
 
 function shadowBackfillMissingBase(
@@ -1963,6 +2004,7 @@ function pumpShadowBackfill(): void {
             const primaryModelId = shadowModelIdForScope(primary, scope);
             const shadowModelId = shadowModelIdForScope(shadow, scope);
             const stallKey = `${projectIdentity}:${scope}`;
+            const deferred = deferredShadowScopes.get(stallKey);
             if (primaryModelId === "off" || shadowModelId === "off") {
                 scopes.delete(scope);
                 shadowBackfillLastIds.delete(stallKey);
@@ -1995,6 +2037,12 @@ function pumpShadowBackfill(): void {
                         stoppedAt: shadowBackfillNow(),
                     }),
                 );
+                if (deferred?.scanActive) {
+                    deferred.scanActive = false;
+                    if (deferred.ids.size === 0 && !deferred.scanNeeded) {
+                        deferredShadowScopes.delete(stallKey);
+                    }
+                }
                 continue;
             }
             const lastOutcome = shadowBackfillLastWriteOutcomes.get(stallKey);
@@ -2030,6 +2078,13 @@ function pumpShadowBackfill(): void {
                 scopes.delete(scope);
                 shadowBackfillLastIds.delete(stallKey);
                 shadowBackfillLastWriteOutcomes.delete(stallKey);
+                if (deferred?.scanActive) {
+                    deferred.scanActive = false;
+                    deferred.scanNeeded = true;
+                    if (deferred.timer === undefined) {
+                        delayDeferredShadowScope(deferred, lastOutcome?.retryAt);
+                    }
+                }
                 continue;
             }
             shadowBackfillLastIds.set(stallKey, batch.signature);
@@ -2070,7 +2125,8 @@ function maybeArmShadowBackfill(
     if (manualBackfill) clearShadowOverflowRetries(projectIdentity);
     const pending = new Set<ShadowScope>();
     for (const scope of ["memory", "commit", "chunk"] as const) {
-        if (shadowOverflowRetryTimers.get(projectIdentity)?.has(scope)) continue;
+        const deferred = deferredShadowScopes.get(`${projectIdentity}:${scope}`);
+        if (deferred?.timer !== undefined || deferred?.wakeAfterFlush) continue;
         const primaryModelId = shadowModelIdForScope(primary, scope);
         const shadowModelId = shadowModelIdForScope(shadow, scope);
         const stallKey = `${projectIdentity}:${scope}`;
@@ -2163,22 +2219,33 @@ export async function flushShadowEmbeddingBacklog(
     projectIdentity?: string,
     onSettled?: () => void | Promise<void>,
 ): Promise<void> {
-    if (shadowQueue.length > 0 || hasPendingShadowBackfill(projectIdentity)) {
-        startShadowWorker();
-    }
-    for (;;) {
-        const worker = shadowWorker;
-        if (worker) {
-            await worker;
-            await onSettled?.();
-            continue;
+    activeShadowFlushes += 1;
+    try {
+        if (shadowQueue.length > 0 || hasPendingShadowBackfill(projectIdentity)) {
+            startShadowWorker();
         }
-        if (shadowQueue.length === 0 && !hasPendingShadowBackfill(projectIdentity)) return;
-        // Work remains but no worker is running (e.g. a fresh backfill was armed
-        // without a queue push); nudge it forward.
-        startShadowWorker();
-        if (!shadowWorker) await new Promise((resolve) => setTimeout(resolve, 10));
-        await onSettled?.();
+        for (;;) {
+            const worker = shadowWorker;
+            if (worker) {
+                await worker;
+                await onSettled?.();
+                continue;
+            }
+            if (shadowQueue.length === 0 && !hasPendingShadowBackfill(projectIdentity)) return;
+            // A fresh registration may arm backfill without a queue push.
+            startShadowWorker();
+            if (!shadowWorker) await new Promise((resolve) => setTimeout(resolve, 10));
+            await onSettled?.();
+        }
+    } finally {
+        activeShadowFlushes -= 1;
+        if (activeShadowFlushes === 0) {
+            for (const deferred of deferredShadowScopes.values()) {
+                if (!deferred.wakeAfterFlush) continue;
+                deferred.wakeAfterFlush = false;
+                startShadowWorker();
+            }
+        }
     }
 }
 
@@ -2190,6 +2257,7 @@ async function embedShadowItems(
 ): Promise<{
     vectors: Map<string, Float32Array>;
     refusalReason?: ShadowBackfillWriteRefusalReason;
+    retryAt: number;
 }> {
     const raw = registration.config as unknown as Record<string, unknown>;
     const fingerprint = typeof raw.synapse_fingerprint === "string" ? raw.synapse_fingerprint : "";
@@ -2245,6 +2313,7 @@ async function embedShadowItems(
         return {
             vectors: new Map(),
             refusalReason: "duplicate_submission_budget",
+            retryAt: prior.updatedAt + SHADOW_RESUBMIT_WINDOW_MS,
         };
     }
     beginSynapseBatchLedger(
@@ -2273,6 +2342,7 @@ async function embedShadowItems(
             );
             return {
                 vectors,
+                retryAt: shadowBackfillNow() + SHADOW_RESUBMIT_WINDOW_MS,
                 ...(vectors.size === 0
                     ? ({ refusalReason: "provider_returned_no_vectors" } as const)
                     : {}),
@@ -2296,6 +2366,7 @@ async function embedShadowItems(
         );
         return {
             vectors,
+            retryAt: shadowBackfillNow() + SHADOW_RESUBMIT_WINDOW_MS,
             ...(vectors.size === 0
                 ? ({ refusalReason: "provider_returned_no_vectors" } as const)
                 : {}),
@@ -2343,7 +2414,7 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
         if (!live || live.generation !== registration.generation) {
             return { writes: 0, refusalReason: "registration_retired_during_embed" };
         }
-        let writes = 0;
+        const writtenIds: string[] = [];
         let hashGuardRejected = false;
         db.transaction(() => {
             for (const row of rows) {
@@ -2358,15 +2429,17 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
                         row.normalized_hash,
                     )
                 ) {
-                    writes += 1;
+                    writtenIds.push(String(row.id));
                 } else {
                     hashGuardRejected = true;
                 }
             }
         }).immediate();
         return {
-            writes,
-            ...(writes === 0
+            writes: writtenIds.length,
+            writtenIds,
+            retryAt: embedded.retryAt,
+            ...(writtenIds.length === 0
                 ? {
                       refusalReason:
                           embedded.refusalReason ??
@@ -2402,18 +2475,20 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
         if (!live || live.generation !== registration.generation) {
             return { writes: 0, refusalReason: "registration_retired_during_embed" };
         }
-        let writes = 0;
+        const writtenIds: string[] = [];
         db.transaction(() => {
             for (const row of rows) {
                 const vector = embedded.vectors.get(`commit:${row.sha}`);
                 if (!vector) continue;
                 saveCommitEmbedding(db, row.sha, vector, registration.modelId);
-                writes += 1;
+                writtenIds.push(row.sha);
             }
         }).immediate();
         return {
-            writes,
-            ...(writes === 0
+            writes: writtenIds.length,
+            writtenIds,
+            retryAt: embedded.retryAt,
+            ...(writtenIds.length === 0
                 ? { refusalReason: embedded.refusalReason ?? "provider_returned_no_vectors" }
                 : {}),
         };
@@ -2493,7 +2568,7 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
     if (!live || live.generation !== registration.generation) {
         return { writes: 0, refusalReason: "registration_retired_during_embed" };
     }
-    let writes = 0;
+    const writtenIds: string[] = [];
     let partialVectorSet = false;
     for (const item of prepared) {
         const rows: SaveCompartmentChunkEmbeddingInput[] = item.windows.flatMap((window) => {
@@ -2513,14 +2588,16 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
         });
         if (rows.length === item.windows.length) {
             replaceCompartmentChunkEmbeddings(db, rows, item.windowSourceKey);
-            writes += 1;
+            writtenIds.push(String(item.candidate.id));
         } else {
             partialVectorSet = true;
         }
     }
     return {
-        writes,
-        ...(writes === 0
+        writes: writtenIds.length,
+        writtenIds,
+        retryAt: embedded.retryAt,
+        ...(writtenIds.length === 0
             ? {
                   refusalReason:
                       embedded.refusalReason ??
@@ -2538,22 +2615,112 @@ async function processShadowQueueItem(item: ShadowQueueItem): Promise<ShadowBack
 
 const dbForShadowQueue = new Map<string, Database>();
 
+async function processDeferredShadowScope(deferred: DeferredShadowScope): Promise<number> {
+    const { projectIdentity, scope } = deferred;
+    const key = `${projectIdentity}:${scope}`;
+    const shadow = shadowRegistrations.get(projectIdentity);
+    const primary = projectRegistrations.get(projectIdentity);
+    const db = dbForShadowQueue.get(projectIdentity);
+    if (
+        !shadow ||
+        !primary ||
+        !db ||
+        shadowModelIdForScope(primary, scope) === "off" ||
+        (scope === "memory" && !primary.features.memoryEnabled)
+    ) {
+        deferredShadowScopes.delete(key);
+        return 0;
+    }
+    const current = () =>
+        deferredShadowScopes.get(key) === deferred &&
+        shadowRegistrations.get(projectIdentity) === shadow;
+    const ids: string[] = [];
+    for (const id of deferred.ids) {
+        ids.push(id);
+        if (ids.length === SHADOW_MAX_ITEMS_PER_TICK) break;
+    }
+    try {
+        if (deferred.scanNeeded) {
+            armShadowOverflowScan(db, shadow, scope);
+            deferred.scanNeeded = false;
+            deferred.scanActive = true;
+        }
+        if (ids.length > 0) {
+            const outcome = await processShadowQueueItem({ projectIdentity, scope, ids });
+            if (!current()) return ids.length;
+            for (const id of outcome.writtenIds ?? []) deferred.ids.delete(id);
+            if (outcome.refusalReason === "candidate_rows_changed") {
+                for (const id of ids) deferred.ids.delete(id);
+            } else if (ids.some((id) => deferred.ids.has(id))) {
+                delayDeferredShadowScope(deferred, outcome.retryAt);
+            }
+        }
+    } catch (error) {
+        if (current()) delayDeferredShadowScope(deferred);
+        logShadowWriteFailure(error);
+    }
+    if (current()) {
+        deferredShadowScopes.delete(key);
+        if (deferred.ids.size > 0 || deferred.scanNeeded || deferred.scanActive) {
+            deferredShadowScopes.set(key, deferred);
+        }
+    }
+    return ids.length;
+}
+
+function logShadowWriteFailure(error: unknown): void {
+    log("[magic-context] Synapse shadow write failed:", error);
+}
+
+function pumpShadowBackfillSafely(): void {
+    try {
+        pumpShadowBackfill();
+    } catch (error) {
+        logShadowWriteFailure(error);
+        for (const [projectIdentity, scopes] of pendingShadowBackfills) {
+            for (const scope of scopes) {
+                const key = `${projectIdentity}:${scope}`;
+                const retry = deferredShadowScopes.get(key) ?? {
+                    projectIdentity,
+                    scope,
+                    ids: new Set<string>(),
+                    scanNeeded: true,
+                };
+                retry.scanNeeded = true;
+                retry.scanActive = false;
+                if (retry.timer === undefined) delayDeferredShadowScope(retry);
+                deferredShadowScopes.set(key, retry);
+            }
+        }
+        pendingShadowBackfills.clear();
+    }
+}
+
 async function runShadowWorker(): Promise<void> {
     const startedAt = Date.now();
     let processed = 0;
     let processedBytes = 0;
+    let preferDeferred = false;
     for (;;) {
-        if (shadowQueue.length === 0) {
-            // Live mirror writes are drained; top up from any pending historical
-            // backfill before idling so a rotation backlog drains incrementally.
-            pumpShadowBackfill();
-            if (shadowQueue.length === 0) break;
-        }
         if (
             processed >= SHADOW_MAX_ITEMS_PER_TICK ||
             Date.now() - startedAt >= SHADOW_MAX_WALL_CLOCK_MS
         ) {
             break;
+        }
+        const deferred = nextDeferredShadowScope();
+        // A ready deferred batch gets a turn after at most one live batch in a pass.
+        if (deferred && (preferDeferred || shadowQueue.length === 0)) {
+            preferDeferred = false;
+            processed += await processDeferredShadowScope(deferred);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            continue;
+        }
+        if (shadowQueue.length === 0) {
+            // Live mirror writes are drained; top up from any pending historical
+            // backfill before idling so a rotation backlog drains incrementally.
+            pumpShadowBackfillSafely();
+            if (shadowQueue.length === 0) break;
         }
         const item = shadowQueue.shift();
         if (!item) break;
@@ -2561,6 +2728,14 @@ async function runShadowWorker(): Promise<void> {
         if (processed > 0 && processedBytes + itemBytes > SHADOW_MAX_BYTES_PER_TICK) {
             shadowQueue.unshift(item);
             break;
+        }
+        // Once queued, a historical spill batch has at most one queue of items ahead of it.
+        if (
+            !item.historical &&
+            !shadowQueue.some((queued) => queued.historical) &&
+            [...deferredShadowScopes.values()].some((scope) => scope.scanActive)
+        ) {
+            pumpShadowBackfillSafely();
         }
         // A worker item may outlive its registration: retirement or a re-arm can
         // land while the provider call is in flight. Publishing the outcome then
@@ -2587,8 +2762,9 @@ async function runShadowWorker(): Promise<void> {
                     refusalReason: "provider_returned_no_vectors",
                 });
             }
-            log("[magic-context] Synapse shadow write failed:", error);
+            logShadowWriteFailure(error);
         }
+        preferDeferred = true;
         processed += item.ids.length;
         processedBytes += itemBytes;
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2633,7 +2809,7 @@ export function registerProjectInObservationMode(
 
 export function unregisterProjectShadowEmbedding(projectIdentity: string): void {
     const shadow = shadowRegistrations.get(projectIdentity);
-    clearShadowOverflowRetries(projectIdentity);
+    clearShadowOverflowRetries(projectIdentity, true);
     shadowRegistrations.delete(projectIdentity);
     dbForShadowQueue.delete(projectIdentity);
     pendingShadowBackfills.delete(projectIdentity);
@@ -2659,7 +2835,7 @@ export function unregisterProjectEmbedding(projectIdentity: string): Promise<voi
     const prior = projectRegistrations.get(projectIdentity);
     const shadow = shadowRegistrations.get(projectIdentity);
     if (!prior && !shadow) return Promise.resolve();
-    clearShadowOverflowRetries(projectIdentity);
+    clearShadowOverflowRetries(projectIdentity, true);
     projectRegistrations.delete(projectIdentity);
     shadowRegistrations.delete(projectIdentity);
     dbForShadowQueue.delete(projectIdentity);
@@ -4030,9 +4206,10 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
     shadowRegistrations.clear();
     shadowQueue.length = 0;
     pendingShadowBackfills.clear();
-    for (const projectIdentity of shadowOverflowRetryTimers.keys()) {
-        clearShadowOverflowRetries(projectIdentity);
+    for (const deferred of deferredShadowScopes.values()) {
+        if (deferred.timer !== undefined) clearTimeout(deferred.timer);
     }
+    deferredShadowScopes.clear();
     shadowBackfillLastIds.clear();
     shadowBackfillStopReasons.clear();
     shadowBackfillLastWriteOutcomes.clear();

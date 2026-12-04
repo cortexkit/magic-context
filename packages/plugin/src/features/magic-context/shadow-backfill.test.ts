@@ -5,12 +5,14 @@ import { join } from "node:path";
 import type { EmbeddingConfig } from "../../config/schema/magic-context";
 import { formatEmbedStatusText } from "../../hooks/magic-context/format-embed-status";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { createCtxMemoryTools } from "../../tools/ctx-memory/tools";
 import {
     buildCanonicalChunkTextFromFts,
     chunkCanonicalText,
     chunkEmbeddingWindowsAreCurrent,
     replaceCompartmentChunkEmbeddings,
 } from "./compartment-chunk-embedding";
+import { embedAndStoreCompartmentChunks } from "./compartment-embedding";
 import { appendCompartments, getCompartments } from "./compartment-storage";
 import type { GitCommit } from "./git-commits/git-log-reader";
 import {
@@ -28,6 +30,7 @@ import {
     _setTestProviderFactoryForProject,
     drainCommitBacklogForProject,
     embedUnembeddedCompartmentChunksForProject,
+    embedUnembeddedMemoriesForProjectOutcome,
     enqueueShadowEmbeddingItems,
     flushShadowEmbeddingBacklog,
     formatShadowBackfillStall,
@@ -270,15 +273,487 @@ describe("shadow embedding historical backfill", () => {
         ]);
         expect(countShadowMemoryRows(db, busy, shadowModelId(busy))).toBe(65);
         expect(countShadowMemoryRows(db, stalled, shadowModelId(stalled))).toBe(2);
-        expect(listShadowBackfillStalls(db, stalled)).toEqual([]);
     }
 
-    it("caps the waiting shadow queue and scans overflow in a stalled scope", async () => {
+    it("caps the waiting shadow queue and takes deferred IDs from a stalled scope", async () => {
         await expectOverflowRecovered(false);
     });
 
     it("recovers overflow for a registered shadow lane after an untrusted load", async () => {
         await expectOverflowRecovered(true);
+    });
+
+    it("records overflow without reading or writing database state on enqueue", async () => {
+        const db = useTempDb();
+        const project = "git:overflow-no-storage";
+        useFakeProviders();
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("primary"),
+            {
+                memoryEnabled: true,
+                gitCommitEnabled: false,
+            },
+            "/tmp/overflow-no-storage",
+        );
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-io"),
+            "/tmp/overflow-no-storage",
+        );
+        const prepare = spyOn(db, "prepare").mockImplementation(() => {
+            throw new Error("shadow storage unavailable");
+        });
+        try {
+            expect(() =>
+                enqueueShadowEmbeddingItems(project, "memory", Array(65).fill("1")),
+            ).not.toThrow();
+            expect(prepare).not.toHaveBeenCalled();
+        } finally {
+            prepare.mockRestore();
+            await flushShadowEmbeddingBacklog();
+        }
+    });
+
+    it("contains spill bookkeeping failure inside the scheduled worker", async () => {
+        const db = useTempDb();
+        const project = "git:overflow-worker-io";
+        useFakeProviders();
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("primary"),
+            {
+                memoryEnabled: true,
+                gitCommitEnabled: false,
+            },
+            "/tmp/overflow-worker-io",
+        );
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-worker-io"),
+            "/tmp/overflow-worker-io",
+        );
+        const original = db.prepare.bind(db);
+        let writes = 0;
+        const prepare = spyOn(db, "prepare").mockImplementation((sql) => {
+            if (sql.includes("UPDATE shadow_embedding_registrations")) {
+                writes += 1;
+                throw new Error("shadow state write unavailable");
+            }
+            return original(sql);
+        });
+        const schedule = spyOn(globalThis, "setTimeout");
+        try {
+            const ids = Array.from({ length: 4_097 }, (_, index) => String(index + 1));
+            expect(() => enqueueShadowEmbeddingItems(project, "memory", ids)).not.toThrow();
+            expect(writes).toBe(0);
+            await flushShadowEmbeddingBacklog();
+            expect(writes).toBe(1);
+            expect(schedule.mock.calls.filter(([, ms]) => ms === 60_000)).toHaveLength(1);
+        } finally {
+            schedule.mockRestore();
+            prepare.mockRestore();
+        }
+    });
+
+    it("recovers overflow behind 64 failed historical candidates while live work continues", async () => {
+        const db = useTempDb();
+        const project = "git:overflow-direct-progress";
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const successful = "recover only this deferred memory";
+        let liveCalls = 0;
+        let atRecovery: number | undefined;
+        let insert: (content: string) => number;
+        useFakeProviders(async (_config, texts) => {
+            if (texts.some((text) => text.startsWith("busy memory"))) {
+                liveCalls += 1;
+                if (liveCalls === 1) {
+                    started.resolve();
+                    await release.promise;
+                }
+                if (liveCalls <= 130) {
+                    const id = insert(`busy memory refill ${liveCalls}`);
+                    enqueueShadowEmbeddingItems(project, "memory", [String(id)]);
+                }
+            }
+            if (texts.includes(successful)) atRecovery = liveCalls;
+            return texts.map((text) =>
+                text === successful || text.startsWith("busy memory")
+                    ? new Float32Array([1, 1])
+                    : null,
+            );
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("primary"),
+            {
+                memoryEnabled: true,
+                gitCommitEnabled: false,
+            },
+            "/tmp/overflow-direct-progress",
+        );
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-direct"),
+            "/tmp/overflow-direct-progress",
+        );
+        insert = (content: string) => {
+            const row = insertMemory(db, {
+                projectPath: project,
+                category: "CONSTRAINTS",
+                content,
+            });
+            saveEmbedding(db, row.id, new Float32Array([1, 1]), primaryModelId(project));
+            return row.id;
+        };
+        seedPrimaryMemories(db, project, 64);
+        const deferredId = insert(successful);
+        const liveId = String(insert("busy memory"));
+        enqueueShadowEmbeddingItems(project, "memory", [liveId]);
+        try {
+            await started.promise;
+            for (let i = 0; i < 64; i++) {
+                enqueueShadowEmbeddingItems(project, "memory", [
+                    String(insert(`busy memory ${i}`)),
+                ]);
+            }
+            enqueueShadowEmbeddingItems(project, "memory", [String(deferredId)]);
+        } finally {
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+        }
+        expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(deferredId)).toBe(true);
+        expect(atRecovery).toBeDefined();
+        expect(atRecovery ?? Infinity).toBeLessThanOrEqual(2);
+    });
+
+    it.each([
+        "ctx_memory",
+        "proactive memory",
+        "commit",
+        "publication",
+    ] as const)("%s preserves the primary outcome when shadow state writes are unavailable", async (producer) => {
+        const db = useTempDb();
+        const project = "/tmp/producer-shadow-io";
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        useFakeProviders(async (config, texts) => {
+            if (config.provider === "synapse" && texts.includes("hold shadow queue")) {
+                entered.resolve();
+                await release.promise;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("primary"),
+            { memoryEnabled: true, gitCommitEnabled: true },
+            project,
+        );
+        registerProjectShadowEmbedding(db, project, synapseConfig("fp-producer-io"), project);
+        const hold = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: "hold shadow queue",
+        });
+        saveEmbedding(db, hold.id, new Float32Array([1, 1]), primaryModelId(project));
+        enqueueShadowEmbeddingItems(project, "memory", [String(hold.id)]);
+        const original = db.prepare.bind(db);
+        let failedWrites = 0;
+        const prepare = spyOn(db, "prepare").mockImplementation((sql) => {
+            if (sql.includes("UPDATE shadow_embedding_registrations")) {
+                failedWrites += 1;
+                throw new Error("shadow state write unavailable");
+            }
+            return original(sql);
+        });
+        const clock = spyOn(Date, "now").mockReturnValue(100_000);
+        try {
+            await entered.promise;
+            for (let i = 0; i < 64; i++) {
+                enqueueShadowEmbeddingItems(project, "memory", [String(hold.id)]);
+            }
+            if (producer === "proactive memory") {
+                insertMemory(db, {
+                    projectPath: project,
+                    category: "CONSTRAINTS",
+                    content: "proactive primary row",
+                });
+                const outcome = await embedUnembeddedMemoriesForProjectOutcome(db, project, 1);
+                expect(outcome).toEqual({ kind: "embedded", count: 1 });
+            } else if (producer === "commit") {
+                upsertCommits(db, project, [makeGitCommit("ab", 1)]);
+                expect(await drainCommitBacklogForProject(db, project, 110_000)).toBe(1);
+            } else if (producer === "publication") {
+                const session = "ses-producer-shadow-io";
+                recordSessionProjectIdentity(db, session, project);
+                appendCompartments(db, session, [
+                    {
+                        sequence: 0,
+                        startMessage: 1,
+                        endMessage: 1,
+                        startMessageId: "a1",
+                        endMessageId: "a1",
+                        title: "Published",
+                        content: "Published",
+                        p1: "Published",
+                    },
+                ]);
+                const [row] = getCompartments(db, session);
+                await embedAndStoreCompartmentChunks(db, session, project, [
+                    {
+                        id: row.id,
+                        startMessage: 1,
+                        endMessage: 1,
+                        sourceChunkText: "[1] assistant: published content",
+                    },
+                ]);
+                expect(
+                    db
+                        .prepare(
+                            "SELECT 1 AS present FROM compartment_chunk_embeddings WHERE compartment_id = ? AND model_id = ?",
+                        )
+                        .get(row.id, primaryChunkModelId(project)),
+                ).toEqual({ present: 1 });
+            } else {
+                const tool = createCtxMemoryTools({
+                    db,
+                    resolveProjectPath: () => project,
+                    memoryEnabled: true,
+                    embeddingEnabled: true,
+                }).ctx_memory;
+                const result = await tool.execute(
+                    {
+                        action: "write",
+                        category: "CONSTRAINTS",
+                        content: "saved by the memory tool",
+                    },
+                    { sessionID: "producer-io", agent: "general", directory: project } as never,
+                );
+                expect(result).toMatch(/^Saved memory \[ID: \d+\]/);
+                await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                expect(loadAllEmbeddings(db, project, primaryModelId(project)).size).toBe(2);
+            }
+            expect(failedWrites).toBe(0);
+        } finally {
+            prepare.mockRestore();
+            release.resolve();
+            try {
+                await flushShadowEmbeddingBacklog();
+            } finally {
+                clock.mockRestore();
+            }
+        }
+    });
+
+    it("recovers a refused row without waiting for the failed historical request budget", async () => {
+        const db = useTempDb();
+        const project = "git:overflow-duplicate-budget";
+        const target = "row outside the failed request";
+        let now = 100_000;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders((_config, texts) =>
+            texts.map((text) => (text === target ? new Float32Array([1, 1]) : null)),
+        );
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("primary"),
+            {
+                memoryEnabled: true,
+                gitCommitEnabled: false,
+            },
+            "/tmp/overflow-duplicate-budget",
+        );
+        seedPrimaryMemories(db, project, 64);
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-budget"),
+            "/tmp/overflow-duplicate-budget",
+        );
+        await flushShadowEmbeddingBacklog();
+        now += 59_980;
+        const row = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: target,
+        });
+        saveEmbedding(db, row.id, new Float32Array([1, 1]), primaryModelId(project));
+        enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(row.id)));
+        now += 20;
+        await new Promise<void>((resolve) => setTimeout(resolve, 30));
+        await flushShadowEmbeddingBacklog();
+        expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(row.id)).toBe(true);
+    });
+
+    it("limits historical prefetch and does not pump from registration", async () => {
+        const db = useTempDb();
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let historicalReads = 0;
+        let historicalReadsAtFirstSubmit = 0;
+        let workerPhase = false;
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes("worker blocker")) {
+                entered.resolve();
+                await release.promise;
+            } else if (historicalReadsAtFirstSubmit === 0) {
+                historicalReadsAtFirstSubmit = historicalReads;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        const registerPrimary = (project: string) =>
+            registerProjectEmbedding(
+                db,
+                project,
+                localConfig("primary"),
+                {
+                    memoryEnabled: true,
+                    gitCommitEnabled: false,
+                },
+                "/tmp/shadow-prefetch",
+            );
+        const registerShadow = (project: string) =>
+            registerProjectShadowEmbedding(
+                db,
+                project,
+                synapseConfig("fp-prefetch"),
+                "/tmp/shadow-prefetch",
+            );
+        const busy = "git:prefetch-busy";
+        registerPrimary(busy);
+        registerShadow(busy);
+        const row = insertMemory(db, {
+            projectPath: busy,
+            category: "CONSTRAINTS",
+            content: "worker blocker",
+        });
+        enqueueShadowEmbeddingItems(busy, "memory", [String(row.id)]);
+        const original = db.prepare.bind(db);
+        const prepare = spyOn(db, "prepare").mockImplementation((sql) => {
+            if (sql.includes("ORDER BY m.id LIMIT")) historicalReads += 1;
+            return original(sql);
+        });
+        try {
+            await entered.promise;
+            for (let n = 0; n < 65; n++) {
+                const project = `git:prefetch-${n}`;
+                registerPrimary(project);
+                seedPrimaryMemories(db, project, 1);
+                registerShadow(project);
+            }
+            expect(historicalReads).toBe(65);
+            historicalReads = 0;
+            workerPhase = true;
+        } finally {
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+            prepare.mockRestore();
+        }
+        expect(workerPhase).toBe(true);
+        expect(historicalReadsAtFirstSubmit).toBe(64);
+    });
+
+    it.each([false, true])("retains scan spill with a failed first scan: %s", async (failFirst) => {
+        const db = useTempDb();
+        const project = "git:bounded-overflow-spill";
+        const busy = "git:bounded-overflow-busy";
+        const target = "spilled historical row";
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let now = 100_000;
+        let targetCalls = 0;
+        let arrivals = 0;
+        let arrivalsAtSpill = Infinity;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes("spill blocker")) {
+                started.resolve();
+                await release.promise;
+            }
+            if (texts[0]?.startsWith("spill live") && arrivals < 130) {
+                const id = probeAddMemory(db, busy, `spill live refill ${++arrivals}`);
+                enqueueShadowEmbeddingItems(busy, "memory", [id]);
+            }
+            return texts.map((text) => {
+                if (text === target) {
+                    arrivalsAtSpill = Math.min(arrivalsAtSpill, arrivals);
+                    if (++targetCalls === 1 && failFirst) return null;
+                }
+                return new Float32Array([1, 1]);
+            });
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("primary"),
+            {
+                memoryEnabled: true,
+                gitCommitEnabled: false,
+            },
+            "/tmp/bounded-overflow-spill",
+        );
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-spill"),
+            "/tmp/bounded-overflow-spill",
+        );
+        const row = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: target,
+        });
+        saveEmbedding(db, row.id, new Float32Array([1, 1]), primaryModelId(project));
+        const ids = Array.from({ length: 4_096 }, (_, index) => String(100_000 + index));
+        const schedule = spyOn(globalThis, "setTimeout");
+        try {
+            if (!failFirst) {
+                probeRegister(db, busy);
+                enqueueShadowEmbeddingItems(busy, "memory", [
+                    probeAddMemory(db, busy, "spill blocker"),
+                ]);
+                await started.promise;
+                for (let i = 0; i < 64; i++) {
+                    enqueueShadowEmbeddingItems(busy, "memory", [
+                        probeAddMemory(db, busy, `spill live ${i}`),
+                    ]);
+                }
+            }
+            enqueueShadowEmbeddingItems(project, "memory", [...ids, String(row.id)]);
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+            expect(targetCalls).toBe(1);
+            if (!failFirst) {
+                expect(arrivals).toBe(130);
+                expect(arrivalsAtSpill).toBeLessThan(130);
+            }
+            if (failFirst) {
+                expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(row.id)).toBe(
+                    false,
+                );
+                const timerIndex = schedule.mock.calls.findIndex(([, ms]) => ms === 3_600_000);
+                expect(timerIndex).toBeGreaterThanOrEqual(0);
+                clearTimeout(schedule.mock.results[timerIndex].value);
+                now += 3_600_000;
+                Reflect.apply(schedule.mock.calls[timerIndex][0], undefined, []);
+                await flushShadowEmbeddingBacklog();
+            }
+            expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(row.id)).toBe(true);
+            expect(targetCalls).toBe(failFirst ? 2 : 1);
+        } finally {
+            release.resolve();
+            schedule.mockRestore();
+        }
     });
 
     it("finds overflow in a pending scope without resetting its backfill progress", async () => {
@@ -342,7 +817,7 @@ describe("shadow embedding historical backfill", () => {
         expect(listShadowBackfillStalls(db, project)).toEqual([]);
     });
 
-    it("rate limits stalled overflow even when each producer adds a new row", async () => {
+    async function expectDeferredRetryBound(changing: boolean): Promise<void> {
         const db = useTempDb();
         const project = "git:shadow-overflow-rate-limit";
         let shadowCalls = 0;
@@ -358,27 +833,146 @@ describe("shadow embedding historical backfill", () => {
             { memoryEnabled: true, gitCommitEnabled: false },
             "/tmp/shadow-overflow-rate-limit",
         );
-        seedPrimaryMemories(db, project, 1);
         registerProjectShadowEmbedding(
             db,
             project,
             synapseConfig("fp-rate-limit"),
             "/tmp/shadow-overflow-rate-limit",
         );
-        await flushShadowEmbeddingBacklog();
-        for (let i = 0; i < 5; i++) {
-            const memory = insertMemory(db, {
-                projectPath: project,
-                category: "CONSTRAINTS",
-                content: `new overflow row ${i}`,
-            });
-            saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
-            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
+        const first = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: "first deferred row",
+        });
+        saveEmbedding(db, first.id, new Float32Array([1, 1]), primaryModelId(project));
+        const schedule = spyOn(globalThis, "setTimeout");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(first.id)));
             await flushShadowEmbeddingBacklog();
+            for (let i = 0; i < 5; i++) {
+                const memory = changing
+                    ? insertMemory(db, {
+                          projectPath: project,
+                          category: "CONSTRAINTS",
+                          content: `new overflow row ${i}`,
+                      })
+                    : first;
+                if (changing) {
+                    saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
+                }
+                enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
+                await flushShadowEmbeddingBacklog();
+            }
+            expect(shadowCalls).toBe(1);
+            expect(
+                schedule.mock.calls.filter(([, ms]) => Number(ms) >= 60_000).map(([, ms]) => ms),
+            ).toEqual([3_600_000]);
+        } finally {
+            schedule.mockRestore();
         }
-        expect(shadowCalls).toBe(1);
-        expect(getShadowBackfillStopReason(project, "memory")).toBe("stalled_no_progress");
-        expect(getShadowBackfillRemaining(db, project).memory).toBe(6);
+        expect(getShadowBackfillRemaining(db, project).memory).toBe(changing ? 6 : 1);
+    }
+
+    it("rate limits identical deferred requests on a fixed clock", async () => {
+        await expectDeferredRetryBound(false);
+    });
+
+    it("rate limits changing deferred requests on a fixed clock", async () => {
+        await expectDeferredRetryBound(true);
+    });
+
+    async function withDeferredRetryTimer(
+        check: (retry: {
+            fire: (delay: number) => void;
+            setNow: (value: number) => void;
+            nextDelay: () => number;
+            expectRecovered: () => Promise<void>;
+            flushWithWake: () => Promise<number>;
+        }) => Promise<void>,
+    ): Promise<void> {
+        const db = useTempDb();
+        const project = "git:overflow-flush-tick";
+        let now = 100_000;
+        let shadowCalls = 0;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders((_config, texts) => {
+            shadowCalls += 1;
+            return texts.map(() => (shadowCalls === 1 ? null : new Float32Array([1, 1])));
+        });
+        probeRegister(db, project);
+        const id = probeAddMemory(db, project, "flush tick row");
+        const schedule = spyOn(globalThis, "setTimeout");
+        const fire = (delay: number) => {
+            const index = schedule.mock.calls.findLastIndex(([, ms]) => ms === delay);
+            expect(index).toBeGreaterThanOrEqual(0);
+            clearTimeout(schedule.mock.results[index].value);
+            Reflect.apply(schedule.mock.calls[index][0], undefined, []);
+        };
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(id));
+            await flushShadowEmbeddingBacklog();
+            await check({
+                fire,
+                setNow: (value) => {
+                    now = value;
+                },
+                nextDelay: () => {
+                    const latest = schedule.mock.calls.findLast(([, ms]) => Number(ms) > 0);
+                    return Number(latest?.[1]);
+                },
+                expectRecovered: async () => {
+                    await flushShadowEmbeddingBacklog();
+                    expect(shadowCalls).toBe(2);
+                    const vectors = loadAllEmbeddings(db, project, shadowModelId(project));
+                    expect(vectors.has(Number(id))).toBe(true);
+                },
+                flushWithWake: async () => {
+                    enqueueShadowEmbeddingItems(project, "memory", ["999999"]);
+                    let passes = 0;
+                    await flushShadowEmbeddingBacklog(project, () => {
+                        passes += 1;
+                        if (passes === 1) fire(3_600_000);
+                    });
+                    return passes;
+                },
+            });
+        } finally {
+            schedule.mockRestore();
+        }
+    }
+
+    it("backs off when the retry timer wakes with an unchanged clock", async () => {
+        await withDeferredRetryTimer(async ({ fire, nextDelay }) => {
+            fire(3_600_000);
+            expect(nextDelay()).toBe(60_000);
+        });
+    });
+
+    it("backs off when the retry timer wakes after the clock steps back", async () => {
+        await withDeferredRetryTimer(async ({ fire, setNow, nextDelay, expectRecovered }) => {
+            setNow(-500_000);
+            fire(3_600_000);
+            expect(nextDelay()).toBe(60_000);
+            setNow(3_700_000);
+            fire(60_000);
+            await expectRecovered();
+        });
+    });
+
+    it("waits one second when the retry timer wakes just before its deadline", async () => {
+        await withDeferredRetryTimer(async ({ fire, setNow, nextDelay }) => {
+            setNow(3_699_999);
+            fire(3_600_000);
+            expect(nextDelay()).toBe(1_000);
+        });
+    });
+
+    it("defers the retry when the retry timer wakes during an active flush", async () => {
+        await withDeferredRetryTimer(async ({ setNow, flushWithWake, expectRecovered }) => {
+            setNow(3_700_000);
+            expect(await flushWithWake()).toBe(1);
+            await expectRecovered();
+        });
     });
 
     it("stalls a failed historical submission even when its cohort changes during the call", async () => {
@@ -481,17 +1075,14 @@ describe("shadow embedding historical backfill", () => {
         const rowCount = 67;
         const messageFor = (ordinal: number) => `overflow source row ${ordinal}`;
         const sourceIds = new Map<number, string | number>();
+        const clock = spyOn(Date, "now").mockReturnValue(100_000);
         try {
             if (scope === "commit") {
                 for (let ordinal = 1; ordinal <= rowCount; ordinal++) {
                     const commit = makeGitCommit(ordinal.toString(16).padStart(2, "0"), ordinal);
                     upsertCommits(db, project, [{ ...commit, message: messageFor(ordinal) }]);
                     sourceIds.set(ordinal, commit.sha);
-                    const count = await drainCommitBacklogForProject(
-                        db,
-                        project,
-                        Date.now() + 5_000,
-                    );
+                    const count = await drainCommitBacklogForProject(db, project, 110_000);
                     expect(count).toBe(1);
                     if (ordinal === 1) await started.promise;
                 }
@@ -542,11 +1133,14 @@ describe("shadow embedding historical backfill", () => {
         } finally {
             release.resolve();
             await flushShadowEmbeddingBacklog();
+            clock.mockRestore();
         }
 
         const ordinals = (texts: string[]) =>
             texts.map((text) => Number(text.match(/overflow source row (\d+)/)?.[1]));
-        const liveRows = new Set(ordinals(shadowBatches.slice(0, 65).flat()));
+        const liveRows = new Set(
+            ordinals(shadowBatches.filter((batch) => batch.length === 1).flat()),
+        );
         const deferredRows = Array.from({ length: rowCount }, (_, index) => index + 1).filter(
             (ordinal) => !liveRows.has(ordinal),
         );
@@ -563,12 +1157,16 @@ describe("shadow embedding historical backfill", () => {
             if (id === undefined) throw new Error(`No source ID for row ${ordinal}`);
             expect(readShadow.get(id, modelId)).toEqual({ present: 1 });
         }
-        expect(shadowBatches.map((batch) => batch.length)).toEqual([...Array(65).fill(1), 2]);
-        const historicalRows = new Set(ordinals(shadowBatches.at(-1) ?? []));
-        expect(historicalRows.size).toBe(2);
-        expect(historicalRows).toEqual(new Set(deferredRows));
+        expect(shadowBatches.map((batch) => batch.length).sort()).toEqual([
+            ...Array(65).fill(1),
+            2,
+        ]);
+        const recoveredRows = new Set(
+            ordinals(shadowBatches.find((batch) => batch.length === 2) ?? []),
+        );
+        expect(recoveredRows.size).toBe(2);
+        expect(recoveredRows).toEqual(new Set(deferredRows));
         expect(getShadowBackfillRemaining(db, project)[scope]).toBe(0);
-        expect(getShadowBackfillStopReason(project, scope)).toBe("drained");
         if (scope === "commit") {
             expect(countEmbeddedCommits(db, project, shadowModelId(project))).toBe(rowCount);
         } else {
@@ -581,11 +1179,11 @@ describe("shadow embedding historical backfill", () => {
         }
     }
 
-    it("recovers commit producer overflow by historical scan", async () => {
+    it("recovers commit producer overflow by deferred id", async () => {
         await expectProducerOverflowRecovered("commit");
     });
 
-    it("recovers chunk producer overflow by historical scan", async () => {
+    it("recovers chunk producer overflow by deferred id", async () => {
         await expectProducerOverflowRecovered("chunk");
     });
 
@@ -611,40 +1209,41 @@ describe("shadow embedding historical backfill", () => {
             { memoryEnabled: true, gitCommitEnabled: false },
             "/tmp/shadow-overflow-wake",
         );
-        seedPrimaryMemories(db, project, 1);
         registerProjectShadowEmbedding(
             db,
             project,
             synapseConfig("fp-wake"),
             "/tmp/shadow-overflow-wake",
         );
-        await flushShadowEmbeddingBacklog();
-        now += 59_980;
-        const memory = insertMemory(db, {
-            projectPath: project,
-            category: "CONSTRAINTS",
-            content: "delayed overflow row",
-        });
-        saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
+        seedPrimaryMemories(db, project, 2);
+        const ids = [...loadAllEmbeddings(db, project, primaryModelId(project)).keys()].map(String);
+        const overflow = Array.from({ length: 66 }, (_, index) => ids[index % ids.length]);
         const realSetTimeout = globalThis.setTimeout;
         let retryFires = 0;
         const schedule = spyOn(globalThis, "setTimeout").mockImplementation(
             (callback, delay, ...args) =>
-                realSetTimeout(() => {
-                    retryFires += 1;
-                    callback(...args);
-                }, delay),
+                Number(delay) >= 60_000
+                    ? realSetTimeout(() => {
+                          retryFires += 1;
+                          callback(...args);
+                      }, 20)
+                    : realSetTimeout(callback, delay, ...args),
         );
         let timer: ReturnType<typeof setTimeout>;
         try {
-            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
-            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
-            expect(schedule).toHaveBeenCalledTimes(1);
-            timer = schedule.mock.results[0].value;
+            enqueueShadowEmbeddingItems(project, "memory", overflow);
+            await flushShadowEmbeddingBacklog();
+            enqueueShadowEmbeddingItems(project, "memory", overflow);
+            await flushShadowEmbeddingBacklog();
+            const retry = schedule.mock.calls.findIndex(([, ms]) => ms === 3_600_000);
+            expect(retry).toBeGreaterThanOrEqual(0);
+            expect(schedule.mock.calls.filter(([, ms]) => Number(ms) >= 60_000)).toHaveLength(1);
+            timer = schedule.mock.results[retry].value;
         } finally {
             schedule.mockRestore();
         }
         expect(shadowCalls).toBe(1);
+        now += 3_600_000;
         if (action) {
             const registersAgain = action === "manual" || action === "provider";
             const deadline = registersAgain
@@ -668,7 +1267,6 @@ describe("shadow embedding historical backfill", () => {
                 clear.mockRestore();
             }
             if (deadline) {
-                now += 20;
                 await deadline;
                 await flushShadowEmbeddingBacklog();
                 expect(retryFires).toBe(0);
@@ -677,7 +1275,6 @@ describe("shadow embedding historical backfill", () => {
             }
             return;
         }
-        now += 20;
         await recovered.promise;
         await flushShadowEmbeddingBacklog();
         expect(shadowCalls).toBe(2);
@@ -705,6 +1302,325 @@ describe("shadow embedding historical backfill", () => {
 
     it("clears the delayed overflow timer on shadow provider change", async () => {
         await expectDelayedOverflow("provider");
+    });
+
+    function probeAddMemory(db: ReturnType<typeof openDatabase>, project: string, text: string) {
+        const memory = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: text,
+        });
+        saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
+        return String(memory.id);
+    }
+
+    function probeRegister(
+        db: ReturnType<typeof openDatabase>,
+        project: string,
+        memoryEnabled = true,
+    ) {
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled, gitCommitEnabled: false },
+            "/tmp/review-shadow",
+        );
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-review"),
+            "/tmp/review-shadow",
+        );
+    }
+
+    it("review probe: settled overflow limits identical and changing retries on a fixed clock", async () => {
+        const db = useTempDb();
+        const target = "git:review-stall";
+        const busy = "git:review-busy";
+        const oldAndNew: string[][] = [];
+        let hold: {
+            started: ReturnType<typeof Promise.withResolvers<void>>;
+            done: ReturnType<typeof Promise.withResolvers<void>>;
+        };
+        const now = 1_800_000_000_000;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders(async (config, texts) => {
+            if (config.provider === "synapse" && texts[0]?.startsWith("blocker ")) {
+                hold.started.resolve();
+                await hold.done.promise;
+            }
+            if (texts.some((text) => text.startsWith("target "))) {
+                oldAndNew.push([...texts].sort());
+                return texts.map(() => null);
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, busy);
+        probeRegister(db, target);
+        probeAddMemory(db, target, "target old");
+        registerProjectShadowEmbedding(
+            db,
+            target,
+            synapseConfig("fp-review"),
+            "/tmp/review-shadow",
+        );
+        await flushShadowEmbeddingBacklog();
+        expect(getShadowBackfillStopReason(target, "memory")).toBe("stalled_no_progress");
+
+        const filler = probeAddMemory(db, busy, "queue filler");
+        let sameID = "";
+        for (let i = 0; i < 3; i++) {
+            hold = { started: Promise.withResolvers<void>(), done: Promise.withResolvers<void>() };
+            const blocker = probeAddMemory(db, busy, `blocker ${i}`);
+            enqueueShadowEmbeddingItems(busy, "memory", [blocker]);
+            try {
+                await hold.started.promise;
+                for (let j = 0; j < 64; j++) enqueueShadowEmbeddingItems(busy, "memory", [filler]);
+                if (i !== 1) sameID = probeAddMemory(db, target, `target new ${i}`);
+                enqueueShadowEmbeddingItems(target, "memory", [sameID]);
+            } finally {
+                hold.done.resolve();
+                await flushShadowEmbeddingBacklog();
+            }
+            expect(getShadowBackfillStopReason(target, "memory")).toBe("stalled_no_progress");
+        }
+        expect(oldAndNew).toEqual([["target old"], ["target new 0"]]);
+    });
+
+    it("review probe: a live write can duplicate an in-flight historical row in a different batch", async () => {
+        const db = useTempDb();
+        const project = "git:review-duplicate";
+        const started = Promise.withResolvers<void>();
+        const done = Promise.withResolvers<void>();
+        const requests: string[][] = [];
+        _setShadowBackfillNowForTests(() => 1_800_000_000_000);
+        useFakeProviders(async (_config, texts) => {
+            requests.push([...texts].sort());
+            if (requests.length === 1) {
+                started.resolve();
+                await done.promise;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        const a = probeAddMemory(db, project, "duplicate A");
+        probeAddMemory(db, project, "historical B");
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-review"),
+            "/tmp/review-shadow",
+        );
+        try {
+            // No flush or extra producer call was needed to start the idle worker.
+            await started.promise;
+            enqueueShadowEmbeddingItems(project, "memory", [a]);
+        } finally {
+            done.resolve();
+            await flushShadowEmbeddingBacklog();
+        }
+        expect(requests).toEqual([["duplicate A", "historical B"], ["duplicate A"]]);
+    });
+
+    it("review probe: a stable nonempty live queue does not starve overflow", async () => {
+        const db = useTempDb();
+        const project = "git:review-starved";
+        const busy = "git:review-steady";
+        const started = Promise.withResolvers<void>();
+        const done = Promise.withResolvers<void>();
+        const filled = Promise.withResolvers<void>();
+        const endArrivals = Promise.withResolvers<void>();
+        let draining = false;
+        let arrivals = 0;
+        let recovered = 0;
+        let arrivalsAtRecovery = Infinity;
+        useFakeProviders(async (_config, texts) => {
+            if (texts[0] === "first live") {
+                started.resolve();
+                await done.promise;
+            }
+            if (draining && texts[0]?.startsWith("live ") && arrivals < 130) {
+                const id = probeAddMemory(db, busy, `live arrival ${++arrivals}`);
+                enqueueShadowEmbeddingItems(busy, "memory", [id]);
+                if (arrivals === 130) {
+                    filled.resolve();
+                    await endArrivals.promise;
+                }
+            }
+            if (texts.includes("starved row")) {
+                recovered++;
+                arrivalsAtRecovery = arrivals;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        probeRegister(db, busy);
+        enqueueShadowEmbeddingItems(busy, "memory", [probeAddMemory(db, busy, "first live")]);
+        try {
+            await started.promise;
+            for (let i = 0; i < 64; i++) {
+                enqueueShadowEmbeddingItems(busy, "memory", [
+                    probeAddMemory(db, busy, `live seed ${i}`),
+                ]);
+            }
+            const id = probeAddMemory(db, project, "starved row");
+            enqueueShadowEmbeddingItems(project, "memory", [id]);
+            draining = true;
+            done.resolve();
+            await filled.promise;
+            expect(arrivalsAtRecovery).toBeLessThanOrEqual(1);
+            expect(recovered).toBe(1);
+            expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(Number(id))).toBe(
+                true,
+            );
+        } finally {
+            done.resolve();
+            endArrivals.resolve();
+            await flushShadowEmbeddingBacklog();
+        }
+        expect(recovered).toBe(1);
+    });
+
+    it("review probe: the first 64 failed candidates do not hide a refused row", async () => {
+        const db = useTempDb();
+        const project = "git:review-behind-stall";
+        const busy = "git:review-block-behind-stall";
+        const started = Promise.withResolvers<void>();
+        const done = Promise.withResolvers<void>();
+        let freshCalls = 0;
+        let refusedId = "";
+        _setShadowBackfillNowForTests(() => 1_800_000_000_000);
+        useFakeProviders(async (_config, texts) => {
+            if (texts[0] === "hold for stall") {
+                started.resolve();
+                await done.promise;
+            }
+            if (texts.includes("recoverable new row")) freshCalls++;
+            return texts.map((text) => (text.startsWith("bad ") ? null : new Float32Array([1, 1])));
+        });
+        probeRegister(db, project);
+        probeRegister(db, busy);
+        for (let i = 0; i < 64; i++) probeAddMemory(db, project, `bad historical ${i}`);
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-review"),
+            "/tmp/review-shadow",
+        );
+        await flushShadowEmbeddingBacklog();
+        expect(getShadowBackfillStopReason(project, "memory")).toBe("stalled_no_progress");
+        enqueueShadowEmbeddingItems(busy, "memory", [probeAddMemory(db, busy, "hold for stall")]);
+        try {
+            await started.promise;
+            const filler = probeAddMemory(db, busy, "filler for stall");
+            for (let i = 0; i < 64; i++) enqueueShadowEmbeddingItems(busy, "memory", [filler]);
+            refusedId = probeAddMemory(db, project, "recoverable new row");
+            enqueueShadowEmbeddingItems(project, "memory", [refusedId]);
+        } finally {
+            done.resolve();
+            await flushShadowEmbeddingBacklog();
+        }
+        expect(freshCalls).toBe(1);
+        expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(Number(refusedId))).toBe(
+            true,
+        );
+        expect(getShadowBackfillRemaining(db, project).memory).toBe(64);
+        expect(getShadowBackfillStopReason(project, "memory")).toBe("stalled_no_progress");
+    });
+
+    it("review probe: a failed overflow bookkeeping write cannot escape enqueue", async () => {
+        const db = useTempDb();
+        const project = "git:review-bookkeeping";
+        useFakeProviders();
+        probeRegister(db, project);
+        const ids = Array.from({ length: 65 }, (_, i) =>
+            probeAddMemory(db, project, `bookkeeping ${i}`),
+        );
+        db.exec(`CREATE TEMP TRIGGER review_refuse_shadow_state BEFORE UPDATE OF provenance_json
+            ON shadow_embedding_registrations BEGIN SELECT RAISE(ABORT, 'review shadow state write'); END`);
+        try {
+            expect(() => enqueueShadowEmbeddingItems(project, "memory", ids)).not.toThrow();
+            expect(loadAllEmbeddings(db, project, primaryModelId(project)).size).toBe(65);
+            expect(getShadowBackfillRemaining(db, project).memory).toBe(65);
+        } finally {
+            db.exec("DROP TRIGGER review_refuse_shadow_state");
+            await flushShadowEmbeddingBacklog();
+        }
+        expect(countShadowMemoryRows(db, project, shadowModelId(project))).toBe(65);
+    });
+
+    it("review probe: disabled shadow enqueue has no statements, timer, or write", async () => {
+        const db = useTempDb();
+        const project = "git:review-shadow-off";
+        useFakeProviders();
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/review-shadow",
+        );
+        const ids = Array.from({ length: 65 }, (_, i) => probeAddMemory(db, project, `off ${i}`));
+        const changes = db.prepare("SELECT total_changes() AS n");
+        const baseline = changes.get();
+        const prepare = spyOn(db, "prepare");
+        const schedule = spyOn(globalThis, "setTimeout");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", ids);
+            enqueueShadowEmbeddingItems(project, "commit", ["commit"]);
+            enqueueShadowEmbeddingItems(project, "chunk", ["1"]);
+            expect(prepare).not.toHaveBeenCalled();
+            expect(schedule).not.toHaveBeenCalled();
+            expect(changes.get()).toEqual(baseline);
+        } finally {
+            schedule.mockRestore();
+            prepare.mockRestore();
+        }
+    });
+
+    it("review probe: OpenCode does not activate a new shadow on an untrusted config", async () => {
+        const { mkdirSync, writeFileSync } = await import("node:fs");
+        const { resolveProjectIdentity } = await import("./memory/project-identity");
+        const { ensureProjectRegisteredFromOpenCodeDirectory } = await import(
+            "../../plugin/embedding-bootstrap"
+        );
+        const db = useTempDb();
+        const dir = createTestTempDirFromPath(join(tmpdir(), "shadow-review-trust-"));
+        tempDirs.push(dir);
+        const oldConfig = process.env.XDG_CONFIG_HOME;
+        const oldHome = process.env.HOME;
+        process.env.XDG_CONFIG_HOME = join(dir, "config");
+        process.env.HOME = join(dir, "home");
+        const projectDir = join(dir, "project");
+        mkdirSync(projectDir, { recursive: true });
+        mkdirSync(join(dir, "config", "cortexkit"), { recursive: true });
+        writeFileSync(
+            join(dir, "config", "cortexkit", "magic-context.json"),
+            JSON.stringify({
+                embedding: { provider: "local", model: 123 },
+                shadow_embedding: { enabled: true },
+            }),
+        );
+        let synapseFactories = 0;
+        _setTestProviderFactoryForProject((config) => {
+            if (config.provider === "synapse") synapseFactories++;
+            return new FakeEmbeddingProvider("fake");
+        });
+        try {
+            const project = resolveProjectIdentity(projectDir);
+            await ensureProjectRegisteredFromOpenCodeDirectory(projectDir, db);
+            expect(getProjectEmbeddingSnapshot(project)?.runtimeFingerprint).toStartWith(
+                "observation:",
+            );
+            expect(getShadowEmbeddingMeasurementCohort(project)).toBeNull();
+            expect(synapseFactories).toBe(0);
+        } finally {
+            if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+            else process.env.XDG_CONFIG_HOME = oldConfig;
+            if (oldHome === undefined) delete process.env.HOME;
+            else process.env.HOME = oldHome;
+        }
     });
 
     it("re-embeds the historical corpus under the new identity after a rotation, in bounded chunks", async () => {
