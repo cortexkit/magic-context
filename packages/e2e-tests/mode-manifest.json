@@ -123,6 +123,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-codex-leading-skills.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP native subagent on Codex Responses with autoloaded skills and a file mention: its first request, whose skill and file developer items lead the request on 19.4.x, is accepted and the child completes; skills-only and mention-only variants too. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-responses-signed-switch.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

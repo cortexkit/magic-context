@@ -145,9 +145,16 @@ export interface PiRunnerOptions {
    */
   imageInput?: boolean;
   /** Use Responses instead of the default Anthropic wire format for Oh My Pi's mock model. */
-  ompMockApi?: "openai-responses";
+  ompMockApi?: OmpMockApi;
   /** Override the mock provider's models for a scenario. The first is selected at startup. */
   ompMockModels?: readonly [OmpMockModel, ...OmpMockModel[]];
+  /**
+   * Extra files under Oh My Pi's agent directory, written before the host
+   * starts (for example agents/<name>.md or skills/<name>/SKILL.md). Files
+   * under skills/ also turn on the skill discovery the harness otherwise
+   * disables.
+   */
+  ompAgentFiles?: Record<string, string>;
   /** Compatibility option from the old spawn-per-turn runner. RPC sessions persist naturally. */
   continueSession?: boolean;
 }
@@ -167,6 +174,16 @@ export interface OmpMockModel {
 }
 
 const defaultOmpMockModel: OmpMockModel = { id: "mock-model", name: "Mock Model" };
+
+export type OmpMockApi = "openai-responses" | "openai-codex-responses";
+
+/**
+ * The Codex provider reads the ChatGPT account id from its key, a JWT. This
+ * unsigned token carries a fake id; requests go only to the loopback mock.
+ */
+const CODEX_MOCK_KEY = `eyJhbGciOiJub25lIn0.${Buffer.from(
+  JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "mock-account-not-real" } }),
+).toString("base64url")}.not-a-signature`;
 
 export function piMockModelRef(opts: PiRunnerOptions): string {
   return opts.host === "omp"
@@ -254,13 +271,13 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
           mock: {
             api: opts.ompMockApi ?? "anthropic-messages",
             baseUrl: opts.mockProviderURL,
-            apiKey: "test-key-not-real",
+            apiKey: opts.ompMockApi === "openai-codex-responses" ? CODEX_MOCK_KEY : "test-key-not-real",
             models: (opts.ompMockModels ?? [defaultOmpMockModel]).map((mockModel) => ({
                 ...mockModel,
                 input: opts.imageInput ? ["text", "image"] : ["text"],
                 contextWindow: opts.modelContextLimit ?? 200000,
                 maxTokens: 8192,
-                reasoning: opts.ompMockApi === "openai-responses",
+                reasoning: opts.ompMockApi !== undefined,
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
             })),
           },
@@ -304,6 +321,13 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
   for (const provider of Object.values(models.providers))
     assertMockEndpoint(provider.baseUrl, opts.mockProviderURL);
   writeFileSync(join(env.agentDir, "models.json"), JSON.stringify(models, null, 2));
+  for (const [path, content] of Object.entries(opts.ompAgentFiles ?? {})) {
+    if (host !== "omp") throw new Error("ompAgentFiles is wired for Oh My Pi only");
+    const target = resolve(env.agentDir, path);
+    if (!target.startsWith(`${env.agentDir}/`)) throw new Error(`ompAgentFiles path leaves the agent directory: ${path}`);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
 
   const magicContext = {
     $schema:

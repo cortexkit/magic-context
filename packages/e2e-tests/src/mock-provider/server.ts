@@ -297,7 +297,12 @@ export class MockProvider {
 
         // Accept paths with and without /v1; AI SDK providers differ in how they join baseURL.
         const isMessages = url.pathname === "/messages" || url.pathname === "/v1/messages";
-        const isResponses = url.pathname === "/responses" || url.pathname === "/v1/responses";
+        // Oh My Pi's Codex provider appends /codex/responses to its base URL and
+        // speaks the same Responses stream.
+        const isResponses =
+            url.pathname === "/responses" ||
+            url.pathname === "/v1/responses" ||
+            url.pathname === "/codex/responses";
         const isChat =
             url.pathname === "/chat/completions" || url.pathname === "/v1/chat/completions";
 
