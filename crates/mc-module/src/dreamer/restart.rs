@@ -355,7 +355,7 @@ pub(super) fn recover(
             (Some(here), Some(there), Some(pid)) if here == there => probe(pid),
             _ => Liveness::Unknown,
         };
-        if writer == Liveness::Alive {
+        if !closed && writer == Liveness::Alive {
             // A visible writer can still finish and settle the slot it took.
             if store::schedule_of(&tx, &owner, &task)?.is_some_and(|due| {
                 !due.schedule.is_empty()
@@ -364,7 +364,7 @@ pub(super) fn recover(
             }) {
                 mark(&tx, id, Disposition::HolderAlive, None)?;
                 alive.push(kind);
-            } else if !closed {
+            } else {
                 mark(&tx, id, Disposition::SlotChanged, None)?;
             }
             continue;
@@ -382,7 +382,9 @@ pub(super) fn recover(
             } else {
                 now.saturating_add(DELAY_MS)
             };
-            let lock_end = if writer == Liveness::Unknown {
+            // A PID that is still in use cannot change an older build's
+            // completed close. Only the exact lock can delay that retry.
+            let lock_end = if writer == Liveness::Unknown || (closed && writer == Liveness::Alive) {
                 tx.query_row(
                     "SELECT expires_at FROM dream_locks WHERE level = ?1 AND owner_id = ?2
                       AND task = ?3 AND holder = ?4 AND expires_at > ?5",

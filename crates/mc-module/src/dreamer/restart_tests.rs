@@ -392,6 +392,62 @@ fn restart_adopts_the_waiting_retry_after_an_older_build_closed_its_run() {
 }
 
 #[test]
+fn restart_second_upgrade_keeps_lineage_when_a_live_process_reuses_the_pid() {
+    for (term, holder) in [(1, HOLDER), (1_000, HOLDER), (1_000, "foreign-holder")] {
+        let mut conn = ContextDb::fresh_in_memory();
+        let owner = OwnerKey::project("rollback-pid-reuse");
+        store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+        let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+        conn.execute(
+            "UPDATE dream_task_runs SET input_tokens = 20, output_tokens = 5 WHERE id = ?1",
+            [first],
+        )
+        .unwrap();
+        recover(&mut conn, START, dead).unwrap();
+
+        let at = START + DELAY_MS;
+        let expires = at + term;
+        store::lock(&mut conn, &owner, holder, CLASSIFY, at, expires).unwrap();
+        let second = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
+        conn.execute(
+            "UPDATE dream_task_runs SET input_tokens = 2, output_tokens = 1 WHERE id = ?1",
+            [second],
+        )
+        .unwrap();
+        assert_eq!(store::close_interrupted(&conn, at + 1).unwrap(), 1);
+
+        let reused = recover(&mut conn, at + 2, |_| Liveness::Alive).unwrap();
+        let later = recover(&mut conn, at + 3, dead).unwrap();
+        let pending = due(&conn, &owner, CLASSIFY);
+        let dispatch = pending.next_due_at.max(expires);
+        assert!(store::lock(
+            &mut conn,
+            &owner,
+            "new-writer",
+            CLASSIFY,
+            dispatch,
+            dispatch + 1_000_000,
+        )
+        .unwrap());
+        let next = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, dispatch);
+        assert_eq!(
+            store::resumed_budget(&conn, &pending, next).unwrap().carry,
+            Some((second, 28))
+        );
+        assert!(reused.alive.is_empty());
+        assert_eq!(reused.retries[0].number, 2);
+        assert!(later.retries.is_empty());
+        let expected = if term > 2 && holder == HOLDER {
+            expires + LOCK_GRACE_MS
+        } else {
+            at
+        };
+        assert_eq!(pending.next_due_at, expected);
+    }
+}
+
+#[test]
 fn restart_requires_the_same_claimed_schedule_even_when_another_slot_is_due() {
     let mut conn = ContextDb::fresh_in_memory();
     let owner = OwnerKey::project("pj-a");
