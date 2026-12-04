@@ -88,13 +88,9 @@ import {
 	resolveHistorianContextLimit,
 	resolveKnownHistorianContextLimit,
 } from "@magic-context/core/hooks/magic-context/derive-budgets";
-import {
-	clearNoteNudgeTriggerAndCooldown,
-	onNoteTrigger,
-} from "@magic-context/core/hooks/magic-context/note-nudger";
+import { clearNoteNudgeTriggerAndCooldown } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { isProviderSizeRefusal } from "@magic-context/core/hooks/magic-context/provider-refusal-count";
 import { preloadTokenizer } from "@magic-context/core/hooks/magic-context/read-session-formatting";
-import { normalizeTodoStateJson } from "@magic-context/core/hooks/magic-context/todo-view";
 import {
 	beginBootQuietPeriod,
 	scheduleAfterBootQuiet,
@@ -278,15 +274,16 @@ import {
 	prewarmPiTagSnapshot,
 } from "./tag-snapshot-pi";
 import { withTimeout } from "./timeout";
+import {
+	capturePiTodowriteArgsIfCompatible,
+	capturePiTodowriteMessageIfCompatible,
+	createPiTodosCompleteTrigger,
+	type TodoOverlayUpdater,
+} from "./todo-capture-pi";
 import { registerMagicContextTools, syncCtxMemoryToolEnabled } from "./tools";
 import {
-	parseTodos,
 	registerTodoOverlay,
 	registerTodoStateLifecycle,
-	rememberTodowriteToolCallTodos,
-	setTodoSnapshot,
-	TODO_PRIORITIES,
-	TODO_STATUSES,
 } from "./tools/todo-view-pi";
 
 registerStandalonePluginMarker(packageMetadata.version);
@@ -503,129 +500,6 @@ export function persistPiMessageEndModelMeta(args: {
 		...(currentMeta.cacheTtl === cacheTtl ? {} : { cacheTtl }),
 		lastObservedModelKey: modelKey,
 	});
-}
-
-type TodoOverlayUpdater = { update: (sessionId?: string) => void };
-
-type CompatiblePiTodoCapture = {
-	normalized: string;
-	todos: Exclude<ReturnType<typeof parseTodos>, null>;
-};
-
-/**
- * Some Pi users disable Magic Context's built-in `todowrite` and install a
- * third-party tool with the same name. Capture stays interoperable when that
- * tool emits Magic Context's exact todo shape, but it must fail closed for any
- * other status or priority values so bad state never reaches synthetic replay.
- *
- * The shared normalizer keeps any status or priority string, as OpenCode's todo
- * schema does, so Pi checks its own tool's enums here. Magic Context's Pi
- * `todowrite` refuses a call outside them when it validates the arguments,
- * which happens after both capture points see the call, so the agent's list
- * did not change and the previous snapshot stays.
- */
-function getCompatiblePiTodoCapture(
-	todos: unknown,
-): CompatiblePiTodoCapture | null {
-	if (!Array.isArray(todos)) return null;
-	if (!todos.every(hasPiTodowriteEnumValues)) return null;
-	const normalized = normalizeTodoStateJson(todos);
-	if (normalized === null) return null;
-	const parsed = parseTodos(todos);
-	if (parsed === null) return null;
-	return { normalized, todos: parsed };
-}
-
-/** True when an item's status and priority are values Pi's `todowrite` schema allows. */
-function hasPiTodowriteEnumValues(todo: unknown): boolean {
-	if (todo === null || typeof todo !== "object") return false;
-	const { status, priority } = todo as { status?: unknown; priority?: unknown };
-	return (
-		(TODO_STATUSES as readonly unknown[]).includes(status) &&
-		(priority === undefined ||
-			(TODO_PRIORITIES as readonly unknown[]).includes(priority))
-	);
-}
-
-function applyCompatiblePiTodoCapture(args: {
-	db: ContextDatabase;
-	sessionId: string;
-	todowriteEnabled: boolean;
-	todoOverlay?: TodoOverlayUpdater;
-	persist: boolean;
-	toolCallId?: string;
-	capture: CompatiblePiTodoCapture;
-}): void {
-	rememberTodowriteToolCallTodos(args.toolCallId, args.capture.todos);
-	if (args.todowriteEnabled) {
-		setTodoSnapshot(args.sessionId, args.capture.todos);
-		args.todoOverlay?.update(args.sessionId);
-	}
-	if (args.persist) {
-		updateSessionMeta(args.db, args.sessionId, {
-			lastTodoState: args.capture.normalized,
-		});
-	}
-}
-
-/**
- * Capture a `todowrite` args.todos payload only when it matches Magic Context's
- * exact todo enum contract. Third-party Pi extensions can reuse the same tool
- * name, so incompatible shapes must not update `last_todo_state` or the
- * transcript render cache.
- */
-export function capturePiTodowriteArgsIfCompatible(args: {
-	db: ContextDatabase;
-	sessionId: string;
-	todos: unknown;
-	todowriteEnabled: boolean;
-	todoOverlay?: TodoOverlayUpdater;
-	persist: boolean;
-	toolCallId?: string;
-}): boolean {
-	const capture = getCompatiblePiTodoCapture(args.todos);
-	if (capture === null) return false;
-	applyCompatiblePiTodoCapture({ ...args, capture });
-	return true;
-}
-
-/**
- * Scan an assistant `message_end` payload for the first compatible `todowrite`
- * call. This keeps interop with third-party tools that share the name but only
- * captures state when their payload matches Magic Context's todo enums exactly.
- */
-export function capturePiTodowriteMessageIfCompatible(args: {
-	db: ContextDatabase;
-	sessionId: string;
-	message: unknown;
-	todowriteEnabled: boolean;
-	todoOverlay?: TodoOverlayUpdater;
-	persist: boolean;
-}): boolean {
-	const msg = args.message as { role?: unknown; content?: unknown } | undefined;
-	if (msg?.role !== "assistant" || !Array.isArray(msg.content)) {
-		return false;
-	}
-
-	for (const block of msg.content) {
-		if (!block || typeof block !== "object") continue;
-		const b = block as {
-			type?: unknown;
-			name?: unknown;
-			arguments?: unknown;
-		};
-		if (b.type !== "toolCall") continue;
-		if (typeof b.name !== "string") continue;
-		if (b.name !== "todowrite") continue;
-		const capture = getCompatiblePiTodoCapture(
-			(b.arguments as { todos?: unknown } | null | undefined)?.todos,
-		);
-		if (capture === null) continue;
-		applyCompatiblePiTodoCapture({ ...args, capture });
-		return true;
-	}
-
-	return false;
 }
 
 function info(message: string, data?: unknown): void {
@@ -2031,6 +1905,7 @@ async function startPiMagicContextRuntime(
 	const todowriteEnabled = bootProjectDeps.config.todowrite.enabled;
 	const todowriteOverlayEnabled =
 		todowriteEnabled && bootProjectDeps.config.todowrite.overlay;
+	const onTodosComplete = createPiTodosCompleteTrigger(db);
 
 	// Register the agent-facing tools. Reuses the same business logic
 	// the OpenCode plugin uses (insertMemory, unifiedSearch, addNote, …)
@@ -2074,6 +1949,8 @@ async function startPiMagicContextRuntime(
 		resolveDreamerEnabled: (ctx) =>
 			resolveCurrentProjectDeps(ctx).dreamerEnabled,
 		todowriteEnabled,
+		todoOverlay: { update: (sessionId) => todoOverlay?.update(sessionId) },
+		onTodosComplete,
 		compactionOff,
 		promptSurface: registrationPromptSurface,
 		promptSurfaceRuntime,
@@ -2943,7 +2820,7 @@ async function startPiMagicContextRuntime(
 					)
 				) {
 					if (!compactionOff && sessionMeta && !sessionMeta.isSubagent) {
-						onNoteTrigger(db, sessionId, "todos_complete");
+						onTodosComplete(sessionId, toolCallId);
 					}
 				}
 			} else if (event.toolName === "ctx_note") {

@@ -104,7 +104,8 @@ describe("mode manifest validator", () => {
         }
         // OMP hashes each request into its system header, breaking within-session byte identity
         // in cache-stability and long-running-session; their manifest entries declare the omission.
-        expect(filesForMode(validation, "ts", "omp")).toHaveLength(32);
+        expect(filesForMode(validation, "ts", "omp")).toHaveLength(33);
+        expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-mounted-todowrite.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-responses-partial-answer.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-compaction-marker.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-responses-multipart.test.ts");

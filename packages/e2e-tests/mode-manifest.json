@@ -107,6 +107,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-mounted-todowrite.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP with its default shell command transport captures a mounted todowrite and sends the synthetic todo pair after a context flush. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-responses-partial-answer.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

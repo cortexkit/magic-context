@@ -365,8 +365,13 @@ describe("source contract: peek-then-drain in before_agent_start (system prompt)
 	});
 
 	test("todowrite capture only accepts the built-in tool name", () => {
-		expect(code).toContain('b.name !== "todowrite"');
+		const capture = stripComments(
+			readFileSync(join(import.meta.dir, "todo-capture-pi.ts"), "utf-8"),
+		);
+		expect(code).toContain('event.toolName === "todowrite"');
+		expect(capture).toContain('b.name !== "todowrite"');
 		expect(code).not.toContain("^todo.*write");
+		expect(capture).not.toContain("^todo.*write");
 	});
 
 	test("project-docs m0 injection uses the flag independent of dreamer.disable", () => {

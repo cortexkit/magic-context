@@ -26,6 +26,7 @@ import { CTX_NOTE_LIGHT_DESCRIPTION } from "@magic-context/core/tools/light-desc
 import { applyJsonSchemaParameterDescriptions } from "@magic-context/core/tools/parameter-descriptions";
 import { restoreOmpMentions } from "../omp-mentions";
 import { resolvePiHarnessKind } from "../pi-harness-kind";
+import type { TodoOverlayUpdater } from "../todo-capture-pi";
 import { createCtxExpandTool } from "./ctx-expand";
 import { createCtxMemoryListTool, createCtxMemoryTool } from "./ctx-memory";
 import { createCtxNoteTool } from "./ctx-note";
@@ -110,6 +111,8 @@ export interface RegisterToolsOptions {
 	sessionScopedToolsDisabled?: boolean;
 	/** When false, omit Magic Context's Pi todowrite tool entirely. */
 	todowriteEnabled?: boolean;
+	todoOverlay?: TodoOverlayUpdater;
+	onTodosComplete?: (sessionId: string, toolCallId?: string) => void;
 	/** Main Pi entry registers /todos; lean subagent entries keep commands off. */
 	todowriteCommandEnabled?: boolean;
 	/** In compaction-off mode, omit ctx_reduce and keep the other Pi tools available. */
@@ -241,13 +244,21 @@ export function registerMagicContextTools(
 	}
 
 	if (opts.todowriteEnabled === true) {
-		// `todowrite` parity with OpenCode. Pi-coding-agent has no built-in
-		// task list tool, so without this the synthetic-todowrite injector
-		// would never have anything to surface. The tool just captures the
-		// `todos` arg and echoes a pretty-printed JSON ack; `message_end`
-		// in index.ts snapshots `params.todos` into `session_meta.last_todo_state`
-		// for downstream synthesis. See `tools/todowrite.ts` header for rationale.
-		pi.registerTool(createTodowriteTool());
+		// Hidden no-session children can use the tool, but have no durable
+		// session in which to record the list or trigger a note.
+		pi.registerTool(
+			createTodowriteTool(
+				opts.sessionScopedToolsDisabled
+					? undefined
+					: {
+							db: opts.db,
+							todowriteEnabled: opts.todowriteEnabled,
+							compactionOff: opts.compactionOff ?? false,
+							todoOverlay: opts.todoOverlay,
+							onTodosComplete: opts.onTodosComplete,
+						},
+			),
+		);
 		if (opts.todowriteCommandEnabled !== false) {
 			registerTodosCommand(pi);
 		}
