@@ -188,6 +188,8 @@ import {
     dropSlot,
     getInMemorySlot,
     getInMemorySlotIdentity,
+    holdLkgCaptureGeneration,
+    type LkgSlot,
     lkgInputIdentity,
 } from "./lkg-slot";
 import { createLocalWireReadings } from "./local-wire-reading";
@@ -927,10 +929,17 @@ export function createTransform(deps: TransformDeps) {
     const host = resolveTransformHostSeams(deps);
     const loadedSessions = new Set<string>();
     type LastGoodFence = NonNullable<Parameters<typeof saveLkgSlotToDb>[4]>;
-    // Keep ownership and the save options, not another copy of the request. The
-    // slot cache can still evict large captures without this instance pinning them.
+    type LastGoodPublication = { fence: LastGoodFence; handledByDispose: boolean };
     const lastGoodPublications = deps.trackLastGoodForDispose
-        ? new WeakMap<object, { fence: LastGoodFence; handledByDispose: boolean }>()
+        ? new WeakMap<object, LastGoodPublication>()
+        : undefined;
+    // Share the queued callback's copy so disposal can save it even after eviction.
+    // The callback removes this reference on completion, whether it saved or failed.
+    const queuedLastGood = deps.trackLastGoodForDispose
+        ? new Map<
+              string,
+              { slot: LkgSlot; publication: LastGoodPublication; isCurrent: () => boolean }
+          >()
         : undefined;
     let disposingLastGood = false;
     const prefixHoldLogTurnIds = new Map<string, string | null>();
@@ -4920,36 +4929,56 @@ export function createTransform(deps: TransformDeps) {
                             recovery.prefix && !recoveryReleaseReason ? revision : undefined,
                     };
                     const publication = { fence, handledByDispose: false };
+                    const generation = holdLkgCaptureGeneration(sessionId);
                     lastGoodPublications?.set(identity, publication);
+                    queuedLastGood?.set(sessionId, {
+                        slot: capturedSlot,
+                        publication,
+                        isCurrent: generation.isCurrent,
+                    });
+                    const release = () => {
+                        generation.release();
+                        if (queuedLastGood?.get(sessionId)?.publication === publication)
+                            queuedLastGood.delete(sessionId);
+                    };
                     // Even a brief wait for SQLite must not delay the request.
-                    withoutSqliteTransformPass(() =>
-                        setImmediate(function saveDeferredLastGood() {
-                            // An older capture must never undo a newer publication.
-                            if (getInMemorySlotIdentity(sessionId) !== identity) return;
-                            if (publication.handledByDispose) return;
-                            if (fence.requiredRevision) {
-                                const latest = getInMemorySlot(sessionId);
-                                if (
-                                    !latest ||
-                                    latest.capturedAt !== capturedSlot.capturedAt ||
-                                    latest.jsonPrefix !== capturedSlot.jsonPrefix ||
-                                    latest.lastInputMessageId !== capturedSlot.lastInputMessageId ||
-                                    latest.modelKey !== capturedSlot.modelKey ||
-                                    latest.providerKey !== capturedSlot.providerKey
-                                )
-                                    return;
-                            }
-                            try {
-                                saveLkgSlotToDb(db, sessionId, capturedSlot, undefined, fence);
-                            } catch (error) {
-                                sessionLog(
-                                    sessionId,
-                                    "Last-good deferred publication remains uncertified:",
-                                    error,
-                                );
-                            }
-                        }),
-                    );
+                    try {
+                        withoutSqliteTransformPass(() =>
+                            setImmediate(function saveDeferredLastGood() {
+                                try {
+                                    // Eviction does not invalidate a request, but a newer capture
+                                    // or an explicit drop does, even after the slot leaves the cache.
+                                    if (!generation.isCurrent() || publication.handledByDispose)
+                                        return;
+                                    if (fence.requiredRevision) {
+                                        const latest = getInMemorySlot(sessionId);
+                                        if (
+                                            !latest ||
+                                            latest.capturedAt !== capturedSlot.capturedAt ||
+                                            latest.jsonPrefix !== capturedSlot.jsonPrefix ||
+                                            latest.lastInputMessageId !==
+                                                capturedSlot.lastInputMessageId ||
+                                            latest.modelKey !== capturedSlot.modelKey ||
+                                            latest.providerKey !== capturedSlot.providerKey
+                                        )
+                                            return;
+                                    }
+                                    saveLkgSlotToDb(db, sessionId, capturedSlot, undefined, fence);
+                                } catch (error) {
+                                    sessionLog(
+                                        sessionId,
+                                        "Last-good deferred publication remains uncertified:",
+                                        error,
+                                    );
+                                } finally {
+                                    release();
+                                }
+                            }),
+                        );
+                    } catch (error) {
+                        release();
+                        throw error;
+                    }
                 });
                 noteLkgHealthyPrefix(sessionId, lkgInput, messages, !!recoveryReleaseReason);
             }
@@ -5287,23 +5316,37 @@ export function createTransform(deps: TransformDeps) {
         disposeLastGood(): void {
             if (!lastGoodPublications || disposingLastGood) return;
             disposingLastGood = true;
-            const captures: { sessionId: string; fence: LastGoodFence }[] = [];
+            const captures: {
+                sessionId: string;
+                slot: LkgSlot;
+                publication: LastGoodPublication;
+            }[] = [];
             for (const sessionId of loadedSessions) {
-                const identity = getInMemorySlotIdentity(sessionId);
-                const publication = identity && lastGoodPublications.get(identity);
-                if (!publication) continue;
-                publication.handledByDispose = true;
-                captures.push({ sessionId, fence: publication.fence });
-            }
-            // A reload can cancel the immediate, or the immediate may already have
-            // lost to a busy writer. Give each still-held request its final save here.
-            withoutSqliteTransformPass(() => {
-                for (const { sessionId, fence } of captures) {
+                const queued = queuedLastGood?.get(sessionId);
+                if (queued?.isCurrent()) {
+                    queued.publication.handledByDispose = true;
+                    captures.push({
+                        sessionId,
+                        slot: queued.slot,
+                        publication: queued.publication,
+                    });
+                } else {
+                    const identity = getInMemorySlotIdentity(sessionId);
+                    const publication = identity && lastGoodPublications.get(identity);
+                    if (!publication) continue;
                     const slot = getInMemorySlot(sessionId);
                     if (!slot) continue;
+                    publication.handledByDispose = true;
+                    captures.push({ sessionId, slot, publication });
+                }
+            }
+            // Retry a failed deferred save only if its capture is still cached. If
+            // eviction and a failed save both occurred, the next start rebuilds once.
+            withoutSqliteTransformPass(() => {
+                for (const { sessionId, slot, publication } of captures) {
                     try {
                         saveLkgSlotToDb(deps.db, sessionId, slot, undefined, {
-                            ...fence,
+                            ...publication.fence,
                             onlyIfNewer: true,
                         });
                     } catch (error) {

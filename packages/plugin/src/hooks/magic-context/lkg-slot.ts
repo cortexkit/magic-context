@@ -73,6 +73,7 @@ class MagicContextLkgHeapHolder {
 }
 
 const lkgHeapHolder = new MagicContextLkgHeapHolder();
+const pendingCaptureGenerations = new Map<string, { generation: number; pending: number }>();
 let totalBytes = 0;
 const hydrationPassBySession = new BoundedSessionMap<number>(1_000);
 const hydrationAttemptBySession = new BoundedSessionMap<number>(1_000);
@@ -102,6 +103,31 @@ export function registerLkgPersistence(backend: LkgPersistenceBackend | undefine
 export function beginLkgPass(sessionId: string): void {
     const next = (hydrationPassBySession.peek(sessionId) ?? 0) + 1;
     hydrationPassBySession.set(sessionId, next);
+}
+
+function advanceCaptureGeneration(sessionId: string): void {
+    const active = pendingCaptureGenerations.get(sessionId);
+    if (active) active.generation++;
+}
+
+/** Track replacement or invalidation while a callback holds a slot, even if the cache evicts it. */
+export function holdLkgCaptureGeneration(sessionId: string) {
+    let active = pendingCaptureGenerations.get(sessionId);
+    if (!active) {
+        active = { generation: 0, pending: 0 };
+        pendingCaptureGenerations.set(sessionId, active);
+    }
+    const state = active;
+    const { generation } = state;
+    state.pending++;
+    return {
+        isCurrent: () =>
+            state.generation === generation && pendingCaptureGenerations.get(sessionId) === state,
+        release: () => {
+            if (--state.pending === 0 && pendingCaptureGenerations.get(sessionId) === state)
+                pendingCaptureGenerations.delete(sessionId);
+        },
+    };
 }
 
 function slotBytes(slot: LkgSlot): number {
@@ -671,6 +697,7 @@ export function captureSlot(sessionId: string, slot: LkgSlot): boolean {
         bytes,
     };
     lkgHeapHolder.entries.set(sessionId, entry);
+    advanceCaptureGeneration(sessionId);
     totalBytes += bytes;
     hydrationAttemptBySession.delete(sessionId);
     noteLkgCapturedPrefix(sessionId);
@@ -783,6 +810,7 @@ export function forgetInMemorySlot(sessionId: string): void {
 }
 
 export function dropSlot(sessionId: string, _reason?: string): void {
+    advanceCaptureGeneration(sessionId);
     clearCapturedLkgMeasurement(sessionId);
     forgetInMemorySlot(sessionId);
     // The durable row must follow the drop: a slot invalidated in memory
@@ -1155,6 +1183,7 @@ export function resetLkgSlotsForTest(): void {
     }
     lkgDigestsComputed = 0;
     lkgHeapHolder.entries.clear();
+    pendingCaptureGenerations.clear();
     totalBytes = 0;
     persistenceBackend = undefined;
     hydrationPassBySession.clear();

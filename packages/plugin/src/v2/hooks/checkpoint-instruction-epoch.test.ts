@@ -4,8 +4,17 @@ import {
     setHostInstructionRetentionEnabledForTests,
 } from "../../features/magic-context/storage-host-instruction-retention";
 import { __test as decisionLog } from "../../features/magic-context/transform-decision-log";
-import { loadPersistedLkgSlot, saveLkgSlotToDb } from "../../hooks/magic-context/lkg-persist";
-import { getInMemorySlot } from "../../hooks/magic-context/lkg-slot";
+import {
+    createDbLkgPersistence,
+    loadPersistedLkgSlot,
+    saveLkgSlotToDb,
+} from "../../hooks/magic-context/lkg-persist";
+import {
+    captureSlot,
+    dropSlot,
+    getInMemorySlot,
+    registerLkgPersistence,
+} from "../../hooks/magic-context/lkg-slot";
 import { getServedCheckCountersForTest } from "../../hooks/magic-context/served-check";
 import * as models from "../../shared/models-dev-cache";
 import { openTestDb } from "../../shared/test-db";
@@ -286,12 +295,67 @@ function holdLastGoodSaves() {
     const immediate = globalThis.setImmediate;
     const pending: (() => void)[] = [];
     const scheduler = spyOn(globalThis, "setImmediate").mockImplementation((callback, ...args) => {
-        if (callback.name !== "saveDeferredLastGood") return immediate(callback, ...args);
+        // Also recognize the anonymous callback used before disposal could publish captures.
+        if (
+            callback.name !== "saveDeferredLastGood" &&
+            !String(callback).includes("saveLkgSlotToDb(db, sessionId, capturedSlot")
+        )
+            return immediate(callback, ...args);
         // Isolate only the last-good writes. All other event-loop work runs as usual.
         pending.push(() => callback(...args));
         return immediate(() => {});
     });
     return { pending, restore: () => scheduler.mockRestore() };
+}
+
+async function queueSecondLastGood(f: Oc2ContextFixture, pending: (() => void)[]) {
+    await serveNoticeBeforeCheckpoint(f, false);
+    expect(pending).toHaveLength(1);
+    pending.shift()!();
+    const first = loadPersistedLkgSlot(f.db, f.session)!;
+    f.respond();
+    f.user("A new tail in the queued last-good request.", 1000);
+    await f.pass();
+    expect(pending).toHaveLength(1);
+    const latest = getInMemorySlot(f.session)!;
+    expect(latest.jsonPrefix).not.toBe(first.jsonPrefix);
+    return { first, latest };
+}
+
+function evictLastGood(f: Oc2ContextFixture) {
+    // Three 60 MiB accounting entries exceed the shared 160 MiB cache budget.
+    const jsonPrefix = "x".repeat(30_000_000);
+    for (let n = 0; n < 3; n++)
+        expect(
+            captureSlot(`eviction-${f.session}-${n}`, {
+                jsonPrefix,
+                inputIdSeq: [],
+                inputContentDigests: [],
+                lastInputMessageId: "",
+                modelKey: null,
+                providerKey: null,
+                capturedAt: Date.now(),
+            }),
+        ).toBe(true);
+    expect(getInMemorySlot(f.session)).toBeUndefined();
+}
+
+function failLastGoodCallback(f: Oc2ContextFixture, save: () => void) {
+    const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
+    const { timeout } = f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+    const competing = openTestDb(file);
+    const logStart = f.sessionLogs().length;
+    try {
+        competing.exec("BEGIN IMMEDIATE");
+        f.db.exec("PRAGMA busy_timeout = 0");
+        save();
+    } finally {
+        competing.close();
+        f.db.exec(`PRAGMA busy_timeout = ${timeout}`);
+    }
+    expect(f.sessionLogs().slice(logStart)).toContainEqual(
+        expect.stringMatching(/LKG snapshot persistence failed .*database is locked/),
+    );
 }
 
 async function serveHeldWithPendingSaves(
@@ -388,6 +452,82 @@ for (const [i, earlierSummary] of [false, true].entries()) {
             }, 60000);
         }
     }
+}
+
+test("the deferred save writes its capture after another session evicts it", async () => {
+    const f = await oc2ContextFixture(11591, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { latest } = await queueSecondLastGood(f, saves.pending);
+        evictLastGood(f);
+        saves.pending.shift()!();
+        expect(durableLastGoodDigest(f)).toBe(foldDigest(latest.jsonPrefix));
+        await f.disposeHook();
+        expect(durableLastGoodDigest(f)).toBe(foldDigest(latest.jsonPrefix));
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("dispose saves an evicted queued capture without leaving its callback another write", async () => {
+    const f = await oc2ContextFixture(11592, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { latest } = await queueSecondLastGood(f, saves.pending);
+        evictLastGood(f);
+        await f.disposeHook();
+        expect(durableLastGoodDigest(f)).toBe(foldDigest(latest.jsonPrefix));
+        const prepare = spyOn(f.db, "prepare");
+        try {
+            saves.pending.shift()!();
+            expect(prepare.mock.calls).toEqual([]);
+        } finally {
+            prepare.mockRestore();
+        }
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a deferred callback cannot resurrect a dropped last-good request", async () => {
+    const f = await oc2ContextFixture(11593, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        await queueSecondLastGood(f, saves.pending);
+        evictLastGood(f);
+        registerLkgPersistence(createDbLkgPersistence(f.db));
+        dropSlot(f.session);
+        expect(loadPersistedLkgSlot(f.db, f.session)).toBeUndefined();
+        saves.pending.shift()!();
+        expect(loadPersistedLkgSlot(f.db, f.session)).toBeUndefined();
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+for (const evicted of [false, true]) {
+    test(evicted
+        ? "ordering limit: a failed and evicted capture is not saved at dispose"
+        : "dispose retries a failed last-good callback while its capture stays cached", async () => {
+        const f = await oc2ContextFixture(evicted ? 11595 : 11594, boundModel);
+        const saves = holdLastGoodSaves();
+        try {
+            const { first, latest } = await queueSecondLastGood(f, saves.pending);
+            failLastGoodCallback(f, saves.pending.shift()!);
+            expect(durableLastGoodDigest(f)).toBe(foldDigest(first.jsonPrefix));
+            if (evicted) evictLastGood(f);
+            await f.disposeHook();
+            expect(durableLastGoodDigest(f)).toBe(
+                foldDigest((evicted ? first : latest).jsonPrefix),
+            );
+        } finally {
+            saves.restore();
+            await f.cleanup();
+        }
+    }, 60000);
 }
 
 test("graceful dispose saves the queued last-good request before a cold replay", async () => {
