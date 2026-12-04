@@ -15,7 +15,8 @@ import { resolvePiPackageJson } from "../src/pi-runner/spawn";
 
 const PARENT = "gpt-fixture-parent";
 const CHILD = "gpt-fixture-child";
-// The skill lengths of the reported refusal, in characters.
+// Six skill prompts with the lengths, in characters, of a session that was
+// refused this way.
 const SKILL_LENGTHS = [2253, 1575, 4605, 3956, 43122, 872];
 
 const hostVersion = JSON.parse(readFileSync(resolvePiPackageJson("omp"), "utf8")).version as string;

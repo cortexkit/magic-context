@@ -180,8 +180,9 @@ describe("rows the prepared side expects as leading developer items", () => {
 		const plan = prepare([skill(1)]);
 		expect(plan.leadingSessionRows).toBeUndefined();
 		// With only developer items the Codex transformer appends a user item
-		// copying the last instruction; the base reader lines that copy up with
-		// the one prepared row.
+		// that copies the last instruction. No leading row is expected here, so
+		// both developer items are read as instructions, and the appended copy
+		// is matched with the one prepared row.
 		expect(
 			check([instructions(), dev("skill body 1"), user("skill body 1")], plan),
 		).toBeUndefined();
