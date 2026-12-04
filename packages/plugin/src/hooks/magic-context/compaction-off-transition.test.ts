@@ -42,7 +42,9 @@ import {
     setPersistedCompactionMarkerState,
 } from "../../features/magic-context/storage-meta-persisted";
 import { Database, withSqliteTransformPass } from "../../shared/sqlite";
+import { observeSqliteBusy } from "../../shared/sqlite-busy-test-support";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { MARKER_SUMMARY_TEXT } from "./compaction-marker-manager";
 import {
     COMPACTION_OFF_FLIP_NOTICE,
@@ -573,7 +575,7 @@ describe("removeMcOwnedCompactionMarkers (flip-off deletion contract)", () => {
 // ── Mode-record algebra ──────────────────────────────────────────
 
 describe("reconcileCompactionMode — transition algebra", () => {
-    it("retains a durable off transition after SQLITE_BUSY and removes the stale marker on retry", () => {
+    it("retains a durable off transition after SQLITE_BUSY and removes the stale marker on retry", async () => {
         useTempDataHome("mc-mode-busy-removal-retry-");
         const ocDb = createOpenCodeDb("ses-1");
         ocDb.exec("PRAGMA journal_mode=WAL");
@@ -594,33 +596,43 @@ describe("reconcileCompactionMode — transition algebra", () => {
             historianRunnable: true,
             compartmentInProgress: false,
         };
-        ocDb.exec("BEGIN IMMEDIATE");
+        const path = ocDb.filename;
+        const probe = observeSqliteBusy(
+            (sql, method, connection) =>
+                method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
+        );
+        const locker = await startGatedSqliteWriteLocker(path);
         try {
-            const startedAt = performance.now();
+            const busy = expect.objectContaining({ code: "SQLITE_BUSY" });
             expect(() => withSqliteTransformPass(() => reconcileCompactionMode(args))).toThrow(
-                /database is locked/,
+                busy,
             );
-            expect(performance.now() - startedAt).toBeGreaterThanOrEqual(4500);
+            expect(probe.timeouts).toEqual([5000]);
+            expect(probe.errors).toEqual([busy]);
             expect(getCompactionModeRecord(db, "ses-1")).toBe("off_notice_pending");
             expect(dumpRows(ocDb, "ses-1")).toEqual(originalRows);
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            // Reopening the host-store handle must not lose the transition
+            // that the refused pass persisted before attempting cleanup.
+            closeCompactionMarkerDb();
+            const retry = reconcileCompactionMode(args);
+            expect(retry.markerCleanup).toMatchObject({ verified: true, removedRows: 3 });
+            expect(retry.recordToWrite).toBe("off");
+            expect(retry.notice).toBe(COMPACTION_OFF_FLIP_NOTICE);
+            commitCompactionModeRecord(db, "ses-1", retry.recordToWrite!);
+            expect(getCompactionModeRecord(db, "ses-1")).toBe("off");
+            expect(dumpRows(ocDb, "ses-1")).toEqual({
+                messages: [originalRows.messages.find((row) => row.id === "msg-user-1")],
+                parts: [],
+            });
         } finally {
-            ocDb.exec("ROLLBACK");
+            locker.release();
+            await locker.exited;
+            closeQuietly(ocDb);
+            probe.restore();
         }
-        // A new process sees the pending record even though the earlier pass
-        // threw before returning a mode record for its caller to commit.
-        closeCompactionMarkerDb();
-        const retry = reconcileCompactionMode(args);
-        expect(retry.markerCleanup).toMatchObject({ verified: true, removedRows: 3 });
-        expect(retry.recordToWrite).toBe("off");
-        expect(retry.notice).toBe(COMPACTION_OFF_FLIP_NOTICE);
-        commitCompactionModeRecord(db, "ses-1", retry.recordToWrite!);
-        expect(getCompactionModeRecord(db, "ses-1")).toBe("off");
-        expect(dumpRows(ocDb, "ses-1")).toEqual({
-            messages: [originalRows.messages.find((row) => row.id === "msg-user-1")],
-            parts: [],
-        });
-        closeQuietly(ocDb);
-    }, 15_000);
+    });
 
     it("keeps an unverified cleanup retry durable until the schema becomes verifiable", () => {
         useTempDataHome("mc-mode-schema-retry-");

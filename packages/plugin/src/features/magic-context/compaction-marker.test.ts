@@ -1,13 +1,15 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readRawSessionMessageOrdinalByIdFromDb } from "../../hooks/magic-context/read-session-raw";
 import * as logger from "../../shared/logger";
 import { Database, withSqliteTransformPass } from "../../shared/sqlite";
+import { observeSqliteBusy, startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { OPENCODE1_MESSAGE_PART_SCHEMA } from "./__tests__/opencode1-query-fixture";
 import {
@@ -53,53 +55,21 @@ function insertMessage(
     ).run(id, timeCreated, timeCreated, JSON.stringify({ role, ...data }));
 }
 
-/** A real independent writer outlives publication's 250ms acquisition budget. */
-async function whileWriterIsLocked<T>(dbPath: string, operation: () => T): Promise<T> {
-    const child = Bun.spawn(
-        [
-            "timeout",
-            "10s",
-            process.execPath,
-            "-e",
-            `import { Database } from "bun:sqlite";
-         const db = new Database(process.env.OPENCODE_DB);
-         db.exec("PRAGMA busy_timeout = 5000");
-         db.exec("BEGIN IMMEDIATE");
-         console.log("locked");
-         await Bun.sleep(1200);
-         db.exec("ROLLBACK"); db.close();`,
-        ],
-        {
-            env: { ...process.env, OPENCODE_DB: dbPath },
-            stdout: "pipe",
-            stderr: "pipe",
-            windowsHide: true,
-        },
-    );
-    const reader = child.stdout.getReader();
-    const signal = await reader.read();
-    if (signal.done) {
-        // Report why the helper never locked; asserting only its exit code would
-        // hide the SQLite error it printed.
-        reader.releaseLock();
-        const [exitCode, stderr] = await Promise.all([
-            child.exited,
-            new Response(child.stderr).text(),
-        ]);
-        throw new Error(
-            `writer lock helper exited before locking (exit ${exitCode}): ${stderr.trim() || "<no stderr>"}`,
-        );
-    }
-    try {
-        expect(new TextDecoder().decode(signal.value)).toContain("locked");
-        return operation();
-    } finally {
-        reader.releaseLock();
-        expect(await child.exited).toBe(0);
-    }
+function observeMarkerBegin() {
+    return observeSqliteBusy((sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE");
 }
 
+const busy = expect.objectContaining({ code: "SQLITE_BUSY" });
+
 describe("marker removal acquisition isolation", () => {
+    let clock: ReturnType<typeof startSqliteRetryClock>;
+    // Let discovery reply on its real worker port without racing its startup
+    // watchdog. These tests are about the writer allowance after discovery.
+    beforeEach(() => {
+        clock = startSqliteRetryClock();
+    });
+    afterEach(() => clock.restore());
+
     for (const removal of ["owned", "foreign", "compaction-off"] as const) {
         it(`keeps ${removal} removal on the long wait inside a foreground transform`, async () => {
             const dataHome = useTempDataHome(`marker-removal-${removal}-`);
@@ -113,50 +83,63 @@ describe("marker removal acquisition isolation", () => {
                 directory: dataHome,
                 resolvedBoundary: { id: "msg_user", timeCreated: 100 },
             };
+            const probe = observeMarkerBegin();
             expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
             const marker = injectCompactionMarker(args);
             if (!marker) throw new Error("expected marker fixture");
-            const result = await whileWriterIsLocked(
-                join(dataHome, "opencode", "opencode.db"),
-                () => {
-                    const startedAt = performance.now();
-                    const removed = withSqliteTransformPass(() => {
-                        if (removal === "owned") return removeCompactionMarker(marker);
-                        if (removal === "foreign")
-                            return removeForeignCompactionMarker(
-                                "ses-1",
-                                {
-                                    compactionPartId: marker.compactionPartId,
-                                    boundaryMessageId: marker.boundaryMessageId,
-                                    summaryMessageIds: [marker.summaryMessageId],
-                                },
-                                null,
-                            );
-                        return removeMcOwnedCompactionMarkers("ses-1", args.summaryText);
-                    });
-                    expect(performance.now() - startedAt).toBeGreaterThan(500);
-                    return removed;
-                },
-            );
-            if (removal === "compaction-off") {
-                expect(result).toMatchObject({
-                    verified: true,
-                    removedLineages: 1,
-                    removedRows: 3,
+            probe.timeouts.length = 0;
+            const locker = await startGatedSqliteWriteLocker(db.filename);
+            const remove = () =>
+                withSqliteTransformPass(() => {
+                    if (removal === "owned") return removeCompactionMarker(marker);
+                    if (removal === "foreign")
+                        return removeForeignCompactionMarker(
+                            "ses-1",
+                            {
+                                compactionPartId: marker.compactionPartId,
+                                boundaryMessageId: marker.boundaryMessageId,
+                                summaryMessageIds: [marker.summaryMessageId],
+                            },
+                            null,
+                        );
+                    return removeMcOwnedCompactionMarkers("ses-1", args.summaryText);
                 });
-            } else expect(result).toBe(true);
-            expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
-            expect(db.prepare("SELECT id FROM message ORDER BY id").all()).toEqual([
-                { id: "msg_user" },
-            ]);
-            closeQuietly(db);
-        }, 10_000);
+            try {
+                if (removal === "compaction-off") expect(remove).toThrow(busy);
+                else expect(remove()).toBe(false);
+                expect(probe.timeouts).toEqual([5000]);
+                expect(probe.errors).toEqual([busy]);
+                expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 2 });
+                expect(db.prepare("SELECT count(*) AS n FROM message").get()).toEqual({ n: 2 });
+                locker.release();
+                expect(await locker.exited).toBe(0);
+
+                const result = remove();
+                if (removal === "compaction-off") {
+                    expect(result).toMatchObject({
+                        verified: true,
+                        removedLineages: 1,
+                        removedRows: 3,
+                    });
+                } else expect(result).toBe(true);
+                expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
+                expect(db.prepare("SELECT id FROM message ORDER BY id").all()).toEqual([
+                    { id: "msg_user" },
+                ]);
+            } finally {
+                locker.release();
+                await locker.exited;
+                closeQuietly(db);
+                probe.restore();
+            }
+        });
     }
 
     it("keeps injection and replacement short after warming the removal connection", async () => {
         const dataHome = useTempDataHome("marker-removal-publication-isolation-");
         const db = createOpenCodeDb(dataHome);
         insertMessage(db, "msg_user", "user", 100);
+        const probe = observeMarkerBegin();
         // Open the removal handle before publication ever opens its own handle.
         expect(removeMcOwnedCompactionMarkers("ses-1", "summary placeholder").verified).toBe(true);
         const args = {
@@ -167,19 +150,30 @@ describe("marker removal acquisition isolation", () => {
             directory: dataHome,
             resolvedBoundary: { id: "msg_user", timeCreated: 100 },
         };
-        await whileWriterIsLocked(join(dataHome, "opencode", "opencode.db"), () => {
-            const startedAt = performance.now();
-            expect(injectCompactionMarker(args)).toBeNull();
-            expect(performance.now() - startedAt).toBeLessThan(1000);
-            const replacementStartedAt = performance.now();
-            expect(replaceCompactionMarker(null, args).kind).toBe("deferred");
-            expect(performance.now() - replacementStartedAt).toBeLessThan(1000);
-        });
-        expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
+        // Otherwise both paths can defer for missing candidates without reaching SQLite.
         expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
-        expect(injectCompactionMarker(args)).not.toBeNull();
-        closeQuietly(db);
-    }, 10_000);
+        probe.timeouts.length = 0;
+        const locker = await startGatedSqliteWriteLocker(db.filename);
+        try {
+            expect(injectCompactionMarker(args)).toBeNull();
+            expect(replaceCompactionMarker(null, args).kind).toBe("definitely-no-cut");
+            expect(probe.timeouts).toEqual([250, 250]);
+            expect(probe.errors).toEqual([busy, busy]);
+            expect(db.prepare("SELECT count(*) AS n FROM part").get()).toEqual({ n: 0 });
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
+            const marker = injectCompactionMarker(args);
+            expect(marker).not.toBeNull();
+            expect(await prepareCompactionMarkerCandidates("ses-1")).toBe(true);
+            expect(replaceCompactionMarker(marker, args).kind).toBe("committed");
+        } finally {
+            locker.release();
+            await locker.exited;
+            closeQuietly(db);
+            probe.restore();
+        }
+    });
 });
 
 afterEach(() => {
