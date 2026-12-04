@@ -440,6 +440,22 @@ test("adjacent signed messages keep their own text choice when they merge into o
 	}
 });
 
+test("a matching native payload without a message provider gets no signed typed alternative", () => {
+	const native = item(["short"]);
+	const turn = signedTurn({ item: native, preparedText: "§2§ short" });
+	const receipt = prepared({
+		...turn,
+		provider: undefined,
+		providerPayload: { ...turn.providerPayload, provider: model.provider },
+	}).structure;
+	const { phase: _phase, ...phaseLess } = item(["§2§ short"]);
+	expect(piPreparedStructureMismatch(wire(native), receipt)).toBeUndefined();
+	expect(
+		piPreparedStructureMismatch(wire(phaseLess), receipt) ??
+			"accepted unexpectedly",
+	).toContain("comparison=assistant text");
+});
+
 const signedNative = item(["visible"]);
 const signedTyped = "§2§ visible";
 const signedReceipt = () =>
