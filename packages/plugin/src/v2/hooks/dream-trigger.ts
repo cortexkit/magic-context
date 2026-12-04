@@ -87,9 +87,11 @@ export function startDreamTrigger(
             if (!(await sessionInThisLocation(context, event.data.sessionID))) return false;
             const db = openDatabase();
             if (!db) return false;
-            // OpenCode 2 does not emit the OpenCode 1 message events that
-            // maintain the activity ledger. Use the source timestamps, not
-            // completion time, to match the raw provider's content watermark.
+            // OpenCode 2 does not emit the OpenCode 1 message events that keep
+            // "when was the user last active in this session" current. Take that
+            // time from the newest user message in the host's store, not from the
+            // moment this turn finished: the nightly task that picks recent user
+            // sessions compares it with message times read from the same store.
             const reader =
                 args.openReader?.() ??
                 new V2StoreReader(
@@ -104,8 +106,9 @@ export function startDreamTrigger(
             } finally {
                 reader.close();
             }
-            // Scheduled and manual runs share one capability filter so a
-            // host without a tool loop never records unsupported tasks as failed.
+            // Scheduled and manual runs share one capability filter, so on a
+            // host whose background runs cannot call tools, a task that needs
+            // tools is skipped and never recorded as failed.
             const sampled = args.sample?.();
             // `dreamer.disable` is read live, so turning the dreamer off
             // stops new runs without a restart.
