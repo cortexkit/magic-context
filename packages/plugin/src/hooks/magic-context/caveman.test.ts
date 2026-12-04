@@ -252,37 +252,82 @@ describe("cavemanCompress", () => {
 });
 
 describe("linear-time compression", () => {
-    // Each bound is far above the linear cost and far below the old quadratic one
-    // (a 40k run of one token took seconds, and the transform replays compression
-    // on every pass).
+    function countCharacterVisits(input: string, level: "ultra" | "lite") {
+        const charCodeAt = String.prototype.charCodeAt;
+        let visits = 0;
+        let output: string;
+        String.prototype.charCodeAt = function (index) {
+            if (this === input) visits += 1;
+            return charCodeAt.call(this, index);
+        };
+        try {
+            output = cavemanCompress(input, level);
+        } finally {
+            String.prototype.charCodeAt = charCodeAt;
+        }
+        expect(output).toBe(input);
+        // A no-match result alone would also pass with the old native path regex.
+        expect(visits).toBeGreaterThanOrEqual(input.length);
+        return visits;
+    }
+
     test("a long token without slashes compresses in linear time", () => {
-        const input = "x".repeat(200_000);
-        const started = performance.now();
-        expect(cavemanCompress(input, "ultra")).toBe(input);
-        expect(performance.now() - started).toBeLessThan(2_000);
+        const small = countCharacterVisits("x".repeat(512), "ultra");
+        const large = countCharacterVisits("x".repeat(2048), "ultra");
+        expect(large).toBeLessThanOrEqual(4 * small);
     });
 
     test("a long dash-joined id compresses in linear time", () => {
-        const input = Array.from({ length: 20_000 }, (_, index) => `id${index}`).join("-");
-        const started = performance.now();
-        expect(cavemanCompress(input, "lite")).toBe(input);
-        expect(performance.now() - started).toBeLessThan(2_000);
+        const small = countCharacterVisits("id-".repeat(512), "lite");
+        const large = countCharacterVisits("id-".repeat(2048), "lite");
+        expect(large).toBeLessThanOrEqual(4 * small);
     });
 
     test("a long whitespace run compresses in linear time", () => {
         const input = `x${" ".repeat(200_000)}y`;
         const started = performance.now();
         expect(cavemanCompress(input, "full")).toBe("x y");
+        // Native regexp backtracking has no visit counter. Linux median: 6.2 ms;
+        // the missing start-of-run guard exceeded 20 s with the same input.
         expect(performance.now() - started).toBeLessThan(2_000);
     });
 
     test("many paths restore in linear time", () => {
-        const input = Array.from({ length: 60_000 }, (_, index) => `see src/f${index}.ts`).join(
-            " ",
-        );
-        const started = performance.now();
-        expect(cavemanCompress(input, "lite")).toBe(input);
-        expect(performance.now() - started).toBeLessThan(2_000);
+        function searchedCharacters(paths: number) {
+            const input = "see src/file.ts ".repeat(paths).trimEnd();
+            const { indexOf, split } = String.prototype;
+            const open = "\u0000MC_PRES_";
+            let characters = 0;
+            let output: string;
+            String.prototype.indexOf = function (needle, start = 0) {
+                const found = indexOf.call(this, needle, start);
+                if (needle === open) {
+                    characters += (found < 0 ? this.length : found + open.length) - start;
+                }
+                return found;
+            };
+            String.prototype.split = function (separator: string | RegExp, limit?: number) {
+                if (typeof separator === "string" && separator.startsWith(open)) {
+                    // A region-at-a-time replacement searches the entire remaining text.
+                    characters += this.length;
+                }
+                return split.call(this, separator, limit);
+            } as typeof split;
+            try {
+                output = cavemanCompress(input, "lite");
+            } finally {
+                String.prototype.indexOf = indexOf;
+                String.prototype.split = split;
+            }
+            expect(output).toBe(input);
+            expect(characters).toBeGreaterThanOrEqual(input.length);
+            return characters;
+        }
+
+        const small = searchedCharacters(1_000);
+        const large = searchedCharacters(4_000);
+        // Placeholder numbers can gain a digit; searches still grow with the text.
+        expect(large).toBeLessThanOrEqual(5 * small);
     });
 
     test("the path scanner finds exactly the matches of the path regex", () => {

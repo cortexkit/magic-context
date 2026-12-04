@@ -99,7 +99,7 @@ export function observeSqliteBusy(
 }
 
 /** Freeze the monotonic clock and advance retry timers one boundary at a time. */
-export function startSqliteRetryClock() {
+export function startSqliteRetryClock(onSchedule?: (delay: number) => void) {
     // Load the test runner only for the clock. Real worker entry fixtures can
     // install the SQLite probe without running inside `bun test` themselves.
     const { spyOn } = require("bun:test") as typeof import("bun:test");
@@ -114,6 +114,7 @@ export function startSqliteRetryClock() {
     ) => {
         const id = ++nextId;
         pending.set(id, { due: now + delay, fire: () => callback(...args) });
+        onSchedule?.(delay);
         // A virtual timer never keeps the process alive. Keep the handle methods
         // used by callers that unref their real background timers.
         return {
