@@ -98,8 +98,20 @@ export interface PiLeadingRowsReport {
  * `system` or `developer` item, with Responses reasoning items (which never
  * form a row) passed over. When `expected` rows are due and the last
  * `expected` items of that run are all `developer` items, they are the session
- * rows, in order. Otherwise nothing is counted, as before: a missing, extra or
- * moved row then refuses by the count.
+ * rows, in order. Otherwise nothing is counted and the reader behaves as it
+ * did before these rows were modeled.
+ *
+ * The counted rows are compared like a developer item further into a request:
+ * by role, calls and results, not by text. That is enough for what the check
+ * protects against, content Magic Context removed coming back or content it
+ * kept being changed: these rows are custom messages and file mentions, which
+ * the transform passes through untouched (they have no taggable parts), and a
+ * session that can expect them has no history head, so no history cut removes
+ * them either. What remains is that a leading session row the host or another
+ * extension added or lost cannot be told from an instruction item when
+ * instruction items stand in front. That is weaker than for the same rows
+ * after a user row, where each is positioned and counted, and stronger than
+ * ignoring every leading developer item.
  */
 export function piLeadingSessionStart(
 	messages: readonly unknown[],
@@ -169,11 +181,6 @@ export function piWireRoleDiffers(
 	row: { role: string; wireRole?: unknown } | undefined,
 ): boolean {
 	if (!row || row.wireRole === undefined) return false;
-	const normalized =
-		row.wireRole === "model"
-			? "assistant"
-			: row.wireRole === "tool"
-				? "toolResult"
-				: row.wireRole;
+	const normalized = row.wireRole === "model" ? "assistant" : row.wireRole;
 	return normalized !== row.role;
 }
