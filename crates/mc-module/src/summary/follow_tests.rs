@@ -84,6 +84,8 @@ struct Runner {
     /// The usage a run reports, by run id, instead of the usual numbers;
     /// `None` reports none.
     usage_by_run: Mutex<HashMap<String, Option<Value>>>,
+    /// Whether the runner declares sampling temperature.
+    temperature: Mutex<bool>,
     selects: Mutex<usize>,
     /// Every report body received, in order.
     received: Mutex<Vec<Value>>,
@@ -113,6 +115,7 @@ impl Runner {
             retry_read: tokio::sync::Notify::new(),
             retry_end: Mutex::new(End::Completed),
             usage_by_run: Mutex::default(),
+            temperature: Mutex::new(false),
             selects: Mutex::new(0),
             received: Mutex::default(),
             routed: Mutex::default(),
@@ -365,6 +368,9 @@ impl RunnerClient for Runner {
     async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
         self.cancels.lock().unwrap().push(run_id.to_owned());
         Ok(*self.cancel_accepted.lock().unwrap())
+    }
+    async fn child_temperature(&self, _: &Child) -> bool {
+        *self.temperature.lock().unwrap()
     }
 }
 
@@ -1551,6 +1557,19 @@ async fn identity_of(
     output_tokens: u64,
 ) -> String {
     let runner = Runner::new(End::Completed);
+    identity_with(&runner, db, job, entries, prompts, model, output_tokens).await
+}
+
+/// [`identity_of`], with what `runner` declares.
+async fn identity_with(
+    runner: &Runner,
+    db: &ContextDb,
+    job: &Request,
+    entries: &[Entry],
+    prompts: &Arc<SummaryPrompts>,
+    model: &ModelRef,
+    output_tokens: u64,
+) -> String {
     let child = Child {
         session: SessionRef::new(
             job.session.runner.clone(),
@@ -1570,7 +1589,7 @@ async fn identity_of(
             context_window: 400_000,
         },
     };
-    run::rebuild_turn_one(&runner, db, job, entries, recorded, prompts)
+    run::rebuild_turn_one(runner, db, job, entries, recorded, prompts)
         .await
         .unwrap()
         .expect("a chunk")
@@ -1812,4 +1831,74 @@ async fn a_chunk_cut_to_its_budget_is_followed_over_the_messages_it_was_built_fr
     let followed = run::run(&runner, Some(&db), &request).await.unwrap();
     assert!(followed.is_some(), "{}", log.text());
     assert_eq!(runner.sends(), 1);
+}
+
+#[tokio::test]
+async fn the_temperature_is_part_of_the_identity() {
+    let (_dir, db) = store();
+    let (job, entries) = (job(), entries("the chunk"));
+    let declares = Runner::new(End::Completed);
+    *declares.temperature.lock().unwrap() = true;
+    assert_ne!(
+        identity_of(&db, &job, &entries, &prompts(), &test_model(), 32_000).await,
+        identity_with(
+            &declares,
+            &db,
+            &job,
+            &entries,
+            &prompts(),
+            &test_model(),
+            32_000
+        )
+        .await
+    );
+}
+
+/// A run sent with a temperature is followed while the runner still
+/// declares one: the follower asks the runner as the send did.
+#[tokio::test(start_paused = true)]
+async fn a_run_sent_with_a_temperature_is_followed() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    *runner.temperature.lock().unwrap() = true;
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    assert!(
+        runner.sends.lock().unwrap()[0].1.runner_params["generation"]
+            .get("temperature")
+            .is_some()
+    );
+    let request = following(&db, &job).expect("the record is followed");
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(runner.sends(), 1);
+}
+
+/// A record that does not say what was sent cannot be compared with what
+/// this build would send: it is given up before the runner is read.
+#[tokio::test(start_paused = true)]
+async fn a_record_without_the_identity_of_its_send_is_given_up_unread() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json = json_remove(request_json, '$.sendDigest')",
+            [],
+        )
+    })
+    .unwrap();
+    let reads = *runner.reads.lock().unwrap();
+    let log = crate::test_log::capture();
+    assert!(following(&db, &job).is_none());
+    assert_eq!(states_of(&db), ["superseded"]);
+    assert_eq!(
+        *runner.reads.lock().unwrap(),
+        reads,
+        "the runner is not read"
+    );
+    assert!(log.text().contains("reason=record_incomplete"));
 }
