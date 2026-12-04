@@ -6,8 +6,10 @@ import {
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import type { PiDispatchHost } from "./pi-dispatch-structure";
-
-const MAX_TEXT_UNITS = 32 * 1024 * 1024;
+import {
+	concatenateOutputText,
+	MAX_TEXT_UNITS,
+} from "./pi-responses-output-text";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -245,61 +247,54 @@ export function piResponsesAssistantTexts(
 		// covers its dropped parts.
 		if (item?.type !== "message") return undefined;
 		if (item.role !== "assistant" || !Array.isArray(item.content)) return texts;
-		const itemTexts: string[] = [];
-		for (const value of item.content) {
-			const part = object(value);
-			const block = blocks[bound];
+		if (item.content.length === 0) continue;
+		const text = concatenateOutputText(item.content);
+		const block = blocks[bound];
+		if (!block || text === undefined) return texts;
+		let signature: Record<string, unknown> | undefined;
+		try {
+			if (typeof block.textSignature === "string")
+				signature = object(JSON.parse(block.textSignature));
+		} catch {
+			return texts;
+		}
+		const signed =
+			signature?.v === 1 &&
+			typeof signature.id === "string" &&
+			item.id === signature.id &&
+			item.phase === signature.phase &&
+			nativeTextMatchesBlock(text, block.text as string);
+		if (!signed) {
+			// OMP removes the signature when its assistant-message hook rewrites
+			// text, yet whenever native replay is warm it still sends the stored
+			// native item with that item's phase; the signature does not decide
+			// that. Accept the block only when the hook's own cleanup of the
+			// native text equals it (see `hookCleanedTextMatchesBlock`), which
+			// holds whether or not the host copied the cleaned text into the
+			// native item. Unrelated visible edits must not inherit the native
+			// text or phase.
+			//
+			// A dropped block is sent as the placeholder itself. When the native
+			// item already carries those exact bytes, OMP replays them with the
+			// item's own phase, so bind the block to that item. The hook's cleanup
+			// cannot describe this pair: it would strip the placeholder's tag.
+			const droppedPlaceholder =
+				isPiDropPlaceholder(block.text as string) && text === block.text;
 			if (
-				!block ||
-				part?.type !== "output_text" ||
-				typeof part.text !== "string"
+				!allowUnsigned ||
+				"textSignature" in block ||
+				(!droppedPlaceholder &&
+					!hookCleanedTextMatchesBlock(text, block.text as string))
 			)
 				return texts;
-			let signature: Record<string, unknown> | undefined;
-			try {
-				if (typeof block.textSignature === "string")
-					signature = object(JSON.parse(block.textSignature));
-			} catch {
-				return texts;
-			}
-			const signed =
-				signature?.v === 1 &&
-				typeof signature.id === "string" &&
-				item.id === signature.id &&
-				item.phase === signature.phase &&
-				nativeTextMatchesBlock(part.text, block.text as string);
-			if (!signed) {
-				// OMP removes the signature when its assistant-message hook rewrites
-				// text, yet whenever native replay is warm it still sends the stored
-				// native item with that item's phase; the signature does not decide
-				// that. Accept the block only when the hook's own cleanup of the
-				// native text equals it (see `hookCleanedTextMatchesBlock`), which
-				// holds whether or not the host copied the cleaned text into the
-				// native item. Unrelated visible edits must not inherit the native
-				// text or phase.
-				//
-				// A dropped block is sent as the placeholder itself. When the native
-				// item already carries those exact bytes, OMP replays them with the
-				// item's own phase, so bind the block to that item. The hook's cleanup
-				// cannot describe this pair: it would strip the placeholder's tag.
-				const droppedPlaceholder =
-					isPiDropPlaceholder(block.text as string) && part.text === block.text;
-				if (
-					!allowUnsigned ||
-					"textSignature" in block ||
-					(!droppedPlaceholder &&
-						!hookCleanedTextMatchesBlock(part.text, block.text as string))
-				)
-					return texts;
-				unsigned = true;
-			}
-			bound++;
-			itemTexts.push(part.text);
+			unsigned = true;
 		}
-		if (!itemTexts.some((text) => /\S/u.test(text))) continue;
+		bound++;
+		if (!/\S/u.test(text)) continue;
 		output = true;
-		for (const text of itemTexts)
-			replay.push(textIdentity(wellFormed(text), item.phase));
+		// Phase belongs to the item, not its parts, and still distinguishes entries
+		// with the same visible text.
+		replay.push(textIdentity(wellFormed(text), item.phase));
 	}
 	// Every prepared text block must own exactly one cached text, in order. With
 	// no replayable output OMP converts the blocks instead, so keep their texts.
@@ -339,15 +334,7 @@ export function piResponsesWireTexts(
 		return undefined;
 	if (typeof value === "string") return [textIdentity(value, phase)];
 	if (!Array.isArray(value)) return undefined;
-	const texts: string[] = [];
-	let units = 0;
-	for (const partValue of value) {
-		const part = object(partValue);
-		if (part?.type !== "output_text" || typeof part.text !== "string")
-			return undefined;
-		units += part.text.length;
-		if (units > MAX_TEXT_UNITS) return undefined;
-		texts.push(textIdentity(part.text, phase));
-	}
-	return texts;
+	if (value.length === 0) return [];
+	const text = concatenateOutputText(value);
+	return text === undefined ? undefined : [textIdentity(text, phase)];
 }
