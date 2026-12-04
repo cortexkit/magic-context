@@ -63,9 +63,9 @@ forEachHost(import.meta.url, null, () => {
 
             const sessionId = await harness.createSession();
             await harness.sendPrompt(sessionId, "hello from the positive control arm.");
-            // The disabled path awaits no DB creation; this is slack, not a poll.
-            await Bun.sleep(500);
 
+            // Harness readiness observed the explicit conflict verdict; the
+            // completed turn has also passed through the registered host hooks.
             expect(harness.hasContextDb()).toBe(false);
         },
         90_000,
@@ -86,7 +86,6 @@ forEachHost(import.meta.url, null, () => {
 
             const sessionId = await harness.createSession();
             await harness.sendPrompt(sessionId, "hello from the precedence arm.");
-            await Bun.sleep(500);
 
             expect(harness.hasContextDb()).toBe(false);
         },
