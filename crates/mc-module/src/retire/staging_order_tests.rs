@@ -127,7 +127,10 @@ fn stage_ready_declines_a_stage_owned_by_a_partial_discard() {
         record(&conn, &key).unwrap().as_ref(),
         read.borrow().as_ref()
     );
-    assert_eq!(rows::unfinished_plans(&conn, CHAT).unwrap(), std::slice::from_ref(&key));
+    assert_eq!(
+        rows::unfinished_plans(&conn, CHAT).unwrap(),
+        std::slice::from_ref(&key)
+    );
     assert_eq!(
         discard_staging(&mut conn, &key, read.borrow().as_ref()).unwrap(),
         1
@@ -440,7 +443,10 @@ fn releasing_a_stage_invalidates_a_retire_decision_based_on_the_old_index() {
     let key = runner_progress_key(HARNESS, CHAT);
     stop_after_staging(&mut conn, &key, CHAT, TEXT);
     let seen_epoch = rows::plan_epoch(&conn).unwrap();
-    assert_eq!(rows::unfinished_plans(&conn, CHAT).unwrap(), std::slice::from_ref(&key));
+    assert_eq!(
+        rows::unfinished_plans(&conn, CHAT).unwrap(),
+        std::slice::from_ref(&key)
+    );
     assert_eq!(discard_staging(&mut conn, &key, None).unwrap(), 2);
     let stale = mark(&mut conn, vec![chat()], &[], Some(seen_epoch), 1).unwrap();
     assert_eq!(stale, [(CHAT.to_owned(), Done::Later)]);

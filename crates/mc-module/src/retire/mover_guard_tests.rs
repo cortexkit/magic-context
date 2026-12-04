@@ -91,7 +91,10 @@ fn a_plan_resumed_after_its_chat_was_closed_moves_nothing() {
             stopped.is_err(),
             "the staging pass stops after it is durable"
         );
-        assert_eq!(rows::unfinished_plans(&conn, S).unwrap(), std::slice::from_ref(&key));
+        assert_eq!(
+            rows::unfinished_plans(&conn, S).unwrap(),
+            std::slice::from_ref(&key)
+        );
         if legacy {
             let mut record = move_batches::record(&conn, &key).unwrap().unwrap();
             record.as_object_mut().unwrap().remove("retire_guard");
