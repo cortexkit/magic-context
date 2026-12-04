@@ -1,0 +1,32 @@
+{
+  "refusal": {
+    "code": "invalid_params",
+    "detail": {
+      "field": "list.sha256"
+    },
+    "message": "list.sha256 must be 64 lowercase hex digits"
+  },
+  "request": {
+    "method": "move.check",
+    "params": {
+      "destination": {
+        "harness": "claude-code",
+        "runner": "thalamus-harness",
+        "session": "cc-synthetic"
+      },
+      "list": {
+        "bytes": 1039,
+        "id": "list-forward",
+        "messages": 6,
+        "served_by": "source",
+        "sha256": "ABC"
+      },
+      "source": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-4"
+    }
+  }
+}

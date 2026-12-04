@@ -1,0 +1,37 @@
+{
+  "reply": {
+    "result": {
+      "obstacles": [
+        {
+          "code": "ordinal_mismatch",
+          "count": 1
+        }
+      ],
+      "ok": false,
+      "state": "done"
+    }
+  },
+  "request": {
+    "method": "move.check",
+    "params": {
+      "destination": {
+        "harness": "claude-code",
+        "runner": "thalamus-harness",
+        "session": "cc-synthetic"
+      },
+      "list": {
+        "bytes": 1043,
+        "id": "list-refuse",
+        "messages": 6,
+        "served_by": "source",
+        "sha256": "0b4ed6cac19c5167a145044533e685422326fc3a4f1511109e5967357ba3d65e"
+      },
+      "source": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-2"
+    }
+  }
+}

@@ -166,6 +166,17 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
                 .collect(),
         });
     }
+    // Prefrontal checks and moves a chat to another harness through this
+    // service; the daemon opens a route only to a service a module declares.
+    provides.push(ProviderRole::InternalService {
+        service_id: crate::harness_switch::SERVICE_ID.into(),
+        transport: subc_protocol::manifest::InternalTransport::Bulk,
+        agent_facing: false,
+        operations: crate::harness_switch::OPS
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    });
     // Callosum relays only management operations, so the reads used by
     // remote apps are also declared here as queries. The caller's allowlist
     // is enforced at dispatch, not by the manifest.
@@ -1059,6 +1070,25 @@ impl RunnerClient for SubcRunnerClient {
         decode_session_entries(&session.session, &reply)
     }
 
+    /// On the chat's own `compaction-runner` route, exactly as
+    /// `session.entries`: the runner admits the call for the Magic Context
+    /// module its plan names for that chat. Each page has the runner call
+    /// timeout (30 s).
+    async fn harness_move_list_page(
+        &self,
+        session: &SessionRef,
+        request: Value,
+    ) -> Result<Vec<u8>, ClientError> {
+        self.call_raw(
+            session,
+            COMPACTION_RUNNER_ROLE,
+            crate::harness_switch::list::LIST_PAGE,
+            &request,
+            None,
+        )
+        .await
+    }
+
     async fn apply_view(
         &self,
         session: &SessionRef,
@@ -1770,6 +1800,9 @@ pub struct Handler {
     /// Every bound `agent-data` route, by channel, with the caller the
     /// daemon stamped on it.
     agent_data_bound: Mutex<HashMap<u16, String>>,
+    /// Every bound `mc-harness-switch/v1` route, by channel. Only
+    /// prefrontal's module binds one ([`harness_switch_admission`]).
+    switch_bound: Mutex<HashSet<u16>>,
     /// Every route the daemon bound under a flow's scope, by channel, with
     /// its stamp. Such a route reaches only the flow operations
     /// ([`crate::docs_proposals::flow`]), whatever surface it targets.
@@ -2028,6 +2061,26 @@ enum AppAnswer {
     Watch(crate::app_read::Subscription),
 }
 
+/// Whether a route is opened to the `mc-harness-switch/v1` service, on any
+/// module: a route to another module's service of that name is refused at
+/// admission rather than judged as an app route.
+fn harness_switch_route(request: &RouteBindRequest) -> bool {
+    matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::harness_switch::SERVICE_ID)
+}
+
+/// A harness switch route is bound only on ck-mc's own service, and only for
+/// prefrontal's module, by the principal the daemon stamped on the bind;
+/// nothing in a request decides who the caller is.
+fn harness_switch_admission(request: &RouteBindRequest) -> Result<(), Refusal> {
+    let target = matches!(&request.target,
+        RouteTarget::InternalService { module_id, service_id }
+        if module_id == crate::MODULE_ID && service_id == crate::harness_switch::SERVICE_ID);
+    if !target || !crate::harness_switch::admitted(request.principal.as_ref()) {
+        return Err(crate::harness_switch::caller_forbidden());
+    }
+    Ok(())
+}
+
 /// Whether a route is opened to the `agent-data` service: by its target or
 /// by the role it declares.
 fn agent_data_route(request: &RouteBindRequest) -> bool {
@@ -2232,6 +2285,7 @@ impl Handler {
             local_lab_routes: Mutex::default(),
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
+            switch_bound: Mutex::default(),
             flow_bound: Mutex::default(),
             answer_routes: Mutex::default(),
         }
@@ -2284,6 +2338,21 @@ impl Handler {
             ),
             Err(refusal) => error(refusal),
         })
+    }
+
+    /// An `mc-harness-switch/v1` request on `channel`, when that channel is
+    /// a bound harness switch route: the answer or the refusal. `None` for
+    /// any other channel.
+    async fn harness_switch(&self, channel: u16, body: &[u8]) -> Option<Result<Value, Refusal>> {
+        if !self
+            .switch_bound
+            .lock()
+            .expect("harness switch routes")
+            .contains(&channel)
+        {
+            return None;
+        }
+        Some(crate::harness_switch::handle(&self.module, body).await)
     }
 
     /// An `agent-data` request on `channel`, when that channel is a bound
@@ -3015,6 +3084,10 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("agent-data routes")
             .remove(&request.handle.channel);
+        self.switch_bound
+            .lock()
+            .expect("harness switch routes")
+            .remove(&request.handle.channel);
         self.command_bound
             .lock()
             .expect("command routes")
@@ -3031,7 +3104,29 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("flow routes")
             .remove(&request.handle.channel);
-        // First: a route bound under a flow's scope reaches the flow
+        // First: a route to the harness switch service is judged by its
+        // caller alone, whatever scope it was opened under, and reaches that
+        // service and nothing else.
+        if harness_switch_route(request) {
+            return match harness_switch_admission(request) {
+                Ok(()) => {
+                    self.switch_bound
+                        .lock()
+                        .expect("harness switch routes")
+                        .insert(request.handle.channel);
+                    BindDecision::accept()
+                }
+                Err(refusal) => {
+                    tracing::warn!(
+                        target = ?request.target,
+                        principal = ?request.principal,
+                        "ck-mc refused a harness switch route at bind: only reserved:prefrontal may open one"
+                    );
+                    BindDecision::reject(refusal.code, refusal.message)
+                }
+            };
+        }
+        // Then: a route bound under a flow's scope reaches the flow
         // operations and nothing else, on any surface, so it is never judged
         // as a runner's, an app's or a command caller's route.
         if crate::docs_proposals::flow::flow_scoped(request.scope.as_ref()) {
@@ -3389,6 +3484,26 @@ impl Handler {
         body: &[u8],
         arrived: Instant,
     ) -> HandlerOutcome {
+        // Before any other route: a harness switch request never reaches a
+        // session, app or context handler.
+        if let Some(answer) = self.harness_switch(ctx.route_handle().channel, body).await {
+            return match answer {
+                Ok(answer) => {
+                    HandlerOutcome::Response(crate::harness_switch::result_bytes(&answer))
+                }
+                Err(refusal) => match refusal.detail {
+                    Some(detail) => HandlerOutcome::ErrorWithDetail {
+                        code: refusal.code,
+                        message: refusal.message,
+                        detail,
+                    },
+                    None => HandlerOutcome::Error {
+                        code: refusal.code,
+                        message: refusal.message,
+                    },
+                },
+            };
+        }
         // Before any other route: a move's request never reaches a session,
         // app or context handler.
         if let Some(answer) = self.agent_data(ctx.route_handle().channel, body).await {
@@ -3589,6 +3704,10 @@ mod media_limits_tests;
 #[cfg(test)]
 #[path = "agent_data/transport_tests.rs"]
 mod agent_data_transport_tests;
+
+#[cfg(test)]
+#[path = "harness_switch/transport_tests.rs"]
+mod harness_switch_transport_tests;
 
 #[cfg(test)]
 mod config_tests {

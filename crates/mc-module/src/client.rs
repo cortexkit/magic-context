@@ -228,6 +228,23 @@ pub trait RunnerClient: Send + Sync + 'static {
         session: &SessionRef,
         request: ReadRequest,
     ) -> impl Future<Output = Result<ReadPage, ClientError>> + Send;
+    /// `harness_move.list_page`: one page of a move list the chat's runner
+    /// sealed for a harness switch, on the same route as `session.entries`
+    /// for that chat. `request` is `{list_id, offset, limit}`; the answer is
+    /// the reply's bytes, which the list reader checks itself
+    /// ([`crate::harness_switch::list`]). A client that can't reach a runner
+    /// serves no list.
+    fn harness_move_list_page(
+        &self,
+        _session: &SessionRef,
+        _request: serde_json::Value,
+    ) -> impl Future<Output = Result<Vec<u8>, ClientError>> + Send {
+        async {
+            Err(ClientError::new(
+                "harness_move.list_page is not served here",
+            ))
+        }
+    }
     /// `session.apply_view`.
     fn apply_view(
         &self,

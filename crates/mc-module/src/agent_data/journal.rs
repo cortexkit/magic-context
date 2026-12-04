@@ -449,6 +449,37 @@ impl Journal {
         self.contents.lock().expect("agent-data journal").clone()
     }
 
+    /// Hold the chats named `names` (harness and session id) for one
+    /// harness switch operation, under the journal lock, so that an
+    /// agent-data freeze or install of the same chat, which checks
+    /// [`Gate::switch_held`] under this lock, and this hold never both win.
+    /// `None` when another holder has any of them: an agent-data move in
+    /// flight on any runner of the name, another switch operation, or a
+    /// journal that can't be read (which may name any chat).
+    pub(crate) fn hold_for_switch(
+        &self,
+        names: &[(String, String)],
+        kind: super::gate::SwitchKind,
+        to: &cortexkit_role_compaction::read::SessionRef,
+    ) -> Option<super::gate::SwitchHoldGuard> {
+        static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let current = self.contents.lock().expect("agent-data journal");
+        let contents = current.as_ref()?;
+        let moving = contents.sessions.iter().any(|entry| {
+            entry.moving.is_some()
+                && names.iter().any(|(harness, session)| {
+                    &entry.harness == harness && &entry.session == session
+                })
+        });
+        if moving {
+            return None;
+        }
+        let token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.gate
+            .hold_switch(names, kind, to, token)
+            .then(|| super::gate::SwitchHoldGuard::new(Arc::clone(&self.gate), token))
+    }
+
     /// Make one change durable, then update the gate to match. The lock is
     /// held from reading the current contents until the gate is updated, so
     /// two changes never lose each other, whichever cuts they touch. If the

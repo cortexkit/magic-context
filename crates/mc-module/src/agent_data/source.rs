@@ -717,6 +717,29 @@ fn door_refusal(op: Op, r: &Ref, step: Step, error: door::DoorError) -> ErrorBod
 #[path = "door_tests.rs"]
 mod door_tests;
 
+/// The `reason_code` of the `busy` refusal an agent-data move gets for a
+/// chat that a harness switch on this computer holds. The contract's set of
+/// reason codes is open; `busy` tells the driver to retry later, which is
+/// right for a hold that lasts as long as one check or move.
+pub(crate) const CHAT_HELD: &str = "chat_held";
+
+/// Refuse `busy` (reason code [`CHAT_HELD`]) when a harness switch holds
+/// the session's chat. Call it under the journal lock.
+pub(crate) fn switch_refusal(
+    gate: &super::Gate,
+    r: &Ref,
+    session: &SessionRef,
+) -> Result<(), ErrorBody> {
+    if gate.switch_held(&session.harness, &session.session) {
+        return Err(busy_refusal(
+            r,
+            CHAT_HELD,
+            "a harness switch on this computer is checking or moving the chat",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn busy_refusal(r: &Ref, code: &str, reason: impl Into<String>) -> ErrorBody {
     let reason = reason.into();
     ErrorBody::with_typed_detail(
@@ -739,6 +762,9 @@ fn freeze(journal: &Journal, cut: &str, r: &Ref, session: &SessionRef) -> Result
             if let Some(refusal) = held_elsewhere(contents, cut, r, session) {
                 return Err(refusal);
             }
+            // Checked under the journal lock, the lock a harness switch takes
+            // its hold under, so a switch and this freeze never both win.
+            switch_refusal(journal.gate(), r, session)?;
             contents
                 .session_mut(&session.runner, &session.harness, &session.session)
                 .moving = Some(Moving {

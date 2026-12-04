@@ -79,6 +79,9 @@ pub mod embedding;
 /// Following Entorhinal's change markers over the bus.
 pub(crate) mod entorhinal_changes;
 pub mod expand;
+/// The `mc-harness-switch/v1` service: prefrontal checks and moves a chat's
+/// memory to another harness on this computer.
+pub mod harness_switch;
 /// The memories a history head may show, and the one selection that picks them.
 pub mod head_memories;
 mod health;

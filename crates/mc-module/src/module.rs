@@ -152,6 +152,8 @@ struct Inner<C> {
     session_folders: Mutex<HashMap<SessionRef, String>>,
     /// Whether the watch on Entorhinal's change markers is up.
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
+    /// The `mc-harness-switch/v1` service's checks and moves, by switch id.
+    harness_switch: crate::harness_switch::Switch,
     /// Passes of every session worker's loop, so a test can show an idle
     /// worker does not spin.
     #[cfg(test)]
@@ -460,6 +462,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 attribution_events: std::sync::OnceLock::new(),
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
+                harness_switch: Default::default(),
                 #[cfg(test)]
                 worker_passes: AtomicUsize::new(0),
             }),
@@ -557,6 +560,42 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// The module's `context.db`, when it has one.
     pub(crate) fn store_db(&self) -> Option<&ContextDb> {
         self.inner.db.as_deref()
+    }
+
+    /// The `mc-harness-switch/v1` service's work, by switch id.
+    pub(crate) fn harness_switch(&self) -> &crate::harness_switch::Switch {
+        &self.inner.harness_switch
+    }
+
+    /// Where `context.db` and `sessions.db` live, for work that opens its
+    /// own connections to them instead of using the ones that serve chats.
+    pub(crate) fn store_paths(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        Some((
+            self.inner.db.as_ref()?.path.clone(),
+            self.inner.store.as_ref()?.path.clone(),
+        ))
+    }
+
+    /// The module's settings, for a mover running off the request path.
+    pub(crate) fn settings(&self) -> Arc<Config> {
+        Arc::clone(&self.inner.config)
+    }
+
+    /// The runner client, for calls a service makes on a chat's routes.
+    pub(crate) fn runner_client(&self) -> &C {
+        &self.inner.client
+    }
+
+    /// After a mover in this process wrote a chat's move records: learn them
+    /// as a Setup learns them ([`Module::setup`]), and drop the old name's
+    /// worker, app projection and Setup data, so nothing goes on serving a
+    /// moved or half-moved chat under its old name. `moves` was read from
+    /// the destination's fence on the caller's own connection.
+    pub(crate) fn learn_local_moves(&self, moves: crate::agent_data::gate::SetupMoves) {
+        let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+        for source in self.inner.journal.gate().learn_setup_moves(moves) {
+            self.drop_session_locked(&mut set_up, &source, SessionDrop::LocalMove);
+        }
     }
 
     /// An app read, refused for a session a move holds before the
