@@ -510,6 +510,83 @@ test("a deferred callback cannot resurrect a dropped last-good request", async (
 
 for (const evicted of [false, true]) {
     test(evicted
+        ? "dispose cannot resurrect a dropped last-good request after eviction"
+        : "dispose cannot resurrect a dropped last-good request without prior eviction", async () => {
+        const f = await oc2ContextFixture(evicted ? 11613 : 11612, boundModel);
+        const saves = holdLastGoodSaves();
+        try {
+            await queueSecondLastGood(f, saves.pending);
+            if (evicted) evictLastGood(f);
+            registerLkgPersistence(createDbLkgPersistence(f.db));
+            dropSlot(f.session);
+            expect(durableLastGoodDigest(f)).toBeUndefined();
+            await f.disposeHook();
+            expect(durableLastGoodDigest(f)).toBeUndefined();
+            saves.pending.shift()!();
+            expect(durableLastGoodDigest(f)).toBeUndefined();
+        } finally {
+            saves.restore();
+            await f.cleanup();
+        }
+    }, 60000);
+}
+
+test("finishing an older callback leaves the newer evicted capture queued for dispose", async () => {
+    const f = await oc2ContextFixture(11614, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        await serveNoticeBeforeCheckpoint(f, false);
+        expect(saves.pending).toHaveLength(1);
+        f.respond();
+        f.user("A second capture while the first save is still queued.", 1000);
+        await f.pass();
+        expect(saves.pending).toHaveLength(2);
+        const latest = capturedLastGoodDigest(f);
+        saves.pending.shift()!();
+        expect(durableLastGoodDigest(f)).toBeUndefined();
+        evictLastGood(f);
+        await f.disposeHook();
+        expect(durableLastGoodDigest(f)).toBe(latest);
+        const prepare = spyOn(f.db, "prepare");
+        try {
+            saves.pending.shift()!();
+            expect(prepare.mock.calls).toEqual([]);
+        } finally {
+            prepare.mockRestore();
+        }
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("dispose skips an evicted capture when another writer has captured a newer request", async () => {
+    const f = await oc2ContextFixture(11615, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { first, latest } = await queueSecondLastGood(f, saves.pending);
+        evictLastGood(f);
+        // Model another instance capturing for this session without yet making its request durable.
+        expect(
+            captureSlot(f.session, {
+                ...latest,
+                jsonPrefix: `${latest.jsonPrefix} `,
+                capturedAt: latest.capturedAt + 1,
+            }),
+        ).toBe(true);
+        const firstDigest = foldDigest(first.jsonPrefix);
+        await f.disposeHook();
+        expect(durableLastGoodDigest(f)).toBe(firstDigest);
+        saves.pending.shift()!();
+        expect(durableLastGoodDigest(f)).toBe(firstDigest);
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+for (const evicted of [false, true]) {
+    test(evicted
         ? "ordering limit: a failed and evicted capture is not saved at dispose"
         : "dispose retries a failed last-good callback while its capture stays cached", async () => {
         const f = await oc2ContextFixture(evicted ? 11595 : 11594, boundModel);
