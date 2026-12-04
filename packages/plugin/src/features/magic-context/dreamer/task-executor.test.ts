@@ -476,7 +476,7 @@ describe("createDreamTaskExecutor — curate", () => {
                 },
             );
             expect(result).toMatchObject({ status: "failed" });
-            // The host can still write after the executor has finished cleaning up.
+            // The pending prompt operation can still write after the executor has finished cleaning up.
             expect(writerSettled).toBeDefined();
             releaseWriter.resolve();
             await writerSettled;
