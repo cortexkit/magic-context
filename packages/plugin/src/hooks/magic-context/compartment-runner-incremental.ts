@@ -307,6 +307,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
     // already waited for the canonical ordinal warm-up; this wait is normally
     // instant and covers a run started any other way.
     const ordinalsReady = await prepareRawSessionOrdinals(sessionId);
+    if (deps.isHistorianInstanceDisposed?.()) {
+        updateSessionMeta(db, sessionId, { compartmentInProgress: false });
+        return;
+    }
     let completedSuccessfully = false;
     // Set at COMMIT of the publish transaction. From then on the new compartments are
     // durable and already signaled, so a later throw is a failed side step, not a
@@ -593,6 +597,11 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                     return;
                 }
                 throw error;
+            }
+            if (deps.isHistorianInstanceDisposed?.()) {
+                telemetry.status = "noop";
+                telemetry.failureReason = "hidden_instance_disposed";
+                return;
             }
             if (checked.kind === "not-ready") {
                 deferUntilOrdinalsReady(`boundary validation ${checked.reason}`);

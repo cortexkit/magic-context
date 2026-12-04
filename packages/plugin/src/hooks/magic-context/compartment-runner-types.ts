@@ -264,7 +264,10 @@ export interface CompartmentRunnerDeps<
 
 export type HiddenCompartmentRunnerDeps = CompartmentRunnerDeps<
     PluginContext["client"] | undefined
->;
+> & {
+    /** OpenCode 2 can reload while a pending run has not yet started reading history. */
+    isHistorianInstanceDisposed?: () => boolean;
+};
 
 export interface CandidateCompartment {
     sequence: number;

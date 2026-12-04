@@ -1245,7 +1245,9 @@ export async function registerContext(context: V2Context) {
         return;
     }
     const cleanup: ContextCleanup = {};
+    let disposed = false;
     const dispose = async (failedSetup = false) => {
+        disposed = true;
         for (const resource of contextDisposalOrder) {
             try {
                 const drain = cleanup[resource]?.(failedSetup);
@@ -1257,7 +1259,7 @@ export async function registerContext(context: V2Context) {
         }
     };
     try {
-        await setupContext(context, config, nativeRemove, compactionOff, cleanup);
+        await setupContext(context, config, nativeRemove, compactionOff, cleanup, () => disposed);
     } catch (error) {
         await dispose(true);
         throw error;
@@ -1287,6 +1289,7 @@ async function setupContext(
     nativeRemove: NonNullable<ReturnType<typeof nativeSessionRemove>>,
     compactionOff: boolean,
     cleanup: ContextCleanup,
+    isHistorianInstanceDisposed: () => boolean,
 ) {
     const directory = context.location.directory;
     const liveConfigReader = pluginConfigReader(directory, config);
@@ -3241,6 +3244,7 @@ async function setupContext(
                 embeddings.ensureRegistered,
             ),
             hiddenCompletionExecutor,
+            isHistorianInstanceDisposed,
             historianRunnable:
                 !compactionOff &&
                 hiddenCompletionExecutor !== undefined &&

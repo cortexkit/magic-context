@@ -218,6 +218,11 @@ function startBackgroundCompartmentAgent(
     const promise = new Promise<void>((resolve) => setTimeout(resolve, 0))
         .then(() =>
             withRawSessionMessageCache(() => {
+                // Disposal can remove the history provider before this timer fires.
+                if (deps.isHistorianInstanceDisposed?.()) {
+                    updateSessionMeta(deps.db, deps.sessionId, { compartmentInProgress: false });
+                    return;
+                }
                 const snapshot = deps.boundarySnapshot;
                 try {
                     primeTailRawMessageCache({
