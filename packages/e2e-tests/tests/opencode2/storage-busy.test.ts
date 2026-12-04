@@ -287,27 +287,43 @@ test("OpenCode 2 background contention releases the server after one busy timeou
             const timer = setInterval(() => {
                 if (!existsSync(${JSON.stringify(trigger)})) return;
                 clearInterval(timer);
-                const begin = performance.now();
-                writeFileSync(${JSON.stringify(started)}, String(Date.now()));
+                const { timeout } = db.prepare('PRAGMA busy_timeout').get();
+                writeFileSync(${JSON.stringify(started)}, 'attempting background transaction');
                 let calls = 0;
+                let code = null;
                 try { db.transaction(() => { calls++; db.exec('INSERT INTO scope_background_probe VALUES (1)'); }).immediate(); }
-                catch (error) { writeJsonAtomically(${JSON.stringify(result)}, {elapsed:performance.now()-begin, calls, code:error.code, name:error.name}); }
-                finally { db.close(); }
+                catch (error) { code = error.code; }
+                finally {
+                    db.close();
+                    writeJsonAtomically(${JSON.stringify(result)}, { timeout, calls, code });
+                }
             }, 20);
         }};
     `);
     const host = await spawnOpencode2({existingIsolation:fixture,probePlugin:probe,magicContextConfig:{dreamer:{disable:true},memory:{enabled:false},historian:{disable:true}}});
-    let locker: ReturnType<typeof Bun.spawn> | undefined;
+    let locker: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
     try {
         const client = OpenCode.make({baseUrl:host.url,headers:{authorization:`Basic ${btoa(`opencode:${host.password}`)}`}});
-        await client.session.create({location:{directory:host.cwd},model:{providerID:"openai",id:"mock-model"}});
+        const first = await client.session.create({location:{directory:host.cwd},model:{providerID:"openai",id:"mock-model"}});
         const second = await client.session.create({title:"independent session",location:{directory:host.cwd},model:{providerID:"openai",id:"mock-model"}});
         await waitForPluginActive(client,host.cwd);
         expect((await client.session.get({sessionID:second.id})).id).toBe(second.id);
-        await Bun.sleep(2500);
-        locker = Bun.spawn(["python3","-u","-c","import sqlite3,sys,time; db=sqlite3.connect(sys.argv[1]); db.execute('BEGIN IMMEDIATE'); print('locked',flush=True); time.sleep(30); db.rollback()",dbPath],{env:fixture.env,stdout:"pipe",stderr:"pipe"});
+        for (const session of [first, second]) {
+            await storageWatchdog(host, "initial session to become idle", (signal) =>
+                client.session.wait({sessionID:session.id}, {signal}));
+        }
+        locker = Bun.spawn(["python3","-u","-c","import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute('BEGIN IMMEDIATE'); print('locked',flush=True); sys.stdin.buffer.read(); db.rollback()",dbPath],{env:fixture.env,stdin:"pipe",stdout:"pipe",stderr:"pipe"});
         const reader = (locker.stdout as ReadableStream<Uint8Array>).getReader();
-        expect(new TextDecoder().decode((await reader.read()).value)).toContain("locked"); reader.releaseLock();
+        // The writer's acknowledgement is emitted only after BEGIN succeeds.
+        try {
+            const decoder = new TextDecoder();
+            let output = "";
+            while (!output.includes("locked\n")) {
+                const chunk = await reader.read();
+                if (chunk.done) throw new Error("Writer exited before locking");
+                output += decoder.decode(chunk.value, {stream:true});
+            }
+        } finally { reader.releaseLock(); }
         for (const pid of [host.pid,locker.pid]) {
             const fds=spawnSync("lsof",["-p",String(pid),"-Fn"],{encoding:"utf8"});
             expect(fds.status).toBe(0);
@@ -317,26 +333,28 @@ test("OpenCode 2 background contention releases the server after one busy timeou
             console.info(`background lsof pid=${pid} root=${fixture.root} context_db=${dbPath}`);
         }
         writeFileSync(trigger,"go");
-        const deadline=Date.now()+10000;
-        while (!existsSync(started) && Date.now()<deadline) await Bun.sleep(10);
-        expect(existsSync(started)).toBe(true);
-        const requestStarted=performance.now();
-        const response=await client.session.get({sessionID:second.id},{signal:AbortSignal.timeout(9000)});
-        const latency=performance.now()-requestStarted;
+        await waitForStoragePhase(host, "background transaction to attempt writer admission", () => existsSync(started) || undefined);
+        // With the external writer still gated, the background attempt must
+        // return BUSY and the server must answer an unrelated session request.
+        const response = await storageWatchdog(host, "independent session response under contention", (signal) =>
+            client.session.get({sessionID:second.id}, {signal}));
         expect(response.id).toBe(second.id);
-        expect(latency).toBeLessThan(7500);
+        const recorded = await waitForStoragePhase(host, "background transaction outcome", () =>
+            existsSync(result) ? JSON.parse(readFileSync(result,"utf8")) : undefined);
         expect(locker.exitCode).toBeNull();
-        expect(existsSync(result)).toBe(true);
-        const recorded=JSON.parse(readFileSync(result,"utf8"));
         expect(recorded.calls).toBe(0);
         expect(recorded.code).toBe("SQLITE_BUSY");
-        expect(recorded.elapsed).toBeGreaterThanOrEqual(4500);
-        expect(recorded.elapsed).toBeLessThan(7500);
-        console.info(`background elapsed_ms=${recorded.elapsed} second_session_response_ms=${latency}; lock still held`);
+        expect(recorded.timeout).toBe(5_000);
+        locker.stdin.end();
+        expect(await locker.exited).toBe(0);
+        console.info(`background SQLITE_BUSY; session ${response.id} responded before writer release`);
     } catch (error) {
         console.error(`background fixture ${fixture.root}; original error:`, error);
         console.error(`background host stderr:\n${host.stderr()}`);
         console.error(`background host stdout:\n${host.stdout()}`);
         throw error;
-    } finally { locker?.kill(); await host.stop(); }
-},120000);
+    } finally {
+        if (locker) { locker.kill(); await locker.exited; }
+        await host.stop();
+    }
+},360_000);

@@ -3,11 +3,6 @@
     "sleep-before-assert": 1,
     "reason": "Real-host setup spaces two prompt requests; the first assertion reads the clock from a response that has already been served."
   },
-  "packages/e2e-tests/tests/opencode2/storage-busy.test.ts": {
-    "elapsed-bound": 1,
-    "sleep-before-assert": 1,
-    "reason": "leftover: decided by real time, to be rewritten"
-  },
   "packages/e2e-tests/tests/pi-native-waits.test.ts": {
     "elapsed-bound": 1,
     "reason": "leftover: decided by real time, to be rewritten"
