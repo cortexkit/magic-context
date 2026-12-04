@@ -1,5 +1,5 @@
 //! `mc-harness-switch/v1`: the operations prefrontal calls on this module
-//! when a person moves an Alfonso to another harness on the same computer.
+//! when a person moves an agent's chat to another harness on the same computer.
 //! Prefrontal runs the flow; this module checks that the chat's memory can
 //! move (`move.check`) and moves it (`move.run`). Both run the same mover
 //! as the operator's `ck-mc move-in`, unchanged, on a list the runner that
