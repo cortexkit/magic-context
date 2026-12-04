@@ -180,6 +180,7 @@ commands! {
     Version => Spec::probe("--version", "Print the binary version and build commit."),
     PrintFences => Spec::probe("--print-fences", "Print the supported context.db and sessions.db schema versions."),
     PrintToolPins => Spec::probe("--print-tool-pins", "Print supported tool schema pins."),
+    Manifest => Spec::probe("--manifest", "Print the daemon registration manifest as JSON, without the launch-bound nonce source."),
 }
 
 pub const HELP_OPTION: (&str, &str) = ("-h, --help", "Show this help and exit.");

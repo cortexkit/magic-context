@@ -23,7 +23,7 @@ use mc_module::context_db::ContextDb;
 use mc_module::module::{build_dreamer_runtime, Module};
 use mc_module::storage_paths::{context_db_path, store_path};
 use mc_module::store::Store;
-use mc_module::transport::{manifest_for, Handler, SubcRunnerClient};
+use mc_module::transport::{manifest_for, offline_manifest_for, Handler, SubcRunnerClient};
 
 #[path = "cli/commands.rs"]
 mod commands;
@@ -123,7 +123,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
             command = probes()
-                .find(|(_, spec)| args.iter().any(|arg| arg == spec.name))
+                .find(|(id, spec)| {
+                    // This probe is for linting, not a trailing launch argument.
+                    (!serving || *id != Command::Manifest)
+                        && args.iter().any(|arg| arg == spec.name)
+                })
                 .map_or(Command::Serve, |(id, _)| id);
         }
     }
@@ -200,6 +204,13 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             for line in mc_module::catalog::pin_report() {
                 println!("{line}");
             }
+        }
+        Command::Manifest => {
+            let manifest = offline_manifest_for(
+                &module_id_from_environment(),
+                mc_module::agent_data::switch_from_environment(),
+            );
+            println!("{}", serde_json::to_string(&manifest)?);
         }
         Command::Rekey => {
             let args = match args
@@ -421,15 +432,19 @@ fn lab_run(command: &str, spec: &std::path::Path) -> Result<String, String> {
     })
 }
 
+fn module_id_from_environment() -> String {
+    std::env::var(subc_protocol::SUBC_MODULE_ID_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_MODULE_ID.to_owned())
+}
+
 async fn serve(
     dreamer: &tokio::runtime::Handle,
     started: tokio::time::Instant,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let connection_file = subc_arg().ok_or("missing --subc <connection-file>")?;
-    let module_id = std::env::var(subc_protocol::SUBC_MODULE_ID_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODULE_ID.to_owned());
+    let module_id = module_id_from_environment();
     let context_path = context_db_path().map_err(CliPathRefusal)?;
     let sessions_path = store_path(&context_path).map_err(CliPathRefusal)?;
     // With managed settings, a 0.49-shaped user file is converted once,
