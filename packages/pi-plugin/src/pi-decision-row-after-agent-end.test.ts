@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { join } from "node:path";
 import { openDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import {
@@ -141,12 +141,14 @@ async function withDecisionRows(
 	const db = openDatabase(join(dir, "context.db"));
 	if (!db) throw new Error("throwaway database unavailable");
 	const written: string[] = [];
+	jest.useFakeTimers({ doNotFake: ["setImmediate", "performance"] });
 	decisions.setWriterForTests((_path, row) => {
 		written.push(`${row.harness}:${row.messageId}:${row.materializeReason}`);
 	});
 	try {
 		await run(db, written);
 	} finally {
+		jest.useRealTimers();
 		db.close();
 		cleanup();
 	}
@@ -194,7 +196,9 @@ test("a cache-busting pass keeps its decision row when the next run ends before 
 		});
 		expect(written).toEqual([]);
 
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		const drained = decisions.waitForWrites(SESSION);
+		jest.advanceTimersByTime(0);
+		await drained;
 		expect(written).toEqual(["pi:a-flush:explicit_flush"]);
 	});
 });
@@ -214,7 +218,9 @@ test("a resolving pass superseded before the queued write runs still discards th
 		host.release();
 		expect(String(await superseded)).toContain("superseded");
 
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		const drained = decisions.waitForWrites(SESSION);
+		jest.advanceTimersByTime(0);
+		await drained;
 		expect(written).toEqual([]);
 	});
 });
