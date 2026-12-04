@@ -328,7 +328,7 @@ test("Responses phase-only diagnostic reports matching hashes, different phases 
 		"expectedCurrent role=assistant parts=2 kinds=1 chars=24",
 	);
 	expect(row).toContain(
-		"actualCurrent role=assistant parts=3 kinds=1 chars=24",
+		"actualCurrent role=assistant parts=2 kinds=1 chars=24",
 	);
 	expect(row).toContain("comparison=assistant text");
 	expect(entries).toContain(

@@ -2611,11 +2611,9 @@ export function piDispatchMismatchDiagnostic(
 		const value = rows?.[index];
 		if (!value)
 			return piDispatchRowDiagnostic(rows ? "missing" : "unknown", undefined);
-		const recorded = rowDiagnostics.get(value);
-		if (recorded) return recorded;
 		if (value.responseTexts !== undefined) {
-			// Responses plans copy and merge rows. Their modeled entries and calls
-			// describe the projected row, whereas the old raw counters do not.
+			// Count modeled items and calls on both sides. A native message
+			// with multiple output_text parts still contributes one text entry.
 			return {
 				role: "assistant",
 				parts: value.responseTexts.length + value.calls.length,
@@ -2628,6 +2626,8 @@ export function piDispatchMismatchDiagnostic(
 				injector: "none",
 			};
 		}
+		const recorded = rowDiagnostics.get(value);
+		if (recorded) return recorded;
 		return piDispatchRowDiagnostic(
 			value.role,
 			value.wireContent ?? value.exactText,
