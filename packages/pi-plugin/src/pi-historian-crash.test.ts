@@ -77,12 +77,17 @@ for (const phase of ["provider", "before-commit", "after-commit"]) {
 			).toBe(true);
 			const lease = db
 				.prepare(
-					"SELECT owner_pid, expires_at FROM compartment_state_lease WHERE session_id = ?",
+					"SELECT owner_pid, acquired_at, expires_at FROM compartment_state_lease WHERE session_id = ?",
 				)
-				.get("crash-historian") as { owner_pid: number; expires_at: number };
+				.get("crash-historian") as {
+				owner_pid: number;
+				acquired_at: number;
+				expires_at: number;
+			};
 			expect(lease.owner_pid).toBe(child.pid);
-			expect(lease.expires_at - Date.now()).toBeLessThanOrEqual(
-				COMPARTMENT_LEASE_TTL_MS,
+			// Use the last acquisition or renewal timestamp the killed child stored.
+			expect(lease.expires_at).toBe(
+				lease.acquired_at + COMPARTMENT_LEASE_TTL_MS,
 			);
 			// If checking whether the old PID is alive is denied by the OS, the
 			// expired lease still lets another historian acquire publication rights.
