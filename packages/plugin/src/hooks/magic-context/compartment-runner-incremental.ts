@@ -1086,8 +1086,9 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             return;
         }
-        // A per-send refusal can still occur after fitting. Count it and retain
-        // the drain retry throttle like any other failed pass.
+        // The check that runs right before each send can still refuse a prompt
+        // that passed the sizing above. Count that as a failed pass and keep
+        // the retry throttle, like any other failure.
         if (!validatedPass.ok) {
             // Always track historian failures regardless of usage percentage.
             // The emergency abort path at 95% checks failureCount > 0, so failures
