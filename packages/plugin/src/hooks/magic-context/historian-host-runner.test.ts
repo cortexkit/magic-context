@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, jest } from "bun:test";
 import type {
     HiddenCompletion,
     HiddenCompletionExecutor,
@@ -607,6 +607,7 @@ describe("historian host runner", () => {
             modelChain: ["anthropic/claude-sonnet-5-5", "prov/fallback"],
         });
         const { executor, script } = scriptedExecutor();
+        const reported = Promise.withResolvers<void>();
         const bodies: Array<{ model?: unknown; variant?: unknown }> = [];
         let attempts = 0;
         executor.attempt = async (_handle, request) => {
@@ -620,14 +621,22 @@ describe("historian host runner", () => {
             "prov/fallback": "high",
         };
         const { runner } = runnerOver(lane, {
+            call: async (input) => {
+                const reply = await lane.call(input);
+                if (input.method === "historian.complete") reported.resolve();
+                return reply;
+            },
             executors: new Map([["ses-a", executor]]),
             resolveVariant: (model) => variants[model],
         });
 
-        await runner.pump("ses-a");
-        for (let i = 0; i < 40 && bodies.length < 2; i += 1) await Bun.sleep(5);
         script.settle({ text: "<compartments>fold</compartments>" });
-        await settle();
+        try {
+            await runner.pump("ses-a");
+            await reported.promise;
+        } finally {
+            await runner.stop();
+        }
 
         expect(bodies).toEqual([
             {
@@ -645,10 +654,12 @@ describe("historian host runner", () => {
         // run-level deadline timer is disabled by the harness, so only the
         // per-attempt timeout can end this run.
         const { executor } = scriptedExecutor();
-        const attempted: number[] = [];
+        const started = Promise.withResolvers<void>();
+        const signals: Array<AbortSignal | undefined> = [];
         executor.attempt = (_handle, request) =>
             new Promise((_resolve, reject) => {
-                attempted.push(Date.now());
+                signals.push(request.signal);
+                started.resolve();
                 request.signal?.addEventListener("abort", () => reject(new Error("aborted")));
             });
         const { runner } = runnerOver(lane, {
@@ -656,14 +667,26 @@ describe("historian host runner", () => {
             attemptTimeoutMs: () => 25,
         });
 
-        await runner.pump("ses-a");
-        for (let i = 0; i < 40 && lane.reports.length === 0; i += 1) await Bun.sleep(10);
-
-        expect(attempted).toHaveLength(1);
-        expect(lane.reports).toHaveLength(1);
-        const error = lane.reports[0]?.body.error as { code: string; message: string };
-        expect(error.message).toContain("timed out after 25ms");
-        expect(runner.inFlightSessions()).toEqual([]);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            await runner.pump("ses-a");
+            await started.promise;
+            jest.advanceTimersByTime(24);
+            await settle();
+            expect(signals[0]?.aborted).toBe(false);
+            expect(lane.reports).toEqual([]);
+            jest.advanceTimersByTime(1);
+            await settle();
+            expect(signals).toHaveLength(1);
+            expect(signals[0]?.aborted).toBe(true);
+            expect(lane.reports).toHaveLength(1);
+            const error = lane.reports[0]?.body.error as { code: string; message: string };
+            expect(error.message).toContain("timed out after 25ms");
+            expect(runner.inFlightSessions()).toEqual([]);
+        } finally {
+            await runner.stop();
+            jest.useRealTimers();
+        }
     });
 
     it("claims nothing while the kill switch is off, and says so once", async () => {
