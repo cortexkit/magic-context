@@ -533,10 +533,7 @@ async fn abandoned_terminal_fallback_keeps_the_issue_pace() {
     let mut result = Ok(None);
     for seconds in [0, 3, 1] {
         tokio::time::advance(Duration::from_secs(seconds)).await;
-        result = open_owner_at(&mut owner, &provider, ready, || {
-            SocketStatus::Down(None)
-        })
-        .await;
+        result = open_owner_at(&mut owner, &provider, ready, || SocketStatus::Down(None)).await;
     }
     assert!(result.is_ok());
     let issues: Vec<u64> = provider
@@ -1226,12 +1223,10 @@ async fn fresh_answer_during_terminal_renewal_issues_before_the_terminal_deadlin
     // The installed socket's own reconnect gets a definitive key refusal
     // long before the terminal renewal's sixty-second retry deadline.
     lease.record_sign(Some(answer("ckbus_credential_superseded")));
-    let replacement = open_owner_at(&mut owner, &provider, ready, || {
-        SocketStatus::Down(None)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let replacement = open_owner_at(&mut owner, &provider, ready, || SocketStatus::Down(None))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!replacement.same_key(&lease));
     assert_eq!(provider.calls(), ["issue", "renew", "issue"]);
 }
@@ -2480,7 +2475,10 @@ async fn nonce_signing_refusal_follows_answer_class() {
         (answer("route_busy"), false),
         (answer("ckbus_not_ready"), false),
         (answer("ckbus_grant_refused"), false),
-        (CredentialError::Invalid("ckbus_invalid_signature".into()), true),
+        (
+            CredentialError::Invalid("ckbus_invalid_signature".into()),
+            true,
+        ),
         (answer("ckbus_new_reason"), true),
         (answer("ckbus_credential_superseded"), true),
     ];
@@ -2699,7 +2697,10 @@ async fn a_reconnect_hidden_from_the_state_observer_restarts_the_disconnect_cloc
     // No observer sample saw the intervening Connected state. The second
     // disconnect timestamp on the connection must still replace the first.
     let second = bus.reachability.outage_since().unwrap();
-    assert!(second > first, "the second outage inherited the first clock");
+    assert!(
+        second > first,
+        "the second outage inherited the first clock"
+    );
     assert_eq!(lease.disconnected_at(), Some(second));
     assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
     observer.notify_one();
@@ -2721,10 +2722,11 @@ async fn reinstalling_a_kept_socket_preserves_its_continuity() {
         .clone();
     let before = bus.generations().borrow().unwrap();
     enter_renewal_window(&bus, server.addr).await;
-    provider.replacement_script.lock().unwrap().extend([
-        Err("fixture replacement failed".into()),
-        Ok(false),
-    ]);
+    provider
+        .replacement_script
+        .lock()
+        .unwrap()
+        .extend([Err("fixture replacement failed".into()), Ok(false)]);
     assert_eq!(
         bus.session().await.err().as_deref(),
         Some("fixture replacement failed")
