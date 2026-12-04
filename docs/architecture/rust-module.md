@@ -98,6 +98,18 @@ For `merged_into`, search joins the indexed text in source transcript order into
 
 The mover stages an executable plan without changing the chat, then rechecks the source and destination and writes provisional `state: "moving"` fences under both harness/session keys in `context.db`. Startup and Setup refuse both keys with `session_moving`; an old worker also checks the fence around a view rebuild. A read of an already-running old chat may still show incomplete data until Setup discovers the hold. Once the provisional fences exist, a failure is reported on standard error as JSON with `code: "move_incomplete"` and `detail: {"rerun": true}`. Keep the source held and rerun the same request; resumption gives the same rows and reply, not necessarily the same SQLite file bytes.
 
+### What the operator does on each outcome
+
+Both chats stay held from before `move-in` until the last step of this table: the operator's tooling stops new turns and sends for the old chat and does not start the new one, so that nothing writes to either while the move runs. The table is for a move to a new harness/session key.
+
+| Outcome of `ck-mc move-in` | What it means | What to do |
+| --- | --- | --- |
+| Exit 0, reply without `source_advanced: true` | The move is recorded. | Install the reply's `view` and `tag_checkpoint` on the destination, then let the destination take over. `late_source_rows` is information only. |
+| Exit 0, reply with `source_advanced: true` | The move is recorded, but the old chat was written to while it moved, so the prepared view may not show its newest message. | Stop. Do not install the view, do not let the destination take over, and do not undo anything. Keep both chats held and tell the person. |
+| Error with `code: "move_incomplete"` and `detail.rerun: true` | The move has started and is not finished. | Run the identical request again: same source name, same full destination key including the runner, same message list. Try a few times, seconds apart. Never abort here and never send a different request. If it still does not finish, keep both chats held and tell the person. |
+| Any other error | Nothing of the chat was changed. The mover's own unfinished preparation may remain in the store; the next attempt replaces it. A refusal may also leave a new, empty `sessions.db.lock` file. | Abort is safe: release the hold, and the chat continues under its old name. |
+| No reply arrived (the command was killed, or its output was lost) | Unknown. | Run the identical request again. A finished name-changing move returns its saved reply byte for byte and writes nothing. Once the destination has been set up and has saved its state, the answer is `session_already_moved`: the move is done and the destination is in use. |
+
 Finish an unfinished move with the build that started it before upgrading. A program that writes directly to the store while a move runs is outside the mover's guarantees; the module's own writers respect the hold.
 
 A harness change may keep the session id only when every message keeps its id and position, with nothing added, omitted, reordered, or merged. Otherwise use a new session id; `refuse-kept-session.json` shows a request that answers `session_id_kept` before changing the chat. When all ids and positions are unchanged, the full-text search rows, rowid map, and oversized-message markers are shared by both harness names and are left intact; only the harness-owned metadata needs to move.
