@@ -1307,10 +1307,10 @@ async fn probe_legacy_opencode_catalog(bin: &str, cwd: &Path) -> Result<Opencode
 }
 
 fn merge_opencode_catalog(mut legacy: OpencodeCatalog, api: &OpencodeCatalog) -> OpencodeCatalog {
-    legacy.models.extend(api.models.iter().cloned());
-    legacy.models.sort_unstable();
-    legacy.models.dedup();
-    for (model, variants) in &api.variants {
+    for model in &legacy.models {
+        let Some(variants) = api.variants.get(model) else {
+            continue;
+        };
         if !variants.is_empty() || !legacy.variants.contains_key(model) {
             legacy.variants.insert(model.clone(), variants.clone());
         }
@@ -1318,7 +1318,7 @@ fn merge_opencode_catalog(mut legacy: OpencodeCatalog, api: &OpencodeCatalog) ->
     legacy
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum OpencodeProbe {
     Direct(String),
     #[cfg(unix)]
@@ -1341,13 +1341,11 @@ impl OpencodeProbe {
 }
 
 type EnrichmentReceiver = tokio::sync::oneshot::Receiver<Option<OpencodeCatalog>>;
-type EnrichmentKey = (OpencodeProbe, PathBuf);
 
 #[derive(Default)]
 struct EnrichmentResults {
     next_id: u64,
     requests: BTreeMap<u64, EnrichmentReceiver>,
-    cached: Option<(EnrichmentKey, OpencodeCatalog)>,
 }
 
 struct RunningEnrichment(tokio::task::JoinHandle<()>);
@@ -1381,39 +1379,19 @@ impl OpencodeEnrichment {
             }
             self.scans.read().await
         };
-        let (mut catalog, probe) = legacy.await?;
+        let (catalog, probe) = legacy.await?;
         let mut running = self.running.lock().await;
         drop(scan);
-        let key = (probe, cwd);
-        if let Some((_, cached)) = self
-            .results
-            .lock()
-            .unwrap()
-            .cached
-            .as_ref()
-            .filter(|(saved_key, _)| saved_key == &key)
-        {
-            for (model, variants) in &cached.variants {
-                if catalog.models.contains(model) {
-                    catalog
-                        .variants
-                        .entry(model.clone())
-                        .or_insert_with(|| variants.clone());
-                }
-            }
-        }
         let request = self.scans.clone().try_write_owned().ok().map(|slot| {
             let (id, sender) = self.reserve(Duration::from_secs(60));
-            let results = Arc::downgrade(&self.results);
             let deadline = Instant::now() + budget;
             let legacy = catalog.clone();
             *running = Some(RunningEnrichment(tokio::spawn(async move {
                 let _slot = slot;
-                let api = key.0.enrich(&key.1, deadline).await;
-                let merged = api.as_ref().map(|api| merge_opencode_catalog(legacy, api));
-                if let (Some(results), Some(api)) = (results.upgrade(), api) {
-                    results.lock().unwrap().cached = Some((key, api));
-                }
+                let merged = probe
+                    .enrich(&cwd, deadline)
+                    .await
+                    .map(|api| merge_opencode_catalog(legacy, &api));
                 let _ = sender.send(merged);
             })));
             id.to_string()
@@ -2798,15 +2776,27 @@ esac
     }
 
     #[test]
-    fn opencode_catalog_adds_api_only_models_without_removing_legacy_variants() {
-        let legacy = super::parse_opencode_catalog("p/legacy\n{\"variants\":{\"low\":{}}}\n");
+    fn opencode_catalog_second_response_keeps_only_legacy_ids() {
+        let legacy = super::parse_opencode_catalog("p/a\np/b\n");
         let api = super::parse_opencode_v2_catalog(
-            r#"[{"providerID":"p","id":"api-only","variants":[{"id":"high"}]},{"providerID":"p","id":"legacy","variants":[]}]"#,
-        ).unwrap();
+            r#"[{"providerID":"p","id":"a","variants":[{"id":"high"}]},{"providerID":"p","id":"c","variants":[{"id":"low"}]}]"#,
+        )
+        .unwrap();
         let catalog = super::merge_opencode_catalog(legacy, &api);
-        assert_eq!(catalog.models, ["p/api-only", "p/legacy"]);
+        assert_eq!(catalog.models, ["p/a", "p/b"]);
+        assert_eq!(catalog.variants["p/a"], ["high"]);
+        assert_eq!(catalog.variants.len(), 1);
+    }
+
+    #[test]
+    fn opencode_catalog_empty_api_variants_preserve_legacy_variants() {
+        let legacy = super::parse_opencode_catalog("p/legacy\n{\"variants\":{\"low\":{}}}\n");
+        let api =
+            super::parse_opencode_v2_catalog(r#"[{"providerID":"p","id":"legacy","variants":[]}]"#)
+                .unwrap();
+        let catalog = super::merge_opencode_catalog(legacy, &api);
+        assert_eq!(catalog.models, ["p/legacy"]);
         assert_eq!(catalog.variants["p/legacy"], ["low"]);
-        assert_eq!(catalog.variants["p/api-only"], ["high"]);
     }
 
     #[tokio::test]
@@ -2938,56 +2928,6 @@ esac
         .await
         .unwrap();
         assert!(store.take(&id.to_string()).await.is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn opencode_catalog_caches_variants_for_the_next_legacy_list() {
-        let cwd = tempfile::tempdir().unwrap();
-        let shim = crate::test_bin::write_test_executable(
-            "opencode",
-            r#"#!/bin/sh
-case "$1" in
-  --version) printf '2.0.12\n' ;;
-  api) [ ! -f called ] || exit 2; touch called; printf '%s\n' '[{"providerID":"p","id":"a","variants":[{"id":"high"}]}]' ;;
-  models) printf '%s\n' p/a p/b ;;
-esac
-"#,
-            "",
-        );
-        let store = super::OpencodeEnrichment::default();
-        let bin = shim.to_str().unwrap();
-        let legacy = || async {
-            Ok((
-                super::probe_legacy_opencode_catalog(bin, cwd.path()).await?,
-                super::OpencodeProbe::Direct(bin.into()),
-            ))
-        };
-        let (first, first_id) = store
-            .discover(
-                cwd.path().to_owned(),
-                legacy(),
-                super::OPENCODE_ENRICHMENT_BUDGET,
-            )
-            .await
-            .unwrap();
-        assert_eq!(first.models, ["p/a", "p/b"]);
-        assert!(first.variants.is_empty());
-        let first_id = first_id.unwrap();
-        let completed = store.take(&first_id).await.unwrap();
-        assert_eq!(completed.variants["p/a"], ["high"]);
-        assert!(store.take(&first_id).await.is_none());
-        let (next, next_id) = store
-            .discover(
-                cwd.path().to_owned(),
-                legacy(),
-                super::OPENCODE_ENRICHMENT_BUDGET,
-            )
-            .await
-            .unwrap();
-        assert_eq!(next.models, ["p/a", "p/b"]);
-        assert_eq!(next.variants["p/a"], ["high"]);
-        assert!(store.take(&next_id.unwrap()).await.is_none());
     }
 
     #[cfg(unix)]

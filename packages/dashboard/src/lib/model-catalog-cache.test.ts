@@ -5,6 +5,7 @@ import {
   loadCachedModelCatalogs,
   retainLoadedCatalogs,
 } from "./model-catalog-cache";
+import type { ModelCatalogs } from "./types";
 
 describe("model catalog cache", () => {
   it("discards an enhancement after a newer catalog fetch starts", () => {
@@ -12,17 +13,17 @@ describe("model catalog cache", () => {
     const first = start();
     const second = start();
     const storage = { setItem: () => {} };
-    let catalog = { opencode: ["p/a", "p/b"], pi: ["pi/m"], omp: ["omp/m"] };
-    const enrichment = { models: ["p/a", "p/b", "p/c"], variants: { "p/a": ["high"] } };
+    let catalog: ModelCatalogs = { opencode: ["p/a", "p/b"], pi: ["pi/m"], omp: ["omp/m"] };
+    const enrichment = { models: ["p/a", "p/b"], variants: { "p/a": ["high"] } };
     first(() => {
       catalog = applyOpencodeEnrichment(catalog, enrichment, storage);
     });
-    expect(catalog.opencode).toEqual(["p/a", "p/b"]);
+    expect(catalog.opencodeVariants).toBeUndefined();
     second(() => {
       catalog = applyOpencodeEnrichment(catalog, enrichment, storage);
     });
     expect(catalog).toEqual({
-      opencode: ["p/a", "p/b", "p/c"],
+      opencode: ["p/a", "p/b"],
       opencodeVariants: { "p/a": ["high"] },
       pi: ["pi/m"],
       omp: ["omp/m"],
