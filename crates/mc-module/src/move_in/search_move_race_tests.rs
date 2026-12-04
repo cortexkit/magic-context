@@ -1,4 +1,5 @@
 use super::*;
+use crate::search::messages::as_pre_fence_indexer;
 use cortexkit_role_compaction::{
     part::{Part, PartBody},
     read::{Entry, Role},
@@ -34,6 +35,132 @@ fn run_to_start(fixture: &Fixture, req: &MoveRequest) {
     assert!(fixture.run(req).unwrap_err().starts_with(MOVE_INCOMPLETE));
 }
 
+#[derive(Clone, Copy, Debug)]
+enum IndexWrite {
+    Append,
+    Reconcile,
+    ReplaceNewest,
+}
+
+impl IndexWrite {
+    fn run(self, conn: &mut Connection) {
+        match self {
+            Self::Append => index(conn, SOURCE, 7, "not-in-list", "new searchable tail"),
+            Self::Reconcile => crate::search::messages::reconcile_for_move_test(
+                conn,
+                "opencode2",
+                SOURCE,
+                &[message(3, "not-in-list", "reconciled text")],
+            )
+            .unwrap(),
+            Self::ReplaceNewest => index(conn, SOURCE, 6, "not-in-list", "replacement reply"),
+        }
+    }
+}
+
+fn begin_indexed_move() -> (Fixture, MoveRequest) {
+    let fixture = Fixture::new();
+    let original = (1..=6)
+        .map(|i| message(i, &format!("oc-{i}"), "original searchable words"))
+        .collect::<Vec<_>>();
+    crate::search::messages::index(&mut fixture.context(), "opencode2", SOURCE, &original).unwrap();
+    (fixture, request(FORWARD))
+}
+
+fn old_index(conn: &Connection) -> [Vec<String>; 4] {
+    [
+        "message_history_fts",
+        "message_fts_rowid_map",
+        "message_history_source",
+        "message_history_index",
+    ]
+    .map(|table| {
+        rows(
+            conn,
+            &format!("SELECT rowid, * FROM {table} WHERE session_id=?1 ORDER BY rowid"),
+            &[&SOURCE],
+        )
+    })
+}
+
+#[test]
+fn local_move_serializes_append_reconcile_and_newest_replacement() {
+    for action in [
+        IndexWrite::Append,
+        IndexWrite::Reconcile,
+        IndexWrite::ReplaceNewest,
+    ] {
+        let (fixture, req) = begin_indexed_move();
+        let path = fixture.path("context.db");
+        crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                let mut conn = Connection::open(path).unwrap();
+                action.run(&mut conn);
+                assert_eq!(conn.query_row("SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_id='not-in-list'", [SOURCE], |row| row.get::<_, i64>(0)).unwrap(), 1, "{action:?} must commit before activation");
+            }));
+        });
+        let reply = fixture.run(&req).unwrap();
+        assert!(
+            reply.source_advanced,
+            "{action:?} was written after the plan read"
+        );
+        assert!(old_index(&fixture.context()).iter().all(Vec::is_empty));
+
+        let (fixture, req) = begin_indexed_move();
+        run_to_start(&fixture, &req);
+        let mut conn = fixture.context();
+        let before = old_index(&conn);
+        action.run(&mut conn);
+        assert_eq!(
+            old_index(&conn),
+            before,
+            "{action:?} started after activation"
+        );
+        let reply = fixture.run(&req).unwrap();
+        assert!(
+            !reply.source_advanced,
+            "refused {action:?} changed a source row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn parked_local_move_discards_each_background_catch_up_mark() {
+    let (fixture, req) = begin_indexed_move();
+    run_to_start(&fixture, &req);
+    let orig = old_index(&fixture.context());
+    let key = SessionRef::new(RUNNER, "opencode2", SOURCE);
+    let entries = (1..=10)
+        .map(|i| {
+            let mid = if i <= 6 {
+                format!("oc-{i}")
+            } else {
+                format!("unlisted-{i}")
+            };
+            message(i, &mid, "searchable background catch-up")
+        })
+        .collect::<Vec<_>>();
+    let (logged, reads) =
+        crate::search::background::mark_parked_move(&fixture.path("context.db"), &key, entries)
+            .await;
+    let conn = fixture.context();
+    let late_rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_ordinal>6",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(late_rows, 0, "the parked move accumulated FTS rows");
+    assert_eq!(old_index(&conn), orig);
+    assert!(logged);
+    assert_eq!(
+        reads, 3,
+        "each requested catch-up stopped on its first page"
+    );
+    assert!(!fixture.run(&req).unwrap().source_advanced);
+}
+
 #[test]
 fn review3_rowid_reuse_reaches_another_chat() {
     assert_reused_row_is_not_written(5, "oc-5", false);
@@ -61,7 +188,7 @@ fn assert_reused_row_is_not_written(ordinal: u64, mid: &str, survivor: bool) {
         .unwrap();
     let req = request(FORWARD);
     run_to_start(&fixture, &req);
-    index(&mut conn, SOURCE, ordinal, mid, "");
+    as_pre_fence_indexer(|| index(&mut conn, SOURCE, ordinal, mid, ""));
     // The vanished row was the highest FTS rowid, so the first entry of
     // the other chat takes that rowid and the second advances past it.
     index(&mut conn, "another-chat", 1, "z-1", "zebra one");
@@ -107,7 +234,7 @@ fn finalization_cleans_a_late_indexed_message_but_leaves_unmapped_text() {
     run_to_start(&fixture, &req);
     let mut conn = fixture.context();
     watermark(&conn, 6);
-    index(&mut conn, SOURCE, 7, "unlisted", "late indexed message");
+    as_pre_fence_indexer(|| index(&mut conn, SOURCE, 7, "unlisted", "late indexed message"));
     conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES (?1,'orphan',8,'user','unmapped words')",[SOURCE]).unwrap();
     let reply = fixture.run(&req).unwrap();
     assert!(reply.source_advanced);

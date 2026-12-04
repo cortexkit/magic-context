@@ -642,6 +642,66 @@ fn paired_appends_keep_the_coverage_proof_and_match_a_fresh_search() {
 }
 
 #[test]
+fn chat_without_move_keeps_rows_with_one_local_fence_read_per_index_commit() {
+    use cortexkit_role_compaction::part::{Part, PartBody};
+
+    thread_local! {
+        static FENCE_READS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event: TraceEvent<'_>| {
+            let TraceEvent::Stmt(stmt, _) = event else {
+                return;
+            };
+            match stmt.sql().trim() {
+                "BEGIN IMMEDIATE" => FENCE_READS.with_borrow_mut(|reads| reads.push(0)),
+                "SELECT value FROM schema_migrations_meta WHERE key=?1" => {
+                    FENCE_READS.with_borrow_mut(|reads| {
+                        *reads
+                            .last_mut()
+                            .expect("fence read must be inside the transaction") += 1
+                    });
+                }
+                _ => (),
+            }
+        }),
+    )
+    .unwrap();
+    let messages = (1..=201)
+        .map(|i| {
+            Entry::new(
+                i,
+                format!("m{i}"),
+                Role::User,
+                i,
+                vec![Part::new(
+                    "p",
+                    PartBody::Text {
+                        text: format!("answer {i}").into(),
+                    },
+                )],
+            )
+        })
+        .collect::<Vec<_>>();
+    index(&mut conn, "mock", "ordinary", &messages).unwrap();
+    let reads = FENCE_READS.with_borrow_mut(std::mem::take);
+    assert_eq!(reads, [1, 1]);
+    let fts = conn.prepare("SELECT f.message_ordinal, f.message_id, f.content, s.harness
+        FROM message_history_fts f JOIN message_fts_rowid_map m ON m.fts_rowid=f.rowid AND m.session_id=f.session_id AND m.message_ordinal=f.message_ordinal
+        JOIN message_history_source s ON s.session_id=f.session_id AND s.message_id=f.message_id AND s.message_ordinal=f.message_ordinal
+        WHERE f.session_id='ordinary' ORDER BY f.message_ordinal").unwrap()
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    let expected = (1..=201)
+        .map(|i| (i, format!("m{i}"), format!("answer {i}"), "mock".to_owned()))
+        .collect::<Vec<_>>();
+    assert_eq!(fts, expected);
+    assert_eq!(watermark(&conn, "ordinary").unwrap(), 201);
+}
+
+#[test]
 fn an_unmapped_index_commit_invalidates_the_next_readers_coverage_proof() {
     let store = Store::new();
     let db = &store._db;

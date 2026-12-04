@@ -63,6 +63,15 @@ impl Fake {
     }
 }
 
+impl<T> Progress<T> {
+    fn indexed(self) -> T {
+        match self {
+            Progress::Indexed(value) => value,
+            Progress::Stopped(hold) => panic!("expected the chat to be indexed, got {hold:?}"),
+        }
+    }
+}
+
 pub(crate) async fn index_moved_window(
     conn: &mut Connection,
     key: &SessionRef,
@@ -94,7 +103,67 @@ pub(crate) async fn index_moved_window(
         &mut Activity::default(),
     )
     .await;
-    (result, client.reads.load(Ordering::SeqCst))
+    (
+        result.map(Progress::indexed),
+        client.reads.load(Ordering::SeqCst),
+    )
+}
+
+pub(crate) async fn mark_parked_move(
+    path: &std::path::Path,
+    key: &SessionRef,
+    entries: Vec<Entry>,
+) -> (bool, usize) {
+    let client = Arc::new(Fake {
+        entries: Arc::new(Mutex::new(entries)),
+        ..Fake::default()
+    });
+    let worker = Background::new(
+        client.clone(),
+        path.to_owned(),
+        Arc::new(Default::default()),
+    );
+    for _ in 0..3 {
+        worker.mark(key, client.mark(None));
+        worker.idle(key).await.unwrap();
+        let state = worker.shared.state.lock().unwrap();
+        let pending = &state.sessions[key];
+        assert!(pending.mark.is_none() && !pending.queued && !pending.running);
+    }
+    let logged = worker.shared.state.lock().unwrap().sessions[key].logged_move_hold;
+    (logged, client.reads.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn journal_only_move_hold_does_not_change_background_indexing() {
+    use crate::agent_data::journal::{Cut, Moving, MovingState};
+    let f = Fixture::new(204);
+    let journal = crate::agent_data::Journal::in_memory();
+    journal
+        .change(|contents| {
+            contents.cuts.insert(
+                "search-cut".into(),
+                Cut {
+                    step: cortexkit_role_agent_data::step::Step::Prepared,
+                    ..Cut::default()
+                },
+            );
+            contents
+                .session_mut(&f.key.runner, &f.key.harness, &f.key.session)
+                .moving = Some(Moving {
+                cut: "search-cut".into(),
+                state: MovingState::Frozen,
+            });
+        })
+        .unwrap();
+    assert_eq!(
+        journal.gate().check(&f.key).unwrap_err().code,
+        crate::agent_data::SESSION_MOVING
+    );
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(204);
 }
 
 impl RunnerClient for Fake {
@@ -515,7 +584,8 @@ async fn runner_activity_uses_the_newest_entry_actually_indexed_in_the_batch() {
         &mut activity
     )
     .await
-    .unwrap());
+    .unwrap()
+    .indexed());
     assert_eq!(last_active(&conn, &f.key), Some(800));
     assert_eq!(
         super::super::messages::watermark(&conn, &f.key.session).unwrap(),
@@ -1008,7 +1078,8 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &mut activity
     )
     .await
-    .unwrap());
+    .unwrap()
+    .indexed());
     assert_eq!(mark.reconcile, None);
     f.assert_rows(251);
     assert_eq!(f.client.reads.load(Ordering::SeqCst), 0);

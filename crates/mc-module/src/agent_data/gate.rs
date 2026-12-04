@@ -115,6 +115,21 @@ fn destination(record: &Value) -> Option<SessionRef> {
 
 pub(crate) struct SetupMoves(Vec<(SessionRef, Value)>);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalMoveHold {
+    Moving,
+    Away,
+}
+
+impl LocalMoveHold {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Moving => SESSION_MOVING,
+            Self::Away => SESSION_MOVED,
+        }
+    }
+}
+
 impl SetupMoves {
     /// An ordinary or incoming Setup reads exactly one key. An outgoing
     /// Setup follows the chain in the same SQLite snapshot, so a second
@@ -126,6 +141,20 @@ impl SetupMoves {
 
     pub(crate) fn read_in(conn: &rusqlite::Connection, at: &SessionRef) -> Result<Self, String> {
         Self::lookup(at, |key| crate::move_batches::record(conn, key))
+    }
+
+    /// The local fence owns a harness/session pair, not a runner. A finished
+    /// incoming record lets the destination index under its own name.
+    pub(crate) fn local_hold(&self) -> Option<LocalMoveHold> {
+        let (at, record) = self.0.first()?;
+        let to = destination(record)?;
+        if record["state"] == "moving" {
+            Some(LocalMoveHold::Moving)
+        } else if at.harness != to.harness || at.session != to.session {
+            Some(LocalMoveHold::Away)
+        } else {
+            None
+        }
     }
 
     fn lookup(

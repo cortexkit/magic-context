@@ -464,7 +464,7 @@ pub(super) fn reconcile(
     harness: &str,
     session: &str,
     entries: &[Entry],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<WriteOutcome> {
     let mark = watermark(conn, session)?.max(0) as u64;
     let mut changed = Vec::new();
     {
@@ -507,12 +507,15 @@ pub(super) fn reconcile(
         #[cfg(test)]
         let wrapper_started = Instant::now();
         let (
-            (rows, advance_generation),
+            reconcile,
             crate::write_lock_timing::Timing {
                 held,
                 commit: _commit,
             },
         ) = crate::write_lock_timing::immediate(conn, |tx| {
+            if let Some(hold) = write_hold(tx, harness, session)? {
+                return Ok(Err(hold));
+            }
             let started = Instant::now();
             let mut index_changed = false;
             let mut rows = 0;
@@ -531,8 +534,12 @@ pub(super) fn reconcile(
             let advance_generation = index_changed.then(|| generation.lock());
             #[cfg(test)]
             reconcile_tests::wrote(started);
-            Ok((rows, advance_generation))
+            Ok(Ok((rows, advance_generation)))
         })?;
+        let (rows, advance_generation) = match reconcile {
+            Ok(written) => written,
+            Err(hold) => return Ok(WriteOutcome::Stopped(hold)),
+        };
         if let Some(mut generation) = advance_generation {
             *generation += 1;
         }
@@ -546,7 +553,7 @@ pub(super) fn reconcile(
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    Ok(())
+    Ok(WriteOutcome::Written)
 }
 
 fn reconcile_batch_size(rows: usize, held: Duration) -> usize {
@@ -634,7 +641,64 @@ pub fn index(
     session: &str,
     entries: &[Entry],
 ) -> rusqlite::Result<()> {
-    index_with_generation(conn, &IndexGeneration::default(), harness, session, entries)
+    index_with_generation(conn, &IndexGeneration::default(), harness, session, entries).map(|_| ())
+}
+
+#[derive(Debug)]
+pub(super) enum WriteOutcome {
+    Written,
+    Stopped(crate::agent_data::gate::LocalMoveHold),
+}
+
+#[cfg(test)]
+thread_local! {
+    static LEGACY_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Let cleanup tests simulate the search rows an older indexer could leave
+/// under the original name while the mover holds the chat.
+#[cfg(test)]
+pub(crate) fn as_pre_fence_indexer<T>(index: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEGACY_WRITER.set(false);
+        }
+    }
+    assert!(!LEGACY_WRITER.replace(true));
+    let _reset = Reset;
+    index()
+}
+
+#[cfg(test)]
+pub(crate) fn reconcile_for_move_test(
+    conn: &mut Connection,
+    harness: &str,
+    session: &str,
+    entries: &[Entry],
+) -> rusqlite::Result<()> {
+    reconcile(conn, &IndexGeneration::default(), harness, session, entries).map(|_| ())
+}
+
+pub(super) fn write_hold(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
+    use crate::agent_data::gate::SetupMoves;
+    #[cfg(test)]
+    if LEGACY_WRITER.get() {
+        return Ok(None);
+    }
+    let key = cortexkit_role_compaction::read::SessionRef::new("", harness, session);
+    SetupMoves::read_in(tx, &key)
+        .map(|moves| moves.local_hold())
+        .map_err(|detail| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(detail),
+            )
+        })
 }
 
 pub(super) fn index_with_generation(
@@ -643,7 +707,7 @@ pub(super) fn index_with_generation(
     harness: &str,
     session: &str,
     entries: &[Entry],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<WriteOutcome> {
     let _timing = crate::notice_cost_timing::span("search.index");
     let mark = watermark(conn, session)?;
     let start = entries.partition_point(|entry| (entry.ordinal as i64) < mark);
@@ -651,6 +715,9 @@ pub(super) fn index_with_generation(
     let mut stopped = false;
     for batch in pending.chunks(INDEX_BATCH) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(hold) = write_hold(&tx, harness, session)? {
+            return Ok(WriteOutcome::Stopped(hold));
+        }
         let mut index_changed = false;
         let mut mark = watermark(&tx, session)?;
         for entry in batch {
@@ -699,7 +766,7 @@ pub(super) fn index_with_generation(
             break;
         }
     }
-    Ok(())
+    Ok(WriteOutcome::Written)
 }
 
 /// The transcript changed from `from_ordinal` on (a revert or a branch
@@ -712,6 +779,9 @@ pub fn forget_from(
 ) -> rusqlite::Result<()> {
     let from_number = from_ordinal as i64;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if write_hold(&tx, harness, session)?.is_some() {
+        return Ok(());
+    }
     if watermark(&tx, session)? >= from_number {
         delete_from(&tx, session, from_number)?;
         set_watermark(&tx, harness, session, from_number - 1)?;
@@ -720,9 +790,9 @@ pub fn forget_from(
 }
 
 /// One generation for a single ck-mc process's index writers and readers.
-/// The schema fence keeps older plugin hosts from writing the store. Live
-/// session moves leave the index alone; the separate offline session mover
-/// can rewrite it and must not run while the module is serving the store.
+/// The schema fence keeps older plugin hosts from writing the store. A local
+/// move can rewrite the index independently of the in-process generation.
+/// The indexer's transaction checks the local move fence before writing.
 /// A paired FTS/map append cannot change which FTS rows lack a mapping.
 /// Pair commits that can change that set with the reader's first SQLite
 /// read, so a WAL snapshot cannot cache coverage for a different generation.

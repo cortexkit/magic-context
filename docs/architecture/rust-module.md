@@ -110,7 +110,7 @@ Both chats stay held from before `move-in` until the last step of this table: th
 | Any other error | Nothing of the chat was changed. The mover's own unfinished preparation may remain in the store; the next attempt replaces it. A refusal may also leave a new, empty `sessions.db.lock` file. | Abort is safe: release the hold, and the chat continues under its old name. |
 | No reply arrived (the command was killed, or its output was lost) | Unknown. | Run the identical request again. A finished name-changing move returns its saved reply byte for byte and writes nothing. Once the destination has been set up and has saved its state, the answer is `session_already_moved`: the move is done and the destination is in use. |
 
-Finish an unfinished move with the build that started it before upgrading. A program that writes directly to the store while a move runs is outside the mover's guarantees; the module's own writers respect the hold.
+Finish an unfinished move with the build that started it before upgrading. The search indexer checks the local move fence before each write transaction. Once the provisional fences commit, indexing stops under both names until the destination is ready. Index writes that committed during planning can still leave rows for the final cleanup. Running the mover alongside a module from an older build, or with another program writing directly to the store, is not supported.
 
 A harness change may keep the session id only when every message keeps its id and position, with nothing added, omitted, reordered, or merged. Otherwise use a new session id; `refuse-kept-session.json` shows a request that answers `session_id_kept` before changing the chat. When all ids and positions are unchanged, the full-text search rows, rowid map, and oversized-message markers are shared by both harness names and are left intact; only the harness-owned metadata needs to move.
 
@@ -122,7 +122,7 @@ A score selection written after planning can move with the revision it names; th
 
 If the reply is lost after a name-changing move commits, resend the same source name, complete destination key (including runner), and message list. The mover returns the saved reply from the destination's session state, byte for byte and without writing. Once the runner loads and saves the destination state, or if the keys or list checksum differ, retry can answer `session_already_moved` instead. A same-name runner change retains the old response on retry; `move-in` can only succeed on that path when there is no context history to move.
 
-Run and retry same-name runner changes one at a time. If two invocations overlap, the second can overwrite state saved by the destination's Setup before it refuses the already-finished move.
+Hold the chat against writes for the whole same-name runner change, and run and retry these changes one at a time. When both harness and session id stay the same, this path publishes no provisional fence: the indexer can still write to the shared key and make the move refuse. If two invocations overlap, the second can overwrite state saved by the destination's Setup before it refuses the already-finished move.
 
 To rehearse on closed SQLite copies outside the module's live data directory, provide the directory holding `context.db` and `sessions.db`, both harness/session keys, and the complete request:
 

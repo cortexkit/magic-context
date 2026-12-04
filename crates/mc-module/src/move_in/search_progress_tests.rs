@@ -1,4 +1,5 @@
 use super::*;
+use crate::search::messages::as_pre_fence_indexer;
 use cortexkit_role_compaction::{
     part::{Part, PartBody},
     read::{Entry, Role},
@@ -42,7 +43,7 @@ async fn late_search_rewind_and_dirty_floor_follow_the_move() {
     index(&mut conn, "opencode2", SOURCE, &source).unwrap();
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
     assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
-    forget_from(&mut conn, "opencode2", SOURCE, 3).unwrap();
+    as_pre_fence_indexer(|| forget_from(&mut conn, "opencode2", SOURCE, 3)).unwrap();
     conn.execute(
         "UPDATE message_history_index SET dirty_floor_ordinal=3 WHERE session_id=?1",
         [SOURCE],
@@ -77,7 +78,7 @@ fn closing_r29_rewind_below_the_cut_then_the_destination_window() {
     index(&mut conn, "opencode2", SOURCE, &source).unwrap();
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
     assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
-    forget_from(&mut conn, "opencode2", SOURCE, 3).unwrap();
+    as_pre_fence_indexer(|| forget_from(&mut conn, "opencode2", SOURCE, 3)).unwrap();
     let reply = fixture.run(&req).unwrap();
     let target = &req.session.session;
     assert!(reply.source_advanced);
@@ -160,9 +161,11 @@ fn kept_session_does_not_restore_planned_search_progress() {
         CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
         assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
         if planned < live {
-            index(&mut conn, "opencode2", SOURCE, &source[planned..]).unwrap();
+            as_pre_fence_indexer(|| index(&mut conn, "opencode2", SOURCE, &source[planned..]))
+                .unwrap();
         } else {
-            forget_from(&mut conn, "opencode2", SOURCE, (live + 1) as u64).unwrap();
+            as_pre_fence_indexer(|| forget_from(&mut conn, "opencode2", SOURCE, (live + 1) as u64))
+                .unwrap();
             conn.execute(
                 "UPDATE message_history_index SET dirty_floor_ordinal=5 WHERE session_id=?1",
                 [SOURCE],
@@ -218,7 +221,7 @@ async fn a_chat_first_indexed_during_the_move_reindexes_without_reporting_advanc
     let source = (1..=6)
         .map(|o| entry(o, &format!("oc-{o}")))
         .collect::<Vec<_>>();
-    index(&mut conn, "opencode2", SOURCE, &source).unwrap();
+    as_pre_fence_indexer(|| index(&mut conn, "opencode2", SOURCE, &source)).unwrap();
     assert_eq!(watermark(&conn, SOURCE).unwrap(), 6);
     let reply = fixture.run(&req).unwrap();
     assert!(!reply.source_advanced && reply.late_source_rows.is_empty());
@@ -262,7 +265,7 @@ fn late_search_advance_is_cleaned_before_destination_indexes_the_tail() {
     index(&mut conn, "opencode2", SOURCE, &source[..4]).unwrap();
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
     assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
-    index(&mut conn, "opencode2", SOURCE, &source[3..]).unwrap();
+    as_pre_fence_indexer(|| index(&mut conn, "opencode2", SOURCE, &source[3..])).unwrap();
     assert_eq!(watermark(&conn, SOURCE).unwrap(), 6);
 
     fixture.run(&req).unwrap();
