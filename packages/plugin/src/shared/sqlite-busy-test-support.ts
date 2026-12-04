@@ -11,10 +11,9 @@ type Method = "exec" | "prepare" | "run" | "get" | "all" | "values" | "iterate.n
 export function observeSqliteBusy(
     matches: (sql: string, method: Method, db: NativeDatabase) => boolean,
     onAttempt?: (timeout: number, sql: string) => void,
+    onBusy?: (timeout: number, sql: string) => void,
 ) {
     const timeouts: number[] = [];
-    // Some callers swallow BUSY and return a refusal value. Keep the native
-    // errors too so those tests can distinguish contention from another failure.
     const errors: unknown[] = [];
     const prototype = NativeDatabase.prototype;
     const { exec, prepare } = prototype;
@@ -33,7 +32,16 @@ export function observeSqliteBusy(
         try {
             return operation();
         } catch (error) {
+            // Some callers handle BUSY internally and return a refusal or a
+            // replay. Keep every native error, and report a busy or locked one
+            // at once, before a wrapper translates it.
             errors.push(error);
+            const code = (error as { code?: unknown })?.code;
+            if (
+                typeof code === "string" &&
+                (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"))
+            )
+                onBusy?.(timeout, sql);
             throw error;
         } finally {
             if (timeout !== 0) exec.call(db, `PRAGMA busy_timeout=${timeout}`);
@@ -105,12 +113,26 @@ export function startSqliteRetryClock() {
     ) => {
         const id = ++nextId;
         pending.set(id, { due: now + delay, fire: () => callback(...args) });
-        return id;
+        // A virtual timer never keeps the process alive. Keep the handle methods
+        // used by callers that unref their real background timers.
+        return {
+            [Symbol.toPrimitive]: () => id,
+            ref() {
+                return this;
+            },
+            unref() {
+                return this;
+            },
+        };
     }) as unknown as typeof setTimeout);
     const cancel = spyOn(globalThis, "clearTimeout").mockImplementation((id) => {
         pending.delete(Number(id));
     });
     return {
+        // Synchronous work can cross a deadline without letting its timer run.
+        elapse(ms: number) {
+            now += ms;
+        },
         async advance(ms: number) {
             now += ms;
             for (const [id, timer] of [...pending]) {
