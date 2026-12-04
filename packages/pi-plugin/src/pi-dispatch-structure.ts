@@ -37,6 +37,14 @@ import {
 	piWireImages,
 } from "./pi-dispatch-image-budget";
 import {
+	type PiLeadingRowsReport,
+	type PiWireRoleKind,
+	piLeadingSessionRows,
+	piLeadingSessionStart,
+	piWireRoleDiffers,
+	piWireRoleKind,
+} from "./pi-dispatch-leading-rows";
+import {
 	type PiResponsesTextAlternatives,
 	type PiResponsesTextChoices,
 	piResponsesAssistantTexts,
@@ -121,6 +129,11 @@ export interface PiPreparedStructure {
 	anthropicContinuePad?: boolean;
 	/** Set when some prepared assistants may be absent from the wire. */
 	anthropicOptional?: PiAnthropicOptionalPlan;
+	/**
+	 * Set when the first prepared rows reach the wire as leading developer
+	 * items; see piLeadingSessionRows. Absent means none.
+	 */
+	leadingSessionRows?: number;
 }
 
 /** The successful comparator alignment, never a second interpretation of its rules. */
@@ -993,6 +1006,10 @@ function buildPiPreparedStructure(
 		piRecordImages(imageBudget, row, source);
 	}
 	if (!valid) return undefined;
+	const leadingSessionRows = piLeadingSessionRows(
+		model?.api,
+		[...byIndex.keys()].map((index) => projectedMessages[index]),
+	);
 	// The rows before developer promotion and Continue pads, which the
 	// comparator rebuilds when an optional assistant is left out.
 	const baseRows = [...rows];
@@ -1274,6 +1291,7 @@ function buildPiPreparedStructure(
 			: {}),
 		...(model?.api ? { api: model.api } : {}),
 		...(modelsContinuePad ? { anthropicContinuePad: true as const } : {}),
+		...(leadingSessionRows ? { leadingSessionRows } : {}),
 		...(modelsContinuePad && baseRows.some((row) => row.optionalThinking)
 			? { anthropicOptional: { rows: baseRows, promotable } }
 			: {}),
@@ -1320,6 +1338,8 @@ function payloadStructure(
 	responsesItems = false,
 	imageProjection = false,
 	trackRows = false,
+	leadingSessionRows = 0,
+	leading?: PiLeadingRowsReport,
 ): MessageStructure[] | undefined {
 	const body = object(payload);
 	if (!body) return undefined;
@@ -1337,8 +1357,16 @@ function payloadStructure(
 	const messages = responses ? body.input : body.messages;
 	if (!Array.isArray(messages) || messages.length > MAX_MESSAGES)
 		return undefined;
+	// Session rows the prepared side expects at the head: the first of them
+	// is counted although no conversation row precedes it.
+	const sessionStart = piLeadingSessionStart(
+		messages,
+		responses,
+		leadingSessionRows,
+		leading,
+	);
 	const rows: MessageStructure[] = [];
-	for (const value of messages) {
+	for (const [index, value] of messages.entries()) {
 		const message = object(value);
 		if (!message) return undefined;
 		// Chat Completions and Azure Responses render context.systemPrompt before
@@ -1347,6 +1375,7 @@ function payloadStructure(
 		// for exact comparison with the first admitted request on later dispatches.
 		if (
 			rows.length === 0 &&
+			index !== sessionStart &&
 			(message.role === "system" || message.role === "developer")
 		)
 			continue;
@@ -2145,6 +2174,9 @@ export function piPreparedStructureMismatch(
 						prefix,
 						prepared.api === "ollama-chat",
 						!!prepared.responsesMessages,
+						false,
+						false,
+						prepared.leadingSessionRows,
 					);
 					return !!rows && rows.length > firstUser;
 				},
@@ -2181,6 +2213,7 @@ export function piPreparedStructureMismatch(
 			!!prepared.imageBudget &&
 				piWireImageCount(payload) < prepared.imageBudget.count,
 			!!aligned,
+			prepared.leadingSessionRows,
 		);
 		if (!wire) return mismatch;
 		const reminders = new Set(
@@ -2279,6 +2312,7 @@ function preparedStructureMismatch(
 				responses && !!prepared?.responsesMessages,
 				imageProjection,
 				!!onAlignment,
+				prepared?.leadingSessionRows,
 			);
 		const chat =
 			!!body &&
@@ -2580,6 +2614,9 @@ export function piDispatchRowCount(
 			body?.messages === undefined &&
 				Array.isArray(body?.input) &&
 				!!prepared?.responsesMessages,
+			false,
+			false,
+			prepared?.leadingSessionRows,
 		)?.length;
 	} catch {
 		return undefined;
@@ -2621,6 +2658,15 @@ export function piDispatchMismatchDiagnostic(
 	};
 	firstInjectorRow: number;
 	firstInjectorKind: PiDispatchRowDiagnostic["injector"];
+	/**
+	 * Leading items and real wire roles, present only when the prepared side
+	 * expects leading session rows or a printed actual row's wire role differs
+	 * from the role it was compared as.
+	 */
+	leading?: PiLeadingRowsReport & {
+		sessionRows: number;
+		wireRoles: PiWireRoleKind[];
+	};
 } {
 	const row = Number(/^row=(\d+) /u.exec(mismatch)?.[1] ?? 0);
 	const summarize = (
@@ -2669,6 +2715,11 @@ export function piDispatchMismatchDiagnostic(
 				actual: readonly string[];
 		  }
 		| undefined;
+	const sessionRows = prepared?.leadingSessionRows ?? 0;
+	const leading: PiLeadingRowsReport = {
+		instructions: 0,
+		aligned: sessionRows > 0 ? "no" : "none",
+	};
 	try {
 		const body = object(payload);
 		const responses =
@@ -2685,6 +2736,10 @@ export function piDispatchMismatchDiagnostic(
 			payload,
 			prepared?.api === "ollama-chat",
 			responses && !!prepared?.responsesMessages,
+			false,
+			false,
+			sessionRows,
+			leading,
 		);
 		if (/ comparison=assistant text(?:;|$)/u.test(mismatch)) {
 			// The comparator may select a replay alternative or remove provider
@@ -2725,6 +2780,7 @@ export function piDispatchMismatchDiagnostic(
 		actual?.findIndex(
 			(_, index) => summarize(actual, index).injector !== "none",
 		) ?? -1;
+	const printed = indices.map((index) => actual?.[index]);
 	return {
 		row,
 		expected: indices.map((index) =>
@@ -2737,6 +2793,15 @@ export function piDispatchMismatchDiagnostic(
 			firstInjectorRow < 0
 				? "none"
 				: summarize(actual, firstInjectorRow).injector,
+		...(sessionRows > 0 || printed.some(piWireRoleDiffers)
+			? {
+					leading: {
+						...leading,
+						sessionRows,
+						wireRoles: printed.map(piWireRoleKind),
+					},
+				}
+			: {}),
 	};
 }
 

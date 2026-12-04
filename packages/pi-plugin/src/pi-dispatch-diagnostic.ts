@@ -47,6 +47,7 @@ export function logPiDispatchMismatch(
 			expected: [e0, e1, e2],
 			actual: [a0, a1, a2],
 			assistantText,
+			leading,
 		} = piDispatchMismatchDiagnostic(payload, prepared, mismatch);
 		const comparisonLabel =
 			/(?:^| )comparison=(role|call count|result count|call id|result id|name|count|timestamp|content|assistant text|images|image count|alignment|exception)(?:[; ]|$)/u.exec(
@@ -122,6 +123,15 @@ export function logPiDispatchMismatch(
 							: "text+phase";
 			log(
 				`[magic-context][pi] ERROR dispatch assistant text comparison: row=${row} firstEntry=${first} difference=${difference} expectedCount=${expected.length} actualCount=${actual.length} expectedEntries[utf16/phase/sha256-8]=${fingerprints(expected)} actualEntries[utf16/phase/sha256-8]=${fingerprints(actual)} alternateExpectedEntries[utf16/phase/sha256-8]=${fingerprints(alternates[0] ?? [])} secondAlternateExpectedEntries[utf16/phase/sha256-8]=${fingerprints(alternates[1] ?? [])}`,
+			);
+		}
+		if (leading) {
+			// The refusal line prints normalized roles, so a developer item compared
+			// as a user row reads as role=user there. This line names the real wire
+			// roles and how many leading items were instructions or session rows.
+			const [w0, w1, w2] = leading.wireRoles;
+			log(
+				`[magic-context][pi] ERROR dispatch leading rows: row=${row} leadingInstructions=${leading.instructions} leadingSessionRows=${leading.sessionRows} leadingAligned=${leading.aligned} actualPrevious wireRole=${w0} actualCurrent wireRole=${w1} actualNext wireRole=${w2}`,
 			);
 		}
 	} catch {
