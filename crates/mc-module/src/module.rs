@@ -637,9 +637,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .get_or_insert_with(|| Value::Object(Default::default()))
                     .as_object_mut()
                 {
-                    detail
-                        .entry("session")
-                        .or_insert_with(|| session.clone());
+                    detail.entry("session").or_insert_with(|| session.clone());
                 }
                 refusal
             })?;
