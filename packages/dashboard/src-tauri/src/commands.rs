@@ -4,8 +4,14 @@ use crate::embedding_probe::{
 };
 use crate::process_ext::NoWindowExtTokio;
 use crate::{config, db, log_parser, AppState};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::State;
+use tokio::io::AsyncReadExt;
+use tokio::time::Instant;
 
 // ── Memory commands ─────────────────────────────────────────
 
@@ -837,8 +843,7 @@ fn opencode_desktop_detected() -> bool {
     )
 }
 
-/// Upper bound for model-discovery subprocesses so a hung CLI shim cannot block
-/// the dashboard worker thread indefinitely.
+/// Timeout for one short CLI probe, not for discovery across all candidates.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Run a binary with args, bounded by [`PROBE_TIMEOUT`]. `kill_on_drop` reaps
@@ -846,14 +851,17 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 async fn run_bounded_binary(program: &str, args: &[&str]) -> Option<String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).no_window().kill_on_drop(true);
-    run_bounded_command(command).await
+    run_bounded_command(command, PROBE_TIMEOUT)
+        .await
+        .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
 }
 
-async fn run_bounded_command(mut command: tokio::process::Command) -> Option<String> {
-    match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) if output.status.success() => {
-            Some(String::from_utf8_lossy(&output.stdout).to_string())
-        }
+async fn run_bounded_command(
+    mut command: tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => Some(output.stdout),
         _ => None,
     }
 }
@@ -885,7 +893,12 @@ async fn run_in_login_shell(
     command: String,
     cwd: Option<PathBuf>,
 ) -> Option<String> {
-    run_bounded_command(login_shell_command(&shell, &command, cwd.as_deref())).await
+    run_bounded_command(
+        login_shell_command(&shell, &command, cwd.as_deref()),
+        PROBE_TIMEOUT,
+    )
+    .await
+    .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
 }
 
 #[cfg(unix)]
@@ -898,6 +911,9 @@ fn login_shell_command(shell: &str, command: &str, cwd: Option<&Path>) -> tokio:
     shell_command.no_window().kill_on_drop(true);
     shell_command
 }
+
+#[cfg(unix)]
+const LEGACY_LOGIN_SHELL_MODEL_COMMAND: &str = "opencode models";
 
 #[cfg(not(unix))]
 async fn run_via_login_shell(_command: String, _cwd: Option<PathBuf>) -> Option<String> {
@@ -1009,9 +1025,12 @@ async fn opencode_cli_available() -> bool {
         return false;
     };
     for bin in opencode_cli_candidates() {
-        if run_bounded_command(opencode_probe_command(&bin, &["--version"], &cwd))
-            .await
-            .is_some()
+        if run_bounded_command(
+            opencode_probe_command(&bin, &["--version"], &cwd),
+            PROBE_TIMEOUT,
+        )
+        .await
+        .is_some()
         {
             return true;
         }
@@ -1019,9 +1038,12 @@ async fn opencode_cli_available() -> bool {
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
-            if run_bounded_command(opencode_probe_command(&bin, &["--version"], &cwd))
-                .await
-                .is_some()
+            if run_bounded_command(
+                opencode_probe_command(&bin, &["--version"], &cwd),
+                PROBE_TIMEOUT,
+            )
+            .await
+            .is_some()
             {
                 return true;
             }
@@ -1056,10 +1078,12 @@ pub struct ModelCatalogs {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub opencode_variants: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(rename = "opencodeEnrichment", skip_serializing_if = "Option::is_none")]
+    pub opencode_enrichment: Option<String>,
 }
 
-#[derive(Default, Debug)]
-struct OpencodeCatalog {
+#[derive(Clone, Default, Debug, serde::Serialize)]
+pub struct OpencodeCatalog {
     models: Vec<String>,
     variants: std::collections::BTreeMap<String, Vec<String>>,
 }
@@ -1099,6 +1123,36 @@ fn parse_opencode_catalog(text: &str) -> OpencodeCatalog {
     catalog
 }
 
+fn parse_opencode_v2_catalog(text: &str) -> Option<OpencodeCatalog> {
+    let payload: serde_json::Value = serde_json::from_str(text).ok()?;
+    let rows = payload.get("data").unwrap_or(&payload).as_array()?;
+    let mut catalog = OpencodeCatalog::default();
+    for row in rows {
+        let (Some(provider), Some(id)) = (row["providerID"].as_str(), row["id"].as_str()) else {
+            continue;
+        };
+        if provider.contains('/') {
+            continue;
+        }
+        let Some(model) = catalog_model_id(&format!("{provider}/{id}")) else {
+            continue;
+        };
+        if let Some(variants) = row["variants"].as_array() {
+            let mut ids: Vec<_> = variants
+                .iter()
+                .filter_map(|variant| variant["id"].as_str().map(str::to_owned))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            catalog.variants.insert(model.clone(), ids);
+        }
+        catalog.models.push(model);
+    }
+    catalog.models.sort_unstable();
+    catalog.models.dedup();
+    (!catalog.models.is_empty()).then_some(catalog)
+}
+
 fn catalog_model_id(value: &str) -> Option<String> {
     let value = value.trim().trim_matches(',');
     let (provider, model) = value.split_once('/')?;
@@ -1125,6 +1179,244 @@ pub fn parse_opencode_models_output(text: &str) -> Vec<String> {
 // Loading providers and plugins on a cold OpenCode 2 startup can take much longer
 // than the short probe used for install-state detection.
 const MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+// One absolute deadline covers the winning executable's version and model.list probes.
+// Use a short deadline because enrichment runs during dashboard startup.
+const OPENCODE_ENRICHMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+const OPENCODE_API_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+
+// Use the same rules as `openCodeHostGenerationFromVersion` in `packages/plugin/src/shared/opencode-db-path.ts`.
+fn is_opencode_v2(version: &str) -> bool {
+    version.split_whitespace().any(|word| {
+        let word = word.trim_start_matches('v');
+        word.starts_with("0.0.0-beta-") || word.starts_with("0.0.0-dev-")
+    }) || version
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse::<u32>().ok())
+        .is_some_and(|major| major >= 2)
+}
+
+async fn read_opencode_v2_catalog(
+    command: tokio::process::Command,
+    limit: usize,
+    deadline: Instant,
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Option<OpencodeCatalog> {
+    let stdout = run_enrichment_command(command, limit, deadline, cancel).await?;
+    parse_opencode_v2_catalog(std::str::from_utf8(&stdout).ok()?)
+}
+
+async fn run_enrichment_command(
+    mut command: tokio::process::Command,
+    limit: usize,
+    deadline: Instant,
+    cancel: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Option<Vec<u8>> {
+    if Instant::now() >= deadline
+        || !matches!(
+            cancel.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    let mut child = {
+        use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut flags = CreationFlags(Default::default());
+        flags.0 .0 = CREATE_NO_WINDOW;
+        // The job ends every process the lookup starts. The lookup must wait for this binary's
+        // legacy `opencode models` listing to return because that listing starts OpenCode 2's
+        // shared service outside the job (`opencode_catalog_lookup_waits_for_same_binary_legacy_listing`).
+        CommandWrap::from(command)
+            .wrap(flags)
+            .wrap(KillOnDrop)
+            .wrap(JobObject)
+            .spawn()
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let mut child = command.spawn().ok()?;
+    #[cfg(not(windows))]
+    let pid = child.id()?;
+    #[cfg(windows)]
+    let mut pipe = child.stdout().take()?.take(limit as u64 + 1);
+    #[cfg(not(windows))]
+    let mut pipe = child.stdout.take()?.take(limit as u64 + 1);
+    let output = tokio::select! {
+        biased;
+        _ = cancel => None,
+        output = tokio::time::timeout_at(deadline, async {
+            let mut stdout = Vec::new();
+            pipe.read_to_end(&mut stdout).await.ok()?;
+            if stdout.len() > limit {
+                return None;
+            }
+            // Leave the job wait for cleanup, where it cannot race the cancel signal.
+            #[cfg(windows)]
+            let status = child.inner_mut().wait().await.ok()?;
+            #[cfg(not(windows))]
+            let status = child.wait().await.ok()?;
+            Some(status.success().then_some(stdout))
+        }) => output.ok().flatten(),
+    };
+    if output.is_none() {
+        #[cfg(windows)]
+        finish_enrichment_cleanup(
+            async {
+                let killed = child.start_kill();
+                child.wait().await?;
+                killed
+            },
+            |warning| eprintln!("{warning}"),
+        )
+        .await;
+        #[cfg(not(windows))]
+        terminate_enrichment_tree(&mut child, pid).await;
+    }
+    output.flatten()
+}
+
+const ENRICHMENT_CLEANUP_LIMIT: Duration = Duration::from_secs(2);
+const ENRICHMENT_CLEANUP_WARNING: &str =
+    "OpenCode enrichment process tree did not stop before the cleanup limit";
+
+async fn finish_enrichment_cleanup(
+    cleanup: impl std::future::Future<Output = std::io::Result<()>>,
+    warn: impl FnOnce(&str),
+) {
+    if !matches!(
+        tokio::time::timeout(ENRICHMENT_CLEANUP_LIMIT, cleanup).await,
+        Ok(Ok(()))
+    ) {
+        warn(ENRICHMENT_CLEANUP_WARNING);
+    }
+}
+
+#[cfg(not(windows))]
+async fn terminate_enrichment_tree(child: &mut tokio::process::Child, pid: u32) {
+    finish_enrichment_cleanup(
+        async {
+            #[cfg(unix)]
+            let result = {
+                // The child started a new process group with its PID as the group ID.
+                let rc = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                let error = std::io::Error::last_os_error();
+                if rc == 0 || error.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            };
+            if result.is_err() {
+                let _ = child.start_kill();
+            }
+            child.wait().await?;
+            result?;
+            #[cfg(unix)]
+            while enrichment_group_has_live_members(pid) {
+                // A member in uninterruptible I/O can stay alive after SIGKILL.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        },
+        |warning| eprintln!("{warning}"),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn enrichment_group_has_live_members(pid: u32) -> bool {
+    // Signal zero checks whether the group exists without changing process state.
+    if unsafe { libc::killpg(pid as libc::pid_t, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(processes) = std::fs::read_dir("/proc") {
+        // A container's PID 1 may not reap zombies. Zombies cannot interfere with a probe.
+        return processes.filter_map(Result::ok).any(|entry| {
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                return false;
+            };
+            let Some((_, fields)) = stat.rsplit_once(") ") else {
+                return false;
+            };
+            let mut fields = fields.split_whitespace();
+            let state = fields.next();
+            let group = fields.nth(1).and_then(|field| field.parse::<u32>().ok());
+            group == Some(pid) && !matches!(state, Some("Z" | "X"))
+        });
+    }
+    true
+}
+
+fn opencode_v2_catalog_command(bin: &str, cwd: &Path) -> Option<tokio::process::Command> {
+    let directory = format!("directory={}", cwd.to_str()?);
+    Some(opencode_probe_command(
+        bin,
+        &["api", "model.list", "--param", &directory],
+        cwd,
+    ))
+}
+
+async fn enrich_with_probes<V, A>(
+    deadline: Instant,
+    version: impl FnOnce(Instant) -> V,
+    api: impl FnOnce(Instant) -> A,
+) -> Option<OpencodeCatalog>
+where
+    V: std::future::Future<Output = Option<Vec<u8>>>,
+    A: std::future::Future<Output = Option<OpencodeCatalog>>,
+{
+    let version = version(deadline.min(Instant::now() + PROBE_TIMEOUT)).await?;
+    if !is_opencode_v2(&String::from_utf8_lossy(&version)) {
+        return None;
+    }
+    api(deadline).await
+}
+
+async fn probe_opencode_v2_catalog(
+    bin: &str,
+    cwd: &Path,
+    deadline: Instant,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Option<OpencodeCatalog> {
+    // Both stages share the same cancellation signal and absolute deadline.
+    let cancel = &tokio::sync::Mutex::new(&mut cancel);
+    enrich_with_probes(
+        deadline,
+        |deadline| async move {
+            run_enrichment_command(
+                opencode_probe_command(bin, &["--version"], cwd),
+                OPENCODE_API_STDOUT_LIMIT,
+                deadline,
+                &mut *cancel.lock().await,
+            )
+            .await
+        },
+        |deadline| async move {
+            read_opencode_v2_catalog(
+                opencode_v2_catalog_command(bin, cwd)?,
+                OPENCODE_API_STDOUT_LIMIT,
+                deadline,
+                &mut *cancel.lock().await,
+            )
+            .await
+        },
+    )
+    .await
+}
 
 async fn probe_opencode_catalog(
     bin: &str,
@@ -1159,6 +1451,166 @@ async fn probe_opencode_catalog(
     }
 }
 
+async fn probe_legacy_opencode_catalog(bin: &str, cwd: &Path) -> Result<OpencodeCatalog, String> {
+    // Older/newer hosts may not expose verbose model metadata. IDs remain usable.
+    match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true, cwd).await {
+        Ok(catalog) => Ok(catalog),
+        Err(error) if error.contains("timed out") || error.contains("Couldn't run") => Err(error),
+        Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false, cwd).await,
+    }
+}
+
+fn merge_opencode_catalog(mut legacy: OpencodeCatalog, api: &OpencodeCatalog) -> OpencodeCatalog {
+    for model in &legacy.models {
+        let Some(variants) = api.variants.get(model) else {
+            continue;
+        };
+        if !variants.is_empty() || !legacy.variants.contains_key(model) {
+            legacy.variants.insert(model.clone(), variants.clone());
+        }
+    }
+    legacy
+}
+
+#[derive(Debug)]
+enum OpencodeProbe {
+    Direct(String),
+    #[cfg(unix)]
+    LoginShell,
+}
+
+impl OpencodeProbe {
+    fn enrichment_binary(self) -> Option<String> {
+        match self {
+            Self::Direct(bin) => Some(bin),
+            #[cfg(unix)]
+            Self::LoginShell => None,
+        }
+    }
+}
+
+type EnrichmentReceiver = tokio::sync::oneshot::Receiver<Option<OpencodeCatalog>>;
+
+#[derive(Default)]
+struct EnrichmentResults {
+    next_id: u64,
+    requests: BTreeMap<u64, EnrichmentReceiver>,
+}
+
+struct RunningEnrichment {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningEnrichment {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OpencodeEnrichment {
+    results: Arc<Mutex<EnrichmentResults>>,
+    scans: Arc<tokio::sync::RwLock<()>>,
+    running: tokio::sync::Mutex<Option<RunningEnrichment>>,
+}
+
+impl OpencodeEnrichment {
+    async fn discover(
+        &self,
+        cwd: PathBuf,
+        legacy: impl std::future::Future<Output = Result<(OpencodeCatalog, OpencodeProbe), String>>,
+        budget: Duration,
+    ) -> Result<(OpencodeCatalog, Option<String>), String> {
+        self.discover_with(
+            cwd,
+            legacy,
+            budget,
+            |bin, cwd, deadline, cancel| async move {
+                probe_opencode_v2_catalog(&bin, &cwd, deadline, cancel).await
+            },
+        )
+        .await
+    }
+
+    async fn discover_with<F>(
+        &self,
+        cwd: PathBuf,
+        legacy: impl std::future::Future<Output = Result<(OpencodeCatalog, OpencodeProbe), String>>,
+        budget: Duration,
+        enrich: impl FnOnce(String, PathBuf, Instant, tokio::sync::oneshot::Receiver<()>) -> F,
+    ) -> Result<(OpencodeCatalog, Option<String>), String>
+    where
+        F: std::future::Future<Output = Option<OpencodeCatalog>> + Send + 'static,
+    {
+        // Legacy scans can run together. Cancel enrichment before a new scan so the CLI can list models alone.
+        let scan = {
+            let mut running = self.running.lock().await;
+            if let Some(probe) = running.as_mut() {
+                if let Some(cancel) = probe.cancel.take() {
+                    let _ = cancel.send(());
+                }
+                let _ = (&mut probe.task).await;
+                *running = None;
+            }
+            self.scans.read().await
+        };
+        let (catalog, probe) = legacy.await?;
+        let mut running = self.running.lock().await;
+        drop(scan);
+        let request = probe.enrichment_binary().and_then(|bin| {
+            self.scans.clone().try_write_owned().ok().map(|slot| {
+                let (id, sender) = self.reserve(Duration::from_secs(60));
+                let deadline = Instant::now() + budget;
+                let legacy = catalog.clone();
+                let (cancel, cancelled) = tokio::sync::oneshot::channel();
+                let enrich = enrich(bin, cwd, deadline, cancelled);
+                let task = tokio::spawn(async move {
+                    let _slot = slot;
+                    let merged = enrich.await.map(|api| merge_opencode_catalog(legacy, &api));
+                    let _ = sender.send(merged);
+                });
+                *running = Some(RunningEnrichment {
+                    cancel: Some(cancel),
+                    task,
+                });
+                id.to_string()
+            })
+        });
+        Ok((catalog, request))
+    }
+
+    fn reserve(
+        &self,
+        ttl: Duration,
+    ) -> (u64, tokio::sync::oneshot::Sender<Option<OpencodeCatalog>>) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut state = self.results.lock().unwrap();
+        state.next_id += 1;
+        let id = state.next_id;
+        if state.requests.len() == 16 {
+            state.requests.pop_first();
+        }
+        state.requests.insert(id, receiver);
+        let results = Arc::downgrade(&self.results);
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            if let Some(results) = results.upgrade() {
+                results.lock().unwrap().requests.remove(&id);
+            }
+        });
+        (id, sender)
+    }
+
+    async fn take(&self, request_id: &str) -> Option<OpencodeCatalog> {
+        let id = request_id.parse().ok()?;
+        let receiver = self.results.lock().unwrap().requests.remove(&id)?;
+        receiver.await.ok().flatten()
+    }
+}
+
 #[cfg(test)]
 async fn probe_opencode_models(
     bin: &str,
@@ -1170,44 +1622,28 @@ async fn probe_opencode_models(
         .map(|catalog| catalog.models)
 }
 
-async fn discover_opencode_models() -> Result<OpencodeCatalog, String> {
-    discover_opencode_models_with(opencode_probe_dir(), discover_opencode_models_in).await
-}
-
-async fn discover_opencode_models_with<F>(
+async fn discover_opencode_models_with<F, T>(
     cwd: Option<PathBuf>,
     probe: impl FnOnce(PathBuf) -> F,
-) -> Result<OpencodeCatalog, String>
+) -> Result<T, String>
 where
-    F: std::future::Future<Output = Result<OpencodeCatalog, String>>,
+    F: std::future::Future<Output = Result<T, String>>,
 {
     let cwd =
         cwd.ok_or_else(|| format!("Couldn't load models from OpenCode: {NO_OPENCODE_PROBE_DIR}"))?;
     probe(cwd).await
 }
 
-async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, String> {
+async fn discover_opencode_models_in(
+    cwd: &Path,
+) -> Result<(OpencodeCatalog, OpencodeProbe), String> {
     let candidates = opencode_cli_candidates();
     let mut failure = None;
 
-    // Use `opencode models` with provider loading, NOT `--pure`. `--pure` skips all
-    // external plugins, including the auth/provider plugins that register the
-    // user's configured providers (e.g. anthropic, google), so under `--pure`
-    // the dropdowns silently omit exactly the models the user set up. The plain
-    // command lists every provider. It does not run any tool, so plugins that
-    // start background work only on a tool call (rather than at plugin load) are
-    // not triggered by a model listing.
-    for bin in &candidates {
-        // Older/newer hosts may not expose verbose model metadata. IDs remain usable.
-        let catalog = match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true, &cwd).await {
-            Ok(catalog) => Ok(catalog),
-            Err(error) if error.contains("timed out") || error.contains("Couldn't run") => {
-                Err(error)
-            }
-            Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false, &cwd).await,
-        };
-        match catalog {
-            Ok(models) => return Ok(models),
+    // The legacy list must include providers from external plugins. `--pure` skips those plugins.
+    for bin in candidates {
+        match probe_legacy_opencode_catalog(&bin, cwd).await {
+            Ok(models) => return Ok((models, OpencodeProbe::Direct(bin))),
             Err(err) if !err.contains("Couldn't run OpenCode models:") => failure = Some(err),
             Err(_) => {}
         }
@@ -1215,22 +1651,34 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
-            if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false, &cwd).await
+            // Skip the verbose probe so its timeout cannot stop the last Windows fallback.
+            if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false, cwd).await
             {
-                return Ok(models);
+                return Ok((models, OpencodeProbe::Direct(bin)));
             }
         }
     }
 
     // Login-shell fallback for version-manager (mise/nvm/fnm) installs the
     // hardcoded candidates can't enumerate — see run_via_login_shell.
-    if let Some(text) = run_via_login_shell("opencode models".to_string(), Some(cwd)).await {
-        let models = parse_opencode_models_output(&text);
-        if !models.is_empty() {
-            return Ok(OpencodeCatalog {
-                models,
-                ..Default::default()
-            });
+    #[cfg(unix)]
+    if let Ok(shell) = std::env::var("SHELL") {
+        if let Some(text) = run_bounded_command(
+            login_shell_command(&shell, LEGACY_LOGIN_SHELL_MODEL_COMMAND, Some(cwd)),
+            PROBE_TIMEOUT,
+        )
+        .await
+        {
+            let models = parse_opencode_models_output(&String::from_utf8_lossy(&text));
+            if !models.is_empty() {
+                return Ok((
+                    OpencodeCatalog {
+                        models,
+                        ..Default::default()
+                    },
+                    OpencodeProbe::LoginShell,
+                ));
+            }
         }
     }
 
@@ -1240,15 +1688,28 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
 }
 
 #[tauri::command]
-pub async fn get_model_catalogs() -> ModelCatalogs {
+pub async fn get_model_catalogs(state: State<'_, AppState>) -> Result<ModelCatalogs, String> {
+    Ok(load_model_catalogs(&state).await)
+}
+
+pub(crate) async fn load_model_catalogs(state: &AppState) -> ModelCatalogs {
     let (opencode, pi, omp) = tokio::join!(
-        discover_opencode_models(),
+        discover_opencode_models_with(opencode_probe_dir(), |cwd| async move {
+            state
+                .opencode_enrichment
+                .discover(
+                    cwd.clone(),
+                    discover_opencode_models_in(&cwd),
+                    OPENCODE_ENRICHMENT_BUDGET,
+                )
+                .await
+        }),
         discover_pi_models(),
         get_available_omp_models()
     );
-    let (catalog, error) = match opencode {
-        Ok(catalog) => (catalog, None),
-        Err(error) => (OpencodeCatalog::default(), Some(error)),
+    let (catalog, request, error) = match opencode {
+        Ok((catalog, request)) => (catalog, request, None),
+        Err(error) => (OpencodeCatalog::default(), None, Some(error)),
     };
     ModelCatalogs {
         opencode: catalog.models,
@@ -1256,7 +1717,23 @@ pub async fn get_model_catalogs() -> ModelCatalogs {
         omp,
         opencode_error: error,
         opencode_variants: catalog.variants,
+        opencode_enrichment: request,
     }
+}
+
+#[tauri::command]
+pub async fn get_opencode_enrichment(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<Option<OpencodeCatalog>, String> {
+    Ok(load_opencode_enrichment(&state, &request_id).await)
+}
+
+pub(crate) async fn load_opencode_enrichment(
+    state: &AppState,
+    request_id: &str,
+) -> Option<OpencodeCatalog> {
+    state.opencode_enrichment.take(request_id).await
 }
 
 fn strip_ansi_pi_output(text: &str) -> String {
@@ -1879,8 +2356,12 @@ mod tests {
         );
         let bin = super::opencode_cli_candidates().remove(0);
         assert!(std::path::Path::new(&bin).exists(), "isolated CLI missing");
-        let models = super::discover_opencode_models().await;
-        let catalogs = super::get_model_catalogs().await;
+        let models =
+            super::discover_opencode_models_with(super::opencode_probe_dir(), |cwd| async move {
+                super::discover_opencode_models_in(&cwd).await
+            })
+            .await;
+        let catalogs = super::load_model_catalogs(&crate::AppState::new()).await;
         eprintln!("first discovery: {models:?}; catalogs: {catalogs:?}");
         assert_eq!(
             catalogs.opencode.is_empty(),
@@ -2253,6 +2734,7 @@ mod tests {
             omp: vec!["opencode-zen/gpt-5".to_string(), "shared/model".to_string()],
             opencode_error: None,
             opencode_variants: Default::default(),
+            opencode_enrichment: None,
         })
         .expect("catalogs serialize");
 
@@ -2270,6 +2752,7 @@ mod tests {
             omp: vec![],
             opencode_error: Some("Couldn't load models from OpenCode (timed out after 45s)".into()),
             opencode_variants: Default::default(),
+            opencode_enrichment: None,
         };
         let value = serde_json::to_value(&unavailable).expect("failure serializes");
         assert_eq!(
@@ -2308,6 +2791,871 @@ mod tests {
         .unwrap();
         assert_eq!(catalog.models, vec!["mock/model"]);
         assert_eq!(catalog.variants["mock/model"], vec!["operator-defined"]);
+    }
+
+    #[cfg(unix)]
+    async fn discover_with_catalog_stub(
+        version: &str,
+        api_reply: &str,
+        verbose_reply: &str,
+        budget: std::time::Duration,
+    ) -> (super::OpencodeCatalog, String) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("catalog working dir");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case "$1:$2" in
+  --version:) [ -f legacy-done ] && [ ! -d legacy-lock ] || exit 3; printf '%s\n' '{version}' ;;
+  api:model.list)
+    printf '%s\n' api >> calls
+    [ "$#" -eq 4 ] && [ "$3" = '--param' ] && [ "$4" = "directory=$(pwd -P)" ] || exit 2
+    {api_reply}
+    ;;
+  models:--verbose)
+    mkdir legacy-lock || exit 3
+    trap 'rmdir legacy-lock; touch legacy-done' EXIT
+    printf '%s\n' verbose >> calls
+    {verbose_reply}
+    ;;
+  models:)
+    mkdir legacy-lock || exit 3
+    trap 'rmdir legacy-lock; touch legacy-done' EXIT
+    printf '%s\n' plain >> calls
+    printf '%s\n' anthropic/claude-opus-5-5 custom/legacy-only
+    ;;
+  *) exit 2 ;;
+esac
+"#
+        );
+        let bin = crate::test_bin::write_test_executable("opencode", &script, "");
+        let store = super::OpencodeEnrichment::default();
+        let (catalog, id) = store
+            .discover(
+                cwd.clone(),
+                async {
+                    let catalog =
+                        super::probe_legacy_opencode_catalog(bin.to_str().unwrap(), &cwd).await?;
+                    Ok((
+                        catalog,
+                        super::OpencodeProbe::Direct(bin.to_str().unwrap().into()),
+                    ))
+                },
+                budget,
+            )
+            .await
+            .unwrap();
+        let catalog = store.take(&id.unwrap()).await.unwrap_or(catalog);
+        let calls = std::fs::read_to_string(cwd.join("calls")).unwrap();
+        (catalog, calls)
+    }
+
+    #[cfg(unix)]
+    const OPENCODE_2_VERBOSE_ERROR: &str =
+        "printf '%s\\n' 'Unrecognized flag: --verbose in command opencode models' >&2; exit 1";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_v2_reads_recorded_model_list_variants() {
+        let reply =
+            include_str!("../../../cli/src/commands/fixtures/opencode-2.0.12-model-list.json");
+        let (catalog, calls) = discover_with_catalog_stub(
+            "opencode v2.0.12",
+            &format!("cat <<'JSON'\n{reply}\nJSON"),
+            OPENCODE_2_VERBOSE_ERROR,
+            super::OPENCODE_ENRICHMENT_BUDGET,
+        )
+        .await;
+        let model = "anthropic/claude-opus-5-5";
+        assert_eq!(catalog.models, [model, "custom/legacy-only"]);
+        assert_eq!(
+            catalog.variants.get(model).map(Vec::as_slice),
+            Some(
+                ["high", "low", "max", "medium", "xhigh"]
+                    .map(String::from)
+                    .as_slice()
+            )
+        );
+        assert!(calls.lines().any(|call| call == "api"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_v1_keeps_the_verbose_probe() {
+        let (catalog, calls) = discover_with_catalog_stub(
+            "1.14.41",
+            "exit 1",
+            r#"printf '%s\n' 'anthropic/claude-opus-5-5' '{"variants":{"high":{},"low":{}}}'"#,
+            super::OPENCODE_ENRICHMENT_BUDGET,
+        )
+        .await;
+        assert_eq!(catalog.models, vec!["anthropic/claude-opus-5-5"]);
+        assert_eq!(
+            catalog.variants["anthropic/claude-opus-5-5"],
+            ["high", "low"]
+        );
+        assert_eq!(calls, "verbose\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_v2_falls_back_to_plain_models() {
+        for (version, reply) in [
+            ("opencode v2.2.5", "exit 1"),
+            (
+                "opencode v0.0.0-beta-19234",
+                "printf '%s\\n' '{\"data\":[]}'",
+            ),
+            ("opencode v0.0.0-dev-19234", "printf '%s\\n' 'not JSON'"),
+        ] {
+            let (catalog, calls) = discover_with_catalog_stub(
+                version,
+                reply,
+                OPENCODE_2_VERBOSE_ERROR,
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await;
+            assert_eq!(
+                catalog.models,
+                ["anthropic/claude-opus-5-5", "custom/legacy-only"]
+            );
+            assert!(catalog.variants.is_empty());
+            assert!(calls.lines().any(|call| call == "api"));
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|call| *call != "api")
+                    .collect::<Vec<_>>(),
+                ["verbose", "plain"]
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_catalog_second_response_keeps_only_legacy_ids() {
+        let legacy = super::parse_opencode_catalog("p/a\np/b\n");
+        let api = super::parse_opencode_v2_catalog(
+            r#"[{"providerID":"p","id":"a","variants":[{"id":"high"}]},{"providerID":"p","id":"c","variants":[{"id":"low"}]}]"#,
+        )
+        .unwrap();
+        let catalog = super::merge_opencode_catalog(legacy, &api);
+        assert_eq!(catalog.models, ["p/a", "p/b"]);
+        assert_eq!(catalog.variants["p/a"], ["high"]);
+        assert_eq!(catalog.variants.len(), 1);
+    }
+
+    #[test]
+    fn opencode_catalog_empty_api_variants_preserve_legacy_variants() {
+        let legacy = super::parse_opencode_catalog("p/legacy\n{\"variants\":{\"low\":{}}}\n");
+        let api =
+            super::parse_opencode_v2_catalog(r#"[{"providerID":"p","id":"legacy","variants":[]}]"#)
+                .unwrap();
+        let catalog = super::merge_opencode_catalog(legacy, &api);
+        assert_eq!(catalog.models, ["p/legacy"]);
+        assert_eq!(catalog.variants["p/legacy"], ["low"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_lookup_waits_for_same_binary_legacy_listing() {
+        let store = super::OpencodeEnrichment::default();
+        let bin = "opencode-test";
+        let (legacy_started, listing) = tokio::sync::oneshot::channel();
+        let (release_legacy, held_legacy) = tokio::sync::oneshot::channel();
+        let (api_started, mut lookup) = tokio::sync::oneshot::channel();
+
+        let discover = store.discover_with(
+            PathBuf::new(),
+            async {
+                legacy_started.send(()).unwrap();
+                held_legacy.await.unwrap();
+                Ok((
+                    super::parse_opencode_catalog("p/a\n"),
+                    super::OpencodeProbe::Direct(bin.into()),
+                ))
+            },
+            super::OPENCODE_ENRICHMENT_BUDGET,
+            |bin, _, _, _| async move {
+                api_started.send(bin).unwrap();
+                None
+            },
+        );
+        let (result, ()) = tokio::join!(discover, async {
+            listing.await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), &mut lookup)
+                    .await
+                    .is_err(),
+                "API started before the legacy listing returned"
+            );
+            release_legacy.send(()).unwrap();
+        });
+        let (_, id) = result.unwrap();
+        assert!(id.is_some());
+        assert_eq!(lookup.await.unwrap(), bin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_failed_legacy_candidate_does_not_wait_for_api() {
+        let store = super::OpencodeEnrichment::default();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            store.discover(
+                PathBuf::new(),
+                std::future::ready(Err("legacy failed".into())),
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            ),
+        )
+        .await
+        .expect("the next legacy candidate must not wait for this API");
+        assert_eq!(result.unwrap_err(), "legacy failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_login_shell_keeps_function_and_alias() {
+        let cwd = tempfile::tempdir().unwrap();
+        for definition in [
+            "opencode() { [ \"$1\" = models ] && printf '%s\\n' p/a p/b; }",
+            "alias opencode='printf \"%s\\n\" p/a p/b'",
+        ] {
+            let shell = crate::test_bin::write_test_executable(
+                "login-shell",
+                &format!("#!/bin/sh\n{definition}\neval \"$3\"\n"),
+                "",
+            );
+            let reply = super::run_bounded_command(
+                super::login_shell_command(
+                    shell.to_str().unwrap(),
+                    super::LEGACY_LOGIN_SHELL_MODEL_COMMAND,
+                    Some(cwd.path()),
+                ),
+                super::PROBE_TIMEOUT,
+            )
+            .await;
+            assert!(reply.is_some(), "{definition}");
+            assert_eq!(
+                super::parse_opencode_models_output(&String::from_utf8(reply.unwrap()).unwrap()),
+                ["p/a", "p/b"],
+                "{definition}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_catalog_rescan_preserves_legacy_ids_after_tree_cleanup() {
+        use std::{io::Write, os::unix::ffi::OsStrExt};
+        let cwd = tempfile::tempdir().unwrap();
+        let fifo = cwd.path().join("release");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        struct Release(std::fs::File);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = self.0.write_all(b"stop\n");
+            }
+        }
+        let _release = Release(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .unwrap(),
+        );
+        let shim = crate::test_bin::write_test_executable(
+            "opencode",
+            r#"#!/bin/sh
+case "$1" in
+  --version) printf '2.0.12\n' ;;
+  api) "$0" worker & wait ;;
+  worker) echo "$$" > worker-active; read -r stop < release; rm worker-active ;;
+  models)
+    printf 'p/a\n'
+    if [ ! -s worker-active ] || ! ps -o state= -p "$(cat worker-active)" | grep -q '^[^Z]'; then
+      printf 'p/b\n'
+    fi ;;
+esac
+"#,
+            "",
+        );
+        let bin = shim.to_str().unwrap();
+        let store = super::OpencodeEnrichment::default();
+        let legacy = || async {
+            Ok((
+                super::probe_legacy_opencode_catalog(bin, cwd.path()).await?,
+                super::OpencodeProbe::Direct(bin.into()),
+            ))
+        };
+        let (master_before, _) = legacy().await.unwrap();
+        let (first, first_id) = store
+            .discover(
+                cwd.path().to_owned(),
+                legacy(),
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.models, master_before.models);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(cwd.path().join("worker-active")) {
+                    if text.trim().parse::<libc::pid_t>().is_ok() {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let second = store
+            .discover(
+                cwd.path().to_owned(),
+                async {
+                    let (catalog, _) = legacy().await?;
+                    Ok((
+                        catalog,
+                        super::OpencodeProbe::Direct(
+                            cwd.path().join("missing").to_string_lossy().into(),
+                        ),
+                    ))
+                },
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await;
+        assert!(store.take(&first_id.unwrap()).await.is_none());
+        assert_eq!(
+            second.unwrap().0.models,
+            ["p/a", "p/b"],
+            "a descendant survived into the legacy scan"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_catalog_login_shell_preserves_alias_ids_without_enrichment() {
+        let cwd = tempfile::tempdir().unwrap();
+        let exe = crate::test_bin::write_test_executable(
+            "opencode",
+            r#"#!/bin/sh
+case "$1" in
+  --version) printf '2.0.12\n' ;;
+  api) printf '%s\n' '[{"providerID":"p","id":"a","variants":[{"id":"path-only-level"}]}]' ;;
+esac
+"#,
+            "",
+        );
+        std::os::unix::fs::symlink(exe, cwd.path().join("opencode")).unwrap();
+        let alias = crate::test_bin::write_test_executable(
+            "alias-opencode",
+            "#!/bin/sh\n[ \"$1\" = models ] || exit 2\nprintf '%s\\n' p/a p/alias-only\n",
+            "",
+        );
+        std::os::unix::fs::symlink(alias, cwd.path().join("alias-opencode")).unwrap();
+        let shell = crate::test_bin::write_test_executable(
+            "login-shell",
+            r#"#!/bin/sh
+PATH=.; export PATH
+alias opencode=./alias-opencode
+eval "$3"
+"#,
+            "",
+        );
+        let store = super::OpencodeEnrichment::default();
+        let (first, id) = store
+            .discover(
+                cwd.path().to_owned(),
+                async {
+                    let text = super::run_bounded_command(
+                        super::login_shell_command(
+                            shell.to_str().unwrap(),
+                            super::LEGACY_LOGIN_SHELL_MODEL_COMMAND,
+                            Some(cwd.path()),
+                        ),
+                        super::PROBE_TIMEOUT,
+                    )
+                    .await
+                    .unwrap();
+                    Ok((
+                        super::parse_opencode_catalog(&String::from_utf8_lossy(&text)),
+                        super::OpencodeProbe::LoginShell,
+                    ))
+                },
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.models, ["p/a", "p/alias-only"]);
+        assert!(first.variants.is_empty());
+        assert!(
+            id.is_none(),
+            "the alias catalog must not get a PATH enrichment request"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_legacy_response_does_not_wait_for_enrichment() {
+        let store = super::OpencodeEnrichment::default();
+        let started = super::Instant::now();
+        let (result, id) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.discover_with(
+                PathBuf::new(),
+                async {
+                    Ok((
+                        super::parse_opencode_catalog("p/a\np/b\n"),
+                        super::OpencodeProbe::Direct("/nonexistent/opencode-test".into()),
+                    ))
+                },
+                super::OPENCODE_ENRICHMENT_BUDGET,
+                |_, _, _, cancelled| async {
+                    let _ = cancelled.await;
+                    None
+                },
+            ),
+        )
+        .await
+        .expect("legacy list must not wait for the stalled API")
+        .unwrap();
+        assert_eq!(result.models, ["p/a", "p/b"]);
+        assert!(id.is_some());
+        assert_eq!(super::Instant::now(), started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_drops_unclaimed_enrichment() {
+        let store = super::OpencodeEnrichment::default();
+        let ttl = std::time::Duration::from_secs(1);
+        let (id, mut sender) = store.reserve(ttl);
+        tokio::time::timeout(ttl * 2, sender.closed())
+            .await
+            .unwrap();
+        assert!(store.take(&id.to_string()).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_next_scan_waits_for_cleanup_or_its_bound() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for stalled in [false, true] {
+            let store = super::OpencodeEnrichment::default();
+            let warning = std::sync::Arc::new(AtomicBool::new(false));
+            let reported = warning.clone();
+            let cleaned = std::sync::Arc::new(AtomicBool::new(false));
+            let finished = cleaned.clone();
+            let start = super::Instant::now();
+            store
+                .discover_with(
+                    PathBuf::new(),
+                    async {
+                        Ok((
+                            super::parse_opencode_catalog("p/a\np/b\n"),
+                            super::OpencodeProbe::Direct("unused".into()),
+                        ))
+                    },
+                    super::OPENCODE_ENRICHMENT_BUDGET,
+                    move |_, _, _, cancelled| async move {
+                        let _ = cancelled.await;
+                        super::finish_enrichment_cleanup(
+                            async {
+                                if stalled {
+                                    std::future::pending::<()>().await;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                finished.store(true, Ordering::SeqCst);
+                                Ok(())
+                            },
+                            |message| {
+                                assert_eq!(message, super::ENRICHMENT_CLEANUP_WARNING);
+                                reported.store(true, Ordering::SeqCst);
+                            },
+                        )
+                        .await;
+                        None
+                    },
+                )
+                .await
+                .unwrap();
+            let (catalog, _) = store
+                .discover(
+                    PathBuf::new(),
+                    async {
+                        assert_eq!(warning.load(Ordering::SeqCst), stalled);
+                        assert_eq!(cleaned.load(Ordering::SeqCst), !stalled);
+                        let delay = if stalled {
+                            super::ENRICHMENT_CLEANUP_LIMIT
+                        } else {
+                            std::time::Duration::from_secs(1)
+                        };
+                        assert!(super::Instant::now() >= start + delay);
+                        Ok((
+                            super::parse_opencode_catalog("p/a\np/b\n"),
+                            super::OpencodeProbe::Direct("/nonexistent/opencode-test".into()),
+                        ))
+                    },
+                    super::OPENCODE_ENRICHMENT_BUDGET,
+                )
+                .await
+                .unwrap();
+            assert_eq!(catalog.models, ["p/a", "p/b"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_version_and_api_share_one_deadline() {
+        use std::{io::Write, os::unix::ffi::OsStrExt, time::Duration};
+
+        async fn wait_for_fixture(mut ready: impl FnMut() -> bool, failure: &str) {
+            let watchdog = std::time::Instant::now() + Duration::from_secs(4);
+            while !ready() {
+                assert!(std::time::Instant::now() < watchdog, "{failure}");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let fifo = cwd.path().join("release");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live, NUL-terminated path in the test's own folder.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut release = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap();
+        let bin = crate::test_bin::write_test_executable(
+            "opencode",
+            r#"#!/bin/sh
+case "$1" in
+  --version) : > version-started; read -r go < release; printf '2.0.12\n' ;;
+  api) : > api-started; read -r go < release; printf '%s\n' '[{"providerID":"p","id":"a"}]' ;;
+esac
+"#,
+            "",
+        );
+        let start = super::Instant::now();
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let dir = cwd.path().to_owned();
+        let probe = tokio::spawn(async move {
+            super::probe_opencode_v2_catalog(
+                bin.to_str().unwrap(),
+                &dir,
+                start + super::OPENCODE_ENRICHMENT_BUDGET,
+                cancelled,
+            )
+            .await
+        });
+        wait_for_fixture(
+            || cwd.path().join("version-started").exists(),
+            "version did not start",
+        )
+        .await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        release.write_all(b"go\n").unwrap();
+        wait_for_fixture(
+            || cwd.path().join("api-started").exists(),
+            "API did not start",
+        )
+        .await;
+        assert!(!probe.is_finished(), "API must run before the deadline");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        wait_for_fixture(
+            || probe.is_finished(),
+            "API was still pending after the shared deadline",
+        )
+        .await;
+        assert!(probe.await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_direct_enrichment_preserves_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project & (team)'s $notes");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let bin = crate::test_bin::write_test_executable(
+            "opencode",
+            r#"#!/bin/sh
+if [ "$1" = '--version' ]; then printf 'opencode v2.0.12\n'; exit; fi
+[ "$#" -eq 4 ] && [ "$1" = 'api' ] && [ "$2" = 'model.list' ] && [ "$3" = '--param' ] || exit 2
+printf '%s' "$4" > received-argument
+printf '%s\n' '[{"providerID":"p","id":"m"}]'
+"#,
+            "",
+        );
+        let catalog = probe_uninterrupted(bin.to_str().unwrap(), &cwd)
+            .await
+            .unwrap();
+        assert_eq!(catalog.models, ["p/m"]);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("received-argument")).unwrap(),
+            format!("directory={}", cwd.display())
+        );
+    }
+
+    async fn probe_uninterrupted(bin: &str, cwd: &Path) -> Option<super::OpencodeCatalog> {
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        super::probe_opencode_v2_catalog(
+            bin,
+            cwd,
+            super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
+            cancelled,
+        )
+        .await
+    }
+
+    #[test]
+    fn opencode_catalog_windows_cmd_shim_uses_one_directory_argument() {
+        let shim = r"C:\Tools (dev)\opencode.cmd";
+        let cwd = Path::new(r"C:\Projects\team & (dev)'s notes");
+        let command = super::opencode_v2_catalog_command(shim, cwd).unwrap();
+        assert_eq!(command.as_std().get_program(), shim);
+        assert_eq!(command.as_std().get_current_dir(), Some(cwd));
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "api",
+                "model.list",
+                "--param",
+                r"directory=C:\Projects\team & (dev)'s notes"
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn opencode_catalog_windows_cancel_ends_worker_after_launcher_exits() {
+        use std::{
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            time::Duration,
+        };
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+
+        fn process(pid: u32) -> OwnedHandle {
+            // SAFETY: OpenProcess returns an owned handle on success.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null(), "could not open fixture process {pid}");
+            // SAFETY: The handle is non-null and ownership passes to OwnedHandle.
+            unsafe { OwnedHandle::from_raw_handle(handle) }
+        }
+
+        fn wait(handle: &OwnedHandle, millis: u32) -> u32 {
+            // SAFETY: handle is valid for the duration of the wait.
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let shim = root.path().join("opencode.cmd");
+        std::fs::write(
+            &shim,
+            "@echo off\r\nstart \"\" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File worker.ps1\r\n:wait\r\nif not exist release-launcher goto wait\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("worker.ps1"),
+            r#"$ErrorActionPreference = 'Stop'
+$launcher = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+[IO.File]::WriteAllText((Join-Path $PWD 'processes.tmp'), "$launcher $PID")
+[IO.File]::Move((Join-Path $PWD 'processes.tmp'), (Join-Path $PWD 'processes'))
+Start-Sleep -Seconds 25
+"#,
+        )
+        .unwrap();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let command = super::opencode_probe_command(shim.to_str().unwrap(), &["api"], root.path());
+        let probe = tokio::spawn(async move {
+            super::run_enrichment_command(
+                command,
+                super::OPENCODE_API_STDOUT_LIMIT,
+                super::Instant::now() + Duration::from_secs(15),
+                &mut cancelled,
+            )
+            .await
+        });
+        let ids = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Ok(ids) = std::fs::read_to_string(root.path().join("processes")) {
+                    break ids;
+                }
+                assert!(
+                    !probe.is_finished(),
+                    "launcher exited before worker startup"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker did not start");
+        let (launcher, worker) = ids.split_once(' ').unwrap();
+        let launcher = process(launcher.parse().unwrap());
+        let worker = process(worker.parse().unwrap());
+        std::fs::write(root.path().join("release-launcher"), "").unwrap();
+        assert_eq!(
+            wait(&launcher, 1000),
+            WAIT_OBJECT_0,
+            "launcher is still alive"
+        );
+        assert_eq!(
+            wait(&worker, 0),
+            WAIT_TIMEOUT,
+            "worker must outlive the launcher"
+        );
+        cancel
+            .send(())
+            .expect("probe must still be reading the pipe");
+        assert!(tokio::time::timeout(Duration::from_secs(3), probe)
+            .await
+            .expect("cleanup did not finish")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            wait(&worker, 2000),
+            WAIT_OBJECT_0,
+            "worker did not exit within 2 s after cancellation"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn opencode_catalog_windows_cmd_shim_preserves_directory_or_legacy_models() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project & (team)'s notes");
+        std::fs::create_dir(&cwd).unwrap();
+        let shim = root.path().join("opencode.cmd");
+        std::fs::write(
+            &shim,
+            r#"@echo off
+if "%~1"=="--version" (echo opencode v2.0.12 & exit /b 0)
+if "%~1"=="models" (echo p/m & echo p/legacy & exit /b 0)
+if not "%~1"=="api" exit /b 2
+if not "%~2"=="model.list" exit /b 2
+if not "%~3"=="--param" exit /b 2
+if not "%~5"=="" exit /b 2
+set "MC_RECEIVED=%~4"
+set MC_RECEIVED>received-argument
+echo [{"providerID":"p","id":"m","variants":[{"id":"high"}]}]
+"#
+            .replace('\n', "\r\n"),
+        )
+        .unwrap();
+        let shim = shim.to_str().unwrap();
+        let catalog = super::probe_legacy_opencode_catalog(shim, &cwd)
+            .await
+            .unwrap();
+        assert_eq!(catalog.models, ["p/legacy", "p/m"]);
+        let mut api = super::opencode_v2_catalog_command(shim, &cwd).unwrap();
+        let received = cwd.join("received-argument");
+        match api.output().await {
+            Ok(output) => {
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(
+                    std::fs::read_to_string(received).unwrap().trim_end(),
+                    format!("MC_RECEIVED=directory={}", cwd.display())
+                );
+                let api = probe_uninterrupted(shim, &cwd).await.unwrap();
+                let merged = super::merge_opencode_catalog(catalog, &api);
+                assert_eq!(merged.variants["p/m"], ["high"]);
+            }
+            Err(error) => {
+                assert!(is_windows_cmd_argument_refusal(&error), "{error:?}");
+                assert!(!received.exists());
+                assert!(probe_uninterrupted(shim, &cwd).await.is_none());
+                assert!(catalog.variants.is_empty());
+            }
+        }
+    }
+
+    fn is_windows_cmd_argument_refusal(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::InvalidInput
+            && error.to_string() == "batch file arguments are invalid"
+    }
+
+    #[test]
+    fn opencode_catalog_windows_refusal_requires_exact_spawn_error() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_windows_cmd_argument_refusal(&Error::new(
+            ErrorKind::InvalidInput,
+            "batch file arguments are invalid",
+        )));
+        assert!(!is_windows_cmd_argument_refusal(&Error::new(
+            ErrorKind::InvalidInput,
+            "invalid current directory",
+        )));
+        assert!(!is_windows_cmd_argument_refusal(&Error::new(
+            ErrorKind::NotFound,
+            "shim not found"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_api_rejects_output_above_limit() {
+        let reply = r#"[{"providerID":"p","id":"m"}]"#;
+        for (limit, succeeds) in [(reply.len(), true), (reply.len() - 1, false)] {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args(["-c", "printf '%s' \"$1\"", "sh", reply])
+                .kill_on_drop(true);
+            let (_cancel, mut cancelled) = tokio::sync::oneshot::channel();
+            assert_eq!(
+                super::read_opencode_v2_catalog(
+                    command,
+                    limit,
+                    super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
+                    &mut cancelled
+                )
+                .await
+                .is_some(),
+                succeeds
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_catalog_v2_classifies_host_versions() {
+        for (version, expected) in [
+            ("0.0.0-beta-19234", true),
+            ("0.0.0-dev-19234", true),
+            ("opencode v2.0.12", true),
+            ("1.14.41", false),
+            ("unknown", false),
+        ] {
+            assert_eq!(super::is_opencode_v2(version), expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn opencode_catalog_v2_sorts_deduplicates_and_validates_rows() {
+        let rows = serde_json::json!([
+            {"providerID": "zeta", "id": "model", "variants": []},
+            {"providerID": "alpha", "id": "nested/model", "variants": [
+                {"id": "low"}, {"id": "high"}, {"id": "low"}
+            ]},
+            {"providerID": "zeta", "id": "model", "variants": []},
+            {"providerID": "bad/provider", "id": "model"},
+            {"id": "missing-provider"},
+            {"providerID": "missing-id"},
+            {"providerID": "beta", "id": "no-variants"}
+        ]);
+        for (shape, payload) in [
+            ("wrapped", serde_json::json!({"data": &rows})),
+            ("bare", rows),
+        ] {
+            let catalog = super::parse_opencode_v2_catalog(&payload.to_string()).expect(shape);
+            assert_eq!(
+                catalog.models,
+                ["alpha/nested/model", "beta/no-variants", "zeta/model"],
+                "{shape}"
+            );
+            assert_eq!(catalog.variants.len(), 2, "{shape}");
+            assert_eq!(catalog.variants["alpha/nested/model"], ["high", "low"]);
+            assert!(catalog.variants["zeta/model"].is_empty(), "{shape}");
+        }
     }
 
     #[test]

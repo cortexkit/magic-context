@@ -566,6 +566,12 @@ export interface ModelCatalogs {
   pi: string[];
   omp: string[];
   opencodeError?: string | null;
+  opencodeEnrichment?: string;
+}
+
+export interface OpencodeEnrichment {
+  models: string[];
+  variants: Record<string, string[]>;
 }
 
 export interface ProjectConfigEntry {

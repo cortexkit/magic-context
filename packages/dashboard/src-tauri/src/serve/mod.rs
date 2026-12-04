@@ -242,7 +242,9 @@ async fn invoke_handler(
         None
     };
 
-    let outcome = if dispatch::uses_subprocess_or_network_probe(&payload.cmd) {
+    let outcome = if dispatch::uses_subprocess_or_network_probe(&payload.cmd)
+        || payload.cmd == "get_opencode_enrichment"
+    {
         dispatch::dispatch(&state.app_state, &payload.cmd, payload.args).await
     } else {
         // Every other command is synchronous SQLite or file work (with a 5 s
@@ -1189,6 +1191,18 @@ mod tests {
                 invoke(&server, json!({ "cmd": cmd, "args": { "program": "sh" } })).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn route_returns_no_enrichment_for_unknown_request() {
+        let server = spawn_test_server().await;
+        let response = invoke(
+            &server,
+            json!({ "cmd": "get_opencode_enrichment", "args": { "requestId": "999" } }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.json::<Value>().await.unwrap().is_null());
     }
 
     #[tokio::test]
