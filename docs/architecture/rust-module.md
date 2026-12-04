@@ -48,7 +48,7 @@ A module that refuses its store because the store is ahead of it (see [Rollback]
 
 The module keeps its own store, `store.db`, in the same data directory as `context.db` (`~/.local/share/cortexkit/magic-context/`). `crates/mc-store` owns its schema through its own migration chain, independent of the `context.db` versions, and every durable transition is a compare-and-set on a row version. Notable tables are `mc_pass_trace` (a durable audit of receive, complete and reject events per pass) and `mc_reduce_command_ledger` (command-id idempotency for `ctx_reduce` drops). `context.db` and `store.db` form one consistency unit: restore both from the same backup or neither.
 
-Memories and notes live in the shared `context.db`. Older Rust-mode installations kept them in `store.db` under per-project authority state. `magic-context doctor single-store migrate` moves that data and clears the old state. There is no separate command to drain one project's authority.
+Memories and notes live in the shared `context.db`. Older Rust-mode installations kept them in the module's `store.db` and recorded, for each project, which of the two engines was allowed to write them. `magic-context doctor single-store migrate` moves that data into `context.db` and clears that record. No command moves a single project's data on its own.
 
 ### Rollback
 
