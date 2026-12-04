@@ -1,0 +1,100 @@
+{
+  "packages/e2e-tests/src/opencode-runner/spawn.test.ts": {
+    "elapsed-bound": 1,
+    "timed-negative": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/src/opencode2-runner/plugin-activation.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/dreamer-host-timeout.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/idle-ttl-pending-drops.test.ts": {
+    "sleep-before-assert": 1,
+    "reason": "Real-host setup spaces two prompt requests; the first assertion reads the clock from a response that has already been served."
+  },
+  "packages/e2e-tests/tests/idle-ttl-restart.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/issue-570-home-project.test.ts": {
+    "timed-negative": 2,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/opencode2/storage-busy.test.ts": {
+    "elapsed-bound": 1,
+    "sleep-before-assert": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/pi-native-waits.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/rust-cold-start-drop-seed.test.ts": {
+    "sleep-before-assert": 2,
+    "reason": "Real-host pacing after completed prompts; assertions inspect the provider requests those prompts already produced."
+  },
+  "packages/e2e-tests/tests/rust-ctx-reduce-roundtrip.test.ts": {
+    "sleep-before-assert": 2,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/rust-fold-under-pressure.test.ts": {
+    "sleep-before-assert": 1,
+    "reason": "Real-host pacing after completed prompts; assertions compare provider requests already served."
+  },
+  "packages/e2e-tests/tests/rust-historian-producer.test.ts": {
+    "elapsed-bound": 1,
+    "sleep-before-assert": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/rust-oversize-reply.test.ts": {
+    "elapsed-bound": 1,
+    "timed-negative": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/rust-park-self-heal.test.ts": {
+    "sleep-before-assert": 1,
+    "timed-negative": 2,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/e2e-tests/tests/rust-real-or-absent-drops.test.ts": {
+    "sleep-before-assert": 2,
+    "reason": "Real-host pacing after completed prompts; the tested drop states and replay wire are produced by the served turns."
+  },
+  "packages/pi-plugin/src/pi-historian-crash.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/plugin/src/features/magic-context/git-commits/sweep-coordinator.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/plugin/src/features/magic-context/memory/embedding-openai-rate-limit.test.ts": {
+    "elapsed-bound": 2,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/plugin/src/hooks/magic-context/module-state-sync-reconnect.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/plugin/src/hooks/magic-context/module-state-sync.test.ts": {
+    "elapsed-bound": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/plugin/src/hooks/magic-context/module-transport.test.ts": {
+    "timed-negative": 1,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/plugin/src/hooks/magic-context/rust-mode-transform.test.ts": {
+    "elapsed-bound": 4,
+    "reason": "leftover: decided by real time, to be rewritten"
+  },
+  "packages/plugin/src/hooks/magic-context/rust-refusal-recovery.test.ts": {
+    "sleep-before-assert": 1,
+    "timed-negative": 4,
+    "reason": "leftover: decided by real time, to be rewritten"
+  }
+}
