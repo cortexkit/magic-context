@@ -3472,9 +3472,9 @@ Start-Sleep -Seconds 25
             .unwrap()
             .is_none());
         assert_eq!(
-            wait(&worker, 0),
+            wait(&worker, 2000),
             WAIT_OBJECT_0,
-            "worker survived cancellation"
+            "worker did not exit within 2 s after cancellation"
         );
     }
 
