@@ -664,7 +664,7 @@ async fn a_child_or_run_the_runner_no_longer_knows_is_given_up_unread() {
 }
 
 /// Messages that changed since the send, in their words or only in their
-/// ids, are another chunk: given up before the prompt is compared.
+/// ids, give the record up before the prompt is compared.
 #[tokio::test(start_paused = true)]
 async fn a_chunk_whose_messages_changed_is_given_up() {
     for change in ["words", "ids"] {
