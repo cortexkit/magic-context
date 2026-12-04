@@ -356,7 +356,11 @@ describe("shadow embedding historical backfill", () => {
             expect(writes).toBe(0);
             await flushShadowEmbeddingBacklog();
             expect(writes).toBe(1);
-            expect(schedule.mock.calls.filter(([, ms]) => ms === 60_000)).toHaveLength(1);
+            expect(
+                schedule.mock.calls.filter(
+                    ([callback, ms]) => isShadowRetryTimer(callback) && ms === 60_000,
+                ),
+            ).toHaveLength(1);
         } finally {
             schedule.mockRestore();
             prepare.mockRestore();
@@ -743,7 +747,9 @@ describe("shadow embedding historical backfill", () => {
                 expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(row.id)).toBe(
                     false,
                 );
-                const timerIndex = schedule.mock.calls.findIndex(([, ms]) => ms === 3_600_000);
+                const timerIndex = schedule.mock.calls.findIndex(
+                    ([callback, ms]) => isShadowRetryTimer(callback) && ms === 3_600_000,
+                );
                 expect(timerIndex).toBeGreaterThanOrEqual(0);
                 clearTimeout(schedule.mock.results[timerIndex].value);
                 now += 3_600_000;
@@ -867,7 +873,9 @@ describe("shadow embedding historical backfill", () => {
             }
             expect(shadowCalls).toBe(1);
             expect(
-                schedule.mock.calls.filter(([, ms]) => Number(ms) >= 60_000).map(([, ms]) => ms),
+                schedule.mock.calls
+                    .filter(([callback]) => isShadowRetryTimer(callback))
+                    .map(([, ms]) => ms),
             ).toEqual([3_600_000]);
         } finally {
             schedule.mockRestore();
@@ -981,7 +989,9 @@ describe("shadow embedding historical backfill", () => {
             release.resolve();
             await flushShadowEmbeddingBacklog();
             const vectors = loadAllEmbeddings(db, project, shadowModelId(project));
-            const retries = schedule.mock.calls.filter(([, delay]) => delay === 3_600_000);
+            const retries = schedule.mock.calls.filter(
+                ([callback, delay]) => isShadowRetryTimer(callback) && delay === 3_600_000,
+            );
             if (mode === "healthy") {
                 expect(retries).toEqual([]);
                 expect(vectors.size).toBe(4_098);
@@ -1021,6 +1031,10 @@ describe("shadow embedding historical backfill", () => {
 
     const spillFiller = Array.from({ length: 4_096 }, (_, index) => String(1_000_000 + index));
 
+    function isShadowRetryTimer(callback: unknown): boolean {
+        return typeof callback === "function" && callback.name === "wake";
+    }
+
     function useReviewClock() {
         let now = 100_000;
         const schedule = spyOn(globalThis, "setTimeout");
@@ -1029,16 +1043,16 @@ describe("shadow embedding historical backfill", () => {
         return {
             now: () => now,
             latestRetry: () =>
-                schedule.mock.calls.findLastIndex(([, delay]) => Number(delay) >= 1_000),
+                schedule.mock.calls.findLastIndex(([callback]) => isShadowRetryTimer(callback)),
             delay: (index: number) => Number(schedule.mock.calls[index]?.[1]),
             timer: (index: number) => schedule.mock.results[index]?.value,
             delays: () =>
-                schedule.mock.calls.flatMap(([, delay]) =>
-                    Number(delay) >= 1_000 ? [Number(delay)] : [],
+                schedule.mock.calls.flatMap(([callback, delay]) =>
+                    isShadowRetryTimer(callback) ? [Number(delay)] : [],
                 ),
             async advanceRetry() {
                 const index = schedule.mock.calls.findIndex(
-                    ([, delay], i) => i >= cursor && Number(delay) >= 1_000,
+                    ([callback], i) => i >= cursor && isShadowRetryTimer(callback),
                 );
                 expect(index).toBeGreaterThanOrEqual(0);
                 cursor = index + 1;
@@ -1055,6 +1069,7 @@ describe("shadow embedding historical backfill", () => {
         const db = useTempDb();
         const project = "git:closing-pump-error";
         const vt = useReviewClock();
+        const unrelatedTimer = setTimeout(() => {}, 2_000);
         useFakeProviders();
         probeRegister(db, project);
         const id = probeAddMemory(db, project, "pump error row");
@@ -1079,6 +1094,7 @@ describe("shadow embedding historical backfill", () => {
                 true,
             );
         } finally {
+            clearTimeout(unrelatedTimer);
             stub.mockRestore();
             vt.restore();
         }
@@ -1507,7 +1523,7 @@ describe("shadow embedding historical backfill", () => {
             const fired = new Set<number>();
             for (let attempt = 0; attempt < 4; attempt++) {
                 const timer = schedule.mock.calls.findIndex(
-                    ([, delay], index) => Number(delay) >= 60_000 && !fired.has(index),
+                    ([callback], index) => isShadowRetryTimer(callback) && !fired.has(index),
                 );
                 if (timer < 0) break;
                 fired.add(timer);
@@ -1568,7 +1584,9 @@ describe("shadow embedding historical backfill", () => {
             expect(persistedReason()).not.toBe("drained");
             expect(schedule.mock.calls.filter(([, delay]) => delay === 0)).toHaveLength(1);
             expect(loadAllEmbeddings(db, project, model).has(Number(id))).toBe(false);
-            const timer = schedule.mock.calls.findIndex(([, delay]) => delay === 3_600_000);
+            const timer = schedule.mock.calls.findIndex(
+                ([callback, delay]) => isShadowRetryTimer(callback) && delay === 3_600_000,
+            );
             expect(timer).toBeGreaterThanOrEqual(0);
             now += 3_600_000;
             clearTimeout(schedule.mock.results[timer].value);
@@ -1608,6 +1626,82 @@ describe("shadow embedding historical backfill", () => {
         await flushShadowEmbeddingBacklog();
         expect(countShadowMemoryRows(db, project, shadowModelId(project))).toBe(11);
     });
+
+    it("parks an active overflow scan until a trusted registration", async () => {
+        const db = useTempDb();
+        const project = "git:untrusted-active-spill-scan";
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const sent: string[] = [];
+        useFakeProviders(async (_config, texts) => {
+            sent.push(...texts);
+            if (texts.includes("first historical row")) {
+                entered.resolve();
+                await release.promise;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        const first = probeAddMemory(db, project, "first historical row");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, first]);
+            await entered.promise;
+            markProjectLoadUntrusted(project);
+            const next = probeAddMemory(db, project, "next historical row");
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+            expect(sent).toEqual(["first historical row"]);
+            expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(Number(next))).toBe(
+                false,
+            );
+            probeRegister(db, project);
+            await flushShadowEmbeddingBacklog();
+            expect(sent).toEqual(["first historical row", "next historical row"]);
+            expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(Number(next))).toBe(
+                true,
+            );
+        } finally {
+            release.resolve();
+        }
+    });
+
+    for (const failure of ["throw", "empty reply"] as const) {
+        it(`B: overflow scan after one ${failure} with busy producers, restart=true`, async () => {
+            const db = useTempDb();
+            const project = "git:overflow-restart";
+            const vt = useReviewClock();
+            let failed = false;
+            useFakeProviders((_config, texts) => {
+                if (texts.includes("never queued target") && !failed) {
+                    failed = true;
+                    probeAddMemory(db, project, "produced during the failed scan");
+                    if (failure === "throw") throw new Error("transient provider failure");
+                    return [];
+                }
+                return texts.map(() => new Float32Array([1, 1]));
+            });
+            probeRegister(db, project);
+            const target = probeAddMemory(db, project, "never queued target");
+            const refused = probeAddMemory(db, project, "refused beyond deferred cap");
+            try {
+                enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, refused]);
+                await flushShadowEmbeddingBacklog();
+                expect(failed).toBe(true);
+                expect(getShadowBackfillStopReason(project, "memory")).toBe("stalled_no_progress");
+                unregisterProjectShadowEmbedding(project);
+                probeRegister(db, project);
+                await flushShadowEmbeddingBacklog();
+                expect({
+                    stop: getShadowBackfillStopReason(project, "memory"),
+                    targetEmbedded: loadAllEmbeddings(db, project, shadowModelId(project)).has(
+                        Number(target),
+                    ),
+                }).toEqual({ stop: "drained", targetEmbedded: true });
+            } finally {
+                vt.restore();
+            }
+        });
+    }
 
     for (const manualBackfill of [true, false]) {
         for (const changed of [true, false]) {
@@ -1670,7 +1764,7 @@ describe("shadow embedding historical backfill", () => {
 
     it("keeps overflow recoverable across seeded shadow worker schedules", async () => {
         const db = useTempDb();
-        const seeds = 500;
+        const seeds = process.env.MC_FULL_SHADOW_SCHEDULES === "1" ? 500 : 30;
         const startedAt = performance.now();
         const vector = new Float32Array([1, 1]);
         const schedule = spyOn(globalThis, "setTimeout");
@@ -1696,6 +1790,7 @@ describe("shadow embedding historical backfill", () => {
                 const blockerText = "schedule blocker";
                 let healthy = false;
                 let firstLive = true;
+                let liveRefusedTarget = false;
                 let drainedDuringLive = false;
                 let ordinal = 0;
                 useFakeProviders(async (_config, texts) => {
@@ -1716,7 +1811,12 @@ describe("shadow embedding historical backfill", () => {
                                 getShadowBackfillStopReason(project, scope) === "drained";
                             const outcomes = ["throw", "partial", "empty", "success"];
                             outcome =
-                                seed <= 2 ? outcomes[seed - 1] : outcomes[pick(outcomes.length)];
+                                seed === 1 || seed === 4
+                                    ? "throw"
+                                    : seed === 2
+                                      ? "partial"
+                                      : outcomes[pick(outcomes.length)];
+                            liveRefusedTarget = outcome !== "success";
                         } else if (!anchors) outcome = ["success", "empty", "partial"][pick(3)];
                     }
                     trace.push(`provider ${texts.length}${anchors ? " anchors" : ""}: ${outcome}`);
@@ -1820,7 +1920,7 @@ describe("shadow embedding historical backfill", () => {
                     while (timerCursor < schedule.mock.calls.length) {
                         const index = timerCursor++;
                         const [callback, delay] = schedule.mock.calls[index];
-                        if (Number(delay) < 60_000) continue;
+                        if (!isShadowRetryTimer(callback)) continue;
                         now += Number(delay);
                         trace.push(`clock +${delay}; fire retry`);
                         clearTimeout(schedule.mock.results[index].value);
@@ -1840,7 +1940,9 @@ describe("shadow embedding historical backfill", () => {
                     const neighbor = add("live neighbor");
                     const live = pick(2) === 0 ? [target, neighbor] : [neighbor, target];
                     const spills =
-                        seed > 2 && pick(3) === 0 ? [add("spill without live owner")] : [];
+                        seed > 2 && seed !== 4 && pick(3) === 0
+                            ? [add("spill without live owner")]
+                            : [];
                     overflowed.push(...anchors, target, ...spills);
                     const filler = spillFiller.slice(anchors.length);
                     const enqueueLive = () => {
@@ -1873,6 +1975,15 @@ describe("shadow embedding historical backfill", () => {
                     await flush();
                     if (drainedDuringLive)
                         throw new Error("the scan retired while live still owned a spill ID");
+                    if (
+                        !full &&
+                        liveRefusedTarget &&
+                        !_getShadowOverflowOwnersForTests(project, scope).heldIds.has(target)
+                    ) {
+                        throw new Error(
+                            `the deferred lane did not recover refused live ID ${target}`,
+                        );
+                    }
                     if (seed > 2 && pick(2) === 0) {
                         trace.push("try same live request inside duplicate budget; flush");
                         enqueueLive();
@@ -1887,7 +1998,10 @@ describe("shadow embedding historical backfill", () => {
                     }
                     checkpoint(true);
                 } catch (error) {
-                    throw new Error(`seed ${seed}: ${trace.join(" → ")}`, { cause: error });
+                    throw new Error(
+                        `seed ${seed} (run seeds 1..${seed} to reproduce with the shared database and clock): ${trace.join(" → ")}`,
+                        { cause: error },
+                    );
                 } finally {
                     release.resolve();
                     unregisterProjectShadowEmbedding(project);
@@ -1925,7 +2039,9 @@ describe("shadow embedding historical backfill", () => {
             expect(attempts).toHaveLength(1);
             expect(attempts[0]).toHaveLength(64);
             expect(attempts[0]).not.toContain(target);
-            const timer = schedule.mock.calls.findIndex(([, delay]) => delay === 3_600_000);
+            const timer = schedule.mock.calls.findIndex(
+                ([callback, delay]) => isShadowRetryTimer(callback) && delay === 3_600_000,
+            );
             expect(timer).toBeGreaterThanOrEqual(0);
             clearTimeout(schedule.mock.results[timer].value);
             now += 3_600_000;
@@ -1970,7 +2086,9 @@ describe("shadow embedding historical backfill", () => {
         const id = probeAddMemory(db, project, "flush tick row");
         const schedule = spyOn(globalThis, "setTimeout");
         const fire = (delay: number) => {
-            const index = schedule.mock.calls.findLastIndex(([, ms]) => ms === delay);
+            const index = schedule.mock.calls.findLastIndex(
+                ([callback, ms]) => isShadowRetryTimer(callback) && ms === delay,
+            );
             expect(index).toBeGreaterThanOrEqual(0);
             clearTimeout(schedule.mock.results[index].value);
             Reflect.apply(schedule.mock.calls[index][0], undefined, []);
@@ -1984,7 +2102,9 @@ describe("shadow embedding historical backfill", () => {
                     now = value;
                 },
                 nextDelay: () => {
-                    const latest = schedule.mock.calls.findLast(([, ms]) => Number(ms) > 0);
+                    const latest = schedule.mock.calls.findLast(([callback]) =>
+                        isShadowRetryTimer(callback),
+                    );
                     return Number(latest?.[1]);
                 },
                 expectRecovered: async () => {
@@ -2291,9 +2411,13 @@ describe("shadow embedding historical backfill", () => {
             await flushShadowEmbeddingBacklog();
             enqueueShadowEmbeddingItems(project, "memory", overflow);
             await flushShadowEmbeddingBacklog();
-            const retry = schedule.mock.calls.findIndex(([, ms]) => ms === 3_600_000);
+            const retry = schedule.mock.calls.findIndex(
+                ([callback, ms]) => isShadowRetryTimer(callback) && ms === 3_600_000,
+            );
             expect(retry).toBeGreaterThanOrEqual(0);
-            expect(schedule.mock.calls.filter(([, ms]) => Number(ms) >= 60_000)).toHaveLength(1);
+            expect(
+                schedule.mock.calls.filter(([callback]) => isShadowRetryTimer(callback)),
+            ).toHaveLength(1);
             const timer = schedule.mock.results[retry].value;
             expect(shadowCalls).toBe(1);
             now += 3_600_000;

@@ -2123,8 +2123,9 @@ function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
                 continue;
             }
             const lastOutcome = shadowBackfillLastWriteOutcomes.get(stallKey);
+            const sameBatch = shadowBackfillLastIds.get(stallKey) === batch.signature;
             if (
-                shadowBackfillLastIds.get(stallKey) === batch.signature ||
+                sameBatch ||
                 // An overflow scan must yield to deferred work even if producers
                 // change the candidate batch while the provider is unavailable.
                 (deferred?.scanActive &&
@@ -2146,7 +2147,7 @@ function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
                     (state) => ({
                         ...state,
                         stopReason: "stalled_no_progress",
-                        candidateSignature: batch.signature,
+                        candidateSignature: sameBatch ? batch.signature : undefined,
                         writeRefusalReason,
                         stoppedAt: shadowBackfillNow(),
                     }),
