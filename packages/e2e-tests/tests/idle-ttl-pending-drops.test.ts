@@ -15,9 +15,10 @@
  * provider served may move it. A failed request (a quota error, which arrives
  * with no usage) must leave it where the last served response put it.
  *
- * The scenario uses a 6 second TTL and real waits past it.
+ * OpenCode 1 and Pi use the saved completion clock to stage an idle gap.
  */
 import { afterAll, beforeAll, expect, it } from "bun:test";
+import { TestHarness } from "../src/harness";
 import type { CapturedRequest } from "../src/mock-provider/server";
 import {
     createFreshSession,
@@ -53,12 +54,13 @@ function expectAppendOnly(before: CapturedRequest, after: CapturedRequest): void
 
 forEachHost(import.meta.url, "idle past the cache TTL keeps queued drops until a real rebuild", (host) => {
     let h: ScenarioHarness;
+    const ttlMs = host === "opencode2" ? CACHE_TTL_MS : 60 * 60_000;
 
     beforeAll(async () => {
         h = await createScenarioHarness(host, {
             modelContextLimit: 100_000,
             magicContextConfig: {
-                cache_ttl: `${CACHE_TTL_MS / 1000}s`,
+                cache_ttl: `${ttlMs / 1000}s`,
                 execute_threshold_percentage: 90,
                 protected_tokens: 4_000,
                 historian: { disable: true },
@@ -98,6 +100,36 @@ forEachHost(import.meta.url, "idle past the cache TTL keeps queued drops until a
                 .get(sessionId, h.harnessId) as { at: number }
         ).at;
 
+    const serve = async (sessionId: string, text: string) => {
+        const reply = await h.sendPrompt(sessionId, text, { timeoutMs: 60_000 });
+        if (h instanceof TestHarness) {
+            const info = (reply as { data: { info: { id: string; time: { completed: number } } } }).data.info;
+            // The final OpenCode update can write the clock after the HTTP return.
+            // Pi's RPC turn already waits for message_end before agent_end.
+            expect(info.time.completed).toBeGreaterThan(0);
+            await h.waitFor(() => responseClock(sessionId) === info.time.completed, {
+                timeoutMs: 60_000,
+                label: `${info.id} completion clock`,
+            }).catch((error: unknown) => {
+                throw new Error(`Watchdog waiting for ${info.id} completion clock\n${h.diagnostics().slice(-8000)}`, { cause: error });
+            });
+        }
+    };
+
+    /** Age the last served response, not the failed prompt that follows it. */
+    const expire = (sessionId: string, served: number): number => {
+        const expired = served - 2 * ttlMs;
+        const db = openTestDb(h.contextDbPath());
+        try {
+            expect(db.prepare(
+                "UPDATE session_meta SET last_response_time = ? WHERE session_id = ? AND harness = ? AND last_response_time = ?",
+            ).run(expired, sessionId, h.harnessId, served).changes).toBe(1);
+        } finally {
+            db.close();
+        }
+        return expired;
+    };
+
     /** The newest request that served the session itself (title generation has no tools). */
     const lastSessionRequest = (): CapturedRequest => {
         const request = h
@@ -129,7 +161,7 @@ forEachHost(import.meta.url, "idle past the cache TTL keeps queued drops until a
         });
         // Each case needs its own session: tag 1 of a reused one is already dropped.
         const sessionId = await createFreshSession(h);
-        await h.sendPrompt(sessionId, `${label}: first turn`, { timeoutMs: 60_000 });
+        await serve(sessionId, `${label}: first turn`);
         await h.waitFor(() => h.countTags(sessionId) > 0, { label: `${label}: tag ready` });
         const writable = openTestDb(h.contextDbPath());
         try {
@@ -167,11 +199,12 @@ forEachHost(import.meta.url, "idle past the cache TTL keeps queued drops until a
         const { sessionId } = await turnWithQueuedDrop("resume");
 
         // Warm cache: the next prompt defers the drop.
-        await h.sendPrompt(sessionId, "resume: warm turn", { timeoutMs: 60_000 });
+        await serve(sessionId, "resume: warm turn");
         expectDropQueued(sessionId);
         const warm = lastSessionRequest();
 
-        await sleep(CACHE_TTL_MS + 2_000);
+        if (host === "opencode2") await sleep(CACHE_TTL_MS + 2_000);
+        else expire(sessionId, responseClock(sessionId));
         await h.sendPrompt(sessionId, "resume: continue after the idle", { timeoutMs: 60_000 });
 
         // The expired cache changes nothing: same bytes plus the new prompt.
@@ -184,11 +217,9 @@ forEachHost(import.meta.url, "idle past the cache TTL keeps queued drops until a
     it("keeps the idle clock on the last served response through a failed request, and the drop queued until /ctx-flush", async () => {
         const { sessionId, served } = await turnWithQueuedDrop("failed");
 
-        // Part way into the TTL a request fails the way a spent quota does: the
-        // provider refuses it and serves nothing. The pass building it defers.
-        await sleep(CACHE_TTL_MS / 2);
-        // Read the clock after the wait, so a late completion write for the
-        // served reply has already landed.
+        // A warm request fails the way a spent quota does: the provider refuses
+        // it and serves nothing. The pass building it defers.
+        if (host === "opencode2") await sleep(CACHE_TTL_MS / 2);
         const servedClock = responseClock(sessionId);
         expect(servedClock).toBeGreaterThan(0);
         h.mock.reset();
@@ -204,23 +235,26 @@ forEachHost(import.meta.url, "idle past the cache TTL keeps queued drops until a
         } catch {
             // Hosts may surface the refusal as a failed prompt; either way it is recorded.
         }
-        await h.waitForMockQuiescence();
+        if (host === "opencode2") await h.waitForMockQuiescence();
+        else expect(lastSessionRequest().responseCompletedAt).toBeDefined();
         expectDropQueued(sessionId);
         expectAppendOnly(served, lastSessionRequest());
         // Nothing was served, so the idle clock stays where the last reply put it.
         expect(responseClock(sessionId)).toBe(servedClock);
 
-        // More than a TTL after the last served response, but less than one
-        // after the failure: the cache is dead, and that still rebuilds nothing.
-        await sleep(CACHE_TTL_MS / 2 + 1_500);
+        // Expire the response that actually set the clock. The failure must
+        // not have moved it, and an expired cache still rebuilds nothing.
+        let priorClock = servedClock;
+        if (host === "opencode2") await sleep(CACHE_TTL_MS / 2 + 1_500);
+        else priorClock = expire(sessionId, servedClock);
         h.mock.reset();
         h.mock.setDefault({ text: "failed: answer", usage: LOW_USAGE });
-        await h.sendPrompt(sessionId, "failed: continue", { timeoutMs: 60_000 });
+        await serve(sessionId, "failed: continue");
         expectDropQueued(sessionId);
         expectAppendOnly(served, lastSessionRequest());
         // A served reply moves the clock again. Hosts can record its completion
         // just after the prompt call returns, so wait for it.
-        await h.waitFor(() => responseClock(sessionId) > servedClock, {
+        await h.waitFor(() => responseClock(sessionId) > priorClock, {
             timeoutMs: 5_000,
             label: "served reply moves the idle clock",
         });
