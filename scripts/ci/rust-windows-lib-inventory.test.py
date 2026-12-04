@@ -8,6 +8,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -16,7 +17,8 @@ inventory = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-invent
 check = inventory["check"]
 timings = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-measure.py")))["timings"]
 summary_script = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-summary.py")))
-rows = summary_script["rows"]
+WINDOWS_MATRIX = [(target, mode) for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
+                  for mode in ("default", "live")]
 
 
 class InventoryTests(unittest.TestCase):
@@ -102,66 +104,6 @@ class MeasurementTests(unittest.TestCase):
         report = ET.fromstring('<testsuite><testcase name="panic" time="1.25"><failure/></testcase></testsuite>')
         self.assertEqual(timings("", report, {"panic"}), [("panic", 1.25, "FAIL")])
 
-    def test_summary_distinguishes_archive_failure_from_part_failure(self):
-        key = "Windows x86_64-pc-windows-msvc default lib"
-        job = {"conclusion": "failure", "steps": [{"name": "Run lib partition", "conclusion": "skipped"}]}
-        self.assertEqual(next(rows({f"Rust ({key} part 1)": job}, 1))[-1], "archive not built")
-        job["steps"][0]["conclusion"] = "failure"
-        producer = {"steps": [{"name": "Publish lib archive", "conclusion": "success"}]}
-        self.assertEqual(next(rows({f"Rust ({key} archive)": producer, f"Rust ({key} part 1)": job}, 1))[-1], "failure")
-
-    def test_summary_exits_red_when_no_parts_ran(self):
-        script = Path(__file__).with_name("rust-windows-lib-summary.py")
-        with tempfile.TemporaryDirectory() as scratch:
-            summary = Path(scratch) / "summary.md"
-            result = subprocess.run([sys.executable, str(script), "1"], input='[{"jobs":[]}]',
-                                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn("0 of 4 parts passed", summary.read_text(encoding="utf-8"))
-
-    def test_summary_names_missing_or_failed_cargo_test_even_when_all_parts_pass(self):
-        script = Path(__file__).with_name("rust-windows-lib-summary.py")
-        jobs = []
-        outputs = {}
-        for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
-            for mode in ("default", "live"):
-                key = f"Rust (Windows {target} {mode}"
-                jobs.append({"name": key + " lib part 1)", "conclusion": "success",
-                             "steps": [{"name": "Run lib partition", "conclusion": "success"}]})
-                jobs.append({"name": key + " lib archive)", "conclusion": "success",
-                             "steps": [{"name": "Publish lib archive", "conclusion": "success"},
-                                       {"name": "Run Cargo-dependent library tests", "conclusion": "success"}]})
-                if (target, mode) != ("x86_64-pc-windows-msvc", "live"):
-                    outputs[f"{target}-{mode}"] = "success"
-        for outcome in ("not run", "failure"):
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as scratch:
-                summary = Path(scratch) / "summary.md"
-                if outcome == "failure":
-                    outputs["x86_64-pc-windows-msvc-live"] = "failure"
-                result = subprocess.run([sys.executable, str(script), "1"], input=json.dumps([{"jobs": jobs}]),
-                                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary),
-                                             "MC_WINDOWS_CARGO_TEST_OUTCOMES": json.dumps(outputs)},
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                text = summary.read_text(encoding="utf-8")
-                self.assertIn("4 of 4 parts passed", text)
-                for name in inventory["windows_cargo_tests"]():
-                    self.assertIn(f"x86_64-pc-windows-msvc | live | {name} | {outcome}", text)
-
-    def test_summary_reports_install_failure_as_setup(self):
-        script = Path(__file__).with_name("rust-windows-lib-summary.py")
-        producer = "Rust (Windows x86_64-pc-windows-msvc default lib archive)"
-        jobs = [{"jobs": [{"name": producer, "steps": [{"name": "Install cargo-nextest", "conclusion": "failure"}]}]}]
-        with tempfile.TemporaryDirectory() as scratch:
-            summary = Path(scratch) / "summary.md"
-            result = subprocess.run([sys.executable, str(script), "1"], input=json.dumps(jobs),
-                                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            text = summary.read_text(encoding="utf-8")
-            self.assertIn("archive not built (tool install failed)", text)
-            self.assertIn(f"{producer} | Install cargo-nextest | failure", text)
-            self.assertIn("No non-passing test outcomes were recorded.", text)
-
     def test_summary_reports_default_and_named_timeout_limits(self):
         profile = {"slow-timeout": {"period": "60s", "terminate-after": 10}, "overrides": [
             {"filter": "test(=slow)", "slow-timeout": {"period": "60s", "terminate-after": 25}},
@@ -183,6 +125,213 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("assertion_failure | 208.144 | — | FAIL", text)
         self.assertIn("`lib-run.log` or `junit.xml`", text)
         self.assertNotIn("raise the limit", text)
+
+
+class SummaryTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.directory = Path(scratch.name)
+        self.artifacts = self.directory / "artifacts"
+        self.artifacts.mkdir()
+        self.jobs = []
+        self.cargo = {f"{target}-{mode}": "success" for target, mode in WINDOWS_MATRIX}
+
+    def job(self, target, mode, conclusion: Optional[str] = "success", steps=(), leg="part 1", **fields):
+        self.jobs.append({"name": f"Rust (Windows {target} {mode} lib {leg})", "conclusion": conclusion,
+                          "steps": list(steps), **fields})
+
+    def outcome(self, target, mode, /, **fields):
+        artifact = self.artifacts / f"rust-windows-lib-logs-{target}-{mode}-1-2"
+        artifact.mkdir(exist_ok=True)
+        record = {"target": target, "mode": mode, "part": 1, "attempt": 2, "seconds": 37,
+                  "selected": 3, "executed": 3, "failed": 0, "timed_out": 0, "interrupted": 0,
+                  "result": "success", "reason": None, **fields}
+        (artifact / "outcome.json").write_text(json.dumps(record), encoding="utf-8")
+        return artifact
+
+    def summary(self):
+        script = Path(__file__).with_name("rust-windows-lib-summary.py")
+        report = self.directory / "summary.md"
+        report.unlink(missing_ok=True)
+        jobs = self.directory / "jobs.json"
+        jobs.write_text(json.dumps([{"jobs": self.jobs}]), encoding="utf-8")
+        with jobs.open(encoding="utf-8") as job_input:
+            result = subprocess.run([sys.executable, str(script), "1", str(self.artifacts)], stdin=job_input,
+                                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(report), "GITHUB_RUN_ATTEMPT": "2",
+                                         "MC_WINDOWS_CARGO_TEST_OUTCOMES": json.dumps(self.cargo)},
+                                    capture_output=True, text=True)
+        self.assertTrue(report.is_file(), result.stdout + result.stderr)
+        return result.returncode, report.read_text(encoding="utf-8")
+
+    def test_summary_uses_successful_outcomes_when_step_records_lag(self):
+        for (target, mode), status in zip(WINDOWS_MATRIX, ("pending", "in_progress", None, "no job")):
+            self.outcome(target, mode)
+            self.job(target, mode, steps=[{"name": "Publish lib archive", "conclusion": "success"}], leg="archive")
+            if status != "no job":
+                steps = [{"name": "Run lib partition", "status": status, "conclusion": None}] if status else []
+                self.job(target, mode, steps=steps)
+        status, text = self.summary()
+        self.assertIn("4 of 4 parts passed", text)
+        self.assertEqual(status, 0, text)
+        for target, mode in WINDOWS_MATRIX:
+            self.assertIn(f"{target} | {mode} | 1/1 | 37 | 3 | 3 | 0 | 0 | 0 | success", text)
+
+    def test_summary_flags_job_failure_after_tests_passed(self):
+        for target, mode in WINDOWS_MATRIX:
+            self.outcome(target, mode)
+        for conclusion in ("failure", "cancelled", "timed_out"):
+            with self.subTest(conclusion=conclusion):
+                self.jobs.clear()
+                self.job(*WINDOWS_MATRIX[0], conclusion=conclusion, run_attempt=2)
+                self.job(*WINDOWS_MATRIX[1], conclusion="failure", run_attempt=1)
+                self.job(*WINDOWS_MATRIX[2], conclusion=None, steps=())
+                status, text = self.summary()
+                self.assertEqual(status, 1, text)
+                self.assertIn("3 of 4 parts passed", text)
+                self.assertIn(f"job failed after its tests passed ({conclusion})", text)
+
+    def test_summary_falls_back_to_successful_job_and_step_only_for_missing_outcomes(self):
+        for target, mode in WINDOWS_MATRIX:
+            self.job(target, mode, steps=[{"name": "Publish lib archive", "conclusion": "success"}], leg="archive")
+        for (target, mode), test_result, conclusion in zip(WINDOWS_MATRIX,
+                ("success", None, "failure", "success"), ("success", "success", "success", "failure")):
+            self.job(target, mode, conclusion=conclusion, steps=[{"name": "Run lib partition", "conclusion": test_result}])
+        status, text = self.summary()
+        self.assertEqual(status, 1, text)
+        self.assertIn("1 of 4 parts passed", text)
+        self.assertEqual(text.count("no outcome file (success)"), 2)
+        self.assertIn("no outcome file (failure)", text)
+        self.assertIn("x86_64-pc-windows-msvc | default | 1/1 | — | — | — | — | — | — | success", text)
+        self.assertIn("test evidence unavailable", text)
+
+    def test_summary_does_not_fall_back_for_invalid_outcomes(self):
+        for target, mode in WINDOWS_MATRIX:
+            self.job(target, mode, steps=[{"name": "Run lib partition", "conclusion": "success"}])
+        for fields in ({"target": "other"}, {"mode": "other"}, {"part": 2}, {"attempt": 1}, {"executed": 2}):
+            with self.subTest(fields=fields):
+                self.outcome(*WINDOWS_MATRIX[0], **fields)
+                malformed = self.outcome(*WINDOWS_MATRIX[1]) / "outcome.json"
+                malformed.write_text("{", encoding="utf-8")
+                status, text = self.summary()
+                self.assertEqual(status, 1, text)
+                self.assertIn("2 of 4 parts passed", text)
+                self.assertEqual(text.count("outcome file invalid"), 2)
+
+    def test_summary_reads_failure_rows_from_the_same_part_artifact(self):
+        for target, mode in WINDOWS_MATRIX:
+            self.outcome(target, mode)
+            self.job(target, mode, steps=[{"name": "Run lib partition", "status": "in_progress"}])
+        artifact = self.outcome(*WINDOWS_MATRIX[0], result="failure", executed=2, failed=1, timed_out=1, interrupted=1)
+        (artifact / "non-passing.tsv").write_text(
+            "test\tseconds\tresult\npanic\t1.25\tFAIL\nslow\t600.1\tTIMEOUT\ncutoff\t—\trunning at cutoff\n", encoding="utf-8")
+        status, text = self.summary()
+        self.assertEqual(status, 1, text)
+        self.assertIn("3 of 4 parts passed", text)
+        self.assertIn("x86_64-pc-windows-msvc | default | 1/1 | 37 | 3 | 2 | 1 | 1 | 1 | failure", text)
+        for row in ("panic | 1.25 | — | FAIL", "slow | 600.1 | 600 | TIMEOUT", "cutoff | — | — | running at cutoff"):
+            self.assertIn(f"x86_64-pc-windows-msvc | default | 1 | {row}", text)
+
+    def test_summary_exits_red_when_no_parts_ran(self):
+        status, text = self.summary()
+        self.assertEqual(status, 1, text)
+        self.assertIn("0 of 4 parts passed", text)
+        self.assertIn("archive not built", text)
+
+    def test_summary_reports_install_failure_as_setup(self):
+        target, mode = WINDOWS_MATRIX[0]
+        self.job(target, mode, conclusion="failure", steps=[{"name": "Install cargo-nextest", "conclusion": "failure"}], leg="archive")
+        self.outcome(target, mode, result="not run", reason="archive unavailable", selected=None, executed=None, seconds=None)
+        status, text = self.summary()
+        self.assertEqual(status, 1, text)
+        self.assertIn("archive not built (tool install failed)", text)
+        self.assertIn(f"Rust (Windows {target} {mode} lib archive) | Install cargo-nextest | failure", text)
+        self.assertIn("No non-passing test outcomes were recorded.", text)
+
+    def test_summary_names_missing_or_failed_cargo_test_even_when_all_parts_pass(self):
+        for target, mode in WINDOWS_MATRIX:
+            self.job(target, mode, steps=[{"name": "Run lib partition", "conclusion": "success"}])
+        del self.cargo["x86_64-pc-windows-msvc-live"]
+        for outcome in ("not run", "failure"):
+            with self.subTest(outcome=outcome):
+                if outcome == "failure":
+                    self.cargo["x86_64-pc-windows-msvc-live"] = "failure"
+                status, text = self.summary()
+                self.assertEqual(status, 1, text)
+                self.assertIn("4 of 4 parts passed", text)
+                for name in inventory["windows_cargo_tests"]():
+                    self.assertIn(f"x86_64-pc-windows-msvc | live | {name} | {outcome}", text)
+
+
+class OutcomeWriterTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.directory = Path(scratch.name)
+        self.logs = self.directory / "target/windows-rust-logs"
+        self.archive = self.directory / "ci-windows-rust-lib"
+
+    def outcome(self, test, check, **fields):
+        script = Path(__file__).with_name("rust-windows-lib-outcome.py").resolve()
+        result = subprocess.run([sys.executable, str(script), "live", "3"], cwd=self.directory,
+                                env={**os.environ, "MC_WINDOWS_TARGET": "aarch64-pc-windows-msvc", "GITHUB_RUN_ATTEMPT": "2",
+                                     "MC_WINDOWS_LIB_OUTCOME": test, "MC_WINDOWS_LIB_CHECK": check,
+                                     "MC_WINDOWS_LIB_ARCHIVE": "success",
+                                     "MC_WINDOWS_LIB_DOWNLOAD": "success", **fields}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads((self.logs / "outcome.json").read_text(encoding="utf-8"))
+
+    def fixture(self, names, junit, log=""):
+        self.archive.mkdir()
+        (self.archive / "lib-3-names.txt").write_text(names + "\nprobe\n", encoding="utf-8")
+        (self.archive / "cargo-ignored.txt").write_text("probe: test\n", encoding="utf-8")
+        self.logs.mkdir(parents=True)
+        (self.logs / "lib-run.log").write_text(log, encoding="utf-8")
+        (self.logs / "junit.xml").write_text(junit, encoding="utf-8")
+        (self.logs / "lib-step-seconds.txt").write_text("39\n", encoding="utf-8")
+
+    def test_writer_requires_both_successful_steps_and_counts_runnable_tests(self):
+        self.fixture("one\ntwo", '<testsuite><testcase name="one" time="1.0"/><testcase name="two" time="2.0"/></testsuite>')
+        record = self.outcome("success", "success")
+        self.assertEqual(record, {"target": "aarch64-pc-windows-msvc", "mode": "live", "part": 3,
+                                  "attempt": 2, "seconds": 39, "selected": 2, "executed": 2,
+                                  "failed": 0, "timed_out": 0, "interrupted": 0, "result": "success", "reason": None})
+        for test, check in (("failure", "success"), ("success", "failure"), ("success", "skipped")):
+            with self.subTest(test=test, check=check):
+                self.assertEqual(self.outcome(test, check)["result"], "failure")
+
+    def test_writer_counts_failed_timed_out_and_interrupted_tests(self):
+        self.fixture("panic\nslow\ncutoff", '''<testsuite>
+            <testcase name="panic" time="1.25"><failure/></testcase>
+            <testcase name="slow" time="600.1"><error type="timeout"/></testcase>
+            <testcase name="cutoff" time="0"><skipped/></testcase></testsuite>''',
+                     " START [         ] mc-module (3/3) cutoff\n")
+        record = self.outcome("failure", "failure")
+        self.assertEqual((record["selected"], record["executed"]), (3, 2))
+        self.assertEqual((record["failed"], record["timed_out"], record["interrupted"]), (1, 1, 1))
+        self.assertEqual(record["result"], "failure")
+
+    def test_writer_records_why_a_skipped_test_step_did_not_start(self):
+        record = self.outcome("skipped", "skipped", MC_WINDOWS_LIB_ARCHIVE="failure", MC_WINDOWS_LIB_DOWNLOAD="skipped")
+        self.assertEqual((record["result"], record["reason"]), ("not run", "archive unavailable"))
+        self.assertEqual((record["selected"], record["executed"], record["seconds"]), (None, None, None))
+
+    def test_inventory_step_writes_the_outcome_even_when_the_check_fails(self):
+        self.fixture("expected", "")
+        root = Path(__file__).resolve().parents[2]
+        (self.directory / "scripts").symlink_to(root / "scripts", target_is_directory=True)
+        junit = self.directory / "target/nextest/ci-windows/junit.xml"
+        junit.parent.mkdir(parents=True)
+        for name, result, status in (("expected", "success", 0), ("different", "failure", 1)):
+            with self.subTest(name=name):
+                junit.write_text(f'<testsuite><testcase name="{name}" time="1.0"/></testsuite>', encoding="utf-8")
+                command = subprocess.run(["bash", "scripts/ci/rust-windows-lib-results.sh", "3"], cwd=self.directory,
+                                         env={**os.environ, "MC_WINDOWS_TARGET": "aarch64-pc-windows-msvc",
+                                              "GITHUB_RUN_ATTEMPT": "2", "MC_WINDOWS_LIB_MODE": "live",
+                                              "MC_WINDOWS_LIB_OUTCOME": "success"}, capture_output=True, text=True)
+                self.assertEqual(command.returncode, status, command.stdout + command.stderr)
+                record = json.loads((self.logs / "outcome.json").read_text(encoding="utf-8"))
+                self.assertEqual((record["result"], record["selected"], record["executed"], record["seconds"]), (result, 1, 1, 39))
 
 
 def windows_fixture(root, scratch):
@@ -281,6 +430,7 @@ class FreshCheckoutTests(unittest.TestCase):
                 self.assertTrue(log.is_file(), f"{lane} never ran from the fresh extraction directory")
                 if lane == "part":
                     self.assertIn("running 1 test", log.read_text())
+                    self.assertGreaterEqual(int((logs / "lib-step-seconds.txt").read_text()), 0)
                     self.assertIn("cleanup_exit\n0\t0\tnot-needed\t0", (logs / "cleanup-result.tsv").read_text())
                 verification = (logs / "verify-archive.log").read_text()
                 self.assertIn("Producer rustc -vV:\nrustc 1.100.1", verification)
