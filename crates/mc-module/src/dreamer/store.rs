@@ -11,7 +11,7 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
-use super::cron;
+use super::{cron, restart};
 
 /// Whose memories a schedule, lock or run concerns.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -484,59 +484,78 @@ pub(super) fn prior_request_failures(
     .collect()
 }
 
-/// The previous waiting run and the total already spent in this occurrence.
-/// A retry before the next cron slot belongs to the waiting run; the next
-/// cron slot itself starts with a fresh budget.
-pub(super) fn resumed_budget(
+/// A wait belongs to the same occurrence only until the next cron slot.
+/// An interruption must point to the exact due time set by startup instead:
+/// a late restart can put that retry after the cron slot that was missed.
+pub(super) fn resume_predecessor(
     conn: &Connection,
     due: &Due,
-    run: i64,
-) -> rusqlite::Result<Option<(i64, u64)>> {
+    before: Option<i64>,
+    allow_interruptions: bool,
+) -> rusqlite::Result<Option<i64>> {
     if due.schedule.is_empty() {
         return Ok(None);
     }
-    let previous: Option<(i64, String, i64)> = conn
+    type Previous = (i64, String, i64, Option<String>, Option<String>);
+    let previous: Option<Previous> = conn
         .query_row(
-            "SELECT r.id, COALESCE(r.outcome, ''), COALESCE(r.ended_at, 0)
+            "SELECT r.id, COALESCE(r.outcome, ''), COALESCE(r.ended_at, 0), s.last_status, r.batches_json
                FROM dream_schedules s JOIN dream_task_runs r USING (level, owner_id, task)
-              WHERE s.level = ?1 AND s.owner_id = ?2 AND s.task = ?3 AND r.id < ?4
-                AND s.last_status = 'waiting' AND s.schedule = ?5 AND s.next_due_at = ?6
+              WHERE s.level = ?1 AND s.owner_id = ?2 AND s.task = ?3
+                AND (?4 IS NULL OR r.id < ?4) AND s.schedule = ?5 AND s.next_due_at = ?6
               ORDER BY r.id DESC LIMIT 1",
             params![
                 due.owner.level,
                 due.owner.owner_id,
                 due.task,
-                run,
+                before,
                 due.schedule,
                 due.next_due_at
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    let Some((prior, outcome, ended_at)) = previous else {
+    let Some((prior, outcome, ended_at, status, batches)) = previous else {
         return Ok(None);
     };
-    if outcome != "waiting"
-        || cron::next_due(&due.schedule, ended_at).is_some_and(|slot| due.next_due_at >= slot)
-    {
-        return Ok(None);
-    }
-    // Each waiting run keeps its own usage in the journal. Follow the chain
-    // of waits rather than counting the same tokens again in each run's row.
-    let carried = conn.query_row(
-        "WITH RECURSIVE waiting(id, spent, resumed_run) AS (
-             SELECT id, input_tokens + output_tokens, json_extract(batches_json, '$[#-1].resumed_run')
-               FROM dream_task_runs WHERE id = ?1
-             UNION ALL
-             SELECT r.id, r.input_tokens + r.output_tokens, json_extract(r.batches_json, '$[#-1].resumed_run')
-               FROM waiting w JOIN dream_task_runs r ON r.id = w.resumed_run
-              WHERE r.id < w.id AND r.outcome = 'waiting'
-                AND r.level = ?2 AND r.owner_id = ?3 AND r.task = ?4
-         ) SELECT SUM(spent) FROM waiting",
-        params![prior, due.owner.level, due.owner.owner_id, due.task],
-        |row| crate::store::read_unsigned(row, 0),
-    )?;
-    Ok(Some((prior, carried)))
+    let same_occurrence = match outcome.as_str() {
+        "waiting" => {
+            status.as_deref() == Some("waiting")
+                && cron::next_due(&due.schedule, ended_at).is_none_or(|slot| due.next_due_at < slot)
+        }
+        "interrupted" => allow_interruptions && restart::is_retry(batches.as_deref(), due),
+        _ => false,
+    };
+    Ok(same_occurrence.then_some(prior))
+}
+
+pub(super) struct RunBudget {
+    pub journaled: bool,
+    pub carry: Option<(i64, u64)>,
+    pub last_waited: bool,
+}
+
+/// Tokens belong to the run that spent them. Follow predecessor links so
+/// each paid batch is counted once across waits and interruptions.
+pub(super) fn resumed_budget(
+    conn: &Connection,
+    due: &Due,
+    run: i64,
+) -> rusqlite::Result<RunBudget> {
+    let journal = restart::journal_predecessor(conn, run)?;
+    let prior = match journal {
+        Some(Some(_)) if !same_slot(conn, due)? => None,
+        Some(prior) => prior,
+        None => resume_predecessor(conn, due, Some(run), false)?,
+    };
+    let history = prior
+        .map(|prior| restart::history(conn, &due.owner, &due.task, prior))
+        .transpose()?;
+    Ok(RunBudget {
+        journaled: journal.is_some(),
+        carry: prior.zip(history.as_ref().map(|history| history.tokens)),
+        last_waited: history.is_some_and(|history| history.last_waited),
+    })
 }
 
 /// The schedule row of `task` for `owner`, due or not.
@@ -629,9 +648,7 @@ pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlit
     .map(drop)
 }
 
-/// Close every run a stopped process left open. A run without an end was
-/// interrupted: its applied batches stay written, and the task is due again
-/// at its next slot.
+/// Close every run a stopped process left open, keeping its applied work.
 pub fn close_interrupted(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE dream_task_runs SET ended_at = ?1, outcome = 'interrupted' WHERE ended_at IS NULL",

@@ -117,7 +117,7 @@ zeroize = "1"
 [target.'cfg(unix)'.dependencies]
 # `time`: the monotonic clock a dreamer run reads its role lease's acting
 # window on (`dreamer::lease::monotonic_ms`).
-nix = { version = "0.31.3", features = ["dir", "fs", "time", "user"] }
+nix = { version = "0.31.3", features = ["dir", "fs", "signal", "time", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }

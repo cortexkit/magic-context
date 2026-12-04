@@ -959,7 +959,7 @@ fn reflect_watermarks_preserve_the_legacy_event_id_with_or_without_a_resume() {
 }
 
 #[test]
-fn a_reflect_run_that_stops_after_each_batch_reaches_the_end_without_resending_groups() {
+fn restart_reflection_skips_committed_groups_and_reaches_the_end() {
     let store = store();
     let long = "x ".repeat(700);
     let mut stored = Vec::new();
@@ -984,14 +984,33 @@ fn a_reflect_run_that_stops_after_each_batch_reaches_the_end_without_resending_g
     assert_eq!(store.watermark(), None, "planning moves nothing");
     let planned = batches.len();
     let mut read = Vec::new();
-    for _ in 0..planned {
+    for index in 0..planned {
         let batch = store.plan().remove(0);
         for group in &batch.groups {
             let value = group["value"].as_str().unwrap().to_owned();
             assert!(!read.contains(&value), "resent event group {value}");
             read.push(value);
         }
-        store.write(&batch, "<learnings></learnings>");
+        if index == 0 {
+            let has_two_days = batch.groups[0]["events"].as_array().unwrap();
+            let first = has_two_days[0].as_i64().unwrap();
+            let second = has_two_days
+                .iter()
+                .filter_map(Value::as_i64)
+                .find(|id| batch.shown[id].day != batch.shown[&first].day)
+                .unwrap();
+            let reply = learnings(&[learning(
+                "memory",
+                "CONSTRAINTS",
+                &format!("e{first},e{second}"),
+                "Check both the provider and the tool bridge when a recovery attempt hangs.",
+            )]);
+            crate::dreamer::restart::tests::cut_after_apply(&store.db, PROJECT, TASK, KIND, |_| {
+                assert_eq!(store.write(&batch, &reply).applied.applied, 1);
+            });
+        } else {
+            store.write(&batch, "<learnings></learnings>");
+        }
     }
     assert_eq!(read.len(), 4);
     assert_eq!(store.watermark(), Some(json!({"event": 120})));

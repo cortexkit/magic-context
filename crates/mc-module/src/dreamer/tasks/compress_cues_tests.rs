@@ -891,6 +891,37 @@ fn applying_writes_each_valid_cue_with_the_hash_of_its_text_and_nothing_else() {
 }
 
 #[test]
+fn restart_cue_compression_skips_the_committed_batch() {
+    let remaining = BATCH_SIZE as i64 + 1;
+    let db = store(&(1..=remaining).map(row).collect::<Vec<_>>());
+    let batches = db.batches();
+    assert_eq!(batches.len(), 2);
+    let answer = manifest(
+        &batches[0]
+            .ids()
+            .into_iter()
+            .map(|id| (id, "rule"))
+            .collect::<Vec<_>>(),
+    );
+    crate::dreamer::restart::tests::cut_after_apply(
+        &db.db,
+        PROJECT,
+        "swe:compress-cues",
+        KIND,
+        |_| {
+            assert_eq!(db.apply(&batches[0], &answer).applied, BATCH_SIZE);
+        },
+    );
+    assert_eq!(
+        db.batches()
+            .iter()
+            .flat_map(CompressCuesBatch::ids)
+            .collect::<Vec<_>>(),
+        [remaining]
+    );
+}
+
+#[test]
 fn applying_drops_an_invalid_cue_and_writes_the_rest() {
     let store = store(&(1..=3).map(row).collect::<Vec<_>>());
     let batch = &store.batches()[0];

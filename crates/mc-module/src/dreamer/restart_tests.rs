@@ -1,0 +1,538 @@
+use super::*;
+use crate::context_db::ContextDb;
+use crate::dreamer::engine::Engine;
+
+const START: i64 = 1_800_000_000_000;
+const CRON: &str = "0 5 * * *";
+const HOLDER: &str = "ck-mc:2147483647";
+const CLASSIFY: &str = tasks::classify::KIND;
+
+fn claim(conn: &mut Connection, owner: &OwnerKey, task: &str, kind: &str, now: i64) -> i64 {
+    let due = store::schedule_of(conn, owner, task).unwrap().unwrap();
+    start_run(conn, &due, kind, "swe", now, HOLDER).unwrap()
+}
+
+/// Cut an open cron run after `apply` commits one part, then dispatch by
+/// re-planning from the fixture's store, not from its original batches.
+pub(in crate::dreamer) fn cut_after_apply(
+    db: &ContextDb,
+    project: &str,
+    task: &str,
+    kind: &str,
+    apply: impl FnOnce(i64),
+) {
+    let owner = OwnerKey::project(project);
+    let run = db.with_connection(|conn| {
+        if store::schedule_of(conn, &owner, task).unwrap().is_none() {
+            store::ensure_schedule(conn, &owner, task, CRON, START).unwrap();
+        }
+        store::due_at(conn, &owner, task, START - 1).unwrap();
+        claim(conn, &owner, task, kind, START)
+    });
+    apply(run);
+    Engine::new("new", vec![]).start(db, START);
+    assert_eq!(
+        db.with_connection(|conn| slot(conn, &owner, task)),
+        START + DELAY_MS
+    );
+}
+
+fn slot(conn: &Connection, owner: &OwnerKey, task: &str) -> i64 {
+    store::schedule_of(conn, owner, task)
+        .unwrap()
+        .unwrap()
+        .next_due_at
+}
+
+fn due(conn: &Connection, owner: &OwnerKey, task: &str) -> Due {
+    store::schedule_of(conn, owner, task).unwrap().unwrap()
+}
+
+#[test]
+fn restart_allows_only_tasks_with_a_durable_position() {
+    let enabled: Vec<_> = crate::dreamer::tasks()
+        .iter()
+        .map(|task| task.kind())
+        .filter(|kind| eligible(kind))
+        .collect();
+    assert_eq!(
+        enabled,
+        [
+            "classify-memories",
+            "compress-cues",
+            "maintain-docs",
+            "map-memories",
+            "reflect-events",
+            "verify"
+        ]
+    );
+    assert!(!eligible("a-new-task-kind"));
+}
+
+#[test]
+fn restart_two_retries_then_next_cron_starts_a_new_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    drop(ContextDb::create_for_tests(&path).unwrap());
+    let mut conn = Connection::open(&path).unwrap();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    for (offset, number) in [(0, 1), (DELAY_MS, 2)] {
+        claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START + offset);
+        let recovery = recover(&mut conn, START + offset, |_| true).unwrap();
+        assert_eq!(recovery.retries[0].number, number);
+        assert_eq!(slot(&conn, &owner, CLASSIFY), START + offset + DELAY_MS);
+        assert_eq!(
+            recover(&mut conn, START + offset + 1, |_| true)
+                .unwrap()
+                .closed,
+            0
+        );
+        assert_eq!(slot(&conn, &owner, CLASSIFY), START + offset + DELAY_MS);
+        drop(conn);
+        conn = Connection::open(&path).unwrap();
+    }
+    let third = START + 2 * DELAY_MS;
+    claim(&mut conn, &owner, CLASSIFY, CLASSIFY, third);
+    let recovery = recover(&mut conn, third, |_| true).unwrap();
+    assert!(recovery.retries.is_empty());
+    assert_eq!(recovery.limited, [CLASSIFY]);
+    let next = cron::next_due(CRON, third).unwrap();
+    assert_eq!(slot(&conn, &owner, CLASSIFY), next);
+    let fourth = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, next);
+    assert_eq!(journal_predecessor(&conn, fourth).unwrap(), Some(None));
+    assert_eq!(
+        recover(&mut conn, next, |_| true).unwrap().retries[0].number,
+        1
+    );
+}
+
+#[test]
+fn restart_requires_the_same_claimed_schedule_even_when_another_slot_is_due() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    for (task, change) in [("new-cron", true), ("other-slot", false)] {
+        store::ensure_schedule(&conn, &owner, task, CRON, START).unwrap();
+        store::due_at(&conn, &owner, task, START - 1).unwrap();
+        claim(&mut conn, &owner, task, CLASSIFY, START);
+        if change {
+            conn.execute(
+                "UPDATE dream_schedules SET schedule = '5 5 * * *' WHERE task = ?1",
+                [task],
+            )
+            .unwrap();
+        } else {
+            store::due_at(&conn, &owner, task, START - 2).unwrap();
+        }
+    }
+    let recovery = recover(&mut conn, START, |_| true).unwrap();
+    assert_eq!(recovery.closed, 2);
+    assert!(recovery.retries.is_empty());
+    assert_eq!(slot(&conn, &owner, "new-cron"), START - 1);
+    assert_eq!(slot(&conn, &owner, "other-slot"), START - 2);
+}
+
+#[test]
+fn restart_does_not_requeue_an_open_row_superseded_by_a_newer_run() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
+    claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    let newer = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    store::finish_run(
+        &conn,
+        newer,
+        &store::RunEnd {
+            outcome: "applied".into(),
+            ..store::RunEnd::default()
+        },
+        START,
+    )
+    .unwrap();
+    let recovery = recover(&mut conn, START, |_| true).unwrap();
+    assert_eq!(recovery.closed, 1);
+    assert!(recovery.retries.is_empty());
+    assert_eq!(slot(&conn, &owner, CLASSIFY), START - 1);
+}
+
+#[test]
+fn restart_does_not_carry_an_interruption_to_another_due_time() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
+    claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    recover(&mut conn, START, |_| true).unwrap();
+    let next = START + DELAY_MS + 1;
+    store::due_at(&conn, &owner, CLASSIFY, next).unwrap();
+    let run = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, next);
+    assert_eq!(journal_predecessor(&conn, run).unwrap(), Some(None));
+}
+
+#[test]
+fn restart_does_not_carry_spend_after_the_schedule_changes_during_planning() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
+    let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    conn.execute(
+        "UPDATE dream_task_runs SET input_tokens = 20 WHERE id = ?1",
+        [first],
+    )
+    .unwrap();
+    recover(&mut conn, START, |_| true).unwrap();
+    let retry = due(&conn, &owner, CLASSIFY);
+    let run = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, retry.next_due_at);
+    assert_eq!(
+        store::resumed_budget(&conn, &retry, run).unwrap().carry,
+        Some((first, 20))
+    );
+    store::ensure_schedule(&conn, &owner, CLASSIFY, "5 5 * * *", retry.next_due_at).unwrap();
+    assert_eq!(
+        store::resumed_budget(&conn, &retry, run).unwrap().carry,
+        None
+    );
+}
+
+#[test]
+fn restart_cannot_publish_a_retry_without_closing_the_cut_run() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
+    store::lock(
+        &mut conn,
+        &owner,
+        HOLDER,
+        CLASSIFY,
+        START,
+        START + 1_000_000,
+    )
+    .unwrap();
+    claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    conn.execute_batch(
+        "CREATE TRIGGER reject_interruption BEFORE UPDATE OF outcome ON dream_task_runs
+          WHEN NEW.outcome = 'interrupted' BEGIN SELECT RAISE(ABORT, 'cut rejected'); END;",
+    )
+    .unwrap();
+    assert!(recover(&mut conn, START, |_| true).is_err());
+    assert_eq!(slot(&conn, &owner, CLASSIFY), START - 1);
+    assert_eq!(
+        store::lock_holder(&conn, &owner, START).unwrap().unwrap().0,
+        HOLDER
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_releases_only_the_dead_exact_holder_of_the_interrupted_task() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let cases = [
+        ("dead", HOLDER, CLASSIFY, true),
+        ("live", HOLDER, CLASSIFY, false),
+        ("other-holder", "ck-mc:other", CLASSIFY, true),
+        ("other-task", HOLDER, "different-task", true),
+    ];
+    for (project, locked_by, lock_task, _) in cases {
+        let owner = OwnerKey::project(project);
+        store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
+        store::lock(
+            &mut conn,
+            &owner,
+            locked_by,
+            lock_task,
+            START,
+            START + 1_000_000,
+        )
+        .unwrap();
+        let id = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+        if project == "live" {
+            conn.execute("UPDATE dream_task_runs SET batches_json = json_set(batches_json, '$[0].scheduled_run.holder', 'ck-mc:live') WHERE id = ?1", [id]).unwrap();
+            conn.execute(
+                "UPDATE dream_locks SET holder = 'ck-mc:live' WHERE owner_id = ?1",
+                [project],
+            )
+            .unwrap();
+        }
+    }
+    recover(&mut conn, START, |holder| holder != "ck-mc:live").unwrap();
+    for (project, _, _, _) in cases {
+        let owner = OwnerKey::project(project);
+        assert_eq!(
+            store::lock_holder(&conn, &owner, START).unwrap().is_none(),
+            project == "dead",
+            "{project}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_leaves_the_schedule_alone_for_live_and_inconclusive_writers() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let live_holder = format!("ck-mc:{}", std::process::id());
+    let inconclusive = "ck-mc:unknown";
+    for (project, holder) in [
+        ("live", live_holder.as_str()),
+        ("inconclusive", inconclusive),
+    ] {
+        let owner = OwnerKey::project(project);
+        store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(&conn, &owner, CLASSIFY, START - 1).unwrap();
+        store::lock(
+            &mut conn,
+            &owner,
+            holder,
+            CLASSIFY,
+            START,
+            START + 1_000_000,
+        )
+        .unwrap();
+        let due = due(&conn, &owner, CLASSIFY);
+        start_run(&mut conn, &due, CLASSIFY, "swe", START, holder).unwrap();
+        assert!(!holder_is_gone(holder));
+    }
+    let result = recover(&mut conn, START, holder_is_gone).unwrap();
+    assert_eq!(result.closed, 2);
+    assert_eq!(result.unproven, [CLASSIFY, CLASSIFY]);
+    assert!(result.retries.is_empty());
+    for (project, holder) in [
+        ("live", live_holder.as_str()),
+        ("inconclusive", inconclusive),
+    ] {
+        let owner = OwnerKey::project(project);
+        assert_eq!(slot(&conn, &owner, CLASSIFY), START - 1);
+        assert_eq!(
+            store::lock_holder(&conn, &owner, START).unwrap().unwrap().0,
+            holder
+        );
+    }
+}
+
+#[test]
+fn restart_old_and_excluded_runs_keep_their_base_schedule_and_lock() {
+    let mut conn = ContextDb::fresh_in_memory();
+    for (project, kind, legacy) in [("old", CLASSIFY, true), ("excluded", "verify-broad", false)] {
+        let owner = OwnerKey::project(project);
+        store::ensure_schedule(&conn, &owner, kind, CRON, START).unwrap();
+        store::due_at(&conn, &owner, kind, START - 1).unwrap();
+        store::lock(&mut conn, &owner, HOLDER, kind, START, START + 1_000_000).unwrap();
+        let run = if legacy {
+            store::start_run(&conn, &owner, kind, kind, "swe", START).unwrap()
+        } else {
+            claim(&mut conn, &owner, kind, kind, START)
+        };
+        assert_eq!(journal_predecessor(&conn, run).unwrap(), None);
+    }
+    let unknown = OwnerKey::project("unknown-to-this-build");
+    store::ensure_schedule(&conn, &unknown, "task", CRON, START).unwrap();
+    store::due_at(&conn, &unknown, "task", START - 1).unwrap();
+    let run = claim(&mut conn, &unknown, "task", CLASSIFY, START);
+    // A build with a different allow-list could have written a journal.
+    conn.execute(
+        "UPDATE dream_task_runs SET kind = 'a-new-task-kind' WHERE id = ?1",
+        [run],
+    )
+    .unwrap();
+    let result = recover(&mut conn, START, |_| true).unwrap();
+    assert_eq!(result.closed, 3);
+    assert!(result.retries.is_empty());
+    assert_eq!(slot(&conn, &unknown, "task"), START - 1);
+    for (project, kind) in [("old", CLASSIFY), ("excluded", "verify-broad")] {
+        let owner = OwnerKey::project(project);
+        assert_eq!(slot(&conn, &owner, kind), START - 1);
+        assert_eq!(
+            store::lock_holder(&conn, &owner, START).unwrap().unwrap().0,
+            HOLDER
+        );
+    }
+}
+
+#[test]
+fn restart_keeps_every_finished_outcomes_base_schedule() {
+    fn snapshot(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT json_array(r.outcome, r.ended_at, r.batches_json, r.input_tokens,
+                               s.next_due_at, s.last_status, s.last_error, s.failures, s.last_run_at,
+                               s.watermark_json)
+               FROM dream_task_runs r JOIN dream_schedules s USING (level, owner_id, task)
+              ORDER BY r.id",
+        ).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+    let owner = OwnerKey::project("pj-a");
+    let seed = || {
+        let mut conn = ContextDb::fresh_in_memory();
+        for outcome in [
+            "waiting",
+            "failed",
+            "budget_stopped",
+            "lease_lost",
+            "applied",
+            "nothing_to_do",
+        ] {
+            store::ensure_schedule(&conn, &owner, outcome, CRON, START).unwrap();
+            store::due_at(&conn, &owner, outcome, START - 1).unwrap();
+            let run = claim(&mut conn, &owner, outcome, CLASSIFY, START);
+            store::finish_run(
+                &conn,
+                run,
+                &store::RunEnd {
+                    outcome: outcome.into(),
+                    input_tokens: 17,
+                    batches: vec![serde_json::json!({"model": "p/a"})],
+                    ..store::RunEnd::default()
+                },
+                START,
+            )
+            .unwrap();
+            let end = match outcome {
+                "waiting" => store::Settled::Waiting {
+                    until: START + 300_000,
+                    reason: "full".into(),
+                },
+                "lease_lost" | "failed" => store::Settled::Failed {
+                    error: outcome.into(),
+                },
+                status => store::Settled::Ran { status },
+            };
+            store::settle_slot(
+                &conn,
+                &due(&conn, &owner, outcome),
+                &end,
+                Some(&serde_json::json!({"cursor": 1})),
+                START,
+            )
+            .unwrap();
+        }
+        conn
+    };
+    let base = seed();
+    // Closing open rows by itself does not settle a schedule.
+    assert_eq!(
+        store::close_interrupted(&base, START + DELAY_MS).unwrap(),
+        0
+    );
+    let mut resumed = seed();
+    assert_eq!(
+        recover(&mut resumed, START + DELAY_MS, |_| true)
+            .unwrap()
+            .closed,
+        0
+    );
+    assert_eq!(snapshot(&base), snapshot(&resumed));
+}
+
+#[test]
+fn restart_counts_interruptions_across_an_account_wait_but_does_not_count_the_wait() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    conn.execute(
+        "UPDATE dream_task_runs SET input_tokens = 20 WHERE id = ?1",
+        [first],
+    )
+    .unwrap();
+    assert_eq!(
+        recover(&mut conn, START, |_| true).unwrap().retries[0].number,
+        1
+    );
+
+    let at = START + DELAY_MS;
+    let waiting_due = due(&conn, &owner, CLASSIFY);
+    let wait = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
+    let reset = at + 1;
+    let carry = store::resumed_budget(&conn, &waiting_due, wait).unwrap();
+    assert_eq!(carry.carry, Some((first, 20)));
+    assert!(!carry.last_waited);
+    store::finish_run(
+        &conn,
+        wait,
+        &store::RunEnd {
+            outcome: "waiting".into(),
+            input_tokens: 5,
+            batches: vec![serde_json::json!({"wait_until": reset, "resumed_run": first})],
+            ..store::RunEnd::default()
+        },
+        at,
+    )
+    .unwrap();
+    store::settle_slot(
+        &conn,
+        &waiting_due,
+        &store::Settled::Waiting {
+            until: reset,
+            reason: "full".into(),
+        },
+        None,
+        at,
+    )
+    .unwrap();
+    assert!(recover(&mut conn, reset, |_| true)
+        .unwrap()
+        .retries
+        .is_empty());
+
+    let retry = due(&conn, &owner, CLASSIFY);
+    let current = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, reset);
+    let carry = store::resumed_budget(&conn, &retry, current).unwrap();
+    assert_eq!(carry.carry, Some((wait, 25)));
+    assert!(carry.last_waited);
+    assert_eq!(
+        recover(&mut conn, reset, |_| true).unwrap().retries[0].number,
+        2
+    );
+}
+
+#[test]
+fn restart_checkpoints_only_the_current_writer_of_an_open_run() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    let id = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    let first_expiry = START + 10;
+    store::lock(&mut conn, &owner, HOLDER, CLASSIFY, START, first_expiry).unwrap();
+    let spent = |conn: &Connection| {
+        conn.query_row(
+            "SELECT input_tokens FROM dream_task_runs WHERE id = ?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    checkpoint(&conn, id, "other", 100, 0, START).unwrap();
+    assert_eq!(spent(&conn), 0);
+    checkpoint(&conn, id, HOLDER, 7, 0, START).unwrap();
+    assert_eq!(spent(&conn), 7);
+    checkpoint(&conn, id, HOLDER, 100, 0, first_expiry).unwrap();
+    assert_eq!(spent(&conn), 7);
+    store::lock(
+        &mut conn,
+        &owner,
+        HOLDER,
+        "different-task",
+        first_expiry,
+        first_expiry + 10,
+    )
+    .unwrap();
+    checkpoint(&conn, id, HOLDER, 100, 0, first_expiry).unwrap();
+    assert_eq!(spent(&conn), 7);
+    store::lock(
+        &mut conn,
+        &owner,
+        HOLDER,
+        CLASSIFY,
+        first_expiry + 10,
+        first_expiry + 20,
+    )
+    .unwrap();
+    store::close_interrupted(&conn, first_expiry + 10).unwrap();
+    checkpoint(&conn, id, HOLDER, 100, 0, first_expiry + 10).unwrap();
+    assert_eq!(spent(&conn), 7);
+}

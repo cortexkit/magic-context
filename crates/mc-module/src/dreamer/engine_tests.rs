@@ -10,6 +10,10 @@ use crate::dreamer::run::tests::{Client, Ends};
 use crate::dreamer::task::{Applied, Batch, Task, TaskContext};
 use crate::summary::fit::Window;
 
+#[cfg(unix)]
+#[path = "engine_restart_tests.rs"]
+mod restart_tests;
+
 const PROJECT: &str = "pj-test";
 /// A folder that exists, for a project whose tasks read none of its files:
 /// a run starts only in a folder that exists.
@@ -965,7 +969,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
             failures: 0,
             watermark: None,
         };
-        let run_id = begin_run(&db, &due, kind, &profile).unwrap();
+        let run_id = begin_run(&db, &due, kind, &profile, None).unwrap();
         let (ends, reason) = if state == states::PAUSED {
             (
                 vec![Ends::restart(vec![Ends::NoResult])],

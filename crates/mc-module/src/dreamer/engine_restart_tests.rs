@@ -1,0 +1,155 @@
+use super::*;
+
+const OLD_HOLDER: &str = "ck-mc:2147483647";
+const KIND: &str = tasks::classify::KIND;
+
+struct FromApplied;
+
+impl Task for FromApplied {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        let next: usize = context
+            .db
+            .with_connection(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM applied_batches", [], |row| {
+                    crate::store::read_unsigned(row, 0)
+                })
+            })
+            .map_err(|error: rusqlite::Error| error.to_string())?;
+        Ok((next..3)
+            .map(|index| Box::new(FakeBatch(index)) as Box<dyn Batch>)
+            .collect())
+    }
+}
+
+fn restarting_engine(holder: &str, db: &ContextDb, settings: &Settings) -> Arc<Engine> {
+    let engine = Arc::new(
+        Engine::new(holder, vec![Box::new(FromApplied)])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    engine.see_project(db, PROJECT, FOLDER, profile(), settings, 1);
+    engine
+}
+
+fn fixture() -> (tempfile::TempDir, Arc<ContextDb>) {
+    let (dir, db) = store();
+    db.with_connection(|conn| {
+        conn.execute_batch("CREATE TABLE applied_batches(run INTEGER, batch INTEGER)")
+    })
+    .unwrap();
+    (dir, db)
+}
+
+type Spend = (Option<String>, Option<i64>, i64, Option<String>);
+
+fn spend(db: &ContextDb) -> Vec<Spend> {
+    db.with_connection(|conn| {
+        conn.prepare(
+            "SELECT outcome, ended_at, input_tokens, error FROM dream_task_runs ORDER BY id",
+        )?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()
+    })
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
+    let settings = Settings {
+        budget_tokens: 200_000,
+        ..Settings::default()
+    };
+    let (_baseline_dir, baseline) = fixture();
+    let unbroken = restarting_engine("unbroken", &baseline, &settings);
+    make_due(&baseline);
+    let reference = Arc::new(Client::new(
+        &["p/a"],
+        &[Ends::Spent("ok", 90_000), Ends::Spent("ok", 110_000)],
+    ));
+    unbroken.tick(&baseline, &reference, &settings, now_ms());
+    settled(&unbroken).await;
+    let reference_run = &spend(&baseline)[0];
+    assert_eq!(reference_run.0.as_deref(), Some("budget_stopped"));
+    assert_eq!(reference_run.2, 200_000);
+
+    let (_dir, db) = fixture();
+    let old = restarting_engine(OLD_HOLDER, &db, &settings);
+    make_due(&db);
+    let cut = Arc::new(Client::new(
+        &["p/a"],
+        &[Ends::Spent("ok", 90_000), Ends::Active],
+    ));
+    let work = {
+        let db = db.clone();
+        let cut = cut.clone();
+        let settings = settings.clone();
+        tokio::spawn(async move {
+            let due = db
+                .with_connection(|conn| store::due(conn, now_ms()))
+                .unwrap()
+                .remove(0);
+            old.run_due(&db, &*cut, &settings, due, PROJECT, FOLDER, &profile())
+                .await;
+        })
+    };
+    for _ in 0..500 {
+        if cut.children().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        cut.children().len(),
+        2,
+        "cut the run with its second send in flight"
+    );
+    work.abort();
+    assert!(work.await.unwrap_err().is_cancelled());
+    assert_eq!(spend(&db), [(None, None, 90_000, None)]);
+    assert_eq!(locks(&db), 1);
+
+    let engine = restarting_engine("new", &db, &settings);
+    let start = now_ms();
+    engine.start(&db, start);
+    let retry = start + 120_000;
+    assert_eq!(
+        spend(&db),
+        [(Some("interrupted".into()), Some(start), 90_000, None)]
+    );
+    assert_eq!(schedule(&db).3, Some(retry));
+    assert_eq!(locks(&db), 0);
+    let resumed = Arc::new(Client::new(&["p/a"], &[Ends::Spent("ok", 110_000)]));
+    engine.tick(&db, &resumed, &settings, retry - 1);
+    settled(&engine).await;
+    assert_eq!(runs(&db).len(), 1);
+    engine.tick(&db, &resumed, &settings, retry);
+    settled(&engine).await;
+
+    let rows = spend(&db);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].0, reference_run.0);
+    assert_eq!(rows[0].2 + rows[1].2, reference_run.2);
+    assert!(rows[1]
+        .3
+        .as_ref()
+        .unwrap()
+        .starts_with("used 200000 of 200000 tokens"));
+    let children = resumed.children();
+    assert_eq!(children.len(), 1);
+    assert!(!cut.children().contains(&children[0]));
+    let applied: Vec<i64> = db
+        .with_connection(|conn| {
+            conn.prepare("SELECT batch FROM applied_batches ORDER BY rowid")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap();
+    assert_eq!(applied, [0, 1]);
+}

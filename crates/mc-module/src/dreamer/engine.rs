@@ -53,7 +53,7 @@ use super::lease::{self, Clock, Lease, RoleLeases, Standing};
 use super::run::{self, TaskError, TaskReply, TaskRun};
 use super::store::{self, OwnerKey, RunEnd, Settled};
 use super::task::{Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskContext};
-use super::tasks;
+use super::{restart, tasks};
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
 use crate::memory_profile::Profile;
@@ -77,7 +77,7 @@ pub struct Settings {
     /// listed runs on its default schedule.
     pub schedules: HashMap<String, String>,
     /// The input and output token budget for a scheduled occurrence,
-    /// including any retries after account waits.
+    /// including retries after account waits or a module restart.
     pub budget_tokens: u64,
     /// The projects the dreamer runs for, by id; `None` for every project
     /// with a session in this process. The dreamer then acts as if only
@@ -381,14 +381,38 @@ impl Engine {
         }
     }
 
-    /// Close the runs a stopped process left open. Called once at start.
+    /// Close the runs a stopped process left open and recover eligible slots.
+    /// Called once at start, before dispatch can read the schedules.
     pub fn start(&self, db: &ContextDb, now: i64) {
-        match db.with_connection(|conn| store::close_interrupted(conn, now)) {
-            Ok(0) => {}
-            Ok(closed) => tracing::info!(
-                closed_count = %closed,
-                "ck-mc: dreamer: runs left open by a stopped process were marked interrupted"
-            ),
+        match db.with_connection(|conn| restart::recover(conn, now, restart::holder_is_gone)) {
+            Ok(recovery) => {
+                if recovery.closed > 0 {
+                    tracing::info!(
+                        closed_count = %recovery.closed,
+                        "ck-mc: dreamer: runs left open by a stopped process were marked interrupted"
+                    );
+                }
+                for retry in recovery.retries {
+                    tracing::info!(
+                        kind = %retry.kind,
+                        resume = %retry.number,
+                        spend = "checkpointed",
+                        "ck-mc: dreamer: an interrupted task is due again in the same slot"
+                    );
+                }
+                for kind in recovery.limited {
+                    tracing::info!(
+                        %kind,
+                        "ck-mc: dreamer: an interrupted task reached the same-slot resume limit"
+                    );
+                }
+                for kind in recovery.unproven {
+                    tracing::info!(
+                        %kind,
+                        "ck-mc: dreamer: an interrupted task could not resume because its previous writer was not proven stopped"
+                    );
+                }
+            }
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: dreamer: closing interrupted runs failed")
             }
@@ -1403,7 +1427,7 @@ impl Engine {
             failures: 0,
             watermark: None,
         };
-        let (run, end) = match begin_run(db, &due, kind, &seen.profile) {
+        let (run, end) = match begin_run(db, &due, kind, &seen.profile, None) {
             Ok(run_id) => {
                 tracing::info!(
                     %run_id,
@@ -1650,7 +1674,7 @@ impl Engine {
             close(leases).await;
             return;
         }
-        let end = match begin_run(db, &due, &kind, profile) {
+        let end = match begin_run(db, &due, &kind, profile, Some(&self.holder)) {
             Ok(run_id) => {
                 self.run_task(
                     db,
@@ -1950,7 +1974,7 @@ impl Engine {
             release(self);
             return Err(RunNowRefused::NotSeen);
         }
-        let run_id = match begin_run(db, &due, kind, &profile) {
+        let run_id = match begin_run(db, &due, kind, &profile, None) {
             Ok(run_id) => run_id,
             Err(error) => {
                 let _ = db.with_connection(|conn| store::unlock(conn, &due.owner, &self.holder));
@@ -2275,27 +2299,28 @@ impl Engine {
                 }
             }
         }
-        let (resumed_run, carried) =
-            match db.with_connection(|conn| store::resumed_budget(conn, due, run_id)) {
-                Ok(Some((prior, tokens))) => {
-                    tracing::info!(
-                        %run_id,
-                        task = %due.task,
-                        owner_id = %due.owner.owner_id,
-                        %tokens,
-                        "ck-mc: dreamer: a run carried over tokens from account waits"
-                    );
-                    (Some(prior), tokens)
-                }
-                Ok(None) => (None, 0),
-                Err(error) => {
-                    end.outcome = "failed".into();
-                    end.error = Some(format!(
-                        "reading the scheduled occurrence's token spend: {error}"
-                    ));
-                    return;
-                }
-            };
+        let budget = match db.with_connection(|conn| store::resumed_budget(conn, due, run_id)) {
+            Ok(budget) => budget,
+            Err(error) => {
+                end.outcome = "failed".into();
+                end.error = Some(format!(
+                    "reading the scheduled occurrence's token spend: {error}"
+                ));
+                return;
+            }
+        };
+        let (resumed_run, carried) = budget.carry.map_or((None, 0), |(prior, tokens)| {
+            if budget.last_waited {
+                tracing::info!(
+                    %run_id,
+                    task = %due.task,
+                    owner_id = %due.owner.owner_id,
+                    %tokens,
+                    "ck-mc: dreamer: a run carried over tokens from account waits"
+                );
+            }
+            (Some(prior), tokens)
+        });
         // The run's children are attributed to the task, and to the project
         // when a project owns the run; a workspace's or the person's run
         // serves no one project.
@@ -2367,6 +2392,33 @@ impl Engine {
                 }),
             };
             let result = run::run(client, &job, batch.as_ref()).await;
+            if budget.journaled {
+                let usage = match &result {
+                    Ok(reply) => reply.usage.as_ref(),
+                    Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
+                    Err(TaskError::AccountWait(_, usage)) => usage.as_deref(),
+                    Err(TaskError::BudgetStopped(usage) | TaskError::Failed { usage, .. }) => {
+                        usage.as_ref()
+                    }
+                };
+                let (input, output) = run::usage_tokens(usage);
+                if (input != 0 || output != 0)
+                    && db
+                        .with_connection(|conn| {
+                            restart::checkpoint(
+                                conn,
+                                run_id,
+                                &self.holder,
+                                end.input_tokens.saturating_add(input),
+                                end.output_tokens.saturating_add(output),
+                                now_ms(),
+                            )
+                        })
+                        .is_err()
+                {
+                    tracing::warn!("ck-mc: dreamer: checkpointing a batch's token spend failed");
+                }
+            }
             // Nor is an answer written once that is learned while the batch
             // ran; what it cost is still counted.
             if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
@@ -2690,9 +2742,11 @@ fn begin_run(
     due: &store::Due,
     kind: &str,
     profile: &Profile,
+    scheduled_holder: Option<&str>,
 ) -> Result<i64, String> {
-    match db.with_connection(|conn| {
-        store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms())
+    match db.with_connection(|conn| match scheduled_holder {
+        Some(holder) => restart::start_run(conn, due, kind, &profile.name, now_ms(), holder),
+        None => store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms()),
     }) {
         Ok(id) => {
             tell(db, &due.owner);
