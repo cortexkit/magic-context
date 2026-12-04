@@ -1,3 +1,4 @@
+import { type LiftedItemMatch, matchLiftedMessage } from "./lifted-reasoning-pi";
 import {
 	hookCleanedTextMatchesBlock,
 	isPiDropPlaceholder,
@@ -261,10 +262,14 @@ export function piResponsesAssistantTexts(
 			"openai-codex-responses",
 		].includes(model?.api ?? "");
 	let unsigned = false;
+	// Set when a stored item stands for several prepared text blocks, so the
+	// rebuilt forms differ from the native one in their number of rows.
+	let severalBlocks = false;
+	let lifted: readonly LiftedItemMatch[] | undefined | null = null;
 	let nativeChoices: Map<number, readonly string[]> | undefined;
 	let rebuiltChoices: Map<number, readonly string[]> | undefined;
-	for (const value of payload.items) {
-		const item = object(value);
+	for (let itemIndex = 0; itemIndex < payload.items.length; itemIndex++) {
+		const item = object(payload.items[itemIndex]);
 		if (item?.type === "reasoning") continue;
 		if (item?.type === "function_call" || item?.type === "custom_tool_call") {
 			output = true;
@@ -291,12 +296,44 @@ export function piResponsesAssistantTexts(
 		} catch {
 			return texts;
 		}
-		const signed =
+		const identityMatches =
 			signature?.v === 1 &&
 			typeof signature.id === "string" &&
 			item.id === signature.id &&
-			item.phase === signature.phase &&
-			nativeTextMatchesBlock(text, block.text as string);
+			item.phase === signature.phase;
+		let signed =
+			identityMatches && nativeTextMatchesBlock(text, block.text as string);
+		// Oh My Pi lifts reasoning the model wrote inline in its reply into a
+		// thinking block of its own, while the stored item keeps the original
+		// text and a warm request sends it. Accept the stored text when it is
+		// exactly this item's prepared blocks written back out (see
+		// `matchLiftedMessage`); the blocks may be several text blocks signed
+		// with this item's id.
+		let blockCount = 1;
+		if (!signed && identityMatches && allowUnsigned) {
+			if (lifted === null)
+				lifted = matchLiftedMessage(message.content, payload.items);
+			const match = lifted?.find((entry) => entry.itemIndex === itemIndex);
+			if (
+				match &&
+				match.textBlocks.every(
+					(contentIndex, offset) =>
+						(message.content as unknown[])[contentIndex] ===
+						blocks[bound + offset],
+				)
+			) {
+				signed = true;
+				blockCount = match.textBlocks.length;
+			}
+		}
+		if (blockCount > 1) {
+			bound += blockCount;
+			severalBlocks = true;
+			if (!/\S/u.test(text)) continue;
+			output = true;
+			replay.push(textIdentity(wellFormed(text), phase));
+			continue;
+		}
 		if (!signed) {
 			// OMP removes the signature when its assistant-message hook rewrites
 			// text, yet whenever native replay is warm it still sends the stored
@@ -375,7 +412,11 @@ export function piResponsesAssistantTexts(
 	// historical tag strip is written into the paired native item as well (`rewriteNativeAssistantTexts`,
 	// `applyNativeResponseTagReplayPi`), so both alternatives carry the pass's
 	// choice and a request still holding the stored native bytes is refused.
-	if (unsigned && alternatives) {
+	//
+	// A stored item that stands for several text blocks is replayed as one row
+	// but rebuilt as one row per block, which per-row choices cannot express;
+	// it offers the same two whole-request plans.
+	if ((unsigned || severalBlocks) && alternatives) {
 		alternatives.fallback = texts;
 		alternatives.cold = piResponsesColdReplayable(payload.items)
 			? replay

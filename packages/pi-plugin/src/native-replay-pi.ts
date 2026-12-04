@@ -3,6 +3,11 @@ import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
 import {
+	isUnsignedThinking,
+	type LiftedSpan,
+	matchLiftedMessage,
+} from "./lifted-reasoning-pi";
+import {
 	concatenateOutputText,
 	isPiResponsesTextPhase,
 } from "./pi-responses-output-text";
@@ -471,6 +476,21 @@ export function piNativeDropWireMismatch(
 	return undefined;
 }
 
+/** Replace one stored item in the prepared copy of a message's native history. */
+function replaceNativeItem(
+	envelope: NativeEnvelope,
+	itemIndex: number,
+	item: Record<string, unknown>,
+): void {
+	// Copy only the path to the item. Every other item keeps its bytes and
+	// relative order, and the session file is never touched.
+	const items = envelope.items.slice();
+	items[itemIndex] = item;
+	envelope.items = items;
+	envelope.payload = { ...envelope.payload, items };
+	envelope.message.providerPayload = envelope.payload;
+}
+
 /**
  * Mirror prepared text edits without converting or discarding opaque native history.
  *
@@ -535,11 +555,10 @@ export function rewriteNativeAssistantTexts(
 				const item = envelope.items[slot.itemIndex] as Record<string, unknown>;
 				const first = (item.content as Record<string, unknown>[])[0];
 				const outputs = [{ ...first, text: part.text.replace(TAG_LABEL, "") }];
-				const items = envelope.items.slice();
-				items[slot.itemIndex] = { ...item, content: outputs };
-				envelope.items = items;
-				envelope.payload = { ...envelope.payload, items };
-				envelope.message.providerPayload = envelope.payload;
+				replaceNativeItem(envelope, slot.itemIndex, {
+					...item,
+					content: outputs,
+				});
 				continue;
 			}
 		}
@@ -599,14 +618,199 @@ export function rewriteNativeAssistantTexts(
 		const nextContent =
 			multipartText === undefined ? (nativeContent as unknown[]).slice() : [];
 		nextContent[outputIndex] = { ...output, text: part.text };
-		// Copy only the path to the selected text. Reasoning, IDs, signatures and
-		// native-only fields retain their bytes and relative order.
-		const items = envelope.items.slice();
-		items[match.itemIndex] = { ...match.item, content: nextContent };
-		envelope.items = items;
-		envelope.payload = { ...envelope.payload, items };
-		envelope.message.providerPayload = envelope.payload;
+		replaceNativeItem(envelope, match.itemIndex, {
+			...match.item,
+			content: nextContent,
+		});
 	}
+}
+
+/**
+ * What the lifted-span strip needs to know about one stored message item, read
+ * from the message as the host handed it over: the message's thinking texts by
+ * position, and the spans each thinking block took in the item text.
+ */
+interface LiftedItemRecord {
+	readonly thinking: readonly string[];
+	readonly spans: ReadonlyMap<number, readonly LiftedSpan[]>;
+}
+
+/**
+ * Stored items whose text holds lifted reasoning, keyed by item id, phase and
+ * text. A key that two messages share maps to null: neither can be told apart
+ * at the end of the pass.
+ */
+export type PiLiftedSnapshot = ReadonlyMap<string, LiftedItemRecord | null>;
+
+function liftedItemKey(item: Record<string, unknown>, text: string): string {
+	return JSON.stringify([item.id, item.phase ?? null, text]);
+}
+
+function thinkingParts(content: readonly unknown[]): Record<string, unknown>[] {
+	return content.filter(
+		(block): block is Record<string, unknown> =>
+			isRecord(block) && block.type === "thinking",
+	);
+}
+
+/**
+ * Record, before any lane of the pass edits the messages, every stored
+ * message item whose text holds reasoning Oh My Pi lifted into a thinking
+ * block (see `matchLiftedMessage`). Only an assistant message with a
+ * Responses history payload and an unsigned thinking block with text is read;
+ * every other message costs one scan of its content. Keeps strings and
+ * offsets, never a copy of a part.
+ */
+export function snapshotLiftedNativeItems(
+	messages: readonly unknown[],
+): PiLiftedSnapshot | undefined {
+	let snapshot: Map<string, LiftedItemRecord | null> | undefined;
+	for (const message of messages) {
+		if (
+			!isRecord(message) ||
+			message.role !== "assistant" ||
+			!Array.isArray(message.content)
+		)
+			continue;
+		const payload = message.providerPayload;
+		if (
+			!isRecord(payload) ||
+			payload.type !== "openaiResponsesHistory" ||
+			!Array.isArray(payload.items) ||
+			!message.content.some(
+				(block) =>
+					isUnsignedThinking(block) &&
+					(block as { thinking: string }).thinking.length > 0,
+			)
+		)
+			continue;
+		const matches = matchLiftedMessage(message.content, payload.items);
+		if (!matches) continue;
+		let thinking: string[] | undefined;
+		for (const match of matches) {
+			// An item with no span equals its text blocks: nothing to take out.
+			if (match.spans.size === 0) continue;
+			thinking ??= thinkingParts(message.content).map((block) =>
+				typeof block.thinking === "string" ? block.thinking : "",
+			);
+			const key = liftedItemKey(
+				payload.items[match.itemIndex] as Record<string, unknown>,
+				match.itemText,
+			);
+			snapshot ??= new Map();
+			snapshot.set(
+				key,
+				snapshot.has(key) ? null : { thinking, spans: match.spans },
+			);
+		}
+	}
+	return snapshot;
+}
+
+/** What `stripEmptiedLiftedSpans` did on one pass. */
+export interface PiLiftedStripOutcome {
+	/** Stored items whose prepared copy lost spans. */
+	items: number;
+	/** Spans taken out, tags included. */
+	spans: number;
+	/** Recorded items left as they are because their blocks could not be paired. */
+	skipped: number;
+}
+
+/**
+ * Take the spans of every lifted thinking block Magic Context emptied or
+ * removed in this pass out of the prepared copy of its stored item, so a warm
+ * request no longer sends reasoning the prepared message does not hold.
+ *
+ * Runs once at the end of the pass, after every lane that empties thinking
+ * (reasoning clearing empties it in place) or removes thinking parts (the
+ * binding-mismatch strips), and before the request the check compares
+ * against is taken from these messages. An item is found by id, phase and its
+ * unchanged text; an item another lane already rewrote (a drop) no longer
+ * matches and is left alone. Its message's thinking parts pair with the
+ * recorded ones by position: with the same count each one must still hold its
+ * original text or be empty, and with none left all were removed. Any other
+ * shape is left untouched and counted in `skipped`. A pass that empties
+ * nothing leaves every item byte for byte as it is, and replaying the same
+ * decisions on a later pass gives the same bytes.
+ */
+export function stripEmptiedLiftedSpans(
+	messages: readonly unknown[],
+	snapshot: PiLiftedSnapshot | undefined,
+): PiLiftedStripOutcome {
+	const outcome: PiLiftedStripOutcome = { items: 0, spans: 0, skipped: 0 };
+	if (!snapshot?.size) return outcome;
+	for (const message of messages) {
+		const envelope = getNativeEnvelope(message);
+		if (
+			!envelope ||
+			envelope.message.role !== "assistant" ||
+			!Array.isArray(envelope.message.content)
+		)
+			continue;
+		const content = envelope.message.content;
+		let thinking: Record<string, unknown>[] | undefined;
+		for (let itemIndex = 0; itemIndex < envelope.items.length; itemIndex++) {
+			const item = envelope.items[itemIndex];
+			if (
+				!isRecord(item) ||
+				item.type !== "message" ||
+				item.role !== "assistant" ||
+				!Array.isArray(item.content) ||
+				item.content.length === 0
+			)
+				continue;
+			const text = concatenateOutputText(item.content);
+			if (text === undefined) continue;
+			const key = liftedItemKey(item, text);
+			if (!snapshot.has(key)) continue;
+			const record = snapshot.get(key);
+			if (!record) {
+				outcome.skipped++;
+				continue;
+			}
+			thinking ??= thinkingParts(content);
+			const current = thinking;
+			let emptied: number[];
+			if (current.length === 0) emptied = [...record.spans.keys()];
+			else if (
+				current.length === record.thinking.length &&
+				current.every(
+					(block, index) =>
+						block.thinking === record.thinking[index] || block.thinking === "",
+				)
+			)
+				emptied = [...record.spans.keys()].filter(
+					(ordinal) => current[ordinal].thinking === "",
+				);
+			else {
+				outcome.skipped++;
+				continue;
+			}
+			if (emptied.length === 0) continue;
+			const spans = emptied
+				.flatMap((ordinal) => record.spans.get(ordinal) ?? [])
+				.sort((a, b) => a[0] - b[0]);
+			let next = "";
+			let at = 0;
+			for (const [start, end] of spans) {
+				next += text.slice(at, start);
+				at = end;
+			}
+			next += text.slice(at);
+			// Every part is an output_text (concatenateOutputText checked it); the
+			// host joins them without separators, so one part with the joined
+			// text replays the same way.
+			const first = item.content[0] as Record<string, unknown>;
+			replaceNativeItem(envelope, itemIndex, {
+				...item,
+				content: [{ ...first, text: next }],
+			});
+			outcome.items++;
+			outcome.spans += spans.length;
+		}
+	}
+	return outcome;
 }
 
 function hasRedactedThinkingContent(message: Record<string, unknown>): boolean {

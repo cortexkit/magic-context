@@ -417,6 +417,8 @@ import {
 import {
 	canClearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
+	snapshotLiftedNativeItems,
+	stripEmptiedLiftedSpans,
 } from "./native-replay-pi";
 import {
 	applyNativeReasoningReplayPi,
@@ -5381,6 +5383,10 @@ export function registerPiContextHandler(
 					})()
 				: undefined;
 			const requestToolsChange = requestToolsRelease?.change ?? null;
+			// Read lifted reasoning from the messages exactly as the host handed
+			// them over, before the start-order strip below or any pipeline stage
+			// edits them; the end of the pass compares the final blocks with this.
+			const liftedReasoning = snapshotLiftedNativeItems(event.messages);
 			// Binding-mismatch strips normally run on the final array at the end of
 			// the pass, so every stage sees the same thinking on every pass. A
 			// session whose strips predate that order keeps stripping here, before
@@ -7797,6 +7803,19 @@ export function registerPiContextHandler(
 					);
 				}
 			}
+			// Every lane that empties or removes thinking has run by now, and the
+			// request check builds its prepared side from the messages this pass
+			// returns, so the stored items it compares already lack the spans of
+			// emptied lifted reasoning.
+			const liftedStrip = stripEmptiedLiftedSpans(
+				outputMessages,
+				liftedReasoning,
+			);
+			if (liftedStrip.items > 0 || liftedStrip.skipped > 0)
+				sessionLog(
+					sessionId,
+					`lifted reasoning spans removed from stored items: items=${liftedStrip.items} spans=${liftedStrip.spans} skipped=${liftedStrip.skipped}`,
+				);
 			publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
