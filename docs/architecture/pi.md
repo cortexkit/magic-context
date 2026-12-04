@@ -14,7 +14,7 @@ Read `PARITY.md` before changing anything here that has an OpenCode counterpart.
 - `packages/pi-plugin/src/system-entry-pi.ts`, `compaction-marker-manager-pi.ts`: Pi system entries and compaction checkpoints.
 - `packages/pi-plugin/src/clone-inheritance.ts`, `packages/plugin/src/features/magic-context/storage-clone.ts`: state inheritance on fork.
 - `packages/pi-plugin/src/subagent-runner.ts`, `subagent-entry.ts`, `pi-historian-runner.ts`, `dreamer/`: hidden-agent execution.
-- `packages/pi-plugin/src/pi-context-refusal.ts`: the refusal guard.
+- `packages/pi-plugin/src/pi-context-refusal.ts`: the refusal guard, and on Oh My Pi the request check.
 - `packages/pi-plugin/src/ctx-reduce-nudge-pi.ts`, `served-array-ledger.ts`, `provider-error-recovery-pi.ts`, `pi-boot-deadline.ts`.
 - `packages/plugin/src/shared/harness-provider-map.ts`: provider-id translation between OpenCode and Pi model references.
 
@@ -65,6 +65,20 @@ In pi-web, several sessions share one process. Startup maintenance runs once per
 ## Refusal guard
 
 Pi catches exceptions from context handlers and continues with the original messages, which would send an unmanaged prompt. `registerPiGuardedContext` wraps both the main context handler and the fail-closed handler: when either throws, it logs the error, appends a display-only `magic-context-turn-refused` entry asking the user to resend, and calls `ctx.abort()`. The entry is never shown to the model.
+
+## The request check on Oh My Pi
+
+The context hook hands the host a transformed message list, but the host builds the provider request afterwards, from that list and from state of its own. On Oh My Pi the plugin therefore looks at each request once more, just before it is sent (`before_provider_request` in `pi-context-refusal.ts`; the comparison is in `pi-dispatch-structure.ts`). It compares the request with what the transform prepared and refuses the turn on a difference, with the same `magic-context-turn-refused` entry as the refusal guard. The log line `dispatch structure refused:` names the first row that differed, with lengths and fingerprints and no message text. The check exists so that a request can never silently carry content the transform removed, or a changed version of content it kept. Plain Pi does not run this comparison.
+
+Rows are compared in order. For each row the check compares:
+
+- its role;
+- for an assistant reply on the Responses APIs, the text of each message and its phase; a reply that the host may send in more than one correct form (replayed as stored, or rebuilt from its visible text after a model switch) is accepted in each of those forms, exactly;
+- the placeholder of an assistant reply the transform dropped;
+- images, where the plugin decides which images a request carries;
+- the number and the ids of tool calls, and the number and the ids of tool results.
+
+It does not compare the arguments of a tool call or the content of a tool result, and it compares the text of a user message only for rows the plugin wrote itself. So a tool result that carries other content than the prepared row, including the original output in place of a `[dropped §N§]` placeholder, passes the check. A stock host builds every tool result from the row the transform returned, so this takes another extension or a host fault. Skill prompts and file mentions that Oh My Pi sends as `developer` messages at the start of a Codex Responses request are matched by role and position, not by text; the transform never edits or removes those messages.
 
 ## The model's own tag prefix
 
