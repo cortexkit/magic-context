@@ -8,7 +8,8 @@ import { resolvePiPackageJson } from "../src/pi-runner/spawn";
 // A native Oh My Pi subagent on the Codex Responses API: its agent definition
 // autoloads skills and its assignment mentions a file. Oh My Pi sends each
 // skill prompt and the file text as a developer item. From 19.4 the child has
-// no Magic Context history head, so those items lead the request; before the
+// none of the user rows Magic Context puts at the start of a main session (its
+// history summary and memories), so those items lead the request; before the
 // leading rows were modeled, the request check dropped them as instructions and
 // refused the child's first request (expectedRows=8 actualRows=2).
 
@@ -148,7 +149,7 @@ async function runChild(scenario: { skills: boolean; mention: boolean }) {
 			const refusals = existsSync(log)
 				? readFileSync(log, "utf8")
 						.split("\n")
-						.filter((line) => line.includes("dispatch structure refused") || line.includes("dispatch leading rows"))
+						.filter((line) => /dispatch structure refused|dispatch leading rows|expectedRows=/u.test(line))
 				: [];
 			throw new Error(
 				`child request did not reach the mock (delegated=${delegated}); ${refusals.join(" | ") || "no refusal logged"}`,
