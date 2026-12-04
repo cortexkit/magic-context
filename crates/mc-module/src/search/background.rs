@@ -464,9 +464,11 @@ async fn batch<C: RunnerClient>(
     mark: &mut Mark,
     activity: &mut Activity,
 ) -> Result<Progress<bool>, String> {
-    // Avoid reading the runner or taking SQLite's write lock when the chat
-    // already has a move fence. If the mover publishes a fence after this
-    // read, the check inside the write transaction sees it.
+    // A chat that is being moved to another name, or has moved away, has a
+    // move record in the store, and nothing may be indexed for it. Check
+    // that first, so such a chat costs no runner read and no write lock. If
+    // the mover writes its record after this read, the check inside the
+    // write transaction sees it.
     if let Some(hold) = write_hold(conn, &key.harness, &key.session).map_err(|e| e.to_string())? {
         return Ok(Progress::Stopped(hold));
     }

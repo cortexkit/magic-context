@@ -107,7 +107,8 @@ fn same_finished_move(got: (&Fixture, &Moved), uncapped: (&Fixture, &Moved)) {
         {
             let (table, keyed) = table.unwrap();
             let sql = if table == "schema_migrations_meta" {
-                // Unit count and cursor depend on cuts, not the finished chat.
+                // How many saved units a plan has, and the step counter, depend on where
+                // the text limit split the plan, not on the finished chat.
                 assert_eq!(
                     crate::move_batches::record(&got, &progress)
                         .unwrap()
