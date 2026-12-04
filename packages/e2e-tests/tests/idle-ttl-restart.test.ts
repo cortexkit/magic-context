@@ -368,6 +368,11 @@ export default async (ctx) => {
 		});
 		const harness = h;
 		const session = await createFreshSession(h);
+		const responseClock = () => (
+			harness.contextDb().prepare(
+				"SELECT last_response_time FROM session_meta WHERE session_id = ? AND harness = ?",
+			).get(session, harness.harnessId) as { last_response_time: number }
+		).last_response_time;
 		const turns: Turn[] = [];
 		const inventories: unknown[] = [];
 		const logs = () =>
@@ -381,7 +386,18 @@ export default async (ctx) => {
 		const turn = async (label: string, text = label): Promise<Turn> => {
 			const start = Date.now();
 			const count = harness.requests().length;
-			await harness.sendPrompt(session, text, { timeoutMs: 90_000 });
+			const reply = await harness.sendPrompt(session, text, { timeoutMs: 90_000 });
+			if (abortAndChange && !RUST_MODE) {
+				const assistant = (reply as { data: { info: { id: string; time: { completed: number } } } }).data.info;
+				expect(assistant.time.completed).toBeGreaterThan(0);
+				// The terminal assistant event can arrive after the HTTP reply. Fence
+				// its clock write so it cannot overwrite the fixture's aged reading.
+				await harness.waitFor(() => responseClock() === assistant.time.completed,
+					{ timeoutMs: 60_000, label: `${assistant.id} completion clock` },
+				).catch((error: unknown) => {
+					throw new Error(`Watchdog waiting for ${assistant.id} completion clock\n${logs().slice(-8000)}`, { cause: error });
+				});
+			}
 			await harness.waitForMockQuiescence();
 			// Host title generation has no context transform. Do not count it
 			// as another pass or compare its unrelated prompt with the session.
@@ -475,12 +491,13 @@ export default async (ctx) => {
 			expect(h.dataDir).toBe(dataDir);
 		}
 		inventories.push(assertContained(h));
-		let responseClockAfterAbort: unknown;
+		let responseClockAfterAbort: number | undefined;
 		let preparedModuleMeta: unknown;
 		if (abortAndChange) {
-			// Also cross a real TTL window: the old module's process-local prepare
-			// clock cannot be aged by editing the host's durable completion clock.
-			await Bun.sleep(16_000);
+			// The Rust module also tracks the last prepared request in memory.
+			// Aging the host's saved completion time does not change that clock.
+			if (RUST_MODE) await Bun.sleep(16_000);
+			const expiredClock = responseClock();
 			writeFileSync(systemEpochPath, "aborted");
 			const abortedStart = Date.now();
 			const count = h.requests().length;
@@ -527,12 +544,10 @@ export default async (ctx) => {
 					),
 				requests: h.requests().slice(count),
 			});
-			responseClockAfterAbort = h
-				.contextDb()
-				.prepare(
-					"SELECT last_response_time FROM session_meta WHERE session_id = ? AND harness = ?",
-				)
-				.get(session, h.harnessId);
+			responseClockAfterAbort = responseClock();
+			// The aborted attempt was never served, so it leaves the exact aged
+			// reading intact rather than advancing it to any newer timestamp.
+			if (!RUST_MODE) expect(responseClockAfterAbort).toBe(expiredClock);
 			if (RUST_MODE) preparedModuleMeta = moduleMeta(h, session);
 			const hostMessages = (await (
 				await fetch(`${h.serverUrl}/session/${session}/message`)
@@ -746,11 +761,7 @@ export default async (ctx) => {
 					/system prompt date frozen: real=.*Sat Oct 03 2026.*using=.*Fri Oct 02 2026/.test(line),
 				),
 			).toBe(true);
-			// The aborted attempt served nothing, so the idle clock stayed old.
-			expect(
-				(responseClockAfterAbort as { last_response_time: number })
-					.last_response_time,
-			).toBeLessThan(Date.now() - IDLE + 60_000);
+			if (RUST_MODE) expect(responseClockAfterAbort).toBeLessThan(Date.now() - IDLE + 60_000);
 			expect(
 				idleLog.filter((line) => /reason=system_hash executed=true/.test(line)),
 			).toHaveLength(0);
