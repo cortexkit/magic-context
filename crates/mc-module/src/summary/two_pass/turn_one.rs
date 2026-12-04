@@ -88,6 +88,11 @@ pub struct Shape {
     /// A digest of the chunk's messages (ordinal, id and content digest of
     /// each), so a later process can tell the same messages from changed ones.
     pub source_digest: String,
+    /// A digest of the prompt texts and validation options the turn was
+    /// asked with ([`crate::summary::run::prompt_digest`]): a later process,
+    /// usually a new build, uses the answer only when its own texts and
+    /// options give the same digest.
+    pub prompt_digest: String,
 }
 
 impl Shape {
@@ -108,6 +113,7 @@ impl Shape {
             "promptTokens": self.prompt_tokens,
             "memoryPack": self.memory_pack,
             "sourceDigest": self.source_digest,
+            "promptDigest": self.prompt_digest,
             "moduleRun": module_run(),
         });
         if let (Some(request), Value::Object(fields)) = (request.as_object_mut(), fields) {
@@ -135,6 +141,7 @@ impl Shape {
             prompt_tokens: number("promptTokens")?,
             memory_pack: text("memoryPack"),
             source_digest: text("sourceDigest")?,
+            prompt_digest: text("promptDigest")?,
         })
     }
 }
@@ -328,22 +335,31 @@ pub struct Dispatched {
     pub visits: i64,
 }
 
-/// The session's newest open first turn in `dispatched` that this module
-/// process did not send, if any.
-pub fn inherited(
-    conn: &Connection,
-    session: &str,
-    harness: &str,
-    carrier: &str,
-) -> rusqlite::Result<Option<Dispatched>> {
+/// The first turns left open in `dispatched` by ck-mc, as `(session,
+/// harness, carrier, stage_key)`, oldest first. Read once when a module
+/// process starts, so a session's Setup never scans the table: a record a
+/// process writes after this read is its own and never followed by it.
+pub fn open_at_start(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String, String)>> {
+    conn.prepare(
+        "SELECT session_id, harness, carrier, stage_key FROM memory_stage_attempts
+         WHERE stage = 'turn_one' AND state = 'dispatched' AND carrier LIKE 'ck-mc:%'
+         ORDER BY started_at, rowid",
+    )?
+    .query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?
+    .collect()
+}
+
+/// The first turn `stage_key` names, while it is still `dispatched` and was
+/// sent by another module process than this one.
+pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<Dispatched>> {
     let row: Option<(String, String, i64, Option<String>, i64, String)> = conn
         .query_row(
             "SELECT stage_key, publication_id, run_attempt, child_session_id, started_at, request_json
              FROM memory_stage_attempts
-             WHERE session_id = ?1 AND harness = ?2 AND carrier = ?3
-               AND stage = 'turn_one' AND state = 'dispatched'
-             ORDER BY started_at DESC, rowid DESC LIMIT 1",
-            params![session, harness, carrier],
+             WHERE stage_key = ?1 AND stage = 'turn_one' AND state = 'dispatched'",
+            params![stage_key],
             |row| {
                 Ok((
                     row.get(0)?,

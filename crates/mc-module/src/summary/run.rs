@@ -588,7 +588,7 @@ fn exhausted_routes(
     }
 }
 
-fn stopped_before_summary_send(
+pub(super) fn stopped_before_summary_send(
     earlier_failure: Option<String>,
     person_ending: Option<AccountWait>,
 ) -> SummaryError {
@@ -806,6 +806,30 @@ pub(super) async fn settle_route<C: Router>(
     .await;
 }
 
+/// [`settle_route`] for a run that another module process may already have
+/// reported with the same reports: the refusals routing answered, if any.
+/// A report that is already counted comes back as a duplicate, not refused.
+pub(super) async fn settle_route_answered<C: Router>(
+    client: &C,
+    decision_id: &str,
+    deadline: tokio::time::Instant,
+    outcome: Outcome,
+    usage: &[(String, StepUsage)],
+) -> Vec<routing::RouteError> {
+    let report_deadline =
+        (deadline + 3 * CLEANUP_GRACE).min(tokio::time::Instant::now() + CLEANUP_GRACE);
+    let mut refusals = Vec::new();
+    let _ = tokio::time::timeout_at(report_deadline, async {
+        for request in routing::run_reports(decision_id, outcome, usage) {
+            if let Err(refusal) = client.report_answer(request).await {
+                refusals.push(refusal);
+            }
+        }
+    })
+    .await;
+    refusals
+}
+
 impl From<SummaryError> for Failure {
     fn from(error: SummaryError) -> Self {
         match error {
@@ -909,6 +933,56 @@ struct BuiltTurnOne {
     chunk_tokens: u64,
 }
 
+/// Appended to a first turn's prompt when its chunk marks words spoken
+/// during an ongoing turn.
+const MID_TURN_NOTE: &str = "\n\n`U (mid-turn):` marks words the person spoke during an ongoing turn. Include them in the preceding compartment: do not start a compartment or set `<unprocessed_from>` at that message unless it is the first message in this chunk.";
+
+/// A digest of everything a first turn asks besides the chat itself: the
+/// profile's texts, the system prompt with its language, the first-turn
+/// prompt's frame built around an empty chunk, the reply format, the
+/// second turn's text and the options its reply is validated with. A new
+/// build or a changed setting that would ask a different question gives a
+/// different digest; the same build and settings always give the same one.
+/// A process that follows another's run uses the answer only when the
+/// digests agree ([`super::follow`]).
+pub(super) fn prompt_digest(
+    job: &Request,
+    chunk: &chunk::Chunk,
+    prompts: &SummaryPrompts,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let system = two_pass_system(
+        &prompts.system,
+        job.language.as_deref(),
+        &prompts.categories,
+    );
+    let frame = build_compartment_agent_prompt(&CompartmentPromptInputs {
+        seed_examples: "",
+        session_references: "",
+        project_memory: "",
+        input_source: "",
+        memory_enabled: job.memory_enabled,
+        user_observations_requested: false,
+        extraction_free: false,
+        anchored_facts: job.memory_enabled,
+        turn_one_instruction: &prompts.turn_one,
+    });
+    // The offset numbers the session's summaries; it is not part of the
+    // question.
+    let (_, mut options) = validation_inputs(job, chunk);
+    options.sequence_offset = 0;
+    let parts = json!([
+        prompts.digest,
+        system,
+        frame,
+        turn_one::FORMAT_INSTRUCTION,
+        MID_TURN_NOTE,
+        prompts.turn_two(&[]),
+        options,
+    ]);
+    format!("{:x}", Sha256::digest(parts.to_string().as_bytes()))
+}
+
 /// Build the first turn before any send or publication can take place.
 fn build_turn_one(
     job: &Request,
@@ -976,7 +1050,7 @@ fn build_turn_one_with_budget(
     });
     let mut prompt = format!("{prompt}\n\n{}", turn_one::FORMAT_INSTRUCTION);
     if chunk.marks_mid_turn {
-        prompt.push_str("\n\n`U (mid-turn):` marks words the person spoke during an ongoing turn. Include them in the preceding compartment: do not start a compartment or set `<unprocessed_from>` at that message unless it is the first message in this chunk.");
+        prompt.push_str(MID_TURN_NOTE);
     }
     Ok(Some(BuiltTurnOne {
         chunk,
@@ -1059,6 +1133,7 @@ async fn summarize_on<C: RunnerClient>(
                 prompt_tokens,
                 memory_pack: call.prompts.categories.pack().map(str::to_owned),
                 source_digest: turn_one::source_digest(entries, chunk_range.0, chunk_range.1),
+                prompt_digest: prompt_digest(job, &chunk, call.prompts),
             };
             Some(
                 records

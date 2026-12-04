@@ -66,6 +66,8 @@ fn keep_dispatched(session: &Session) {
             Ok(())
         })
         .unwrap();
+    // A new process starts: it reads which chats have one open.
+    crate::summary::follow::read_at_start(session.db.as_ref().unwrap());
 }
 
 fn visits(session: &Session) -> Option<i64> {
@@ -129,4 +131,56 @@ async fn a_follow_with_nothing_to_publish_leaves_the_next_pass_free_to_send() {
         .summary_finished(&client, &settings, Ok(None), 1)
         .await;
     assert!(session.no_progress.is_some());
+}
+
+#[tokio::test]
+async fn a_chat_set_up_twice_in_one_process_looks_its_record_up_once() {
+    let client = Client::new(Answer::RefuseSend);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    keep_dispatched(&session);
+    let first = session
+        .restart_follow(&settings)
+        .expect("followed at the first Setup");
+    // The follow ended with the run's outcome still unknown: the record
+    // stays open for a later process.
+    session
+        .summary_finished(&client, &settings, Ok(None), 1)
+        .await;
+    drop(first);
+    assert!(
+        session.restart_follow(&settings).is_none(),
+        "the second Setup follows nothing"
+    );
+    assert_eq!(visits(&session), Some(1), "and reads no record again");
+}
+
+#[tokio::test]
+async fn a_wrapup_saved_before_a_restart_waits_for_the_followed_run() {
+    let client = Client::new(Answer::RefuseSend);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    let last = session.index.entries().last().unwrap();
+    let target = crate::session::wrapup::Target {
+        until: last.ordinal + 1,
+        last_mid: last.mid.clone(),
+    };
+    // Restored from the store at Setup, as a new process restores it.
+    session.wrapup_target = Some(target.clone());
+    keep_dispatched(&session);
+    let _request = session
+        .restart_follow(&settings)
+        .expect("the record is followed");
+    assert!(
+        session.wrapup_summary_due(&settings).is_none(),
+        "no wrap-up run starts beside the followed one"
+    );
+    session
+        .summary_finished(&client, &settings, Ok(None), 1)
+        .await;
+    assert_eq!(
+        session.wrapup_target,
+        Some(target),
+        "the wrap-up still waits for its summary"
+    );
 }

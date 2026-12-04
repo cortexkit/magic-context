@@ -29,13 +29,25 @@ const RUN: &str = "run-1";
 enum End {
     /// Completed with a summary of what it was sent.
     Completed,
+    /// Completed with a summary that states a fact, which a second turn
+    /// then checks.
+    WithFact,
     /// Completed with text that is no first-turn reply.
     Invalid,
     /// Completed with a reply cut off at its output limit.
     CutOff,
     /// Ended with a provider error.
     Failed,
+    /// Ended refused by the host before the words reached it.
+    HostRefused,
+    /// Ended because the account had no room.
+    AccountWait,
+    /// Ended transient, with the runner's next try past the run's deadline.
+    RetryLater,
 }
+
+/// A report as routing keys it: its decision and its delivery key.
+type ReportKey = (String, String);
 
 struct Runner {
     entries: Mutex<Vec<Entry>>,
@@ -48,11 +60,22 @@ struct Runner {
     status_refusal: Mutex<Option<&'static str>>,
     /// A state `run.status` answers with instead.
     status_state: Mutex<Option<&'static str>>,
+    /// Hold the next `run.status` read until `status_release`, after
+    /// signalling `status_started`.
+    status_pause: Mutex<bool>,
+    status_started: tokio::sync::Notify,
+    status_release: tokio::sync::Notify,
     sends: Mutex<Vec<(String, SendRequest)>>,
     reads: Mutex<usize>,
     /// Signalled on every result read: the module has started waiting.
     read: tokio::sync::Notify,
+    cancels: Mutex<Vec<String>>,
     selects: Mutex<usize>,
+    /// Every report body received, in order.
+    received: Mutex<Vec<Value>>,
+    /// The first body of each key, as routing keeps it.
+    routed: Mutex<HashMap<ReportKey, Value>>,
+    /// The reports routing counted: outcome and usage run id.
     reports: Mutex<Vec<(Outcome, Option<String>)>>,
 }
 
@@ -64,10 +87,16 @@ impl Runner {
             end: Mutex::new(end),
             status_refusal: Mutex::new(None),
             status_state: Mutex::new(None),
+            status_pause: Mutex::new(false),
+            status_started: tokio::sync::Notify::new(),
+            status_release: tokio::sync::Notify::new(),
             sends: Mutex::default(),
             reads: Mutex::new(0),
             read: tokio::sync::Notify::new(),
+            cancels: Mutex::default(),
             selects: Mutex::new(0),
+            received: Mutex::default(),
+            routed: Mutex::default(),
             reports: Mutex::default(),
         }
     }
@@ -76,8 +105,53 @@ impl Runner {
         self.sends.lock().unwrap().len()
     }
 
+    /// The reports routing counted.
     fn reports(&self) -> Vec<(Outcome, Option<String>)> {
         self.reports.lock().unwrap().clone()
+    }
+
+    /// Every report body received for `decision`, counted or not.
+    fn bodies(&self, decision: &str) -> Vec<Value> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| body["decision_id"] == decision)
+            .cloned()
+            .collect()
+    }
+
+    /// `route.report` as routing answers it: a report counts once per
+    /// decision and delivery key (`run:<id>` with a usage run id, `usage`
+    /// with usage alone, `outcome` without usage). The same body again is a
+    /// duplicate and counts nothing; another body under the key is refused.
+    fn route(&self, request: ReportRequest) -> Result<(), RouteError> {
+        let body = serde_json::to_value(&request).unwrap();
+        self.received.lock().unwrap().push(body.clone());
+        let delivery = match &request.usage {
+            Some(usage) => usage
+                .run_id
+                .as_ref()
+                .map_or_else(|| "usage".to_owned(), |id| format!("run:{id}")),
+            None => "outcome".to_owned(),
+        };
+        let mut routed = self.routed.lock().unwrap();
+        match routed.get(&(request.decision_id.clone(), delivery.clone())) {
+            Some(first) if *first == body => Ok(()),
+            Some(_) => Err(RouteError {
+                code: "report_conflict".into(),
+                message: "another report under this key".into(),
+                detail: None,
+            }),
+            None => {
+                routed.insert((request.decision_id.clone(), delivery), body);
+                self.reports.lock().unwrap().push((
+                    request.outcome,
+                    request.usage.and_then(|usage| usage.run_id),
+                ));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -147,6 +221,11 @@ impl RunnerClient for Runner {
         Ok(reply)
     }
     async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+        let pause = std::mem::take(&mut *self.status_pause.lock().unwrap());
+        if pause {
+            self.status_started.notify_one();
+            self.status_release.notified().await;
+        }
         if let Some(state) = *self.status_state.lock().unwrap() {
             return Ok(RunStatus::new(state));
         }
@@ -179,34 +258,72 @@ impl RunnerClient for Runner {
             .prompt
             .clone()
             .unwrap_or_default();
-        let mut result =
-            match *self.end.lock().unwrap() {
-                End::Failed => RunResult::new(request.run_id, states::ERROR)
-                    .with_error(RunError::new("provider", "the provider failed", "mock")),
-                end => {
-                    let mut result = RunResult::new(request.run_id, states::COMPLETED);
-                    if end == End::CutOff {
-                        result.finish = Some(cortexkit_role_llm_runner::finish::Finish::Length);
-                    }
-                    result.final_message = Some(FinalMessage {
-                        ordinal: 1,
-                        mid: "answer".into(),
-                        text: if end == End::Invalid {
-                            "not a summary".into()
-                        } else {
-                            mc_mock_runner::child::turn_one_reply(
-                                &mc_mock_runner::child::summarize(&prompt),
-                            )
-                        },
-                    });
-                    result
+        let failed = |class: &str, code: &str| {
+            RunResult::new(request.run_id.clone(), states::ERROR).with_error(RunError::new(
+                class,
+                "the run failed",
+                code,
+            ))
+        };
+        let facts = mc_mock_runner::child::facts_of(&prompt);
+        let mut result = match *self.end.lock().unwrap() {
+            End::Failed => failed("provider", "mock"),
+            End::HostRefused => failed("host_refused", "host_refused"),
+            End::AccountWait => failed("permanent", "account_limit_exhausted"),
+            End::RetryLater => {
+                let mut result = failed("transient", "transient");
+                result.awaits = Some(
+                    serde_json::from_value(json!({
+                        "party": "caller",
+                        "since_ms": 0,
+                        "next_ms": run::now_ms() as u64 + 2 * 86_400_000,
+                    }))
+                    .unwrap(),
+                );
+                result
+            }
+            end => {
+                let mut result = RunResult::new(request.run_id.clone(), states::COMPLETED);
+                if end == End::CutOff {
+                    result.finish = Some(cortexkit_role_llm_runner::finish::Finish::Length);
                 }
-            };
+                let summary = mc_mock_runner::child::summarize(&prompt);
+                result.final_message = Some(FinalMessage {
+                    ordinal: 1,
+                    mid: "answer".into(),
+                    text: if end == End::Invalid {
+                        "not a summary".into()
+                    } else if !facts.is_empty() {
+                        // The second turn: no memory matches any fact.
+                        let decisions: Vec<String> = facts
+                            .iter()
+                            .map(|(id, _)| {
+                                format!(r#"{{"fact_id":{id},"action":"abstain","check":"no memory matches"}}"#)
+                            })
+                            .collect();
+                        mc_mock_runner::child::turn_two_reply(&decisions)
+                    } else if end == End::WithFact {
+                        mc_mock_runner::child::turn_one_reply(&summary.replace(
+                            "</output>",
+                            "<facts><PROJECT_RULES>\n* [at_compartment=1 messages=2-2] Check the parser.\n</PROJECT_RULES></facts></output>",
+                        ))
+                    } else {
+                        mc_mock_runner::child::turn_one_reply(&summary)
+                    },
+                });
+                result
+            }
+        };
         result.usage = Some(
             serde_json::from_value(json!({"steps": 1, "unreported_steps": 0, "input_tokens": 900, "output_tokens": 40}))
                 .unwrap(),
         );
         Ok(result)
+    }
+    async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
+        // Asked for, and refused: the run's outcome stays unknown.
+        self.cancels.lock().unwrap().push(run_id.to_owned());
+        Ok(false)
     }
 }
 
@@ -230,10 +347,10 @@ impl Router for Runner {
         ))
     }
     async fn report(&self, request: ReportRequest) {
-        self.reports.lock().unwrap().push((
-            request.outcome,
-            request.usage.and_then(|usage| usage.run_id),
-        ));
+        let _ = self.route(request);
+    }
+    async fn report_answer(&self, request: ReportRequest) -> Result<(), RouteError> {
+        self.route(request)
     }
 }
 
@@ -261,7 +378,7 @@ fn pack() -> Option<String> {
 
 /// The earlier module process: start the first turn and stop once the
 /// runner named its run and the module reads it. The record is then marked
-/// as another process's.
+/// as another process's, and a new process starts.
 async fn send_and_stop(runner: &Runner, db: &ContextDb, job: &Request) {
     start_and_stop(runner, db, job).await;
     as_earlier_process(db);
@@ -279,7 +396,14 @@ async fn start_and_stop(runner: &Runner, db: &ContextDb, job: &Request) {
     *runner.active_reads.lock().unwrap() = Some(0);
 }
 
+/// Mark every first turn as an earlier process's, and start a new process:
+/// it reads which chats have one open ([`read_at_start`]).
 fn as_earlier_process(db: &ContextDb) {
+    by_earlier_process(db);
+    read_at_start(db);
+}
+
+fn by_earlier_process(db: &ContextDb) {
     db.with_connection(|conn| {
         conn.execute(
             "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.moduleRun', 'an earlier process')
@@ -361,6 +485,7 @@ async fn a_named_run_is_kept_in_its_send_record_without_chat_text() {
         "systemTokens",
         "promptTokens",
         "sourceDigest",
+        "promptDigest",
         "moduleRun",
     ] {
         assert!(request.get(field).is_some(), "{field}: {request}");
@@ -404,8 +529,7 @@ async fn a_new_process_follows_the_run_and_publishes_it_without_sending() {
     let continuation = summarized.continuation.as_ref().expect("a second turn");
     assert_eq!(continuation.child.session.session, child);
     assert_eq!(continuation.publication_id, publication.send.publication_id);
-    publish(&db, &job, &summarized);
-    assert_eq!(states_of(&db), ["published"]);
+    assert_eq!(states_of(&db), ["dispatched"]);
     let text = log.text();
     assert!(
         text.contains("following a first turn sent before a restart")
@@ -413,8 +537,19 @@ async fn a_new_process_follows_the_run_and_publishes_it_without_sending() {
         "{text}"
     );
     assert!(
-        text.contains("outcome=published") && text.contains("reason=answered"),
+        text.contains("outcome=validated") && text.contains("reason=answered"),
         "{text}"
+    );
+    assert!(
+        !text.contains("published a first turn followed after a restart"),
+        "nothing is published before it is stored: {text}"
+    );
+    publish(&db, &job, &summarized);
+    assert_eq!(states_of(&db), ["published"]);
+    assert!(
+        log.text()
+            .contains("published a first turn followed after a restart"),
+        "the publication is logged where it is stored"
     );
 }
 
@@ -556,9 +691,12 @@ async fn each_follow_counts_a_visit() {
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     for visit in 1..=3 {
+        // Each visit is a new process's.
+        read_at_start(&db);
         drop(following(&db, &job).unwrap());
         assert_eq!(records(&db)[0].2["recoveryVisits"], visit);
     }
+    read_at_start(&db);
     assert!(following(&db, &job).is_none());
     assert_eq!(states_of(&db), ["superseded"]);
 }
@@ -589,9 +727,13 @@ async fn a_record_this_process_is_following_is_not_followed_twice() {
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let first = following(&db, &job).unwrap();
+    // Listed again, as for a Setup that read the list before the first
+    // follow took the chat off it: only the claim keeps the two apart.
+    read_at_start(&db);
     assert!(following(&db, &job).is_none());
     assert_eq!(records(&db)[0].0, "dispatched");
     drop(first);
+    read_at_start(&db);
     assert!(following(&db, &job).is_some());
 }
 
@@ -616,6 +758,8 @@ async fn a_record_this_process_sent_is_not_followed() {
     let runner = Runner::new(End::Completed);
     let job = job();
     start_and_stop(&runner, &db, &job).await;
+    // Listed, as a record of this process could be if it were read at start.
+    read_at_start(&db);
     assert!(following(&db, &job).is_none());
     assert_eq!(states_of(&db), ["dispatched"]);
 }
@@ -726,8 +870,450 @@ fn a_shape_reads_back_as_written() {
         prompt_tokens: 20,
         memory_pack: Some("swe".into()),
         source_digest: "abc".into(),
+        prompt_digest: "def".into(),
     };
     let mut request = json!({"lane": "enabled"});
     shape.write(&mut request);
     assert_eq!(Shape::read(&request), Some(shape));
+}
+
+/// Each field of two report bodies, nested ones included, is the same.
+fn assert_same_report(first: &Value, again: &Value, path: &str) {
+    match (first, again) {
+        (Value::Object(first), Value::Object(again)) => {
+            let keys: BTreeSet<&String> = first.keys().chain(again.keys()).collect();
+            for key in keys {
+                assert_same_report(
+                    first.get(key).unwrap_or(&Value::Null),
+                    again.get(key).unwrap_or(&Value::Null),
+                    &format!("{path}.{key}"),
+                );
+            }
+        }
+        _ => assert_eq!(first, again, "report field {path}"),
+    }
+}
+
+/// When a stop reaches a run in [`stop_during`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAt {
+    /// While a follow's first read of the run's state is held.
+    Status,
+    /// Once the module waits for the run's result.
+    Reading,
+}
+
+/// Run `request` as a session's summary run and stop the session at `at`.
+async fn stop_during(
+    runner: &Arc<Runner>,
+    db: &Arc<ContextDb>,
+    request: Request,
+    at: StopAt,
+) -> Result<Option<Summarized>, SummaryError> {
+    use crate::stop_session::{Kind, Sessions};
+
+    let sessions = Arc::new(Sessions::default());
+    let owner = request.session.clone();
+    if at == StopAt::Status {
+        *runner.status_pause.lock().unwrap() = true;
+    }
+    let mut work = tokio::spawn({
+        let (sessions, runner, db, owner) =
+            (sessions.clone(), runner.clone(), db.clone(), owner.clone());
+        async move {
+            sessions
+                .track(
+                    &owner,
+                    Kind::Summary,
+                    None,
+                    run::run(runner.as_ref(), Some(db.as_ref()), &request),
+                )
+                .await
+        }
+    });
+    let reached = async {
+        match at {
+            StopAt::Status => runner.status_started.notified().await,
+            StopAt::Reading => runner.read.notified().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = reached => {}
+        result = &mut work => panic!("the run ended before the stop: {result:?}"),
+    }
+    let stop = tokio::spawn({
+        let (sessions, owner) = (sessions.clone(), owner.clone());
+        async move { sessions.stop(owner, "stop".into()).await }
+    });
+    // The stop registers before the held read is let go.
+    tokio::task::yield_now().await;
+    if at == StopAt::Status {
+        runner.status_release.notify_one();
+    }
+    let result = work.await.unwrap();
+    stop.await.unwrap();
+    result
+}
+
+/// A process that reported a run's success and stopped before the
+/// publication was stored: the next process follows the same run and sends
+/// the same report, which routing counts once.
+#[tokio::test(start_paused = true)]
+async fn a_success_reported_before_its_publication_is_counted_once_when_followed() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    let old = run::run(&runner, Some(&db), &job)
+        .await
+        .unwrap()
+        .expect("the old process validated an answer");
+    assert_eq!(
+        runner.reports().len(),
+        1,
+        "the old process settled its route"
+    );
+    assert_eq!(states_of(&db), ["dispatched"]);
+    drop(old); // the old process stops before publication
+    as_earlier_process(&db);
+    let log = crate::test_log::capture();
+    let request = following(&db, &job).unwrap();
+    let recovered = run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .expect("the new process reads the same answer");
+    assert_eq!(runner.sends(), 1);
+    let bodies = runner.bodies("decision-1");
+    assert_eq!(bodies.len(), 2, "the follower reports the run too");
+    assert_same_report(&bodies[0], &bodies[1], "report");
+    assert_eq!(
+        runner.reports().len(),
+        1,
+        "routing counts one report for one run: {:?}",
+        runner.reports()
+    );
+    assert!(
+        !log.text().contains("routing refused"),
+        "a duplicate is no refusal"
+    );
+    publish(&db, &job, &recovered);
+    assert_eq!(states_of(&db), ["published"]);
+}
+
+/// A failed run whose give-up could not be stored stays open; the next
+/// process follows it again and sends the same report, counted once.
+#[tokio::test(start_paused = true)]
+async fn a_failed_run_whose_give_up_was_not_stored_is_counted_once_when_followed_again() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Failed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER reject_supersede BEFORE UPDATE OF state ON memory_stage_attempts
+             WHEN OLD.stage='turn_one' AND NEW.state='superseded'
+             BEGIN SELECT RAISE(ABORT,'injected supersede failure'); END;",
+        )
+    })
+    .unwrap();
+    let log = crate::test_log::capture();
+    let first = following(&db, &job).unwrap();
+    assert!(run::run(&runner, Some(&db), &first).await.is_err());
+    assert_eq!(runner.reports().len(), 1);
+    assert_eq!(states_of(&db), ["dispatched"]);
+    let text = log.text();
+    assert!(
+        text.contains("send record could not be updated")
+            && text.contains("error_class=constraint")
+            && text.contains("reason=run_failed")
+            && !text.contains("outcome=given_up"),
+        "a give-up that was not stored is not logged as given up: {text}"
+    );
+    drop(first);
+    db.with_connection(|conn| conn.execute_batch("DROP TRIGGER reject_supersede"))
+        .unwrap();
+
+    read_at_start(&db); // the next process
+    let second = following(&db, &job).expect("the failed write left the record open");
+    assert!(run::run(&runner, Some(&db), &second).await.is_err());
+    let bodies = runner.bodies("decision-1");
+    assert_eq!(bodies.len(), 2);
+    assert_same_report(&bodies[0], &bodies[1], "report");
+    assert_eq!(
+        runner.reports().len(),
+        1,
+        "routing counts the failed run once: {:?}",
+        runner.reports()
+    );
+    assert_eq!(states_of(&db), ["superseded"]);
+}
+
+/// A process lost while it follows a run leaves the record open and its
+/// claim released; the next process reads and publishes the same run.
+#[tokio::test(start_paused = true)]
+async fn a_follow_lost_in_flight_is_followed_by_the_next_process() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.active_reads.lock().unwrap() = None;
+    let first = following(&db, &job).unwrap();
+    tokio::select! {
+        biased;
+        () = runner.read.notified() => {}
+        result = run::run(&runner, Some(&db), &first) => panic!("the follow ended: {result:?}"),
+    }
+    drop(first);
+    assert_eq!(records(&db)[0].2["recoveryVisits"], 1);
+    assert_eq!(states_of(&db), ["dispatched"]);
+
+    *runner.active_reads.lock().unwrap() = Some(0);
+    read_at_start(&db); // the next process
+    let second = following(&db, &job).expect("the next process may follow");
+    let recovered = run::run(&runner, Some(&db), &second)
+        .await
+        .unwrap()
+        .expect("the same answer is usable");
+    assert_eq!(runner.sends(), 1);
+    assert_eq!(records(&db)[0].2["recoveryVisits"], 2);
+    assert_eq!(runner.reports().len(), 1);
+    publish(&db, &job, &recovered);
+    assert_eq!(states_of(&db), ["published"]);
+}
+
+/// A stop that lands while the follow first reads the run's state is a
+/// stop, as in an ordinary run: the run is asked to stop, the session sees
+/// a stop rather than a summarizer failure, and the record stays open.
+#[tokio::test(start_paused = true)]
+async fn a_stop_before_the_follow_reads_its_run_is_a_stop() {
+    let (_dir, db) = store();
+    let db = Arc::new(db);
+    let runner = Arc::new(Runner::new(End::Completed));
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.active_reads.lock().unwrap() = None;
+    let request = following(&db, &job).unwrap();
+    let result = stop_during(&runner, &db, request, StopAt::Status).await;
+    assert!(
+        matches!(result, Err(SummaryError::SessionStopped(_))),
+        "an ordinary stopped run ends SessionStopped; the follow ended {result:?}"
+    );
+    assert_eq!(states_of(&db), ["dispatched"]);
+    assert_eq!(runner.sends(), 1);
+    assert_eq!(
+        *runner.cancels.lock().unwrap(),
+        [RUN],
+        "the stop reaches the run"
+    );
+    assert_eq!(
+        runner.reports(),
+        [(Outcome::Cancelled, None)],
+        "reported as an ordinary stopped run is"
+    );
+}
+
+/// For each way a first turn's run ends, a follower reports what the
+/// process that sent the run reports for the same end, body for body.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_is_reported_as_the_process_that_sent_it_reports_it() {
+    // `None` is a run stopped while the module waits for it.
+    let table = [
+        (Some(End::Completed), Outcome::Completed),
+        (Some(End::Invalid), Outcome::Failed),
+        (Some(End::CutOff), Outcome::Failed),
+        (Some(End::Failed), Outcome::Failed),
+        (Some(End::HostRefused), Outcome::Cancelled),
+        (Some(End::AccountWait), Outcome::Cancelled),
+        (Some(End::RetryLater), Outcome::Failed),
+        (None, Outcome::Cancelled),
+    ];
+    for (end, outcome) in table {
+        let job = job();
+        // The process that sent the run, to the run's end.
+        let (_sent_dir, sent_db) = store();
+        let sent_db = Arc::new(sent_db);
+        let sent = Arc::new(Runner::new(end.unwrap_or(End::Completed)));
+        match end {
+            Some(_) => {
+                let _ = run::run(sent.as_ref(), Some(&sent_db), &job).await;
+            }
+            None => {
+                *sent.active_reads.lock().unwrap() = None;
+                let _ = stop_during(&sent, &sent_db, job.clone(), StopAt::Reading).await;
+            }
+        }
+        // A later process following the same run.
+        let (_dir, db) = store();
+        let db = Arc::new(db);
+        let runner = Arc::new(Runner::new(End::Completed));
+        send_and_stop(&runner, &db, &job).await;
+        *runner.end.lock().unwrap() = end.unwrap_or(End::Completed);
+        let request = following(&db, &job).unwrap();
+        match end {
+            Some(_) => {
+                let _ = run::run(runner.as_ref(), Some(&db), &request).await;
+            }
+            None => {
+                *runner.active_reads.lock().unwrap() = None;
+                let _ = stop_during(&runner, &db, request, StopAt::Reading).await;
+            }
+        }
+        let (by_sender, by_follower) = (sent.bodies("decision-1"), runner.bodies("decision-1"));
+        assert_eq!(by_sender.len(), 1, "{end:?}: {by_sender:?}");
+        assert_eq!(by_follower.len(), 1, "{end:?}: {by_follower:?}");
+        assert_eq!(
+            by_sender[0]["outcome"],
+            serde_json::to_value(&outcome).unwrap(),
+            "{end:?}"
+        );
+        assert_same_report(&by_sender[0], &by_follower[0], &format!("{end:?}"));
+    }
+}
+
+/// A run the runner ended for an account with no room is a wait for the
+/// session, not a failure; the record is given up and the next pass sends.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_that_met_an_account_wait_is_a_wait() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::AccountWait);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let request = following(&db, &job).unwrap();
+    let error = run::run(&runner, Some(&db), &request).await.unwrap_err();
+    assert!(matches!(error, SummaryError::AccountWait(_)), "{error:?}");
+    assert_eq!(states_of(&db), ["superseded"]);
+    let child = runner.sends.lock().unwrap()[0].0.clone();
+    assert_eq!(
+        runner.reports(),
+        [(Outcome::Cancelled, Some(format!("{child}:turn1")))]
+    );
+    *runner.end.lock().unwrap() = End::Completed;
+    assert!(run::run(&runner, Some(&db), &job).await.unwrap().is_some());
+    assert_eq!(runner.sends(), 2, "the next pass sends the chunk again");
+}
+
+/// A followed first turn's second turn runs in the same child to its end.
+#[tokio::test(start_paused = true)]
+async fn a_followed_first_turn_runs_its_second_turn_to_its_end() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::WithFact);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let request = following(&db, &job).unwrap();
+    let summarized = run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .expect("the run's answer");
+    assert_eq!(
+        summarized.publication.as_ref().unwrap().candidates.len(),
+        1,
+        "the answer's fact is a candidate for the second turn"
+    );
+    publish(&db, &job, &summarized);
+    let continuation = summarized.continuation.expect("a second turn");
+    let second = turn_two::Job {
+        owner: job.session.clone(),
+        project: PROJECT.into(),
+        project_root: None,
+        continuation,
+        memory_enabled: true,
+        auto_promote: true,
+        embedding: None,
+        authority: None,
+        agent_id: None,
+    };
+    assert_eq!(
+        turn_two::run(&runner, &db, &second).await,
+        turn_two::Outcome::Resolved
+    );
+    let sends = runner.sends.lock().unwrap();
+    assert_eq!(
+        sends.len(),
+        2,
+        "the second turn is the only send after the restart"
+    );
+    assert_eq!(sends[1].0, sends[0].0, "in the first turn's child");
+}
+
+/// A new build or changed settings that would ask another question give the
+/// record up unread: its answer is to the old question.
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_other_prompt_texts_is_given_up() {
+    for change in ["build", "language"] {
+        let (_dir, db) = store();
+        let runner = Runner::new(End::Completed);
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        if change == "build" {
+            db.with_connection(|conn| {
+                conn.execute(
+                    "UPDATE memory_stage_attempts
+                     SET request_json = json_set(request_json, '$.promptDigest', 'an older build')",
+                    [],
+                )
+            })
+            .unwrap();
+        }
+        let log = crate::test_log::capture();
+        let mut request = following(&db, &job).unwrap();
+        if change == "language" {
+            request.language = Some("de".into());
+        }
+        assert!(
+            run::run(&runner, Some(&db), &request)
+                .await
+                .unwrap()
+                .is_none(),
+            "{change}"
+        );
+        assert_eq!(states_of(&db), ["superseded"], "{change}");
+        assert!(runner.reports().is_empty(), "{change}");
+        assert!(log.text().contains("reason=prompts_changed"), "{change}");
+    }
+}
+
+/// Setup looks its chat up in the list read when the process started: a
+/// record that list does not name is not searched for in the store.
+#[tokio::test(start_paused = true)]
+async fn a_chat_is_looked_up_only_in_the_list_read_at_start() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    read_at_start(&db); // the process starts with nothing open
+    start_and_stop(&runner, &db, &job).await;
+    by_earlier_process(&db);
+    assert!(following(&db, &job).is_none(), "not on the list");
+    assert!(
+        records(&db)[0].2.get("recoveryVisits").is_none(),
+        "the record is not read"
+    );
+    read_at_start(&db);
+    assert!(following(&db, &job).is_some(), "on the next start's list");
+}
+
+/// A followed run is marked recovered in its run record; a sent one is not.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_is_marked_recovered_in_its_run_record() {
+    use crate::search::background::HistorianWriter;
+    use crate::summary::telemetry::Record;
+
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let request = following(&db, &job).unwrap();
+    let followed = Record::start(HistorianWriter::detached(), job.session.clone(), None);
+    let summarized = run::run_tracked(&runner, Some(&db), &request, Some(followed.clone()))
+        .await
+        .unwrap();
+    assert!(summarized.is_some());
+    assert!(followed.is_recovered());
+
+    let (_sent_dir, sent_db) = store();
+    let sent = Record::start(HistorianWriter::detached(), job.session.clone(), None);
+    let summarized = run::run_tracked(&runner, Some(&sent_db), &job, Some(sent.clone()))
+        .await
+        .unwrap();
+    assert!(summarized.is_some());
+    assert!(!sent.is_recovered());
 }

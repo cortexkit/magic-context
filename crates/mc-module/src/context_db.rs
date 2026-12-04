@@ -814,6 +814,11 @@ impl ContextDb {
         drop(connection);
         if let Some((publication, committed)) = publication.zip(committed.as_ref()) {
             committed.log_facts(publication);
+            crate::summary::follow::committed(
+                self,
+                &publication.session,
+                &publication.send.stage_key,
+            );
         }
         let candidates = committed.map_or(0, |committed| committed.candidates);
         if let Some(publication) = publication.filter(|_| candidates > 0) {
