@@ -34,10 +34,6 @@
     "sleep-before-assert": 2,
     "reason": "Real-host pacing after completed prompts; the tested drop states and replay wire are produced by the served turns."
   },
-  "packages/plugin/src/features/magic-context/memory/embedding-openai-rate-limit.test.ts": {
-    "elapsed-bound": 2,
-    "reason": "leftover: decided by real time, to be rewritten"
-  },
   "packages/plugin/src/hooks/magic-context/module-state-sync-reconnect.test.ts": {
     "elapsed-bound": 1,
     "reason": "leftover: decided by real time, to be rewritten"

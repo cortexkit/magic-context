@@ -258,12 +258,18 @@ describe("OpenAICompatibleEmbeddingProvider HTTP 429 back-pressure", () => {
         server = startFakeEmbeddingServer(() => ({ status: 429 }));
         const provider = providerFor(server.endpoint, 8_000);
 
-        const before = Date.now();
-        expect(await provider.embed("query", undefined, "query")).toBeNull();
-        const after = Date.now();
-        const until = provider._getRateLimitedUntil();
-        expect(until - after).toBeGreaterThanOrEqual(1_000 - (after - before));
-        expect(until - before).toBeLessThanOrEqual(1_250 + (after - before));
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const start = Date.parse("2026-01-01T00:00:00Z");
+        jest.setSystemTime(start);
+        const jitter = spyOn(Math, "random").mockReturnValue(0.5);
+        try {
+            // HTTP delivery still runs normally. Only the cooldown's clock and
+            // jitter are fixed, so the first 429 always records the same deadline.
+            expect(await provider.embed("query", undefined, "query")).toBeNull();
+            expect(provider._getRateLimitedUntil()).toBe(start + 1_125);
+        } finally {
+            jitter.mockRestore();
+        }
     });
 
     test("one log line per cooldown, not per rate-limited call", async () => {
