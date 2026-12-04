@@ -676,21 +676,10 @@ async fn account_wait_sign_in_and_a_provider_failure_count_only_the_real_failure
             telemetry::Record::start(writer.historian_writer(), job.session.clone(), job.trigger);
 
         let result = run::run_tracked(client.as_ref(), Some(&db), &job, Some(record)).await;
-        let last_route_waited = failed_route != 3;
-        let (error, kept_wait) = match &result {
-            Err(run::SummaryError::PaidThenWait { error, wait }) => (error, Some(wait)),
-            Err(run::SummaryError::Failed(error)) => (error, None),
-            other => panic!("expected a paid failure, got {other:?}"),
-        };
         assert!(
-            error.starts_with(&format!("the run ended error: {PROVIDER_FAILURE}"))
-                && error.contains(SIGN_IN),
+            matches!(&result, Err(run::SummaryError::Failed(error)) if error.starts_with(&format!("the run ended error: {PROVIDER_FAILURE}")) && error.contains(SIGN_IN)),
             "expected the real failure with sign-in context, got {result:?}"
         );
-        assert_eq!(kept_wait.is_some(), last_route_waited);
-        if let Some(wait) = kept_wait {
-            assert_eq!(wait.person_ending.as_deref(), Some(SIGN_IN));
-        }
         session
             .summary_finished(client.as_ref(), &settings, result, run::now_ms())
             .await;
@@ -707,7 +696,7 @@ async fn account_wait_sign_in_and_a_provider_failure_count_only_the_real_failure
         assert!(session
             .drain
             .in_failure_backoff(session.drain.failure_at + 59_999));
-        assert_eq!(session.account_wait.is_some(), last_route_waited);
+        assert!(session.account_wait.is_none());
         let mut reports = vec![Outcome::Cancelled; 3];
         reports[failed_route - 1] = Outcome::Failed;
         assert_eq!(*client.reports.lock().unwrap(), reports);
@@ -719,6 +708,42 @@ async fn account_wait_sign_in_and_a_provider_failure_count_only_the_real_failure
             12
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_wait_after_paid_route_failure_does_not_hold_the_chat() {
+    let mut client = Runner::new(HARNESSES[1], Capture::SignInResult);
+    client.fails_on = Some(1);
+    let reset = NOW_MS + 5 * 60 * 60_000;
+    client.base = client.base.with_route_refusal_after(
+        1,
+        RouteError {
+            code: "no_route".into(),
+            message: "fixture fallback account is unavailable".into(),
+            detail: Some(serde_json::json!({"reason":"quota_or_cooldown","reset_at_ms":reset})),
+        },
+    );
+    let (mut session, _, settings) = head(ready_history());
+    let mut job = session
+        .decide_notice(&settings)
+        .summary
+        .expect("summary due");
+    job.child_harness = Some(client.harness.into());
+    let spent = session.drain.spent;
+    TEST_NOW_MS.scope(NOW_MS, async {
+        let result = run::run(&client, None, &job).await;
+        assert!(matches!(&result, Err(run::SummaryError::Failed(error)) if error.starts_with(&format!("the run ended error: {PROVIDER_FAILURE}"))), "{result:?}");
+        assert_eq!(client.base.requests.lock().unwrap().len(), 2);
+        assert_eq!(*client.reports.lock().unwrap(), [Outcome::Failed]);
+        session.summary_finished(&client, &settings, result, NOW_MS).await;
+        assert!(!session.summaries_wait_for_account());
+        assert!(session.account_wait.is_none());
+        assert_eq!(session.app_snapshot().meta["historian_failure_count"], 1);
+        assert_eq!(session.drain.spent, spent);
+        let failure = session.drain.failure_at;
+        assert!(session.drain.in_failure_backoff(failure + 59_999));
+        assert!(!session.drain.in_failure_backoff(failure + 60_000));
+    }).await;
 }
 
 fn assert_sign_in_record(

@@ -88,13 +88,6 @@ async fn after_first_error(
 
     let result = work.await.unwrap();
     match (stop, followup, &result) {
-        (StopPoint::Never, Followup::Queued, Err(SummaryError::PaidThenWait { error, wait })) => {
-            assert!(error.starts_with("the run ended error: the first run failed on its own"));
-            assert_eq!(
-                wait.code,
-                cortexkit_role_llm_runner::send::states::NOT_DELIVERED
-            );
-        }
         (StopPoint::SecondRun, _, Err(SummaryError::SessionStopped(_)))
         | (StopPoint::Never, Followup::Completes, Ok(Some(_))) => {}
         (_, _, Err(SummaryError::Failed(error))) if stop != StopPoint::SecondRun => {
@@ -108,9 +101,7 @@ async fn after_first_error(
         _ => panic!("{stop:?}: unexpected result {result:?}"),
     }
     let last_error = match &result {
-        Err(SummaryError::Failed(error) | SummaryError::PaidThenWait { error, .. }) => {
-            Some(error.clone())
-        }
+        Err(SummaryError::Failed(error)) => Some(error.clone()),
         _ => None,
     };
     session
@@ -123,15 +114,6 @@ async fn after_first_error(
         session.app.last_error_at_ms,
         last_error.map(|_| session.clock())
     );
-    if followup == Followup::Queued {
-        assert_eq!(
-            session
-                .account_wait
-                .as_ref()
-                .map(|wait| wait.refusal.code.as_str()),
-            Some(cortexkit_role_llm_runner::send::states::NOT_DELIVERED),
-        );
-    }
     if stop == StopPoint::SecondRun {
         assert_eq!(probe.sends.load(Ordering::SeqCst), 2);
         let log = probe.log.lock().unwrap();
