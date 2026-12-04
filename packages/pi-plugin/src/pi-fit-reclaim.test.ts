@@ -17,6 +17,8 @@ import {
 } from "@magic-context/core/features/magic-context/storage-replay-document";
 import * as logger from "@magic-context/core/shared/logger";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { observeSqliteBusy } from "../../plugin/src/shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../plugin/src/shared/sqlite-write-locker-test-support";
 import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
@@ -139,11 +141,15 @@ it("upper-only reservations compare-and-set before work and release only a faile
 	}
 });
 
-it("failed upper-reclaim cleanup never waits for a competing writer", () => {
+it("failed upper-reclaim cleanup never waits for a competing writer", async () => {
 	const { dir } = createTestTempDir("pi-fit-cleanup-");
 	const path = join(dir, "claims.db");
+	const probe = observeSqliteBusy(
+		(sql, method) =>
+			method === "run" &&
+			sql.startsWith("UPDATE session_meta SET trailing_blank_decisions"),
+	);
 	const db = createTestDb(path);
-	const other = createTestDb(path);
 	const sessionId = "fit-cleanup-busy";
 	const cursor = piUpperReclaimCursor({
 		sessionId,
@@ -156,26 +162,28 @@ it("failed upper-reclaim cleanup never waits for a competing writer", () => {
 		const reservation = reservePiUpperEstimateReclaim(db, cursor);
 		if (!reservation) throw new Error("reservation missing");
 		db.exec("PRAGMA busy_timeout=5000");
-		other.exec("BEGIN IMMEDIATE");
-		const start = performance.now();
-		expect(() =>
-			releasePiUpperEstimateReclaim(db, cursor, reservation),
-		).toThrow(/locked|busy/i);
-		expect(performance.now() - start).toBeLessThan(300);
-		expect(other.inTransaction).toBe(true);
-		other.exec("ROLLBACK");
-		expect(
-			readReplayEnvelope(db, sessionId).piUpperEstimateReclaim,
-		).toHaveProperty("reservation", reservation);
+		probe.timeouts.length = 0;
+		const locker = await startGatedSqliteWriteLocker(path);
+		try {
+			expect(() =>
+				releasePiUpperEstimateReclaim(db, cursor, reservation),
+			).toThrow(/locked|busy/i);
+			expect(probe.timeouts).toEqual([0]);
+			expect(
+				readReplayEnvelope(db, sessionId).piUpperEstimateReclaim,
+			).toHaveProperty("reservation", reservation);
+		} finally {
+			locker.release();
+			expect(await locker.exited).toBe(0);
+		}
 		releasePiUpperEstimateReclaim(db, cursor, reservation);
 		expect(
 			readReplayEnvelope(db, sessionId).piUpperEstimateReclaim,
 		).toBeUndefined();
 	} finally {
-		if (other.inTransaction) other.exec("ROLLBACK");
 		clearPiUpperReclaimSession(sessionId);
-		other.close();
 		db.close();
+		probe.restore();
 		rmSync(dir, { recursive: true, force: true });
 	}
 }, 10000);
