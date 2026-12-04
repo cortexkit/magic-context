@@ -164,8 +164,10 @@ it("review comparison: immediate repeated starts register one run and eventually
     const held = new Promise<void>((resolve) => {
         release = resolve;
     });
+    const entered = Promise.withResolvers<void>();
     const run = mock(async (deps: Parameters<typeof compartmentRunner.runCompartmentAgent>[0]) => {
         deps.onHistorianRunStarted?.();
+        entered.resolve();
         await held;
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
     });
@@ -176,12 +178,12 @@ it("review comparison: immediate repeated starts register one run and eventually
         expect(active).toBeDefined();
         startCompartmentAgent(deps, run);
         expect(getActiveCompartmentRun(sessionId)).toBe(active);
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        expect(run).toHaveBeenCalledTimes(1);
+        await entered.promise;
     } finally {
         release();
         await active?.promise;
     }
+    expect(run).toHaveBeenCalledTimes(1);
     expect(getActiveCompartmentRun(sessionId)).toBeUndefined();
     expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(false);
 });
@@ -320,8 +322,10 @@ it("review comparison: OpenCode firing and immediately following defer pass keep
     const held = new Promise<void>((resolve) => {
         release = resolve;
     });
+    const entered = Promise.withResolvers<void>();
     const run = mock(async (deps: Parameters<typeof compartmentRunner.runCompartmentAgent>[0]) => {
         deps.onHistorianRunStarted?.();
+        entered.resolve();
         await held;
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
     });
@@ -367,7 +371,7 @@ it("review comparison: OpenCode firing and immediately following defer pass keep
         expect(getActiveCompartmentRun(sessionId)).toBe(active);
         expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(true);
         expect(second).toBe(first);
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        await entered.promise;
         expect(run).toHaveBeenCalledTimes(1);
         console.log(
             `REVIEW_OPENCODE_FIRING ${JSON.stringify({ starts: run.mock.calls.length, sameBytes: first === second, inProgress: true, digest: createHash("sha256").update(first).digest("hex") })}`,
