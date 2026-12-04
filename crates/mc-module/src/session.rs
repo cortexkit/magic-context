@@ -229,6 +229,10 @@ pub struct Session {
     baseline: Option<Arc<Baseline>>,
     /// A summarizer run is in progress.
     summarizing: bool,
+    /// The run in progress sends nothing: it follows a first turn an earlier
+    /// module process sent ([`Session::restart_follow`]). When it ends with
+    /// nothing to publish, the next pass sends at once.
+    following_restart: bool,
     /// Set by a full history fold or summary publication, then consumed by
     /// the session worker to queue a stretch check outside the request pass.
     stretch_check_pending: bool,

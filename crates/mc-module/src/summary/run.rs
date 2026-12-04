@@ -109,6 +109,10 @@ pub struct Request {
     /// The agent the session works for, as its route's scope names it: the
     /// run's attribution facts name it ([`crate::attribution`]).
     pub agent_id: Option<String>,
+    /// Set for a run that sends nothing: it follows the first turn an
+    /// earlier module process sent for this session, by its run's id, and
+    /// uses the answer as an ordinary run would ([`super::follow`]).
+    pub(crate) follow: Option<super::follow::Follow>,
 }
 
 /// What a run produced.
@@ -221,6 +225,8 @@ struct Target {
     model: ModelRef,
     decision_id: String,
     output_tokens: u64,
+    /// The route routing picked, which names the token counter.
+    route_key: String,
 }
 
 impl Target {
@@ -281,6 +287,9 @@ async fn run_inner<C: RunnerClient + Router>(
     job: &Request,
     telemetry: Option<&super::telemetry::Record>,
 ) -> Result<Option<Summarized>, SummaryError> {
+    if let Some(follow) = &job.follow {
+        return super::follow::run(client, db, job, follow, telemetry).await;
+    }
     // The same deadline covers preparation, retries and route fallbacks.
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
     let entries = tokio::time::timeout_at(deadline, read_range(client, job))
@@ -398,6 +407,7 @@ async fn run_inner<C: RunnerClient + Router>(
             output_tokens: window
                 .output_tokens(MAX_OUTPUT_TOKENS)
                 .min(answer.max_output_tokens),
+            route_key: answer.route.route_key(),
         };
         let records = match (db, job.project.as_deref()) {
             (Some(db), Some(project)) => Some(Records {
@@ -649,7 +659,7 @@ impl std::fmt::Display for SummaryError {
 }
 
 impl SummaryError {
-    fn interrupted_by_stop(self) -> Self {
+    pub(super) fn interrupted_by_stop(self) -> Self {
         Self::SessionStopped(Box::new(self))
     }
 
@@ -866,7 +876,7 @@ const TRUNCATION_MARKER: &str =
 /// `text` cut to fit `budget` tokens with [`TRUNCATION_MARKER`] after it, as
 /// the plugin's `truncateHistorianInputIfNeeded`: a single message larger
 /// than the whole budget is summarized from its start.
-fn truncate_to(text: &str, budget: u64, counter: crate::count::Counter) -> String {
+pub(super) fn truncate_to(text: &str, budget: u64, counter: crate::count::Counter) -> String {
     let tokens = |text: &str| counter.count(text);
     if tokens(text) <= budget {
         return text.to_owned();
@@ -895,6 +905,8 @@ struct BuiltTurnOne {
     chunk: chunk::Chunk,
     input: String,
     prompt: String,
+    /// The token budget the chunk's text was cut to.
+    chunk_tokens: u64,
 }
 
 /// Build the first turn before any send or publication can take place.
@@ -970,6 +982,7 @@ fn build_turn_one_with_budget(
         chunk,
         input,
         prompt,
+        chunk_tokens: fitted.chunk_tokens,
     }))
 }
 
@@ -987,11 +1000,11 @@ async fn summarize_on<C: RunnerClient>(
     telemetry: Option<&super::telemetry::Record>,
 ) -> Result<Option<Summarized>, Failure> {
     let (target, window, system) = (call.target, call.window, call.system);
-    let anchored = job.memory_enabled;
     let Some(BuiltTurnOne {
         chunk,
         input,
         prompt,
+        chunk_tokens,
     }) = build_turn_one(job, entries, call)?
     else {
         return Ok(None);
@@ -1005,12 +1018,13 @@ async fn summarize_on<C: RunnerClient>(
         );
     }
     // The model is part of the child's name, so a fallback model never
-    // continues another model's conversation.
+    // continues another model's conversation. Routing mints a new decision
+    // id on every select, so a later pass over the same messages names a new
+    // child; a repeated id would reuse this send id and is not handled here.
     let range = format!(
         "{}-{}:{}",
         chunk.validation.start_index, chunk.validation.end_index, target.decision_id
     );
-    let (prior, options) = validation_inputs(job, &chunk);
     if !window.admits(target.output_tokens, system, &prompt) {
         return Err(Failure::NotSent(
             "prompt_over_window: the summarizer prompt does not fit the model".into(),
@@ -1020,34 +1034,167 @@ async fn summarize_on<C: RunnerClient>(
         return Err(Failure::NotSent(TIMED_OUT.into()));
     }
     let label = format!("{range}:turn-one");
+    let chunk_range = (chunk.validation.start_index, chunk.validation.end_index);
+    // The second turn fits its prompt beside these, and a later module
+    // process that follows this run needs them without the prompt.
+    let (system_tokens, prompt_tokens) = match records {
+        Some(_) => (window.counter.count(system), window.counter.count(&prompt)),
+        None => (0, 0),
+    };
     let send = match records {
-        Some(records) => Some(
-            records
-                .db
-                .with_connection(|conn| {
-                    turn_one::allocate(
-                        conn,
-                        &turn_one::SendInput {
-                            project: records.project,
-                            session: &job.session.session,
-                            harness: &job.session.harness,
-                            carrier: records.carrier,
-                            chunk: (chunk.validation.start_index, chunk.validation.end_index),
-                            model: target.model_json(),
-                            child: &child_name(&job.session.session, &label, 0),
-                        },
-                        now_ms(),
-                    )
-                })
-                .map_err(|error| Failure::NotSent(format!("recording the send: {error}")))?,
-        ),
+        Some(records) => {
+            let shape = turn_one::Shape {
+                chunk_tokens,
+                has_more: chunk.has_more,
+                emergency: job.emergency,
+                force_keep_last_compartment: job.force_keep_last_compartment,
+                memory_enabled: job.memory_enabled,
+                auto_promote: job.auto_promote,
+                route_key: target.route_key.clone(),
+                child_harness: call.child_harness.to_owned(),
+                context_window: window.context_window,
+                output_tokens: target.output_tokens,
+                service_tier: target.model.service_tier.clone(),
+                system_tokens,
+                prompt_tokens,
+                memory_pack: call.prompts.categories.pack().map(str::to_owned),
+                source_digest: turn_one::source_digest(entries, chunk_range.0, chunk_range.1),
+            };
+            Some(
+                records
+                    .db
+                    .with_connection(|conn| {
+                        turn_one::allocate(
+                            conn,
+                            &turn_one::SendInput {
+                                project: records.project,
+                                session: &job.session.session,
+                                harness: &job.session.harness,
+                                carrier: records.carrier,
+                                chunk: chunk_range,
+                                model: target.model_json(),
+                                child: &child_name(&job.session.session, &label, 0),
+                                shape: &shape,
+                            },
+                            now_ms(),
+                        )
+                    })
+                    .map_err(|error| Failure::NotSent(format!("recording the send: {error}")))?,
+            )
+        }
         None => None,
     };
-    let (reply, answered_in) =
-        attempt(client, job, &label, &prompt, call, usage, telemetry).await?;
+    let dispatch = send
+        .as_ref()
+        .zip(records)
+        .map(|(send, records)| turn_one::Dispatch {
+            db: records.db,
+            stage_key: &send.stage_key,
+        });
+    // A run this process waited for and could not use is given up here, so
+    // no later module process follows it again.
+    let release = || {
+        if let Some(dispatch) = &dispatch {
+            if let Err(error) = dispatch
+                .db
+                .with_connection(|conn| turn_one::supersede(conn, dispatch.stage_key))
+            {
+                tracing::warn!(
+                    stage = %dispatch.stage_key,
+                    %error,
+                    "ck-mc: historian: giving up a first turn's send record failed"
+                );
+            }
+        }
+    };
+    let (reply, answered_in) = match attempt(
+        client,
+        job,
+        &label,
+        &prompt,
+        call,
+        usage,
+        telemetry,
+        dispatch.as_ref(),
+    )
+    .await
+    {
+        Ok(answered) => answered,
+        Err(failure) => {
+            release();
+            return Err(failure);
+        }
+    };
+    let asked = Asked {
+        child: answered_in,
+        model: target.model.clone(),
+        decision_id: target.decision_id.clone(),
+        output_tokens: target.output_tokens,
+        window,
+        system_tokens,
+        prompt_tokens,
+        prompts: call.prompts,
+        keep_child: call.keep_child,
+    };
+    let project = records.map(|records| records.project);
     // An invalid reply fails this model; the run moves on to the next one.
+    match use_reply(
+        job,
+        entries,
+        &chunk,
+        &input,
+        &reply,
+        asked,
+        send.clone(),
+        project,
+        telemetry,
+    ) {
+        Ok(summarized) => Ok(Some(summarized)),
+        Err(error) => {
+            release();
+            Err(Failure::Failed(format!("invalid turn-one reply: {error}")))
+        }
+    }
+}
+
+/// How a first turn was asked: what its publication and its second turn
+/// need besides the reply.
+pub(super) struct Asked<'a> {
+    /// The child that answered.
+    pub child: Child,
+    pub model: ModelRef,
+    pub decision_id: String,
+    pub output_tokens: u64,
+    pub window: fit::Window,
+    /// The system prompt and the first-turn prompt, counted; zero without a
+    /// send record, when no second turn follows.
+    pub system_tokens: u64,
+    pub prompt_tokens: u64,
+    pub prompts: &'a Arc<SummaryPrompts>,
+    pub keep_child: bool,
+}
+
+/// Check a first turn's reply against its chunk and build what is
+/// published: its summaries, the publication its send record names, and the
+/// conversation its second turn continues. The same for a reply this
+/// process waited for and for one it follows after a restart
+/// ([`super::follow`]). `Err` names why the reply is invalid.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn use_reply(
+    job: &Request,
+    entries: &[cortexkit_role_compaction::read::Entry],
+    chunk: &chunk::Chunk,
+    input: &str,
+    reply: &str,
+    asked: Asked<'_>,
+    send: Option<turn_one::Send>,
+    project: Option<&str>,
+    telemetry: Option<&super::telemetry::Record>,
+) -> Result<Summarized, String> {
+    let anchored = job.memory_enabled;
+    let (prior, options) = validation_inputs(job, chunk);
     let hashes = super::hashes::by_ordinal(entries);
-    let mut validated = turn_one::parse_reply(&reply)
+    let mut validated = turn_one::parse_reply(reply)
         .ok_or_else(|| "the reply is not a turn-one JSON envelope".to_owned())
         .and_then(|xml| {
             validate_historian_output_for_run(
@@ -1056,15 +1203,14 @@ async fn summarize_on<C: RunnerClient>(
                 &prior,
                 options,
                 send.as_ref(),
-                &call.prompts.categories,
+                &asked.prompts.categories,
             )
             .map_err(|error| error.message)
         })
-        .map_err(|error| {
+        .inspect_err(|_| {
             if let Some(telemetry) = telemetry {
                 telemetry.invalid_reply();
             }
-            Failure::Failed(format!("invalid turn-one reply: {error}"))
         })?;
     super::hashes::sanitize(&mut validated.compartments, &hashes);
     if !job.memory_enabled {
@@ -1093,12 +1239,12 @@ async fn summarize_on<C: RunnerClient>(
     }
     let publication = send
         .clone()
-        .zip(records)
-        .map(|(send, records)| turn_one::Publication {
+        .zip(project)
+        .map(|(send, project)| turn_one::Publication {
             send,
-            project: records.project.to_owned(),
+            project: project.to_owned(),
             session: job.session.session.clone(),
-            blocks: chunk::blocks_sent(&chunk, &input)
+            blocks: chunk::blocks_sent(chunk, input)
                 .into_iter()
                 .cloned()
                 .collect(),
@@ -1108,33 +1254,33 @@ async fn summarize_on<C: RunnerClient>(
                 Vec::new()
             },
         });
+    let window = asked.window;
     let continuation = send.as_ref().filter(|_| anchored).map(|send| Continuation {
         telemetry: None,
-        child: answered_in,
-        model: target.model.clone(),
-        decision_id: target.decision_id.clone(),
-        output_tokens: target.output_tokens,
+        child: asked.child,
+        model: asked.model,
+        decision_id: asked.decision_id,
+        output_tokens: asked.output_tokens,
         history: Some(fit::ContinuationWindow {
             window,
-            system_tokens: window.counter.count(system),
-            history_tokens: window
-                .counter
-                .count(&prompt)
-                .saturating_add(window.counter.count(&reply)),
+            system_tokens: asked.system_tokens,
+            history_tokens: asked
+                .prompt_tokens
+                .saturating_add(window.counter.count(reply)),
         }),
         language: job.language.clone(),
         publication_id: send.publication_id.clone(),
-        prompts: call.prompts.clone(),
-        keep_child: call.keep_child,
+        prompts: asked.prompts.clone(),
+        keep_child: asked.keep_child,
     });
     let source = PublicationSource::new(job.from, validated.unprocessed_from, entries);
-    Ok(Some(Summarized {
+    Ok(Summarized {
         telemetry: None,
         validated,
         source,
         publication,
         continuation,
-    }))
+    })
 }
 
 fn validation_inputs(
@@ -1191,6 +1337,7 @@ pub(super) struct FirstTurn<'a> {
     pub how: Model<'a>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt<C: RunnerClient>(
     client: &C,
     job: &Request,
@@ -1199,6 +1346,7 @@ async fn attempt<C: RunnerClient>(
     call: &Call<'_>,
     usage: &mut Vec<(String, StepUsage)>,
     telemetry: Option<&super::telemetry::Record>,
+    dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<(String, Child), Failure> {
     let first = FirstTurn {
         owner: &job.session,
@@ -1214,6 +1362,7 @@ async fn attempt<C: RunnerClient>(
         usage,
         telemetry.map(|record| (record, super::telemetry::Pass::One)),
         None,
+        dispatch,
     )
     .await
 }
@@ -1228,6 +1377,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
     usage: &mut Vec<(String, StepUsage)>,
     telemetry: Option<(&super::telemetry::Record, super::telemetry::Pass)>,
     mut accepted_send: Option<&mut bool>,
+    dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<(String, Child), Failure> {
     let how = &first.how;
     let mut retry = 0;
@@ -1273,6 +1423,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             how,
             &mut spent,
             observed.as_mut(),
+            dispatch,
         )
         .await;
         let paid = spent.is_some();
@@ -1423,6 +1574,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
 
 /// Send one summarizer call in `child` and wait for its reply. A reply cut
 /// off at its output limit is incomplete even when it parses.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_reply<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -1431,10 +1583,13 @@ pub(super) async fn send_reply<C: RunnerClient>(
     how: &Model<'_>,
     usage: &mut Option<StepUsage>,
     observed: Option<&mut ObservedSend>,
+    dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<String, CallError> {
-    let reply = send_and_wait_inner(client, child, send_id, prompt, how, usage, observed)
-        .await?
-        .completed()?;
+    let reply = send_and_wait_inner(
+        client, child, send_id, prompt, how, usage, observed, dispatch,
+    )
+    .await?
+    .completed()?;
     if reply.length_capped {
         return Err(CallError::Summary("the reply hit its output limit".into()));
     }
@@ -1459,6 +1614,7 @@ async fn call<C: RunnerClient>(
         &call_on.first_model(),
         usage,
         observed,
+        None,
     )
     .await
 }
@@ -1692,7 +1848,7 @@ async fn send_and_wait_with_usage<C: RunnerClient>(
     usage: &mut Option<StepUsage>,
     observed: Option<&mut ObservedSend>,
 ) -> Result<Ended, SummaryError> {
-    match send_and_wait_inner(client, child, send_id, prompt, how, usage, observed).await {
+    match send_and_wait_inner(client, child, send_id, prompt, how, usage, observed, None).await {
         Ok(reply) => Ok(reply),
         Err(CallError::Summary(error)) => Err(error),
         Err(CallError::HostRefused(error)) => Err(error),
@@ -1702,6 +1858,7 @@ async fn send_and_wait_with_usage<C: RunnerClient>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_and_wait_inner<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -1710,6 +1867,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
     how: &Model<'_>,
     usage: &mut Option<StepUsage>,
     mut reported: Option<&mut ObservedSend>,
+    dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<Ended, CallError> {
     if tokio::time::Instant::now() >= how.deadline {
         return Err(TIMED_OUT.to_owned().into());
@@ -2006,19 +2164,40 @@ async fn send_and_wait_inner<C: RunnerClient>(
     if let Some(reading) = &reading {
         reading.named(&run_id);
     }
-    let result = wait_for(
+    // Kept before the wait starts, so a module process that starts after
+    // this one stops can follow the run instead of sending again.
+    if let Some(dispatch) = dispatch {
+        dispatch.record(&child.session.session, &run_id);
+    }
+    follow_named_run(
         client,
         child,
-        &run_id,
+        run_id,
         RunWait {
             deadline: how.deadline,
             send: how.send,
             reading: reading.as_ref(),
         },
         usage,
-        reported.as_deref_mut(),
+        reported,
     )
-    .await;
+    .await
+}
+
+/// Wait for the run the runner named and read how it ended: the same for a
+/// send this process made and for a run it follows by its id after a
+/// restart ([`super::follow`]). A run stopped at its step limit is
+/// [`Ended::step_capped`]; any other run that did not complete is an error.
+pub(super) async fn follow_named_run<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    run_id: String,
+    wait: RunWait<'_>,
+    usage: &mut Option<StepUsage>,
+    mut reported: Option<&mut ObservedSend>,
+) -> Result<Ended, CallError> {
+    let (deadline, send) = (wait.deadline, wait.send);
+    let result = wait_for(client, child, &run_id, wait, usage, reported.as_deref_mut()).await;
     if let Err(error) = &result {
         observe_withdrawal(reported.as_deref_mut(), error);
     }
@@ -2029,9 +2208,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
     {
         // The applied tier is the runner's report, not the requested level
         // or a provider's statement about the tier it served.
-        let status_deadline = how
-            .deadline
-            .min(tokio::time::Instant::now() + CLEANUP_GRACE);
+        let status_deadline = deadline.min(tokio::time::Instant::now() + CLEANUP_GRACE);
         if let Ok(Ok(status)) = tokio::time::timeout_at(
             status_deadline,
             client.child_status(child, RunStatusRequest::new().with_run_id(&run_id)),
@@ -2041,10 +2218,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
             lab.applied = status.usage.and_then(|usage| usage.service_tier_applied);
         }
     }
-    if let Some(observed) = reported
-        .as_deref_mut()
-        .filter(|_| how.send == SendKind::Bench)
-    {
+    if let Some(observed) = reported.as_deref_mut().filter(|_| send == SendKind::Bench) {
         observed.bench_terminal =
             Some(serde_json::to_value(&result).expect("run status serializes"));
     }
@@ -2074,17 +2248,17 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 .unwrap_or("unknown");
             tracing::info!(
                 session = %child.session.session,
-                operation = %how.send.name(),
+                operation = %send.name(),
                 %cause,
                 "ck-mc: session: the request never ran: handover_failed"
             );
-            return Err(never_ran("handover_failed", how.send).into());
+            return Err(never_ran("handover_failed", send).into());
         }
         // The stretch writer can reselect refused accounts, but has no
         // person-wait path. Keep its failure ladder for terminal errors.
-        if let Some(wait) = AccountWait::of_ended_run(&result, how.send, now_ms()).filter(|wait| {
+        if let Some(wait) = AccountWait::of_ended_run(&result, send, now_ms()).filter(|wait| {
             wait.person_ending.is_none()
-                || !matches!(how.send, SendKind::Stretch | SendKind::StretchShorten)
+                || !matches!(send, SendKind::Stretch | SendKind::StretchShorten)
         }) {
             if let Some(observed) = reported.as_deref_mut() {
                 observed.never_delivered = true;
@@ -2094,7 +2268,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 }
             }
             if wait.person_ending.is_none()
-                && AccountWait::of_person(&result, how.send, now_ms()).is_some()
+                && AccountWait::of_person(&result, send, now_ms()).is_some()
             {
                 cancel_waiting(client, child, &run_id, None).await;
             }
@@ -2508,10 +2682,10 @@ fn still_running(state: &str) -> bool {
     )
 }
 
-struct RunWait<'a> {
-    deadline: tokio::time::Instant,
-    send: SendKind,
-    reading: Option<&'a crate::stop_session::Reading>,
+pub(super) struct RunWait<'a> {
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) send: SendKind,
+    pub(super) reading: Option<&'a crate::stop_session::Reading>,
 }
 
 /// Wait for a run's result until its deadline or when a session stop wakes

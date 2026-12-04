@@ -850,6 +850,7 @@ async fn second_turn(
                     chunk: case.chunk,
                     model: json!({"provider": "replay", "model": "replay", "variant": null, "decision": "replay"}),
                     child: &child,
+                    shape: &turn_one::Shape::default(),
                 },
                 now,
             )

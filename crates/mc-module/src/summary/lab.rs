@@ -299,6 +299,7 @@ async fn run_case<C: RunnerClient + Router>(
         output_tokens: window
             .output_tokens(MAX_OUTPUT_TOKENS)
             .min(answer.max_output_tokens),
+        route_key: answer.route.route_key(),
     };
     let call = Call {
         target: &target,
@@ -374,6 +375,7 @@ impl<C: RunnerClient> Bench<'_, C> {
             &how,
             &mut spent,
             Some(&mut observed),
+            None,
         )
         .await;
         if let Some(request) = observed.bench_request {
@@ -562,6 +564,8 @@ impl<C: RunnerClient> Bench<'_, C> {
                         ),
                         model: target.model_json(),
                         child: &self.child.session.session,
+                        // A lab run is never followed after a restart.
+                        shape: &turn_one::Shape::default(),
                     },
                     now_ms(),
                 )?;

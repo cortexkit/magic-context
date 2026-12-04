@@ -357,6 +357,7 @@ pub(crate) fn job() -> Request {
         memory_context: None,
         keep_subagents: false,
         agent_id: None,
+        follow: None,
     }
 }
 

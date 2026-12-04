@@ -2901,6 +2901,7 @@ full narrative
                             chunk: (1, end),
                             model: serde_json::Value::Null,
                             child: "private-test-child",
+                            shape: &turn_one::Shape::default(),
                         },
                         1,
                     )

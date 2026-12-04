@@ -160,11 +160,13 @@ fn working() -> &'static Mutex<BTreeSet<(std::path::PathBuf, String)>> {
     WORKING.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-/// Holds a store's stage in [`working`] until dropped.
-struct Working((std::path::PathBuf, String));
+/// Holds a store's stage in [`working`] until dropped. A first turn's
+/// recovery claims its send record the same way ([`crate::summary::follow`]).
+#[derive(Debug)]
+pub(in crate::summary) struct Working((std::path::PathBuf, String));
 
 impl Working {
-    fn claim(db: &ContextDb, stage: &str) -> Option<Self> {
+    pub(in crate::summary) fn claim(db: &ContextDb, stage: &str) -> Option<Self> {
         let held = (db.path.clone(), stage.to_owned());
         let claimed = working()
             .lock()
@@ -2154,8 +2156,9 @@ fn record_reply(
     Ok(())
 }
 
-/// Count one more recovery visit of a stage and return the count.
-fn count_visit(conn: &Connection, stage: &str) -> rusqlite::Result<i64> {
+/// Count one more recovery visit of a stage and return the count. A first
+/// turn's recovery counts its visits with it too.
+pub(in crate::summary) fn count_visit(conn: &Connection, stage: &str) -> rusqlite::Result<i64> {
     let Some(row) = stage_row(conn, stage)? else {
         return Ok(UNKNOWN_MAX_VISITS);
     };

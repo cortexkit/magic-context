@@ -482,7 +482,50 @@ impl Session {
             memory_context: self.memory_context.clone(),
             keep_subagents: settings.keep_subagents,
             agent_id: self.agent_id.clone(),
+            follow: None,
         }
+    }
+
+    /// At Setup in a new module process: a run that follows the first turn
+    /// an earlier process sent for this session and never read, if there is
+    /// one this process may follow ([`crate::summary::follow`]). It sends
+    /// nothing, and its answer is published as an ordinary run's would be.
+    /// It counts as the session's summary run, so no ordinary run starts
+    /// beside it.
+    pub(crate) fn restart_follow(&mut self, settings: &Settings) -> Option<run::Request> {
+        if !self.features.summarizer || self.summarizing || self.has_pending_publication() {
+            return None;
+        }
+        let db = self.db.clone()?;
+        // Only a session with a memory level keeps send records.
+        self.writable_memory_level()?;
+        let from = self.summarized_through().map_or(1, |ordinal| ordinal + 1);
+        let prompts =
+            crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
+                .ok()?;
+        let follow = crate::summary::follow::inherited(
+            &db,
+            &self.key,
+            from,
+            self.cut_ordinal(),
+            prompts.categories.pack(),
+        )?;
+        let (first, last) = follow.chunk();
+        let emergency = follow.emergency();
+        let mut request = self.begin_summary(
+            settings,
+            first,
+            last + 1,
+            emergency,
+            follow.force_keep_last_compartment(),
+        );
+        self.following_restart = true;
+        self.run_start = Some(RunStart {
+            lift: None,
+            emergency,
+        });
+        request.follow = Some(follow);
+        Some(request)
     }
 
     /// Take the same inputs as an ordinary run without marking the session busy.
@@ -774,6 +817,7 @@ impl Session {
             _ => self.routing_not_ready_streak = 0,
         }
         self.summarizing = false;
+        let following_restart = std::mem::take(&mut self.following_restart);
         let reservation = self.reservation.take();
         let RunStart { lift, emergency } = self.run_start.take().unwrap_or(RunStart {
             lift: None,
@@ -793,7 +837,12 @@ impl Session {
                     self.drain.release(reservation);
                 }
                 self.restore_floor_lift(lift);
-                self.record_no_progress(settings);
+                // A run that followed an earlier process's first turn and
+                // found nothing usable says nothing about the history: the
+                // next pass sends it again.
+                if !following_restart {
+                    self.record_no_progress(settings);
+                }
                 return None;
             }
             // A wait or a proven never-run send says nothing against the
@@ -1208,3 +1257,7 @@ impl Session {
 #[cfg(test)]
 #[path = "refused_memory_tests.rs"]
 mod refused_memory_tests;
+
+#[cfg(test)]
+#[path = "restart_follow_tests.rs"]
+mod restart_follow_tests;

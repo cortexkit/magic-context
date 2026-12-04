@@ -10,6 +10,7 @@ pub(crate) mod dates;
 pub mod drain;
 pub(crate) mod due;
 pub mod fit;
+pub(crate) mod follow;
 pub mod hashes;
 pub mod head;
 pub mod index;

@@ -52,6 +52,121 @@ pub struct SendInput<'a> {
     /// turn and its checks reuse.
     pub model: Value,
     pub child: &'a str,
+    /// What a later module process needs to use the run's answer without
+    /// sending the prompt again.
+    pub shape: &'a Shape,
+}
+
+/// How a first turn was built and asked, kept in its send record so that a
+/// module process started after the send can use the run's answer exactly
+/// as the process that sent it would have ([`super::super::follow`]).
+/// Numbers, names and a digest only: the record never holds chat text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// The token budget the chunk's text was cut to.
+    pub chunk_tokens: u64,
+    /// Messages past the chunk were left out to stay within the budget.
+    pub has_more: bool,
+    /// The validation options the reply is checked with.
+    pub emergency: bool,
+    pub force_keep_last_compartment: bool,
+    pub memory_enabled: bool,
+    pub auto_promote: bool,
+    /// The route the model was picked on, which names the token counter.
+    pub route_key: String,
+    /// The harness the child session runs under.
+    pub child_harness: String,
+    pub context_window: u64,
+    pub output_tokens: u64,
+    pub service_tier: Option<String>,
+    /// The system prompt and the first-turn prompt, counted: the second
+    /// turn fits its prompt beside them.
+    pub system_tokens: u64,
+    pub prompt_tokens: u64,
+    /// The memory pack whose prompts the turn ran with.
+    pub memory_pack: Option<String>,
+    /// A digest of the chunk's messages (ordinal, id and content digest of
+    /// each), so a later process can tell the same messages from changed ones.
+    pub source_digest: String,
+}
+
+impl Shape {
+    pub(in crate::summary) fn write(&self, request: &mut Value) {
+        let fields = json!({
+            "chunkTokens": self.chunk_tokens,
+            "hasMore": self.has_more,
+            "emergency": self.emergency,
+            "forceKeepLastCompartment": self.force_keep_last_compartment,
+            "memoryEnabled": self.memory_enabled,
+            "autoPromote": self.auto_promote,
+            "routeKey": self.route_key,
+            "childHarness": self.child_harness,
+            "contextWindow": self.context_window,
+            "outputTokens": self.output_tokens,
+            "serviceTier": self.service_tier,
+            "systemTokens": self.system_tokens,
+            "promptTokens": self.prompt_tokens,
+            "memoryPack": self.memory_pack,
+            "sourceDigest": self.source_digest,
+            "moduleRun": module_run(),
+        });
+        if let (Some(request), Value::Object(fields)) = (request.as_object_mut(), fields) {
+            request.extend(fields);
+        }
+    }
+
+    pub(in crate::summary) fn read(request: &Value) -> Option<Self> {
+        let number = |key: &str| request.get(key)?.as_u64();
+        let flag = |key: &str| request.get(key)?.as_bool();
+        let text = |key: &str| request.get(key)?.as_str().map(str::to_owned);
+        Some(Self {
+            chunk_tokens: number("chunkTokens")?,
+            has_more: flag("hasMore")?,
+            emergency: flag("emergency")?,
+            force_keep_last_compartment: flag("forceKeepLastCompartment")?,
+            memory_enabled: flag("memoryEnabled")?,
+            auto_promote: flag("autoPromote")?,
+            route_key: text("routeKey")?,
+            child_harness: text("childHarness")?,
+            context_window: number("contextWindow")?,
+            output_tokens: number("outputTokens")?,
+            service_tier: text("serviceTier"),
+            system_tokens: number("systemTokens")?,
+            prompt_tokens: number("promptTokens")?,
+            memory_pack: text("memoryPack"),
+            source_digest: text("sourceDigest")?,
+        })
+    }
+}
+
+/// This module process's id, written into every send record it keeps, so a
+/// later process can tell records it inherited from records of its own runs.
+pub(in crate::summary) fn module_run() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(uuid)
+}
+
+/// The digest [`Shape::source_digest`] keeps for `entries` from `from`
+/// through `through`.
+pub(in crate::summary) fn source_digest(
+    entries: &[cortexkit_role_compaction::read::Entry],
+    from: u64,
+    through: u64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| (from..=through).contains(&entry.ordinal))
+    {
+        digest.update(
+            json!([entry.ordinal, entry.mid, entry.digest])
+                .to_string()
+                .as_bytes(),
+        );
+        digest.update(b"\n");
+    }
+    format!("{:x}", digest.finalize())
 }
 
 /// Keep the send record before the first turn goes out, in one transaction:
@@ -59,9 +174,11 @@ pub struct SendInput<'a> {
 /// under one id however many sends it takes; `run_attempt` is its highest
 /// plus one; older sends of it that never published are superseded.
 ///
-/// The plugin recovers an unanswered earlier send instead of sending again.
-/// ck-mc sends again: a run lost with its module is superseded here, and the
-/// runner's answer to it, if any, is never read.
+/// The record stays `sending` until the runner names the send's run
+/// ([`Dispatch::record`]), then `dispatched`. A record in `sending` from an
+/// earlier module process is superseded here and the chunk sent again; one
+/// in `dispatched` is followed by its run's id instead
+/// ([`super::super::follow`]).
 pub fn allocate(
     conn: &mut Connection,
     input: &SendInput<'_>,
@@ -105,12 +222,13 @@ pub fn allocate(
         |row| row.get(0),
     )?;
     let stage_key = json!([input.project, publication_id, run_attempt, "turn_one"]).to_string();
-    let request = json!({
+    let mut request = json!({
         "lane": LANE,
         "chunkStart": input.chunk.0,
         "chunkEnd": input.chunk.1,
         "model": input.model,
     });
+    input.shape.write(&mut request);
     tx.execute(
         "INSERT INTO memory_stage_attempts
             (stage_key, project_path, publication_id, run_attempt, stage, session_id, harness,
@@ -136,6 +254,141 @@ pub fn allocate(
         stage_key,
         chunk: input.chunk,
     })
+}
+
+/// Where a first turn's send record is kept, so the run's id is written
+/// into it as soon as the runner names the run.
+#[derive(Clone, Copy)]
+pub(crate) struct Dispatch<'a> {
+    pub db: &'a crate::context_db::ContextDb,
+    pub stage_key: &'a str,
+}
+
+impl Dispatch<'_> {
+    /// Record that the runner named `run_id` for the send in `child`. One
+    /// single-row update; a failure is logged and leaves the record as it
+    /// was, so a later module process sends the chunk again as before.
+    pub(crate) fn record(&self, child: &str, run_id: &str) {
+        if let Err(error) = self
+            .db
+            .with_connection(|conn| dispatched(conn, self.stage_key, child, run_id))
+        {
+            tracing::warn!(
+                stage = %self.stage_key,
+                %error,
+                "ck-mc: historian: recording a first turn's run id failed"
+            );
+        }
+    }
+}
+
+/// The runner named `run_id` for the send of `stage_key` in `child`: keep
+/// both and mark the send `dispatched`. A retry in another child names a
+/// new run, which replaces the one before it.
+pub fn dispatched(
+    conn: &Connection,
+    stage_key: &str,
+    child: &str,
+    run_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE memory_stage_attempts
+         SET state = 'dispatched', child_session_id = ?2,
+             request_json = json_set(request_json, '$.runId', ?3)
+         WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
+        params![stage_key, child, run_id],
+    )
+}
+
+/// Give up an open send record: the next pass sends its chunk again.
+/// Returns whether it was still open.
+pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE memory_stage_attempts SET state = 'superseded'
+         WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
+        params![stage_key],
+    )
+    .map(|changed| changed > 0)
+}
+
+/// A first turn whose run an earlier module process started and never read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dispatched {
+    pub send: Send,
+    pub run_id: String,
+    pub child: String,
+    pub started_at: i64,
+    /// The model and routing decision it ran on, as [`SendInput::model`].
+    pub model: Value,
+    /// `None` when the record lacks a field recovery needs.
+    pub shape: Option<Shape>,
+    /// The memory pack the record names, as the second turn reads it.
+    pub memory_pack: Option<String>,
+    /// Recovery passes already started for it.
+    pub visits: i64,
+}
+
+/// The session's newest open first turn in `dispatched` that this module
+/// process did not send, if any.
+pub fn inherited(
+    conn: &Connection,
+    session: &str,
+    harness: &str,
+    carrier: &str,
+) -> rusqlite::Result<Option<Dispatched>> {
+    let row: Option<(String, String, i64, Option<String>, i64, String)> = conn
+        .query_row(
+            "SELECT stage_key, publication_id, run_attempt, child_session_id, started_at, request_json
+             FROM memory_stage_attempts
+             WHERE session_id = ?1 AND harness = ?2 AND carrier = ?3
+               AND stage = 'turn_one' AND state = 'dispatched'
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            params![session, harness, carrier],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((stage_key, publication_id, run_attempt, child, started_at, request)) = row else {
+        return Ok(None);
+    };
+    let request: Value = serde_json::from_str(&request).unwrap_or(Value::Null);
+    if request["moduleRun"].as_str() == Some(module_run()) {
+        return Ok(None);
+    }
+    let (Some(run_id), Some(child), Some(start), Some(end)) = (
+        request["runId"].as_str(),
+        child,
+        request["chunkStart"].as_u64(),
+        request["chunkEnd"].as_u64(),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Dispatched {
+        send: Send {
+            publication_id,
+            run_attempt,
+            stage_key,
+            chunk: (start, end),
+        },
+        run_id: run_id.to_owned(),
+        child,
+        started_at,
+        model: request["model"].clone(),
+        shape: Shape::read(&request),
+        memory_pack: request
+            .get("memoryPack")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        visits: request["recoveryVisits"].as_i64().unwrap_or(0),
+    }))
 }
 
 /// A random UUID v4 in its canonical text form.

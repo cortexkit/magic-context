@@ -2438,6 +2438,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if fresh.supports_stretch_writes() {
                                 stretches.request();
                             }
+                            // A first turn an earlier module process sent for
+                            // this session is followed now, before any pass
+                            // could send its chunk again.
+                            if let Some(request) = fresh.restart_follow(settings) {
+                                start_summary(&inner, own.clone(), request, &held_key);
+                            }
                             session = Some(fresh);
                         }
                     },

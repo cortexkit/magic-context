@@ -215,6 +215,7 @@ async fn write<C: RunnerClient + Router>(
                 &mut usage,
                 telemetry.map(|record| (record, Pass::Stretch)),
                 Some(&mut accepted_send),
+                None,
             )
             .await
         } else {
@@ -407,6 +408,7 @@ async fn shorten<C: RunnerClient>(
         &how,
         &mut spent,
         Some(&mut observed),
+        None,
     )
     .await;
     if let Some(record) = telemetry {
