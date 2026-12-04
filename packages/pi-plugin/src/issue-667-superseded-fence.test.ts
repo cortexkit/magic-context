@@ -4,6 +4,11 @@ import {
 	withIndexChunk,
 } from "@magic-context/core/shared/sqlite";
 import {
+	hostTurn,
+	track,
+} from "../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
+import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
 	registerPiGuardedContext,
@@ -13,6 +18,7 @@ import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
+import { PI_CONTEXT_BUDGET, PiContextBudget } from "./pi-context-budget";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import {
 	assistantMessage,
@@ -186,11 +192,7 @@ test("issue 667: a run's own end still invalidates its receipt", async () => {
 });
 
 test("issue 667: the outcome deadline covers a pass whose handler never settles", async () => {
-	let reads = 0;
-	// The pass clock starts at 0; every later read is 10 ms before the deadline.
-	const clock = spyOn(performance, "now").mockImplementation(() =>
-		reads++ === 0 ? 0 : 24_990,
-	);
+	const clock = startSqliteRetryClock();
 	let settle!: () => void;
 	// Settled only after the assertions: an unsettled handler keeps its
 	// foreground SQLite reservation, which would block later index chunks.
@@ -200,13 +202,13 @@ test("issue 667: the outcome deadline covers a pass whose handler never settles"
 	try {
 		const h = harness(() => stuck);
 		h.emit("agent_start");
-		const outcome = await Promise.race([
+		const outcome = track(
 			Promise.resolve(h.emit("context", { messages: [userMessage("x", 1)] })),
-			new Promise((resolve) =>
-				setTimeout(() => resolve("still running"), 2000),
-			),
-		]);
-		expect(outcome).not.toBe("still running");
+		);
+		await clock.advance(PI_CONTEXT_BUDGET.outcomeMs);
+		await hostTurn();
+		expect(outcome.settled()).toBe(true);
+		await outcome.promise;
 		expect(h.stops).toBe(1);
 		expect(h.refusals.at(-1)).toContain("recovery=no managed result; refused");
 		h.dispatch();
@@ -214,20 +216,22 @@ test("issue 667: the outcome deadline covers a pass whose handler never settles"
 	} finally {
 		settle();
 		await stuck;
-		clock.mockRestore();
+		clock.restore();
 	}
 });
 
 test("issue 667: a pass held behind index maintenance refuses by its deadline and cannot supersede the next pass", async () => {
 	const db = createTestDb();
 	const sessionId = "issue-667-reservation";
-	let reads = 0;
-	// The first pass's clock starts at 0; every later read sits 10 ms before
-	// that pass's deadline. Later passes start at that same reading, so their
-	// own elapsed time stays 0.
-	const clock = spyOn(performance, "now").mockImplementation(() =>
-		reads++ === 0 ? 0 : 24_990,
-	);
+	const clock = startSqliteRetryClock();
+	let lateCredit = 0;
+	const elapsed = PiContextBudget.prototype.elapsed;
+	const passClock = spyOn(
+		PiContextBudget.prototype,
+		"elapsed",
+	).mockImplementation(function (this: PiContextBudget) {
+		return elapsed.call(this) - (this.startedAt === 0 ? lateCredit : 0);
+	});
 	let releaseChunk!: () => void;
 	const held = new Promise<void>((resolve) => {
 		releaseChunk = resolve;
@@ -243,11 +247,12 @@ test("issue 667: a pass held behind index maintenance refuses by its deadline an
 		chunkStarted();
 		return held;
 	});
-	// Keeps the newer pass inside its pipeline long enough for the old waiter's
-	// 1 ms reservation poll to fire.
-	const restorePipeline = __test.setBeforePipelineForTests(
-		() => new Promise((resolve) => setTimeout(resolve, 10)),
-	);
+	const pipelineEntered = Promise.withResolvers<void>();
+	const finishPipeline = Promise.withResolvers<void>();
+	const restorePipeline = __test.setBeforePipelineForTests(() => {
+		pipelineEntered.resolve();
+		return finishPipeline.promise;
+	});
 	__setPiHarnessKindForTesting("omp");
 	try {
 		await chunkRunning;
@@ -276,34 +281,40 @@ test("issue 667: a pass held behind index maintenance refuses by its deadline an
 			return (event: unknown) => fn(event, ctx);
 		};
 		on("agent_start")({});
-		const old = await Promise.race([
-			Promise.resolve(on("context")({ messages: raw })),
-			new Promise((resolve) =>
-				setTimeout(() => resolve("still waiting"), 2000),
-			),
-		]);
-		expect(old).not.toBe("still waiting");
+		const old = track(Promise.resolve(on("context")({ messages: raw })));
+		await clock.advance(PI_CONTEXT_BUDGET.outcomeMs);
+		await hostTurn();
+		expect(old.settled()).toBe(true);
+		await old.promise;
 		expect(aborts).toBe(1);
 		expect(entries.at(-1)).toContain("recovery=no managed result; refused");
 
 		// The user resends. Maintenance releases the slot just as the new pass
 		// arrives, so the new pass starts before the old waiter's next poll.
+		lateCredit = PI_CONTEXT_BUDGET.outcomeMs - 1_000;
 		on("agent_start")({});
 		releaseChunk();
 		await chunk;
 		const next = [userMessage("resent prompt", 2)];
-		const result = (await on("context")({ messages: next })) as
-			| { messages?: unknown[] }
-			| undefined;
+		const pending = Promise.resolve(
+			on("context")({ messages: next }),
+		) as Promise<{ messages?: unknown[] } | undefined>;
+		await Promise.race([pipelineEntered.promise, pending]);
+		await clock.advance(1);
+		await hostTurn();
+		finishPipeline.resolve();
+		const result = await pending;
 		expect(result?.messages?.length).toBeGreaterThan(0);
 		on("before_provider_request")({
 			payload: { messages: result?.messages },
 		});
 		expect(aborts).toBe(1);
 	} finally {
+		finishPipeline.resolve();
 		releaseChunk();
 		restorePipeline();
-		clock.mockRestore();
+		passClock.mockRestore();
+		clock.restore();
 		__setPiHarnessKindForTesting(undefined);
 		clearContextHandlerSession(sessionId);
 		db.close();

@@ -3,6 +3,12 @@ import {
 	indexCoordinationInput,
 	withIndexChunk,
 } from "@magic-context/core/shared/sqlite";
+import * as sqlite from "@magic-context/core/shared/sqlite";
+import {
+	hostTurn,
+	track,
+} from "../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -12,6 +18,7 @@ import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
+import { PI_CONTEXT_BUDGET, PiContextBudget } from "./pi-context-budget";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import {
 	assistantMessage,
@@ -206,15 +213,23 @@ test("issue 667 review: a pass refused while waiting for its SQLite reservation 
 			]),
 		),
 	});
-	let reads = 0;
-	let later = 24_990;
-	// The pass clock starts at 0. Later reads sit 10 ms before the outcome
-	// deadline, so the wrapper's race fires while the reservation waits. Once
-	// the pass is refused, the clock reads 1 s: the late handler then sees
-	// time left on both cutoffs, so only the refusal itself (the abandoned flag
-	// and the handler's entry check) can stop it from writing.
-	const clock = spyOn(performance, "now").mockImplementation(() =>
-		reads++ === 0 ? 0 : later,
+	const clock = startSqliteRetryClock();
+	let lateCredit = 0;
+	const elapsed = PiContextBudget.prototype.elapsed;
+	const passClock = spyOn(
+		PiContextBudget.prototype,
+		"elapsed",
+	).mockImplementation(function (this: PiContextBudget) {
+		return elapsed.call(this) - lateCredit;
+	});
+	const reserve = sqlite.withSqliteTransformPass;
+	const reserved = Promise.withResolvers<{ drained: Promise<unknown> }>();
+	const observe = spyOn(sqlite, "withSqliteTransformPass").mockImplementation(
+		<T>(operation: () => T): T => {
+			const result = reserve(operation);
+			reserved.resolve({ drained: Promise.resolve(result).catch(() => {}) });
+			return result;
+		},
 	);
 	let releaseChunk!: () => void;
 	const held = new Promise<void>((resolve) => {
@@ -242,10 +257,7 @@ test("issue 667 review: a pass refused while waiting for its SQLite reservation 
 		const ctx = {
 			...fakeContext(sessionId, process.cwd(), ["u"], raw),
 			ui: { notify: () => {} },
-			abort: () => {
-				aborts++;
-				later = 1_000;
-			},
+			abort: () => aborts++,
 		};
 		const on = (name: string) => {
 			const fn = fake.handlers.get(name) as
@@ -255,27 +267,33 @@ test("issue 667 review: a pass refused while waiting for its SQLite reservation 
 			return (event: unknown) => fn(event, ctx);
 		};
 		on("agent_start")({});
-		const outcome = await Promise.race([
-			Promise.resolve(on("context")({ messages: raw })),
-			new Promise((resolve) =>
-				setTimeout(() => resolve("still waiting"), 2000),
-			),
-		]);
-		expect(outcome).not.toBe("still waiting");
+		const pass = track(Promise.resolve(on("context")({ messages: raw })));
+		const { drained } = await reserved.promise;
+		await clock.advance(PI_CONTEXT_BUDGET.outcomeMs);
+		await hostTurn();
+		expect(pass.settled()).toBe(true);
+		await pass.promise;
 		expect(aborts).toBe(1);
 		// The refusal queues its own diagnostic (session_meta.last_transform_error)
 		// on the next macrotask. That write is intended; record the store after it.
-		await new Promise((resolve) => setImmediate(resolve));
+		await clock.advance(0);
+		await hostTurn();
 		const atRefusal = rowCounts();
 		expect(atRefusal.sessionMeta).toContain("no managed result; refused");
-		// Maintenance releases the slot; the abandoned pass's handler starts now.
+		// Leave the late handler time before both the work and outcome deadlines.
+		// Only abandonment should stop writes when maintenance releases the slot.
+		lateCredit = PI_CONTEXT_BUDGET.outcomeMs - 1_000;
 		releaseChunk();
 		await chunk;
-		await new Promise((resolve) => setTimeout(resolve, 200));
+		await clock.advance(1);
+		await drained;
+		await clock.advance(0);
 		expect(rowCounts()).toEqual(atRefusal);
 	} finally {
 		releaseChunk();
-		clock.mockRestore();
+		passClock.mockRestore();
+		observe.mockRestore();
+		clock.restore();
 		__setPiHarnessKindForTesting(undefined);
 		clearContextHandlerSession(sessionId);
 		db.close();
