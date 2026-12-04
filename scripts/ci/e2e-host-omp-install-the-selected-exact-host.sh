@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The compatibility lane uses a private install, leaving workspace fixture aliases alone.
+# Installs the requested Oh My Pi version into its own folder, so the versions
+# that the workspace's package.json pins for the other tests stay as they are.
 set -euo pipefail
 version="${1:?missing exact Oh My Pi version}"
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
