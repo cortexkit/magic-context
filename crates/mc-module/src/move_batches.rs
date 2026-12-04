@@ -430,6 +430,8 @@ impl Plan {
                     .map_err(|e| e.to_string())?;
                     count += 1;
                 }
+                #[cfg(test)]
+                crate::move_in::tests::replay_work::stage(count);
                 Ok(count)
             })?;
         }
@@ -667,6 +669,14 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
                 && (count == 0 || write_window_open(started))
             {
                 let (index, batch) = pending.pop_front().unwrap();
+                #[cfg(test)]
+                crate::move_in::tests::replay_work::apply(
+                    &phase,
+                    batch
+                        .writes
+                        .iter()
+                        .map(|write| (write.sql.as_str(), write.args.as_slice())),
+                );
                 for mut write in batch.writes {
                     if write.sql == REKEY_SCORES {
                         let late = scores::rekey(tx, &write.args)?;
@@ -778,6 +788,8 @@ fn transaction_measured<T>(
     let held = started.elapsed();
     #[cfg(test)]
     drop(measure);
+    #[cfg(test)]
+    crate::move_in::tests::transaction_sample(conn, phase, held, result.is_ok());
     #[cfg(feature = "context-db-timing")]
     crate::context_db::timing::transaction(phase, conn.total_changes() - changes, held);
     let result = result?;
