@@ -1,0 +1,9 @@
+bf46743e7cec55e932267936086017dd124cb2d4689d98c978dbd37706ccabfb  claude-code-sign-in-needed-run-result.json
+250705c24800f51028b682e23f2c438028c50678c10e0c0f48e54387edb22fb5  claude-code-sign-in-needed-run-status.json
+a165be4e2af4e7b5d0d0975a821953b89a2432d5064fcf506d6c307bb376853b  claude-code-waiting-for-account-run-status.json
+814b7e00d7b1b5b13d3542a7923d56daa31ebb73fd79598a73ea3c5106a17bbb  opencode2-sign-in-needed-run-result.json
+0de6fa671a7fa86df84253c64cb3dd21285c796416156720cb4cefd8775ab47d  opencode2-sign-in-needed-run-status.json
+750c48bef090aa4c93a394169546cda8eea559bfeea0061e6e10a8858f3c7546  opencode2-waiting-for-account-run-status.json
+3f5de08250234bbe505d0ca9ea888ab7f7c2f86c8ad439951e7f70995f4a367b  pi-sign-in-needed-run-result.json
+9c06b500d42ff0f1a25202604e84699af1b6e8759435151eda9cdd05214e324c  pi-sign-in-needed-run-status.json
+bafe9dffb4bca5807a5c7ff262c77a72cc4bea7052c4c387931386fc14b2bc0c  pi-waiting-for-account-run-status.json

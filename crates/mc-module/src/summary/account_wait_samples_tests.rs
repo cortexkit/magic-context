@@ -10,7 +10,6 @@ use crate::summary::{run, telemetry};
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::awaits::{AwaitAction, AwaitParty};
-use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::run::{
     states, FinalMessage, RunError, RunReason, RunResult, RunResultRequest, RunStatus,
     RunStatusRequest, RunUsage,
@@ -42,6 +41,9 @@ const SIGN_IN: &str = "the account for the run's model request needs a new sign-
 const PROVIDER_FAILURE: &str = "provider failed after one step";
 const NOW_MS: i64 = 10_000_000;
 
+#[path = "account_wait_samples_v2_tests.rs"]
+mod v2;
+
 fn recorded_sign_in_steps(harness: &str) -> u64 {
     match harness {
         "claude-code" | "pi" => 1,
@@ -54,9 +56,11 @@ fn bytes(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(ROOT).join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
-fn reply<T: DeserializeOwned>(harness: &str, body: &str) -> T {
+fn reply_at<T: DeserializeOwned>(root: &str, harness: &str, body: &str) -> T {
     let name = format!("{harness}-{body}.json");
-    decode_reply(&name, &bytes(&name))
+    let bytes = std::fs::read(Path::new(root).join(&name))
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    decode_reply(&name, &bytes)
 }
 
 fn decode_reply<T: DeserializeOwned>(name: &str, body: &[u8]) -> T {
@@ -103,12 +107,38 @@ enum Capture {
     SignInResult,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recording {
+    V1,
+    V2,
+}
+
+impl Recording {
+    fn root(self) -> &'static str {
+        match self {
+            Self::V1 => ROOT,
+            Self::V2 => v2::ROOT,
+        }
+    }
+
+    fn harnesses(self) -> [(&'static str, &'static str); 3] {
+        match self {
+            Self::V1 => HARNESSES,
+            Self::V2 => [
+                HARNESSES[0],
+                HARNESSES[1],
+                ("pi", "run_eb1910117f1f15515ab94662"),
+            ],
+        }
+    }
+}
+
 struct Runner {
     base: Client,
     harness: &'static str,
     run_id: &'static str,
     capture: Capture,
-    explicit_person: bool,
+    recording: Recording,
     succeeds_on: Option<usize>,
     fails_on: Option<usize>,
     sends: Mutex<Vec<(Instant, String)>>,
@@ -127,7 +157,7 @@ impl Runner {
             harness,
             run_id,
             capture,
-            explicit_person: false,
+            recording: Recording::V1,
             succeeds_on: None,
             fails_on: None,
             sends: Mutex::default(),
@@ -141,14 +171,22 @@ impl Runner {
     }
 
     fn sign_in_result(&self) -> RunResult {
-        let name = format!("{}-sign-in-needed-run-result.json", self.harness);
-        let original = bytes(&name);
-        let result: RunResult = decode_reply(&name, &original);
+        let result: RunResult = reply_at(
+            self.recording.root(),
+            self.harness,
+            "sign-in-needed-run-result",
+        );
         assert_eq!(result.state, states::ERROR);
         let error = result.error.as_ref().unwrap();
         assert_eq!(error.provider_code, "auth_required");
         assert_eq!(error.class, "auth_required");
-        assert!(result.awaits.is_none());
+        if self.recording == Recording::V2 {
+            let wait = result.awaits.as_ref().unwrap();
+            assert_eq!(wait.party, AwaitParty::Person);
+            assert_eq!(wait.person.as_ref().unwrap().action, AwaitAction::SignIn);
+        } else {
+            assert!(result.awaits.is_none());
+        }
         let usage = result.usage.as_ref().unwrap();
         let steps = recorded_sign_in_steps(self.harness);
         assert_eq!((usage.steps, usage.unreported_steps), (steps, steps));
@@ -162,18 +200,6 @@ impl Runner {
             ],
             [None; 5]
         );
-        if self.explicit_person {
-            // The capture omits the wait. The contract requires this person
-            // and sign-in action, which the runner will send on the ending.
-            let mut body: Value = serde_json::from_slice(&original).unwrap();
-            body["awaits"] =
-                serde_json::to_value(errors::ending_awaits(error, NOW_MS as u64)).unwrap();
-            let result: RunResult = decode_reply(&name, &serde_json::to_vec(&body).unwrap());
-            let wait = result.awaits.as_ref().unwrap();
-            assert_eq!(wait.party, AwaitParty::Person);
-            assert_eq!(wait.person.as_ref().unwrap().action, AwaitAction::SignIn);
-            return result;
-        }
         result
     }
 }
@@ -278,7 +304,7 @@ impl RunnerClient for Runner {
             | Capture::SignInStatusResultActive => "sign-in-needed-run-status",
             Capture::SignInResult => panic!("terminal result should not need a status read"),
         };
-        let status: RunStatus = reply(self.harness, body);
+        let status: RunStatus = reply_at(self.recording.root(), self.harness, body);
         if self.capture == Capture::WaitStatus {
             assert_eq!(status.state, states::ACTIVE);
             let wait = status.awaits.as_ref().unwrap();
@@ -376,12 +402,12 @@ async fn thalamus_wait_status_keeps_the_named_run_until_the_summary_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn thalamus_sign_in_status_reads_the_result_once_at_the_deadline() {
-    for (case, explicit_person) in HARNESSES
+    for (recording, case) in [Recording::V1, Recording::V2]
         .into_iter()
-        .flat_map(|case| [(case, false), (case, true)])
+        .flat_map(|recording| recording.harnesses().map(|case| (recording, case)))
     {
         let mut client = Runner::new(case, Capture::SignInStatus);
-        client.explicit_person = explicit_person;
+        client.recording = recording;
         let mut job = run::account_wait_send_tests::job();
         job.child_harness = Some(client.harness.into());
         let deadline = Instant::now() + run::RUN_TIMEOUT;
@@ -441,12 +467,18 @@ fn assert_person_wait(error: &run::SummaryError) {
 
 #[tokio::test(start_paused = true)]
 async fn thalamus_sign_in_results_fall_back_then_wait_without_spending_an_attempt() {
-    for (case, explicit_person) in HARNESSES
-        .into_iter()
-        .flat_map(|case| [(case, false), (case, true)])
-    {
+    assert_all_sign_in_routes_wait(Recording::V1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn thalamus_v2_sign_in_results_are_recorded_as_a_summary_wait() {
+    assert_all_sign_in_routes_wait(Recording::V2).await;
+}
+
+async fn assert_all_sign_in_routes_wait(recording: Recording) {
+    for case in recording.harnesses() {
         let mut client = Runner::new(case, Capture::SignInResult);
-        client.explicit_person = explicit_person;
+        client.recording = recording;
         client.succeeds_on = Some(4);
         let client = Arc::new(client);
         let (mut session, parent, settings) = head(ready_history());
