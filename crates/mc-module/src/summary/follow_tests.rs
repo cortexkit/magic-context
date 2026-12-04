@@ -31,6 +31,8 @@ enum End {
     Completed,
     /// Completed with text that is no first-turn reply.
     Invalid,
+    /// Completed with a reply cut off at its output limit.
+    CutOff,
     /// Ended with a provider error.
     Failed,
 }
@@ -44,6 +46,8 @@ struct Runner {
     /// What `run.status` answers: `None` serves no status, as an older
     /// runner; a refusal code names a child or run the runner doesn't know.
     status_refusal: Mutex<Option<&'static str>>,
+    /// A state `run.status` answers with instead.
+    status_state: Mutex<Option<&'static str>>,
     sends: Mutex<Vec<(String, SendRequest)>>,
     reads: Mutex<usize>,
     /// Signalled on every result read: the module has started waiting.
@@ -59,6 +63,7 @@ impl Runner {
             active_reads: Mutex::new(Some(0)),
             end: Mutex::new(end),
             status_refusal: Mutex::new(None),
+            status_state: Mutex::new(None),
             sends: Mutex::default(),
             reads: Mutex::new(0),
             read: tokio::sync::Notify::new(),
@@ -142,6 +147,9 @@ impl RunnerClient for Runner {
         Ok(reply)
     }
     async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+        if let Some(state) = *self.status_state.lock().unwrap() {
+            return Ok(RunStatus::new(state));
+        }
         match *self.status_refusal.lock().unwrap() {
             Some(code) => Err(ClientError::refused(code, "not known here")),
             None => Err(ClientError::new("run.status unavailable")),
@@ -177,15 +185,18 @@ impl RunnerClient for Runner {
                     .with_error(RunError::new("provider", "the provider failed", "mock")),
                 end => {
                     let mut result = RunResult::new(request.run_id, states::COMPLETED);
+                    if end == End::CutOff {
+                        result.finish = Some(cortexkit_role_llm_runner::finish::Finish::Length);
+                    }
                     result.final_message = Some(FinalMessage {
                         ordinal: 1,
                         mid: "answer".into(),
-                        text: if end == End::Completed {
+                        text: if end == End::Invalid {
+                            "not a summary".into()
+                        } else {
                             mc_mock_runner::child::turn_one_reply(
                                 &mc_mock_runner::child::summarize(&prompt),
                             )
-                        } else {
-                            "not a summary".into()
                         },
                     });
                     result
@@ -252,6 +263,13 @@ fn pack() -> Option<String> {
 /// runner named its run and the module reads it. The record is then marked
 /// as another process's.
 async fn send_and_stop(runner: &Runner, db: &ContextDb, job: &Request) {
+    start_and_stop(runner, db, job).await;
+    as_earlier_process(db);
+}
+
+/// Start the first turn and stop once the module reads its named run, in
+/// this process.
+async fn start_and_stop(runner: &Runner, db: &ContextDb, job: &Request) {
     *runner.active_reads.lock().unwrap() = None;
     tokio::select! {
         biased;
@@ -259,7 +277,6 @@ async fn send_and_stop(runner: &Runner, db: &ContextDb, job: &Request) {
         result = run::run(runner, Some(db), job) => panic!("the first run ended: {result:?}"),
     }
     *runner.active_reads.lock().unwrap() = Some(0);
-    as_earlier_process(db);
 }
 
 fn as_earlier_process(db: &ContextDb) {
@@ -591,6 +608,92 @@ async fn a_run_this_process_sent_and_could_not_use_is_not_followed_later() {
     );
     as_earlier_process(&db);
     assert!(following(&db, &job).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_this_process_sent_is_not_followed() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    start_and_stop(&runner, &db, &job).await;
+    assert!(following(&db, &job).is_none());
+    assert_eq!(states_of(&db), ["dispatched"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chunk_the_session_summarized_or_cut_since_is_given_up() {
+    for (from, cut) in [(5, None), (1, Some(1))] {
+        let (_dir, db) = store();
+        let runner = Runner::new(End::Completed);
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        assert!(inherited(&db, &job.session, from, cut, pack().as_deref()).is_none());
+        assert_eq!(states_of(&db), ["superseded"], "{from} {cut:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_memory_setting_changed_since_is_given_up() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let mut request = following(&db, &job).unwrap();
+    request.memory_enabled = false;
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(states_of(&db), ["superseded"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_cut_off_at_its_limit_is_given_up() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::CutOff);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let request = following(&db, &job).unwrap();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(states_of(&db), ["superseded"]);
+    assert_eq!(runner.reports().len(), 1);
+    assert_eq!(runner.reports()[0].0, Outcome::Failed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_the_runner_reports_unknown_is_given_up_unread() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let reads = *runner.reads.lock().unwrap();
+    *runner.status_state.lock().unwrap() = Some("unknown");
+    let request = following(&db, &job).unwrap();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(*runner.reads.lock().unwrap(), reads);
+    assert_eq!(states_of(&db), ["superseded"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_still_active_at_the_deadline_stays_recorded_for_a_later_visit() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.active_reads.lock().unwrap() = None;
+    let request = following(&db, &job).unwrap();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(states_of(&db), ["dispatched"]);
+    assert!(runner.reports().is_empty());
 }
 
 #[test]

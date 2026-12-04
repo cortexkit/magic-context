@@ -45,6 +45,9 @@ mod synapse;
 #[path = "support/agent_data_wire.rs"]
 mod agent_data_wire;
 
+#[path = "support/restart_follow_wire.rs"]
+mod restart_follow_wire;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A process the test started; killed when the test ends.
@@ -185,6 +188,14 @@ struct Stack {
     project_root: PathBuf,
     _processes: Vec<Process>,
     _root: Root,
+}
+
+impl Stack {
+    /// The test's private folder: the launched copies of the modules, and
+    /// ck-mc's data under `data/`.
+    fn root(&self) -> &Path {
+        &self._root.0
+    }
 }
 
 fn start_stack() -> Stack {
