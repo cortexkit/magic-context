@@ -7,6 +7,9 @@ inputs:
   producer:
     description: Producer job name reported by the Jobs API
     required: true
+  upload-step:
+    description: Producer upload step name reported by the Jobs API
+    default: Publish CI artifact
   timeout-minutes:
     description: Producer job timeout in minutes
     required: true
@@ -26,10 +29,11 @@ runs:
         GH_TOKEN: ${{ github.token }}
         WAIT_ARTIFACT: ${{ inputs.artifact }}
         WAIT_PRODUCER: ${{ inputs.producer }}
+        WAIT_UPLOAD_STEP: ${{ inputs.upload-step }}
         WAIT_TIMEOUT: ${{ inputs.timeout-minutes }}
         WAIT_MAX_WAIT: ${{ inputs.max-wait-minutes }}
       run: |
-        args=(--artifact "$WAIT_ARTIFACT" --producer "$WAIT_PRODUCER" --timeout-minutes "$WAIT_TIMEOUT")
+        args=(--artifact "$WAIT_ARTIFACT" --producer "$WAIT_PRODUCER" --timeout-minutes "$WAIT_TIMEOUT" --upload-step "$WAIT_UPLOAD_STEP")
         if [[ -n "$WAIT_MAX_WAIT" ]]; then
           args+=(--max-wait-minutes "$WAIT_MAX_WAIT")
         fi

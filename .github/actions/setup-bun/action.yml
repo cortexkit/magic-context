@@ -2,8 +2,8 @@ name: Set up Bun with retries
 description: Install Bun with bounded retries for transient download failures
 inputs:
   bun-version:
-    description: Bun version to install
-    required: true
+    description: Exact Bun version (an exact semver bypasses GitHub tag lookup)
+    default: "1.4.5"
 runs:
   using: composite
   steps:
