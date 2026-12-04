@@ -271,6 +271,9 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .display_name(display_name)
         .expect("the display name was validated just above")
+        // Desktop Settings shows the project's name beneath the descriptive title.
+        .module_name(Some("Magic Context".to_owned()))
+        .expect("the fixed module name is valid plain text")
         // ck-mc serves through the SDK, which registers over the private
         // channel a daemon hands it at spawn and binds its outbound
         // connections with claims minted on that registration.
@@ -4714,10 +4717,9 @@ mod manifest_tests {
         }
     }
 
-    /// `ck setup`, `ck doctor`, `ck health` and the apps show this name,
-    /// falling back to the module id only when it is absent.
+    /// Keep the descriptive title and the project's own name distinct on the wire.
     #[test]
-    fn the_manifest_carries_the_module_display_name_with_or_without_agent_data() {
+    fn the_manifest_carries_both_module_names_with_or_without_agent_data() {
         assert_eq!(crate::MODULE_DISPLAY_NAME, "Context and Memory Manager");
         for agent_data in [false, true] {
             let manifest = super::manifest_for("magic-context", agent_data);
@@ -4730,6 +4732,11 @@ mod manifest_tests {
             assert_eq!(
                 wire["display_name"].as_str(),
                 Some(crate::MODULE_DISPLAY_NAME),
+                "agent_data={agent_data}"
+            );
+            assert_eq!(
+                wire["module_name"].as_str(),
+                Some("Magic Context"),
                 "agent_data={agent_data}"
             );
         }

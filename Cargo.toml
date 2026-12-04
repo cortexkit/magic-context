@@ -41,7 +41,7 @@ cortexkit-tokens = "0.2"
 # uncommitted, and never in a commit.
 # The vault client takes our SDK's SubcConsumer; the managed settings
 # loader uses the SDK's project-scoped config delivery.
-subc-protocol = "=0.39.0"
+subc-protocol = "=0.39.3"
 subc-control = "=0.47.1"
 subc-transport = "=0.19.0"
 subc-client-rs = "=0.47.2"
