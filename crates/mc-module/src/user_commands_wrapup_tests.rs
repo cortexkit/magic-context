@@ -52,6 +52,57 @@ pub(super) async fn preview_keep(
     .unwrap()
 }
 
+pub(super) async fn preview_state_samples() -> Vec<(&'static str, wire::Preview)> {
+    use crate::summary::account_wait::TEST_NOW_MS;
+
+    const NOW_MS: i64 = 1_800_000_000_000;
+    const WAIT_MS: i64 = 60_000;
+
+    TEST_NOW_MS
+        .scope(NOW_MS, async {
+            let cases = [
+                ("wrapup-preview-building.json", "building", None, None),
+                (
+                    "wrapup-preview-paused-account-wait.json",
+                    "paused",
+                    Some(run::SummaryError::AccountWait(wait_until(NOW_MS + WAIT_MS))),
+                    Some(WAIT_MS),
+                ),
+                (
+                    "wrapup-preview-paused-failed-run.json",
+                    "paused",
+                    Some(run::SummaryError::Failed("provider failed".into())),
+                    None,
+                ),
+            ];
+            let mut samples = Vec::new();
+            for (name, state, error, wait_ms) in cases {
+                let (mut session, client, settings) = ready();
+                schedule(&mut session, &client, &settings, 20).await;
+                assert!(session.pending_wrapup_summary(&settings).is_some());
+                if let Some(error) = error {
+                    session
+                        .summary_finished(&client, &settings, Err(error), NOW_MS)
+                        .await;
+                }
+                let preview = preview_keep(&mut session, &client, &settings, None).await;
+                assert!(preview.available, "{name}: {preview:?}");
+                let facts = preview.facts.as_ref().unwrap();
+                assert_eq!(facts.len(), 4 + usize::from(wait_ms.is_some()), "{name}");
+                assert_eq!(facts[3].label, "Summarizer");
+                assert_eq!(facts[3].data.state.as_deref(), Some(state), "{name}");
+                if let Some(wait_ms) = wait_ms {
+                    assert_eq!(facts[4].label, "Waits for");
+                    assert_eq!(facts[4].data.unit.as_deref(), Some("duration"));
+                    assert_eq!(facts[4].data.value, Some(wait_ms as f64));
+                }
+                samples.push((name, preview));
+            }
+            samples
+        })
+        .await
+}
+
 #[tokio::test]
 async fn wrapup_preview_counts_raw_messages_and_tokens_without_mutating() {
     let (mut session, client, settings) = ready();

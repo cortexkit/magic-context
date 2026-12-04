@@ -2179,6 +2179,11 @@ async fn owner_commands_record_v7_samples() {
             format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
         );
     }
+    for (name, preview) in super::wrapup::preview_state_samples().await {
+        let body = serde_json::to_value(preview).unwrap();
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
+        assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
+    }
     let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V7_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v7"));

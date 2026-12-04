@@ -1,0 +1,34 @@
+{
+  "available": true,
+  "effect": "Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.",
+  "facts": [
+    {
+      "label": "To summarize",
+      "noun": "messages",
+      "unit": "count",
+      "value": 4.0
+    },
+    {
+      "approx": true,
+      "label": "Raw history",
+      "unit": "tokens",
+      "value": 400.0
+    },
+    {
+      "label": "Stay raw",
+      "noun": "messages",
+      "unit": "count",
+      "value": 20.0
+    },
+    {
+      "label": "Summarizer",
+      "state": "paused"
+    },
+    {
+      "label": "Waits for",
+      "unit": "duration",
+      "value": 60000.0
+    }
+  ],
+  "version": "bc3133717cff23099bdf3a4012dd1dd49903d52da2c6cbe34a2b7104e9be16ab"
+}
