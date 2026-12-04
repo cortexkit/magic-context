@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, jest } from "bun:test";
 import { indexMessagesAfterOrdinal } from "@magic-context/core/features/magic-context/message-index";
 import {
 	__resetMessageIndexAsyncForTests,
@@ -15,6 +15,7 @@ import {
 	BOOT_QUIET_MS,
 	setBootQuietPeriodForTests,
 } from "@magic-context/core/plugin/boot-quiet";
+import { hostTurn } from "../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
 import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
@@ -28,11 +29,22 @@ import {
 } from "./test-utils.test";
 
 const sessionId = "ses-tree-index";
+beforeEach(() => {
+	jest.useFakeTimers({ doNotFake: ["setImmediate", "performance"] });
+});
 afterEach(() => {
+	jest.useRealTimers();
 	setBootQuietPeriodForTests(null);
 	clearContextHandlerSession(sessionId);
 	__resetMessageIndexAsyncForTests();
 });
+
+async function dispatchIndexTimers(ms: number) {
+	jest.advanceTimersByTime(ms);
+	// This branch fits in one page. Index callbacks queue setImmediate work,
+	// followed by the synchronous SQLite write before the next host turn.
+	await hostTurn();
+}
 
 function fixture() {
 	setBootQuietPeriodForTests(null);
@@ -94,11 +106,9 @@ it("tree branch change clears abandoned rows and rebuilds the active path", asyn
 			abandonedMessage,
 		);
 		await navigate();
-		const deadline = Date.now() + 2000;
-		while (!isSessionReconciled(sessionId) && Date.now() < deadline)
-			await Bun.sleep(10);
+		// Cross both the indexed rebuild and the stale increment's debounce.
+		await dispatchIndexTimers(100);
 		expect(isSessionReconciled(sessionId)).toBe(true);
-		await Bun.sleep(150);
 		expect(await search("abandonedzephyr")).toEqual([]);
 		expect(await search("survivorquartz")).toHaveLength(1);
 		expect(await search("replacement")).toHaveLength(1);
@@ -131,9 +141,7 @@ it("message search hides abandoned rows while a tree rebuild waits for boot quie
 				.get(sessionId),
 		).toEqual({ n: 2 });
 		expect(await search("abandonedzephyr")).toEqual([]);
-		const deadline = Date.now() + 2000;
-		while (!isSessionReconciled(sessionId) && Date.now() < deadline)
-			await Bun.sleep(10);
+		await dispatchIndexTimers(250);
 		expect(isSessionReconciled(sessionId)).toBe(true);
 		expect(await search("survivorquartz")).toHaveLength(1);
 	} finally {
@@ -177,9 +185,8 @@ it("a search begun on the old branch cannot return its delayed worker result", a
 		);
 		await started.promise;
 		await navigate();
-		const deadline = Date.now() + 2000;
-		while (!isSessionReconciled(sessionId) && Date.now() < deadline)
-			await Bun.sleep(10);
+		await dispatchIndexTimers(0);
+		expect(isSessionReconciled(sessionId)).toBe(true);
 		release.resolve();
 		expect(await pending).toEqual([]);
 	} finally {
