@@ -2,6 +2,7 @@ import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-con
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
+import { concatenateOutputText } from "./pi-responses-output-text";
 import { isPiSystemEntry } from "./system-entry-pi";
 
 const DROP_PLACEHOLDER = /^\[dropped §\d+§\]$/u;
@@ -193,7 +194,7 @@ function textIdentity(
 	return undefined;
 }
 
-type NativeTextSlot = { itemIndex: number; outputIndex: number; text: string };
+type NativeTextSlot = { itemIndex: number; text: string };
 
 /**
  * Pair every typed text block with the native output text that Oh My Pi
@@ -220,20 +221,10 @@ function nativeTextSlots(
 			!Array.isArray(item.content)
 		)
 			return undefined;
-		for (
-			let outputIndex = 0;
-			outputIndex < item.content.length;
-			outputIndex++
-		) {
-			const output = item.content[outputIndex];
-			if (
-				!isRecord(output) ||
-				output.type !== "output_text" ||
-				typeof output.text !== "string"
-			)
-				return undefined;
-			slots.push({ itemIndex, outputIndex, text: output.text });
-		}
+		if (item.content.length === 0) continue;
+		const text = concatenateOutputText(item.content);
+		if (text === undefined) return undefined;
+		slots.push({ itemIndex, text });
 	}
 	const blocks = content.filter(
 		(block) => isRecord(block) && block.type === "text",
@@ -283,7 +274,6 @@ function hookRewrittenSlot(
 		}
 		if (!hookCleanedTextMatchesBlock(slot.text, block.text)) return undefined;
 		if (index !== partIndex) continue;
-		if ((item.content as unknown[]).length !== 1) return undefined;
 		target = slot;
 	}
 	return target;
@@ -341,7 +331,7 @@ function replayableNativeItems(
 		: undefined;
 }
 
-/** The one output text of a signed block's own native item, found by id and phase. */
+/** The text of a signed block's own native item, found by id and phase. */
 function signedItemText(
 	block: Record<string, unknown>,
 	items: readonly unknown[],
@@ -362,8 +352,7 @@ function signedItemText(
 					(output) => isRecord(output) && output.type === "output_text",
 				)
 			: [];
-	const text = (outputs[0] as { text?: unknown } | undefined)?.text;
-	return outputs.length === 1 && typeof text === "string" ? text : undefined;
+	return outputs.length === 0 ? undefined : concatenateOutputText(outputs);
 }
 
 /** A dropped part in a turn whose native items Oh My Pi may replay. */
@@ -497,8 +486,9 @@ export function rewriteNativeAssistantTexts(
 	// Pair unsigned blocks against the items as they arrived; the signed
 	// rewrites below replace text only, so positions stay valid.
 	const arrivedItems = envelope.items;
+	const omp = options.unsignedEdits === true;
 	const unsignedEdits =
-		options.unsignedEdits === true &&
+		omp &&
 		RESPONSES_APIS.has(String(envelope.message.api)) &&
 		envelope.payload.dt === true;
 	for (let index = 0; index < content.length; index++) {
@@ -529,11 +519,8 @@ export function rewriteNativeAssistantTexts(
 				// carries the leading "§N§ " label tagging adds, and the dispatch
 				// check pairs the two without it (`nativeTextMatchesBlock`).
 				const item = envelope.items[slot.itemIndex] as Record<string, unknown>;
-				const outputs = (item.content as unknown[]).slice();
-				outputs[slot.outputIndex] = {
-					...(outputs[slot.outputIndex] as Record<string, unknown>),
-					text: part.text.replace(TAG_LABEL, ""),
-				};
+				const first = (item.content as Record<string, unknown>[])[0];
+				const outputs = [{ ...first, text: part.text.replace(TAG_LABEL, "") }];
 				const items = envelope.items.slice();
 				items[slot.itemIndex] = { ...item, content: outputs };
 				envelope.items = items;
@@ -561,22 +548,30 @@ export function rewriteNativeAssistantTexts(
 				: [],
 		);
 		const match = matches[0];
-		const outputs =
-			match && Array.isArray(match.item.content)
-				? match.item.content.flatMap((output, outputIndex) =>
-						isRecord(output) &&
-						output.type === "output_text" &&
-						typeof output.text === "string"
-							? [{ output, outputIndex }]
-							: [],
-					)
-				: [];
+		const nativeContent = match?.item.content;
+		const outputs = Array.isArray(nativeContent)
+			? nativeContent.flatMap((output, outputIndex) =>
+					isRecord(output) &&
+					output.type === "output_text" &&
+					typeof output.text === "string"
+						? [{ output, outputIndex }]
+						: [],
+				)
+			: [];
+		// Only collapse a multi-part item if it contains nothing but the text
+		// of the original block. The single-part path keeps any other content.
+		const multipartText =
+			omp && outputs.length > 1 && Array.isArray(nativeContent)
+				? concatenateOutputText(nativeContent)
+				: undefined;
 		if (
 			!identity ||
 			content.filter(sameIdentity).length !== 1 ||
 			previous.content.filter(sameIdentity).length !== 1 ||
 			matches.length !== 1 ||
-			outputs.length !== 1
+			(outputs.length !== 1 &&
+				(multipartText === undefined ||
+					!nativeTextMatchesBlock(multipartText, before.text)))
 		) {
 			if (sessionId)
 				sessionLog(
@@ -586,8 +581,9 @@ export function rewriteNativeAssistantTexts(
 			continue;
 		}
 		const { output, outputIndex } = outputs[0];
-		if (output.text === part.text) continue;
-		const nextContent = (match.item.content as unknown[]).slice();
+		if ((multipartText ?? output.text) === part.text) continue;
+		const nextContent =
+			multipartText === undefined ? (nativeContent as unknown[]).slice() : [];
 		nextContent[outputIndex] = { ...output, text: part.text };
 		// Copy only the path to the selected text. Reasoning, IDs, signatures and
 		// native-only fields retain their bytes and relative order.
