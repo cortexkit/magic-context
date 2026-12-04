@@ -38,6 +38,7 @@ import {
 } from "./pi-dispatch-image-budget";
 import {
 	type PiResponsesTextAlternatives,
+	type PiResponsesTextChoices,
 	piResponsesAssistantTexts,
 	piResponsesWireTexts,
 } from "./pi-dispatch-responses-history";
@@ -76,7 +77,7 @@ interface MessageStructure {
 	/** JSON [text, phase] pairs for every assistant text block, retained in wire order. */
 	responseTexts?: string[];
 	/** Exact alternate [text, phase] pairs at signed item slots, independent of call replay. */
-	responseTextAlternatives?: Map<number, string>;
+	responseTextAlternatives?: Map<number, readonly string[]>;
 	images?: readonly PiInputImage[];
 	/**
 	 * Set on an assistant the Anthropic converter may or may not send; see
@@ -1070,7 +1071,7 @@ function buildPiPreparedStructure(
 	let unsignedAlternatives = false;
 	type TextPlan = {
 		pairs: readonly string[];
-		alternatives?: ReadonlyMap<number, string>;
+		alternatives?: PiResponsesTextChoices;
 	};
 	// Every row again, for the replay plans below: an assistant row carries the
 	// texts each plan gives it and, when OMP sends its stored output items with
@@ -1137,8 +1138,8 @@ function buildPiPreparedStructure(
 				pairs,
 				alternatives:
 					pairs === texts
-						? alternatives.signed?.forNative
-						: alternatives.signed?.forRebuilt,
+						? alternatives.primaryChoices
+						: alternatives.rebuiltChoices,
 			});
 			const plans = {
 				warm: textPlan(texts),
@@ -1672,7 +1673,9 @@ function sameResponsesTexts(
 				return (
 					actualPair !== undefined &&
 					(pair === actualPair ||
-						expected.responseTextAlternatives?.get(index) === actualPair)
+						expected.responseTextAlternatives
+							?.get(index)
+							?.includes(actualPair) === true)
 				);
 			}))
 	);
@@ -2597,7 +2600,7 @@ export function piDispatchMismatchDiagnostic(
 	actual: PiDispatchRowDiagnostic[];
 	assistantText?: {
 		expected: readonly string[];
-		alternate?: readonly string[];
+		alternates?: readonly (readonly string[])[];
 		actual: readonly string[];
 	};
 	firstInjectorRow: number;
@@ -2638,7 +2641,7 @@ export function piDispatchMismatchDiagnostic(
 	let assistantText:
 		| {
 				expected: readonly string[];
-				alternate?: readonly string[];
+				alternates?: readonly (readonly string[])[];
 				actual: readonly string[];
 		  }
 		| undefined;
@@ -2676,11 +2679,16 @@ export function piDispatchMismatchDiagnostic(
 				const prepared = expected?.[row];
 				const pairs = prepared?.responseTexts ?? [];
 				const alternatives = prepared?.responseTextAlternatives;
+				let alternateCount = 0;
+				for (const choices of alternatives?.values() ?? [])
+					alternateCount = Math.max(alternateCount, choices.length);
 				assistantText = {
 					expected: pairs,
-					alternate:
-						alternatives &&
-						pairs.map((pair, index) => alternatives.get(index) ?? pair),
+					alternates: Array.from({ length: alternateCount }, (_, form) =>
+						pairs.map(
+							(pair, index) => alternatives?.get(index)?.[form] ?? pair,
+						),
+					),
 					actual: actual?.[row]?.responseTexts ?? [],
 				};
 			}

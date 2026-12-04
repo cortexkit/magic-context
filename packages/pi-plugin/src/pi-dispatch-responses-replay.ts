@@ -1,5 +1,8 @@
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
-import { piResponsesColdReplayable } from "./pi-dispatch-responses-history";
+import {
+	type PiResponsesTextChoices,
+	piResponsesColdReplayable,
+} from "./pi-dispatch-responses-history";
 
 /**
  * Oh My Pi's native replay of an assistant turn's tool calls on the OpenAI
@@ -180,7 +183,7 @@ export interface PiResponsesReplayRow {
 	wireCalls?: (string | undefined)[];
 	wireResults?: (string | undefined)[];
 	responseTexts?: string[];
-	responseTextAlternatives?: Map<number, string>;
+	responseTextAlternatives?: Map<number, readonly string[]>;
 }
 
 /** One prepared row of a request plan; an assistant row also carries the plan's texts for it. */
@@ -189,7 +192,7 @@ export type PiResponsesPlanEntry<R extends PiResponsesReplayRow> =
 	| {
 			row: R;
 			texts: readonly string[];
-			textAlternatives?: ReadonlyMap<number, string>;
+			textAlternatives?: PiResponsesTextChoices;
 			/** Set when this plan sends the turn's stored items. */
 			replayed?: PiResponsesReplayedCalls;
 	  };
@@ -198,7 +201,7 @@ type ReplayItem<R> =
 	| { kind: "other"; row: R }
 	/** A placeholder output (OMP's repair) has no prepared row. */
 	| { kind: "output"; id: string; row?: R }
-	| { kind: "text"; text: string; alternative?: string; source: R }
+	| { kind: "text"; text: string; alternatives?: readonly string[]; source: R }
 	| { kind: "call"; id: string; wire: string; source: R };
 
 type BatchKind = "call" | "output" | "assistant-message" | "other";
@@ -344,7 +347,7 @@ export function piResponsesReplayRows<R extends PiResponsesReplayRow>(
 		const textItem = (index: number): ReplayItem<R> => ({
 			kind: "text",
 			text: texts[index],
-			alternative: textAlternatives?.get(index),
+			alternatives: textAlternatives?.get(index),
 			source: row,
 		});
 		if (replayed) {
@@ -408,9 +411,9 @@ export function piResponsesReplayRows<R extends PiResponsesReplayRow>(
 		}
 		if (item.kind === "text") {
 			const index = open.responseTexts?.length;
-			if (index !== undefined && item.alternative !== undefined) {
+			if (index !== undefined && item.alternatives !== undefined) {
 				open.responseTextAlternatives ??= new Map();
-				open.responseTextAlternatives.set(index, item.alternative);
+				open.responseTextAlternatives.set(index, item.alternatives);
 			}
 			open.responseTexts?.push(item.text);
 		} else {

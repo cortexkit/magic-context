@@ -2,6 +2,21 @@ import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
 export const MAX_TEXT_UNITS = 32 * 1024 * 1024;
 
+export type PiResponsesTextPhase =
+	| "commentary"
+	| "final_answer"
+	| "partial_answer";
+
+export function isPiResponsesTextPhase(
+	value: unknown,
+): value is PiResponsesTextPhase {
+	return (
+		value === "commentary" ||
+		value === "final_answer" ||
+		value === "partial_answer"
+	);
+}
+
 /** Oh My Pi decodes one Responses message item into one block, joining its text parts without separators. */
 export function concatenateOutputText(
 	parts: readonly unknown[],

@@ -8,6 +8,7 @@ import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import type { PiDispatchHost } from "./pi-dispatch-structure";
 import {
 	concatenateOutputText,
+	isPiResponsesTextPhase,
 	MAX_TEXT_UNITS,
 } from "./pi-responses-output-text";
 
@@ -25,10 +26,7 @@ function wellFormed(text: string): string {
 }
 
 function textIdentity(text: string, phase: unknown): string {
-	return JSON.stringify([
-		text,
-		phase === "commentary" || phase === "final_answer" ? phase : null,
-	]);
+	return JSON.stringify([text, isPiResponsesTextPhase(phase) ? phase : null]);
 }
 
 function signaturePhase(block: Record<string, unknown>): unknown {
@@ -59,13 +57,13 @@ function demotedThinking(
 	return undefined;
 }
 
+export type PiResponsesTextChoices = ReadonlyMap<number, readonly string[]>;
+
 export interface PiResponsesTextAlternatives {
 	fallback?: readonly string[];
 	cold?: readonly string[];
-	signed?: {
-		forNative: ReadonlyMap<number, string>;
-		forRebuilt: ReadonlyMap<number, string>;
-	};
+	primaryChoices?: PiResponsesTextChoices;
+	rebuiltChoices?: PiResponsesTextChoices;
 }
 
 /** Cold replay is safe only for plaintext reasoning with no surviving server state. */
@@ -102,6 +100,7 @@ export function piResponsesAssistantTexts(
 	if (!message || !Array.isArray(message.content)) return undefined;
 	if (piOmitsTruncatedAssistant(message)) return [];
 	const texts: string[] = [];
+	let typedChoices: Map<number, readonly string[]> | undefined;
 	const blocks: Record<string, unknown>[] = [];
 	const sameModel =
 		model !== undefined &&
@@ -159,14 +158,20 @@ export function piResponsesAssistantTexts(
 			return undefined;
 		units += block.text.length;
 		if (units > MAX_TEXT_UNITS) return undefined;
-		texts.push(
-			textIdentity(
-				wellFormed(block.text),
-				sameModel ? signaturePhase(block) : undefined,
-			),
-		);
+		const text = wellFormed(block.text);
+		const phase = sameModel ? signaturePhase(block) : undefined;
+		// Oh My Pi before 18.22.1 parses a v1 signature's id but omits the
+		// partial_answer phase when rebuilding the text. Native replay retains it.
+		// We do not know the host version here: accept both exact typed pairs
+		// for this phase only, never a phase-less copy of a different text.
+		if (alternatives && host === "omp" && phase === "partial_answer") {
+			typedChoices ??= new Map();
+			typedChoices.set(texts.length, [textIdentity(text, undefined)]);
+		}
+		texts.push(textIdentity(text, phase));
 		blocks.push(block);
 	}
+	if (alternatives && typedChoices) alternatives.primaryChoices = typedChoices;
 	// Oh My Pi emits each text block as an output_text item and keeps commentary,
 	// so collapsing role rows must retain every block rather than just the first.
 	// @oh-my-pi/pi-ai/src/providers/openai-shared.ts:2503-2531 (18.10.4).
@@ -237,12 +242,8 @@ export function piResponsesAssistantTexts(
 			"openai-codex-responses",
 		].includes(model?.api ?? "");
 	let unsigned = false;
-	let signedAlternatives:
-		| {
-				forNative: Map<number, string>;
-				forRebuilt: Map<number, string>;
-		  }
-		| undefined;
+	let nativeChoices: Map<number, readonly string[]> | undefined;
+	let rebuiltChoices: Map<number, readonly string[]> | undefined;
 	for (const value of payload.items) {
 		const item = object(value);
 		if (item?.type === "reasoning") continue;
@@ -311,18 +312,21 @@ export function piResponsesAssistantTexts(
 			sameModel &&
 			signed &&
 			signature !== undefined &&
-			(signature.phase == null ||
-				signature.phase === "commentary" ||
-				signature.phase === "final_answer")
+			(signature.phase == null || isPiResponsesTextPhase(signature.phase))
 		) {
 			// With cold provider state the host can rebuild even a signed item.
 			// That form carries the exact prepared block, edits and label included,
 			// so it cannot reintroduce an earlier version of the text.
 			const rebuilt = texts[blockIndex];
+			const omitted = typedChoices?.get(blockIndex) ?? [];
+			const choices = [rebuilt, ...omitted].filter((pair) => pair !== native);
+			if (choices.length) {
+				nativeChoices ??= new Map();
+				nativeChoices.set(replay.length, choices);
+			}
 			if (native !== rebuilt) {
-				signedAlternatives ??= { forNative: new Map(), forRebuilt: new Map() };
-				signedAlternatives.forNative.set(replay.length, rebuilt);
-				signedAlternatives.forRebuilt.set(blockIndex, native);
+				rebuiltChoices ??= new Map(typedChoices);
+				rebuiltChoices.set(blockIndex, [native, ...omitted]);
 			}
 		}
 		replay.push(native);
@@ -330,8 +334,10 @@ export function piResponsesAssistantTexts(
 	// Every prepared text block must own exactly one cached text, in order. With
 	// no replayable output OMP converts the blocks instead, so keep their texts.
 	if (!output || bound !== blocks.length) return texts;
-	if (alternatives && signedAlternatives)
-		alternatives.signed = signedAlternatives;
+	if (alternatives) {
+		alternatives.primaryChoices = nativeChoices;
+		alternatives.rebuiltChoices = rebuiltChoices ?? typedChoices;
+	}
 	// An unsigned turn offers two plans: the native replay (OMP's warm path) and
 	// the block texts (what OMP sends when it converts the blocks instead). Both
 	// are read from the message this pass prepared, its text blocks and the
@@ -358,12 +364,7 @@ export function piResponsesWireTexts(
 	value: unknown,
 	phase?: unknown,
 ): readonly string[] | undefined {
-	if (
-		phase !== undefined &&
-		phase !== null &&
-		phase !== "commentary" &&
-		phase !== "final_answer"
-	)
+	if (phase !== undefined && phase !== null && !isPiResponsesTextPhase(phase))
 		return undefined;
 	if (typeof value === "string") return [textIdentity(value, phase)];
 	if (!Array.isArray(value)) return undefined;

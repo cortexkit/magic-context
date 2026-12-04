@@ -4,8 +4,9 @@ import {
 	type PiPreparedStructure,
 	piDispatchMismatchDiagnostic,
 } from "./pi-dispatch-structure";
+import type { PiResponsesTextPhase } from "./pi-responses-output-text";
 
-type TextEntry = [text: string, phase: "commentary" | "final_answer" | null];
+type TextEntry = [text: string, phase: PiResponsesTextPhase | null];
 
 function fingerprints(entries: readonly TextEntry[]): string {
 	// An equality witness helps separate text edits from phase changes without
@@ -93,15 +94,18 @@ export function logPiDispatchMismatch(
 			const actual = assistantText.actual.map(
 				(pair): TextEntry => JSON.parse(pair),
 			);
-			const alternate =
-				assistantText.alternate?.map((pair): TextEntry => JSON.parse(pair)) ??
-				[];
+			const alternates =
+				assistantText.alternates?.map((form) =>
+					form.map((pair): TextEntry => JSON.parse(pair)),
+				) ?? [];
 			let first = 0;
 			while (
 				first < expected.length &&
 				first < actual.length &&
 				(assistantText.expected[first] === assistantText.actual[first] ||
-					assistantText.alternate?.[first] === assistantText.actual[first])
+					assistantText.alternates?.some(
+						(form) => form[first] === assistantText.actual[first],
+					))
 			)
 				first++;
 			const e = expected[first];
@@ -109,13 +113,15 @@ export function logPiDispatchMismatch(
 			const difference =
 				!e || !a
 					? "count"
-					: e[0] === a[0] || alternate[first]?.[0] === a[0]
+					: e[0] === a[0] ||
+							alternates.some((form) => form[first]?.[0] === a[0])
 						? "phase"
-						: e[1] === a[1]
+						: e[1] === a[1] ||
+								alternates.some((form) => form[first]?.[1] === a[1])
 							? "text"
 							: "text+phase";
 			log(
-				`[magic-context][pi] ERROR dispatch assistant text comparison: row=${row} firstEntry=${first} difference=${difference} expectedCount=${expected.length} actualCount=${actual.length} expectedEntries[utf16/phase/sha256-8]=${fingerprints(expected)} actualEntries[utf16/phase/sha256-8]=${fingerprints(actual)} alternateExpectedEntries[utf16/phase/sha256-8]=${fingerprints(alternate)}`,
+				`[magic-context][pi] ERROR dispatch assistant text comparison: row=${row} firstEntry=${first} difference=${difference} expectedCount=${expected.length} actualCount=${actual.length} expectedEntries[utf16/phase/sha256-8]=${fingerprints(expected)} actualEntries[utf16/phase/sha256-8]=${fingerprints(actual)} alternateExpectedEntries[utf16/phase/sha256-8]=${fingerprints(alternates[0] ?? [])} secondAlternateExpectedEntries[utf16/phase/sha256-8]=${fingerprints(alternates[1] ?? [])}`,
 			);
 		}
 	} catch {

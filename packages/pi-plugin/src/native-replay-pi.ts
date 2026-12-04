@@ -2,7 +2,10 @@ import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-con
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
-import { concatenateOutputText } from "./pi-responses-output-text";
+import {
+	concatenateOutputText,
+	isPiResponsesTextPhase,
+} from "./pi-responses-output-text";
 import { isPiSystemEntry } from "./system-entry-pi";
 
 const DROP_PLACEHOLDER = /^\[dropped §\d+§\]$/u;
@@ -184,9 +187,7 @@ function textIdentity(
 			signature.v === 1 &&
 			typeof signature.id === "string" &&
 			signature.id.length > 0 &&
-			(signature.phase === undefined ||
-				signature.phase === "commentary" ||
-				signature.phase === "final_answer")
+			(signature.phase === undefined || isPiResponsesTextPhase(signature.phase))
 		) {
 			return { id: signature.id, phase: signature.phase };
 		}

@@ -47,7 +47,7 @@ const wireUser = (suffix: string) => ({
 	role: "user",
 	content: [{ type: "input_text", text: prompt(suffix) }],
 });
-const wire = (...items: Item[]) => ({
+const wire = (...items: (Omit<Item, "phase"> & { phase?: string })[]) => ({
 	input: [wireUser("first"), ...items, wireUser("second")],
 });
 const prepared = (assistant: typeof base & { content: unknown[] }) =>
@@ -575,4 +575,118 @@ test("signed Responses diagnostic shows both forms and skips an earlier entry ma
 	);
 	expect(issue).toContain("alternateExpectedEntries");
 	expect(issue).not.toMatch(/[0-9a-f]{8},24\/final_answer/u);
+});
+
+const partialNative = item(["visible"], "partial_answer");
+const partialTyped = "§2§ visible";
+const partialReceipt = () =>
+	prepared(signedTurn({ item: partialNative, preparedText: partialTyped }));
+
+test("Responses accepts a native partial_answer pair with its exact phase", () => {
+	expect(
+		piPreparedStructureMismatch(
+			wire(partialNative),
+			partialReceipt().structure,
+		),
+	).toBeUndefined();
+});
+
+test("Responses refuses a different phase on the native partial_answer pair", () => {
+	const { phase: _phase, ...phaseLess } = partialNative;
+	const receipt = partialReceipt().structure;
+	expect(piPreparedStructureMismatch(wire(phaseLess), receipt)).toContain(
+		"comparison=assistant text",
+	);
+	expect(
+		piPreparedStructureMismatch(wire(item(["visible"], "commentary")), receipt),
+	).toContain("comparison=assistant text");
+});
+
+test("a partial_answer signature admits the exact typed pair with or without phase", () => {
+	const typed = item([partialTyped], "partial_answer");
+	const { phase: _phase, ...phaseLess } = typed;
+	const receipt = partialReceipt().structure;
+	expect(piPreparedStructureMismatch(wire(typed), receipt)).toBeUndefined();
+	expect(piPreparedStructureMismatch(wire(phaseLess), receipt)).toBeUndefined();
+	expect(
+		piPreparedStructureMismatch(
+			wire(item([partialTyped], "final_answer")),
+			receipt,
+		),
+	).toContain("comparison=assistant text");
+});
+
+test("a typed partial_answer block without native history also supports the older phase-less wire form", () => {
+	const receipt = prepared({
+		...base,
+		content: [block(partialTyped, "msg_1", "partial_answer")],
+	});
+	const typed = item([partialTyped], "partial_answer");
+	const { phase: _phase, ...phaseLess } = typed;
+	expect(
+		piPreparedStructureMismatch(wire(typed), receipt.structure),
+	).toBeUndefined();
+	expect(
+		piPreparedStructureMismatch(wire(phaseLess), receipt.structure),
+	).toBeUndefined();
+});
+
+test("an unrecognized fourth Responses phase is still unreadable", () => {
+	expect(
+		piPreparedStructureMismatch(
+			wire(item(["visible"], "new_phase")),
+			partialReceipt().structure,
+		),
+	).toContain("actualRows=unreadable");
+});
+
+test("a partial_answer native text rewrite preserves the phase and discards stale text", () => {
+	const previous = signedTurn({
+		item: partialNative,
+		preparedText: partialTyped,
+	});
+	const placeholder = "[dropped §2§]";
+	const edited = {
+		...previous,
+		content: [{ ...previous.content[0], text: placeholder }],
+	};
+	rewriteNativeAssistantTexts(edited, previous, undefined, {
+		unsignedEdits: true,
+	});
+	expect(edited.providerPayload.items).toEqual([
+		item([placeholder], "partial_answer"),
+	]);
+	const receipt = prepared(edited);
+	expect(
+		piNativeDropWireMismatch(
+			wire(...edited.providerPayload.items),
+			receipt.nativeDrops,
+		),
+	).toBeUndefined();
+	expect(
+		piPreparedStructureMismatch(wire(partialNative), receipt.structure),
+	).toContain("comparison=assistant text");
+});
+
+test("a partial_answer refusal diagnostic shows both typed phases without exposing their text", () => {
+	const receipt = partialReceipt().structure;
+	const body = wire(item([partialTyped], "commentary"));
+	const mismatch = piPreparedStructureMismatch(body, receipt);
+	if (!mismatch) throw new Error("Expected the wrong phase to refuse");
+	const lines: string[] = [];
+	logPiDispatchMismatch(body, receipt, mismatch, (line) => lines.push(line));
+	const line = lines[1];
+	expect(line).toContain("firstEntry=0 difference=phase");
+	expect(line).toMatch(
+		/ alternateExpectedEntries\[utf16\/phase\/sha256-8\]=11\/partial_answer\/[0-9a-f]{8}/u,
+	);
+	expect(line).toMatch(
+		/ secondAlternateExpectedEntries\[utf16\/phase\/sha256-8\]=11\/none\/[0-9a-f]{8}/u,
+	);
+	expect(line).not.toContain(partialTyped);
+	const issue = new IssuePrivacy({}).logLine(
+		`[2026-11-10T20:00:00.000Z] ${line}`,
+	);
+	expect(issue).toContain("secondAlternateExpectedEntries");
+	expect(issue).not.toMatch(/11\/none\/[0-9a-f]{8}/u);
 });

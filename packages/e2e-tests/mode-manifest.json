@@ -107,6 +107,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-responses-partial-answer.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP accepts the tool continuation of a completed partial_answer item and the first request after a fresh load, where the typed phase depends on the host's signature parser. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-responses-multipart.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
