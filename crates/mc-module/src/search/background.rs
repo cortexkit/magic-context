@@ -177,9 +177,13 @@ impl Background {
         let shared = Arc::new(Shared::default());
         let own = shared.clone();
         let next = tx.clone();
+        #[cfg(test)]
+        let observer = tests::take_work_observer();
         let thread = std::thread::Builder::new()
             .name("mc-message-index".into())
             .spawn(move || {
+                #[cfg(test)]
+                let _log = observer.as_ref().map(|observer| observer.log.enter());
                 // No caller waits on this thread's start, so it has no way to
                 // report a failure.
                 crate::thread_protection::protect_or_abort("message index");
@@ -235,6 +239,10 @@ impl Background {
                             std::mem::take(&mut pending.activity),
                         )
                     };
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Open independently: a slow reader or SQLite commit must not
                     // own the foreground ContextDb mutex or a Tokio executor thread.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -676,4 +684,4 @@ fn truncate_chunk(
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{index_moved_window, mark_parked_move, replace_move_test_suffix};
+pub(crate) use tests::{exercise_move_marks, index_moved_window, replace_move_test_suffix};

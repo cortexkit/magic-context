@@ -186,26 +186,22 @@ fn local_move_serializes_append_reconcile_and_newest_replacement() {
     }
 }
 
-#[tokio::test]
-async fn parked_local_move_discards_each_background_catch_up_mark() {
+#[test]
+fn parked_local_move_blocks_late_search_rows() {
     let (fixture, req) = begin_indexed_move();
     run_to_start(&fixture, &req);
-    let orig = old_index(&fixture.context());
-    let key = SessionRef::new(RUNNER, "opencode2", SOURCE);
-    let entries = (1..=10)
+    let mut conn = fixture.context();
+    let orig = old_index(&conn);
+    let late = (7..=10)
         .map(|i| {
-            let mid = if i <= 6 {
-                format!("oc-{i}")
-            } else {
-                format!("unlisted-{i}")
-            };
-            message(i, &mid, "searchable background catch-up")
+            message(
+                i,
+                &format!("unlisted-{i}"),
+                "searchable background catch-up",
+            )
         })
         .collect::<Vec<_>>();
-    let (logged, reads) =
-        crate::search::background::mark_parked_move(&fixture.path("context.db"), &key, entries)
-            .await;
-    let conn = fixture.context();
+    crate::search::messages::index(&mut conn, "opencode2", SOURCE, &late).unwrap();
     let late_rows: i64 = conn
         .query_row(
             "SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_ordinal>6",
@@ -215,12 +211,30 @@ async fn parked_local_move_discards_each_background_catch_up_mark() {
         .unwrap();
     assert_eq!(late_rows, 0, "the parked move accumulated FTS rows");
     assert_eq!(old_index(&conn), orig);
-    assert!(logged);
-    assert_eq!(
-        reads, 3,
-        "each requested catch-up stopped on its first page"
-    );
     assert!(!fixture.run(&req).unwrap().source_advanced);
+}
+
+#[tokio::test]
+async fn local_move_drops_a_mid_batch_mark_and_logs_one_stop() {
+    let (fixture, req) = begin_indexed_move();
+    let orig = old_index(&fixture.context());
+    let key = SessionRef::new(RUNNER, "opencode2", SOURCE);
+    let entries = (1..=10)
+        .map(|i| message(i, &format!("oc-{i}"), "searchable background catch-up"))
+        .collect::<Vec<_>>();
+    crate::search::background::exercise_move_marks(
+        &fixture.path("context.db"),
+        &key,
+        entries,
+        || run_to_start(&fixture, &req),
+        || {
+            assert_eq!(old_index(&fixture.context()), orig);
+            let reply = fixture.run(&req).unwrap();
+            assert!(!reply.source_advanced && reply.late_source_rows.is_empty());
+        },
+    )
+    .await;
+    assert!(old_index(&fixture.context()).iter().all(Vec::is_empty));
 }
 
 #[test]

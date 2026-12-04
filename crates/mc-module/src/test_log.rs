@@ -141,6 +141,25 @@ pub(crate) fn capture() -> Capture {
     }
 }
 
+/// A capture sink that a test can pass to a worker and read after its work.
+#[derive(Clone)]
+pub(crate) struct ThreadLog(Sink);
+
+impl ThreadLog {
+    pub(crate) fn new() -> Self {
+        install();
+        Self(Sink::default())
+    }
+
+    pub(crate) fn enter(&self) -> impl Drop + use<> {
+        enter(&self.0)
+    }
+
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
 impl Capture {
     /// Stop capturing; what was captured stays readable.
     pub(crate) fn stop(&mut self) {
