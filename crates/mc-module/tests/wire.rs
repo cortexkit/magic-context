@@ -20,6 +20,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::wire;
+use cortexkit_test_support::ckdev_binary;
 use mc_mock_runner::model::Kind;
 use mc_mock_runner::runner::{Report, SessionConfig};
 use mc_mock_runner::script::{AwaitCondition, Step, ToolCall, Turn};
@@ -122,14 +123,6 @@ async fn assert_unstamped_app_read_refused(
     );
 }
 
-/// A copy of `binary` named `ckdev-<name>`, so no test process looks like a
-/// fleet module in a process list.
-fn dev_copy(binary: &Path, root: &Path, name: &str) -> PathBuf {
-    let target = root.join(format!("ckdev-{name}"));
-    fs::copy(binary, &target).unwrap();
-    target
-}
-
 /// Run `program` with the test's directories and none of the launch
 /// variables a module under a real daemon would inherit.
 fn spawn(
@@ -205,13 +198,9 @@ fn start_stack_with(
     for dir in ["runtime", "config/cortexkit", "data"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
-    let daemon = dev_copy(&required_binary("MC_TEST_CK_SUBC_BIN"), &root, "subc");
-    let runner = dev_copy(
-        &required_binary("MC_TEST_MOCK_RUNNER_BIN"),
-        &root,
-        "mock-runner",
-    );
-    let module = dev_copy(module, &root, "mc");
+    let daemon = ckdev_binary(required_binary("MC_TEST_CK_SUBC_BIN"));
+    let runner = ckdev_binary(required_binary("MC_TEST_MOCK_RUNNER_BIN"));
+    let module = ckdev_binary(module);
     let connection_file = root.join("runtime/subc-connection.json");
     // ck-mc's context store, where summaries and memories live. A standalone
     // plugin creates it in production.
@@ -796,4 +785,36 @@ async fn a_plan_builder_fetches_the_catalog_with_or_without_declaring_the_role()
         matches!(&refused, FetchAnswer::Refused(error) if error.contains("unknown_route_role")),
         "{refused:?}"
     );
+}
+
+#[test]
+fn wire_setup_does_not_copy_executables_in_process() {
+    // On Linux, a concurrent fork can inherit a copy's writable descriptor
+    // until exec, and Linux refuses to execute a file still open for writing.
+    // Keep copies out of wire setup; ckdev_binary writes them in a child.
+    let copy_call = regex::Regex::new(r"\bcopy\s*\(").unwrap();
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut paths = vec![tests.join("wire.rs"), tests.join("support")];
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            paths.extend(
+                fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let source = fs::read_to_string(&path).unwrap();
+            if let Some(copy) = copy_call.find(&source) {
+                let line = source[..copy.start()]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1;
+                panic!(
+                    "{}:{line}: wire setup must use ckdev_binary for executable staging, not an in-process copy",
+                    path.strip_prefix(&tests).unwrap().display()
+                );
+            }
+        }
+    }
 }
