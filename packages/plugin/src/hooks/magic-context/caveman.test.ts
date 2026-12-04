@@ -284,12 +284,43 @@ describe("linear-time compression", () => {
     });
 
     test("a long whitespace run compresses in linear time", () => {
-        const input = `x${" ".repeat(200_000)}y`;
-        const started = performance.now();
-        expect(cavemanCompress(input, "full")).toBe("x y");
-        // Native regexp backtracking has no visit counter. Linux median: 6.2 ms;
-        // the missing start-of-run guard exceeded 20 s with the same input.
-        expect(performance.now() - started).toBeLessThan(2_000);
+        function charactersInCandidateRuns(size: number) {
+            const input = `x${" ".repeat(size)}y`;
+            const replace = String.prototype.replace;
+            const space = String.raw`[^\S\n]`;
+            const run = `${space}+`;
+            let passes = 0;
+            let characters = 0;
+            String.prototype.replace = function (pattern, replacement) {
+                if (this === input && pattern instanceof RegExp) {
+                    const start = pattern.source.indexOf(run);
+                    const branch = pattern.source.lastIndexOf("|", start);
+                    const prefix = pattern.source.slice(branch + 1, start + run.length);
+                    if (prefix === run || prefix === `(?<!${space})${run}`) {
+                        passes += 1;
+                        // Keep the actual pattern's assertions and whitespace quantifier,
+                        // but omit the trailing phrase to count the spans it can scan.
+                        const candidate = new RegExp(prefix, "uy");
+                        for (let i = 1; i <= size; i += 1) {
+                            candidate.lastIndex = i;
+                            characters += candidate.exec(input)?.[0].length ?? 0;
+                        }
+                    }
+                }
+                return replace.call(this, pattern, replacement);
+            } as typeof replace;
+            try {
+                expect(cavemanCompress(input, "full")).toBe("x y");
+            } finally {
+                String.prototype.replace = replace;
+            }
+            expect(passes).toBe(4);
+            expect(characters).toBeGreaterThanOrEqual(size);
+            return characters;
+        }
+        const small = charactersInCandidateRuns(128);
+        const large = charactersInCandidateRuns(512);
+        expect(large).toBeLessThanOrEqual(4 * small);
     });
 
     test("many paths restore in linear time", () => {
