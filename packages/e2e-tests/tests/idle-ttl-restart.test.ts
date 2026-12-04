@@ -291,12 +291,14 @@ async function probe(
 	const traceRoot = createE2ETempDir("ttl-trace-");
 	const logPath = join(traceRoot, "pass.log");
 	const systemEpochPath = join(traceRoot, "system-epoch.txt");
+	const handledAbortPath = join(traceRoot, "handled-abort.txt");
 	const epochPlugin = join(traceRoot, "system-epoch.js");
 	if (abortAndChange) {
 		writeFileSync(systemEpochPath, "old");
 		writeFileSync(
 			epochPlugin,
-			`import plugin from ${JSON.stringify(process.env.MC_E2E_PLUGIN_ENTRY ?? PLUGIN_ENTRY)};
+			`import { appendFileSync } from "node:fs";
+import plugin from ${JSON.stringify(process.env.MC_E2E_PLUGIN_ENTRY ?? PLUGIN_ENTRY)};
 export default async (ctx) => {
     const hooks = await (typeof plugin === "function" ? plugin : plugin.server)(ctx);
     const system = hooks["experimental.chat.system.transform"];
@@ -304,6 +306,13 @@ export default async (ctx) => {
     const pending = new Map();
     const transformed = new Set();
     return { ...hooks,
+        event: async (input) => {
+            await hooks.event(input);
+            const info = input.event.type === "message.updated" && input.event.properties.info;
+            if (info?.role === "assistant" && info.error?.name === "MessageAbortedError") {
+                appendFileSync(${JSON.stringify(handledAbortPath)}, info.sessionID + "\\n");
+            }
+        },
         "experimental.chat.system.transform": async (input, output) => {
             if (!input.sessionID || output.system.join("\\n").includes("You are a title generator")) return system(input, output);
             const stage = await Bun.file(${JSON.stringify(systemEpochPath)}).text();
@@ -387,7 +396,7 @@ export default async (ctx) => {
 			const start = Date.now();
 			const count = harness.requests().length;
 			const reply = await harness.sendPrompt(session, text, { timeoutMs: 90_000 });
-			if (abortAndChange && !RUST_MODE) {
+			if (abortAndChange) {
 				const assistant = (reply as { data: { info: { id: string; time: { completed: number } } } }).data.info;
 				expect(assistant.time.completed).toBeGreaterThan(0);
 				// The terminal assistant event can arrive after the HTTP reply. Fence
@@ -531,6 +540,13 @@ export default async (ctx) => {
 			} finally {
 				releaseReply();
 			}
+			// The HTTP reply can precede the plugin's abort event handler. Inspect
+			// the clock only after that handler had a chance to write it.
+			await harness.waitFor(
+				() => existsSync(handledAbortPath) &&
+					readFileSync(handledAbortPath, "utf8").split("\n").includes(session),
+				{ label: "plugin completed the aborted assistant update" },
+			);
 			turns.push({
 				label: "aborted idle attempt",
 				start: abortedStart,
@@ -547,7 +563,7 @@ export default async (ctx) => {
 			responseClockAfterAbort = responseClock();
 			// The aborted attempt was never served, so it leaves the exact aged
 			// reading intact rather than advancing it to any newer timestamp.
-			if (!RUST_MODE) expect(responseClockAfterAbort).toBe(expiredClock);
+			expect(responseClockAfterAbort).toBe(expiredClock);
 			if (RUST_MODE) preparedModuleMeta = moduleMeta(h, session);
 			const hostMessages = (await (
 				await fetch(`${h.serverUrl}/session/${session}/message`)
@@ -761,7 +777,6 @@ export default async (ctx) => {
 					/system prompt date frozen: real=.*Sat Oct 03 2026.*using=.*Fri Oct 02 2026/.test(line),
 				),
 			).toBe(true);
-			if (RUST_MODE) expect(responseClockAfterAbort).toBeLessThan(Date.now() - IDLE + 60_000);
 			expect(
 				idleLog.filter((line) => /reason=system_hash executed=true/.test(line)),
 			).toHaveLength(0);
