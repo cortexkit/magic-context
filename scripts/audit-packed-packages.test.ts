@@ -6,7 +6,7 @@ import {
     auditPackedReport,
     type AuditReport,
     classifyHighFindings,
-    inspectPackedPlugin,
+    inspectPackedPackage,
 } from "./audit-packed-packages";
 
 const ROOT = "@cortexkit/opencode-magic-context";
@@ -289,18 +289,23 @@ describe("packed audit exceptions", () => {
         [ROOT]: { severity: "critical", via: ["@opencode-ai/plugin", "@opencode-ai/sdk"] },
     });
 
-    const packed = async (path = "package/dist/index.js", code = 'const deps = { "@opencode-ai/sdk": "1.17.11" };') => {
+    async function withTarball<T>(
+        use: (tarball: Blob) => Promise<T>,
+        path = "package/dist/index.js",
+        code = 'const deps = { "@opencode-ai/sdk": "1.17.11" };',
+    ): Promise<T> {
         const scratch = resolve(import.meta.dir, "../target/scratch");
         await mkdir(scratch, { recursive: true });
         const directory = await mkdtemp(`${scratch}/packed-audit-test-`);
         try {
-            const tarball = resolve(directory, "plugin.tgz");
+            const tarball = resolve(directory, "package.tgz");
             await Bun.Archive.write(tarball, { [path]: code }, { compress: "gzip" });
-            return await inspectPackedPlugin(Bun.file(tarball));
+            return await use(Bun.file(tarball));
         } finally {
             await rm(directory, { recursive: true, force: true });
         }
-    };
+    }
+    const packed = (path?: string, code?: string) => withTarball(inspectPackedPackage, path, code);
     const crossSpawnReport = (vulnerabilities = crossSpawnChain()): AuditReport => ({
         metadata: { vulnerabilities: { high: 2, critical: 4 } },
         vulnerabilities,
@@ -328,7 +333,9 @@ describe("packed audit exceptions", () => {
             injectionAdvisory("GHSA-4444-4444-4444", "high", "<8.0.0", ["CWE-78"]),
         );
         const lines: string[] = [];
-        auditPackedReport(crossSpawnReport(vulnerabilities), ROOT, await packed(), (line) => lines.push(line));
+        await withTarball((tarball) =>
+            auditPackedReport(crossSpawnReport(vulnerabilities), ROOT, tarball, (line) => lines.push(line)),
+        );
         const reason = "because the packed plugin starts no process through the SDK";
         expect(lines.filter((line) => line.endsWith(reason))).toEqual([
             `[packed-audit] ${ROOT}: accepted GHSA-ghv9-86vm-4v8m severity=critical range=>=7.0.0 <7.1.0 cwe=CWE-78 ${reason}`,
@@ -336,6 +343,38 @@ describe("packed audit exceptions", () => {
             `[packed-audit] ${ROOT}: accepted GHSA-w3gc-668g-rf8f severity=high range=>=7.0.0 <7.1.1 cwe=CWE-78 ${reason}`,
             `[packed-audit] ${ROOT}: accepted GHSA-4444-4444-4444 severity=high range=<8.0.0 cwe=CWE-78 ${reason}`,
         ]);
+    });
+
+    it("uses each audited package's own tarball proof", async () => {
+        const findings = crossSpawnChain();
+        const report: AuditReport = {
+            metadata: { vulnerabilities: { critical: 2 } },
+            vulnerabilities: {
+                "cross-spawn": findings["cross-spawn"],
+                "@opencode-ai/sdk": findings["@opencode-ai/sdk"],
+            },
+        };
+        const lines: string[] = [];
+        const log = (line: string) => lines.push(line);
+        const used = await withTarball(
+            (tarball) => auditPackedReport(report, "@example/clean", tarball, log),
+            "package/dist/cli.js",
+            "#!/usr/bin/env node\nexport {};",
+        );
+        expect(used.has("cross-spawn")).toBe(true);
+        expect(lines.filter((line) =>
+            line.startsWith("[packed-audit] @example/clean: accepted GHSA-") &&
+            line.endsWith("because the packed package starts no process through the SDK"),
+        )).toHaveLength(3);
+
+        await expect(withTarball(
+            (tarball) => auditPackedReport(report, "@example/runtime-sdk", tarball, log),
+            "package/dist/runtime.js",
+            '#!/usr/bin/env node\nimport "@opencode-ai/sdk/v2";',
+        )).rejects.toThrow(
+            "Packed package proof failed: package/dist/runtime.js: runtime import of @opencode-ai/sdk/v2",
+        );
+        expect(lines.some((line) => line.startsWith("[packed-audit] @example/runtime-sdk: accepted"))).toBe(false);
     });
 
     it("accepts an advisory carrying multiple allowed weakness ids", async () => {
@@ -383,19 +422,26 @@ describe("packed audit exceptions", () => {
             const result = classifyHighFindings(report, ROOT, proof);
             expect(result.refused).toContain("cross-spawn (critical)");
             expect(result.acceptedCrossSpawn).toEqual([]);
-            expect(() => auditPackedReport(report, ROOT, proof, (line) => lines.push(line))).toThrow(
-                `Packed plugin proof failed: ${path}:`,
+            expect(proof.failure).toContain(match);
+            await expect(withTarball(
+                (tarball) => auditPackedReport(report, ROOT, tarball, (line) => lines.push(line)),
+                path,
+                code,
+            )).rejects.toThrow(
+                `Packed package proof failed: ${path}:`,
             );
-            expect(() => auditPackedReport(report, ROOT, proof, () => {})).toThrow(match);
             expect(lines.some((line) => line.includes("because the packed plugin"))).toBe(false);
         });
     }
 
     it("refuses the SDK chain when there is no packed JavaScript proof", async () => {
         expect(classifyHighFindings(crossSpawnReport(), ROOT).refused).toContain("cross-spawn (critical)");
-        const noJs = await packed("package/dist/index.d.ts", "export {};");
-        expect(() => auditPackedReport(crossSpawnReport(), ROOT, noJs, () => {})).toThrow(
-            "the packed plugin contains no JavaScript to check",
+        await expect(withTarball(
+            (tarball) => auditPackedReport(crossSpawnReport(), ROOT, tarball, () => {}),
+            "package/dist/index.d.ts",
+            "export {};",
+        )).rejects.toThrow(
+            "the packed package contains no JavaScript to check",
         );
     });
 

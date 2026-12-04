@@ -30,7 +30,7 @@ type AuditAdvisory = {
     cwe?: unknown;
 };
 type AuditVia = string | AuditAdvisory;
-type PackedPluginProof = { failure: string | null };
+type PackedPackageProof = { failure: string | null };
 
 export type AuditReport = {
     metadata?: {
@@ -69,12 +69,12 @@ export type AuditReport = {
  *
  * cross-spawn: accept only command or argument injection (CWE-77, CWE-78,
  * CWE-88) on the copy reached through the OpenCode SDK, directly or via
- * `@opencode-ai/plugin`, and only if the packed plugin uses neither the SDK
- * at runtime nor its process-starting functions or cross-spawn itself.
+ * `@opencode-ai/plugin`, and only if the package's own tarball contains no
+ * runtime SDK use, SDK process-starting functions or cross-spawn itself.
  * GHSA-ghv9-86vm-4v8m (2026-12-01) requires a Windows process launch with
  * attacker-controlled arguments. GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f
  * (2026-12-04) likewise require a caller to pass attacker-controlled arguments
- * or a command to cross-spawn, which the packed plugin never does.
+ * or a command to cross-spawn, which the packed packages never do.
  * Another dependency path, an advisory on the SDK or plugin itself, an
  * unexpected, missing or unreadable CWE, or a failed pack check still blocks
  * release on a high or critical finding. Remove this entry when the SDK depends
@@ -114,7 +114,7 @@ export const ACCEPTED_ADVISORIES = [
     },
 ] as const;
 
-export async function inspectPackedPlugin(tarball: Blob): Promise<PackedPluginProof> {
+export async function inspectPackedPackage(tarball: Blob): Promise<PackedPackageProof> {
     // Bun.file is lazy; the archive reader needs the bytes, not the file handle.
     const archive = new Bun.Archive(await tarball.arrayBuffer());
     const js = new Bun.Transpiler({ loader: "js" });
@@ -127,11 +127,12 @@ export async function inspectPackedPlugin(tarball: Blob): Promise<PackedPluginPr
         const match = /cross-spawn|\bcreateOpencode(?:Server\b|Tui\b|\s*\()/.exec(code);
         if (match) return { failure: `${path}: contains ${match[0]}` };
 
-        const imports = (path.endsWith(".jsx") ? jsx : js).scanImports(code);
+        // Bun's import scanner rejects the shebang in a published Node entry point.
+        const imports = (path.endsWith(".jsx") ? jsx : js).scanImports(code.replace(/^#![^\r\n]*/, ""));
         const sdk = imports.find(({ path }) => path === OPENCODE_SDK || path.startsWith(`${OPENCODE_SDK}/`));
         if (sdk) return { failure: `${path}: runtime import of ${sdk.path} (${sdk.kind})` };
     }
-    return { failure: hasJavaScript ? null : "the packed plugin contains no JavaScript to check" };
+    return { failure: hasJavaScript ? null : "the packed package contains no JavaScript to check" };
 }
 
 /**
@@ -147,7 +148,7 @@ export async function inspectPackedPlugin(tarball: Blob): Promise<PackedPluginPr
 export function classifyHighFindings(
     report: AuditReport,
     rootPackage: string,
-    packedPluginProof?: PackedPluginProof,
+    packedPackageProof?: PackedPackageProof,
 ): { accepted: string[]; refused: string[]; unusedExceptions: string[]; acceptedCrossSpawn: AuditAdvisory[] } {
     const findings = report.vulnerabilities ?? {};
     const acceptedNames = new Set<string>();
@@ -162,7 +163,7 @@ export function classifyHighFindings(
         const via = vulnerable.via ?? [];
         const ownAdvisories = via.filter((item) => typeof item !== "string");
         if ("weaknessIds" in entry) {
-            if (packedPluginProof?.failure !== null) continue;
+            if (packedPackageProof?.failure !== null) continue;
             // npm groups copies by package name. If another package is affected
             // through cross-spawn, the report cannot isolate just the SDK's copy.
             const consumers = Object.keys(findings).filter((name) =>
@@ -292,8 +293,7 @@ function auditPackedPackage(
     packageName: string,
     tarball: string,
     temporaryRoot: string,
-    packedPluginProof: PackedPluginProof,
-): Set<string> {
+): Promise<Set<string>> {
     const packageRoot = join(temporaryRoot, packageName.split("/").at(-1) ?? "package");
     mkdirSync(packageRoot, { recursive: true });
     writeFileSync(
@@ -324,15 +324,15 @@ function auditPackedPackage(
 
     const auditOutput = run("npm", ["audit", "--json"], packageRoot, [0, 1]);
     const report = JSON.parse(auditOutput) as AuditReport;
-    return auditPackedReport(report, packageName, packedPluginProof);
+    return auditPackedReport(report, packageName, Bun.file(tarball));
 }
 
-export function auditPackedReport(
+export async function auditPackedReport(
     report: AuditReport,
     packageName: string,
-    packedPluginProof: PackedPluginProof,
+    tarball: Blob,
     log: (line: string) => void = console.log,
-): Set<string> {
+): Promise<Set<string>> {
     const counts = report.metadata?.vulnerabilities;
     if (!counts) {
         throw new Error(`${packageName}: npm audit returned no vulnerability metadata`);
@@ -342,16 +342,18 @@ export function auditPackedReport(
     log(
         `[packed-audit] ${packageName}: low=${counts.low ?? 0} moderate=${counts.moderate ?? 0} high=${high} critical=${critical}`,
     );
+    const packedPackageProof = await inspectPackedPackage(tarball);
     const { accepted, refused, unusedExceptions, acceptedCrossSpawn } = classifyHighFindings(
         report,
         packageName,
-        packedPluginProof,
+        packedPackageProof,
     );
+    const packageKind = packageName === OPENCODE_PLUGIN ? "plugin" : "package";
     for (const item of acceptedCrossSpawn) {
         const ghsa = typeof item.url === "string" ? item.url.match(/\/((?:GHSA)-[\w-]+)$/)?.[1] : undefined;
         const id = ghsa ?? (typeof item.source === "number" || typeof item.source === "string" ? item.source : "unknown");
         log(
-            `[packed-audit] ${packageName}: accepted ${id} severity=${typeof item.severity === "string" ? item.severity : "unknown"} range=${typeof item.range === "string" ? item.range : "unknown"} cwe=${(item.cwe as string[]).join(",")} because the packed plugin starts no process through the SDK`,
+            `[packed-audit] ${packageName}: accepted ${id} severity=${typeof item.severity === "string" ? item.severity : "unknown"} range=${typeof item.range === "string" ? item.range : "unknown"} cwe=${(item.cwe as string[]).join(",")} because the packed ${packageKind} starts no process through the SDK`,
         );
     }
     if (accepted.length > 0) {
@@ -360,9 +362,9 @@ export function auditPackedReport(
         );
     }
     if (refused.length > 0 || ((high > 0 || critical > 0) && accepted.length === 0)) {
-        const failure = report.vulnerabilities?.["cross-spawn"] && packedPluginProof.failure;
+        const failure = report.vulnerabilities?.["cross-spawn"] && packedPackageProof.failure;
         throw new Error(
-            `${packageName}: packed consumer graph has ${high} high and ${critical} critical vulnerabilities${refused.length ? `: ${refused.join(", ")}` : ""}${failure ? `\nPacked plugin proof failed: ${failure}` : ""}`,
+            `${packageName}: packed consumer graph has ${high} high and ${critical} critical vulnerabilities${refused.length ? `: ${refused.join(", ")}` : ""}${failure ? `\nPacked package proof failed: ${failure}` : ""}`,
         );
     }
     return new Set(ACCEPTED_ADVISORIES.map((e) => e.vulnerablePackage).filter((n) => !unusedExceptions.includes(n)));
@@ -371,14 +373,10 @@ export function auditPackedReport(
 if (import.meta.main) {
     const temporaryRoot = mkdtempSync(join(tmpdir(), "magic-context-packed-audit-"));
     try {
-        const [plugin, ...otherPackages] = PACKAGES;
-        const tarball = packPackage(plugin, temporaryRoot);
-        const proof = await inspectPackedPlugin(Bun.file(tarball));
         const used = new Set<string>();
-        for (const name of auditPackedPackage(plugin.name, tarball, temporaryRoot, proof)) used.add(name);
-        for (const packageInfo of otherPackages) {
+        for (const packageInfo of PACKAGES) {
             const tarball = packPackage(packageInfo, temporaryRoot);
-            for (const name of auditPackedPackage(packageInfo.name, tarball, temporaryRoot, proof)) used.add(name);
+            for (const name of await auditPackedPackage(packageInfo.name, tarball, temporaryRoot)) used.add(name);
         }
         for (const entry of ACCEPTED_ADVISORIES) {
             if (!used.has(entry.vulnerablePackage)) {
