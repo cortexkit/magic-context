@@ -376,6 +376,7 @@ fn move_holds_stage(conn: &Connection, fence: Option<&str>) -> Result<bool, Stri
         .is_some_and(|fence| matches!(text(&fence, "state"), Some("moving" | "prepared"))))
 }
 
+#[cfg(test)]
 pub(crate) fn staging_records(
     conn: &Connection,
     chat: &str,

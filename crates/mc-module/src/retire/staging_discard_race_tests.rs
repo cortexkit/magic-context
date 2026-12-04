@@ -204,6 +204,37 @@ fn orphan_batches_of_an_open_chat_are_not_erased() {
     assert_eq!(count_batches(&conn, &key), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn restart_finds_the_source_harness_when_only_orphan_batches_remain() {
+    use super::support_tests::{nothing_listed, TestHost};
+    use crate::{
+        retire::{rows, Retire},
+        test_log::logged_async,
+    };
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (conn, key) = parked_name_changing_stage_then_decided(dir.path());
+    unlink_progress(&conn, &key);
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let retire = Retire::new(nothing_listed(), Arc::clone(&host));
+    let (_, logs) = logged_async(retire.check()).await;
+    let conn = host.conn.lock().unwrap();
+    assert_eq!(rows::decided(&conn, CHAT).unwrap().unwrap().0, "deleted");
+    assert_eq!(count_batches(&conn, &key), 0);
+    assert_eq!(
+        logs.matches("overwrote prepared move batches with no progress record for the closed chat")
+            .count(),
+        1,
+        "{logs}"
+    );
+    assert!(logs.contains("orphan_move_batches=1"), "{logs}");
+    assert!(
+        !logs.contains(TEXT),
+        "the warning must not include the batch body"
+    );
+}
+
 #[test]
 fn a_record_appearing_at_orphan_erase_is_discarded_as_a_preparation() {
     use crate::retire::move_records::BEFORE_ORPHAN_BATCH_ERASE;
