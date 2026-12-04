@@ -18,13 +18,16 @@ export interface SqliteWriteLocker {
     exited: Promise<number>;
 }
 
+type Lock = "write" | "exclusive" | { read: string };
+
 async function startLocker(
     dbPath: string,
     holdMs: number,
     gated: boolean,
+    lock: Lock = "write",
 ): Promise<SqliteWriteLocker & { release: () => void }> {
     const args = ["bun", import.meta.path, dbPath, String(holdMs)];
-    if (gated) args.push("--gated");
+    if (gated) args.push("--gated", JSON.stringify(lock));
     const child = Bun.spawn(args, {
         stdin: "pipe",
         stdout: "pipe",
@@ -64,8 +67,13 @@ export function startGatedSqliteWriteLocker(dbPath: string, holdMs = 0) {
     return startLocker(dbPath, holdMs, true);
 }
 
+/** Use an exclusive lock to block reads, or a read transaction to block COMMIT in DELETE mode. */
+export function startGatedSqliteLocker(dbPath: string, lock: Lock) {
+    return startLocker(dbPath, 0, true, lock);
+}
+
 async function main(): Promise<void> {
-    const [dbPath, holdArg, gate] = process.argv.slice(2);
+    const [dbPath, holdArg, gate, lockArg] = process.argv.slice(2);
     const holdMs = Number(holdArg);
     if (!dbPath || !Number.isFinite(holdMs) || holdMs < 0) {
         process.stderr.write("usage: sqlite-write-locker-test-support.ts <db> <holdMs>\n");
@@ -73,7 +81,9 @@ async function main(): Promise<void> {
     }
     const db = new Database(dbPath);
     db.exec("PRAGMA busy_timeout = 5000");
-    db.exec("BEGIN IMMEDIATE");
+    const lock: Lock = lockArg ? JSON.parse(lockArg) : "write";
+    if (typeof lock === "object") db.exec(`BEGIN; ${lock.read}`);
+    else db.exec(lock === "exclusive" ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE");
     process.stdout.write("LOCKED\n");
     if (gate === "--gated") await new Response(Bun.stdin.stream()).arrayBuffer();
     if (holdMs > 0) Bun.sleepSync(holdMs);

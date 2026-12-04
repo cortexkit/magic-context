@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -76,22 +76,50 @@ test("a close while the pool is held keeps serving readers and closes after the 
 });
 
 test("closeWhenIdle closes an idle pool at once and bounds its wait on a held one", async () => {
-    const idle = new V2StoreReaderPool();
-    expect(await idle.closeWhenIdle(10_000)).toBe(true);
-
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
     const held = new V2StoreReaderPool();
     const release = held.hold();
-    const started = Date.now();
-    expect(await held.closeWhenIdle(30)).toBe(false);
-    expect(Date.now() - started).toBeLessThan(5_000);
-    expect(held.isClosed()).toBe(false);
-    release();
-    expect(held.isClosed()).toBe(true);
-
     const released = new V2StoreReaderPool();
-    const later = released.hold();
-    setTimeout(later, 5);
-    expect(await released.closeWhenIdle(10_000)).toBe(true);
+    const releaseEarly = released.hold();
+    try {
+        const idle = new V2StoreReaderPool();
+        let idleResult: boolean | undefined;
+        void idle.closeWhenIdle(10_000).then((closed) => {
+            idleResult = closed;
+        });
+        await settle();
+        expect(idleResult).toBe(true);
+
+        let heldResult: boolean | undefined;
+        void held.closeWhenIdle(30).then((closed) => {
+            heldResult = closed;
+        });
+        jest.advanceTimersByTime(29);
+        await settle();
+        expect(heldResult).toBeUndefined();
+        jest.advanceTimersByTime(1);
+        await settle();
+        expect(heldResult).toBe(false);
+        expect(held.isClosed()).toBe(false);
+        release();
+        expect(held.isClosed()).toBe(true);
+
+        let releasedResult: boolean | undefined;
+        void released.closeWhenIdle(10_000).then((closed) => {
+            releasedResult = closed;
+        });
+        await settle();
+        expect(releasedResult).toBeUndefined();
+        releaseEarly();
+        await settle();
+        expect(releasedResult).toBe(true);
+        expect(released.isClosed()).toBe(true);
+    } finally {
+        release();
+        releaseEarly();
+        jest.useRealTimers();
+    }
 });
 
 test("pool bounds retained handles and rechecks generation after file replacement", () => {

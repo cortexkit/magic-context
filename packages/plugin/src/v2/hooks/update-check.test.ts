@@ -3,7 +3,10 @@ import {
     __resetNotificationStateForTests,
     drainNotifications,
 } from "../../shared/rpc-notifications";
+import type { V2Context } from "./types";
 import { startUpdateChecks } from "./update-check";
+
+const succeeded = { type: "session.execution.succeeded" };
 
 // The notification queue is process-wide; other test files in the same run leave toasts in it.
 beforeEach(() => __resetNotificationStateForTests());
@@ -13,7 +16,7 @@ function oneEventContext() {
     return {
         event: {
             subscribe: async function* ({ signal }: { signal: AbortSignal }) {
-                if (!signal.aborted) yield {};
+                if (!signal.aborted) yield succeeded;
             },
         },
         storage: { get: async () => undefined, set: async () => {} },
@@ -21,6 +24,40 @@ function oneEventContext() {
 }
 
 describe("OpenCode 2 update notice", () => {
+    it("waits for turn success even when the host ignores the filter", async () => {
+        let delivery = 0;
+        let requested: readonly string[] | undefined;
+        const checks: number[] = [];
+        const context: Pick<V2Context, "event" | "storage"> = {
+            event: {
+                async *subscribe({ types }) {
+                    requested = types;
+                    for (const event of [
+                        { type: "session.text.delta" },
+                        { type: "session.execution.failed" },
+                        succeeded,
+                        succeeded,
+                    ]) {
+                        delivery++;
+                        yield event;
+                    }
+                },
+            },
+            storage: { get: async () => undefined, set: async () => {} },
+        };
+        const worker = startUpdateChecks(context, async () => {
+            checks.push(delivery);
+            return null;
+        });
+        try {
+            await worker.done;
+            expect(requested).toEqual(["session.execution.succeeded"]);
+            expect(checks).toEqual([3]);
+        } finally {
+            await worker.dispose();
+        }
+    });
+
     it("rechecks storage at expiry before starting another host's duplicate check", async () => {
         const originalNow = Date.now;
         let now = 1_800_000_000_000;
@@ -33,11 +70,11 @@ describe("OpenCode 2 update notice", () => {
             const context = {
                 event: {
                     subscribe: async function* () {
-                        yield {};
+                        yield succeeded;
                         now += 60 * 60 * 1000;
                         stored = now; // A different host has just checked the registry.
-                        yield {};
-                        yield {};
+                        yield succeeded;
+                        yield succeeded;
                     },
                 },
                 storage: {
@@ -70,7 +107,7 @@ describe("OpenCode 2 update notice", () => {
         const context = {
             event: {
                 subscribe: async function* () {
-                    for (let i = 0; i < 1000; i++) yield {};
+                    for (let i = 0; i < 1000; i++) yield succeeded;
                 },
             },
             storage: {

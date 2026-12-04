@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { setTimeout as delay } from "node:timers/promises";
 import { loadPluginConfigDetailed } from "../../config";
 import { isCompactionEnabled, isSmartNoteSurfaceAvailable } from "../../config/agent-disable";
 import { logConfigDependencyNotesOnce } from "../../config/dependency-notes";
@@ -264,7 +263,7 @@ import {
     settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
-import { HiddenModelActivity } from "../hidden-model-activity";
+import { HiddenModelActivity, waitForEventSubscriptionRetry } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
 import {
     gaDatabasePath,
@@ -1266,6 +1265,22 @@ export async function registerContext(context: V2Context) {
     return { dispose: () => dispose() };
 }
 
+export const USAGE_EVENT_TYPES: readonly string[] = [
+    "provider.updated",
+    "model.updated",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.step.started",
+    "session.step.ended",
+    "session.step.failed",
+    "session.deleted",
+    "session.revert.staged",
+    "session.revert.cleared",
+    "session.revert.committed",
+];
+
 async function setupContext(
     context: V2Context,
     config: ReturnType<typeof loadPluginConfigDetailed>["config"],
@@ -1325,7 +1340,7 @@ async function setupContext(
     const queriedModels = new Set<string>();
     const rawLimits = new Map<string, { context: number; input?: number; output?: number }>();
     const hiddenSessionErrors = new Map<string, unknown>();
-    const hiddenModelActivity = new HiddenModelActivity();
+    const hiddenModelActivity = new HiddenModelActivity(context.event);
     // Draft-authoritative model/variant/agent. Not the v1 event-driven map.
     const liveModels: NonNullable<TransformDeps["liveModelBySession"]> = new Map();
     const toolDefinitionsHashes = new BoundedSessionMap<string>(1000);
@@ -2288,6 +2303,7 @@ async function setupContext(
     };
     cleanup.abortUsage = () => {
         usageController.abort();
+        hiddenModelActivity.dispose();
         httpRefusalCounts.dispose();
     };
     const usageDone = (async () => {
@@ -2297,6 +2313,7 @@ async function setupContext(
             try {
                 for await (const value of context.event.subscribe({
                     signal: usageController.signal,
+                    types: USAGE_EVENT_TYPES,
                 })) {
                     if (usageController.signal.aborted) break;
                     const event = value as {
@@ -2310,8 +2327,9 @@ async function setupContext(
                         };
                         durable?: { aggregateID?: unknown; seq?: unknown };
                     };
+                    if (typeof event?.type !== "string" || !USAGE_EVENT_TYPES.includes(event.type))
+                        continue;
                     try {
-                        hiddenModelActivity.observe(event);
                         // A provider or model reload can change the limit for the same
                         // model key. Drop the one-time catalog reads so the next pass
                         // re-reads the live limit.
@@ -2322,17 +2340,15 @@ async function setupContext(
                         if (!event.data?.sessionID) continue;
                         const sessionID = event.data.sessionID;
                         observeSyntheticAdmissionEvent(context, event);
-                        if (
-                            event.type?.startsWith("session.revert.") ||
-                            event.type === "session.message.removed" ||
-                            event.type === "session.message.deleted" ||
-                            event.type === "session.deleted"
-                        )
+                        const reverted =
+                            event.type === "session.revert.staged" ||
+                            event.type === "session.revert.cleared" ||
+                            event.type === "session.revert.committed";
+                        if (reverted || event.type === "session.deleted")
                             httpRefusalCounts.accept(sessionID);
                         if (
-                            (event.type === "session.step.failed" ||
-                                event.type === "session.error") &&
-                            !isProviderSizeRefusal(event.data.error ?? hiddenTerminalError(event))
+                            event.type === "session.step.failed" &&
+                            !isProviderSizeRefusal(event.data.error)
                         )
                             httpRefusalCounts.release(sessionID, true);
                         overflowRecovery.observeTerminal(event, (id, messageID) => {
@@ -2419,10 +2435,7 @@ async function setupContext(
                             hostFoldIdle?.active(sessionID);
                             continue;
                         }
-                        if (
-                            event.type?.startsWith("session.revert.") ||
-                            event.type === "session.message.content.updated"
-                        ) {
+                        if (reverted) {
                             nativeFoldReplay?.onEvent(event);
                             restoredRows.forget(sessionID);
                             messageTimesCache.delete(sessionID);
@@ -2449,10 +2462,7 @@ async function setupContext(
                                 event.data.error,
                                 "session.step.failed",
                             );
-                        if (
-                            event.type === "session.error" ||
-                            event.type === "session.execution.failed"
-                        ) {
+                        if (event.type === "session.execution.failed") {
                             hostFoldIdle?.active(sessionID);
                             const error = hiddenTerminalError(event);
                             if (error !== undefined) hiddenSessionErrors.set(sessionID, error);
@@ -2559,18 +2569,11 @@ async function setupContext(
                 revertMessageCleanup.discardAllStageProofs();
             }
             if (usageController.signal.aborted) break;
-            // Only a stable subscription resets the backoff: a stream that ends
-            // immediately, even after yielding an event, must not spin on reconnect.
-            if (Date.now() - subscribedAt >= 30_000) retry = 0;
-            const ceiling = Math.min(30_000, 250 * 2 ** retry);
-            retry = Math.min(retry + 1, 7);
-            try {
-                await delay(ceiling * (0.5 + Math.random() * 0.5), undefined, {
-                    signal: usageController.signal,
-                });
-            } catch (error) {
-                if (!usageController.signal.aborted) throw error;
-            }
+            retry = await waitForEventSubscriptionRetry(
+                usageController.signal,
+                subscribedAt,
+                retry,
+            );
         }
     })();
     cleanup.joinUsage = () => usageDone;

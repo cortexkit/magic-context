@@ -7,6 +7,8 @@ import { log } from "../../shared/logger";
 import { pushNotification } from "../../shared/rpc-notifications";
 import type { V2Context } from "./types";
 
+export const UPDATE_EVENT_TYPES = ["session.execution.succeeded"] as const;
+
 let cachedPackageInfo: { version: string; development: boolean } | undefined;
 function packageInfo(): { version: string; development: boolean } {
     if (cachedPackageInfo) return cachedPackageInfo;
@@ -62,8 +64,12 @@ export function startUpdateChecks(
     let loaded = false;
     const done = (async () => {
         try {
-            for await (const _event of context.event.subscribe({ signal: controller.signal })) {
+            for await (const value of context.event.subscribe({
+                signal: controller.signal,
+                types: UPDATE_EVENT_TYPES,
+            })) {
                 if (controller.signal.aborted) break;
+                if ((value as { type?: string } | null)?.type !== UPDATE_EVENT_TYPES[0]) continue;
                 if (
                     loaded &&
                     typeof lastCheckAt === "number" &&

@@ -4,6 +4,7 @@ import { Database } from "../../shared/sqlite";
 import { configureContextDatabasePragmas } from "../../shared/sqlite-context-pragmas";
 import { exitOnWorkerClose, isWorkerCloseMessage } from "../../shared/worker-shutdown";
 import type { ChunkEmbeddingWorkerRequest } from "./chunk-embedding-writer";
+import { tryInstallChunkScopeRepairTriggers } from "./chunk-scope-repair-revision";
 import {
     countUnembeddedSessionCompartments,
     loadUnembeddedSessionChunkCandidates,
@@ -29,6 +30,7 @@ serveWorkerJobs<{ path: string; harness: Parameters<typeof setHarness>[0]; timeo
         const timeout = Math.max(0, Math.floor(workerData.timeout));
         db.exec(`PRAGMA busy_timeout=${timeout}; PRAGMA foreign_keys=ON`);
         configureContextDatabasePragmas(db);
+        tryInstallChunkScopeRepairTriggers(db);
         // Close this writable connection before the thread ends; see worker-shutdown.ts.
         exitOnWorkerClose(port, () => db.close(), false);
         port.on("message", (input: ChunkEmbeddingWorkerRequest) => {

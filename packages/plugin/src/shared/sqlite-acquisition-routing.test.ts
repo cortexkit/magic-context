@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,8 @@ import {
     withPrivilegedWriter,
     withSqliteTransformPass,
 } from "./sqlite";
-import { startSqliteWriteLocker } from "./sqlite-write-locker-test-support";
+import { observeSqliteBusy, startSqliteRetryClock } from "./sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "./sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "./test-temp-dir";
 
 test("async writer never retries callback acquisition errors after work began", async () => {
@@ -33,11 +34,18 @@ for (const mode of ["default", "immediate", "exclusive", "literal"] as const) {
     test(`shared SQLite retries ${mode} acquisition before running any writes`, async () => {
         const dir = createTestTempDirFromPath(join(tmpdir(), "mc-routed-acquisition-"));
         const path = join(dir, "context.db");
+        const begins: string[] = [];
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql.startsWith("BEGIN "),
+            (_, sql) => begins.push(sql),
+        );
         const db = new Database(path);
         db.exec(
             "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=50; CREATE TABLE result(value TEXT); CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER)",
         );
-        const locker = await startSqliteWriteLocker(path, 650);
+        const locker = await startGatedSqliteWriteLocker(path);
+        const clock = startSqliteRetryClock();
+        const abort = new AbortController();
         let calls = 0;
         const write = () => {
             calls++;
@@ -46,7 +54,24 @@ for (const mode of ["default", "immediate", "exclusive", "literal"] as const) {
         };
         try {
             await withSqliteTransformPass(async () => {
-                await withAsyncPrivilegedWriter(db, () => undefined);
+                const admission = withAsyncPrivilegedWriter(db, () => undefined, {
+                    signal: abort.signal,
+                });
+                void admission.catch(() => {});
+                try {
+                    await clock.advance(0);
+                    await clock.advance(499);
+                    expect(probe.timeouts).toEqual([25]);
+                    expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
+                    locker.release();
+                    expect(await locker.exited).toBe(0);
+                    await clock.advance(1);
+                    expect(probe.timeouts).toEqual([25, 25]);
+                    await admission;
+                } finally {
+                    abort.abort();
+                    await admission.catch(() => {});
+                }
                 if (mode === "literal") {
                     db.exec("BEGIN IMMEDIATE");
                     write();
@@ -59,13 +84,22 @@ for (const mode of ["default", "immediate", "exclusive", "literal"] as const) {
                 }
             });
             expect(calls).toBe(1);
+            expect(probe.timeouts).toEqual([25, 25, 2000]);
+            expect(begins).toEqual([
+                "BEGIN IMMEDIATE",
+                "BEGIN IMMEDIATE",
+                mode === "exclusive" ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE",
+            ]);
             expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "once" }]);
         } finally {
+            clock.restore();
+            locker.release();
             await locker.exited;
             db.close();
+            probe.restore();
             rmSync(dir, { recursive: true, force: true });
         }
-    }, 30000);
+    });
 }
 
 test("routed transactions preserve nesting, receiver, arguments and rollback without callback retries", () => {
@@ -93,16 +127,18 @@ test("routed transactions preserve nesting, receiver, arguments and rollback wit
     }
 });
 
-test("exhausted routed acquisition never enters the callback or multiplies privileged retries", () => {
+test("exhausted routed acquisition never enters the callback or multiplies privileged retries", async () => {
     const dir = createTestTempDirFromPath(join(tmpdir(), "mc-routed-exhaustion-"));
     const path = join(dir, "context.db");
-    const blocker = new Database(path);
+    const probe = observeSqliteBusy(
+        (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+    );
     const db = new Database(path);
-    blocker.exec(
+    db.exec(
         "PRAGMA journal_mode=WAL; CREATE TABLE result(value TEXT); CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER)",
     );
     db.exec("PRAGMA busy_timeout=0");
-    blocker.exec("BEGIN IMMEDIATE");
+    const locker = await startGatedSqliteWriteLocker(path);
     let callbacks = 0;
     try {
         for (const run of [
@@ -112,26 +148,42 @@ test("exhausted routed acquisition never enters the callback or multiplies privi
             expect(() => withSqliteTransformPass(run)).toThrow("acquisition remained busy");
             expect(callbacks).toBe(0);
         }
+        expect(probe.timeouts).toEqual([2000, 2000]);
+        expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
+        locker.release();
+        expect(await locker.exited).toBe(0);
+        expect(withSqliteTransformPass(() => db.transaction(() => callbacks++)())).toBe(0);
+        expect(callbacks).toBe(1);
     } finally {
-        blocker.exec("ROLLBACK");
-        blocker.close();
+        locker.release();
+        await locker.exited;
         db.close();
+        probe.restore();
         rmSync(dir, { recursive: true, force: true });
     }
-}, 30_000);
+});
 
 for (const mode of ["run", "get", "all", "exec"] as const) {
-    test(`foreground ${mode} autocommit waits share one turn budget and restore production timeout`, () => {
+    test(`foreground ${mode} autocommit waits share one turn budget and restore production timeout`, async () => {
         const dir = createTestTempDirFromPath(join(tmpdir(), "mc-autocommit-budget-"));
         const path = join(dir, "context.db");
+        let now = 0;
+        const charges = [1999, 1];
+        const probe = observeSqliteBusy(
+            (sql, method) =>
+                (method === mode && sql.includes("'blocked'")) ||
+                (method === "exec" && sql === "BEGIN IMMEDIATE"),
+            (timeout) => {
+                if (timeout > 0) now += charges.shift() ?? 0;
+            },
+        );
         const db = new Database(path);
         db.exec(
             "PRAGMA journal_mode=WAL; CREATE TABLE result(value TEXT); PRAGMA busy_timeout=5000",
         );
-        const blocker = new Database(path);
-        blocker.exec("BEGIN IMMEDIATE");
+        const locker = await startGatedSqliteWriteLocker(path);
+        const clock = spyOn(performance, "now").mockImplementation(() => now);
         try {
-            const started = performance.now();
             withSqliteTransformPass(() => {
                 for (let attempt = 0; attempt < 3; attempt++) {
                     // Nested foreground wrappers must reuse the turn's remaining budget.
@@ -147,18 +199,23 @@ for (const mode of ["run", "get", "all", "exec"] as const) {
                 }
                 expect(() => db.exec("BEGIN IMMEDIATE")).toThrow("acquisition remained busy");
             });
-            expect(performance.now() - started).toBeGreaterThanOrEqual(1900);
-            expect(performance.now() - started).toBeLessThan(2600);
+            // At 1999ms one millisecond remains; at 2000ms neither SQL nor BEGIN may wait.
+            expect(probe.timeouts).toEqual(
+                mode === "exec" ? [2000, 1, 0, 0] : [0, 2000, 0, 1, 0, 0, 0],
+            );
             expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
             expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
-            blocker.exec("ROLLBACK");
+            locker.release();
+            expect(await locker.exited).toBe(0);
             withSqliteTransformPass(() => db.prepare("INSERT INTO result VALUES ('free')").run());
             expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "free" }]);
         } finally {
-            if (blocker.inTransaction) blocker.exec("ROLLBACK");
-            blocker.close();
+            clock.mockRestore();
+            locker.release();
+            await locker.exited;
             db.close();
+            probe.restore();
             rmSync(dir, { recursive: true, force: true });
         }
-    }, 30_000);
+    });
 }
