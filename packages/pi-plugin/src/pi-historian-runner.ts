@@ -1388,6 +1388,9 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						validatedPass = fbPass;
 						break;
 					}
+					// With no primary attempt, only a real fallback failure can
+					// explain why this pass could not publish.
+					if (skippedPrimary) validatedPass = fbPass;
 				}
 			}
 

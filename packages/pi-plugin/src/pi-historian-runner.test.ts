@@ -1818,6 +1818,84 @@ it("persists a boundary-only marker for a fully filtered Pi head without spawnin
 });
 
 describe("Pi historian prompt sized to the producer window", () => {
+	it("after a first-pass skip records the last real Pi fallback failure", async () => {
+		const first = {
+			ok: false as const,
+			reason: "model_failed" as const,
+			error: "context window exceeded",
+			durationMs: 1,
+		};
+		const last = {
+			ok: false as const,
+			reason: "parse_failed" as const,
+			error: "fallback transport returned an invalid payload",
+			durationMs: 1,
+		};
+		const capture = async (window: number | undefined) => {
+			const runner = runnerReturning(
+				window === undefined ? [first, first, last] : [first, last],
+			);
+			const { db } = await runHistorianWith({
+				runner,
+				historianModel: "test/failure-primary",
+				fallbackModels: ["test/fail-first", "test/fail-last"],
+				producerContextLimits: new Map(),
+				resolveHostContextLimit: (key) =>
+					key.endsWith("primary") ? window : 120_000,
+				resolveHostOutputLimit: () => 2_048,
+			});
+			try {
+				return {
+					accounts: getHistorianFailureState(db, "ses-historian"),
+					reason: latestHistorianFailureReason(db),
+					requests: JSON.stringify(
+						runner.run.mock.calls.slice(window === undefined ? 1 : 0),
+					),
+					models: attemptedModels(runner),
+				};
+			} finally {
+				closeQuietly(db);
+			}
+		};
+		const skipped = await capture(16_384);
+		const unskipped = await capture(undefined);
+		expect(skipped.models).toEqual(["test/fail-first", "test/fail-last"]);
+		expect(skipped.requests).toBe(unskipped.requests);
+		expect(skipped.accounts.failureCount).toBe(1);
+		expect(skipped.accounts.lastError).toBe(
+			`subagent run failed (parse_failed): ${last.error}`,
+		);
+		expect(skipped.reason).toBe("parse_failed");
+		expect(unskipped.accounts.lastError).toBe(
+			`subagent run failed (model_failed): ${first.error}`,
+		);
+	});
+
+	it("after a Pi first-pass skip records the fallback's invalid output", async () => {
+		const { db, runner } = await runHistorianWith({
+			outputs: [
+				'<compartment start="5000" end="5001" title="Wrong range"><p1>Cannot map.</p1></compartment>',
+			],
+			historianModel: "test/bad-output-primary",
+			fallbackModels: ["test/bad-output-fallback"],
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: (key) =>
+				key.endsWith("primary") ? 16_384 : 120_000,
+			resolveHostOutputLimit: () => 2_048,
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual(["test/bad-output-fallback"]);
+			const failure = getHistorianFailureState(db, "ses-historian");
+			expect(failure.failureCount).toBe(1);
+			expect(failure.lastError).toContain(
+				"Historian returned invalid compartment output: Compartment range 5000-5001 does not map",
+			);
+			expect(latestHistorianFailureReason(db)).toBe(failure.lastError);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("keeps known Pi sizing when the registry advertises a below-floor hint", async () => {
 		const capture = async (window: number | undefined, fallbacks: string[]) => {
 			const notices: string[] = [];
