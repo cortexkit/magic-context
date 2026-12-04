@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import openCode2Versions from "../packages/e2e-tests/opencode2-versions.json";
 import {
@@ -38,21 +39,24 @@ test("full gate fits an eight-core slot by default and uses sixteen only explici
 
 test("shared workspace installs and package wrappers serialize without blocking after a rejection", async () => {
     const serial = serializeTasks();
-    let active = 0;
-    let peak = 0;
-    const results = await Promise.all(
-        [0, 1, 2, 3].map((number) =>
-            serial(async () => {
-                active++;
-                peak = Math.max(peak, active);
-                await Bun.sleep(2);
-                active--;
-                return number;
-            }),
-        ),
+    const gates = Array.from({ length: 4 }, () => Promise.withResolvers<void>());
+    const exitsAtStart: number[][] = [];
+    const exits: number[] = [];
+    const results = gates.map((gate, index) =>
+        serial(async () => {
+            exitsAtStart.push([...exits]);
+            await gate.promise;
+            exits.push(index);
+            return index;
+        }),
     );
-    expect(results).toEqual([0, 1, 2, 3]);
-    expect(peak).toBe(1);
+    for (const [index, gate] of gates.entries()) {
+        await Promise.resolve();
+        gate.resolve();
+        await results[index];
+    }
+    expect(await Promise.all(results)).toEqual([0, 1, 2, 3]);
+    expect(exitsAtStart).toEqual([[], [0], [0, 1], [0, 1, 2]]);
     await expect(
         serial(async () => {
             throw new Error("install failed");
@@ -264,12 +268,25 @@ test("failed dist production cannot feed consumers, while unrelated static failu
 
 test("preflight overlaps independent checks but keeps generated-output readers after the producer", async () => {
     const events: string[] = [];
-    await preflightGroups(workflow.jobs.preflight!.steps, async (_steps, label) => {
+    const producerStarted = Promise.withResolvers<void>();
+    const finishProducer = Promise.withResolvers<void>();
+    const pending = preflightGroups(workflow.jobs.preflight!.steps, async (_steps, label) => {
         events.push(`start:${label}`);
-        await Bun.sleep(label === "dists" ? 15 : 1);
+        if (label === "dists") {
+            producerStarted.resolve();
+            await finishProducer.promise;
+        }
         events.push(`end:${label}`);
         return true;
     });
+    try {
+        await producerStarted.promise;
+        expect(events).toContain("start:independent-0");
+        expect(events).not.toContain("start:after-build-0");
+    } finally {
+        finishProducer.resolve();
+        await pending;
+    }
     expect(events.indexOf("start:independent-0")).toBeLessThan(events.indexOf("end:dists"));
     expect(events.indexOf("start:after-build-0")).toBeGreaterThan(events.indexOf("end:dists"));
 });
@@ -414,55 +431,94 @@ for (const probe of ["hit", "miss"]) {
         }));
 }
 
-test("package typechecks overlap and still collect every result after a failure", async () =>
-    scratch(async (path) => {
-        const barrier = join(path, "barrier");
-        await mkdir(barrier);
-        const mock = join(path, "bun");
-        await Bun.write(
-            mock,
-            `#!/bin/bash
-if [[ "$*" == *tsconfig.build.json* ]]; then exit 0; fi
-package="$3"
-touch "$BARRIER/\${package##*/}"
-for ((attempt=0; attempt<200; attempt++)); do
-  shopt -s nullglob
-  files=("$BARRIER"/*)
-  if [[ "\${#files[@]}" == 6 ]]; then
-    [[ "$package" == packages/cli ]] && exit 7
-    exit 0
-  fi
-  sleep 0.01
-done
-exit 8
+test(
+    "package typechecks overlap and still collect every result after a failure",
+    async () =>
+        scratch(async (path) => {
+            const clients = new Set<Socket>();
+            const allStarted = Promise.withResolvers<void>();
+            const barrier = createServer((client) => {
+                clients.add(client);
+                if (clients.size === 6) allStarted.resolve();
+            });
+            await new Promise<void>((ready, reject) => {
+                barrier.once("error", reject);
+                barrier.listen(0, "127.0.0.1", ready);
+            });
+            const address = barrier.address();
+            if (!address || typeof address === "string")
+                throw new Error("typecheck barrier not listening");
+            const mock = join(path, "bun");
+            await Bun.write(
+                mock,
+                `#!/usr/bin/env python3
+import os, socket, sys
+
+if "tsconfig.build.json" in sys.argv:
+    sys.exit(0)
+with socket.create_connection(("127.0.0.1", int(os.environ["BARRIER_PORT"]))) as gate:
+    if gate.recv(1) != b"!":
+        sys.exit("typecheck barrier closed before release")
+sys.exit(7 if sys.argv[3] == "packages/cli" else 0)
 `,
-        );
-        expect(Bun.spawnSync(["chmod", "+x", mock]).exitCode).toBe(0);
-        const child = Bun.spawn(["bash", "scripts/ci/preflight-typescript-typecheck.sh"], {
-            cwd: root,
-            env: {
-                ...process.env,
-                PATH: `${path}:${process.env.PATH}`,
-                BARRIER: barrier,
-                RUNNER_TEMP: path,
-                TYPECHECK_JOBS: "6",
-            },
-            stdout: "pipe",
-            stderr: "pipe",
-        });
-        const [code, stdout, stderr] = await Promise.all([
-            child.exited,
-            new Response(child.stdout).text(),
-            new Response(child.stderr).text(),
-        ]);
-        expect(code).toBe(1);
-        expect(stderr).toContain("FAIL typecheck cli (exit 7)");
-        for (const packageName of [
-            "plugin",
-            "retina-local-fs",
-            "pi-plugin",
-            "dashboard",
-            "e2e-tests",
-        ])
-            expect(stdout).toContain(`PASS typecheck ${packageName}`);
-    }));
+            );
+            expect(Bun.spawnSync(["chmod", "+x", mock]).exitCode).toBe(0);
+            const child = Bun.spawn(["bash", "scripts/ci/preflight-typescript-typecheck.sh"], {
+                cwd: root,
+                env: {
+                    ...process.env,
+                    PATH: `${path}:${process.env.PATH}`,
+                    BARRIER_PORT: String(address.port),
+                    RUNNER_TEMP: path,
+                    TYPECHECK_JOBS: "6",
+                },
+                stdout: "pipe",
+                stderr: "pipe",
+            });
+            const result = Promise.all([
+                child.exited,
+                new Response(child.stdout).text(),
+                new Response(child.stderr).text(),
+            ]);
+            let watchdog: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([
+                    allStarted.promise,
+                    result.then(([code, , stderr]) => {
+                        throw new Error(
+                            `typecheck runner exited before six jobs started (${code}): ${stderr}`,
+                        );
+                    }),
+                    new Promise<never>((_, reject) => {
+                        watchdog = setTimeout(
+                            () =>
+                                reject(
+                                    new Error(
+                                        `watchdog waiting for six concurrent typecheck jobs (saw ${clients.size})`,
+                                    ),
+                                ),
+                            30_000,
+                        );
+                    }),
+                ]);
+                for (const client of clients) client.end("!");
+            } finally {
+                clearTimeout(watchdog);
+                barrier.close();
+                for (const client of clients) if (!client.writableEnded) client.destroy();
+                await result;
+            }
+            const [code, stdout, stderr] = await result;
+            expect(code).toBe(1);
+            expect(stderr).toContain("FAIL typecheck cli (exit 7)");
+            for (const packageName of [
+                "plugin",
+                "retina-local-fs",
+                "pi-plugin",
+                "dashboard",
+                "e2e-tests",
+            ])
+                expect(stdout).toContain(`PASS typecheck ${packageName}`);
+        }),
+    60_000,
+);
