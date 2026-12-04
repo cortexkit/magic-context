@@ -530,6 +530,30 @@ for (const evicted of [false, true]) {
     }, 60000);
 }
 
+test("dispose neither loads nor writes a last-good capture that already landed", async () => {
+    const f = await oc2ContextFixture(11596, boundModel);
+    const saves = holdLastGoodSaves();
+    try {
+        const { latest } = await queueSecondLastGood(f, saves.pending);
+        saves.pending.shift()!();
+        expect(durableLastGoodDigest(f)).toBe(foldDigest(latest.jsonPrefix));
+        const prepare = spyOn(f.db, "prepare");
+        try {
+            await f.disposeHook();
+            expect(
+                prepare.mock.calls
+                    .map(([sql]) => sql)
+                    .filter((sql) => /\blkg_slot(s|_chunks)\b/.test(sql)),
+            ).toEqual([]);
+        } finally {
+            prepare.mockRestore();
+        }
+    } finally {
+        saves.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
 test("graceful dispose saves the queued last-good request before a cold replay", async () => {
     const f = await oc2ContextFixture(11531, boundModel);
     const saves = holdLastGoodSaves();

@@ -4963,7 +4963,16 @@ export function createTransform(deps: TransformDeps) {
                                         )
                                             return;
                                     }
-                                    saveLkgSlotToDb(db, sessionId, capturedSlot, undefined, fence);
+                                    if (
+                                        saveLkgSlotToDb(
+                                            db,
+                                            sessionId,
+                                            capturedSlot,
+                                            undefined,
+                                            fence,
+                                        )
+                                    )
+                                        lastGoodPublications?.delete(identity);
                                 } catch (error) {
                                     sessionLog(
                                         sessionId,
