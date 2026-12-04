@@ -142,6 +142,7 @@ struct LocalCredential {
     issues: AtomicU64,
     pause_issue: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
     script: Mutex<CkbusScript>,
+    replacement_script: Arc<Mutex<VecDeque<Result<bool, String>>>>,
     pause_clock: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
@@ -246,6 +247,7 @@ impl NonceSigner for LocalCredential {
 struct LocalSessions {
     provider: Arc<dyn CredentialProvider>,
     production: ProductionSessions,
+    replacement_script: Arc<Mutex<VecDeque<Result<bool, String>>>>,
     stall_next_snapshot: Option<Arc<SnapshotGate>>,
 }
 
@@ -261,6 +263,9 @@ impl SessionFactory for LocalSessions {
     }
 
     async fn replace(&self, session: &mut BusSession, probe: SocketProbe) -> Result<bool, String> {
+        if let Some(result) = self.replacement_script.lock().unwrap().pop_front() {
+            return result;
+        }
         let provider = self.provider.clone();
         let Some(next) = self
             .production
@@ -339,6 +344,7 @@ fn counted_local_bus(
         issues: 0.into(),
         pause_issue: pause_issue.then(Default::default),
         script: Mutex::default(),
+        replacement_script: Arc::default(),
         pause_clock: Arc::default(),
     });
     let mut production = ProductionSessions::new(std::path::PathBuf::new());
@@ -347,6 +353,7 @@ fn counted_local_bus(
     )));
     let bus = Arc::new(Bus::with_factory(Arc::new(LocalSessions {
         provider: provider.clone(),
+        replacement_script: provider.replacement_script.clone(),
         stall_next_snapshot,
         production,
     })));
@@ -2362,6 +2369,45 @@ async fn a_kept_socket_ends_its_outage_on_reconnect_without_a_session_call() {
         "the second outage inherited the first clock"
     );
     assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
+}
+
+#[tokio::test]
+async fn reinstalling_a_kept_socket_preserves_its_continuity() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    let connection = bus
+        .session()
+        .await
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .clone();
+    let before = bus.generations().borrow().unwrap();
+    enter_renewal_window(&bus, server.addr).await;
+    provider.replacement_script.lock().unwrap().extend([
+        Err("fixture replacement failed".into()),
+        Ok(false),
+    ]);
+    assert_eq!(
+        bus.session().await.err().as_deref(),
+        Some("fixture replacement failed")
+    );
+    assert!(bus.generations().borrow().is_none());
+    assert_ne!(
+        *connection.connection_state().borrow(),
+        NatsConnectionState::Closed
+    );
+
+    // The next caller advertises the very same connection again. No dial or
+    // signature occurs, and its continuity value survives the missing generation.
+    drop(bus.session().await.unwrap());
+    let after = bus.generations().borrow().unwrap();
+    assert!(after.id > before.id);
+    assert_eq!(after.continuity, before.continuity);
+    assert_eq!(provider.calls(), ["issue", "sign"]);
 }
 
 #[tokio::test]
