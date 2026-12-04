@@ -1234,6 +1234,9 @@ async fn run_enrichment_command(
 
         let mut flags = CreationFlags(Default::default());
         flags.0 .0 = CREATE_NO_WINDOW;
+        // The job ends every process the lookup starts. The lookup must wait for this binary's
+        // legacy `opencode models` listing to return because that listing starts OpenCode 2's
+        // shared service outside the job (`opencode_catalog_lookup_waits_for_same_binary_legacy_listing`).
         CommandWrap::from(command)
             .wrap(flags)
             .wrap(KillOnDrop)
@@ -2951,6 +2954,45 @@ esac
         let catalog = super::merge_opencode_catalog(legacy, &api);
         assert_eq!(catalog.models, ["p/legacy"]);
         assert_eq!(catalog.variants["p/legacy"], ["low"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opencode_catalog_lookup_waits_for_same_binary_legacy_listing() {
+        let store = super::OpencodeEnrichment::default();
+        let bin = "opencode-test";
+        let (legacy_started, listing) = tokio::sync::oneshot::channel();
+        let (release_legacy, held_legacy) = tokio::sync::oneshot::channel();
+        let (api_started, mut lookup) = tokio::sync::oneshot::channel();
+
+        let discover = store.discover_with(
+            PathBuf::new(),
+            async {
+                legacy_started.send(()).unwrap();
+                held_legacy.await.unwrap();
+                Ok((
+                    super::parse_opencode_catalog("p/a\n"),
+                    super::OpencodeProbe::Direct(bin.into()),
+                ))
+            },
+            super::OPENCODE_ENRICHMENT_BUDGET,
+            |bin, _, _, _| async move {
+                api_started.send(bin).unwrap();
+                None
+            },
+        );
+        let (result, ()) = tokio::join!(discover, async {
+            listing.await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), &mut lookup)
+                    .await
+                    .is_err(),
+                "API started before the legacy listing returned"
+            );
+            release_legacy.send(()).unwrap();
+        });
+        let (_, id) = result.unwrap();
+        assert!(id.is_some());
+        assert_eq!(lookup.await.unwrap(), bin);
     }
 
     #[tokio::test(start_paused = true)]

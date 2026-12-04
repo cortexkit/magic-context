@@ -39,10 +39,11 @@ getrandom = "0.2"
 open = "5"
 sha2 = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+# Stops the model lookup and its child processes as one Windows job.
+process-wrap = { version = "=9.0.0", default-features = false, features = ["tokio1", "job-object", "creation-flags", "kill-on-drop"] }
 # Owner-only check for the serve-mode stable token file (src/serve/token_file.rs).
 # Already in the lockfile through tauri's dependency tree.
-[target.'cfg(windows)'.dependencies]
-process-wrap = { version = "=9.0.0", default-features = false, features = ["tokio1", "job-object", "creation-flags", "kill-on-drop"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
