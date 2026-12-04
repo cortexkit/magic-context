@@ -92,7 +92,7 @@ test.each([
             timerScheduled: false,
             running: null,
         });
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        await __waitForDatabaseStartupForTests(db);
         expect(worker).not.toHaveBeenCalled();
         expect(time).not.toHaveBeenCalled();
         await closeDatabase();
