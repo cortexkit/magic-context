@@ -384,6 +384,62 @@ function signedTurn(...items: { item: Item; preparedText: string }[]) {
 	};
 }
 
+test("signed text choices stay in the native slots after a whitespace-only item is omitted", () => {
+	const a = item(["a"], "commentary", "msg_a");
+	const b = item(["b"], "commentary", "msg_b");
+	const aTyped = item(["§2§ a"], "commentary", a.id);
+	const bTyped = item(["§3§ b"], "commentary", b.id);
+	const receipt = prepared(
+		signedTurn(
+			{ item: item([" "], "commentary", "msg_blank"), preparedText: " " },
+			{ item: a, preparedText: "§2§ a" },
+			{ item: b, preparedText: "§3§ b" },
+		),
+	).structure;
+	expect(
+		piPreparedStructureMismatch(wire(a, { ...aTyped, id: b.id }), receipt) ??
+			"accepted unexpectedly",
+	).toContain("comparison=assistant text");
+	for (const pair of [
+		[a, b],
+		[aTyped, bTyped],
+		[a, bTyped],
+	]) {
+		expect(piPreparedStructureMismatch(wire(...pair), receipt)).toBeUndefined();
+	}
+});
+
+test("adjacent signed messages keep their own text choice when they merge into one row", () => {
+	const a = item(["a"], "commentary", "msg_a");
+	const b = item(["b"], "commentary", "msg_b");
+	const bTyped = item(["§2§ b"], "commentary", b.id);
+	for (const firstText of ["§1§ a", "a"]) {
+		const receipt = preparePiDispatch(
+			[
+				preparedUser("first"),
+				signedTurn({ item: a, preparedText: firstText }),
+				{ ...signedTurn({ item: b, preparedText: "§2§ b" }), timestamp: 3 },
+				preparedUser("second"),
+			],
+			model,
+			true,
+		).structure;
+		expect(
+			piPreparedStructureMismatch(wire({ ...bTyped, id: a.id }, b), receipt) ??
+				"accepted unexpectedly",
+		).toContain("comparison=assistant text");
+		for (const pair of [
+			[a, b],
+			[item([firstText], "commentary", a.id), bTyped],
+			[a, bTyped],
+		]) {
+			expect(
+				piPreparedStructureMismatch(wire(...pair), receipt),
+			).toBeUndefined();
+		}
+	}
+});
+
 const signedNative = item(["visible"]);
 const signedTyped = "§2§ visible";
 const signedReceipt = () =>
