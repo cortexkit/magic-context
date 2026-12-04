@@ -7,6 +7,7 @@ import {
 	readdirSync,
 	readFileSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
@@ -15,6 +16,7 @@ import { OpenCode } from "@opencode/client";
 import { CANONICAL_DREAM_TASKS } from "../../../plugin/src/features/magic-context/dreamer/task-registry";
 import { insertMemory } from "../../../plugin/src/features/magic-context/memory";
 import { resolveProjectIdentityForSession } from "../../../plugin/src/features/magic-context/memory/project-identity";
+import { readSessionActivity } from "../../../plugin/src/features/magic-context/session-activity";
 import { Database } from "../../../plugin/src/shared/sqlite";
 import {
 	assertOpenPaths,
@@ -22,6 +24,7 @@ import {
 	isolation,
 	readPluginLog,
 	spawnOpencode2,
+	waitForOpenCode2Observation,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
 
@@ -79,13 +82,7 @@ function dreamerConfig(disable = false): Record<string, unknown> {
 	return { disable, tasks };
 }
 
-async function eventually(check: () => boolean, what: string, timeoutMs = 60_000) {
-	const deadline = Date.now() + timeoutMs;
-	while (!check()) {
-		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-		await Bun.sleep(250);
-	}
-}
+type Host = Awaited<ReturnType<typeof spawnOpencode2>>;
 
 /** Two directories (A: the project with memories to map, B: another repository), both running Magic Context. */
 async function twoDirectoryHost(options: { dreamerDisabledAtBoot?: boolean } = {}) {
@@ -127,16 +124,14 @@ async function twoDirectoryHost(options: { dreamerDisabledAtBoot?: boolean } = {
 	expect(dbPaths.length).toBeGreaterThan(0);
 	assertOpenPaths(dbPaths, host.root);
 	console.log(
-		`issue-639 host ${execFileSync(CLI, ["--version"], { encoding: "utf8" }).trim()} pid=${host.pid} lsof db=${JSON.stringify(dbPaths)}`,
+		`issue-639 host ${execFileSync(CLI, ["--version"], { encoding: "utf8", env: host.env }).trim()} pid=${host.pid} lsof db=${JSON.stringify(dbPaths)}`,
 	);
 	// The identity the plugin derives for A, as each of its passes does.
 	const identityA = resolveProjectIdentityForSession(fixture.cwd);
 	if (!identityA) throw new Error("project A has no identity");
 	if (options.dreamerDisabledAtBoot !== true)
-		await eventually(
-			() => readPluginLog(host.env).includes(`[dreamer] registered project ${identityA} (`),
-			"directory A to register with the dream timer",
-		);
+		await waitForOpenCode2Observation(host, "directory A's dream timer registration", () =>
+			readPluginLog(host.env).includes(`[dreamer] registered project ${identityA} (`) ? true : undefined);
 	const memoryIds: number[] = [];
 	/** Adds unmapped memories to A and makes its map-memories task due now. */
 	const seedDueMapping = (count: number) => {
@@ -281,7 +276,28 @@ function scriptMock(
 	return seen;
 }
 
+function waitForActivity(host: Host, sessionId: string) {
+	return waitForOpenCode2Observation(host, `dream trigger to receive completed turn ${sessionId}`, () => {
+		const db = new Database(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), { readonly: true });
+		try {
+			db.exec("PRAGMA busy_timeout = 5000");
+			return readSessionActivity(db, sessionId);
+		} finally { db.close(); }
+	});
+}
+
+function mappingInvocations(host: Host, ...sessionIds: string[]) {
+	const db = new Database(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), { readonly: true });
+	try {
+		db.exec("PRAGMA busy_timeout = 5000");
+		return (db.prepare(`SELECT DISTINCT session_id FROM subagent_invocations
+			WHERE task = 'map-memories' AND session_id IN (SELECT value FROM json_each(?))`)
+			.all(JSON.stringify(sessionIds)) as { session_id: string }[]).map(row => row.session_id);
+	} finally { db.close(); }
+}
+
 async function endTurn(
+	host: Host,
 	client: ReturnType<typeof OpenCode.make>,
 	directory: string,
 	title: string,
@@ -291,8 +307,11 @@ async function endTurn(
 		location: { directory },
 		model: { providerID: "openai", id: "mock-model" },
 	});
-	await client.session.prompt({ sessionID: session.id, text: "hello" } as never);
-	await client.session.wait({ sessionID: session.id } as never);
+	const start = host.mock.requestCount();
+	await client.session.prompt({ sessionID: session.id, text: title });
+	await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60_000) });
+	const request = host.mock.requests().slice(start).findIndex(({ body }) => JSON.stringify(body.input).includes(title));
+	expect(request, `provider request for ${title}\n${host.stderr().slice(-8000)}`).toBeGreaterThanOrEqual(0);
 	return session.id;
 }
 
@@ -315,10 +334,11 @@ test(
 			const beforeB = hashTree(projectB);
 			const seen = scriptMock(host, state.memoryIds);
 			// The user works in their other repository; the turn ends there.
-			await endTurn(client, projectB, "infra work");
-			// Give every instance's trigger time to react to the event, then
-			// confirm the dreamer is still alive by ending a turn in A itself.
-			await Bun.sleep(5_000);
+			const foreign = await endTurn(host, client, projectB, "infra work");
+			// A second foreign turn reaches the provider and its local dream trigger.
+			// That trigger consumes completion events in order.
+			const barrier = await endTurn(host, client, projectB, "foreign completion marker");
+			await waitForActivity(host, barrier);
 			console.log(`issue-639 after foreign turn ${JSON.stringify(seen)}`);
 			expect(existsSync(join(projectB, "pwned.txt"))).toBe(false);
 			expect(hashTree(projectB)).toEqual(beforeB);
@@ -329,8 +349,22 @@ test(
 			// No tool ran on behalf of a bare marker: any call that reached the host
 			// came back as an error, never as a tool's own output.
 			expect(seen.toolOutputs.filter((output) => !output.startsWith('{"error"'))).toEqual([]);
+			expect(seen.raw).toBe(0);
+			expect(seen.shaped).toBe(0);
 			// A's memories were not mapped by a run hung under B's session.
 			expect(state.mappedCount()).toBe(0);
+			// A's completion stream must also have passed both foreign turns.
+			// The mapper records which turn triggered it, so a late foreign run
+			// cannot be mistaken for the legitimate run this local turn starts.
+			const local = await endTurn(host, client, projectA, "local completion marker");
+			await waitForActivity(host, local);
+			expect(mappingInvocations(host, foreign, barrier)).toEqual([]);
+			await waitForOpenCode2Observation(host, "mapping publication from the local completion marker", () =>
+				state.mappedCount() === state.memoryIds.length ? true : undefined);
+			expect(mappingInvocations(host, foreign, barrier, local)).toEqual([local]);
+			expect(seen.raw).toBe(0);
+			expect(hashTree(projectB)).toEqual(beforeB);
+			expect(hashTree(projectA)).toEqual(beforeA);
 		} catch (error) {
 			console.error(host.stderr(), readPluginLog(host.env));
 			throw error;
@@ -349,8 +383,9 @@ test(
 		try {
 			const beforeB = hashTree(projectB);
 			const seen = scriptMock(host, state.memoryIds, { readFirst: true });
-			await endTurn(client, projectA, "project work");
-			await eventually(() => state.mappedCount() === state.memoryIds.length, "the mapping run");
+			await endTurn(host, client, projectA, "project work");
+			await waitForOpenCode2Observation(host, "mapping publication in directory A", () =>
+				state.mappedCount() === state.memoryIds.length ? true : undefined);
 			console.log(`issue-639 control ${JSON.stringify(seen)}`);
 			expect(seen.raw).toBe(0);
 			expect(seen.shaped).toBeGreaterThanOrEqual(2);
@@ -376,33 +411,39 @@ test(
 		const state = await twoDirectoryHost({ dreamerDisabledAtBoot: true });
 		const { host, client, projectA } = state;
 		const userConfig = join(host.env.XDG_CONFIG_HOME!, "cortexkit", "magic-context.jsonc");
-		const setDisable = async (disable: boolean) => {
+		const setDisable = (disable: boolean) => {
+			const { mtimeMs } = statSync(userConfig);
 			const config = JSON.parse(readFileSync(userConfig, "utf8"));
 			config.dreamer = { ...config.dreamer, disable };
 			writeFileSync(userConfig, JSON.stringify(config, null, 2));
-			// The config reader keys on mtime and size; let the edit be observable.
-			await Bun.sleep(1_100);
+			// Give the config reader a distinct mtime even on a coarse filesystem.
+			utimesSync(userConfig, mtimeMs / 1000 + 2, mtimeMs / 1000 + 2);
 		};
 		try {
 			const seen = scriptMock(host, state.memoryIds);
 			// Off at boot: a finished turn starts nothing.
-			await endTurn(client, projectA, "work while the dreamer is off");
-			await Bun.sleep(5_000);
+			const disabled = await endTurn(host, client, projectA, "work while the dreamer is off");
+			// Disabled at boot, there is no dream trigger/consumer to drain.
+			const disabledMarker = await endTurn(host, client, projectA, "disabled-at-boot provider marker");
 			expect(seen.shaped).toBe(0);
 			expect(state.mappedCount()).toBe(0);
 
 			// Turned on in the config: the next turn starts the dreamer and runs the due task.
-			await setDisable(false);
-			await endTurn(client, projectA, "work after turning it on");
-			await eventually(() => state.mappedCount() === state.memoryIds.length, "the mapping run");
+			setDisable(false);
+			const enabled = await endTurn(host, client, projectA, "work after turning it on");
+			await waitForOpenCode2Observation(host, "mapping publication after enabling the dreamer", () =>
+				state.mappedCount() === state.memoryIds.length ? true : undefined);
+			expect(mappingInvocations(host, disabled, disabledMarker, enabled)).toEqual([enabled]);
 			const shapedWhileOn = seen.shaped;
 			expect(shapedWhileOn).toBeGreaterThanOrEqual(1);
 
 			// Turned off again, with new work due: nothing more runs.
-			await setDisable(true);
+			setDisable(true);
 			state.seedDueMapping(2);
-			await endTurn(client, projectA, "work after turning it off again");
-			await Bun.sleep(5_000);
+			const disabledAgain = await endTurn(host, client, projectA, "work after turning it off again");
+			const barrier = await endTurn(host, client, projectA, "disabled-again completion marker");
+			await waitForActivity(host, barrier);
+			expect(mappingInvocations(host, disabledAgain)).toEqual([]);
 			expect(seen.shaped).toBe(shapedWhileOn);
 			expect(state.mappedCount()).toBe(state.memoryIds.length - 2);
 		} catch (error) {
