@@ -559,6 +559,17 @@ fn batch_key(key: &str, index: usize) -> String {
     format!("mode3_batch:{key}:{index:08}")
 }
 
+#[cfg(test)]
+pub(crate) fn saved_unit_count(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
+    let first = batch_key(key, 0);
+    let prefix = &first[..first.len() - 8];
+    conn.query_row(
+        "SELECT count(*) FROM schema_migrations_meta WHERE substr(key,1,length(?1))=?1",
+        [prefix],
+        |row| row.get(0),
+    )
+}
+
 pub(crate) fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {
     conn.query_row(
         "SELECT value FROM schema_migrations_meta WHERE key=?1",

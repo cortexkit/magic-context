@@ -145,14 +145,10 @@ async fn runner_only_move_refuses_search_rows_before_start_and_after_replay() {
     let progress = crate::move_batches::record(&conn, &key).unwrap().unwrap();
     assert_eq!(progress["state"], "done");
     assert_eq!(progress["next"], progress["batches"]);
-    let batches: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM schema_migrations_meta WHERE key GLOB ?1",
-            [format!("mode3_batch:{key}:*")],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(batches, 0);
+    assert_eq!(
+        crate::move_batches::saved_unit_count(&conn, &key).unwrap(),
+        0
+    );
     assert_eq!(fixture.setup(), (SetupAnswer::Ready, SetupAnswer::Ready));
     let rows = conn.prepare("SELECT message_id,message_ordinal FROM message_history_fts WHERE session_id='shared' AND message_history_fts MATCH 'searchable' ORDER BY rowid").unwrap()
         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).unwrap()
