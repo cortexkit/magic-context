@@ -676,4 +676,4 @@ fn truncate_chunk(
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{index_moved_window, mark_parked_move};
+pub(crate) use tests::{index_moved_window, mark_parked_move, replace_move_test_suffix};

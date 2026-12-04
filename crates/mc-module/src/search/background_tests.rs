@@ -134,6 +134,35 @@ pub(crate) async fn mark_parked_move(
     (logged, client.reads.load(Ordering::SeqCst))
 }
 
+pub(crate) fn replace_move_test_suffix(
+    conn: &mut Connection,
+    key: &SessionRef,
+    entries: Vec<Entry>,
+) {
+    let entries = Arc::new(entries);
+    let client = Fake {
+        entries: Arc::new(Mutex::new(entries.as_ref().clone())),
+        ..Fake::default()
+    };
+    let mut mark = client.mark(Some(entries[0].ordinal));
+    mark.entries = entries;
+    let more = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(batch(
+            &client,
+            conn,
+            &Default::default(),
+            key,
+            &mut mark,
+            &mut Activity::default(),
+        ))
+        .unwrap()
+        .indexed();
+    assert!(!more);
+}
+
 #[tokio::test]
 async fn journal_only_move_hold_does_not_change_background_indexing() {
     use crate::agent_data::journal::{Cut, Moving, MovingState};

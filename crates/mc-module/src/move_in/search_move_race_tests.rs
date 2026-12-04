@@ -67,6 +67,54 @@ fn begin_indexed_move() -> (Fixture, MoveRequest) {
     (fixture, request(FORWARD))
 }
 
+#[test]
+fn move_can_carry_two_grown_rows_after_a_pre_activation_rewind() {
+    let (fixture, _) = begin_indexed_move();
+    fixture.context().execute(
+        "INSERT INTO session_meta(harness,session_id,last_response_time) VALUES ('opencode2',?1,3)",
+        [SOURCE],
+    ).unwrap();
+    let req = same_id();
+    let source = SessionRef::new(RUNNER, "opencode2", SOURCE);
+    let path = fixture.path("context.db");
+    let penultimate = "updated penultimate words ".repeat(5_600);
+    let newest = "updated newest words ".repeat(7_000);
+    assert!(penultimate.len() < 262_144 && newest.len() < 262_144);
+    assert!(penultimate.len() + newest.len() > 262_144);
+    let entries = vec![
+        message(5, "oc-5", &penultimate),
+        message(6, "oc-6", &newest),
+    ];
+    let identities = |conn: &Connection| {
+        rows(conn, "SELECT rowid,message_id,message_ordinal FROM message_history_fts WHERE session_id=?1 AND message_ordinal >= 5 ORDER BY rowid", &[&SOURCE])
+    };
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let mut conn = Connection::open(path).unwrap();
+            let before = identities(&conn);
+            assert_eq!(before.len(), 2);
+            crate::search::background::replace_move_test_suffix(&mut conn, &source, entries);
+            assert_eq!(
+                identities(&conn),
+                before,
+                "the rewind and catch-up reused both FTS identities"
+            );
+        }));
+    });
+    let moved = fixture.run(&req).unwrap();
+    assert!(!moved.source_advanced);
+    let conn = fixture.context();
+    let actual = conn.prepare("SELECT content FROM message_history_fts WHERE session_id=?1 AND message_ordinal >= 5 ORDER BY message_ordinal").unwrap()
+        .query_map([&req.session.session], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(actual, [penultimate.trim_end(), newest.trim_end()]);
+    eprintln!(
+        "carried indexed bodies after the rewind: {} + {} bytes",
+        actual[0].len(),
+        actual[1].len()
+    );
+}
+
 fn old_index(conn: &Connection) -> [Vec<String>; 4] {
     [
         "message_history_fts",
