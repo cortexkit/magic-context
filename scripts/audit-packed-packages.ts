@@ -67,6 +67,14 @@ export type AuditReport = {
  * plugin package, so the entry lists both paths. Accepted only for this
  * advisory at the range it was published with; remove the entry when the SDK
  * depends on cross-spawn 7.1.0 or later.
+ *
+ * A second advisory on the same copy followed on 2026-12-04: argument injection
+ * on Windows through backslashes before a double quote (GHSA-m6qr-m48x-3xhh,
+ * rated high, cross-spawn 7.0.4 to 7.0.6). It needs the same thing as the first
+ * one, a command started with arguments an attacker controls, on the same path
+ * through the SDK, and the same reasoning holds: Magic Context calls none of
+ * the SDK's process-starting functions. It is listed with its own published
+ * range; a third advisory, or either of these at another range, fails the audit.
  */
 export const ACCEPTED_ADVISORIES = [
     {
@@ -94,8 +102,11 @@ export const ACCEPTED_ADVISORIES = [
     },
     {
         vulnerablePackage: "cross-spawn",
-        advisories: ["https://github.com/advisories/GHSA-ghv9-86vm-4v8m"],
-        advisoryRanges: [">=7.0.0 <7.1.0"],
+        advisories: [
+            "https://github.com/advisories/GHSA-ghv9-86vm-4v8m",
+            "https://github.com/advisories/GHSA-m6qr-m48x-3xhh",
+        ],
+        advisoryRanges: [">=7.0.0 <7.1.0", ">=7.0.4 <7.1.0"],
         dependentPath: ["@opencode-ai/sdk"],
         // The plugin package depends on the SDK too, so the same copy is also
         // reached one package further out.

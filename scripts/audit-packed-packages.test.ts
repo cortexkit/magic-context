@@ -188,12 +188,21 @@ describe("packed audit exceptions", () => {
         expect(classifyHighFindings({ vulnerabilities: fixed }, ROOT).unusedExceptions).toContain("zod");
     });
 
-    /** The report npm audit gives for the packed plugin since 2026-12-01. */
-    const crossSpawnChain = (): NonNullable<AuditReport["vulnerabilities"]> => ({
+    /**
+     * The report npm audit gives for the packed plugin. `withSecond` adds the
+     * advisory npm began reporting on 2026-12-04; without it the report is the
+     * one of 2026-12-01, which must stay accepted.
+     */
+    const crossSpawnChain = (withSecond = false): NonNullable<AuditReport["vulnerabilities"]> => ({
         ...tomlChain(),
         "cross-spawn": {
             severity: "critical",
-            via: [{ ...advisory("GHSA-ghv9-86vm-4v8m"), range: ">=7.0.0 <7.1.0" }],
+            via: [
+                { ...advisory("GHSA-ghv9-86vm-4v8m"), range: ">=7.0.0 <7.1.0" },
+                ...(withSecond
+                    ? [{ ...advisory("GHSA-m6qr-m48x-3xhh"), range: ">=7.0.4 <7.1.0" }]
+                    : []),
+            ],
         },
         "@opencode-ai/sdk": { severity: "critical", via: ["cross-spawn"] },
         "@opencode-ai/plugin": { severity: "critical", via: ["@opencode-ai/sdk", "effect"] },
@@ -201,14 +210,30 @@ describe("packed audit exceptions", () => {
     });
 
     it("cross-spawn exception accepts the SDK's copy on both paths to the plugin", () => {
-        const result = classifyHighFindings({ vulnerabilities: crossSpawnChain() }, ROOT);
-        expect(result.refused).toEqual([]);
-        expect(result.accepted).toHaveLength(6);
-        expect(result.unusedExceptions).toEqual(["zod", "effect"]);
+        for (const withSecond of [false, true]) {
+            const result = classifyHighFindings(
+                { vulnerabilities: crossSpawnChain(withSecond) },
+                ROOT,
+            );
+            expect(result.refused).toEqual([]);
+            expect(result.accepted).toHaveLength(6);
+            expect(result.unusedExceptions).toEqual(["zod", "effect"]);
+        }
+    });
+
+    it("cross-spawn exception refuses the second advisory at a range other than its own", () => {
+        const widened = crossSpawnChain();
+        widened["cross-spawn"].via?.push({
+            ...advisory("GHSA-m6qr-m48x-3xhh"),
+            range: "<8.0.0",
+        });
+        expect(classifyHighFindings({ vulnerabilities: widened }, ROOT).refused).toContain(
+            "cross-spawn (critical)",
+        );
     });
 
     it("cross-spawn exception refuses another advisory, a widened range and another path", () => {
-        const second = crossSpawnChain();
+        const second = crossSpawnChain(true);
         second["cross-spawn"].via?.push(advisory("GHSA-new-advisory"));
         expect(classifyHighFindings({ vulnerabilities: second }, ROOT).refused).toContain(
             "cross-spawn (critical)",
