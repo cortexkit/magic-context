@@ -253,7 +253,8 @@ const SHADOW_MAX_QUEUED_ENTRIES = 64;
 const SHADOW_MAX_ITEMS_PER_TICK = 64;
 const SHADOW_MAX_BYTES_PER_TICK = 512 * 1024;
 const SHADOW_MAX_WALL_CLOCK_MS = 2_000;
-// A failed deferred batch gets at most one automatic retry every 60 seconds for each scope.
+// For each scope, retry no sooner than 60 seconds. After a provider reply that leaves IDs
+// unwritten, wait one hour even if the next batch differs. A budget refusal uses its expiry.
 const SHADOW_DEFERRED_RETRY_INTERVAL_MS = 60_000;
 // Keep at most one full queue of IDs for each deferred scope before using the historical scan.
 // Beyond this limit, a historical batch that never succeeds can block later spill rows.
@@ -1743,6 +1744,8 @@ export function enqueueShadowEmbeddingItems(
         }
         deferredShadowScopes.set(key, deferred);
     } else {
+        // A live entry can send a row that an in-flight historical batch also sends.
+        // This behavior existed before the queue limit.
         shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
     }
     startShadowWorker();
@@ -2639,6 +2642,7 @@ async function processDeferredShadowScope(deferred: DeferredShadowScope): Promis
         ids.push(id);
         if (ids.length === SHADOW_MAX_ITEMS_PER_TICK) break;
     }
+    let attemptedIds = false;
     try {
         if (deferred.scanNeeded) {
             armShadowOverflowScan(db, shadow, scope);
@@ -2646,6 +2650,7 @@ async function processDeferredShadowScope(deferred: DeferredShadowScope): Promis
             deferred.scanActive = true;
         }
         if (ids.length > 0) {
+            attemptedIds = true;
             const outcome = await processShadowQueueItem({ projectIdentity, scope, ids });
             if (!current()) return ids.length;
             for (const id of outcome.writtenIds ?? []) deferred.ids.delete(id);
@@ -2660,6 +2665,10 @@ async function processDeferredShadowScope(deferred: DeferredShadowScope): Promis
         logShadowWriteFailure(error);
     }
     if (current()) {
+        if (attemptedIds) {
+            // Move unwritten IDs behind IDs that did not get a turn in this batch.
+            for (const id of ids) if (deferred.ids.delete(id)) deferred.ids.add(id);
+        }
         deferredShadowScopes.delete(key);
         if (deferred.ids.size > 0 || deferred.scanNeeded || deferred.scanActive) {
             deferredShadowScopes.set(key, deferred);

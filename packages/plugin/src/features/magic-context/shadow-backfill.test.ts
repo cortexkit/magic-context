@@ -873,6 +873,44 @@ describe("shadow embedding historical backfill", () => {
         expect(getShadowBackfillRemaining(db, project).memory).toBe(changing ? 6 : 1);
     }
 
+    it("gives the 65th deferred ID a turn on the second attempt", async () => {
+        const db = useTempDb();
+        const project = "git:deferred-id-rotation";
+        const target = "recoverable deferred memory";
+        const attempts: string[][] = [];
+        let now = 100_000;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders((_config, texts) => {
+            attempts.push([...texts]);
+            return texts.map((text) => (text === target ? new Float32Array([1, 1]) : null));
+        });
+        probeRegister(db, project);
+        const ids = Array.from({ length: 64 }, (_, index) =>
+            probeAddMemory(db, project, `unembeddable deferred memory ${index}`),
+        );
+        const targetId = Number(probeAddMemory(db, project, target));
+        const schedule = spyOn(globalThis, "setTimeout");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", [...ids, String(targetId)]);
+            await flushShadowEmbeddingBacklog();
+            expect(attempts).toHaveLength(1);
+            expect(attempts[0]).toHaveLength(64);
+            expect(attempts[0]).not.toContain(target);
+            const timer = schedule.mock.calls.findIndex(([, delay]) => delay === 3_600_000);
+            expect(timer).toBeGreaterThanOrEqual(0);
+            clearTimeout(schedule.mock.results[timer].value);
+            now += 3_600_000;
+            Reflect.apply(schedule.mock.calls[timer][0], undefined, []);
+            await flushShadowEmbeddingBacklog();
+            expect(attempts).toHaveLength(2);
+            expect(attempts[1]).toContain(target);
+            const vectors = loadAllEmbeddings(db, project, shadowModelId(project));
+            expect([...vectors.keys()]).toEqual([targetId]);
+        } finally {
+            schedule.mockRestore();
+        }
+    });
+
     it("rate limits identical deferred requests on a fixed clock", async () => {
         await expectDeferredRetryBound(false);
     });
