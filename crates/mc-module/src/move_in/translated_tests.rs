@@ -61,7 +61,7 @@ fn final_move_warning_reports_the_hold_and_actual_search_deletes_once() {
         .collect::<Vec<_>>();
     assert_eq!(warnings.len(), 1, "{logs}");
     assert!(
-        warnings[0].contains("removed_search_rows=2") && warnings[0].contains("hold_ms="),
+        warnings[0].contains("removed_search_row_count=2") && warnings[0].contains("hold_ms="),
         "{}",
         warnings[0]
     );

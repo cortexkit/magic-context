@@ -692,7 +692,7 @@ fn run(
     }
     if report_late && finalized {
         tracing::warn!(session=session_id, rows=?reply.late_source_rows, advanced=reply.source_advanced,
-            removed_search_rows, hold_ms=fence_hold.as_secs_f64()*1000.0,
+            removed_search_row_count=removed_search_rows, hold_ms=fence_hold.as_secs_f64()*1000.0,
             "ck-mc move-in: the old worker left rows while the chat was moving");
     }
     if let Some(removed) = progress["removed_stale_stretches"].as_u64() {
