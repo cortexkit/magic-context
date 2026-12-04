@@ -784,6 +784,8 @@ async fn a_memory_setting_changed_since_is_given_up() {
     let runner = Runner::new(End::Completed);
     let job = job();
     send_and_stop(&runner, &db, &job).await;
+    let reads = *runner.reads.lock().unwrap();
+    let log = crate::test_log::capture();
     let mut request = following(&db, &job).unwrap();
     request.memory_enabled = false;
     assert!(run::run(&runner, Some(&db), &request)
@@ -791,6 +793,9 @@ async fn a_memory_setting_changed_since_is_given_up() {
         .unwrap()
         .is_none());
     assert_eq!(states_of(&db), ["superseded"]);
+    // Given up before the runner is asked about the run.
+    assert_eq!(*runner.reads.lock().unwrap(), reads);
+    assert!(log.text().contains("reason=memory_changed"));
 }
 
 #[tokio::test(start_paused = true)]
