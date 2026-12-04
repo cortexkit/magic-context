@@ -708,6 +708,59 @@ test("a typed partial_answer block without native history also supports the olde
 	).toBeUndefined();
 });
 
+function rebuiltTurnWithUnsignedDrop(...items: Parameters<typeof signedTurn>) {
+	const placeholder = "[dropped §2§]";
+	const nativeDrop = item([placeholder], "commentary", "msg_unsigned");
+	const signed = signedTurn(...items);
+	const receipt = prepared({
+		...signed,
+		content: [{ type: "text", text: placeholder }, ...signed.content],
+		providerPayload: {
+			...signed.providerPayload,
+			items: [nativeDrop, ...signed.providerPayload.items],
+		},
+	}).structure;
+	expect(receipt?.structuralSkipReason).toBeUndefined();
+	expect(receipt?.responsesAlternatives).toBeDefined();
+	// An older host's typed conversion uses no phase for the unsigned drop
+	// or for partial_answer, so the drop selects the rebuilt request plan.
+	const rebuilt = [
+		{ ...nativeDrop, phase: undefined },
+		...items.map(({ item: native, preparedText }) => ({
+			...item([preparedText], native.phase, native.id),
+			phase: undefined,
+		})),
+	];
+	return piPreparedStructureMismatch(wire(...rebuilt), receipt);
+}
+
+test("the rebuilt plan accepts an unsigned drop beside unlabelled phase-less partial_answer text", () => {
+	expect(
+		rebuiltTurnWithUnsignedDrop({
+			item: item(["b"], "partial_answer", "msg_b"),
+			preparedText: "b",
+		}),
+	).toBeUndefined();
+});
+
+test("the rebuilt plan accepts an unsigned drop beside labelled phase-less partial_answer text", () => {
+	expect(
+		rebuiltTurnWithUnsignedDrop({
+			item: item(["b"], "partial_answer", "msg_b"),
+			preparedText: "§3§ b",
+		}),
+	).toBeUndefined();
+});
+
+test("the rebuilt plan keeps other phase-less partial_answer choices when adding a labelled choice", () => {
+	expect(
+		rebuiltTurnWithUnsignedDrop(
+			{ item: item(["b"], "partial_answer", "msg_b"), preparedText: "b" },
+			{ item: item(["c"], "partial_answer", "msg_c"), preparedText: "§4§ c" },
+		),
+	).toBeUndefined();
+});
+
 test("an unrecognized fourth Responses phase is still unreadable", () => {
 	expect(
 		piPreparedStructureMismatch(
