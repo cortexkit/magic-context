@@ -2014,7 +2014,7 @@ impl Rewrite<'_> {
         // row's old id without colliding with the source primary key.
         let translated = self.destination.filter(|_| self.numbering.translates_ids());
         if let Some(target) = translated {
-            let rows = crate::move_batches::all_message_rows(self.conn, self.session)?;
+            let rows = crate::move_batches::all_message_rows_for_rewrite(self.conn, self.session)?;
             let mapped = self.search_map()?;
             let leftovers = rows
                 .iter()
@@ -2057,7 +2057,7 @@ impl Rewrite<'_> {
                 )?,
             };
         }
-        self.plan.phase("renumber/message_history_fts");
+        self.plan.phase(crate::move_batches::FTS_PHASE);
         let rows = crate::move_batches::message_rows_with_positions(self.conn, self.session)?;
         let ordinal_update = crate::move_batches::ordinal_update(self.conn)?;
         // A message can hold two search rows: an old indexer filed a row
@@ -2079,6 +2079,7 @@ impl Rewrite<'_> {
             id: rowid,
             mid,
             ordinal,
+            ..
         } in rows
         {
             if !done.insert(rowid) {
@@ -2086,17 +2087,31 @@ impl Rewrite<'_> {
             }
             let entry = self.numbering.entry_of(&mid).flatten();
             match entry.filter(|entry| newest.get(entry) == Some(&rowid)) {
+                Some(entry) if ordinal_update == crate::move_batches::FTS_PUBLIC_ORDINAL_UPDATE => {
+                    self.plan.execute_search(
+                        ordinal_update,
+                        params![entry as i64, rowid, self.session, mid, ordinal],
+                        crate::move_batches::fts_body_bytes(self.conn, rowid)?,
+                    )?
+                }
                 Some(entry) => self.plan.execute(
                     // The validated UNINDEXED content-column path avoids
                     // reindexing unchanged tokens on every small commit.
                     // No token count or ranking depends on this metadata;
                     // a different FTS layout uses its public UPDATE instead.
                     ordinal_update,
-                     params![entry as i64, rowid, self.session, mid, ordinal],
+                    params![entry as i64, rowid, self.session, mid, ordinal],
                 )?,
+                None if ordinal_update == crate::move_batches::FTS_PUBLIC_ORDINAL_UPDATE => {
+                    self.plan.execute_search(
+                        crate::move_batches::FTS_DELETE,
+                        params![rowid, self.session, mid, ordinal],
+                        0,
+                    )?
+                }
                 None => self.plan.execute(
-                     "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2 AND message_id=?3 AND message_ordinal=?4",
-                     params![rowid, self.session, mid, ordinal],
+                    crate::move_batches::FTS_DELETE,
+                    params![rowid, self.session, mid, ordinal],
                 )?,
             };
         }

@@ -101,6 +101,7 @@ fn move_can_carry_two_grown_rows_after_a_pre_activation_rewind() {
             );
         }));
     });
+    let recorder = crate::search_write_timing::record();
     let moved = fixture.run(&req).unwrap();
     assert!(!moved.source_advanced);
     let conn = fixture.context();
@@ -108,6 +109,19 @@ fn move_can_carry_two_grown_rows_after_a_pre_activation_rewind() {
         .query_map([&req.session.session], |row| row.get::<_, String>(0)).unwrap()
         .collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(actual, [penultimate.trim_end(), newest.trim_end()]);
+    let replay = recorder
+        .take()
+        .into_iter()
+        .filter(|sample| sample.phase == crate::move_batches::FTS_PHASE)
+        .map(|sample| (sample.rows, sample.text_bytes))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replay,
+        [(
+            6,
+            actual[0].len() + actual[1].len() + 4 * "original searchable words".len()
+        )]
+    );
     eprintln!(
         "carried indexed bodies after the rewind: {} + {} bytes",
         actual[0].len(),

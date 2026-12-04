@@ -55,7 +55,7 @@ impl Rewrite<'_> {
         }
         let mut survivors = BTreeMap::new();
         let mut joined = BTreeMap::new();
-        self.plan.phase("renumber/message_history_fts");
+        self.plan.phase(move_batches::FTS_PHASE);
         for (entry, mut pieces) in groups {
             // Preserve a retained message's rowid and timestamp in preference
             // to a merged source's, but join text in source transcript order.
@@ -81,26 +81,47 @@ impl Rewrite<'_> {
                     |row| row.get(0),
                 )?;
                 joined.insert(entry, (crate::search::messages::content_hash(&text), role));
-                self.plan.execute(
-                    "UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=?4
-                     WHERE rowid=?5 AND session_id=?6 AND message_id=?7 AND message_ordinal=?8",
-                    params![session, entry as i64, mid, text, survivor.id, self.session, survivor.mid, survivor.ordinal],
+                self.plan.execute_search(
+                    move_batches::FTS_REKEY_CONTENT,
+                    params![
+                        session,
+                        entry as i64,
+                        mid,
+                        text,
+                        survivor.id,
+                        self.session,
+                        survivor.mid,
+                        survivor.ordinal
+                    ],
+                    text.len(),
                 )?;
             } else {
-                self.plan.execute(
-                    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3
-                     WHERE rowid=?4 AND session_id=?5 AND message_id=?6 AND message_ordinal=?7",
-                    params![session, entry as i64, mid, survivor.id, self.session, survivor.mid, survivor.ordinal],
+                self.plan.execute_search(
+                    move_batches::FTS_REKEY,
+                    params![
+                        session,
+                        entry as i64,
+                        mid,
+                        survivor.id,
+                        self.session,
+                        survivor.mid,
+                        survivor.ordinal
+                    ],
+                    survivor.body_bytes,
                 )?;
             }
             survivors.insert(entry, survivor.id);
         }
         let kept: HashSet<_> = survivors.values().copied().collect();
-        for SearchRow { id, mid, ordinal } in rows {
+        for SearchRow {
+            id, mid, ordinal, ..
+        } in rows
+        {
             if !kept.contains(&id) {
-                self.plan.execute(
-                    "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2 AND message_id=?3 AND message_ordinal=?4",
+                self.plan.execute_search(
+                    move_batches::FTS_DELETE,
                     params![id, self.session, mid, ordinal],
+                    0,
                 )?;
             }
         }
@@ -163,7 +184,10 @@ impl Rewrite<'_> {
         }
         let ids: HashSet<_> = kept.values().map(|&(_, _, row)| row.id).collect();
         self.plan.phase("renumber/message_history_source/delete");
-        for SearchRow { id, mid, ordinal } in &sources {
+        for SearchRow {
+            id, mid, ordinal, ..
+        } in &sources
+        {
             if !ids.contains(id) {
                 self.plan.execute(
                     "DELETE FROM message_history_source WHERE rowid=?1 AND session_id=?2 AND harness=?3 AND message_id=?4 AND message_ordinal=?5",

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 #[path = "guarded_tests.rs"]
 mod guarded_tests;
+
 #[path = "indirect_guard_tests.rs"]
 mod indirect_guard_tests;
 #[path = "resume_race_tests.rs"]
@@ -15,6 +16,8 @@ mod row_identity_tests;
 mod search_progress_tests;
 #[path = "stretch_rekey_tests.rs"]
 mod stretch_rekey_tests;
+#[path = "text_budget_tests.rs"]
+mod text_budget_tests;
 
 #[path = "thalamus_fixture_tests.rs"]
 mod thalamus_fixture;

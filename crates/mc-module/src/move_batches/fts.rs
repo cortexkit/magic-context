@@ -1,6 +1,16 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 
-pub(super) const PUBLIC_UPDATE: &str =
+pub(crate) const PHASE: &str = "renumber/message_history_fts";
+pub(crate) const REKEY: &str =
+    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3
+                     WHERE rowid=?4 AND session_id=?5 AND message_id=?6 AND message_ordinal=?7";
+pub(crate) const REKEY_CONTENT: &str =
+    "UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=?4
+                     WHERE rowid=?5 AND session_id=?6 AND message_id=?7 AND message_ordinal=?8";
+pub(crate) const DELETE: &str = "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2 AND message_id=?3 AND message_ordinal=?4";
+
+pub(crate) const PUBLIC_UPDATE: &str =
     "UPDATE message_history_fts SET message_ordinal=?1 WHERE rowid=?2 AND session_id=?3 AND message_id=?4 AND message_ordinal=?5";
 const CONTENT_UPDATE: &str = "UPDATE message_history_fts_content SET c1=?1 WHERE id=?2 AND EXISTS (
     SELECT 1 FROM message_history_fts WHERE rowid=?2 AND session_id=?3 AND message_id=?4 AND message_ordinal=?5)";
@@ -8,6 +18,10 @@ const CONTENT_UPDATE: &str = "UPDATE message_history_fts_content SET c1=?1 WHERE
 const LEGACY_PUBLIC_UPDATE: &str =
     "UPDATE message_history_fts SET message_ordinal = ?1 WHERE rowid = ?2";
 const LEGACY_CONTENT_UPDATE: &str = "UPDATE message_history_fts_content SET c1 = ?1 WHERE id = ?2";
+const BODY_BYTES_BY_ROWID: &str =
+    "SELECT COALESCE(length(CAST(content AS BLOB)),0) FROM message_history_fts WHERE rowid=?1";
+const MATCHED_BODY_BYTES: &str = "SELECT COALESCE(length(CAST(content AS BLOB)),0)
+    FROM message_history_fts WHERE rowid=?1 AND session_id=?2 AND message_id=?3 AND message_ordinal=?4";
 
 pub(super) fn is_ordinal_update(sql: &str) -> bool {
     matches!(
@@ -21,6 +35,59 @@ pub(super) fn replay_ordinal_update(sql: &str, validated: &'static str) -> &'sta
         (LEGACY_PUBLIC_UPDATE | LEGACY_CONTENT_UPDATE, CONTENT_UPDATE) => LEGACY_CONTENT_UPDATE,
         (LEGACY_PUBLIC_UPDATE | LEGACY_CONTENT_UPDATE, _) => LEGACY_PUBLIC_UPDATE,
         _ => validated,
+    }
+}
+
+pub(crate) fn body_bytes(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+    Ok(conn
+        .prepare_cached(BODY_BYTES_BY_ROWID)?
+        .query_row([rowid], |row| crate::store::read_unsigned(row, 0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// A guarded move reads these sizes after activation, outside the write
+/// lock. The old indexer can no longer replace the rows named in the plan.
+pub(super) fn replay_body_bytes(
+    conn: &Connection,
+    original_sql: &str,
+    args: &[Value],
+    ordinal_update: &'static str,
+) -> Result<usize, String> {
+    let sql = if is_ordinal_update(original_sql) {
+        replay_ordinal_update(original_sql, ordinal_update)
+    } else {
+        original_sql
+    };
+    let invalid = || "move_progress_invalid: expected a keyed FTS statement".to_owned();
+    let identity = match sql {
+        REKEY => args.get(3..7),
+        REKEY_CONTENT => args.get(4..8),
+        PUBLIC_UPDATE => args.get(1..5),
+        LEGACY_PUBLIC_UPDATE => {
+            let id = args.get(1).and_then(Value::as_i64).ok_or_else(invalid)?;
+            return body_bytes(conn, id).map_err(|error| error.to_string());
+        }
+        CONTENT_UPDATE | LEGACY_CONTENT_UPDATE | DELETE => return Ok(0),
+        _ => return Err(invalid()),
+    }
+    .ok_or_else(invalid)?;
+    let id = identity[0].as_i64().ok_or_else(invalid)?;
+    let session = identity[1].as_str().ok_or_else(invalid)?;
+    let mid = identity[2].as_str().ok_or_else(invalid)?;
+    let ordinal = identity[3].as_i64().ok_or_else(invalid)?;
+    let len = conn
+        .prepare_cached(MATCHED_BODY_BYTES)
+        .and_then(|mut stmt| {
+            stmt.query_row(params![id, session, mid, ordinal], |row| {
+                crate::store::read_unsigned::<usize>(row, 0)
+            })
+            .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    match (sql, len) {
+        (REKEY_CONTENT, Some(_)) => args[3].as_str().map(str::len).ok_or_else(invalid),
+        (_, len) => Ok(len.unwrap_or(0)),
     }
 }
 
@@ -156,6 +223,24 @@ fn tokens(sql: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_replay_body_size_reads_use_the_fts_rowid_constraint() {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        for (sql, bound) in [(BODY_BYTES_BY_ROWID, 1), (MATCHED_BODY_BYTES, 4)] {
+            let plan: String = conn
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN {sql}"),
+                    rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, bound)),
+                    |row| row.get(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("VIRTUAL TABLE INDEX") && plan.contains(":="),
+                "{plan}"
+            );
+        }
+    }
 
     #[test]
     fn only_internal_unindexed_ordinal_layout_is_accepted() {

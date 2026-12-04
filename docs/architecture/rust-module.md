@@ -112,6 +112,8 @@ Both chats stay held from before `move-in` until the last step of this table: th
 
 Finish an unfinished move with the build that started it before upgrading. The search indexer checks the local move fence before each write transaction. Once the provisional fences commit, indexing stops under both names until the destination is ready. Index writes that committed during planning can still leave rows for the final cleanup. Running the mover alongside a module from an older build, or with another program writing directly to the store, is not supported.
 
+Writes that add or rewrite message search text are sized to keep write-lock holds under 100 ms, but a rare SQLite index merge can exceed it (one step took 115 ms on a copy of a real store).
+
 A harness change may keep the session id only when every message keeps its id and position, with nothing added, omitted, reordered, or merged. Otherwise use a new session id; `refuse-kept-session.json` shows a request that answers `session_id_kept` before changing the chat. When all ids and positions are unchanged, the full-text search rows, rowid map, and oversized-message markers are shared by both harness names and are left intact; only the harness-owned metadata needs to move.
 
 For a kept session id, the mover checks every message id the store's search metadata holds and each summary's first and last message ids against the list. An id stored only in a search row and its map is not checked, and the mover does not rewrite those shared rows.
