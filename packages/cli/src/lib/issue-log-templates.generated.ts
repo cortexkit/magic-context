@@ -1669,6 +1669,7 @@ const TEMPLATE_DATA = [
 "[magic-context] timer-triggered message-history maintenance failed:",
 "ck-mc: bus: could not confirm retirement of the previous connection",
 "ck-mc: embedding circuit open for 5 minutes after endpoint failures",
+"ck-mc: session: summaries wait for a person after a child run ended",
 "context event fired with no session id (falling through unmodified)",
 "event message.removed: no message removal info extracted from event",
 "event message.updated thinking binding recovery persistence failed:",
