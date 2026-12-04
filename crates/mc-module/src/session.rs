@@ -62,6 +62,7 @@ pub struct Session {
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
     wrapup_retry: Option<wrapup_retry::Retry>,
+    wrapup_timer_ready: bool,
     wrapup_charged_retry: bool,
     summarizer_status: Option<crate::app_read::summarizer::Saved>,
     wrapup_attempt: bool,

@@ -20,7 +20,6 @@
           "state": "paused",
           "unsummarized_messages": 30,
           "unsummarized_tokens": 3200,
-          "until_ms": 1800000060000,
           "wrapup": {
             "done_messages": 0,
             "runs_done": 0,
@@ -32,7 +31,7 @@
       "schema": 1,
       "section": "summarizer",
       "state": "ready",
-      "version": "mca1:dceb20df864abb874ffa97f1337b3e3eb4c9ab2bdd8569a8c6332ce22183b1b7"
+      "version": "mca1:b642fbfafe03b5aab5dfce6df42ebd2424dcaf5199bded7ffef98aeaca862b58"
     }
   }
 }

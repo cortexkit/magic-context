@@ -158,6 +158,8 @@ struct Inner<C> {
     /// worker does not spin.
     #[cfg(test)]
     worker_passes: AtomicUsize,
+    #[cfg(test)]
+    worker_stretches_quiet: std::sync::atomic::AtomicBool,
 }
 
 enum Job {
@@ -215,7 +217,7 @@ enum Job {
         flush: Option<oneshot::Sender<()>>,
     },
     WrapupRetry(crate::session::wrapup_retry::Deadline),
-    WrapupStop(crate::stop_session::WrapupStop, oneshot::Sender<()>),
+    WrapupStop(crate::stop_session::WrapupStop, Option<oneshot::Sender<()>>),
     /// Boxed: a summary result is much larger than any other job. The guard
     /// keeps the run counted for the session until the worker has handled
     /// the result.
@@ -312,19 +314,25 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .stop_sessions
             .stop_with(session.clone(), request_id, |mark| {
                 let mut workers = self.inner.workers.lock().expect("worker map");
+                let moving = match self.inner.journal.gate().check(&session) {
+                    Ok(()) => false,
+                    Err(gated) if gated.code == crate::agent_data::gate::SESSION_MOVING => true,
+                    Err(_) => return None,
+                };
                 let slot = match workers.entry(session.clone()) {
                     std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        self.inner.journal.gate().check(&session).ok()?;
-                        self.inner.store.as_ref()?.load(&session)?.wrapup_target?;
+                        if !moving {
+                            self.inner.store.as_ref()?.load(&session)?.wrapup_target?;
+                        }
                         slot.insert(self.spawn_worker(session.clone()))
                     }
                 };
                 let (reply, answer) = oneshot::channel();
                 self.running(slot, &session)
-                    .send(Job::WrapupStop(mark, reply))
+                    .send(Job::WrapupStop(mark, Some(reply)))
                     .ok()?;
-                Some(answer)
+                (!moving).then_some(answer)
             })
             .await
     }
@@ -479,6 +487,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 entorhinal_watch: Arc::default(),
                 #[cfg(test)]
                 worker_passes: AtomicUsize::new(0),
+                #[cfg(test)]
+                worker_stretches_quiet: std::sync::atomic::AtomicBool::new(false),
             }),
             stretch_lifetime: Some(Arc::new(stretch_lifetime)),
         };
@@ -1216,6 +1226,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     pub(crate) async fn retry_test_barrier(&self, session: &SessionRef) -> bool {
         self.barrier(session).unwrap().await.unwrap();
         self.inner.runs.running(session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stretches_quiet_for_test(&self) -> bool {
+        self.inner.worker_stretches_quiet.load(Ordering::Relaxed)
     }
 
     /// One upkeep round: workspace embedding, then each project with a Setup
@@ -2020,6 +2035,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // write's own run limit bounds that. Wait for its end
                         // or for a job, never for a time already past.
                         let finishing_write = quiet_at <= now && stretches.in_flight();
+                        let time_to_rest = if retry.is_some() {
+                            !stretches.is_quiet()
+                        } else {
+                            !finishing_write
+                        };
                         // Biased, so a job that is waiting always runs before
                         // the session is freed.
                         tokio::select! {
@@ -2030,11 +2050,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             },
                             event = stretches.next() => Job::Stretch(event),
                             deadline = wrapup_timer.next() => Job::WrapupRetry(deadline),
-                            () = tokio::time::sleep_until(quiet_at), if !finishing_write && retry.is_none() => {
+                            () = tokio::time::sleep_until(quiet_at), if time_to_rest => {
                                 // No further text write starts once the
                                 // quiet time has passed.
                                 stretches.go_quiet();
-                                if stretches.in_flight() {
+                                #[cfg(test)]
+                                inner.worker_stretches_quiet.store(true, Ordering::Relaxed);
+                                if retry.is_some() || stretches.in_flight() {
                                     continue;
                                 }
                                 if retry_save && held.is_empty() && unread.is_empty() {
@@ -2095,13 +2117,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     job => job,
                 };
-                if !matches!(job, Job::Stretch(_)) {
+                if !matches!(job, Job::Stretch(_) | Job::WrapupRetry(..)) {
                     quiet_from = None;
                     stretches.wake();
+                    #[cfg(test)]
+                    inner.worker_stretches_quiet.store(false, Ordering::Relaxed);
                 }
                 if !matches!(
                     job,
-                    Job::RunEnded | Job::StretchOrdinaryEnded | Job::Stretch(_)
+                    Job::RunEnded
+                        | Job::StretchOrdinaryEnded
+                        | Job::Stretch(_)
+                        | Job::WrapupRetry(..)
                 ) {
                     idle_since = None;
                 }
@@ -2289,7 +2316,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::StretchOrdinaryEnded
                 );
                 let refresh_search = matches!(&job, Job::Setup(..) | Job::Notice(..));
-                let setup = matches!(&job, Job::Setup(..));
                 let app_checkpoint = matches!(&job, Job::Setup(..))
                     || (session.is_none() && matches!(&job, Job::Tool { .. }));
                 // A quiet session's workspace answer changes nothing the apps
@@ -2393,10 +2419,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if let Some(session) = &mut session {
                                 if let Some(request) = session.pending_wrapup_summary(settings) {
                                     start_summary(&inner, own.clone(), request, &held_key);
-                                } else {
-                                    session.restore_wrapup_retry_schedule(
-                                        crate::summary::account_wait::now_ms(),
-                                    );
                                 }
                             }
                         }
@@ -2454,11 +2476,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             if let Some(work) = inner.stop_sessions.register_wrapup_retry(&held_key)
                             {
                                 wrapup_timer.delivered();
-                                if let Some(request) = session.fire_wrapup_retry(
-                                    settings,
-                                    deadline,
-                                    crate::summary::account_wait::now_ms(),
-                                ) {
+                                let now = crate::summary::account_wait::now_ms();
+                                if session.fire_wrapup_publication_retry(deadline, now) {
+                                    if let Some(job) = session
+                                        .retry_summary_publication(inner.client.as_ref(), now)
+                                        .await
+                                        .and_then(|continuation| {
+                                            session.turn_two_job(settings, continuation)
+                                        })
+                                    {
+                                        start_turn_two(&inner, own.clone(), job, &held_key);
+                                    }
+                                } else if let Some(request) =
+                                    session.fire_wrapup_retry(settings, deadline, now)
+                                {
                                     wrapup_launch = Some((request, work));
                                 }
                             }
@@ -2769,10 +2800,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 if let Some(session) = session.as_mut().filter(|_| publish_app) {
                     session.settle_wrapup_status();
-                    if setup {
-                        session
-                            .restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());
-                    }
+                    session.restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());
                     session.publish_app(&inner.app_read, app_checkpoint);
                     if refresh_search && session.search_enabled() {
                         if let Some(search) = &inner.search {
@@ -2817,7 +2845,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 if let Some((mark, reply)) = wrapup_stop_reply {
                     drop(mark);
-                    let _ = reply.send(());
+                    if let Some(reply) = reply {
+                        let _ = reply.send(());
+                    }
                 }
                 if let Some((request, work)) = wrapup_launch {
                     // Save the consumed step before handing the attempt to the
@@ -2997,11 +3027,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
 /// the move's refusal, and `pre_user` nothing. `Some` hands back a job that
 /// runs as usual: a barrier, a checkpoint of the app projection, or a wake.
 fn hold(
-    job: Job,
+    mut job: Job,
     gated: &crate::agent_data::Gated,
     held: &mut VecDeque<Job>,
     key: &SessionRef,
 ) -> Option<Job> {
+    if let Job::WrapupStop(_, reply) = &mut job {
+        if gated.code == crate::agent_data::gate::SESSION_MOVED {
+            return None;
+        }
+        // The move owns the session state. Keep the stop mark with the job,
+        // but do not make the stop reply wait for the move to settle.
+        if let Some(reply) = reply.take() {
+            let _ = reply.send(());
+        }
+    }
     match job {
         Job::Setup(..)
         | Job::Notice(_)

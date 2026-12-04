@@ -116,6 +116,7 @@ pub(crate) struct Projection {
     pub(crate) running: bool,
     pub(crate) wait: Option<(Party, i64)>,
     pub(crate) retry: Option<Retry>,
+    pub(crate) timer_live: bool,
 }
 
 impl Projection {
@@ -135,13 +136,24 @@ impl Projection {
     }
 
     fn deadline(&self, now: i64) -> Option<i64> {
-        self.wait(now)
+        let wait = self.wait(now);
+        wait
             // A retry floor does not tell us that a person has signed in.
             .filter(|(party, _)| *party != Party::Person)
             .map(|(_, until)| until)
             .into_iter()
+            .chain(
+                (wait.is_none() && !self.running)
+                    .then(|| self.retry_time(now))
+                    .flatten(),
+            )
             .chain(self.wrapup(now).and_then(Wrapup::expires_ms))
             .min()
+    }
+
+    fn retry_time(&self, now: i64) -> Option<i64> {
+        self.timer_live.then_some(())?;
+        self.retry.as_ref()?.next_attempt(now)
     }
 
     fn watch_row(&self, now: i64) -> Value {
@@ -153,13 +165,14 @@ impl Projection {
                 Party::Person => json!({"state":"waiting","on":"person"}),
                 Party::Capacity => json!({"state":"waiting","on":"capacity","until_ms":until}),
             }
-        } else if self.saved.paused
-            || self.saved.legacy_pause.is_some()
-            || self.retry.as_ref().is_some_and(Retry::paused)
-        {
+        } else if crate::session::wrapup_retry::paused(
+            self.saved.paused || self.saved.legacy_pause.is_some(),
+            self.retry.as_ref(),
+            now,
+        ) {
             let mut row = json!({"state":"paused"});
-            if let Some(next) = self.retry.as_ref().and_then(Retry::next) {
-                row["until_ms"] = json!(next.at_ms);
+            if let Some(at_ms) = self.retry_time(now) {
+                row["until_ms"] = json!(at_ms);
             }
             row
         } else {
@@ -278,6 +291,7 @@ impl Tracker {
         if let Some(kept) = self.entries.get(key) {
             let mut projection = kept.projection.clone();
             projection.running = false;
+            projection.timer_live = false;
             projection.hide_counts = false;
             if projection
                 .wait
@@ -347,7 +361,11 @@ fn load(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Projection> {
         })?;
         Ok(Projection {
             saved: state.saved.unwrap_or_default(),
-            wait: state.retry.as_ref().and_then(Retry::waiting),
+            wait: state
+                .retry
+                .as_ref()
+                .and_then(Retry::waiting)
+                .filter(|(party, _)| *party == Party::Person),
             retry: state.retry,
             ..Default::default()
         })

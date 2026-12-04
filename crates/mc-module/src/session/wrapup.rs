@@ -1,6 +1,7 @@
 use super::user_commands::{number, outcome_unknown, wall_now, MAX_ANSWERS};
 use super::*;
 use crate::app_read::summarizer::{Ending, Projection, Wrapup};
+use crate::summary::account_wait::Party;
 use cortexkit_role_user_commands::{
     ErrorBody, Fact, FactValue, ModuleRunRequest, Preview, RunReply,
 };
@@ -79,18 +80,21 @@ impl Session {
         } else {
             None
         };
-        let now = wall_now();
-        let waiting = self
-            .account_wait
-            .as_ref()
-            .is_some_and(|wait| wait.holds(now));
-        let backoff = self.drain.in_failure_backoff(self.clock());
+        let now = crate::summary::account_wait::now_ms();
+        let wait = self.summarizer_wait();
+        let waiting = wait.is_some_and(|(party, until)| party == Party::Person || now < until);
+        let backoff = wrapup_retry::paused(
+            self.drain.in_failure_backoff(self.clock()),
+            self.wrapup_retry.as_ref(),
+            now,
+        );
+        let running = self.summarizing || self.has_pending_publication();
         // Confirm the person's keep policy, not a moving transcript snapshot.
         // The run resolves its boundary and reports current counts when accepted.
         let stamp = serde_json::json!({
             "keep": keep, "from": from,
             "summaries": self.summaries.revision(), "reason": reason,
-            "running": self.summarizing, "target": self.wrapup_target,
+            "running": running, "target": self.wrapup_target,
             "wait": waiting, "backoff": backoff,
         });
         let version = format!(
@@ -101,7 +105,7 @@ impl Session {
         preview.reason = reason.map(str::to_owned);
         if reason.is_none() {
             preview.effect = Some("Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.".into());
-            let state = if self.summarizing {
+            let state = if running {
                 "building"
             } else if waiting || backoff {
                 "paused"
@@ -132,14 +136,14 @@ impl Session {
                 ),
                 Fact::new("Summarizer", FactValue::state(state)),
             ]);
-            if let Some(wait) = &self.account_wait {
+            if let Some((Party::Account, until)) = wait {
                 preview
                     .facts
                     .as_mut()
                     .expect("available facts")
                     .push(number(
                         "Waits for",
-                        wait.refusal.until_ms.saturating_sub(now).max(0) as u64,
+                        until.saturating_sub(now).max(0) as u64,
                         "duration",
                         None,
                         false,
@@ -184,8 +188,8 @@ impl Session {
             until,
             last_mid: last.mid.clone(),
         });
-        self.wrapup_retry = None;
         let started_ms = crate::summary::account_wait::now_ms();
+        self.wrapup_retry = Some(wrapup_retry::Retry::new(started_ms));
         let from = self.summarized_through().map_or(1, |n| n + 1);
         let entries = self.index.entries();
         let first = entries.partition_point(|entry| entry.ordinal < from);
@@ -218,6 +222,8 @@ impl Session {
             self.install_command_snapshot(before);
             return Err(outcome_unknown());
         }
+        self.wrapup_timer_ready = true;
+        self.wrapup_charged_retry = false;
         Ok(reply)
     }
 
@@ -346,7 +352,7 @@ impl Session {
         }
         if published {
             if let Some(retry) = &mut self.wrapup_retry {
-                retry.published();
+                retry.published(now);
             }
         }
         let from = self.summarized_through().map_or(1, |n| n + 1);
@@ -434,20 +440,23 @@ impl Session {
             // but its counts no longer describe the live transcript.
             hide_counts: !self.index_ready,
             running: self.summarizing || self.has_pending_publication(),
-            wait: self
-                .account_wait
-                .as_ref()
-                .filter(|wait| {
-                    !wait.retried
-                        || wait.refusal.party() != crate::summary::account_wait::Party::Person
-                })
-                .map(|wait| (wait.refusal.party(), wait.refusal.until_ms))
-                .or_else(|| {
-                    self.wrapup_retry
-                        .as_ref()
-                        .and_then(wrapup_retry::Retry::waiting)
-                }),
+            wait: self.summarizer_wait(),
             retry: self.wrapup_retry.clone(),
+            timer_live: self.wrapup_timer_ready,
         }
+    }
+
+    pub(super) fn summarizer_wait(&self) -> Option<(Party, i64)> {
+        self.account_wait
+            .as_ref()
+            .and_then(|wait| {
+                let party = wait.refusal.party();
+                (!wait.retried || party != Party::Person).then_some((party, wait.refusal.until_ms))
+            })
+            .or_else(|| {
+                self.wrapup_retry
+                    .as_ref()
+                    .and_then(wrapup_retry::Retry::waiting)
+            })
     }
 }

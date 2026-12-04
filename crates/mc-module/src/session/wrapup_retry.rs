@@ -2,6 +2,7 @@ use super::*;
 use crate::summary::account_wait::Party;
 
 const DELAYS_MINUTES: [i64; 6] = [1, 5, 15, 30, 60, 60];
+const BUDGET_MS: i64 = 24 * 60 * 60_000;
 
 /// Saved with the current target. The target's JSON stays unchanged because
 /// command previews hash it and older builds use it to find the last message
@@ -11,12 +12,22 @@ pub struct Retry {
     tries: u8,
     next: Option<Deadline>,
     stopped: bool,
+    #[serde(default)]
+    expires_ms: Option<i64>,
+    #[serde(default)]
+    waits: u8,
+    #[serde(default)]
+    publication_checks: u8,
+    #[serde(default)]
+    wait: Option<(Party, i64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Deadline {
     pub(crate) at_ms: i64,
     cause: Cause,
+    #[serde(default)]
+    delay_ends_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27,6 +38,7 @@ pub(super) enum Cause {
     Restored,
     Waiting(Party),
     NumbersFloor,
+    Publication,
 }
 
 impl Cause {
@@ -39,14 +51,23 @@ impl Cause {
             Self::Waiting(Party::Person) => "person",
             Self::Waiting(Party::Capacity) => "capacity",
             Self::NumbersFloor => "numbers_floor",
+            Self::Publication => "publication",
         }
     }
 }
 
 impl Retry {
+    pub(super) fn new(now: i64) -> Self {
+        Self {
+            expires_ms: Some(now.saturating_add(BUDGET_MS)),
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn arm_fixture(&mut self, now: i64) {
-        self.backoff(now, Cause::Failure);
+        self.expires_ms = Some(now.saturating_add(BUDGET_MS));
+        self.arm_model(now, Cause::Failure);
     }
     pub(crate) fn stop(&mut self) {
         self.next = None;
@@ -62,50 +83,101 @@ impl Retry {
     }
 
     pub(crate) fn waiting(&self) -> Option<(Party, i64)> {
+        if self.expires_ms.is_some() {
+            return self.wait;
+        }
         match self.next? {
             Deadline {
                 at_ms,
                 cause: Cause::Waiting(party),
+                ..
             } => Some((party, at_ms)),
             _ => None,
         }
     }
 
-    pub(crate) fn paused(&self) -> bool {
-        self.stopped || self.tries > 0 || self.next.is_some()
+    fn paused(&self, now: i64) -> bool {
+        self.stopped
+            || self.tries > 0
+            || self.next.is_some()
+            || self.expires_ms.is_none_or(|expires| now >= expires)
+    }
+
+    pub(crate) fn next_attempt(&self, now: i64) -> Option<i64> {
+        self.next
+            .filter(|next| {
+                now < next.at_ms && self.expires_ms.is_none_or(|expires| next.at_ms < expires)
+            })
+            .map(|next| next.at_ms)
     }
 
     pub(super) fn started(&mut self, ordinary: bool) {
         self.next = None;
+        self.wait = None;
         if ordinary {
             self.stopped = false;
         }
     }
 
-    pub(super) fn published(&mut self) {
+    pub(super) fn published(&mut self, now: i64) {
         self.tries = 0;
+        self.waits = 0;
+        self.publication_checks = 0;
+        self.wait = None;
         self.next = None;
+        if let Some(expires) = &mut self.expires_ms {
+            *expires = (*expires).max(now.saturating_add(BUDGET_MS));
+        }
     }
 
-    fn backoff(&mut self, now: i64, cause: Cause) {
-        self.next = DELAYS_MINUTES
-            .get(usize::from(self.tries))
-            .map(|minutes| Deadline {
-                at_ms: now.saturating_add(minutes * 60_000),
-                cause,
-            });
-        if self.next.is_none() {
+    fn spent(&self) -> bool {
+        usize::from(self.tries) >= DELAYS_MINUTES.len()
+    }
+
+    fn open(&self, now: i64) -> bool {
+        !self.stopped && self.expires_ms.is_some_and(|expires| now < expires)
+    }
+
+    fn arm(&mut self, now: i64, delay_index: u8, cause: Cause, floor: Option<i64>) {
+        let Some(expires) = self.expires_ms.filter(|_| self.open(now)) else {
+            return;
+        };
+        let delay = DELAYS_MINUTES[usize::from(delay_index).min(DELAYS_MINUTES.len() - 1)];
+        let delay_ends_ms = now.saturating_add(delay * 60_000);
+        let at_ms = delay_ends_ms.max(floor.unwrap_or(now)).min(expires);
+        self.next = Some(Deadline {
+            at_ms,
+            cause,
+            delay_ends_ms: Some(delay_ends_ms),
+        });
+    }
+
+    fn arm_model(&mut self, now: i64, cause: Cause) {
+        if self.spent() {
             tracing::info!(
                 try_number = self.tries,
                 cause = cause.name(),
                 "ck-mc: wrap-up retry tries spent"
             );
+            return;
         }
+        let delay = if matches!(cause, Cause::Waiting(_)) {
+            self.waits
+        } else {
+            self.tries
+        };
+        self.arm(now, delay, cause, self.wait.map(|(_, until)| until));
     }
+}
+
+/// A failed run or a quiet wrap-up retry may hold the next attempt.
+pub(crate) fn paused(failure_hold: bool, retry: Option<&Retry>, now: i64) -> bool {
+    failure_hold || retry.is_some_and(|retry| retry.paused(now))
 }
 
 impl Session {
     pub(crate) fn wrapup_retry_deadline(&self) -> Option<Deadline> {
+        self.wrapup_timer_ready.then_some(())?;
         self.wrapup_retry.as_ref()?.next()
     }
 
@@ -116,19 +188,23 @@ impl Session {
     }
 
     pub(crate) fn restore_wrapup_retry_schedule(&mut self, now: i64) {
-        if self.wrapup_target.is_none() || self.summarizing || self.has_pending_publication() {
+        if self.wrapup_target.is_none() || !self.wrapup_timer_ready || self.summarizing {
             return;
         }
-        let retry = self.wrapup_retry.get_or_insert_default();
-        if !retry.stopped && retry.next.is_none() && usize::from(retry.tries) < DELAYS_MINUTES.len()
-        {
-            if let Some(wait) = self.account_wait.as_ref().filter(|wait| wait.holds(now)) {
-                retry.next = Some(Deadline {
-                    at_ms: wait.refusal.until_ms,
-                    cause: Cause::Waiting(wait.refusal.party()),
-                });
-            } else {
-                retry.backoff(now, Cause::Restored);
+        let publication = self.has_pending_publication();
+        let wait = self.summarizer_wait();
+        let Some(retry) = &mut self.wrapup_retry else {
+            return;
+        };
+        if !retry.open(now) {
+            retry.next = None;
+        } else if retry.next.is_none() {
+            if publication {
+                retry.arm(now, retry.publication_checks, Cause::Publication, None);
+            } else if !retry.spent() {
+                retry.wait = wait;
+                let cause = wait.map_or(Cause::Restored, |(party, _)| Cause::Waiting(party));
+                retry.arm_model(now, cause);
             }
         }
     }
@@ -141,41 +217,70 @@ impl Session {
         if self.wrapup_target.is_none() {
             return;
         }
-        let retry = self.wrapup_retry.get_or_insert_default();
+        let wait = self.summarizer_wait();
+        let Some(retry) = &mut self.wrapup_retry else {
+            return;
+        };
+        let charged = std::mem::take(&mut self.wrapup_charged_retry);
         if retry.stopped {
             return;
         }
-        if matches!(cause, Cause::Waiting(_)) && self.wrapup_charged_retry {
-            retry.tries = retry.tries.saturating_sub(1);
+        retry.publication_checks = 0;
+        if matches!(cause, Cause::Waiting(_)) {
+            // Only the result of this firing can prove that no model ran.
+            // An account hold that postponed it is not evidence of that.
+            if charged {
+                retry.tries -= 1;
+                retry.waits = retry.waits.saturating_add(1);
+            }
+        } else {
+            retry.waits = 0;
         }
-        let open = usize::from(retry.tries) < DELAYS_MINUTES.len();
-        if let Some(wait) = self
-            .account_wait
-            .as_ref()
-            .filter(|wait| open && wait.holds(now))
-        {
-            retry.next = Some(Deadline {
-                at_ms: wait.refusal.until_ms,
-                cause: Cause::Waiting(wait.refusal.party()),
-            });
-        } else if open || self.wrapup_charged_retry {
-            retry.backoff(now, cause);
+        retry.wait = wait;
+        if !retry.spent() || charged {
+            retry.arm_model(now, cause);
         }
-        self.wrapup_charged_retry = false;
     }
 
     pub(super) fn move_wrapup_deadline_to_wait(&mut self) {
         if self.summarizing || self.has_pending_publication() {
             return;
         }
-        if let (Some(retry), Some(wait)) = (&mut self.wrapup_retry, &self.account_wait) {
-            if retry.next.is_some() {
-                retry.next = Some(Deadline {
-                    at_ms: wait.refusal.until_ms,
-                    cause: Cause::Waiting(wait.refusal.party()),
-                });
+        let wait = self.summarizer_wait();
+        if let Some(retry) = &mut self.wrapup_retry {
+            retry.wait = wait;
+            if let (Some(next), Some((_, until)), Some(expires)) =
+                (&mut retry.next, wait, retry.expires_ms)
+            {
+                next.at_ms = next
+                    .delay_ends_ms
+                    .unwrap_or(next.at_ms)
+                    .max(until)
+                    .min(expires);
             }
         }
+    }
+
+    fn take_retry(&mut self, deadline: Deadline, now: i64) -> bool {
+        let Some(retry) = self.wrapup_retry.as_mut() else {
+            return false;
+        };
+        if retry.next != Some(deadline) || now < deadline.at_ms {
+            return false;
+        }
+        // Consume a matching due deadline even when something else is in
+        // flight. The next eligible job, not this old time, will rearm it.
+        retry.next = None;
+        retry.open(now) && self.wrapup_target.is_some()
+    }
+
+    pub(crate) fn fire_wrapup_publication_retry(&mut self, deadline: Deadline, now: i64) -> bool {
+        if !self.has_pending_publication() || !self.take_retry(deadline, now) || self.summarizing {
+            return false;
+        }
+        let retry = self.wrapup_retry.as_mut().expect("consumed a retry");
+        retry.publication_checks = retry.publication_checks.saturating_add(1);
+        true
     }
 
     pub(crate) fn fire_wrapup_retry(
@@ -184,33 +289,25 @@ impl Session {
         deadline: Deadline,
         now: i64,
     ) -> Option<run::Request> {
-        if self.summarizing || self.has_pending_publication() {
+        if !self.take_retry(deadline, now) || self.summarizing || self.has_pending_publication() {
             return None;
         }
-        let retry = self.wrapup_retry.as_mut()?;
-        if retry.stopped || retry.next != Some(deadline) || now < deadline.at_ms {
-            return None;
-        }
-        retry.next = None;
-        self.wrapup_target.as_ref()?;
-        if let Some(wait) = self.account_wait.as_ref().filter(|wait| wait.holds(now)) {
-            retry.next = Some(Deadline {
-                at_ms: wait.refusal.until_ms,
-                cause: Cause::Waiting(wait.refusal.party()),
-            });
+        if self
+            .account_wait
+            .as_ref()
+            .is_some_and(|wait| wait.holds(now))
+        {
+            self.restore_wrapup_retry_schedule(now);
             return None;
         }
         let numbers_due = self.short_of_numbers_floor();
-        let charged = numbers_due || !matches!(deadline.cause, Cause::Waiting(_));
         let retry = self.wrapup_retry.as_mut().expect("armed retry");
-        if charged {
-            if usize::from(retry.tries) >= DELAYS_MINUTES.len() {
-                return None;
-            }
-            retry.tries += 1;
+        if retry.spent() {
+            return None;
         }
+        retry.tries += 1;
         if numbers_due {
-            retry.backoff(now, Cause::NumbersFloor);
+            retry.arm_model(now, Cause::NumbersFloor);
             return None;
         }
         let try_number = retry.tries;
@@ -218,7 +315,7 @@ impl Session {
             .command_managed()
             .then(|| self.wrapup_summary_due_at(settings, Some(now)))
             .flatten()?;
-        self.wrapup_charged_retry = charged;
+        self.wrapup_charged_retry = true;
         tracing::info!(
             try_number,
             cause = deadline.cause.name(),

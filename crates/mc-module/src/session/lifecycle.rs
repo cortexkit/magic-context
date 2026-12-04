@@ -25,6 +25,7 @@ impl Session {
             command_answers: Default::default(),
             wrapup_target: None,
             wrapup_retry: None,
+            wrapup_timer_ready: false,
             wrapup_charged_retry: false,
             summarizer_status: None,
             wrapup_attempt: false,
@@ -391,6 +392,9 @@ impl Session {
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
         self.wrapup_retry = durable.wrapup_retry;
+        if self.wrapup_target.is_some() && self.wrapup_retry.is_none() {
+            self.stop_wrapup_retry();
+        }
         self.summarizer_status = durable.summarizer_status;
         self.app = durable.app.clone();
         self.tools_only = false;
@@ -581,6 +585,7 @@ impl Session {
         self.set_up(client, settings, route, request, features)
             .await;
         if !self.summaries_unread {
+            self.wrapup_timer_ready = true;
             self.restore_wrapup_progress(crate::summary::account_wait::now_ms());
         }
         let read = self.runner_reads.since(before);

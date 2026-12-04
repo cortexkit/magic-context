@@ -1044,6 +1044,188 @@ async fn summarizer_publication_uses_current_target_attribution_without_a_local_
 }
 
 #[tokio::test(start_paused = true)]
+async fn quiet_wrapup_paid_then_wait_stops_after_six_timer_runs() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let start = 100_000;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(start, async {
+            schedule(&mut session, &client, &settings, 0).await;
+            assert!(session.pending_wrapup_summary(&settings).is_some());
+            let failed_then_waited = |at| {
+                Err(run::SummaryError::PaidThenWait {
+                    error: "fixture failure after a paid run".into(),
+                    wait: wait_until(at + 30_000),
+                })
+            };
+            session
+                .summary_finished(&client, &settings, failed_then_waited(start), start)
+                .await;
+            let waiting = summarizer_row(&mut session, start);
+            assert_eq!(waiting["state"], "waiting");
+            assert_eq!(waiting["on"], "account");
+            assert_eq!(waiting["until_ms"], start + 30_000);
+            for minutes in [1, 6, 21, 51, 111, 171] {
+                let deadline = session
+                    .wrapup_retry_deadline()
+                    .expect("another charged try");
+                assert_eq!(deadline.at_ms, start + minutes * 60_000);
+                assert!(session
+                    .fire_wrapup_retry(&settings, deadline, deadline.at_ms)
+                    .is_some());
+                session
+                    .summary_finished(
+                        &client,
+                        &settings,
+                        failed_then_waited(deadline.at_ms),
+                        deadline.at_ms,
+                    )
+                    .await;
+            }
+            assert!(
+                session.wrapup_retry_deadline().is_none(),
+                "a seventh paid retry is not allowed"
+            );
+            assert!(session.wrapup_target.is_some());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_free_waits_back_off_and_end_at_twenty_four_hours() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let start = 100_000;
+    let budget = start + 24 * 60 * 60_000;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(start, async {
+            schedule(&mut session, &client, &settings, 0).await;
+            assert!(session.pending_wrapup_summary(&settings).is_some());
+            let waiting = |until| Err(run::SummaryError::NeverRan(wait_until(until)));
+            // A long wait is not shortened or polled at the first one-minute delay.
+            session
+                .summary_finished(&client, &settings, waiting(start + 180 * 60_000), start)
+                .await;
+            let mut at = start + 180 * 60_000;
+            let mut delay = [5, 15, 30, 60, 60].into_iter();
+            while at < budget {
+                let next = session
+                    .wrapup_retry_deadline()
+                    .expect("free retries don't spend paid tries");
+                assert_eq!(next.at_ms, at);
+                assert!(session.fire_wrapup_retry(&settings, next, at).is_some());
+                session
+                    .summary_finished(&client, &settings, waiting(at + 20_000), at)
+                    .await;
+                at = (at + delay.next().unwrap_or(60) * 60_000).min(budget);
+            }
+            let cutoff = session.wrapup_retry_deadline().unwrap();
+            assert_eq!(cutoff.at_ms, budget);
+            assert!(session
+                .fire_wrapup_retry(&settings, cutoff, budget)
+                .is_none());
+            session.restore_wrapup_retry_schedule(budget);
+            assert!(session.wrapup_retry_deadline().is_none());
+            assert!(session.wrapup_target.is_some());
+            assert_eq!(summarizer_row(&mut session, budget)["state"], "paused");
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_an_ordinary_publication_renews_the_retry_window() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let started = 100_000;
+    let cutoff = started + 24 * 60 * 60_000;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(started, async {
+            session.begin_summary(&settings, 1, 5, false, false);
+            schedule(&mut session, &client, &settings, 0).await;
+            let publication = publication(&session, 1, 5);
+            *client.entries.lock().unwrap() = session.index.entries().to_vec();
+            session
+                .summary_finished(&client, &settings, Ok(Some(publication)), cutoff - 10_000)
+                .await;
+            session.restore_wrapup_retry_schedule(cutoff - 10_000);
+            let at = session.wrapup_retry_deadline().unwrap();
+            assert_eq!(
+                at.at_ms,
+                cutoff + 50_000,
+                "the latest publication, not acceptance, bounds the timer"
+            );
+            assert!(session.fire_wrapup_retry(&settings, at, at.at_ms).is_some());
+            assert_eq!(
+                summarizer_row(&mut session, at.at_ms)["wrapup"]["runs_done"],
+                0
+            );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_preview_and_read_agree_on_empty_and_stopped_pauses() {
+    for stop in [false, true] {
+        let (mut session, client, settings) = ready();
+        session.index_ready = true;
+        let now = 100_000;
+        crate::summary::account_wait::TEST_NOW_MS
+            .scope(now, async {
+                schedule(&mut session, &client, &settings, 0).await;
+                if stop {
+                    session.stop_wrapup_retry();
+                } else {
+                    assert!(session.pending_wrapup_summary(&settings).is_some());
+                    session
+                        .summary_finished(&client, &settings, Ok(None), now)
+                        .await;
+                }
+                let read = summarizer_row(&mut session, now);
+                let facts = preview_keep(&mut session, &client, &settings, Some(0))
+                    .await
+                    .facts
+                    .unwrap();
+                assert_eq!(read["state"], "paused");
+                assert_eq!(
+                    facts[3].data.state.as_deref(),
+                    Some("paused"),
+                    "stopped={stop}"
+                );
+                assert_eq!(facts.len(), 4, "no account wait duration");
+            })
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_due_job_is_consumed_even_with_a_run_in_flight() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let now = 100_000;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(now, async {
+            schedule(&mut session, &client, &settings, 0).await;
+            session.restore_wrapup_retry_schedule(now);
+            let first = session.wrapup_retry_deadline().unwrap();
+            // Normally begin_summary disarms the old time before the worker
+            // receives the firing. Force the otherwise unreachable overlap.
+            session.summarizing = true;
+            assert!(session
+                .fire_wrapup_retry(&settings, first, first.at_ms)
+                .is_none());
+            session.restore_wrapup_retry_schedule(first.at_ms);
+            assert!(session.wrapup_retry_deadline().is_none());
+            session.summarizing = false;
+            session.restore_wrapup_retry_schedule(first.at_ms);
+            assert_eq!(
+                session.wrapup_retry_deadline().unwrap().at_ms,
+                first.at_ms + 60_000
+            );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_wrapup_publication_resets_retry_count() {
     let (mut session, client, settings) = ready();
     session.index_ready = true;
@@ -1147,8 +1329,9 @@ async fn quiet_wrapup_ordinary_publication_leaves_a_live_failure_mark_alone() {
 
 #[tokio::test(start_paused = true)]
 async fn quiet_wrapup_yields_to_numbers_floor_and_charges_the_firing() {
-    let (mut session, _, settings) = ready();
+    let (mut session, client, settings) = ready();
     session.index_ready = true;
+    schedule(&mut session, &client, &settings, 2).await;
     let entries = session
         .index
         .entries()
@@ -1161,10 +1344,6 @@ async fn quiet_wrapup_yields_to_numbers_floor_and_charges_the_firing() {
         .collect::<Vec<_>>();
     session.index = Default::default();
     session.index.extend(entries);
-    session.wrapup_target = Some(crate::session::wrapup::Target {
-        until: 23,
-        last_mid: "m22".into(),
-    });
     session.restore_wrapup_retry_schedule(100_000);
     let mut at = 100_000;
     for delay in [1, 5, 15, 30, 60, 60] {

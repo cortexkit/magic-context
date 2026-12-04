@@ -12,6 +12,8 @@ pub(super) enum Mode {
     Empty,
     Account,
     Publish,
+    BlockedResult,
+    HoldPublication,
 }
 
 pub(super) struct Script {
@@ -20,6 +22,10 @@ pub(super) struct Script {
     sends: Mutex<Vec<i64>>,
     empty_reads: Mutex<Vec<i64>>,
     waits: Mutex<Vec<i64>>,
+    result_entered: tokio::sync::Notify,
+    result_release: tokio::sync::Semaphore,
+    publication_reads: Mutex<Vec<i64>>,
+    held_publication: std::sync::atomic::AtomicBool,
 }
 
 impl Script {
@@ -37,6 +43,31 @@ impl Script {
 
     pub(super) fn record_empty(&self) {
         self.empty_reads.lock().unwrap().push(self.at_ms());
+    }
+
+    pub(super) async fn finish_child(&self) {
+        match self.mode() {
+            Mode::BlockedResult => {
+                self.result_entered.notify_one();
+                self.result_release.acquire().await.unwrap().forget();
+            }
+            Mode::HoldPublication => self
+                .held_publication
+                .store(true, std::sync::atomic::Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    pub(super) fn hold_publication_read(&self) -> bool {
+        if self.mode() != Mode::HoldPublication
+            || !self
+                .held_publication
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        self.publication_reads.lock().unwrap().push(self.at_ms());
+        true
     }
 
     pub(super) fn refuse_account(&self) -> crate::routing::RouteError {
@@ -86,6 +117,10 @@ impl Fixture {
             sends: Mutex::default(),
             empty_reads: Mutex::default(),
             waits: Mutex::default(),
+            result_entered: Default::default(),
+            result_release: tokio::sync::Semaphore::new(0),
+            publication_reads: Mutex::default(),
+            held_publication: Default::default(),
         });
         let trace = Arc::new(Trace {
             complete: true,
@@ -139,6 +174,11 @@ impl Fixture {
     }
 
     async fn command(&self, module: &crate::module::Module<SummaryClient>) {
+        self.command_named(module, "quiet-wrapup").await;
+        self.idle(module).await;
+    }
+
+    async fn command_named(&self, module: &crate::module::Module<SummaryClient>, id: &str) {
         let caller = subc_protocol::Principal::Reserved {
             module_id: "occipital".into(),
         };
@@ -147,17 +187,13 @@ impl Fixture {
         let p: wire::Preview =
             serde_json::from_value(module.command_request(&caller, &body).await.unwrap()).unwrap();
         assert!(p.available, "{p:?}");
-        let r = wire::ModuleRunRequest::new(
-            wrapup::request(&self.original, Some(2)),
-            p.version,
-            "quiet-wrapup",
-        );
+        let r =
+            wire::ModuleRunRequest::new(wrapup::request(&self.original, Some(2)), p.version, id);
         let body = serde_json::to_vec(&json!({"method":"commands.run", "params":r})).unwrap();
         assert_eq!(
             module.command_request(&caller, &body).await.unwrap()["outcome"],
             "scheduled"
         );
-        self.idle(module).await;
     }
 
     fn mode(&self, mode: Mode) {
@@ -224,7 +260,7 @@ async fn retry_hold(mode: Mode, delay: i64) {
         Mode::Failed => assert!(!before.is_empty()),
         Mode::Empty => assert_eq!(*f.script.empty_reads.lock().unwrap(), [0]),
         Mode::Account => assert_eq!(*f.script.waits.lock().unwrap(), [0]),
-        Mode::Publish => unreachable!(),
+        Mode::Publish | Mode::BlockedResult | Mode::HoldPublication => unreachable!(),
     }
     assert!(before.iter().all(|at| *at == 0));
     let deadline = f.saved().wrapup_retry.unwrap().next().unwrap();
@@ -304,6 +340,97 @@ async fn quiet_wrapup_retries_account_wait_at_reset_without_being_freed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn quiet_wrapup_replacement_keeps_a_timer_after_the_old_run_publishes() {
+    let mut f = Fixture::new(Mode::Failed).await;
+    f.setup.context_window = 1000;
+    f.setup.output_reserve = 0;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.mode(Mode::BlockedResult);
+    tokio::time::advance(Duration::from_millis(MS_PER_MINUTE as u64)).await;
+    f.script.result_entered.notified().await;
+    f.command_named(&module, "replace-while-running").await;
+    f.mode(Mode::Publish);
+    f.script.result_release.add_permits(1);
+    f.idle(&module).await;
+
+    let progress = f.status(&module).await["wrapup"].clone();
+    assert!(progress["done_messages"].as_u64().unwrap() > 0);
+    assert_eq!(progress["runs_done"], 0);
+    assert!(progress.get("ended").is_none());
+    assert_eq!(
+        f.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+        EPOCH + 2 * MS_PER_MINUTE
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_retries_a_held_publication_without_another_model_run() {
+    let f = Fixture::new(Mode::HoldPublication).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    assert_eq!(f.sends(), [0]);
+    assert_eq!(*f.script.publication_reads.lock().unwrap(), [0]);
+    assert_eq!(
+        f.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+        EPOCH + MS_PER_MINUTE
+    );
+    f.at(&module, MS_PER_MINUTE).await;
+    assert_eq!(
+        *f.script.publication_reads.lock().unwrap(),
+        [0, MS_PER_MINUTE]
+    );
+    assert_eq!(
+        f.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+        EPOCH + 6 * MS_PER_MINUTE
+    );
+    f.mode(Mode::Publish);
+    f.at(&module, 6 * MS_PER_MINUTE).await;
+    assert_eq!(f.sends(), [0]);
+    let row = f.status(&module).await;
+    assert_eq!(row["wrapup"]["ended"], "finished");
+    assert_eq!(row["wrapup"]["runs_done"], 1);
+    assert!(f.saved().wrapup_retry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_timer_allows_stretch_rest_and_only_the_result_wakes_it() {
+    let f = Fixture::new(Mode::Account).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.mode(Mode::BlockedResult);
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        if module.stretches_quiet_for_test() {
+            break;
+        }
+    }
+    assert!(
+        module.stretches_quiet_for_test(),
+        "the armed deadline keeps only the session live"
+    );
+    tokio::time::advance(Duration::from_secs(2 * 60)).await;
+    f.script.result_entered.notified().await;
+    assert!(
+        module.stretches_quiet_for_test(),
+        "dispatch is not chat activity"
+    );
+    f.mode(Mode::Publish);
+    f.script.result_release.add_permits(1);
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        if !module.stretches_quiet_for_test() {
+            break;
+        }
+    }
+    assert!(
+        !module.stretches_quiet_for_test(),
+        "a finished run still wakes the writer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_wrapup_spends_six_tries_then_waits_for_a_notice() {
     let capture = crate::test_log::capture();
     let f = Fixture::new(Mode::Empty).await;
@@ -352,7 +479,13 @@ async fn quiet_wrapup_spends_six_tries_then_waits_for_a_notice() {
 async fn publish_after_checkpoint(f: &Fixture) -> crate::store::Durable {
     let module = f.start().await;
     f.command(&module).await;
-    let checkpoint = f.saved();
+    let mut checkpoint = f.saved();
+    // The timer saves its charged try and consumes the deadline before the
+    // model starts. The only omitted write is the one after publication.
+    let mut retry = serde_json::to_value(checkpoint.wrapup_retry).unwrap();
+    retry["tries"] = json!(1);
+    retry["next"] = Value::Null;
+    checkpoint.wrapup_retry = serde_json::from_value(retry).unwrap();
     f.mode(Mode::Publish);
     f.at(&module, MS_PER_MINUTE).await;
     let row = f.status(&module).await;
@@ -435,14 +568,198 @@ async fn summarizer_setup_recovers_a_legacy_target_from_remaining_work() {
         } else {
             assert!(wrapup.get("ended").is_none());
             assert_eq!(row["state"], "paused");
+            assert!(row.get("until_ms").is_none());
+            assert!(saved.wrapup_retry.as_ref().unwrap().stopped());
             assert_eq!(saved.summarizer_status.unwrap().wrapup.unwrap().from, 23);
             f.at(&module, 2 * MS_PER_MINUTE).await;
+            assert_eq!(
+                f.sends().len(),
+                1,
+                "legacy Setup does not start another run"
+            );
+            let mut entry = text(25, "new history");
+            entry.written_at = 120_000;
+            f.trace.runner.entries.lock().unwrap().push(entry.clone());
+            let mut wake = notice(&f.original, 1, Some(cursor(&entry)));
+            wake.entries.push(entry);
+            module.notice(f.key(), wake).unwrap();
+            f.idle(&module).await;
             let finished = f.status(&module).await;
             assert_eq!(finished["wrapup"]["done_messages"], 2);
             assert_eq!(finished["wrapup"]["runs_done"], 1);
             assert_eq!(finished["wrapup"]["through_message_id"], "m24");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_legacy_checkpoint_without_retry_state_waits_for_chat_activity() {
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.stop(&module).await;
+    let mut legacy = f.saved();
+    assert!(legacy.wrapup_retry.as_ref().unwrap().stopped());
+    legacy.wrapup_retry = None;
+    let next = Fixture::new(Mode::Publish).await;
+    next.store.save(next.key(), &legacy).unwrap();
+    let restarted = next.start().await;
+    next.at(&restarted, MS_PER_MINUTE).await;
+    assert!(next.sends().is_empty());
+    let saved = next.saved().wrapup_retry.unwrap();
+    assert!(saved.stopped());
+    assert!(saved.next().is_none());
+    assert_eq!(next.status(&restarted).await["state"], "paused");
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_cold_read_omits_a_retry_time_until_setup() {
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let saved = f.saved();
+    f.stop(&module).await;
+    let next = Fixture::new(Mode::Publish).await;
+    next.store.save(next.key(), &saved).unwrap();
+    let restarted = next.new_module();
+    let row = next.status(&restarted).await;
+    assert_eq!(row["state"], "paused");
+    assert!(
+        row.get("until_ms").is_none(),
+        "the worker has no timer before Setup"
+    );
+    TEST_CLOCK
+        .scope((EPOCH, next.script.at), async {
+            restarted
+                .setup(next.route.clone(), next.setup.clone())
+                .unwrap();
+        })
+        .await;
+    next.idle(&restarted).await;
+    assert_eq!(
+        next.status(&restarted).await["until_ms"],
+        EPOCH + MS_PER_MINUTE
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_stop_answers_before_a_parked_worker_can_checkpoint() {
+    use crate::agent_data::journal::{Cut, Moving, MovingState};
+    use crate::agent_data::{Host, Park};
+    use cortexkit_role_agent_data::step::Step;
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let key = f.key();
+    let Park::Parked(parked) = module.park(key, Duration::from_secs(30)).await else {
+        panic!("the move must have parked the live worker");
+    };
+    module
+        .journal()
+        .change(|contents| {
+            contents.cuts.insert(
+                "parked".into(),
+                Cut {
+                    step: Step::Prepared,
+                    ..Cut::default()
+                },
+            );
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = Some(Moving {
+                cut: "parked".into(),
+                state: MovingState::Frozen,
+            });
+        })
+        .unwrap();
+    let mut stop = std::pin::pin!(f.stop(&module));
+    let mut answered = false;
+    for _ in 0..32 {
+        if stop.as_mut().now_or_never().is_some() {
+            answered = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        answered,
+        "the worker has not checkpointed or exited its move park"
+    );
+    assert!(!f.saved().wrapup_retry.unwrap().stopped());
+    module
+        .journal()
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = None;
+        })
+        .unwrap();
+    drop(parked);
+    f.idle(&module).await;
+    assert!(f.saved().wrapup_retry.unwrap().stopped());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_stop_for_a_cold_moving_chat_answers_and_applies_on_abort() {
+    use crate::agent_data::journal::{Cut, Moving, MovingState};
+    use cortexkit_role_agent_data::step::Step;
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let saved = f.saved();
+    f.stop(&module).await;
+    let next = Fixture::new(Mode::Publish).await;
+    next.store.save(next.key(), &saved).unwrap();
+    let cold = next.new_module();
+    let key = next.key();
+    cold.journal()
+        .change(|contents| {
+            contents.cuts.insert(
+                "quiet-retry".into(),
+                Cut {
+                    step: Step::Prepared,
+                    ..Cut::default()
+                },
+            );
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = Some(Moving {
+                cut: "quiet-retry".into(),
+                state: MovingState::Frozen,
+            });
+        })
+        .unwrap();
+    let mut stop = std::pin::pin!(next.stop(&cold));
+    let mut answered = false;
+    for _ in 0..32 {
+        if stop.as_mut().now_or_never().is_some() {
+            answered = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        answered,
+        "the answer must not wait for the move or a clock deadline"
+    );
+    assert!(
+        !next.saved().wrapup_retry.unwrap().stopped(),
+        "no state writes under the hold"
+    );
+    cold.journal()
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = None;
+        })
+        .unwrap();
+    cold.resume(key);
+    next.idle(&cold).await;
+    assert!(next.saved().wrapup_retry.unwrap().stopped());
 }
 
 #[tokio::test(start_paused = true)]

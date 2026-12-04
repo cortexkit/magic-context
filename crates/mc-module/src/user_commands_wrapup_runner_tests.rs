@@ -36,6 +36,15 @@ impl RunnerClient for SummaryClient {
         session: &SessionRef,
         request: ReadRequest,
     ) -> Result<ReadPage, ClientError> {
+        if request.detail == Detail::Full
+            && self
+                .0
+                .retry
+                .as_ref()
+                .is_some_and(|script| script.hold_publication_read())
+        {
+            return Err(ClientError::unanswered("fixture transcript unavailable"));
+        }
         let empty_retry = self
             .0
             .retry
@@ -125,6 +134,9 @@ impl RunnerClient for SummaryClient {
                     "provider_error",
                 ),
             ));
+        }
+        if let Some(script) = &self.0.retry {
+            script.finish_child().await;
         }
         let mut result = RunResult::new("summary-run", "completed");
         let p1 = if self.0.telemetry.is_some() {

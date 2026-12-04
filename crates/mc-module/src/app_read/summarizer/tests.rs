@@ -85,12 +85,20 @@ async fn samples_v33() {
         let wrapup = Wrapup { done_messages: 40, runs_done: 2, ..Wrapup::new(NOW - 40_000, 1, 70) };
         let mut retry = Retry::default();
         retry.arm_fixture(NOW - 30_000);
+        let mut legacy = Retry::default();
+        legacy.stop();
+        let mut late = Retry::default();
+        late.arm_fixture(NOW - 60_001);
+        let mut expired_window = Retry::default();
+        expired_window.arm_fixture(NOW - 24 * 60 * 60_000);
         let fixtures = [
-            ("paused", Projection { retry: Some(retry), saved: Saved { wrapup: Some(wrapup), paused: true, ..base.saved.clone() }, ..base.clone() }),
+            ("paused", Projection { timer_live: true, retry: Some(retry), saved: Saved { wrapup: Some(wrapup.clone()), paused: true, ..base.saved.clone() }, ..base.clone() }),
             ("paused-no-timer", Projection { saved: Saved { paused: true, ..base.saved.clone() }, ..base.clone() }),
             ("waiting-person-after-retry-floor", Projection { wait: Some((Party::Person, NOW - 1)), ..base.clone() }),
             ("wrapup-stopped-summarizer-off", Projection { saved: Saved { wrapup: Some(ended(Ending::SummarizerOff)), ..base.saved.clone() }, ..base.clone() }),
-            ("wrapup-recovered", Projection { retry: Some({ let mut retry = Retry::default(); retry.arm_fixture(NOW); retry }), saved: Saved { wrapup: Some(Wrapup::new(NOW, 40, 30)), ..base.saved.clone() }, ..base.clone() }),
+            ("wrapup-recovered", Projection { timer_live: true, retry: Some(legacy), saved: Saved { wrapup: Some(Wrapup::new(NOW, 40, 30)), ..base.saved.clone() }, ..base.clone() }),
+            ("wrapup-paused-after-retry-window", Projection { timer_live: true, retry: Some(expired_window), saved: Saved { wrapup: Some(wrapup.clone()), ..base.saved.clone() }, ..base.clone() }),
+            ("wrapup-paused-after-retry-time", Projection { timer_live: true, retry: Some(late), saved: Saved { wrapup: Some(wrapup), ..base.saved.clone() }, ..base.clone() }),
         ];
         assert!(samples.remove("summarizer-paused.json").is_some());
         assert!(samples.remove("summarizer-paused-until-passed.json").is_some());
@@ -473,6 +481,44 @@ async fn summarizer_watch_only_hints_for_its_watched_fields() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn quiet_wrapup_read_drops_a_passed_retry_time_even_before_the_worker_fires() {
+    use super::super::tests::{key, replica};
+
+    let key = key();
+    let mut replica = replica(None);
+    let mut watch = replica
+        .subscribe("desktop".into(), &json!({"sessions":[key]}))
+        .unwrap();
+    assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    let mut retry = Retry::default();
+    retry.arm_fixture(NOW);
+    let at = retry.next().unwrap().at_ms;
+    let mut projection = fixture_projection();
+    projection.saved.wrapup = Some(Wrapup::new(NOW, 1, 25));
+    projection.timer_live = true;
+    projection.retry = Some(retry);
+    TEST_NOW_MS
+        .scope(NOW, async {
+            replica.update_projection(unchanged_delta(), Some(projection));
+            assert!(watch.recv().now_or_never().is_some());
+            assert_eq!(status(&mut replica, &key)["until_ms"], at);
+        })
+        .await;
+    TEST_NOW_MS
+        .scope(at, async {
+            let overdue = status(&mut replica, &key);
+            assert_eq!(overdue["state"], "paused");
+            assert!(overdue.get("until_ms").is_none());
+            replica.summarizers.expire(at, &mut replica.watches);
+            assert_eq!(
+                watch.recv().now_or_never().unwrap().unwrap().unwrap()["sessions"],
+                json!([key])
+            );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_wrapup_status_and_hints_show_armed_fired_and_spent_retry() {
     use super::super::tests::{key, replica};
 
@@ -496,6 +542,7 @@ async fn quiet_wrapup_status_and_hints_show_armed_fired_and_spent_retry() {
 
             let mut armed = paused.clone();
             armed.retry = Some(retry);
+            armed.timer_live = true;
             let mut running = paused.clone();
             running.running = true;
             let mut spent = paused;

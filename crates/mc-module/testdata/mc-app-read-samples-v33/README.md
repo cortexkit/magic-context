@@ -12,9 +12,14 @@ only differences in JSON samples are:
 - [`summarizer-waiting-person-after-retry-floor.json`](summarizer-waiting-person-after-retry-floor.json)
   still asks for sign-in after the scheduler may try again.
 - [`summarizer-wrapup-recovered.json`](summarizer-wrapup-recovered.json)
-  starts at zero progress on the work still uncovered when first seen.
+  starts at zero progress on the work still uncovered when first seen, and
+  does not name a retry time for a target restored without a saved schedule.
 - [`summarizer-wrapup-stopped-summarizer-off.json`](summarizer-wrapup-stopped-summarizer-off.json)
   shows a wrap-up stopped when its chat no longer has a summarizer.
+- [`summarizer-wrapup-paused-after-retry-window.json`](summarizer-wrapup-paused-after-retry-window.json)
+  keeps the wrap-up visible after its 24-hour retry window ends.
+- [`summarizer-wrapup-paused-after-retry-time.json`](summarizer-wrapup-paused-after-retry-time.json)
+  omits an elapsed retry time even if the worker has not fired yet.
 
 All other JSON files from [v32](../mc-app-read-samples-v32/README.md) are
 byte-identical. `SHA256SUMS` pins the complete new set in filename order.
@@ -43,10 +48,26 @@ tries again, then return to `waiting` on `person` if sign-in is still needed.
 An ordinary summary's sign-in wait is shown while the chat is live in the
 module; a wrap-up's is kept with the wrap-up.
 
-A run that fails or publishes nothing can trigger up to six timer attempts
-in addition to that run, after delays of 1, 5, 15, 30, 60 and 60 minutes;
-an account, capacity or sign-in wait's own deadline does not spend a step,
-and publication resets the count.
+A wrap-up can use up to six model runs started by the timer between
+publications, after delays of 1, 5, 15, 30, 60 and 60 minutes. A run that was
+paid for counts even if it then met a wait. A firing refused before any
+model ran does not spend a paid try. Consecutive refusals back off at the
+same delays, repeating the last 60-minute delay, and never retry before the
+wait ends. A held publication is checked on its own copy of this schedule
+without starting another model run. Any publication, including an ordinary
+summary, resets the try count. The timer gives up 24 hours after acceptance
+or the most recent publication, whichever is later; the target then waits
+for eligible chat activity.
+
+A saved target with no retry state waits for the next eligible chat message
+or a newly accepted wrap-up, rather than starting a timer on Setup. The
+read never serves an elapsed `until_ms`. Before Setup after restart, a saved
+timed retry is `paused` without a time; a saved person wait still asks for
+sign-in. A retry can fire late by the length of a computer sleep, without a
+burst of missed firings. A stop that arrives while a move holds the chat is
+kept in memory: it is applied if the chat stays and dropped if it moves. A
+module restart before the move ends loses that stop along with the other
+held jobs, leaving the previously saved state.
 
 `wrapup.started_ms` is the acceptance time, and `total_messages` is fixed at
 acceptance. For a wrap-up that started before this build or whose progress a
