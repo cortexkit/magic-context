@@ -2414,7 +2414,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                             existing
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
-                                .await
+                                .await;
+                            // A session a tool call or app read restored before
+                            // its first Setup in this process follows an earlier
+                            // process's first turn too. One this process set up
+                            // before finds none: its own records are never
+                            // followed.
+                            if let Some(request) = existing.restart_follow(settings) {
+                                start_summary(&inner, own.clone(), request, &held_key);
+                            }
                         }
                         _ => {
                             let mut fresh =
