@@ -1863,14 +1863,13 @@ describe("project embedding registry", () => {
     });
 
     it("caps each automatic chunk-drain tick and yields before provider work", async () => {
-        let timerRan = false;
-        let providerCalls = 0;
+        let candidateYields = 0;
+        const providerAfterYields: number[] = [];
         _setTestProviderFactoryForProject(
             (config) =>
                 new (class extends FakeEmbeddingProvider {
                     override async embedBatch(texts: string[]): Promise<Float32Array[]> {
-                        providerCalls += 1;
-                        expect(timerRan).toBe(true);
+                        providerAfterYields.push(candidateYields);
                         return super.embedBatch(texts);
                     }
                 })(config.provider === "local" ? config.model : "off"),
@@ -1885,13 +1884,28 @@ describe("project embedding registry", () => {
             { memoryEnabled: true, gitCommitEnabled: false },
             "/tmp/tick-cap",
         );
-        setTimeout(() => {
-            timerRan = true;
-        }, 0);
-
-        expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(8);
-        expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(1);
-        expect(providerCalls).toBeGreaterThan(1);
+        const date = spyOn(Date, "now").mockReturnValue(Date.now());
+        const monotonic = spyOn(performance, "now").mockReturnValue(0);
+        const schedule = setTimeout;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fn, delay, ...args) =>
+            delay === 0
+                ? schedule(() => {
+                      candidateYields++;
+                      fn(...args);
+                  }, delay)
+                : schedule(fn, delay, ...args)) as typeof setTimeout);
+        try {
+            expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(8);
+            expect(providerAfterYields.length).toBeGreaterThan(1);
+            expect(new Set(providerAfterYields)).toEqual(new Set([8]));
+            providerAfterYields.length = 0;
+            expect(await embedUnembeddedCompartmentChunksForProject(db, "git:tick-cap")).toBe(1);
+            expect(new Set(providerAfterYields)).toEqual(new Set([9]));
+        } finally {
+            timer.mockRestore();
+            monotonic.mockRestore();
+            date.mockRestore();
+        }
     });
 
     it("bounds provider call size even when one compartment has many windows (#207)", async () => {
