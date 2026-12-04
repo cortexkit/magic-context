@@ -1040,6 +1040,16 @@ describe("shadow embedding historical backfill", () => {
         const schedule = spyOn(globalThis, "setTimeout");
         let cursor = 0;
         _setShadowBackfillNowForTests(() => now);
+        const wakeRetry = () => {
+            const index = schedule.mock.calls.findIndex(
+                ([callback], i) => i >= cursor && isShadowRetryTimer(callback),
+            );
+            expect(index).toBeGreaterThanOrEqual(0);
+            cursor = index + 1;
+            now += Number(schedule.mock.calls[index][1]);
+            clearTimeout(schedule.mock.results[index].value);
+            Reflect.apply(schedule.mock.calls[index][0], undefined, []);
+        };
         return {
             now: () => now,
             latestRetry: () =>
@@ -1050,20 +1060,391 @@ describe("shadow embedding historical backfill", () => {
                 schedule.mock.calls.flatMap(([callback, delay]) =>
                     isShadowRetryTimer(callback) ? [Number(delay)] : [],
                 ),
+            wakeRetry,
             async advanceRetry() {
-                const index = schedule.mock.calls.findIndex(
-                    ([callback], i) => i >= cursor && isShadowRetryTimer(callback),
-                );
-                expect(index).toBeGreaterThanOrEqual(0);
-                cursor = index + 1;
-                now += Number(schedule.mock.calls[index][1]);
-                clearTimeout(schedule.mock.results[index].value);
-                Reflect.apply(schedule.mock.calls[index][0], undefined, []);
+                wakeRetry();
                 await flushShadowEmbeddingBacklog();
             },
             restore: () => schedule.mockRestore(),
         };
     }
+
+    it("does not run a retry during a flush even when new live work starts the worker", async () => {
+        const db = useTempDb();
+        const project = "git:flush-retry-and-live-work";
+        const clock = useReviewClock();
+        let retryRowRequests = 0;
+        useFakeProviders((_config, texts) => {
+            if (texts.includes("flush retry row") && ++retryRowRequests === 1) return [];
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        const id = probeAddMemory(db, project, "flush retry row");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(id));
+            const requestsByPass: number[] = [];
+            let woke = false;
+            await flushShadowEmbeddingBacklog(project, () => {
+                requestsByPass.push(retryRowRequests);
+                if (!woke && retryRowRequests === 1) {
+                    woke = true;
+                    clock.wakeRetry();
+                    enqueueShadowEmbeddingItems(project, "memory", [
+                        probeAddMemory(db, project, "live row during flush"),
+                    ]);
+                }
+            });
+            await flushShadowEmbeddingBacklog();
+            expect(requestsByPass).not.toContain(2);
+            expect(retryRowRequests).toBe(2);
+        } finally {
+            clock.restore();
+        }
+    });
+
+    it("keeps the stall outcome when another spill arrives during a pending scan", async () => {
+        const db = useTempDb();
+        const project = "git:spill-during-pending-scan";
+        const requests: string[][] = [];
+        useFakeProviders((_config, texts) => {
+            requests.push(texts);
+            if (requests.length === 1) {
+                const next = probeAddMemory(db, project, "spill queued during historical request");
+                enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, next]);
+                return [];
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        const first = probeAddMemory(db, project, "first pending scan row");
+        enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, first]);
+        await flushShadowEmbeddingBacklog();
+        expect(requests).toEqual([["first pending scan row"]]);
+        expect(getShadowBackfillStopReason(project, "memory")).toBe("stalled_no_progress");
+    });
+
+    for (const previous of ["historical spill", "deferred-only batch"] as const) {
+        it(`releases a finished ${previous} scope's place in the deferred queue`, async () => {
+            const db = useTempDb();
+            const finished = "git:finished-deferred-scope";
+            const other = "git:new-deferred-scope";
+            const requests: string[] = [];
+            useFakeProviders((_config, texts) => {
+                requests.push(...texts);
+                return texts.map(() => new Float32Array([1, 1]));
+            });
+            probeRegister(db, finished);
+            probeRegister(db, other);
+            const first = probeAddMemory(db, finished, "first row in finished scope");
+            enqueueShadowEmbeddingItems(
+                finished,
+                "memory",
+                previous === "historical spill" ? [...spillFiller, first] : Array(65).fill(first),
+            );
+            await flushShadowEmbeddingBacklog();
+
+            for (const [project, text] of [
+                [other, "new scope submitted first"],
+                [finished, "finished scope submitted second"],
+            ]) {
+                const id = probeAddMemory(db, project, text);
+                enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(id));
+            }
+            await flushShadowEmbeddingBacklog();
+            expect(requests).toEqual([
+                "first row in finished scope",
+                "new scope submitted first",
+                "finished scope submitted second",
+            ]);
+        });
+    }
+
+    it("stalls on a duplicate budget refusal even if the spill candidates change", async () => {
+        const db = useTempDb();
+        const project = "git:spill-budget-cohort-change";
+        const clock = useReviewClock();
+        const requests: string[][] = [];
+        useFakeProviders((_config, texts) => {
+            requests.push(texts);
+            return requests.length === 1 ? [] : texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        const first = probeAddMemory(db, project, "previously submitted spill row");
+        let changed = false;
+        const log = spyOn(logger, "log").mockImplementation((message) => {
+            if (message.includes(`[shadow] skipped duplicate memory batch for ${project};`)) {
+                probeAddMemory(db, project, "row produced during duplicate refusal");
+                changed = true;
+            }
+        });
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", [first]);
+            await flushShadowEmbeddingBacklog();
+            enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, first]);
+            await flushShadowEmbeddingBacklog();
+            expect(changed).toBe(true);
+            expect(requests).toEqual([["previously submitted spill row"]]);
+            expect(listShadowBackfillStalls(db, project)).toMatchObject([
+                { scope: "memory", writeRefusalReason: "duplicate_submission_budget" },
+            ]);
+        } finally {
+            log.mockRestore();
+            clock.restore();
+        }
+    });
+
+    for (const liveFailure of ["empty reply", "throw"] as const) {
+        it(`does not stall the spill scan after a live ${liveFailure}`, async () => {
+            const db = useTempDb();
+            const project = "git:live-failure-during-spill";
+            const started = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            const requests: string[] = [];
+            const blocker = "live failure blocker";
+            const live = "live request with no vectors";
+            const historical = "historical row added during live request";
+            useFakeProviders(async (_config, texts) => {
+                requests.push(...texts);
+                if (texts.includes(blocker)) {
+                    started.resolve();
+                    await release.promise;
+                }
+                if (texts.includes(live)) {
+                    probeAddMemory(db, project, historical);
+                    if (liveFailure === "throw") throw new Error("live request failed");
+                    return [];
+                }
+                return texts.map(() => new Float32Array([1, 1]));
+            });
+            probeRegister(db, project);
+            try {
+                enqueueShadowEmbeddingItems(project, "memory", [
+                    probeAddMemory(db, project, blocker),
+                ]);
+                await started.promise;
+                const id = probeAddMemory(db, project, live);
+                enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, id]);
+                enqueueShadowEmbeddingItems(project, "memory", [id]);
+                release.resolve();
+                await flushShadowEmbeddingBacklog();
+                expect(requests).toEqual([blocker, live, historical]);
+            } finally {
+                release.resolve();
+            }
+        });
+    }
+
+    it("starts with live work after the last lane retires during a request", async () => {
+        const db = useTempDb();
+        const project = "git:retired-during-live-request";
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const requests: string[] = [];
+        useFakeProviders(async (_config, texts) => {
+            requests.push(...texts);
+            if (texts.includes("live row under retiring lane")) {
+                started.resolve();
+                await release.promise;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        try {
+            const retired = probeAddMemory(db, project, "live row under retiring lane");
+            enqueueShadowEmbeddingItems(project, "memory", [retired]);
+            await started.promise;
+            unregisterProjectShadowEmbedding(project);
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+
+            // Register a different project so the retired row cannot arm backfill.
+            const next = "git:first-turn-of-next-lane";
+            probeRegister(db, next);
+            const deferred = probeAddMemory(db, next, "deferred row under new lane");
+            const live = probeAddMemory(db, next, "live row under new lane");
+            enqueueShadowEmbeddingItems(next, "memory", Array(65).fill(deferred));
+            enqueueShadowEmbeddingItems(next, "memory", [live]);
+            await flushShadowEmbeddingBacklog();
+            expect(requests).toEqual([
+                "live row under retiring lane",
+                "live row under new lane",
+                "deferred row under new lane",
+            ]);
+        } finally {
+            release.resolve();
+        }
+    });
+
+    it("logs a new spill stall after a historical write makes progress", async () => {
+        const db = useTempDb();
+        const project = "git:spill-stall-after-progress";
+        const clock = useReviewClock();
+        const stalls: string[] = [];
+        const log = spyOn(logger, "log").mockImplementation((message) => {
+            if (
+                message.includes(
+                    `[shadow] backfill scope memory for ${project} retired without progress`,
+                )
+            ) {
+                stalls.push(message);
+            }
+        });
+        let requests = 0;
+        useFakeProviders((_config, texts) => {
+            if (++requests !== 2) return [];
+            probeAddMemory(db, project, "spill row produced during recovery");
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        const first = probeAddMemory(db, project, "spill row that succeeds on retry");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, first]);
+            await flushShadowEmbeddingBacklog();
+            expect(stalls).toHaveLength(1);
+            await clock.advanceRetry();
+            expect(requests).toBe(3);
+            expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(Number(first))).toBe(
+                true,
+            );
+            expect(stalls).toHaveLength(2);
+        } finally {
+            log.mockRestore();
+            clock.restore();
+        }
+    });
+
+    it("keeps a deferred scope's place while its registration scan is pending", async () => {
+        const db = useTempDb();
+        const project = "git:deferred-with-registration-scan";
+        const other = "git:deferred-arriving-during-registration-scan";
+        const requests: string[] = [];
+        useFakeProviders((_config, texts) => {
+            requests.push(...texts);
+            if (texts.includes("registration scan row")) {
+                for (const [owner, text] of [
+                    [other, "other scope queued during scan"],
+                    [project, "same scope queued during scan"],
+                ]) {
+                    const id = probeAddMemory(db, owner, text);
+                    enqueueShadowEmbeddingItems(owner, "memory", Array(65).fill(id));
+                }
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        probeRegister(db, other);
+        probeAddMemory(db, project, "registration scan row");
+        const deferred = probeAddMemory(db, project, "deferred row before registration scan");
+        probeRegister(db, project);
+        enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(deferred));
+        await flushShadowEmbeddingBacklog();
+        expect(requests).toEqual([
+            "deferred row before registration scan",
+            "registration scan row",
+            "same scope queued during scan",
+            "other scope queued during scan",
+        ]);
+    });
+
+    it("waits for the retry timer before resending just the unwritten live row", async () => {
+        const db = useTempDb();
+        const project = "git:partial-live-retry-timer";
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const clock = useReviewClock();
+        const target = "unwritten row from live batch";
+        const neighbor = "written row from live batch";
+        const targetRequests: string[][] = [];
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes("partial live retry blocker")) {
+                started.resolve();
+                await release.promise;
+            }
+            if (texts.includes(target)) targetRequests.push(texts);
+            return texts.map((text) =>
+                text === target && texts.includes(neighbor) ? null : new Float32Array([1, 1]),
+            );
+        });
+        probeRegister(db, project);
+        const blocker = probeAddMemory(db, project, "partial live retry blocker");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", [blocker]);
+            await started.promise;
+            const id = probeAddMemory(db, project, target);
+            const written = probeAddMemory(db, project, neighbor);
+            enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, id]);
+            enqueueShadowEmbeddingItems(project, "memory", [id, written]);
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+            // Only identical batches count as duplicates. Without the timer, the
+            // provider would receive the smaller batch as soon as the worker retries.
+            expect(targetRequests).toEqual([[target, neighbor]]);
+            await clock.advanceRetry();
+            expect(targetRequests).toEqual([[target, neighbor], [target]]);
+        } finally {
+            release.resolve();
+            clock.restore();
+        }
+    });
+
+    it("does not credit an old lane's write to the live retry owner after rotation", async () => {
+        const db = useTempDb();
+        const project = "git:rotate-after-live-write";
+        const busy = "git:before-live-write";
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const clock = useReviewClock();
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes("before rotation blocker")) {
+                started.resolve();
+                await release.promise;
+                return [];
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        probeRegister(db, busy);
+        const oldModel = shadowModelId(project);
+        const blocker = probeAddMemory(db, busy, "before rotation blocker");
+        const target = probeAddMemory(db, project, "written just before rotation");
+        const prepare = db.prepare.bind(db);
+        let rotated = false;
+        const stub = spyOn(db, "prepare").mockImplementation((sql) => {
+            if (sql.includes("INSERT INTO memory_embeddings") && sql.includes("normalized_hash")) {
+                // Rotate after the guarded SQLite write but before the worker consumes its result.
+                queueMicrotask(() => {
+                    registerProjectShadowEmbedding(
+                        db,
+                        project,
+                        synapseConfig("fp-after-live-write"),
+                        "/tmp/review-shadow",
+                    );
+                    // Park historical work so only the live retry owner can recover the row.
+                    markProjectLoadUntrusted(project);
+                    rotated = true;
+                });
+            }
+            return prepare(sql);
+        });
+        try {
+            enqueueShadowEmbeddingItems(busy, "memory", [blocker]);
+            await started.promise;
+            enqueueShadowEmbeddingItems(project, "memory", [...spillFiller, target]);
+            enqueueShadowEmbeddingItems(project, "memory", [target]);
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+            expect(rotated).toBe(true);
+            expect(loadAllEmbeddings(db, project, oldModel).has(Number(target))).toBe(true);
+            if (clock.latestRetry() >= 0) await clock.advanceRetry();
+            expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(Number(target))).toBe(
+                true,
+            );
+        } finally {
+            release.resolve();
+            stub.mockRestore();
+            clock.restore();
+        }
+    });
 
     it("closing guard: a failing candidate read waits on the scoped retry", async () => {
         const db = useTempDb();
