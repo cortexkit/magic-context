@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use cortexkit_role_llm_runner::awaits::AwaitParty;
 use cortexkit_role_llm_runner::errors;
-use cortexkit_role_llm_runner::run::{RunError, RunReason, RunResult};
+use cortexkit_role_llm_runner::run::{states, RunError, RunReason, RunResult};
 use cortexkit_role_routing::report::Outcome;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use serde_json::Value;
@@ -63,6 +63,10 @@ pub enum SendKind {
     TurnTwo,
     /// A narrow check the second turn runs before revising a memory.
     FactCheck,
+    /// The stretch writer asks for a summary of summaries.
+    Stretch,
+    /// The stretch writer asks its child to shorten the forms it returned.
+    StretchShorten,
     /// A dreamer task's run (`crate::dreamer`).
     Dream,
     /// An owner-started summarizer benchmark, never a scheduled run.
@@ -72,8 +76,8 @@ pub enum SendKind {
 impl SendKind {
     pub fn name(self) -> &'static str {
         match self {
-            Self::TurnOne => "summary turn one",
-            Self::TurnTwo => "summary turn two",
+            Self::TurnOne | Self::Stretch => "summary turn one",
+            Self::TurnTwo | Self::StretchShorten => "summary turn two",
             Self::FactCheck => "memory fact check",
             Self::Dream => "dreamer task",
             Self::Bench => "summary benchmark",
@@ -85,7 +89,11 @@ impl SendKind {
     /// sessions by their own policy for it.
     pub fn session_class(self) -> &'static str {
         match self {
-            Self::TurnOne | Self::TurnTwo | Self::FactCheck => "summary",
+            Self::TurnOne
+            | Self::TurnTwo
+            | Self::FactCheck
+            | Self::Stretch
+            | Self::StretchShorten => "summary",
             Self::Dream => "dream",
             Self::Bench => "bench",
         }
@@ -107,6 +115,8 @@ pub struct AccountWait {
     pub send: SendKind,
     /// Present only when a runner refused an account, not when routing or a person is waiting.
     pub(crate) refusal: Option<RunnerAccountRefusal>,
+    /// An error ending that needs a person, with the runner's message.
+    pub(crate) person_ending: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +128,19 @@ fn runner_refusal(code: &str, credential_id: Option<&str>) -> Option<RunnerAccou
     errors::is_account_wait(code).then(|| RunnerAccountRefusal {
         credential_id: credential_id.map(str::to_owned),
     })
+}
+
+fn awaits_person(run: &RunResult) -> bool {
+    if let Some(wait) = &run.awaits {
+        return wait.party == AwaitParty::Person;
+    }
+    // Older runners may omit the terminal wait. Use the same party mapping
+    // the runner contract uses to populate it, but only for error endings.
+    run.state == states::ERROR
+        && run
+            .error
+            .as_ref()
+            .is_some_and(|error| errors::expected_party(error) == AwaitParty::Person)
 }
 
 impl AccountWait {
@@ -145,6 +168,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            person_ending: None,
         })
     }
 
@@ -198,6 +222,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            person_ending: None,
         })
     }
 
@@ -223,6 +248,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: runner_refusal(code, detail.get("credential_id").and_then(Value::as_str)),
+            person_ending: None,
         })
     }
 
@@ -242,13 +268,14 @@ impl AccountWait {
             // A run error may name an account_ref, but routing's answer
             // names a credential_id. They are not comparable identifiers.
             refusal: runner_refusal(&error.provider_code, None),
+            person_ending: None,
         })
     }
 
     /// A person cannot be given a retry deadline. Reuse the bounded default
     /// account wait so a sign-in never spends a summary attempt.
     pub fn of_person(run: &RunResult, send: SendKind, now_ms: i64) -> Option<Self> {
-        (run.awaits.as_ref()?.party == AwaitParty::Person).then(|| Self {
+        awaits_person(run).then(|| Self {
             code: run
                 .error
                 .as_ref()
@@ -257,6 +284,11 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            person_ending: (run.state == states::ERROR).then(|| {
+                run.error
+                    .as_ref()
+                    .map_or_else(String::new, |error| error.message.clone())
+            }),
         })
     }
 
@@ -269,6 +301,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            person_ending: None,
         }
     }
 
@@ -319,6 +352,7 @@ impl AccountWait {
             until_ms,
             send,
             refusal: runner_refusal(code, None),
+            person_ending: None,
         })
     }
 }

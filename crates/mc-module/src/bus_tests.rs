@@ -409,8 +409,12 @@ impl SessionFactory for Sessions {
         ))
     }
 
-    async fn renew(&self, _session: &mut BusSession) -> Result<(), String> {
-        Ok(())
+    async fn replace(
+        &self,
+        _session: &mut BusSession,
+        _probe: SocketProbe,
+    ) -> Result<bool, String> {
+        Ok(true)
     }
 }
 
@@ -431,13 +435,16 @@ async fn a_bus_that_is_down_leaves_the_row_unsent_until_a_later_round() {
     notices.publish(&fixture.db).await;
     assert!(fixture.proposal(id).published_at.is_some());
     assert!(!notices.logged.load(Ordering::Relaxed));
-    // A failed publish drops the session; the next round opens another.
+    // A failed publish is not an authentication refusal. Keep the row unsent
+    // and publish it on the existing session when the stream is reachable.
     sessions.publisher.fail.store(true, Ordering::Relaxed);
-    let (second, _) = proposed();
+    let (second, second_id) = proposed();
     notices.publish(&second.db).await;
+    assert_eq!(second.proposal(second_id).published_at, None);
     sessions.publisher.fail.store(false, Ordering::Relaxed);
     notices.publish(&second.db).await;
-    assert_eq!(sessions.opened.load(Ordering::Relaxed), 2);
+    assert!(second.proposal(second_id).published_at.is_some());
+    assert_eq!(sessions.opened.load(Ordering::Relaxed), 1);
     assert_eq!(sessions.publisher.sent.lock().unwrap().len(), 2);
 }
 
@@ -463,22 +470,54 @@ fn a_credential_never_shows_its_secrets() {
 }
 
 #[test]
-fn only_trusted_ckbus_refusal_codes_leave_the_module() {
+fn only_identifier_codes_and_never_ckbus_messages_leave_the_module() {
     assert_eq!(
         credential_result(
             json!({"error": {"code": "ckbus_credential_revoked", "message": "jwt=abc"}})
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .code(),
         "ckbus_credential_revoked"
     );
     assert_eq!(
-        credential_result(json!({"error": {"code": "jwt=abc"}})).unwrap_err(),
+        credential_result(json!({"error": {"code": "jwt=abc"}}))
+            .unwrap_err()
+            .code(),
         "ckbus_refused"
     );
     assert_eq!(
         credential_result(json!({"result": {"a": 1}})).unwrap(),
         json!({"a": 1})
     );
+    for code in ["future-ckbus_code2026", "naming-constructor-absent"] {
+        assert_eq!(
+            credential_result(json!({"error":{"code":code}}))
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+    for code in ["A".to_owned(), "".to_owned(), "a".repeat(65)] {
+        assert_eq!(
+            credential_result(json!({"error":{"code":code}}))
+                .unwrap_err()
+                .code(),
+            "ckbus_refused"
+        );
+    }
+}
+
+#[test]
+fn daemon_route_death_is_not_a_ckbus_key_refusal() {
+    let error = CredentialError::call(CallError::RouteDead(Box::new(
+        subc_protocol::ErrorBody::new("ckbus_credential_revoked", "credential=SECRET"),
+    )));
+    assert_eq!(error.code(), "ckbus_credential_revoked");
+    assert!(matches!(
+        refusal_class(&error),
+        Some(RefusalClass::Transport)
+    ));
+    assert!(!format!("{error:?}").contains("SECRET"));
 }
 
 /// One notice the test bus's stream took: subject, message id, digest,
@@ -509,6 +548,7 @@ pub(crate) struct TestBus {
     pub opened: AtomicUsize,
     /// The bucket names watches were opened on.
     pub watched: Mutex<Vec<String>>,
+    watch_failures: Mutex<BTreeMap<String, RegisterFailure>>,
     /// Signalled to end every watch open now.
     cut: tokio::sync::watch::Sender<WatchEnd>,
 }
@@ -533,6 +573,7 @@ impl TestBus {
             down: AtomicBool::new(false),
             opened: AtomicUsize::new(0),
             watched: Mutex::new(Vec::new()),
+            watch_failures: Mutex::default(),
             cut: tokio::sync::watch::channel(WatchEnd::Cut).0,
         })
     }
@@ -550,6 +591,13 @@ impl TestBus {
     /// End each watch as if its bucket was deleted and recreated.
     pub(crate) fn reset_watches(&self) {
         self.cut.send_replace(WatchEnd::BucketReset);
+    }
+
+    pub(crate) fn fail_watch_once(&self, key: &str, step: &'static str) {
+        self.watch_failures.lock().unwrap().insert(
+            key.into(),
+            RegisterFailure::at(step, BusError::unavailable("fixture watch failure")),
+        );
     }
 
     /// The module's bus over this one.
@@ -628,7 +676,14 @@ impl PayloadPublisher for TestPayloads {
 
 #[async_trait]
 impl Registers for TestRegisters {
-    async fn watch(&self, bucket: &str, key: &str) -> Result<Box<dyn RegisterWatch>, String> {
+    async fn watch(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
+        if let Some(error) = self.0.watch_failures.lock().unwrap().remove(key) {
+            return Err(error);
+        }
         if self.0.down.load(Ordering::Relaxed) {
             return Err("nats_watch_failed".into());
         }
@@ -683,8 +738,12 @@ impl SessionFactory for TestSessions {
         )
     }
 
-    async fn renew(&self, _session: &mut BusSession) -> Result<(), String> {
-        Ok(())
+    async fn replace(
+        &self,
+        _session: &mut BusSession,
+        _probe: SocketProbe,
+    ) -> Result<bool, String> {
+        Ok(true)
     }
 }
 

@@ -1,10 +1,11 @@
-//! `assets/settings-schema.json` against the daemon's rules and against the
-//! keys today's readers take.
+//! `assets/settings-schema.json` against the daemon's rules, the keys today's
+//! readers take, and the settings documented on the module page.
 
 use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 use subc_client_rs::config::{Layer, LayerValue, ValidationContext};
+use subc_config::{settings_coverage, SettingsCoverage};
 
 use super::review::{schema, schema_value};
 
@@ -31,6 +32,23 @@ fn review(user: Value) -> Result<subc_client_rs::config::ConfigView, String> {
 fn the_schema_follows_the_daemons_rules() {
     subc_client_rs::config::Schema::new(schema_value().clone())
         .expect("the daemon's rules accept it");
+}
+
+#[test]
+fn module_page_documents_settings_schema() {
+    let page = std::fs::read_to_string("../../docs/module/magic-context.md")
+        .expect("read docs/module/magic-context.md from the workspace");
+    let coverage =
+        settings_coverage(schema_value(), &page).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        coverage,
+        SettingsCoverage {
+            section_found: true,
+            missing: vec![],
+            unknown: vec![],
+            duplicate: vec![],
+        }
+    );
 }
 
 /// Every node under `node`, by pointer, with what kind of node it is.

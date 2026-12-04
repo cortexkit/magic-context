@@ -680,6 +680,52 @@ fn doctor_manifest_is_current() {
 }
 
 #[test]
+fn marker_error_text_is_not_in_the_rust_doctor_report() {
+    use cortexkit_doctor::{build_report, ReportContext, ReportInput};
+    let line = concat!(
+        "2026-12-03T15:54:07.961Z WARN  magic-context: ",
+        "ck-mc: entorhinal changes: no watch on a marker; it is tried again, and meanwhile its work waits for the timer ",
+        r#"reason=nats_watch_failed step=bucket_lookup error_kind=unavailable error_text="unable to read /home/fixture-private/plans.db for ses_fixtureprivate""#,
+    );
+    let manifest = Manifest::decode(MANIFEST.as_bytes()).unwrap();
+    let check = CheckOutput::new(Vec::new()).unwrap();
+    let context = ReportContext::new([1; 32], 1_796_312_448_000, "/home", "/etc", "/tmp");
+    let tails = [line];
+    let report = build_report(
+        &context,
+        &ReportInput::new(
+            manifest.module_id(),
+            &manifest,
+            "Fixture",
+            "Fixture",
+            Ok(&check),
+            usize::MAX,
+        )
+        .with_log_tails(&tails),
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let log = &json["logs"][0];
+    assert!(
+        log["text"]
+            .as_str()
+            .unwrap()
+            .contains("no watch on a marker"),
+        "{log}"
+    );
+    assert_eq!(
+        log["fields"],
+        serde_json::json!({"reason": "nats_watch_failed"})
+    );
+    let text = std::str::from_utf8(&report).unwrap();
+    assert!(
+        !text.contains("fixture-private") && !text.contains("ses_fixtureprivate"),
+        "{text}"
+    );
+    eprintln!("Local: {line}\nRust doctor: {log}");
+}
+
+#[test]
 fn check_after_fix_leaves_only_a_manual_finding_for_a_hard_link() {
     let f = Fixture::healthy();
     let normal = f.data.join("logs/ordinary");

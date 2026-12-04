@@ -25,7 +25,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::bus::{Bus, BusGeneration, SHUTTING_DOWN};
+use crate::bus::{Bus, BusGeneration, RegisterFailure, SHUTTING_DOWN};
 
 /// The module that writes the bucket, the bucket's name, and the key.
 pub(crate) const OWNER: &str = "entorhinal";
@@ -134,20 +134,31 @@ impl WatchState {
     }
 
     /// The watch couldn't start or ended, because of `why`.
-    fn down(&self, why: &str) {
+    fn down(&self, why: &RegisterFailure) {
         let already_reported = self.mark_down();
-        if why == SHUTTING_DOWN {
+        if why.code == SHUTTING_DOWN {
             tracing::debug!(
                 "ck-mc: entorhinal changes: not opening a marker watch during shutdown"
             );
         } else if !already_reported {
+            let detail = why.detail.as_ref();
+            let step = detail.map(|(step, _)| *step);
+            let error_kind = detail.map(|(_, error)| RegisterFailure::kind(error));
+            let error_text =
+                detail.map(|(_, error)| error.to_string().chars().take(200).collect::<String>());
             match self.effect {
                 None => tracing::warn!(
-                    reason = %why,
+                    reason = %why.code,
+                    step,
+                    error_kind,
+                    error_text = error_text.as_deref(),
                     "ck-mc: entorhinal changes: no watch on the registry marker; workspaces are read at each Setup and legacy project rounds run hourly, and the watch is tried again"
                 ),
                 Some(effect) => tracing::warn!(
-                    reason = %why,
+                    reason = %why.code,
+                    step,
+                    error_kind,
+                    error_text = error_text.as_deref(),
                     %effect,
                     "ck-mc: entorhinal changes: no watch on a marker; it is tried again, and meanwhile its work waits for the timer"
                 ),
@@ -190,23 +201,22 @@ async fn open(bus: &Bus, key: &str) -> Result<(Box<dyn RegisterWatch>, u64), Wat
             bus.session_with_generation()
                 .await
                 .map_err(|reason| WatchFailure {
-                    reason,
+                    reason: reason.into(),
                     generation: attempted,
                 })?;
         let bucket = session
             .register_bucket(OWNER, BUCKET)
-            .map_err(|reason| WatchFailure { reason, generation })?;
+            .map_err(|reason| WatchFailure {
+                reason: reason.into(),
+                generation,
+            })?;
         (bucket, generation)
     };
-    match bucket.watch(key).await {
-        Ok(watch) => Ok((watch, generation)),
-        Err(reason) => {
-            if reason == "nats_watch_failed" {
-                bus.forget(generation).await;
-            }
-            Err(WatchFailure { reason, generation })
-        }
-    }
+    bucket
+        .watch(key)
+        .await
+        .map(|watch| (watch, generation))
+        .map_err(|reason| WatchFailure { reason, generation })
 }
 
 async fn open_ready(
@@ -220,9 +230,10 @@ async fn open_ready(
         // NATS reads the snapshot in watch(), so next() takes the result
         // already buffered in the newly opened watch.
         let Ok(snapshot @ WatchEvent::Snapshot { .. }) = marker.next().await else {
-            return Err(
-                ended_watch(bus, generation, "register watch ended before its snapshot").await,
-            );
+            return Err(WatchFailure {
+                reason: "register watch ended before its snapshot".into(),
+                generation,
+            });
         };
         match (previous, *generations.borrow()) {
             (Some(old), Some(current)) if old.continuity != current.continuity => {
@@ -240,14 +251,6 @@ async fn open_ready(
 fn discarded_handoff(generation: u64) -> WatchFailure {
     WatchFailure {
         reason: "bus session discarded while opening register watch".into(),
-        generation,
-    }
-}
-
-async fn ended_watch(bus: &Bus, generation: u64, reason: &'static str) -> WatchFailure {
-    bus.forget(generation).await;
-    WatchFailure {
-        reason: reason.into(),
         generation,
     }
 }
@@ -318,7 +321,7 @@ async fn run_marker(bus: &Bus, state: &WatchState, key: &str, changed: &(impl Fn
 
 #[derive(Debug)]
 struct WatchFailure {
-    reason: String,
+    reason: RegisterFailure,
     generation: u64,
 }
 
@@ -349,7 +352,13 @@ async fn follow(
                     observe(state, key, event, changed);
                     continue;
                 }
-                Err(_) => return Err(ended_watch(bus, generation.id, "register watch ended").await),
+                Err(error) => return Err(WatchFailure {
+                    reason: RegisterFailure {
+                        code: "register watch ended".into(),
+                        detail: Some(("watch_read", error)),
+                    },
+                    generation: generation.id,
+                }),
             },
         };
         if replacement.continuity != generation.continuity {

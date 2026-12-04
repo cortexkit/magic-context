@@ -64,6 +64,7 @@ fn account_wait() -> AccountWait {
         at_ms: now,
         until_ms: now + 60_000,
         refusal: None,
+        person_ending: None,
         send: SendKind::TurnOne,
     }
 }

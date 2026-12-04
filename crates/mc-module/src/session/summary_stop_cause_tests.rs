@@ -304,13 +304,13 @@ async fn stop_session_real_failures_around_a_stop() {
             true,
         ),
         (
-            "B2-control",
+            "B2-deadline",
             Script::FailSeenByStatus,
             StopAt::Never,
             None,
             1,
             true,
-            false,
+            true,
         ),
         (
             "A0",

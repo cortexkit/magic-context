@@ -193,6 +193,75 @@ fn follow(test_bus: &Arc<TestBus>) -> (MarkerTask, Arc<AtomicUsize>, Arc<WatchSt
 }
 
 #[tokio::test(start_paused = true)]
+async fn generic_marker_open_failures_retry_every_watch_on_the_same_session() {
+    for step in ["bucket_lookup", "watch_setup"] {
+        let log = crate::test_log::capture();
+        let test_bus = TestBus::new();
+        let bus = test_bus.bus();
+        drop(bus.session().await.unwrap());
+        let installed = *bus.generations().borrow();
+        let started = Instant::now();
+        let mut tasks = Vec::new();
+        let (ready, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
+        let keys = ["registry", "fleet_epoch", "hub_registry"];
+        for key in keys {
+            test_bus.kv.put(key, marker(1)).await.unwrap();
+            test_bus.fail_watch_once(key, step);
+            let ready = ready.clone();
+            let state = Arc::new(WatchState::for_marker(key));
+            let task = spawn_marker(bus.clone(), state.clone(), key, move || {
+                ready.send(key).unwrap();
+            });
+            tasks.push((state, task));
+        }
+        let seen = tokio::time::timeout(RETRY_FIRST * 2, async {
+            let mut seen = Vec::new();
+            for _ in keys {
+                seen.push(snapshots.recv().await.unwrap());
+            }
+            seen.sort_unstable();
+            seen
+        })
+        .await
+        .expect("each marker acquired a snapshot after its initial failure");
+        assert_eq!(seen, ["fleet_epoch", "hub_registry", "registry"]);
+        assert!(tasks.iter().all(|(state, _)| state.is_up()));
+        assert_eq!(*bus.generations().borrow(), installed, "no socket handoff");
+        assert_eq!(test_bus.opened.load(Ordering::Relaxed), 1, "no fresh issue");
+        assert_eq!(started.elapsed(), RETRY_FIRST);
+        let text = log.text();
+        let warnings: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("no watch on a marker"))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{text}");
+        for warning in warnings {
+            assert!(warning.contains("reason=nats_watch_failed"), "{warning}");
+            assert!(warning.contains(&format!("step=\"{step}\"")), "{warning}");
+            assert!(warning.contains("error_kind=\"unavailable\""), "{warning}");
+            assert!(warning.contains("fixture watch failure"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn marker_warning_caps_underlying_error_text_at_two_hundred_characters() {
+    let log = crate::test_log::capture();
+    let reason = format!("{}end-of-server-description", "é".repeat(188));
+    let expected = format!("error_text=\"unavailable: {}\"", "é".repeat(187));
+    WatchState::default().down(&RegisterFailure {
+        code: "nats_watch_failed".into(),
+        detail: Some((
+            "watch_setup",
+            cortexkit_bus_trait::BusError::unavailable(reason),
+        )),
+    });
+    let text = log.text();
+    assert!(text.contains(&expected), "{text}");
+    assert!(!text.contains("end-of-server-description"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn without_the_bus_nothing_is_read_again_until_the_watch_comes_back_and_catches_up() {
     let test_bus = TestBus::new();
     test_bus.kv.put(KEY, marker(1)).await.unwrap();
@@ -435,6 +504,8 @@ async fn a_new_session_ends_marker_backoff_without_waiting_for_the_timer() {
 
     test_bus.kv.put(KEY, marker(2)).await.unwrap();
     test_bus.down.store(false, Ordering::Relaxed);
+    // Call the test-only bus.forget to simulate a lost socket, then let another user reopen it.
+    bus.forget(bus.generation()).await;
     let resumed = tokio::time::Instant::now();
     drop(bus.session().await.unwrap());
     tokio::time::timeout(Duration::from_millis(1), callback.notified())
@@ -471,7 +542,7 @@ async fn a_slow_handoff_warns_once_even_while_the_snapshot_is_pending() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_ended_marker_forgets_the_current_session_before_sleeping() {
+async fn an_ended_marker_backs_off_without_forgetting_the_current_session() {
     let test_bus = TestBus::new();
     test_bus.kv.put(KEY, marker(1)).await.unwrap();
     let bus = test_bus.bus();
@@ -487,10 +558,10 @@ async fn an_ended_marker_forgets_the_current_session_before_sleeping() {
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(!state.is_up());
     assert!(
-        !bus.is_connected(),
-        "the marker must forget the failed current session"
+        bus.is_connected(),
+        "ending a marker watch does not prove that the bus refused the credential"
     );
-    assert!(bus.generations().borrow().is_none());
+    assert!(bus.generations().borrow().is_some());
     assert_eq!(
         test_bus.opened.load(Ordering::Relaxed),
         1,

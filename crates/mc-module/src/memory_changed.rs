@@ -264,13 +264,10 @@ impl Publisher {
                     }
                     Err(error) => Err(error),
                 };
-                if let Err(error) = published {
-                    session.discard();
-                    return Err(error);
-                }
+                let _ = published?;
                 sent.push(wake);
             }
-            Ok(())
+            Ok::<(), String>(())
         }
         .await;
         for wake in &sent {

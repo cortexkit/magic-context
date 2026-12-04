@@ -1646,6 +1646,7 @@ fn closing_account_wait() -> crate::summary::account_wait::AccountWait {
         at_ms: crate::summary::account_wait::now_ms(),
         send: SendKind::TurnOne,
         refusal: None,
+        person_ending: None,
     }
 }
 

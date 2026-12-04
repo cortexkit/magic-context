@@ -2466,7 +2466,10 @@ impl Engine {
                     } else {
                         end.outcome = "waiting".into();
                     }
-                    end.error = Some(wait.code.clone());
+                    end.error = Some(match wait.person_ending.as_deref() {
+                        Some(message) if !message.is_empty() => format!("{}: {message}", wait.code),
+                        _ => wait.code.clone(),
+                    });
                     let (input, output) = record_usage(end, usage.as_deref());
                     end.batches.push(json!({
                         "wait_until": wait.until_ms, "code": wait.code,

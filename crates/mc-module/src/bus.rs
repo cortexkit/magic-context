@@ -11,9 +11,9 @@
 //! credential, connects with it (ck-bus signs each connection nonce), and
 //! renews it before it expires. Credential material is never logged, and
 //! each credential's `Debug` leaves it out. ck-bus keeps one live credential
-//! per module: issuing a second revokes the first and closes its
-//! connections. So everything in the module that uses the bus shares the
-//! one session [`Bus`] holds rather than opening its own.
+//! per module per plane: issuing a second revokes the first and closes its
+//! connections. Local users share the session [`Bus`] holds. The memory
+//! replica's hub client owns a separate credential in the federation account.
 //!
 //! A notice carries no body. Its subject is
 //! `ck.<account>.event.magic-context.docs_proposal.v1`, its message id the
@@ -54,14 +54,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use cortexkit_bus_naming::AccountNames;
-use cortexkit_bus_nats::{ConnectConfig, NatsConnection, NatsStreamCursor, Pulled};
+use cortexkit_bus_nats::{
+    ConnectConfig, NatsConnection, NatsConnectionEvent, NatsConnectionState, NatsStreamCursor,
+    Pulled,
+};
 use cortexkit_bus_trait::{
     BusError, ContentDigest, DurableOwner, Headers, PublishReceipt, Register, RegisterWatch,
     Stream, StreamCursor,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::attribution;
@@ -69,10 +72,13 @@ use crate::context_db::ContextDb;
 use crate::docs_proposals::{self as proposals, Proposal};
 use crate::run_ends::{self, RunEnds};
 
+#[path = "bus_lease.rs"]
+mod lease;
 #[path = "bus_reachability.rs"]
 mod reachability;
 #[path = "bus_retirement.rs"]
 mod retirement;
+use lease::{LeaseOwner, LocalLease, SocketStatus};
 
 /// The module ck-bus runs as.
 const CKBUS: &str = "ckbus";
@@ -189,33 +195,106 @@ impl fmt::Debug for Renewal {
     }
 }
 
-/// Only these refusal codes from ck-bus leave this module: a peer's message
-/// or an unknown code could hold credential data.
-fn trusted_refusal_code(code: Option<&str>) -> &'static str {
-    match code {
-        Some("ckbus_credential_superseded") => "ckbus_credential_superseded",
-        Some("ckbus_credential_revoked") => "ckbus_credential_revoked",
-        Some("ckbus_generation_not_live") => "ckbus_generation_not_live",
-        _ => "ckbus_refused",
+/// A management failure keeps its provenance, never its peer-supplied message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CredentialError {
+    Answer(String),
+    Transport(String),
+    Invalid(String),
+}
+
+impl CredentialError {
+    fn answer(code: Option<&str>) -> Self {
+        Self::Answer(safe_code(code).to_owned())
+    }
+
+    fn call(error: CallError) -> Self {
+        match error {
+            CallError::Module(body) => Self::answer(Some(&body.code)),
+            other => Self::Transport(safe_code(other.code()).to_owned()),
+        }
+    }
+
+    fn code(&self) -> &str {
+        match self {
+            Self::Answer(code) | Self::Transport(code) | Self::Invalid(code) => code,
+        }
     }
 }
 
-fn credential_result(value: Value) -> Result<Value, String> {
+fn safe_code(code: Option<&str>) -> &str {
+    code.filter(|code| {
+        !code.is_empty()
+            && code.len() <= 64
+            && code
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    })
+    .unwrap_or("ckbus_refused")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefusalClass {
+    Fresh,
+    Retry,
+    Terminal,
+    Transport,
+}
+
+// ck-bus alone knows whether it still holds the key. A new code is not
+// evidence for issuing; the lease owner gives unclassified refusals time.
+fn refusal_class(error: &CredentialError) -> Option<RefusalClass> {
+    use RefusalClass::*;
+    match error {
+        CredentialError::Answer(code) => match code.as_str() {
+            "ckbus_credential_superseded"
+            | "ckbus_credential_revoked"
+            | "ckbus_generation_not_live" => Some(Fresh),
+            "ckbus_spawn_snapshot_unavailable" | "ckbus_not_ready" | "ckbus_signing_failed" => {
+                Some(Retry)
+            }
+            "ckbus_principal_direct"
+            | "ckbus_bad_request"
+            | "ckbus_grant_refused"
+            | "naming-constructor-absent" => Some(Terminal),
+            "route_busy" | "module_reloading" => Some(Transport),
+            _ => None,
+        },
+        CredentialError::Transport(_) => Some(Transport),
+        CredentialError::Invalid(_) => None,
+    }
+}
+
+fn credential_result(value: Value) -> Result<Value, CredentialError> {
     if let Some(error) = value.get("error") {
-        let code = trusted_refusal_code(error.get("code").and_then(Value::as_str));
-        return Err(code.into());
+        return Err(CredentialError::answer(
+            error.get("code").and_then(Value::as_str),
+        ));
     }
     value
         .get("result")
         .cloned()
-        .ok_or_else(|| "ckbus_missing_result".into())
+        .ok_or_else(|| CredentialError::Invalid("ckbus_missing_result".into()))
 }
 
-/// Whether ck-bus no longer renews the credential and a new one is needed.
-fn fresh_required(error: &str) -> bool {
-    error.contains("ckbus_credential_superseded")
-        || error.contains("ckbus_credential_revoked")
-        || error.contains("ckbus_generation_not_live")
+fn nats_refused(error: &async_nats::ServerError) -> bool {
+    match error {
+        async_nats::ServerError::AuthorizationViolation => true,
+        async_nats::ServerError::Other(text) => {
+            text.eq_ignore_ascii_case("User Authentication Expired")
+                || text.eq_ignore_ascii_case("User Authentication Revoked")
+        }
+        _ => false,
+    }
+}
+
+fn nats_connect_refused(error: &async_nats::ConnectError) -> bool {
+    use std::error::Error as _;
+    error.kind() == async_nats::ConnectErrorKind::AuthorizationViolation
+        || error
+            .source()
+            .and_then(|source| source.downcast_ref())
+            .is_some_and(nats_refused)
 }
 
 /// The route to ck-bus's management surface, which issues and renews
@@ -245,9 +324,9 @@ impl CredentialRoute {
         })
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, CredentialError> {
         let body = serde_json::to_vec(&json!({"method": method, "params": params}))
-            .map_err(|_| "ckbus_request_encode_failed")?;
+            .map_err(|_| CredentialError::Invalid("ckbus_request_encode_failed".into()))?;
         let reply = self
             .consumer
             .call(
@@ -262,20 +341,25 @@ impl CredentialRoute {
                 },
             )
             .await
-            .map_err(|error| trusted_refusal_code(error.code()).to_string())?;
-        let value: Value = serde_json::from_slice(&reply).map_err(|_| "ckbus_invalid_json")?;
+            .map_err(CredentialError::call)?;
+        let value: Value = serde_json::from_slice(&reply)
+            .map_err(|_| CredentialError::Invalid("ckbus_invalid_json".into()))?;
         credential_result(value)
     }
 
     pub async fn issue(&self) -> Result<Credential, String> {
-        let credential: Credential =
-            serde_json::from_value(self.call("ckbus.credential", json!({})).await?)
-                .map_err(|_| "ckbus_invalid_credential")?;
-        credential.validate()?;
-        Ok(credential)
+        CredentialProvider::issue(self)
+            .await
+            .map_err(|error| error.code().to_owned())
     }
 
     pub async fn sign(&self, key: &str, nonce: &[u8]) -> Result<Vec<u8>, String> {
+        self.sign_credential(key, nonce)
+            .await
+            .map_err(|error| error.code().to_owned())
+    }
+
+    async fn sign_credential(&self, key: &str, nonce: &[u8]) -> Result<Vec<u8>, CredentialError> {
         let value = self
             .call(
                 "ckbus.nonce_sign",
@@ -289,18 +373,20 @@ impl CredentialRoute {
             .decode(
                 value["signature_b64"]
                     .as_str()
-                    .ok_or_else(|| "ckbus signature absent".to_string())?,
+                    .ok_or_else(|| CredentialError::Invalid("ckbus signature absent".into()))?,
             )
-            .map_err(|_| "ckbus_invalid_signature")?;
+            .map_err(|_| CredentialError::Invalid("ckbus_invalid_signature".into()))?;
         if bytes.len() != 64 {
-            return Err("ckbus signature must be 64 bytes".into());
+            return Err(CredentialError::Invalid(
+                "ckbus signature must be 64 bytes".into(),
+            ));
         }
         Ok(bytes)
     }
 }
 
 type SignFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send + Sync + 'a>,
+    Box<dyn std::future::Future<Output = Result<Vec<u8>, CredentialError>> + Send + Sync + 'a>,
 >;
 
 /// What signs a connection nonce for a credential's key.
@@ -313,7 +399,7 @@ impl NonceSigner for CredentialRoute {
         // The consumer's call future is Send but not Sync, and NATS needs its
         // auth future to be both: lock it only while polling, so cancelling
         // still drops it.
-        let future = Mutex::new(Box::pin(CredentialRoute::sign(self, key, nonce)));
+        let future = Mutex::new(Box::pin(self.sign_credential(key, nonce)));
         Box::pin(std::future::poll_fn(move |cx| {
             future
                 .lock()
@@ -327,98 +413,109 @@ impl NonceSigner for CredentialRoute {
 #[async_trait]
 #[allow(clippy::double_must_use)]
 trait CredentialProvider: NonceSigner {
-    async fn issue(&self) -> Result<Credential, String>;
-    async fn renewal(&self, credential: &Credential) -> Result<Renewal, String>;
+    async fn issue(&self) -> Result<Credential, CredentialError>;
+    async fn renewal(&self, credential: &Credential) -> Result<Renewal, CredentialError>;
 }
 
 #[async_trait]
 impl CredentialProvider for CredentialRoute {
-    async fn issue(&self) -> Result<Credential, String> {
-        CredentialRoute::issue(self).await
+    async fn issue(&self) -> Result<Credential, CredentialError> {
+        let credential: Credential =
+            serde_json::from_value(self.call("ckbus.credential", json!({})).await?)
+                .map_err(|_| CredentialError::Invalid("ckbus_invalid_credential".into()))?;
+        credential.validate().map_err(CredentialError::Invalid)?;
+        Ok(credential)
     }
-    async fn renewal(&self, credential: &Credential) -> Result<Renewal, String> {
+    async fn renewal(&self, credential: &Credential) -> Result<Renewal, CredentialError> {
         let value = self
             .call(
                 "ckbus.credential_renew",
                 json!({"credential_public": credential.credential_public}),
             )
             .await?;
-        serde_json::from_value(value).map_err(|_| "ckbus_invalid_renewal".into())
+        serde_json::from_value(value)
+            .map_err(|_| CredentialError::Invalid("ckbus_invalid_renewal".into()))
     }
-}
-
-async fn renew_credential(
-    provider: &(impl CredentialProvider + ?Sized),
-    credential: &mut Credential,
-) -> Result<(), String> {
-    match provider.renewal(credential).await {
-        Ok(renewal) => credential.apply(renewal)?,
-        Err(error) if fresh_required(&error) => *credential = provider.issue().await?,
-        Err(error) => return Err(error),
-    }
-    credential.validate()
 }
 
 async fn connect_with_signer(
-    route: Arc<dyn NonceSigner>,
-    credential: &Credential,
+    lease: Arc<LocalLease>,
 ) -> Result<(NatsConnection, AccountNames), String> {
+    let credential = lease.credential.lock().unwrap().clone();
     credential.validate()?;
     crate::tls::ensure_provider();
     let key = credential.credential_public.clone();
     let jwt = credential.jwt.clone();
-    let auth_error = Arc::new(Mutex::new(None::<String>));
-    let callback_error = auth_error.clone();
+    let callback_lease = lease.clone();
     let options = async_nats::ConnectOptions::with_auth_callback(move |nonce| {
-        let route = route.clone();
+        let lease = callback_lease.clone();
         let key = key.clone();
         let jwt = jwt.clone();
-        let callback_error = callback_error.clone();
         async move {
-            let mut last = String::new();
-            for attempt in 0..=3 {
-                match route.sign(&key, &nonce).await {
-                    Ok(signature) => {
-                        let mut auth = async_nats::Auth::new();
-                        auth.jwt = Some(jwt.to_string());
-                        auth.signature = Some(signature);
-                        return Ok(auth);
+            if lease.refuses_nonce() {
+                return Err(async_nats::AuthError::new("bus_nonce_not_attempted"));
+            }
+            // Retry failed signing through the lease owner, not inside the
+            // auth callback where all connection backoff would be bypassed.
+            match lease.route.sign(&key, &nonce).await {
+                Ok(signature) => {
+                    lease.record_sign(None);
+                    let mut auth = async_nats::Auth::new();
+                    auth.jwt = Some(jwt.to_string());
+                    auth.signature = Some(signature);
+                    Ok(auth)
+                }
+                Err(error) => {
+                    // async-nats logs AuthError text itself. Leave the named
+                    // terminal error to the lease owner's once-only diagnostic.
+                    let code = if refusal_class(&error) == Some(RefusalClass::Terminal) {
+                        "bus_nonce_refused"
+                    } else {
+                        error.code()
                     }
-                    Err(error) => {
-                        last = error;
-                        *callback_error.lock().unwrap() = Some(last.clone());
-                        if fresh_required(&last) {
-                            break;
-                        }
-                        if attempt < 3 {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                    }
+                    .to_owned();
+                    lease.record_sign(Some(error));
+                    Err(async_nats::AuthError::new(code))
                 }
             }
-            *callback_error.lock().unwrap() = Some(last.clone());
-            Err(async_nats::AuthError::new(last))
         }
     })
-    // One reconnect at most; after that a lost connection is rebuilt by the
-    // next round with a fresh session and credential.
+    // Let async-nats reconnect once. If its connection handler stops, Bus
+    // opens a replacement socket; only ck-bus decides whether it needs a new key.
     .max_reconnects(1)
     .ignore_discovered_servers()
-    // Four nonce-sign calls can each take two seconds, plus retry spacing.
     .connection_timeout(Duration::from_secs(10));
-    let connection = NatsConnection::connect(
+    let observed = lease.clone();
+    let connection = NatsConnection::connect_observed(
         &credential.server_url,
         options,
         ConnectConfig::new(&credential.credential_public).map_err(|e| e.to_string())?,
+        None,
+        move |event| {
+            let refused = match event {
+                NatsConnectionEvent::Event(async_nats::Event::Connected) => {
+                    observed.record_connected();
+                    false
+                }
+                NatsConnectionEvent::Event(
+                    async_nats::Event::Disconnected | async_nats::Event::Closed,
+                ) => {
+                    observed.record_disconnected();
+                    false
+                }
+                NatsConnectionEvent::Event(async_nats::Event::ServerError(error)) => {
+                    nats_refused(error)
+                }
+                NatsConnectionEvent::ConnectFailed(error) => nats_connect_refused(error),
+                _ => false,
+            };
+            if refused {
+                observed.record_nats_refusal();
+            }
+        },
     )
     .await
-    .map_err(|_| {
-        auth_error
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "nats_connect_failed".into())
-    })?;
+    .map_err(|_| lease.dial_error())?;
     let account = AccountNames::derive(&credential.acct).map_err(|e| e.to_string())?;
     Ok((connection, account))
 }
@@ -600,7 +697,51 @@ pub(crate) async fn publish_pending(
 pub(crate) trait Registers: Send + Sync {
     /// Watch `key` of the bucket named `bucket`. The watch first delivers
     /// the key's current value, then each change.
-    async fn watch(&self, bucket: &str, key: &str) -> Result<Box<dyn RegisterWatch>, String>;
+    async fn watch(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Box<dyn RegisterWatch>, RegisterFailure>;
+}
+
+#[derive(Debug)]
+pub(crate) struct RegisterFailure {
+    pub(crate) code: String,
+    pub(crate) detail: Option<(&'static str, BusError)>,
+}
+
+impl RegisterFailure {
+    fn at(step: &'static str, error: BusError) -> Self {
+        Self {
+            code: match &error {
+                BusError::Denied { .. } | BusError::Absent { .. } => "nats_watch_refused",
+                _ => "nats_watch_failed",
+            }
+            .into(),
+            detail: Some((step, error)),
+        }
+    }
+
+    pub(crate) fn kind(error: &BusError) -> &'static str {
+        match error {
+            BusError::Unavailable { .. } => "unavailable",
+            BusError::Denied { .. } => "denied",
+            BusError::Absent { .. } => "absent",
+            BusError::Clamped { .. } => "clamped",
+        }
+    }
+}
+
+impl From<String> for RegisterFailure {
+    fn from(code: String) -> Self {
+        Self { code, detail: None }
+    }
+}
+
+impl From<&str> for RegisterFailure {
+    fn from(code: &str) -> Self {
+        code.to_owned().into()
+    }
 }
 
 /// The KV buckets of a NATS connection.
@@ -608,17 +749,20 @@ struct NatsRegisters(NatsConnection);
 
 #[async_trait]
 impl Registers for NatsRegisters {
-    async fn watch(&self, bucket: &str, key: &str) -> Result<Box<dyn RegisterWatch>, String> {
-        // Only fixed codes leave: a bus error can name subjects and buckets.
-        let refused = |error: BusError| -> String {
-            match error {
-                BusError::Denied { .. } | BusError::Absent { .. } => "nats_watch_refused",
-                _ => "nats_watch_failed",
-            }
-            .into()
-        };
-        let register = self.0.register(bucket).await.map_err(refused)?;
-        let watch = register.watch(key).await.map_err(refused)?;
+    async fn watch(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
+        let register = self
+            .0
+            .register(bucket)
+            .await
+            .map_err(|error| RegisterFailure::at("bucket_lookup", error))?;
+        let watch = register
+            .watch(key)
+            .await
+            .map_err(|error| RegisterFailure::at("watch_setup", error))?;
         Ok(Box::new(watch))
     }
 }
@@ -630,18 +774,17 @@ struct NoRegisters;
 #[cfg(test)]
 #[async_trait]
 impl Registers for NoRegisters {
-    async fn watch(&self, _: &str, _: &str) -> Result<Box<dyn RegisterWatch>, String> {
+    async fn watch(&self, _: &str, _: &str) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
         Err("register_absent".into())
     }
 }
 
 /// A connection to the bus with the credential it was opened with.
 pub(crate) struct BusSession {
-    credential: Option<Credential>,
+    lease: Option<Arc<LocalLease>>,
     pub(crate) account: AccountNames,
     pub(crate) publisher: Box<dyn EventPublisher>,
     registers: Arc<dyn Registers>,
-    route: Option<Arc<dyn CredentialProvider>>,
     /// The NATS connection itself, for the run-end reader; a test's session
     /// has none.
     connection: Option<NatsConnection>,
@@ -656,11 +799,10 @@ impl BusSession {
     #[cfg(test)]
     pub(crate) fn fixed(account: AccountNames, publisher: Box<dyn EventPublisher>) -> Self {
         Self {
-            credential: None,
+            lease: None,
             account,
             publisher,
             registers: Arc::new(NoRegisters),
-            route: None,
             connection: None,
             payloads: None,
         }
@@ -686,7 +828,7 @@ impl BusSession {
         owner: &str,
         name: &str,
         key: &str,
-    ) -> Result<Box<dyn RegisterWatch>, String> {
+    ) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
         self.register_bucket(owner, name)?.watch(key).await
     }
 
@@ -714,7 +856,7 @@ pub(crate) struct RegisterBucket {
 }
 
 impl RegisterBucket {
-    pub(crate) async fn watch(&self, key: &str) -> Result<Box<dyn RegisterWatch>, String> {
+    pub(crate) async fn watch(&self, key: &str) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
         self.registers.watch(&self.bucket, key).await
     }
 }
@@ -724,76 +866,119 @@ impl RegisterBucket {
 #[allow(clippy::double_must_use)]
 pub(crate) trait SessionFactory: Send + Sync {
     async fn open(&self) -> Result<BusSession, String>;
-    async fn renew(&self, session: &mut BusSession) -> Result<(), String>;
+    /// False means credential maintenance kept the still-usable socket.
+    async fn replace(&self, session: &mut BusSession, probe: SocketProbe) -> Result<bool, String>;
 }
 
-/// Sessions from ck-bus, through the daemon at `path`.
+pub(crate) struct SocketProbe {
+    connection: Option<NatsConnection>,
+    lease: Option<Arc<LocalLease>>,
+    reachability: reachability::Reachability,
+}
+
+impl SocketProbe {
+    fn status(&self) -> SocketStatus {
+        let refused = self
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.nats_refused_at());
+        if refused.is_none()
+            && !self.lease.as_ref().is_some_and(|lease| lease.key_refused())
+            && self.connection.as_ref().is_some_and(|connection| {
+                connection.client().connection_state() == async_nats::connection::State::Connected
+                    && *connection.connection_state().borrow() != NatsConnectionState::Closed
+            })
+        {
+            return SocketStatus::Usable;
+        }
+        SocketStatus::Down(
+            refused
+                .into_iter()
+                .chain(self.reachability.outage_since())
+                .min(),
+        )
+    }
+}
+
+/// Local session ownership is independent of the installed socket.
 struct ProductionSessions {
     path: PathBuf,
     runtime: crate::dreamer::runtime::OnRuntime,
+    lease: Arc<tokio::sync::Mutex<LeaseOwner>>,
 }
 
-async fn build_session(
-    route: Arc<dyn CredentialProvider>,
-    credential: Credential,
-) -> Result<BusSession, String> {
-    let signer: Arc<dyn NonceSigner> = Arc::new(ProviderSigner(route.clone()));
-    let (connection, account) = connect_with_signer(signer, &credential).await?;
+async fn build_session(lease: Arc<LocalLease>) -> Result<BusSession, String> {
+    let (connection, account) = connect_with_signer(lease.clone()).await?;
     let stream_name = account.streams().event.clone();
     Ok(BusSession {
-        credential: Some(credential),
+        lease: Some(lease),
         account,
         registers: Arc::new(NatsRegisters(connection.clone())),
         publisher: Box::new(NatsEventPublisher {
             connection: connection.clone(),
             stream_name,
         }),
-        route: Some(route),
         payloads: Some(Box::new(NatsPayloadPublisher(connection.client()))),
         connection: Some(connection),
     })
 }
 
-/// A credential provider's nonce signing, as the signer a connection needs.
-struct ProviderSigner(Arc<dyn CredentialProvider>);
+impl ProductionSessions {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            runtime: crate::dreamer::runtime::OnRuntime::try_current(),
+            lease: Arc::default(),
+        }
+    }
 
-impl NonceSigner for ProviderSigner {
-    fn sign<'a>(&'a self, key: &'a str, nonce: &'a [u8]) -> SignFuture<'a> {
-        self.0.sign(key, nonce)
+    async fn open_with(
+        &self,
+        provider: impl Future<Output = Result<Arc<dyn CredentialProvider>, String>> + Send + 'static,
+        probe: Option<SocketProbe>,
+    ) -> Result<Option<BusSession>, String> {
+        let cached = self.lease.clone();
+        self.runtime
+            .run(async move {
+                cached
+                    .lock()
+                    .await
+                    .open(provider, build_session, || {
+                        probe
+                            .as_ref()
+                            .map_or(SocketStatus::Down(None), SocketProbe::status)
+                    })
+                    .await
+            })
+            .await
+            .map_err(|error| format!("bus session open interrupted: {error}"))?
+    }
+
+    async fn open_ckbus(&self, probe: Option<SocketProbe>) -> Result<Option<BusSession>, String> {
+        let path = self.path.clone();
+        self.open_with(
+            async move { Ok(Arc::new(CredentialRoute::connect(&path).await?) as _) },
+            probe,
+        )
+        .await
     }
 }
 
 #[async_trait]
 impl SessionFactory for ProductionSessions {
     async fn open(&self) -> Result<BusSession, String> {
-        let path = self.path.clone();
-        self.runtime
-            .run(async move {
-                let route = Arc::new(CredentialRoute::connect(&path).await?);
-                let credential = route.issue().await?;
-                build_session(route, credential).await
-            })
-            .await
-            .map_err(|error| format!("bus session open interrupted: {error}"))?
+        Ok(self
+            .open_ckbus(None)
+            .await?
+            .expect("no installed socket to keep"))
     }
 
-    async fn renew(&self, session: &mut BusSession) -> Result<(), String> {
-        let route = session.route.as_ref().ok_or("ckbus_route_absent")?.clone();
-        let mut credential = session
-            .credential
-            .clone()
-            .ok_or("ckbus_credential_absent")?;
-        // The auth callback holds the credential it was built with, so a
-        // renewal opens a new connection rather than updating the old one.
-        *session = self
-            .runtime
-            .run(async move {
-                renew_credential(route.as_ref(), &mut credential).await?;
-                build_session(route, credential).await
-            })
-            .await
-            .map_err(|error| format!("bus session renewal interrupted: {error}"))??;
-        Ok(())
+    async fn replace(&self, session: &mut BusSession, probe: SocketProbe) -> Result<bool, String> {
+        let Some(next) = self.open_ckbus(Some(probe)).await? else {
+            return Ok(false);
+        };
+        *session = next;
+        Ok(true)
     }
 }
 
@@ -806,12 +991,11 @@ pub(crate) fn box_of_account(account: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the bus account {account} names no box"))
 }
 
-/// The module's one connection to the bus, shared by everything that
-/// publishes, watches or reads: the docs-proposal notices ([`DocsNotices`]),
-/// the memory wakes ([`crate::memory_changed`]), the watch on Entorhinal's
-/// changes ([`crate::entorhinal_changes`]) and the run-end reader
-/// ([`spawn_run_end_reader`]). It is opened when first needed and renewed
-/// before its credential expires.
+/// The module's one local bus connection: docs-proposal notices ([`DocsNotices`]),
+/// attribution events, memory wakes ([`crate::memory_changed`]), Entorhinal's
+/// markers ([`crate::entorhinal_changes`]) and the run-end reader
+/// ([`spawn_run_end_reader`]) share it. It opens on first use and renews before
+/// its credential expires.
 pub struct Bus {
     factory: Arc<dyn SessionFactory>,
     session: tokio::sync::Mutex<Option<BusSession>>,
@@ -819,6 +1003,8 @@ pub struct Bus {
     /// Advances each time the session gets a new connection, opened or
     /// renewed. Readers and marker watches can follow the replacement.
     generation: AtomicU64,
+    /// The held key's lineage survives a temporarily unadvertised socket.
+    continuity: AtomicU64,
     current: tokio::sync::watch::Sender<Option<BusGeneration>>,
     retirements: retirement::Retirements,
 }
@@ -828,13 +1014,16 @@ pub struct Bus {
 pub(crate) struct BusGeneration {
     pub(crate) id: u64,
     pub(crate) installed: tokio::time::Instant,
-    /// The first connection opened without a preceding live session. A
-    /// renewal preserves this; a discard followed by opening does not.
+    /// The first connection opened with this session's key. Replacing a
+    /// socket on the same key preserves it, even after an outage.
     pub(crate) continuity: u64,
 }
 
 /// The bus's open session, held until dropped.
-pub(crate) struct SessionGuard<'a>(tokio::sync::MutexGuard<'a, Option<BusSession>>, &'a Bus);
+pub(crate) struct SessionGuard<'a>(
+    tokio::sync::MutexGuard<'a, Option<BusSession>>,
+    #[cfg(test)] &'a Bus,
+);
 
 impl std::ops::Deref for SessionGuard<'_> {
     type Target = BusSession;
@@ -844,9 +1033,9 @@ impl std::ops::Deref for SessionGuard<'_> {
     }
 }
 
+#[cfg(test)]
 impl SessionGuard<'_> {
-    /// Drop the session after a failure on it, so the next user opens a
-    /// fresh one.
+    /// Simulate an interrupted handoff while old socket users still hold it.
     pub(crate) fn discard(mut self) {
         self.1.discard_session(&mut self.0);
     }
@@ -855,7 +1044,7 @@ impl SessionGuard<'_> {
 fn retirement_of(session: &BusSession) -> Option<(NatsConnection, i64)> {
     Some((
         session.connection.clone()?,
-        session.credential.as_ref()?.exp,
+        session.lease.as_ref()?.expires(),
     ))
 }
 
@@ -864,13 +1053,7 @@ impl Bus {
     /// is `path`. If built on the module runtime, open and renew its shared
     /// connection there so maintenance cannot stall its socket tasks.
     pub fn through_ckbus(path: PathBuf, started: tokio::time::Instant) -> Self {
-        Self::new(
-            Arc::new(ProductionSessions {
-                path,
-                runtime: crate::dreamer::runtime::OnRuntime::try_current(),
-            }),
-            started,
-        )
+        Self::new(Arc::new(ProductionSessions::new(path)), started)
     }
 
     #[cfg(test)]
@@ -884,6 +1067,7 @@ impl Bus {
             session: tokio::sync::Mutex::new(None),
             reachability: reachability::Reachability::new(started),
             generation: AtomicU64::new(0),
+            continuity: AtomicU64::new(0),
             current: tokio::sync::watch::channel(None).0,
             retirements: retirement::Retirements::new(),
         }
@@ -899,8 +1083,8 @@ impl Bus {
     }
 
     /// The open session: opened first when there is none, and renewed when
-    /// its credential is about to expire. A failure leaves no session, so
-    /// the next caller starts a fresh one. Renewal needs no separate timer:
+    /// its credential is about to expire. Replace a closed socket with the
+    /// same credential unless ck-bus refuses its key. Renewal needs no separate timer:
     /// even on an idle bus the run-end reader calls this before each pull,
     /// and each pull has a two-second server expiry.
     pub(crate) async fn session(&self) -> Result<SessionGuard<'_>, String> {
@@ -909,31 +1093,60 @@ impl Bus {
             return Err(SHUTTING_DOWN.into());
         }
         let ready = async {
-            // Whether the session got a new connection: opened, or renewed,
-            // since a renewal opens a new connection too.
             let mut connected = false;
             let mut replaced = None;
-            let opened = session.is_none();
-            if session.is_none() {
-                *session = Some(self.factory.open().await?);
-                connected = true;
-            }
-            let active = session.as_mut().expect("opened session");
-            if active
-                .credential
-                .as_ref()
-                .is_some_and(|credential| credential.exp - now_ms() / 1000 < RENEW_WITHIN_S)
-            {
-                replaced = retirement_of(active);
-                self.factory.renew(active).await?;
-                connected = true;
+            let mut handoff = false;
+            match session.as_mut() {
+                None => {
+                    *session = Some(self.factory.open().await?);
+                    connected = true;
+                }
+                Some(active) => {
+                    let auth_failed = active
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.auth_failed());
+                    let closed = active.connection.as_ref().is_some_and(|connection| {
+                        *connection.connection_state().borrow() == NatsConnectionState::Closed
+                    });
+                    let renew = active
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.needs_renewal());
+                    if auth_failed || closed || renew || self.current.borrow().is_none() {
+                        handoff = !auth_failed && !closed;
+                        replaced = retirement_of(active);
+                        // Only a fresh issue can change the key; renewal preserves it.
+                        let previous = active.lease.clone();
+                        let probe = SocketProbe {
+                            connection: active.connection.clone(),
+                            lease: previous.clone(),
+                            reachability: self.reachability.clone(),
+                        };
+                        if self.factory.replace(active, probe).await? {
+                            if let (Some(previous), Some(current)) = (previous, &active.lease) {
+                                handoff = previous.same_key(current);
+                            }
+                            connected = true;
+                        } else {
+                            // A failed handoff did not replace the usable socket.
+                            replaced = None;
+                            handoff = true;
+                            connected = self.current.borrow().is_none();
+                        }
+                    }
+                }
             }
             if connected {
-                self.reachability.install(active.connection.as_ref());
+                let active = session.as_ref().expect("opened session");
+                self.reachability
+                    .install(active.connection.as_ref(), active.lease.as_ref());
                 let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                let continuity = match *self.current.borrow() {
-                    Some(previous) if !opened => previous.continuity,
-                    _ => generation,
+                let continuity = if handoff {
+                    self.continuity.load(Ordering::Relaxed)
+                } else {
+                    self.continuity.store(generation, Ordering::Relaxed);
+                    generation
                 };
                 self.current.send_replace(Some(BusGeneration {
                     id: generation,
@@ -948,9 +1161,16 @@ impl Bus {
         }
         .await;
         match ready {
-            Ok(()) => Ok(SessionGuard(session, self)),
+            Ok(()) => Ok(SessionGuard(
+                session,
+                #[cfg(test)]
+                self,
+            )),
             Err(error) => {
-                self.discard_session(&mut session);
+                // Advertise the outage without throwing away the installed
+                // session or its key. A later caller retries the same handoff.
+                self.reachability.unpublish();
+                self.current.send_replace(None);
                 Err(error)
             }
         }
@@ -970,6 +1190,7 @@ impl Bus {
         self.retirements.finish().await;
     }
 
+    #[cfg(test)]
     fn discard_session(&self, session: &mut Option<BusSession>) {
         self.reachability.discard();
         if let Some(previous) = session.take() {
@@ -995,10 +1216,8 @@ impl Bus {
         Ok((session, self.generation.load(Ordering::SeqCst)))
     }
 
-    /// Drop the session after a reader found its connection lost,
-    /// unless it got a new connection after `generation`, which another user
-    /// may already be using. A false result does not guarantee that the newer
-    /// session is still installed.
+    /// Simulate loss of the current installed session, not a newer one.
+    #[cfg(test)]
     pub(crate) async fn forget(&self, generation: u64) -> bool {
         let mut session = self.session.lock().await;
         if self.generation.load(Ordering::SeqCst) != generation {
@@ -1032,8 +1251,7 @@ impl DocsNotices {
     }
 
     /// One round: publish every pending proposal's unsent notice, opening or
-    /// renewing the session first. A failure drops the session, so the next
-    /// round starts a fresh one, and is logged once until a round succeeds.
+    /// renewing the session first. A failure is logged once until a round succeeds.
     pub async fn publish(&self, db: &ContextDb) {
         let has_work = db
             .with_connection(|conn| proposals::unpublished(conn, 1))
@@ -1044,11 +1262,7 @@ impl DocsNotices {
         }
         let result = async {
             let session = self.bus.session().await?;
-            let published = publish_pending(db, &session.account, session.publisher.as_ref()).await;
-            if published.is_err() {
-                session.discard();
-            }
-            published
+            publish_pending(db, &session.account, session.publisher.as_ref()).await
         }
         .await;
         match result {
@@ -1156,9 +1370,8 @@ impl AttributionEvents {
     }
 
     /// Publish every unsent fact's event, a batch at a time, opening or
-    /// renewing the session first. A failure drops the session, so the next
-    /// round starts a fresh one, leaves the rest unsent, and is logged once
-    /// until a round gets through.
+    /// renewing the session first. A failure leaves the rest unsent and is
+    /// logged once until a round gets through.
     pub async fn publish(&self, db: &ContextDb) {
         let _round = self.round.lock().await;
         let has_work = db
@@ -1177,17 +1390,10 @@ impl AttributionEvents {
                 let Some(payloads) = session.payloads.as_deref() else {
                     return Err("nats_connection_absent".to_owned());
                 };
-                match publish_unsent_facts(db, &session.account, payloads).await {
-                    Ok(published) => {
-                        total += published;
-                        if published < BATCH {
-                            return Ok(total);
-                        }
-                    }
-                    Err(error) => {
-                        session.discard();
-                        return Err(error);
-                    }
+                let published = publish_unsent_facts(db, &session.account, payloads).await?;
+                total += published;
+                if published < BATCH {
+                    return Ok(total);
                 }
             }
         }
@@ -1253,6 +1459,7 @@ impl run_ends::Durable for RunEndDurable {
 
 struct RunEndBinding {
     generation: u64,
+    #[cfg(test)]
     connection: NatsConnection,
     cursor: NatsStreamCursor,
     subjects: run_ends::RunEndSubjects,
@@ -1286,6 +1493,7 @@ async fn bind_run_ends(bus: &Bus) -> Result<RunEndBinding, String> {
         })?;
     Ok(RunEndBinding {
         generation,
+        #[cfg(test)]
         connection,
         cursor,
         subjects: run_ends::RunEndSubjects::new(&account),
@@ -1322,29 +1530,14 @@ impl run_ends::Cursor for RunEndCursor {
         if self.binding.cursor.ack().await.is_ok() {
             return Ok(());
         }
-        if self.connection_lost() {
-            self.bus.forget(self.binding.generation).await;
-        }
         Err("nats_ack_failed".into())
     }
 }
 
 impl RunEndCursor {
-    fn connection_lost(&self) -> bool {
-        *self.binding.connection.connection_state().borrow()
-            != cortexkit_bus_nats::NatsConnectionState::Connected
-    }
-
     /// Retry a failed pull immediately if its connection was replaced.
     async fn rebind_after_failed_pull(&mut self) -> Result<bool, String> {
-        let replaced = {
-            let mut session = self.bus.session.lock().await;
-            let replaced = self.bus.generation.load(Ordering::SeqCst) != self.binding.generation;
-            if !replaced && self.connection_lost() {
-                self.bus.discard_session(&mut session);
-            }
-            replaced
-        };
+        let replaced = self.bus.generation() != self.binding.generation;
         if replaced {
             self.binding = bind_run_ends(&self.bus).await?;
         }

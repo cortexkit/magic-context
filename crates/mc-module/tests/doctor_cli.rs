@@ -96,11 +96,16 @@ fn live_wal_and_shm_are_unchanged_and_an_exclusive_session_lock_does_not_block_c
     fs::write(h.xdg_config.join("untouched"), b"config bytes").unwrap();
     drop(ContextDb::create_for_tests(&h.context()).unwrap());
     drop(Store::open(&h.data.join("sessions.db")).unwrap());
-    let lock = Flock::lock(
-        File::open(h.data.join("sessions.db.lock")).unwrap(),
-        FlockArg::LockExclusiveNonblock,
-    )
-    .unwrap();
+    let lock_path = h.data.join("sessions.db.lock");
+    // A sibling test's child can inherit the Store's shared lease until exec.
+    // Wait for that lease to clear before running doctor under our exclusive lock.
+    let lock = Flock::lock(File::open(&lock_path).unwrap(), FlockArg::LockExclusive)
+        .unwrap_or_else(|(_, error)| {
+            panic!(
+                "could not acquire exclusive fixture lock {} after closing the Store: {error}",
+                lock_path.display()
+            )
+        });
     let writer = Connection::open(h.context()).unwrap();
     writer.execute_batch("PRAGMA journal_mode=WAL;
         UPDATE replica_state SET held_epoch=8, held_since=1, held_why='PRIVATE_WAL_CANARY' WHERE id=1;
@@ -118,10 +123,14 @@ fn live_wal_and_shm_are_unchanged_and_an_exclusive_session_lock_does_not_block_c
     assert!(h.data.join("context.db-wal").is_file());
     assert!(h.data.join("context.db-shm").is_file());
     let before = snapshot(h.root.path());
-    let findings = h.check();
+    let [findings, full_findings] = [Mode::Quick, Mode::Full].map(|mode| {
+        runner::check(PROGRAM, mode, &h.options()).unwrap_or_else(|error| {
+            panic!("doctor {mode:?} check failed with the exclusive session lock held: {error:?}")
+        })
+    });
     assert_eq!(
         serde_json::to_value(&findings).unwrap(),
-        serde_json::to_value(h.check_mode(Mode::Full)).unwrap()
+        serde_json::to_value(full_findings).unwrap()
     );
     assert!(findings
         .findings()

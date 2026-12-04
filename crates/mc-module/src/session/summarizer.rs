@@ -632,6 +632,7 @@ impl Session {
             && newest.is_some()
             && waiting.emergency_at != newest
             && waiting.refusal.code != crate::summary::account_wait::ROUTING_NOT_READY
+            && waiting.refusal.person_ending.is_none()
         {
             return Some(AccountAdmit::Emergency(newest));
         }
@@ -704,14 +705,25 @@ impl Session {
                 .and_then(|waiting| waiting.emergency_at)
         });
         let seconds = (wait.until_ms - crate::summary::account_wait::now_ms()).max(0) / 1000;
-        tracing::info!(
-            session = %self.key.session,
-            until_at_ms = %wait.until_ms,
-            wait_secs = %seconds,
-            operation = %wait.send.name(),
-            code = %wait.code,
-            "ck-mc: session: summaries wait because the runner held back a request"
-        );
+        if wait.person_ending.is_some() {
+            tracing::info!(
+                session = %self.key.session,
+                until_at_ms = %wait.until_ms,
+                wait_secs = %seconds,
+                operation = %wait.send.name(),
+                code = %wait.code,
+                "ck-mc: session: summaries wait for a person after a child run ended"
+            );
+        } else {
+            tracing::info!(
+                session = %self.key.session,
+                until_at_ms = %wait.until_ms,
+                wait_secs = %seconds,
+                operation = %wait.send.name(),
+                code = %wait.code,
+                "ck-mc: session: summaries wait because the runner held back a request"
+            );
+        }
         self.account_wait = Some(crate::summary::account_wait::Waiting::new(
             wait,
             emergency_at,

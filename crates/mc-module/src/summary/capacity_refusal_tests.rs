@@ -228,7 +228,7 @@ async fn paused_continuation_cancels_now_and_reselects_as_an_account_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn terminal_continuation_status_supplies_the_caller_floor_at_cleanup() {
+async fn terminal_continuation_result_supplies_the_caller_floor_at_cleanup() {
     let status: RunStatus = reply("continuation.run.status.json");
     assert_eq!(status.state, states::ERROR);
     assert_eq!(status.usage.as_ref().unwrap().steps, 0);
@@ -238,12 +238,14 @@ async fn terminal_continuation_status_supplies_the_caller_floor_at_cleanup() {
 
     let client = Runner {
         status: Some(status),
+        result_after_status: Mutex::new(Some(reply("continuation.run.result.json"))),
         ..Runner::ended(RunResult::new("r1", states::ACTIVE))
     };
     let start = tokio::time::Instant::now();
     let refusal = summary_wait(&client, "account_limit_exhausted", 1).await;
     assert_eq!(start.elapsed(), RUN_TIMEOUT);
     assert!(*client.reads.lock().unwrap() > 1);
+    assert!(client.result_after_status.lock().unwrap().is_none());
     assert_eq!(*client.cancelled.lock().unwrap(), 0);
     assert_absolute_floor(&refusal, CAPTURE_CALLER_NEXT_MS);
 }

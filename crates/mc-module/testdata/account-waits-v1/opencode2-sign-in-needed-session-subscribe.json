@@ -1,0 +1,1 @@
+{"cursor":{"session":"157777c3c0bbbe94","sub_index":0,"wal_seq":4},"event":{"reason":"error","run_id":"run_0c9ea265131e9fea60f7b9ae","type":"run_finished"},"kind":"control","run_id":"run_0c9ea265131e9fea60f7b9ae","runner_event":"run_ended","seq":7,"state":"error"}

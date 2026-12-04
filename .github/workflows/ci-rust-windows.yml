@@ -182,6 +182,7 @@ jobs:
           timeout-minutes: "35"
       - &windows-download
         name: Download lib archive
+        id: download-archive
         shell: bash
         timeout-minutes: 5
         env:
@@ -194,9 +195,14 @@ jobs:
         timeout-minutes: ${{ fromJSON(env.MC_WINDOWS_LIB_STEP_CAPS)[matrix.part] }}
         run: bash scripts/ci/rust-windows-lib-part.sh "${{ matrix.mode }}" "${{ matrix.part }}"
       - name: Check every selected test executed and print timings
-        if: ${{ always() && (steps.lib.outcome == 'success' || steps.lib.outcome == 'failure' || steps.lib.outcome == 'cancelled') }}
+        if: ${{ always() }}
         shell: bash
         timeout-minutes: 2
+        env:
+          MC_WINDOWS_LIB_MODE: ${{ matrix.mode }}
+          MC_WINDOWS_LIB_OUTCOME: ${{ steps.lib.outcome }}
+          MC_WINDOWS_LIB_ARCHIVE: ${{ steps.archive.outcome }}
+          MC_WINDOWS_LIB_DOWNLOAD: ${{ steps.download-archive.outcome }}
         run: bash scripts/ci/rust-windows-lib-results.sh "${{ matrix.part }}"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -253,9 +259,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MC_WINDOWS_CARGO_TEST_OUTCOMES: ${{ toJSON(needs.rust-windows-lib-archive.outputs) }}
         run: |
-          set -o pipefail
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" |
-            python3 scripts/ci/rust-windows-lib-summary.py "$MC_WINDOWS_LIB_PARTS"
+          artifacts=target/windows-rust-lib-summary
+          if ! gh run download "$GITHUB_RUN_ID" --pattern "rust-windows-lib-logs-*-$GITHUB_RUN_ATTEMPT" --dir "$artifacts"; then
+            echo '::warning::Some or all partition artifacts were unavailable; checking job records for missing outcomes.'
+          fi
+          if ! jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"); then
+            echo '::warning::Job records unavailable; summarizing from partition outcomes only.'
+            jobs='[]'
+          fi
+          python3 scripts/ci/rust-windows-lib-summary.py "$MC_WINDOWS_LIB_PARTS" "$artifacts" <<< "$jobs"
 
   rust-windows-lib-timing:
     name: Rust (Windows x64 lib timing)
