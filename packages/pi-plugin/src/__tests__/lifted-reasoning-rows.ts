@@ -43,7 +43,7 @@ export function items(itemText: string, phase?: string) {
 
 export type LiftedRow = { name: string; content: unknown[]; item: string };
 
-/** Report section 4: every relation the host produced, in its own words. */
+/** Every relation the host produced, as the host produced it. */
 export const LIFTED_ROWS: LiftedRow[] = [
 	{
 		name: "think at start",

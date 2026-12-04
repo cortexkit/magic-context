@@ -223,7 +223,7 @@ test("reasoning clearing takes the lifted span out of the stored item, and the c
 		expect(aborted).toBe(false);
 		expect(first.stored).toBe(STORED);
 		expect(first.wire).toContain(STORED);
-		// Clear every assistant's reasoning from now on, as a busting pass with
+		// Clear every assistant's reasoning from now on, as reasoning clearing with
 		// keep_reasoning_tokens 0 records it; each later pass replays it.
 		updateSessionMeta(db, sessionId, { clearedReasoningThroughTag: 1_000 });
 		const second = await pass();
