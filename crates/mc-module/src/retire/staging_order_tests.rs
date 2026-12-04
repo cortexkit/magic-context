@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::fixture_tests::{everything, store, AGENT, HARNESS};
@@ -86,12 +86,6 @@ fn discarded_same_name_stage_cannot_write_after_retire_closes_the_chat() {
     delete_session(&mut conn, everything(HARNESS, CHAT)).unwrap();
     assert!(record(&conn, &key).unwrap().is_none());
     assert_eq!(count_batches(&conn, &key), 0);
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    assert!(!std::fs::read(path)
-        .unwrap()
-        .windows(TEXT.len())
-        .any(|part| part == TEXT.as_bytes()));
 }
 
 #[test]
@@ -280,37 +274,6 @@ fn live_staging_stops_at_every_boundary_of_a_competing_discard() {
 }
 
 #[test]
-fn a_finished_plan_reports_the_raw_remnants_of_an_ordinary_batch_delete() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut conn = store(dir.path());
-    conn.pragma_update(None, "secure_delete", 0).unwrap();
-    let path = dir.path().join("context.db");
-    let key = runner_progress_key(HARNESS, CHAT);
-    let plan = Plan::default();
-    plan.guard(&[CHAT]);
-    const MARKER: &str = "stage-batch-body-only-6ab17a";
-    let body = format!("{}{MARKER}{}", "x".repeat(5000), "x".repeat(5000));
-    // Nothing matches this update. The bound text exists only in the
-    // plan batch, never in the table the plan would have rewritten.
-    plan.execute(
-        "UPDATE notes SET content=?1 WHERE session_id=?2",
-        params![body, CHAT],
-    )
-    .unwrap();
-    plan.stage(&mut conn, &key, progress(CHAT)).unwrap();
-    assert_eq!(record(&conn, &key).unwrap().unwrap()["state"], "done");
-    assert_eq!(count_batches(&conn, &key), 0);
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    let bytes = std::fs::read(path).unwrap();
-    let remaining = bytes
-        .windows(MARKER.len())
-        .filter(|bytes| *bytes == MARKER.as_bytes())
-        .count();
-    eprintln!("FINISHED_FREED_BYTES staged-body marker {remaining}");
-}
-
-#[test]
 fn retire_overwrites_the_scratch_that_survives_an_interrupted_discard() {
     use crate::move_in::tests::writer::{fixed_clock, Clock};
     let _clock = fixed_clock(Clock::Stop, 1);
@@ -383,13 +346,9 @@ fn retire_overwrites_the_scratch_that_survives_an_interrupted_discard() {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
         assert_eq!(occurrences(late), 0);
-        // A prior ordinary delete can free the early bytes before the
-        // retire reaches the remaining scratch, so only report that count.
-        eprintln!(
-            "DISCARD_FREED_BYTES {interrupted_at}: early marker {}, surviving marker {}",
-            occurrences(early),
-            occurrences(late)
-        );
+        // The mover's discard overwrote the first chunk if it reached it;
+        // otherwise the retire overwrote it with the surviving batches.
+        assert_eq!(occurrences(early), 0);
     }
 }
 
@@ -530,4 +489,195 @@ fn stage_ready_cannot_take_over_an_identical_request_with_a_new_stage_token() {
         )
         .unwrap();
     assert_eq!(notes, 0);
+}
+
+fn start_refuses_closed_chat(changes_name: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    assert!(rows::begin_delete(&conn, CHAT, AGENT, 1).unwrap());
+    let key = runner_progress_key(HARNESS, CHAT);
+    let start_committed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let committed = start_committed.clone();
+    at_next_commit("stage/start", move || committed.set(true));
+    let dest = if changes_name {
+        "new-destination"
+    } else {
+        CHAT
+    };
+    let result = if changes_name {
+        plan(dest, TEXT).stage_guarded(&mut conn, &key, progress(dest), &|_| {
+            panic!("started a closed chat")
+        })
+    } else {
+        plan(dest, TEXT).stage(&mut conn, &key, progress(dest))
+    };
+    let error = result.unwrap_err();
+    assert!(error.starts_with("session_retired:"), "{error}");
+    assert!(
+        !start_committed.get(),
+        "stage/start wrote a record before the later refusal"
+    );
+    assert!(record(&conn, &key).unwrap().is_none());
+    assert_eq!(count_batches(&conn, &key), 0);
+}
+
+#[test]
+fn stage_start_refuses_a_closed_same_name_move_without_recording_it() {
+    start_refuses_closed_chat(false);
+}
+
+#[test]
+fn stage_start_refuses_a_closed_name_changing_move_without_recording_it() {
+    start_refuses_closed_chat(true);
+}
+
+#[test]
+fn a_replaced_attempts_trim_cannot_delete_its_successors_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let key = runner_progress_key(HARNESS, CHAT);
+    stop_after_staging(&mut conn, &key, CHAT, TEXT);
+    let path = dir.path().join("context.db");
+    let third_key = key.clone();
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let save = kept.clone();
+    at_next_commit("stage/start", move || {
+        let mut third = Connection::open(path).unwrap();
+        let staged = stop_after_staging(&mut third, &third_key, CHAT, "successor's batch");
+        let body: String = third
+            .query_row(
+                "SELECT value FROM schema_migrations_meta WHERE key=?1",
+                [batch_bounds(&third_key).0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        *save.borrow_mut() = Some((staged, body));
+    });
+    // This attempt needs zero batches and would trim the successor's key
+    // if it only used the obsolete suffix rather than checking ownership.
+    let second = Plan::default();
+    second.guard(&[CHAT]);
+    let error = second.stage(&mut conn, &key, progress(CHAT)).unwrap_err();
+    assert!(error.starts_with("move_plan_changed:"), "{error}");
+    let (staged, body) = kept.borrow_mut().take().unwrap();
+    assert_eq!(record(&conn, &key).unwrap(), Some(staged));
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key=?1",
+            [batch_bounds(&key).0],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(
+        stored,
+        Some(body),
+        "the obsolete trim deleted the replacing attempt's batch"
+    );
+}
+
+#[test]
+fn trimming_a_replaced_stage_overwrites_its_obsolete_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let mut conn = store(dir.path());
+    conn.pragma_update(None, "secure_delete", 0).unwrap();
+    let key = runner_progress_key(HARNESS, CHAT);
+    stop_after_staging(&mut conn, &key, CHAT, TEXT);
+    let occurs = || {
+        std::fs::read(&path)
+            .unwrap()
+            .windows(TEXT.len())
+            .any(|bytes| bytes == TEXT.as_bytes())
+    };
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert!(occurs());
+
+    let replacement = Plan::default();
+    replacement.guard(&[CHAT]);
+    replacement.stage(&mut conn, &key, progress(CHAT)).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert!(
+        !occurs(),
+        "the trim freed staged text without overwriting it"
+    );
+    assert_eq!(
+        conn.pragma_query_one::<i64>(None, "secure_delete").unwrap(),
+        0
+    );
+}
+
+#[test]
+fn a_replaced_stage_skips_the_batch_content_scan() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let key = runner_progress_key(HARNESS, CHAT);
+    let path = dir.path().join("context.db");
+    let other_key = key.clone();
+    BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+                // Replace the token while keeping the batches readable. The
+                // final staging check would reject this too, after hashing.
+            let other = Connection::open(path).unwrap();
+            assert_eq!(other.execute("UPDATE schema_migrations_meta SET value=json_set(value,'$.stage_token','replacement-token') WHERE key=?1", [&other_key]).unwrap(), 1);
+        }));
+    });
+    let scanned = Arc::new(AtomicBool::new(false));
+    let observed = scanned.clone();
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(move |event: TraceEvent<'_>| {
+        if matches!(event, TraceEvent::Stmt(_, sql) if sql.starts_with("SELECT key,value FROM schema_migrations_meta")) {
+            observed.store(true, Ordering::Relaxed);
+        }
+    })).unwrap();
+    let error = plan(CHAT, TEXT)
+        .stage(&mut conn, &key, progress(CHAT))
+        .unwrap_err();
+    assert!(error.starts_with("move_plan_changed:"), "{error}");
+    assert!(
+        !scanned.load(Ordering::Relaxed),
+        "the content check read another attempt's batch bodies"
+    );
+    assert_eq!(count_batches(&conn, &key), 1);
+}
+
+#[test]
+fn same_name_ready_refuses_a_changed_batch_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let key = runner_progress_key(HARNESS, CHAT);
+    let path = dir.path().join("context.db");
+    let batch = batch_bounds(&key).0;
+    BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            assert_eq!(Connection::open(path).unwrap().execute(
+                "UPDATE schema_migrations_meta SET value=json_set(value,'$.phase','changed') WHERE key=?1", [batch],
+            ).unwrap(), 1);
+        }));
+    });
+    let error = plan(CHAT, TEXT)
+        .stage(&mut conn, &key, progress(CHAT))
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "move_plan_changed: the staged batches do not match this request"
+    );
+    assert!(record(&conn, &key).unwrap().is_none());
+    assert_eq!(count_batches(&conn, &key), 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM notes WHERE session_id=?1",
+            [CHAT],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }

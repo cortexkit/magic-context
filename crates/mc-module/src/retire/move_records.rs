@@ -31,7 +31,7 @@ pub(crate) struct MoveRecords {
     unfinished: HashMap<String, Vec<String>>,
     unowned: BTreeMap<&'static str, usize>,
     unowned_legacy_fences: BTreeSet<String>,
-    pub(crate) saw_staging: bool,
+    pub(crate) saw_scratch: bool,
 }
 
 impl MoveRecords {
@@ -142,7 +142,7 @@ impl MoveRecords {
         plugin_aliases(fences, renumber, rekey);
         for (family, records) in families.into_iter().zip(candidates) {
             for (key, entry) in records {
-                snapshot.saw_staging |=
+                snapshot.saw_scratch |=
                     family != crate::move_in::FENCE_PREFIX && entry.value["state"] == "staging";
                 if family != crate::move_in::FENCE_PREFIX && entry.value["state"] == "staging" {
                     continue;
@@ -170,6 +170,16 @@ impl MoveRecords {
                     *snapshot.unowned.entry(family).or_default() += 1;
                 }
             }
+        }
+        // A restart also needs source harnesses for batches whose progress
+        // record is already gone. Check just the batch key family's range.
+        if !snapshot.saw_scratch {
+            let prefix = crate::move_batches::BATCH_PREFIX;
+            let end = format!("{};", prefix.trim_end_matches(':'));
+            snapshot.saw_scratch = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?1 AND key < ?2)",
+                params![prefix, end], |row| row.get(0),
+            )?;
         }
         Ok(snapshot)
     }
@@ -268,12 +278,102 @@ pub(crate) fn remove_staging(
     conn: &mut Connection,
     chat: &str,
     harnesses: &std::collections::BTreeSet<String>,
-) -> Result<u64, String> {
-    let mut removed = 0;
-    for (key, record) in staging_records(conn, chat, harnesses)? {
-        removed += crate::move_batches::discard_staging(conn, &key, Some(&record))?;
+) -> Result<RemovedStaging, String> {
+    let mut removed = RemovedStaging::default();
+    let result = sweep_staging(conn, chat, harnesses, &mut removed);
+    if removed.orphan_batches > 0 {
+        tracing::warn!(session = %chat, batches = removed.orphan_batches, "ck-mc: retire: overwrote prepared move batches with no progress record for the closed chat");
     }
-    Ok(removed)
+    result.map(|()| removed)
+}
+
+#[derive(Default)]
+pub(crate) struct RemovedStaging {
+    pub(crate) rows: u64,
+    pub(crate) orphan_batches: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_ORPHAN_BATCH_ERASE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn sweep_staging(
+    conn: &mut Connection,
+    chat: &str,
+    harnesses: &BTreeSet<String>,
+    removed: &mut RemovedStaging,
+) -> Result<(), String> {
+    use crate::move_batches::{discard_staging, erase_orphan_batches, OrphanBatches};
+
+    let candidates = progress_candidates(chat, harnesses);
+    let mut open = BTreeSet::new();
+    // A competing discard can take over between our read and first write,
+    // or between chunks. Re-read all candidate keys before calling it done.
+    for _ in 0..3 {
+        let pending = pending_scratch(conn, &candidates, &open)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for (key, record) in pending {
+            if let Some(record) = record {
+                removed.rows += discard_staging(conn, key, Some(&record))?;
+            } else {
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_ORPHAN_BATCH_ERASE.with_borrow_mut(Option::take) {
+                    hook();
+                }
+                match erase_orphan_batches(conn, key, chat)? {
+                    OrphanBatches::Removed(count) => {
+                        removed.rows += count;
+                        removed.orphan_batches += count;
+                    }
+                    OrphanBatches::ChatOpen => {
+                        open.insert(key);
+                    }
+                    OrphanBatches::PlanAppeared => (),
+                }
+            }
+        }
+    }
+    if pending_scratch(conn, &candidates, &open)?.is_empty() {
+        return Ok(());
+    }
+    Err("prepared move records or batches remain after three cleanup passes".into())
+}
+
+fn pending_scratch<'a>(
+    conn: &Connection,
+    candidates: &'a [(String, Option<String>)],
+    open: &BTreeSet<&str>,
+) -> Result<Vec<(&'a str, Option<Value>)>, String> {
+    let mut pending = Vec::new();
+    for (key, fence) in candidates {
+        match crate::move_batches::record(conn, key)? {
+            Some(record) if record["state"] == "staging" => {
+                if move_holds_stage(conn, fence.as_deref())? {
+                    return Err(format!("prepared move {key} still has a moving fence"));
+                }
+                pending.push((key.as_str(), Some(record)));
+            }
+            None if !open.contains(key.as_str())
+                && crate::move_batches::has_plan_batches(conn, key)
+                    .map_err(|error| error.to_string())? =>
+            {
+                pending.push((key.as_str(), None));
+            }
+            _ => (),
+        }
+    }
+    Ok(pending)
+}
+
+fn move_holds_stage(conn: &Connection, fence: Option<&str>) -> Result<bool, String> {
+    let Some(fence) = fence else {
+        return Ok(false);
+    };
+    Ok(crate::move_batches::record(conn, fence)?
+        .is_some_and(|fence| matches!(text(&fence, "state"), Some("moving" | "prepared"))))
 }
 
 pub(crate) fn staging_records(
@@ -286,12 +386,8 @@ pub(crate) fn staging_records(
         if let Some(record) =
             crate::move_batches::record(conn, &key)?.filter(|v| v["state"] == "staging")
         {
-            if let Some(fence) = fence {
-                if crate::move_batches::record(conn, &fence)?.is_some_and(|fence| {
-                    matches!(text(&fence, "state"), Some("moving" | "prepared"))
-                }) {
-                    continue;
-                }
+            if move_holds_stage(conn, fence.as_deref())? {
+                continue;
             }
             records.push((key, record));
         }

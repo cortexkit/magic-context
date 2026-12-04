@@ -2289,6 +2289,7 @@ async fn retire_rehearse_on_store_copies() {
             .unwrap_or("?");
         let numbers: Vec<String> = [
             "context_rows",
+            "orphan_move_batches",
             "excerpts_cleared",
             "copies_cleared",
             "quotes_removed",

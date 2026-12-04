@@ -632,6 +632,69 @@ fn plugin_move_takes_back_its_saved_state_when_retire_closes_before_final_fence(
 /// write transactions and the longest write-lock hold, with and without
 /// it, six times each in turn.
 #[test]
+#[ignore = "measure one same-name staging transaction with a large progress record"]
+fn same_name_stage_batch_with_large_progress_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    drop(ContextDb::create_for_tests(&path).unwrap());
+    let mut conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+    let chat = "large-stage-chat";
+    let plan = crate::move_batches::Plan::default();
+    plan.guard(&[chat]);
+    plan.phase("test/note");
+    plan.execute("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES (?1,'pi','prepared note',1,1)", params![chat]).unwrap();
+    let key = crate::move_renumber::record_key("pi", chat);
+    let endpoints = (1..=3_700)
+        .map(|i| {
+            (
+                i,
+                format!("source-mid-{i:06}-0123456789ab"),
+                format!("target-mid-{i:06}-0123456789ab"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let size = std::rc::Rc::new(std::cell::Cell::new(0i64));
+    let measured = size.clone();
+    let lookup = key.clone();
+    at_next_commit("stage/start", move || {
+        measured.set(
+            Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT length(CAST(value AS BLOB)) FROM schema_migrations_meta WHERE key=?1",
+                    [lookup],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+        );
+    });
+    samples();
+    plan.stage(
+        &mut conn,
+        &key,
+        serde_json::json!({"summary_endpoints":endpoints}),
+    )
+    .unwrap();
+    assert!(
+        (250_000..=270_000).contains(&size.get()),
+        "progress bytes: {}",
+        size.get()
+    );
+    let holds = samples();
+    let batches = holds
+        .iter()
+        .filter(|(phase, _)| phase == "stage/batch")
+        .collect::<Vec<_>>();
+    assert_eq!(batches.len(), 1);
+    eprintln!(
+        "same-name staging: {}-byte record, one stage/batch hold through COMMIT {:?}",
+        size.get(),
+        batches[0].1
+    );
+}
+
+#[test]
 #[ignore = "30,000-message move measured with and without the retire's bookkeeping"]
 fn retire_bookkeeping_cost_on_a_thirty_thousand_message_move() {
     for on in [true, false].repeat(6) {

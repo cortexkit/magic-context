@@ -472,7 +472,7 @@ pub(super) fn take_back_if_retired<T>(
 ) -> Result<T, String> {
     match fenced {
         Err(error) if error.starts_with(SESSION_RETIRED) => {
-            store.clear_session_counted(key)?;
+            store.clear_session_overwriting(key)?;
             Err(error)
         }
         other => other,

@@ -214,6 +214,26 @@ fn assert_rejects_unclassified_key(label: &str, conn: &Connection) {
 }
 
 #[test]
+fn chunk_scope_cache_revisions_are_known_and_kept_when_a_chat_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let cache_keys = [
+        "chunk_scope_repair_revision",
+        "chunk_scope_repair_binding_revision",
+        "chunk_scope_repair_row_revision",
+    ];
+    let revision = "5334366e1d7ec677f762c15f93e77fd4";
+    for key in cache_keys {
+        save(&conn, key, revision);
+    }
+    assert!(super::unknown(&conn).unwrap().is_empty());
+    delete_session(&mut conn, everything(HARNESS, "retired-chat")).unwrap();
+    for key in cache_keys {
+        assert_eq!(read(&conn, key).as_deref(), Some(revision), "{key}");
+    }
+}
+
+#[test]
 fn shared_context_openers_reject_an_unclassified_key_at_the_write() {
     use crate::context_db::ContextDb;
 

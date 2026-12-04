@@ -38,14 +38,27 @@ fn doctor_names_indexed_preparations_after_an_interrupted_discard() {
         );
         let staged = record(&conn, &plan_key).unwrap().unwrap();
         assert_eq!(staged["state"], "staging");
-        crate::retire::rows::leave_stored(
-            &conn,
-            chat,
-            "retired-agent",
-            crate::retire::deciding::MOVE_UNFINISHED,
+        use crate::retire::{
+            deciding::{mark, ToMark, MOVE_UNFINISHED},
+            Done,
+        };
+        let decided = mark(
+            &mut conn,
+            vec![ToMark {
+                session: chat.to_owned(),
+                agent: "retired-agent".into(),
+                named: ["retired-agent".to_owned()].into_iter().collect(),
+                holders: vec![],
+            }],
+            &[],
+            None,
             1,
         )
         .unwrap();
+        assert_eq!(
+            decided,
+            [(chat.to_owned(), Done::LeftStored(MOVE_UNFINISHED))]
+        );
         let mut findings = Vec::new();
         assert!(super::retire_left_stored(&conn, &[], &mut findings)
             .unwrap()

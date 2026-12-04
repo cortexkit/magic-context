@@ -55,6 +55,8 @@ impl SearchOwnerWarnings {
 pub(crate) struct Removed {
     /// Rows deleted, across every table.
     pub rows: u64,
+    /// Prepared move batches overwritten after finding no progress record.
+    pub orphan_move_batches: u64,
     /// Chat excerpts cleared from kept classification rows.
     pub excerpts: u64,
     /// Other sessions' records of the summarizer's second turn (its stored
@@ -132,7 +134,7 @@ pub(crate) fn delete_with_move_records(
     records: &MoveRecords,
 ) -> Result<Removed, String> {
     let mut harnesses = BTreeSet::new();
-    if records.saw_staging {
+    if records.saw_scratch {
         for table in super::holders::harness_tables(conn).map_err(|error| error.to_string())? {
             harnesses.extend(
                 super::holders::table_harnesses(conn, &table, target.session)
@@ -194,7 +196,9 @@ fn delete_overwriting(
     }
     let steps = steps(conn)?;
     let mut removed = Removed::default();
-    removed.rows += super::move_records::remove_staging(conn, session, harnesses)?;
+    let staging = super::move_records::remove_staging(conn, session, harnesses)?;
+    removed.rows += staging.rows;
+    removed.orphan_move_batches = staging.orphan_batches;
     {
         // Save which facts, items and shared observations are the chat's
         // before any of them goes, so their copies can be found after (see

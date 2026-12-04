@@ -557,14 +557,7 @@ impl Plan {
         if replaced {
             // A replacement may need fewer batches. Only trim the previous
             // attempt's suffix while we still own the staging record.
-            let result = trim_replaced_batches(&mut writer, key, &stage_bytes, &guarded, total);
-            if let Err(error) = result {
-                drop(writer);
-                if error.starts_with("session_retired:") {
-                    discard_retired_staging(conn, key, &record)?;
-                }
-                return Err(error);
-            }
+            trim_replaced_batches(&mut writer, key, &stage_bytes, total)?;
         }
         let mut source = batches.into_iter().enumerate();
         let mut pending = std::collections::VecDeque::new();
@@ -602,7 +595,7 @@ impl Plan {
                 Err(error) => {
                     if error.starts_with("session_retired:") {
                         drop(writer);
-                        discard_retired_staging(conn, key, &record)?;
+                        discard_staging(conn, key, Some(&record))?;
                     }
                     return Err(error);
                 }
@@ -647,10 +640,10 @@ impl Plan {
         });
         if let Err(error) = activated {
             drop(writer);
-            if error.starts_with("session_retired:") {
-                discard_retired_staging(conn, key, &staged_record)?;
-            } else if error != STAGE_REPLACED
-                && (activate.is_some() || error.starts_with("move_plan_changed:"))
+            if error != STAGE_REPLACED
+                && (activate.is_some()
+                    || error.starts_with("move_plan_changed:")
+                    || error.starts_with("session_retired:"))
             {
                 // A missing batch may be the result of a concurrent discard.
                 // Both discards check the record in every transaction, so
@@ -670,7 +663,6 @@ fn trim_replaced_batches(
     writer: &mut Writer<'_>,
     key: &str,
     staged: &str,
-    guarded: &[String],
     total: usize,
 ) -> Result<(), String> {
     let (first, end) = batch_bounds(key);
@@ -687,28 +679,46 @@ fn trim_replaced_batches(
         keys.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?
     };
-    for batch in obsolete {
-        writer.transaction("stage/discard", |tx| {
-            check_stage(tx, key, staged, guarded)?;
-            tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [&batch])
-                .map_err(|error| error.to_string())?;
-            Ok(())
-        })?;
+    if obsolete.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let before = enable_overwriting(writer)?;
+    let trimmed = (|| {
+        for batch in obsolete {
+            writer.transaction("stage/discard", |tx| {
+                // This attempt named its chats at stage/start. As long as
+                // it still owns the record, a retire cannot close them.
+                check_stage_record(tx, key, staged)?;
+                tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [&batch])
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })();
+    restore_overwriting(writer, before, trimmed)
 }
 
-fn discard_retired_staging(conn: &mut Connection, key: &str, record: &Value) -> Result<(), String> {
+fn enable_overwriting(conn: &Connection) -> Result<i64, String> {
     let before: i64 = conn
         .pragma_query_value(None, "secure_delete", |row| row.get(0))
         .map_err(|error| error.to_string())?;
     conn.pragma_update(None, "secure_delete", 1)
         .map_err(|error| error.to_string())?;
-    let discarded = discard_staging(conn, key, Some(record));
+    Ok(before)
+}
+
+fn restore_overwriting<T>(
+    conn: &Connection,
+    before: i64,
+    result: Result<T, String>,
+) -> Result<T, String> {
     let restored = conn
         .pragma_update(None, "secure_delete", before)
         .map_err(|error| error.to_string());
-    discarded.map(|_| ()).and(restored)
+    let value = result?;
+    restored?;
+    Ok(value)
 }
 
 type Activate<'a> = dyn Fn(&Connection) -> Result<(), String> + 'a;
@@ -802,6 +812,16 @@ pub(crate) fn hash_frame(hash: &mut Sha256, bytes: &[u8]) {
 /// Staging never changes chat rows. Discard only the incomplete plan we
 /// observed, and never an applying plan another mover has since started.
 pub(crate) fn discard_staging(
+    conn: &mut Connection,
+    key: &str,
+    expected: Option<&Value>,
+) -> Result<u64, String> {
+    let before = enable_overwriting(conn)?;
+    let discarded = discard_staging_overwriting(conn, key, expected);
+    restore_overwriting(conn, before, discarded)
+}
+
+fn discard_staging_overwriting(
     conn: &mut Connection,
     key: &str,
     expected: Option<&Value>,
@@ -909,6 +929,44 @@ pub(crate) fn erase_plan_batches(tx: &Connection, key: &str) -> rusqlite::Result
         params![start, end],
     )
     .map(|rows| rows as u64)
+}
+
+pub(crate) fn has_plan_batches(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    let (start, end) = batch_bounds(key);
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+         WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
+         AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]')",
+        params![start, end], |row| row.get(0),
+    )
+}
+
+pub(crate) enum OrphanBatches {
+    Removed(u64),
+    PlanAppeared,
+    ChatOpen,
+}
+
+/// A batch under a closed source chat's exact key cannot be live without
+/// a progress record. Check both facts before overwriting its bytes.
+pub(crate) fn erase_orphan_batches(
+    conn: &mut Connection,
+    key: &str,
+    chat: &str,
+) -> Result<OrphanBatches, String> {
+    let before = enable_overwriting(conn)?;
+    let removed = transaction(conn, "retire/orphan_batches", |tx| {
+        if !crate::retire::rows::closed_chat(tx, chat).map_err(|error| error.to_string())? {
+            return Ok(OrphanBatches::ChatOpen);
+        }
+        if raw_record(tx, key)?.is_some() {
+            return Ok(OrphanBatches::PlanAppeared);
+        }
+        erase_plan_batches(tx, key)
+            .map(OrphanBatches::Removed)
+            .map_err(|error| error.to_string())
+    });
+    restore_overwriting(conn, before, removed)
 }
 
 pub(crate) fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {

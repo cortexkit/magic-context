@@ -30,7 +30,7 @@ use Class::*;
 // runtime: a new family is left untouched and counted by `ck doctor`.
 const FAMILIES: &[(&str, Class)] = &[
     // The 0.49 plugin and CLI read this as a stand-down marker. They refuse
-    // stores above version 95, so the marker can go with the chat here.
+    // the module's newer store schema, so the marker can go with the chat.
     (move_in::FENCE_PREFIX, MoveRecord),
     (move_in::RUNNER_PROGRESS_PREFIX, MoveRecord),
     (move_renumber::PROGRESS_PREFIX, MoveRecord),
@@ -64,7 +64,10 @@ const FAMILIES: &[(&str, Class)] = &[
     ("v22_legacy_memory_backfill_cursor", Global),
     ("install_instance_id", Global),
     ("tag_revision_incarnation", Global),
+    // Store-wide cache stamps from the plugin: random revisions, no chat data.
     ("chunk_scope_repair_revision", Global),
+    ("chunk_scope_repair_binding_revision", Global),
+    ("chunk_scope_repair_row_revision", Global),
     ("dreamer_tick_last_failure", Global),
     ("opencode2_hidden_children:", Global),
     ("opencode2_hidden_children_cleanup_complete", Global),

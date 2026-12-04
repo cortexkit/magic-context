@@ -304,6 +304,7 @@ fn final_fence_fault_holds_the_move_and_does_not_take_back_destination_state() {
 
 #[test]
 fn same_name_runner_move_takes_back_its_saved_state_when_retire_closes_before_final_fence() {
+    const MARKER: &str = "saved-session-payload-marker-6af415";
     let fixture = Fixture::new();
     let req: MoveRequest = serde_json::from_value(json!({
         "session":{"runner":"target-runner","harness":"opencode2","session":"shared"},
@@ -321,6 +322,16 @@ fn same_name_runner_move_takes_back_its_saved_state_when_retire_closes_before_fi
     runner::BEFORE_FINAL_FENCE.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move || {
             assert!(Store::open(&sessions).unwrap().has_rows(&target).unwrap());
+            // Mark the persisted payload (not its primary key), so the
+            // test checks that take-back overwrites the saved state's bytes.
+            let conn = Connection::open(&sessions).unwrap();
+            assert_eq!(conn.execute(
+                "UPDATE sessions SET state=json_set(state,'$.pending_keep',json_array(json_array(?4,'part')))
+                 WHERE runner=?1 AND harness=?2 AND session=?3",
+                params![target.runner, target.harness, target.session, MARKER],
+            ).unwrap(), 1);
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            assert!(std::fs::read(&sessions).unwrap().windows(MARKER.len()).any(|bytes| bytes == MARKER.as_bytes()));
             close(&Connection::open(path).unwrap(), &target.session);
         }));
     });
@@ -335,6 +346,15 @@ fn same_name_runner_move_takes_back_its_saved_state_when_retire_closes_before_fi
         &fence_key(&req.session.harness, &req.session.session)
     )
     .is_none());
+    let path = fixture.path("sessions.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert!(!std::fs::read(path)
+        .unwrap()
+        .windows(MARKER.len())
+        .any(|bytes| bytes == MARKER.as_bytes()));
 }
 
 #[tokio::test(start_paused = true)]

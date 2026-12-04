@@ -743,7 +743,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             Some(harnesses) => harnesses,
             // On retry the original decision is durable. A staging writer
             // can no longer introduce scratch for this closed id.
-            None if move_records.saw_staging => self.holders(session, &[]).await?.harnesses(),
+            None if move_records.saw_scratch => self.holders(session, &[]).await?.harnesses(),
             None => BTreeSet::new(),
         };
         let removed = {
@@ -782,6 +782,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             agent = %agent,
             session = %session,
             context_rows = removed.rows,
+            orphan_move_batches = removed.orphan_move_batches,
             excerpts_cleared = removed.excerpts,
             copies_cleared = removed.scrubbed,
             quotes_removed = removed.quotes,
