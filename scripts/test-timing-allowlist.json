@@ -1,8 +1,4 @@
 {
-  "packages/e2e-tests/src/opencode2-runner/plugin-activation.test.ts": {
-    "elapsed-bound": 1,
-    "reason": "leftover: decided by real time, to be rewritten"
-  },
   "packages/e2e-tests/tests/dreamer-host-timeout.test.ts": {
     "elapsed-bound": 1,
     "reason": "leftover: decided by real time, to be rewritten"
