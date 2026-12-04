@@ -1291,7 +1291,7 @@ async fn a_release_without_a_holder_box_names_no_computer() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, SESSION_MOVED);
-    assert_eq!(refused.detail, Some(json!({})));
+    assert_eq!(refused.detail, Some(json!({"session": key("s1")})));
     assert!(!refused.message.contains("mac-b"), "{}", refused.message);
     let refused = f.prepare(OTHER_CUT, &["s1"]).await.unwrap_err();
     assert_eq!(refused.code, RefusalCode::UnknownRef);

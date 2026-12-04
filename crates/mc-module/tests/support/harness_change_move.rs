@@ -3,6 +3,7 @@ use cortexkit_role_compaction::read::Role;
 use mc_module::move_in::{move_in, MoveRequest, Moved};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
 const PROJECT: &str = "git:synthetic-move";
@@ -411,6 +412,61 @@ fn remember_sample(mut value: Value, path: &str) {
     }
 }
 
+const LOCAL_MOVE_V2: &str = "mc-app-read-local-move-samples-v2";
+
+fn remember_local_move_samples(samples: [(&str, Value); 3]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join(LOCAL_MOVE_V2);
+    let mut names: Vec<_> = samples.iter().map(|(name, _)| *name).collect();
+    for (name, value) in samples {
+        remember_sample(value, &format!("{LOCAL_MOVE_V2}/{name}"));
+    }
+    names.push("README.md");
+    names.sort_unstable();
+    let sums: String = names
+        .into_iter()
+        .map(|name| {
+            format!(
+                "{:x}  {name}\n",
+                Sha256::digest(std::fs::read(root.join(name)).unwrap())
+            )
+        })
+        .collect();
+    let path = root.join("SHA256SUMS");
+    if std::env::var_os("MC_WRITE_MOVE_APP_SAMPLES").is_some() {
+        std::fs::write(&path, &sums).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), sums);
+}
+
+#[test]
+fn published_local_move_v1_sample_files_are_unchanged() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/mc-app-read-local-move-samples-v1");
+    for (name, sha) in [
+        (
+            "README.md",
+            "4ef362feced58a8320d5024769fed1d7185cff597ef1f8c873a8d61fcdb913d2",
+        ),
+        (
+            "SHA256SUMS",
+            "c8c16913cfb225ca1d3b6b4fa27caa482acaaec3b7c4d6bfab80a157273034c4",
+        ),
+        (
+            "context-states-session-moved.json",
+            "c4184b8b468ac24d0d5c435d5d0e1282edc7a9dd0e9ca20aa0bf2c1bcdc984e5",
+        ),
+    ] {
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            sha,
+            "changed v1 file {name}"
+        );
+    }
+}
+
 async fn start_destination(
     source: &InProcess,
     mut config: SessionConfig,
@@ -552,6 +608,7 @@ async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
             let refusal = &after_setup["source"][op];
             assert_eq!(refusal["code"], "session_moved");
             assert_eq!(refusal["detail"]["moved_to"], json!(target_key));
+            assert_eq!(refusal["detail"]["session"], json!(source_key), "{op}");
         }
         assert_eq!(
             after_setup["sessions.page"]["sessions"]
@@ -573,10 +630,42 @@ async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
         };
         assert_eq!(watch_refusal, after_setup["source"]["context.states"]);
         if translated {
-            remember_sample(
-                watch_refusal,
-                "mc-app-read-local-move-samples-v1/context-states-session-moved.json",
+            let watch_params = json!({"sessions":[target_key, alias]});
+            let multi_refusal = serving_target
+                .app_watch("late-multi-app".into(), watch_params.clone())
+                .await
+                .err()
+                .expect("a new watch was accepted with a moved second chat");
+            assert_eq!(multi_refusal.code, "session_moved");
+            assert_eq!(
+                multi_refusal.detail,
+                Some(json!({"moved_to":target_key, "session":alias}))
             );
+
+            let read_params = json!({"session":source_key, "section":"meta"});
+            let session_data_refusal =
+                app_read(&serving_target, "session_data.read", read_params.clone()).await;
+            assert_eq!(session_data_refusal, watch_refusal);
+            remember_local_move_samples([
+                (
+                    "context-states-session-moved.json",
+                    after_setup["source"]["context.states"].clone(),
+                ),
+                (
+                    "context-watch-second-session-moved.json",
+                    json!({
+                        "request":{"method":"context.watch", "params":watch_params},
+                        "refusal":multi_refusal,
+                    }),
+                ),
+                (
+                    "session-data-read-session-moved.json",
+                    json!({
+                        "request":{"method":"session_data.read", "params":read_params},
+                        "refusal":session_data_refusal,
+                    }),
+                ),
+            ]);
         }
         let mut reverse_watch = serving_target
             .app_watch("synthetic-app".into(), json!({"sessions":[target_key]}))

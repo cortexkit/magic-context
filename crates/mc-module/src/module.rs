@@ -604,11 +604,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.app_read.watch(caller, params).await
     }
 
-    /// Check every session an app request names: `session` for the session
-    /// reads, `scope.session` for a search, `sessions` for a watch. A
-    /// malformed name is left for the projection to refuse with its own
-    /// error. App reads serve rows every runner of a session shares, so any
-    /// entry with the session's harness and id refuses them.
+    /// Check `session` first, then `scope.session`, then each `sessions`
+    /// entry in array order. The first refusal echoes the named reference;
+    /// malformed names are left for the read handler to refuse. App reads serve
+    /// rows every runner of a session shares, so the gate matches on harness
+    /// and session id regardless of the named runner.
     fn app_gate(&self, params: &Value) -> Result<(), cortexkit_role_compaction::wire::Refusal> {
         let gate = self.inner.journal.gate();
         let named = [
@@ -627,8 +627,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             ) else {
                 continue;
             };
-            gate.check_any_runner(harness, id)
-                .map_err(|gated| gated.refusal())?;
+            gate.check_any_runner(harness, id).map_err(|gated| {
+                let mut refusal = gated.refusal();
+                refusal
+                    .detail
+                    .get_or_insert_with(|| Value::Object(Default::default()))
+                    .as_object_mut()
+                    .expect("move gate detail is an object")
+                    .entry("session")
+                    .or_insert_with(|| session.clone());
+                refusal
+            })?;
         }
         Ok(())
     }
@@ -3399,6 +3408,10 @@ mod health_tests;
 #[cfg(test)]
 #[path = "app_read/deadline_tests.rs"]
 mod app_snapshot_tests;
+
+#[cfg(test)]
+#[path = "app_read/gate_tests.rs"]
+mod app_gate_tests;
 
 #[cfg(test)]
 #[path = "agent_data/worker_tests.rs"]
