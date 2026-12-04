@@ -64,7 +64,7 @@ import {
     queuePreparedCompartmentDrops,
 } from "./compartment-runner-drop-queue";
 import {
-    planExplicitHistorianAttempts,
+    configuredHistorianFallbacks,
     runValidatedHistorianPass,
 } from "./compartment-runner-historian";
 import type { HiddenCompartmentRunnerDeps } from "./compartment-runner-types";
@@ -733,27 +733,23 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // Size the prompt to the producer model before reserving drain budget or
         // reading the chunk: the fixed prompt parts and the output reserve come off
         // the window first, and the chunk gets what is left.
-        const attemptPlan = planExplicitHistorianAttempts({
-            parentSessionId: sessionId,
+        const configuredFallbacks = configuredHistorianFallbacks({
             model: deps.model,
             fallbackModels: deps.fallbackModels,
         });
         const configuredPrimary = toModelEntry(deps.model)?.model;
-        const firstModel =
-            toModelEntry(attemptPlan?.primary)?.model ?? configuredPrimary ?? deps.fallbackModelId;
+        const firstModel = configuredPrimary ?? deps.fallbackModelId;
         const firstWindow = resolveHistorianProducerWindow(
             firstModel,
             deps.historianMaxOutputTokens,
-            firstModel === (configuredPrimary ?? deps.fallbackModelId)
-                ? deps.historianContextLimit
-                : undefined,
-            attemptPlan !== undefined,
+            deps.historianContextLimit,
+            configuredFallbacks !== undefined,
         );
         const projectPath = resolveProjectIdentity(directory ?? process.cwd());
         // Every configured attempt sends this same prompt, so size it for each
         // of their windows too, resolved as their pre-send check resolves them.
-        const fallbackKeys = attemptPlan
-            ? attemptPlan.fallbackChain.map((entry) => entry.model)
+        const fallbackKeys = configuredFallbacks
+            ? configuredFallbacks.map((entry) => entry.model)
             : (deps.fallbackModels ?? [])
                   .map((entry) => toModelEntry(entry)?.model)
                   .filter((key): key is string => typeof key === "string" && key !== firstModel);
@@ -762,13 +758,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 key,
                 deps.historianMaxOutputTokens,
                 undefined,
-                attemptPlan !== undefined,
+                configuredFallbacks !== undefined,
             ),
         );
         const promptFit = fitHistorianPrompt({
             window: firstWindow,
             fallbackWindows,
-            skipUnfitCandidates: attemptPlan !== undefined,
+            skipUnfitCandidates: configuredFallbacks !== undefined,
+            deferHintSkips: true,
             systemPrompt: withContentLanguageDirective(
                 COMPARTMENT_AGENT_SYSTEM_PROMPT,
                 deps.language,
@@ -1071,8 +1068,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             model: deps.model,
             fallbackModelId: deps.fallbackModelId,
             fallbackModels: deps.fallbackModels,
-            attemptPlan,
-            skipped: promptFit.skipped,
+            windowDecisions: configuredFallbacks ? promptFit : undefined,
             twoPass: deps.historianTwoPass,
             language: deps.language,
         });

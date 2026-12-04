@@ -156,6 +156,8 @@ export interface HistorianPromptFitArgs {
     sizingOnlyWindows?: readonly HistorianProducerWindow[];
     /** Only callers that dispatch the same explicit chain can skip its candidates. */
     skipUnfitCandidates?: boolean;
+    /** Report unfit hints separately when dispatch selects a suffix after sizing. */
+    deferHintSkips?: boolean;
     systemPrompt: string;
     /** Chunk budget the caller would use without a window, in local tokens. */
     requestedChunkTokens: number;
@@ -204,6 +206,7 @@ export type HistorianPromptFit =
           trimmed: boolean;
           kept: HistorianPromptFitKept;
           skipped?: ReadonlyMap<number, HistorianWindowSkip>;
+          unfitHints?: ReadonlyMap<number, HistorianWindowSkip>;
       }
     | { ok: false; reason: string };
 
@@ -368,7 +371,11 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
         return entry && Number.isFinite(entry.mass(0)) && entry.mass(0) > 0 ? entry : undefined;
     });
     const skipped = new Map<number, HistorianWindowSkip>();
-    const skipResult = () => (skipped.size > 0 ? { skipped } : {});
+    const unfitHints = new Map<number, HistorianWindowSkip>();
+    const skipResult = () => ({
+        ...(skipped.size > 0 && { skipped }),
+        ...(unfitHints.size > 0 && { unfitHints }),
+    });
     // An unknown window sends the budgeted fixed context without producer trimming.
     const unguarded = (): HistorianPromptFit => ({
         ok: true,
@@ -462,8 +469,8 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
                       true,
                   )
                 : limits[index];
-            if (entry && !fits(entry) && (!hint || candidateRemains)) {
-                skipped.set(index, {
+            if (entry && !fits(entry)) {
+                const refusalInfo = {
                     reason: refusal(entry),
                     modelKey: window.modelKey,
                     published: hint ?? {
@@ -471,10 +478,15 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
                         input: window.inputLimitTokens,
                     },
                     belowFloor: hint !== undefined,
-                });
-            } else {
-                candidateRemains = true;
+                };
+                if (hint && args.deferHintSkips) {
+                    unfitHints.set(index, refusalInfo);
+                } else if (!hint || candidateRemains) {
+                    skipped.set(index, refusalInfo);
+                    continue;
+                }
             }
+            candidateRemains = true;
         }
         const firstSkip = skipped.get(0);
         if (!candidateRemains && firstSkip) return { ok: false, reason: firstSkip.reason };

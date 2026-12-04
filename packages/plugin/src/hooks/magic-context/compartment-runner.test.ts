@@ -49,8 +49,9 @@ import { rebaseSessionCoordinates } from "../../features/magic-context/store-gen
 import { createTagger } from "../../features/magic-context/tagger";
 import type { PluginContext } from "../../plugin/types";
 import * as shared from "../../shared";
+import { hiddenModelCooldowns } from "../../shared/hidden-model-cooldown";
 import * as logger from "../../shared/logger";
-import { resolveHistorianModel } from "../../shared/model-resolution";
+import { type ModelInput, resolveHistorianModel } from "../../shared/model-resolution";
 import { refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { Database, withPrivilegedWriter, withSqliteTransformPass } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -4252,7 +4253,7 @@ describe("historian prompt sized to the producer window", () => {
         '<compartment start="1" end="2" title="Sized"><p1>Summary of both messages.</p1></compartment>';
 
     function sizedClient(label: string) {
-        const prompt = mock(async () => ({}));
+        const prompt = mock(async (_request?: { body?: { model?: { modelID: string } } }) => ({}));
         const create = mock(async () => ({ data: { id: `ses-agent-${label}` } }));
         const client = {
             session: {
@@ -4278,23 +4279,45 @@ describe("historian prompt sized to the producer window", () => {
         modes?: Record<string, Record<string, unknown>>;
         refresh?: Record<string, { context: number; output: number }>;
         sourceRepetitions?: number;
-        primary?: string;
-        fallbacks?: string[];
+        source?: string;
+        chunkTokens?: number;
+        providerId?: string;
+        sessionId?: string;
+        primary?: ModelInput;
+        fallbacks?: ModelInput[];
         refuseFirstRequest?: boolean;
+        failing?: string[];
+        cooldown?: Record<string, number>;
+        beforeDispatch?: () => void;
     }) {
         useTempDataHome("compartment-runner-catalog-chain-");
-        const sessionId = "ses-catalog-chain";
+        const sessionId = args.sessionId ?? "ses-catalog-chain";
         clearHistorianAlertState(sessionId);
         __resetNotificationStateForTests();
         createOpenCodeDb(
             sessionId,
             sevenMessages(
-                "chain",
-                `${"eligible source ".repeat(args.sourceRepetitions ?? 1200)}SOURCE_END`,
+                "m",
+                args.source ??
+                    `${"eligible source ".repeat(args.sourceRepetitions ?? 1200)}SOURCE_END`,
             ),
         );
         const db = openDatabase();
         const { client, prompt, create } = sizedClient("catalog");
+        if (args.failing) {
+            prompt.mockImplementation(async (request) => {
+                if (args.failing?.includes(request?.body?.model?.modelID ?? ""))
+                    throw new Error("context_length_exceeded: provider refused");
+                return {};
+            });
+        }
+        if (args.beforeDispatch) {
+            const get = client.session.get as unknown as ReturnType<typeof mock>;
+            get.mockImplementationOnce(async () => {
+                args.beforeDispatch?.();
+                return { data: { directory: "/tmp/catalog" } };
+            });
+        }
         if (args.refuseFirstRequest) {
             prompt.mockImplementationOnce(async () => {
                 throw new Error("context_length_exceeded");
@@ -4308,7 +4331,7 @@ describe("historian prompt sized to the producer window", () => {
                             data: {
                                 providers: [
                                     {
-                                        id: "issue-window",
+                                        id: args.providerId ?? "issue-window",
                                         models: Object.fromEntries(
                                             Object.entries(limits).map(([id, limit]) => [
                                                 id,
@@ -4330,13 +4353,17 @@ describe("historian prompt sized to the producer window", () => {
         if (args.refresh) await publish(args.refresh, "merge");
         const holderId = "catalog-chain-holder";
         expect(acquireCompartmentLease(db, sessionId, holderId)).not.toBeNull();
+        const clock = args.cooldown && spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+        for (const [model, retryAfterMs] of Object.entries(args.cooldown ?? {})) {
+            hiddenModelCooldowns.record(model, { status: 429, retryAfterMs });
+        }
         let started = 0;
         try {
             await runCompartmentAgentImpl({
                 client,
                 db,
                 sessionId,
-                historianChunkTokens: 10_000,
+                historianChunkTokens: args.chunkTokens ?? 10_000,
                 model: args.primary,
                 fallbackModels: args.fallbacks,
                 directory: "/tmp",
@@ -4353,6 +4380,7 @@ describe("historian prompt sized to the producer window", () => {
                             body: {
                                 noReply?: boolean;
                                 model?: { modelID: string };
+                                variant?: string;
                                 parts?: { text: string }[];
                             };
                         },
@@ -4378,6 +4406,9 @@ describe("historian prompt sized to the producer window", () => {
                 notices: getRpcNotificationTexts(prompt),
             };
         } finally {
+            for (const model of Object.keys(args.cooldown ?? {}))
+                hiddenModelCooldowns.succeeded(model);
+            clock?.mockRestore();
             releaseCompartmentLease(db, sessionId, holderId);
             closeReadOnlySessionDb();
             closeDatabase();
@@ -4387,6 +4418,89 @@ describe("historian prompt sized to the producer window", () => {
     const hint = { context: 16_384, output: 2_048 };
     const large = { context: 120_000, output: 16_384 };
     const knownSmall = { context: 32_000, output: 2_048 };
+
+    it("keeps the configured prompt fit when dispatch starts on a fallback in cooldown selection", async () => {
+        const run = await runCatalogChain({
+            providerId: "p",
+            sessionId: "ses-review1068",
+            primary: "p/mid",
+            fallbacks: ["p/large"],
+            limits: { mid: { context: 48_000, output: 2_048 }, large },
+            chunkTokens: 30_000,
+            source: `${"eligible source alpha beta gamma delta ".repeat(6_000)}SOURCE_END`,
+            cooldown: { "p/mid": 600_000 },
+        });
+        const bytes = JSON.stringify(run.requests[0]);
+        expect(run.models[0]).toBe("large");
+        // The serialized-body witness uses string length, not UTF-8 length.
+        expect(bytes.length).toBe(45_572);
+        expect(new Bun.CryptoHasher("sha256").update(bytes).digest("hex").slice(0, 12)).toBe(
+            "c2ed53cb92f8",
+        );
+    });
+
+    it("selects the initial model after the chunk has been read", async () => {
+        const args = {
+            primary: "issue-window/mid",
+            fallbacks: ["issue-window/large"],
+            limits: { mid: { context: 48_000, output: 2_048 }, large },
+        };
+        const baseline = await runCatalogChain(args);
+        const run = await runCatalogChain({
+            ...args,
+            cooldown: { "issue-window/mid": 600_000 },
+            beforeDispatch: () => hiddenModelCooldowns.succeeded("issue-window/mid"),
+        });
+        expect(run.models).toEqual(["mid"]);
+        expect(JSON.stringify(run.requests)).toBe(JSON.stringify(baseline.requests));
+    });
+
+    it("keeps a hinted primary when its only fallback is cooling", async () => {
+        const args = {
+            primary: "issue-window/hinted",
+            fallbacks: ["issue-window/large"],
+            cooldown: { "issue-window/large": 600_000 },
+            failing: ["hinted"],
+        };
+        const baseline = await runCatalogChain({ ...args, limits: { large } });
+        const run = await runCatalogChain({ ...args, limits: { hinted: hint, large } });
+        expect(run.models).toEqual(["hinted", "large"]);
+        expect(run.requests).toEqual(baseline.requests);
+    });
+
+    it("reselects eligible attempts when the cooldown suffix has only a known-unfit model", async () => {
+        const args = {
+            primary: "issue-window/hinted",
+            fallbacks: ["issue-window/large", "issue-window/tiny"],
+            limits: { hinted: hint, large, tiny: knownSmall },
+            sourceRepetitions: 250,
+            cooldown: { "issue-window/hinted": 60_000, "issue-window/large": 120_000 },
+        };
+        const run = await runCatalogChain(args);
+        const control = await runCatalogChain({
+            ...args,
+            limits: { large },
+            fallbacks: ["issue-window/large"],
+        });
+        // The tiny noncooling model can't run. Among the remaining cooling
+        // models the hinted primary has the earlier retry-after deadline.
+        expect(run.models).toEqual(["hinted"]);
+        expect(run.requests).toEqual(control.requests);
+        expect(run.failure.lastError).toEqual(control.failure.lastError);
+    });
+
+    it("a known-unfit skip preserves fallback order even when the next fallback is cooling", async () => {
+        const args = {
+            primary: "issue-window/tiny",
+            fallbacks: ["issue-window/large", "issue-window/unknown"],
+            cooldown: { "issue-window/large": 600_000 },
+            failing: ["tiny", "large"],
+        };
+        const baseline = await runCatalogChain({ ...args, limits: { large } });
+        const run = await runCatalogChain({ ...args, limits: { tiny: knownSmall, large } });
+        expect(run.models).toEqual(["large", "unknown"]);
+        expect(run.requests).toEqual(baseline.requests.slice(1));
+    });
 
     it("keeps sane sizing and failure notices after a torn merge or a mode collision", async () => {
         for (const context of [34_000, 40_000, 48_000, 64_000]) {
