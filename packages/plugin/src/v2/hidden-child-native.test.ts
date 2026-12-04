@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { sep } from "node:path";
 import type { HiddenRunIdentity } from "../hooks/magic-context/compartment-runner-types";
 import { Database } from "../shared/sqlite";
@@ -93,7 +93,7 @@ async function setup(
     options: {
         removeError?: unknown;
         keepSubagents?: boolean;
-        stuck?: boolean;
+        onRemove?: (sessionId: string) => Promise<void>;
         hostVersion?: string;
         withoutHolder?: boolean;
         rewriteQuietChild?: (
@@ -184,7 +184,7 @@ async function setup(
         },
         async update() {},
         async removeSession(input) {
-            if (options.stuck) await new Promise(() => {});
+            if (options.onRemove) await options.onRemove(input.sessionID);
             if (options.removeError !== undefined) throw options.removeError;
             removed.push(input.sessionID);
         },
@@ -503,18 +503,34 @@ describe("OpenCode 2 hidden children on a host with session.remove", () => {
     });
 
     test("a stuck removal times out without hanging close", async () => {
-        const state = await setup({ stuck: true });
+        const entered = Promise.withResolvers<string>();
+        const release = Promise.withResolvers<void>();
+        const state = await setup({
+            onRemove: (id) => {
+                entered.resolve(id);
+                return release.promise;
+            },
+        });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         try {
-            const run = await Promise.race([
-                state.runOnce(historian),
-                Bun.sleep(100).then(() => {
-                    throw new Error("close did not honor its removal timeout");
-                }),
-            ]);
-            expect(run.settled).toBe(true);
+            let result: Awaited<ReturnType<typeof state.runOnce>> | undefined;
+            const run = state.runOnce(historian).then((value) => {
+                result = value;
+                return value;
+            });
+            expect(await Promise.race([entered.promise, run])).toBe("child-1");
+            jest.advanceTimersByTime(19);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(result).toBeUndefined();
+            expect(state.logs).toEqual([]);
+            jest.advanceTimersByTime(1);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(result?.settled).toBe(true);
             expect(state.logs).toHaveLength(1);
             expect(state.logs[0]).toContain("session.remove timed out");
         } finally {
+            release.resolve();
+            jest.useRealTimers();
             state.db.close();
         }
     });
