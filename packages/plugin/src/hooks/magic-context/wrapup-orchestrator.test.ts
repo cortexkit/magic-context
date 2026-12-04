@@ -416,17 +416,25 @@ describe("runManagedWrapup", () => {
 
     it("succeeds with zero new compartments when an already-running historian covers the target", async () => {
         const db = createDb();
+        const schedule = globalThis.setTimeout;
+        const waitSchedule = spyOn(globalThis, "setTimeout");
         try {
             const sessionId = "ses-wrapup-finished-by-active-historian";
             const active = Promise.withResolvers<void>();
             registerActiveCompartmentRun(sessionId, active.promise, "other");
             const ctx = baseCtx(db);
+            const waiting = Promise.withResolvers<void>();
+            ctx.wrapupLeaseWaitTimeoutMs = 600_000;
+            waitSchedule.mockImplementation(((...args: Parameters<typeof setTimeout>) => {
+                if (args[1] === ctx.wrapupLeaseWaitTimeoutMs) waiting.resolve();
+                return schedule(...args);
+            }) as typeof setTimeout);
             const runner = mock(async () => {});
             ctx.runCompartmentAgentForWrapup = runner;
             const result = await withProvider(sessionId, 8, async () => {
                 const run = runManagedWrapup(ctx, sessionId, { messagesToKeep: 2 });
                 try {
-                    await Bun.sleep(0);
+                    await waiting.promise;
                     expect(getWrapupInProgressState(db, sessionId)).not.toBeNull();
                     appendRange(db, sessionId, 1, 6);
                 } finally {
@@ -439,6 +447,7 @@ describe("runManagedWrapup", () => {
             expect(result).toBe("Wrapped up 0 messages into 0 compartments.");
             expect(ctx.liveSessionState.pendingMaterializationSessions.has(sessionId)).toBe(false);
         } finally {
+            waitSchedule.mockRestore();
             closeQuietly(db);
         }
     });
