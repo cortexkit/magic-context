@@ -230,11 +230,6 @@ async fn a_summary_run_cut_by_a_ck_mc_restart_is_followed_and_published_once() {
     );
     assert!(report.model_errors.is_empty(), "{:?}", report.model_errors);
     assert!(report.call_errors.is_empty(), "{:?}", report.call_errors);
-    assert_eq!(
-        (published.stage_key.as_str(), published.run_id.as_deref()),
-        (dispatched.stage_key.as_str(), dispatched.run_id.as_deref()),
-        "the summary is published from the first run"
-    );
     let chunk = format!("{session}:mc-summary:{}-", dispatched.chunk_start);
     let runs: std::collections::BTreeSet<_> = report
         .child_runs
@@ -246,5 +241,10 @@ async fn a_summary_run_cut_by_a_ck_mc_restart_is_followed_and_published_once() {
         1,
         "one summarizer run for the chunk: {:?}",
         report.child_runs
+    );
+    assert_eq!(
+        (published.stage_key.as_str(), published.run_id.as_deref()),
+        (dispatched.stage_key.as_str(), dispatched.run_id.as_deref()),
+        "the summary is published from the first run"
     );
 }
