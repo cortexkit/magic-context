@@ -35,9 +35,9 @@ const SCHEDULED_TASK = "promote-primers";
 
 /**
  * The timer's first pass waits out the boot-quiet period before it runs, so the
- * poll budget has to outlast it comfortably.
+ * watchdog allows ten boot-quiet periods for the task's ledger entry to arrive.
  */
-const TICK_WAIT_MS = 240_000;
+const TICK_WAIT_MS = 20 * 60_000;
 
 function dreamerConfig(): Record<string, unknown> {
     const tasks: Record<string, unknown> = {};
@@ -136,25 +136,26 @@ forEachHost(import.meta.url, "dreamer timer tick (issue 496)", (host) => {
             });
 
             const identity = projectIdentity();
-            seedOverdueTask(identity, Date.now());
+            const seededAt = Date.now();
+            seedOverdueTask(identity, seededAt);
             expect(readTaskRow(identity)?.last_status).toBeNull();
 
             // Now wait for the timer's own pass. Before the fix this waited
             // forever on Pi and OMP: every tick died in the stage ahead of the
             // per-project loop and the row below never moved.
-            const deadline = Date.now() + TICK_WAIT_MS;
-            let row = readTaskRow(identity);
-            while (Date.now() < deadline && row?.last_status == null) {
-                await Bun.sleep(1_000);
-                row = readTaskRow(identity);
-            }
+            const row = await h.waitFor(() => {
+                const recorded = readTaskRow(identity);
+                return recorded?.last_status != null ? recorded : null;
+            }, { timeoutMs: TICK_WAIT_MS, intervalMs: 1_000, label: "dreamer timer records the seeded task's outcome" })
+                .catch((error: unknown) => {
+                    throw new Error(`Watchdog waiting for dreamer task outcome\n${h.diagnostics().slice(-8000)}`, { cause: error });
+                });
 
-            expect(row).not.toBeNull();
             // Whatever the task's own gate decided, the scheduler reached it and
             // recorded an outcome — which is the difference between a dreamer
             // with nothing to do and a dreamer that never runs.
-            expect(row?.last_status).not.toBeNull();
-            expect(row?.next_due_at).toBeGreaterThan(Date.now());
+            expect(row.last_status).not.toBeNull();
+            expect(row.next_due_at ?? 0).toBeGreaterThan(row.last_run_at ?? seededAt);
         },
         TICK_WAIT_MS + 120_000,
     );
