@@ -285,7 +285,7 @@ async fn describe_declares_every_owner_command_with_its_subject_kind_and_effect(
         .iter()
         .map(|command| command.id.as_str())
         .collect();
-    let mut expected = vec!["flush", "status", "wrapup"];
+    let mut expected = vec!["flush", "wrapup"];
     let per_level: Vec<String> = ["global", "workspace", "project", "agent"]
         .iter()
         .flat_map(|level| {
@@ -316,7 +316,7 @@ async fn describe_declares_every_owner_command_with_its_subject_kind_and_effect(
             command.effects
         );
         let kind = match command.id.split('_').next().unwrap() {
-            "flush" | "status" | "wrapup" => wire::SubjectKind::Session,
+            "flush" | "wrapup" => wire::SubjectKind::Session,
             "global" | "observation" => wire::SubjectKind::Computer,
             "workspace" => wire::SubjectKind::Workspace,
             "agent" => wire::SubjectKind::Agent,
@@ -2135,9 +2135,9 @@ async fn owner_commands_record_v5_samples() {
     check_sample_dir(&dir, &samples);
 }
 
-/// The tagged sample set `mc-user-commands-samples-v6`, the newest: every
-/// sample, recorded from the current code. It holds the same files as v5;
-/// v5 keeps the bytes it was tagged with. Regenerate with
+/// The tagged sample set `mc-user-commands-samples-v6`: the v6 declaration
+/// and the current owner-command replies. It holds the same files as v5;
+/// both keep the bytes they were tagged with. Regenerate with
 /// `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set `MC_USER_COMMAND_SAMPLES_V6_DIR`
 /// to a writable folder).
 #[tokio::test]
@@ -2147,6 +2147,10 @@ async fn owner_commands_record_v6_samples() {
     for (name, bytes) in archive_left_alone_samples().await {
         assert!(samples.insert(name.clone(), bytes).is_none(), "{name}");
     }
+    samples.insert(
+        "describe.json".into(),
+        include_str!("../testdata/mc-user-commands-samples-v6/describe.json").to_owned(),
+    );
     let v5 = recorded_samples(&testdata.join("mc-user-commands-samples-v5"));
     assert_eq!(
         samples.keys().collect::<Vec<_>>(),
@@ -2156,5 +2160,27 @@ async fn owner_commands_record_v6_samples() {
     let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V6_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v6"));
+    check_sample_dir(&dir, &samples);
+}
+
+#[tokio::test]
+async fn owner_commands_record_v7_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v6"));
+    let owner = Owner::new();
+    let described = owner.call("commands.describe", json!({})).await.unwrap();
+    let refusal = super::status_refusal().await;
+    for (name, body) in [
+        ("describe.json", described),
+        ("status-unknown-command.json", refusal),
+    ] {
+        samples.insert(
+            name.into(),
+            format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+        );
+    }
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V7_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v7"));
     check_sample_dir(&dir, &samples);
 }

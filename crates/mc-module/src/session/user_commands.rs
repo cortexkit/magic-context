@@ -37,12 +37,6 @@ pub(super) fn number(
     Fact::new(label, data)
 }
 
-fn ratio(label: &str, value: f64) -> Fact {
-    let mut data = FactValue::number(value);
-    data.unit = Some("ratio".into());
-    Fact::new(label, data)
-}
-
 struct Plan {
     preview: Preview,
     built: Option<(View, Box<Session>)>,
@@ -163,14 +157,11 @@ impl Session {
     }
 
     pub(crate) fn command_preview(&mut self, settings: &Settings, id: &str) -> Preview {
+        debug_assert_eq!(id, "flush");
         if !self.command_managed() {
             return self.command_unavailable();
         }
-        if id == "status" {
-            self.command_status(settings)
-        } else {
-            self.flush_plan(settings).preview
-        }
+        self.flush_plan(settings).preview
     }
 
     fn flush_reason(&self, settings: &Settings) -> Option<&'static str> {
@@ -414,167 +405,6 @@ impl Session {
         Ok(failed)
     }
 
-    fn command_status(&self, settings: &Settings) -> Preview {
-        let wall_now = crate::summary::account_wait::now_ms();
-        let (costs, head) = self.command_costs(self.latest.as_ref());
-        let now = self
-            .pressure()
-            .last_prompt_tokens
-            .unwrap_or(costs.values().sum::<u64>() + head);
-        let edited = self.edited(self.cut);
-        let (context, usable, cutoff) = Self::lane_context(
-            &self.index,
-            &edited,
-            settings,
-            &self.conditions,
-            self.features.keep_first_message,
-            self.signed_floor(),
-        );
-        let usable = usable.max(1) as f64;
-        let (held, queued): (Vec<_>, Vec<_>) = self
-            .queued
-            .iter()
-            .partition(|key| lanes::in_protected_tail(&context, key, cutoff));
-        let queued_tokens: u64 = queued.iter().filter_map(|key| costs.get(*key)).sum();
-        let summarized = self.summarized_through();
-        let remaining = self
-            .index
-            .entries()
-            .iter()
-            .filter(|e| summarized.is_none_or(|through| e.ordinal > through))
-            .count();
-        let facts = vec![
-            ratio("Context share", now as f64 / usable),
-            ratio(
-                "Rebuild threshold",
-                settings.execute_threshold_percentage / 100.0,
-            ),
-            number(
-                "Queued drops",
-                queued.len() as u64,
-                "count",
-                Some("parts"),
-                false,
-            ),
-            number(
-                "Unsummarized",
-                remaining as u64,
-                "count",
-                Some("messages"),
-                false,
-            ),
-        ];
-        let mut page = vec![
-            number("Context now", now, "tokens", None, true),
-            number("Queued tokens", queued_tokens, "tokens", None, true),
-            number(
-                "Held in recent tail",
-                held.len() as u64,
-                "count",
-                Some("parts"),
-                false,
-            ),
-            number(
-                "History",
-                self.summaries.len() as u64,
-                "count",
-                Some("summaries"),
-                false,
-            ),
-        ];
-        if let Some(target) = &self.wrapup_target {
-            page.push(number(
-                "Wrapup target",
-                target.until.saturating_sub(1),
-                "count",
-                Some("message ordinal"),
-                false,
-            ));
-            page.push(number(
-                "Wrapup through",
-                summarized.unwrap_or(0),
-                "count",
-                Some("message ordinal"),
-                false,
-            ));
-        }
-        let wait = self.account_wait.as_ref().filter(|w| w.holds(wall_now));
-        let (state, effect) = if self.summarizing {
-            ("building", "Summaries are running")
-        } else if let Some(wait) = wait {
-            let effect = if let Some(message) = &wait.refusal.person_ending {
-                if message.is_empty() {
-                    "Summaries wait for a person"
-                } else {
-                    message
-                }
-            } else if matches!(
-                wait.refusal.code.as_str(),
-                "account_limit_exhausted" | "account_selection_refused"
-            ) {
-                "Summaries wait for an account limit"
-            } else {
-                "Summaries wait for a model route"
-            };
-            page.push(number(
-                "Summary wait",
-                wait.refusal.until_ms.saturating_sub(wall_now) as u64,
-                "duration",
-                None,
-                false,
-            ));
-            ("paused", effect)
-        } else {
-            ("ready", "Summaries are idle")
-        };
-        page.push(Fact::new("Summaries", FactValue::state(state)));
-        page.push(number(
-            "Applied view",
-            self.newest_applied,
-            "count",
-            Some("views"),
-            false,
-        ));
-        let memories = self.db.as_ref().zip(self.project.as_ref()).and_then(|(db, project)| {
-            db.with_connection(|conn| conn.query_row(
-                "SELECT COUNT(*) FROM memories WHERE level = 'project' AND owner_id = ?1 AND status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?2)",
-                rusqlite::params![project.id, wall_now], |row| crate::store::read_unsigned::<u64>(row, 0),
-            )).ok()
-        });
-        if let Some(memories) = memories {
-            page.push(number(
-                "Project memories",
-                memories,
-                "count",
-                Some("memories"),
-                false,
-            ));
-        } else {
-            page.push(Fact::new(
-                "Project memories",
-                FactValue::state("unavailable"),
-            ));
-        }
-        let stamp = serde_json::to_vec(&(
-            &facts,
-            &page,
-            effect,
-            self.newest_applied,
-            self.summaries.revision(),
-        ))
-        .expect("facts");
-        let mut preview = Preview::new(format!("{:x}", Sha256::digest(stamp)), true);
-        preview.effect = Some(effect.into());
-        preview.facts = Some(facts);
-        preview.table = Some(cortexkit_role_user_commands::Table::new(
-            vec!["Now".into()],
-            page.into_iter()
-                .map(|f| cortexkit_role_user_commands::TableRow::new(f.label, vec![f.data]))
-                .collect(),
-        ));
-        preview
-    }
-
     fn command_costs(&self, view: Option<&View>) -> (BTreeMap<lanes::PartKey, u64>, u64) {
         let rendered = self.rendered_view(view);
         self.served_costs(rendered.iter().flat_map(|v| &v.edits).map(|e| &e.op))
@@ -582,7 +412,7 @@ impl Session {
 
     /// Per-part costs after replaying edits, including retained placeholders.
     /// A history cut leaves out every part of each message through its boundary,
-    /// so status, previews and emergency credit all price the request as served.
+    /// so previews and emergency credit both price the request as served.
     pub(super) fn served_costs<'a>(
         &self,
         ops: impl IntoIterator<Item = &'a EditOp>,

@@ -418,7 +418,7 @@ async fn thalamus_sign_in_status_reads_the_result_once_at_the_deadline() {
 
         // A terminal status proves there is nothing to cancel, but the
         // decision to wait comes from the terminal result, not status text.
-        assert_person_wait(&error);
+        assert_person_wait(&error, NOW_MS);
         assert_eq!(telemetry::summary_error_class(&error), "account_wait");
         assert_eq!(Instant::now(), deadline);
         assert_eq!(*client.statuses.lock().unwrap(), [deadline]);
@@ -455,13 +455,13 @@ async fn account_wait_terminal_status_without_a_terminal_result_still_times_out(
     }
 }
 
-fn assert_person_wait(error: &run::SummaryError) {
+fn assert_person_wait(error: &run::SummaryError, now: i64) {
     let run::SummaryError::AccountWait(wait) = error else {
         panic!("expected a person wait, got {error:?}");
     };
     assert_eq!(wait.person_ending.as_deref(), Some(SIGN_IN));
-    assert_eq!(wait.at_ms, NOW_MS);
-    assert_eq!(wait.until_ms, NOW_MS + DEFAULT_WAIT_MS);
+    assert_eq!(wait.at_ms, now);
+    assert_eq!(wait.until_ms, now + DEFAULT_WAIT_MS);
     assert!(wait.refusal.is_none());
 }
 
@@ -477,6 +477,9 @@ async fn thalamus_v2_sign_in_results_are_recorded_as_a_summary_wait() {
 
 async fn assert_all_sign_in_routes_wait(recording: Recording) {
     for case in recording.harnesses() {
+        // The app replica reads the wall clock on its own thread. Start the
+        // simulated run at the same time so the wait is live for that read.
+        let now = crate::summary::account_wait::now_ms();
         let mut client = Runner::new(case, Capture::SignInResult);
         client.recording = recording;
         client.succeeds_on = Some(4);
@@ -493,7 +496,7 @@ async fn assert_all_sign_in_routes_wait(recording: Recording) {
         session.app.failures = 5;
         session.app.failures_since_success = 2;
         session.app.last_error = Some("earlier failure".into());
-        session.app.last_error_at_ms = Some(NOW_MS - DEFAULT_WAIT_MS);
+        session.app.last_error_at_ms = Some(now - DEFAULT_WAIT_MS);
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
         let writer = Background::new(client.clone(), db.path.clone(), db.message_index.clone());
@@ -503,11 +506,11 @@ async fn assert_all_sign_in_routes_wait(recording: Recording) {
         let started = Instant::now();
         let result = TEST_NOW_MS
             .scope(
-                NOW_MS,
+                now,
                 run::run_tracked(client.as_ref(), Some(&db), &job, Some(record)),
             )
             .await;
-        assert_person_wait(result.as_ref().unwrap_err());
+        assert_person_wait(result.as_ref().unwrap_err(), now);
         {
             let sends = client.sends.lock().unwrap();
             assert_eq!(sends.len(), 3);
@@ -551,19 +554,24 @@ async fn assert_all_sign_in_routes_wait(recording: Recording) {
         assert!(client.cancels.lock().unwrap().is_empty());
 
         TEST_NOW_MS
-            .scope(NOW_MS, async {
+            .scope(now, async {
                 assert!(session
-                    .summary_finished(client.as_ref(), &settings, result, NOW_MS)
+                    .summary_finished(client.as_ref(), &settings, result, now)
                     .await
                     .is_none());
                 assert!(session.summaries_wait_for_account());
-                assert_eq!(
-                    session
-                        .command_preview(&settings, "status")
-                        .effect
-                        .as_deref(),
-                    Some(SIGN_IN)
-                );
+                let app = crate::app_read::AppRead::new(None, None);
+                session.app_publish_update(&app, false);
+                let read = app
+                    .read(
+                        "session_data.read",
+                        serde_json::json!({"session":session.key,"section":"summarizer"}),
+                    )
+                    .await
+                    .unwrap();
+                let summarizer = &read["row"]["summarizer"];
+                assert_eq!(summarizer["state"], "waiting");
+                assert_eq!(summarizer["on"], "person");
                 assert!(
                     session.account_wait_admits(95.0).is_none(),
                     "a person has to act before retrying"
@@ -576,13 +584,13 @@ async fn assert_all_sign_in_routes_wait(recording: Recording) {
         assert_eq!(meta["historian_failure_count"], 5);
         assert_eq!(meta["historian_failures_since_success"], 2);
         assert_eq!(meta["historian_last_error"], "earlier failure");
-        assert_eq!(meta["historian_last_error_at_ms"], NOW_MS - DEFAULT_WAIT_MS);
+        assert_eq!(meta["historian_last_error_at_ms"], now - DEFAULT_WAIT_MS);
         assert_eq!(session.drain.failure_at, 0, "no failure backoff");
         assert_eq!(session.drain.spent, 0, "the wait releases its reservation");
 
         let floor = Duration::from_millis(DEFAULT_WAIT_MS as u64);
         tokio::time::advance(floor - Duration::from_millis(1)).await;
-        let wall_now = || NOW_MS + started.elapsed().as_millis() as i64;
+        let wall_now = || now + started.elapsed().as_millis() as i64;
         TEST_NOW_MS
             .scope(wall_now(), async {
                 assert!(session.decide_notice(&settings).summary.is_none());
@@ -592,7 +600,7 @@ async fn assert_all_sign_in_routes_wait(recording: Recording) {
         assert_eq!(client.sends.lock().unwrap().len(), 3);
 
         tokio::time::advance(Duration::from_millis(1)).await;
-        assert_eq!(wall_now(), NOW_MS + DEFAULT_WAIT_MS);
+        assert_eq!(wall_now(), now + DEFAULT_WAIT_MS);
         TEST_NOW_MS
             .scope(wall_now(), async {
                 let mut fresh = session

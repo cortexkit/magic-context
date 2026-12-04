@@ -98,7 +98,6 @@ fn user_commands_digest_is_stable_jcs_over_array_and_manifest_declares_commands(
             Sha256::digest(serde_jcs::to_vec(&description.commands).unwrap())
         )
     );
-    assert!(!description.commands[1].offers_run());
     let manifest = serde_json::to_value(crate::transport::manifest(crate::MODULE_ID)).unwrap();
     assert!(manifest["capabilities"]["provides"]
         .as_array()
@@ -107,6 +106,54 @@ fn user_commands_digest_is_stable_jcs_over_array_and_manifest_declares_commands(
     for op in wire::MODULE_OPS {
         assert!(manifest.to_string().contains(op));
     }
+}
+
+#[tokio::test]
+async fn user_commands_describe_omits_status_and_preserves_flush_and_wrapup() {
+    let module = crate::module::Module::new(Client::default(), Settings::default(), None, None);
+    let caller = subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    };
+    let described = module
+        .command_request(&caller, br#"{"method":"commands.describe","params":{}}"#)
+        .await
+        .unwrap();
+    let commands = described["commands"].as_array().unwrap();
+    assert!(!commands.iter().any(|command| command["id"] == "status"));
+    let session_commands = |body: &Value| {
+        body["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|command| command["subject"] == "session" && command["id"] != "status")
+            .map(|command| serde_json::to_vec(command).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let v6 = serde_json::from_str(include_str!(
+        "../testdata/mc-user-commands-samples-v6/describe.json"
+    ))
+    .unwrap();
+    assert_eq!(session_commands(&described), session_commands(&v6));
+}
+
+async fn status_refusal() -> Value {
+    let (session, client, _, _, settings) = fixture();
+    let module = crate::module::Module::new(client, settings, None, None);
+    let caller = subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    };
+    let preview = preview_request(&session, "status");
+    let run = wire::ModuleRunRequest::new(preview.clone(), "old-version", "old-request");
+    let expected = json!({"code":"unknown_command","message":"Unknown command."});
+    for (method, params) in [
+        ("commands.preview", serde_json::to_value(preview).unwrap()),
+        ("commands.run", serde_json::to_value(run).unwrap()),
+    ] {
+        let body = serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();
+        let error = module.command_request(&caller, &body).await.unwrap_err();
+        assert_eq!(serde_json::to_value(error).unwrap(), expected, "{method}");
+    }
+    expected
 }
 
 #[tokio::test]
@@ -271,18 +318,16 @@ fn hold(session: &mut Session) {
 }
 
 #[tokio::test]
-async fn user_commands_each_unavailable_reason_and_status_shapes() {
+async fn user_commands_flush_unavailable_reasons() {
     let (mut session, client, settings) = ready();
     session.tools_only = true;
-    for id in ["flush", "status"] {
-        assert_eq!(
-            preview(&mut session, &client, &settings, id)
-                .await
-                .reason
-                .as_deref(),
-            Some("not_managed")
-        );
-    }
+    assert_eq!(
+        preview(&mut session, &client, &settings, "flush")
+            .await
+            .reason
+            .as_deref(),
+        Some("not_managed")
+    );
     session.tools_only = false;
     session.summarizing = true;
     assert_eq!(
@@ -323,16 +368,6 @@ async fn user_commands_each_unavailable_reason_and_status_shapes() {
             .as_deref(),
         Some("nothing_to_land")
     );
-    let p = preview(&mut session, &client, &settings, "status").await;
-    assert!(p.available);
-    assert_eq!(p.facts.as_ref().unwrap().len(), 4);
-    assert_eq!(
-        p.facts.as_ref().unwrap()[0].data.unit.as_deref(),
-        Some("ratio")
-    );
-    let table = p.table.unwrap();
-    assert_eq!(table.columns, ["Now"]);
-    assert!(table.rows.iter().any(|r| r.label == "Applied view"));
 }
 
 #[tokio::test]
@@ -427,14 +462,24 @@ async fn user_commands_record_real_handler_samples() {
     use sha2::{Digest, Sha256};
     let (mut session, client, settings) = ready();
     let mut samples = std::collections::BTreeMap::new();
-    // This set is the 0.1.0 description: the session commands alone. The
-    // full description, with the commands on memories, observations, the
-    // dreamer and notes, is in `mc-user-commands-samples-v6`.
-    samples.insert(
-        "describe.json",
-        serde_json::to_value(wire::DescribeReply::new(commands::session_commands()).unwrap())
-            .unwrap(),
-    );
+    // Keep the original declarations and status replies alongside the flush
+    // and wrapup samples that can still be recorded from the handlers.
+    for (name, body) in [
+        (
+            "describe.json",
+            include_str!("../testdata/mc-user-commands-samples-v1/describe.json"),
+        ),
+        (
+            "status-preview.json",
+            include_str!("../testdata/mc-user-commands-samples-v1/status-preview.json"),
+        ),
+        (
+            "status-preview-not-managed.json",
+            include_str!("../testdata/mc-user-commands-samples-v1/status-preview-not-managed.json"),
+        ),
+    ] {
+        samples.insert(name, serde_json::from_str(body).unwrap());
+    }
     {
         let (mut session, client, settings) = wrapup::ready();
         let p = wrapup::preview_keep(&mut session, &client, &settings, None).await;
@@ -468,10 +513,6 @@ async fn user_commands_record_real_handler_samples() {
     samples.insert(
         "flush-preview-available.json",
         serde_json::to_value(&p).unwrap(),
-    );
-    samples.insert(
-        "status-preview.json",
-        serde_json::to_value(preview(&mut session, &client, &settings, "status").await).unwrap(),
     );
     let request = wire::ModuleRunRequest::new(
         preview_request(&session, "flush"),
@@ -532,13 +573,6 @@ async fn user_commands_record_real_handler_samples() {
             },
             serde_json::to_value(p).unwrap(),
         );
-        if reason == "not_managed" {
-            samples.insert(
-                "status-preview-not-managed.json",
-                serde_json::to_value(preview(&mut session, &client, &settings, "status").await)
-                    .unwrap(),
-            );
-        }
     }
     let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_DIR")
         .map(std::path::PathBuf::from)
@@ -613,7 +647,7 @@ fn user_commands_preview_cost_2000_and_5000_entries() {
 }
 
 #[tokio::test]
-async fn user_commands_worker_handles_managed_and_unknown_session_status() {
+async fn user_commands_worker_handles_managed_and_unknown_session_previews() {
     let (session, client, route, setup, settings) = fixture();
     *client.entries.lock().unwrap() = vec![text(1, "prompt")];
     let key = session.key.clone();
@@ -623,10 +657,10 @@ async fn user_commands_worker_handles_managed_and_unknown_session_status() {
     let caller = subc_protocol::Principal::Reserved {
         module_id: "occipital".into(),
     };
-    let request = preview_request(&session, "status");
+    let request = preview_request(&session, "flush");
     let body = serde_json::to_vec(&json!({"method":"commands.preview", "params":request})).unwrap();
     let reply = module.command_request(&caller, &body).await.unwrap();
-    assert_eq!(reply["available"], true);
+    assert_ne!(reply["version"], "unmanaged");
     let mut request = request;
     request.subject = wire::Subject::session(wire::SessionRef::new("test", "mock", "unknown"));
     let body = serde_json::to_vec(&json!({"method":"commands.preview", "params":request})).unwrap();
@@ -634,66 +668,6 @@ async fn user_commands_worker_handles_managed_and_unknown_session_status() {
         module.command_request(&caller, &body).await.unwrap()["reason"],
         "not_managed"
     );
-}
-
-#[tokio::test]
-async fn user_commands_status_waits_and_project_memory_count_use_contract_units() {
-    let (mut session, client, settings) = ready();
-    let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
-    db.with_connection(|conn| conn.execute(
-        "INSERT INTO memories(level, owner_id, category, origin_category, content, status, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES ('project', 'project', 'swe:architecture', 'ARCHITECTURE', 'A memory', 'active', 'hash1', 1, 1, 1, 1)", [],
-    )).unwrap();
-    session.project = Some(Project {
-        id: "project".into(),
-        root: dir.path().to_string_lossy().into(),
-    });
-    session.db = Some(db);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    for code in ["account_limit_exhausted", "no_route:accounts_blocked"] {
-        session.account_wait = Some(crate::summary::account_wait::Waiting::new(
-            crate::summary::account_wait::AccountWait {
-                code: code.into(),
-                at_ms: now,
-                until_ms: now + 60_000,
-                send: crate::summary::account_wait::SendKind::TurnOne,
-                refusal: None,
-                cause: crate::summary::account_wait::Cause::AccountLimit,
-                person_ending: None,
-            },
-            None,
-        ));
-        let p = preview(&mut session, &client, &settings, "status").await;
-        assert_eq!(
-            p.effect.as_deref(),
-            Some(if code.starts_with("no_route") {
-                "Summaries wait for a model route"
-            } else {
-                "Summaries wait for an account limit"
-            })
-        );
-        let rows = p.table.unwrap().rows;
-        let wait = rows.iter().find(|r| r.label == "Summary wait").unwrap();
-        assert_eq!(wait.cells[0].unit.as_deref(), Some("duration"));
-        assert!(wait.cells[0].value.unwrap() <= 60_000.0);
-        assert_eq!(
-            rows.iter().find(|r| r.label == "Summaries").unwrap().cells[0]
-                .state
-                .as_deref(),
-            Some("paused")
-        );
-        assert_eq!(
-            rows.iter()
-                .find(|r| r.label == "Project memories")
-                .unwrap()
-                .cells[0]
-                .value,
-            Some(1.0)
-        );
-    }
 }
 
 fn head_with_unshown_memory() -> (Session, Client, Settings, tempfile::TempDir) {
@@ -953,11 +927,11 @@ async fn user_commands_worker_serializes_concurrent_replays() {
     assert_eq!(first["outcome"], "scheduled");
     assert_eq!(first, retry.unwrap());
     let body = serde_json::to_vec(
-        &json!({"method":"commands.preview", "params":preview_request(&session, "status")}),
+        &json!({"method":"commands.preview", "params":preview_request(&session, "flush")}),
     )
     .unwrap();
-    let status = module.command_request(&caller, &body).await.unwrap();
-    assert_eq!(status["facts"][2]["value"], 0.0);
+    let after = module.command_request(&caller, &body).await.unwrap();
+    assert_eq!(after["reason"], "nothing_to_land");
 }
 
 #[tokio::test]

@@ -591,10 +591,9 @@ async fn wrapup_target_answer_and_progress_survive_restart_and_revert_cancels_ta
             .outcome,
         "scheduled"
     );
-    let status = preview(&mut restored, &client, &settings, "status").await;
-    assert!(serde_json::to_string(&status)
-        .unwrap()
-        .contains("Wrapup target"));
+    let status = summarizer_row(&mut restored, crate::summary::account_wait::now_ms());
+    assert_eq!(status["wrapup"]["total_messages"], 22);
+    assert_eq!(status["wrapup"]["done_messages"], 0);
     let mut replacement = text(22, "different history");
     replacement.mid = "replaced-22".into();
     restored.index.extend(vec![replacement]);

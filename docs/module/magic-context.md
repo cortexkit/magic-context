@@ -51,7 +51,7 @@ Magic Context starts with CortexKit and needs no setup. Every session a runner h
 - `/ctx-flush` applies everything that is waiting (drops, routine cleanup, new summaries) at the next request, in one rebuild.
 - `/ctx-wrapup` summarizes older history now and keeps the newest messages as they are: the newest 20, or the number you give.
 
-The apps offer the same three on a session.
+The apps offer Flush context and Summarize history on a session. For status, open the session's context pane.
 
 **What agents do with it.** Agents get these tools and use them without being asked:
 
@@ -646,7 +646,7 @@ Default: `"0 4 * * 0"`. Set by: you.
 
 Magic Context adds no `ck` commands of its own. Its commands are run in a chat or from the apps.
 
-**On a session** (in the chat as `/ctx-…`, or in the apps):
+**On a session** (in the chat as `/ctx-…`; the apps offer Flush context and Summarize history):
 
 | Command | What it does |
 | --- | --- |

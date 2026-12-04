@@ -211,7 +211,7 @@ impl crate::routing::Router for SummaryClient {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wrapup_worker_starts_one_child_and_status_reports_routings_wait() {
+async fn wrapup_worker_starts_one_child_and_reports_the_routing_wait_to_apps() {
     let (session, _, settings) = wrapup::ready();
     let (_, _, route, mut setup, _) = fixture();
     setup.preset = "head".into();
@@ -266,16 +266,18 @@ async fn wrapup_worker_starts_one_child_and_status_reports_routings_wait() {
             "wrapup tells the agent nothing"
         );
     }
-    let body = serde_json::to_vec(
-        &json!({"method":"commands.preview", "params":preview_request(&session, "status")}),
-    )
-    .unwrap();
-    let status = module.command_request(&caller, &body).await.unwrap();
-    let status = status.to_string();
-    assert!(status.contains("Wrapup target"));
-    assert!(status.contains("Wrapup through"));
-    assert!(status.contains("paused"));
-    assert!(status.contains("Summaries wait for a model route"));
+    let status = module
+        .app_request(
+            "session_data.read",
+            json!({"session":session.key,"section":"summarizer"}),
+        )
+        .await
+        .unwrap();
+    let status = &status["row"]["summarizer"];
+    assert_eq!(status["state"], "waiting");
+    assert_eq!(status["on"], "account");
+    assert_eq!(status["wrapup"]["total_messages"], 22);
+    assert_eq!(status["wrapup"]["done_messages"], 0);
 }
 
 #[tokio::test]
@@ -351,16 +353,16 @@ async fn wrapup_worker_drains_successive_runs_until_target_is_covered() {
             .map(|(child, _)| &child.session)
             .collect::<Vec<_>>()
     );
-    let body = serde_json::to_vec(
-        &json!({"method":"commands.preview", "params":preview_request(&session, "status")}),
-    )
-    .unwrap();
-    assert!(!module
-        .command_request(&caller, &body)
+    let status = module
+        .app_request(
+            "session_data.read",
+            json!({"session":session.key,"section":"summarizer"}),
+        )
         .await
-        .unwrap()
-        .to_string()
-        .contains("Wrapup target"));
+        .unwrap();
+    let wrapup = &status["row"]["summarizer"]["wrapup"];
+    assert_eq!(wrapup["ended"], "finished");
+    assert_eq!(wrapup["done_messages"], 600);
 }
 
 /// History the runner serves without part numbers holds every view until a
