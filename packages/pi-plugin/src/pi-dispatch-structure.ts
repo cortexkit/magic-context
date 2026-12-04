@@ -37,6 +37,7 @@ import {
 	piWireImages,
 } from "./pi-dispatch-image-budget";
 import {
+	type PiResponsesTextAlternatives,
 	piResponsesAssistantTexts,
 	piResponsesWireTexts,
 } from "./pi-dispatch-responses-history";
@@ -74,6 +75,8 @@ interface MessageStructure {
 	idlessResults?: boolean[];
 	/** JSON [text, phase] pairs for every assistant text block, retained in wire order. */
 	responseTexts?: string[];
+	/** Exact alternate [text, phase] pairs at signed item slots, independent of call replay. */
+	responseTextAlternatives?: Map<number, string>;
 	images?: readonly PiInputImage[];
 	/**
 	 * Set on an assistant the Anthropic converter may or may not send; see
@@ -1065,31 +1068,45 @@ function buildPiPreparedStructure(
 	const fallbackMessages: MessageStructure[] = [];
 	const coldMessages: MessageStructure[] = [];
 	let unsignedAlternatives = false;
+	type TextPlan = {
+		pairs: readonly string[];
+		alternatives?: ReadonlyMap<number, string>;
+	};
 	// Every row again, for the replay plans below: an assistant row carries the
 	// texts each plan gives it and, when OMP sends its stored output items with
 	// other calls than the rebuilt turn has, those calls.
 	const planRows: {
 		row: MessageStructure;
-		texts?: Record<"warm" | "fallback" | "cold", readonly string[]>;
+		texts?: Record<"warm" | "fallback" | "cold", TextPlan>;
 		replayed?: PiResponsesReplayedCalls;
 	}[] = [];
 	const appendResponse = (
 		output: MessageStructure[],
 		row: MessageStructure,
-		texts: readonly string[],
+		{ pairs, alternatives }: TextPlan,
 	) => {
-		if (!texts.length && !row.calls.length) return;
+		if (!pairs.length && !row.calls.length) return;
 		const previous = output.at(-1);
 		if (previous?.role === "assistant") {
 			previous.calls.push(...row.calls);
 			previous.wireCalls?.push(...(row.wireCalls ?? []));
-			previous.responseTexts?.push(...texts);
+			if (alternatives) {
+				const offset = previous.responseTexts?.length ?? 0;
+				previous.responseTextAlternatives ??= new Map();
+				const combined = previous.responseTextAlternatives;
+				for (const [index, pair] of alternatives)
+					combined.set(offset + index, pair);
+			}
+			previous.responseTexts?.push(...pairs);
 		} else
 			output.push({
 				...row,
 				calls: [...row.calls],
 				...(row.wireCalls ? { wireCalls: [...row.wireCalls] } : {}),
-				responseTexts: [...texts],
+				responseTexts: [...pairs],
+				...(alternatives
+					? { responseTextAlternatives: new Map(alternatives) }
+					: {}),
 			});
 	};
 	if (responsesMessages) {
@@ -1101,10 +1118,7 @@ function buildPiPreparedStructure(
 				planRows.push({ row });
 				continue;
 			}
-			const alternatives: {
-				fallback?: readonly string[];
-				cold?: readonly string[];
-			} = {};
+			const alternatives: PiResponsesTextAlternatives = {};
 			const texts = piResponsesAssistantTexts(
 				projectedMessages[index],
 				model,
@@ -1119,16 +1133,24 @@ function buildPiPreparedStructure(
 			// items. Its normalized role rows combine adjacent assistant messages;
 			// mirror that on prepared history without discarding any text or call ID.
 			unsignedAlternatives ||= alternatives.fallback !== undefined;
-			appendResponse(responsesMessages, row, texts);
-			appendResponse(fallbackMessages, row, alternatives.fallback ?? texts);
-			appendResponse(coldMessages, row, alternatives.cold ?? texts);
+			const textPlan = (pairs: readonly string[]): TextPlan => ({
+				pairs,
+				alternatives:
+					pairs === texts
+						? alternatives.signed?.forNative
+						: alternatives.signed?.forRebuilt,
+			});
+			const plans = {
+				warm: textPlan(texts),
+				fallback: textPlan(alternatives.fallback ?? texts),
+				cold: textPlan(alternatives.cold ?? texts),
+			};
+			appendResponse(responsesMessages, row, plans.warm);
+			appendResponse(fallbackMessages, row, plans.fallback);
+			appendResponse(coldMessages, row, plans.cold);
 			planRows.push({
 				row,
-				texts: {
-					warm: texts,
-					fallback: alternatives.fallback ?? texts,
-					cold: alternatives.cold ?? texts,
-				},
+				texts: plans,
 				replayed:
 					host === "omp"
 						? piResponsesReplayedCalls(
@@ -1163,7 +1185,8 @@ function buildPiPreparedStructure(
 					entry.texts
 						? {
 								row: entry.row,
-								texts: entry.texts[plan],
+								texts: entry.texts[plan].pairs,
+								textAlternatives: entry.texts[plan].alternatives,
 								replayed: replayedIn(entry),
 							}
 						: { row: entry.row },
@@ -1635,6 +1658,26 @@ function googleStructure(
 }
 
 /** Whether each prepared row names the wire row's call and result ids, as compareRow reads them on Responses. */
+function sameResponsesTexts(
+	expected: MessageStructure,
+	actual: MessageStructure,
+): boolean {
+	const prepared = expected.responseTexts;
+	const wire = actual.responseTexts;
+	return (
+		prepared?.length === wire?.length &&
+		(!prepared ||
+			prepared.every((pair, index) => {
+				const actualPair = wire?.[index];
+				return (
+					actualPair !== undefined &&
+					(pair === actualPair ||
+						expected.responseTextAlternatives?.get(index) === actualPair)
+				);
+			}))
+	);
+}
+
 function sameResponsesIds(
 	expected: readonly MessageStructure[],
 	actual: readonly MessageStructure[],
@@ -2241,10 +2284,8 @@ function preparedStructureMismatch(
 			];
 			const sameTexts = (candidate: readonly MessageStructure[] | undefined) =>
 				candidate?.length === actual.length &&
-				candidate.every(
-					(expected, index) =>
-						JSON.stringify(expected.responseTexts) ===
-						JSON.stringify(actual[index].responseTexts),
+				candidate.every((expected, index) =>
+					sameResponsesTexts(expected, actual[index]),
 				);
 			// Plans can also differ in their calls: a turn OMP replays from its
 			// stored items may carry other calls than the rebuilt turn. Prefer the
@@ -2315,10 +2356,7 @@ function preparedStructureMismatch(
 				return "images";
 			if (
 				expected.responseTexts !== undefined &&
-				(expected.responseTexts.length !== actual.responseTexts?.length ||
-					expected.responseTexts.some(
-						(text, index) => text !== actual.responseTexts?.[index],
-					))
+				!sameResponsesTexts(expected, actual)
 			)
 				return "assistant text";
 			if (
@@ -2557,7 +2595,11 @@ export function piDispatchMismatchDiagnostic(
 	row: number;
 	expected: PiDispatchRowDiagnostic[];
 	actual: PiDispatchRowDiagnostic[];
-	assistantText?: { expected: readonly string[]; actual: readonly string[] };
+	assistantText?: {
+		expected: readonly string[];
+		alternate?: readonly string[];
+		actual: readonly string[];
+	};
 	firstInjectorRow: number;
 	firstInjectorKind: PiDispatchRowDiagnostic["injector"];
 } {
@@ -2594,7 +2636,11 @@ export function piDispatchMismatchDiagnostic(
 	let expected: readonly MessageStructure[] | undefined = prepared?.messages;
 	let actual: readonly MessageStructure[] | undefined;
 	let assistantText:
-		| { expected: readonly string[]; actual: readonly string[] }
+		| {
+				expected: readonly string[];
+				alternate?: readonly string[];
+				actual: readonly string[];
+		  }
 		| undefined;
 	try {
 		const body = object(payload);
@@ -2627,8 +2673,14 @@ export function piDispatchMismatchDiagnostic(
 				},
 			);
 			if (comparison?.endsWith(" comparison=assistant text")) {
+				const prepared = expected?.[row];
+				const pairs = prepared?.responseTexts ?? [];
+				const alternatives = prepared?.responseTextAlternatives;
 				assistantText = {
-					expected: expected?.[row]?.responseTexts ?? [],
+					expected: pairs,
+					alternate:
+						alternatives &&
+						pairs.map((pair, index) => alternatives.get(index) ?? pair),
 					actual: actual?.[row]?.responseTexts ?? [],
 				};
 			}

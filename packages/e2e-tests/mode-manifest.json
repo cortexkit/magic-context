@@ -115,6 +115,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-responses-signed-switch.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP switches between two models and back, then reloads the same session cold. Signed Responses history can use stored text or the exact prepared block on every request. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/pi-context-tool-surface.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

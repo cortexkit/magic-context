@@ -18,6 +18,7 @@ import {
   type PiIsolatedEnv,
   type PiMockModel,
   type PiRunnerHost,
+  type PiRunnerOptions,
   type PiRunResult,
 } from "./pi-runner/spawn";
 import {
@@ -52,6 +53,7 @@ export interface PiTestHarnessOptions {
   /** Declare the session model as accepting images (see PiRunnerOptions.imageInput). */
   imageInput?: boolean;
   ompMockApi?: "openai-responses";
+  ompMockModels?: PiRunnerOptions["ompMockModels"];
 }
 
 const DEFAULT_MOCK_RESPONSE: MockResponse = {
@@ -261,6 +263,7 @@ export class PiTestHarness implements PiHostHarness {
       hostArgs: options.hostArgs,
       imageInput: options.imageInput,
       ompMockApi: options.ompMockApi,
+      ompMockModels: options.ompMockModels,
     });
 
     try {
@@ -564,6 +567,10 @@ export class PiTestHarness implements PiHostHarness {
   async getMessages(): Promise<PiMessage[]> {
     const response = await this.rpc.sendCommand<{ messages: PiMessage[] }>("get_messages");
     return requireSuccessfulResponse(response).messages;
+  }
+
+  async setModel(provider: string, modelId: string): Promise<void> {
+    requireSuccessfulResponse(await this.rpc.sendCommand("set_model", { provider, modelId }));
   }
 
   async getSessionStats(): Promise<PiSessionStats> {

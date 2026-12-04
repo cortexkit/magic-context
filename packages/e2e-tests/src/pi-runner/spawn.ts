@@ -146,6 +146,8 @@ export interface PiRunnerOptions {
   imageInput?: boolean;
   /** Use Responses instead of the default Anthropic wire format for Oh My Pi's mock model. */
   ompMockApi?: "openai-responses";
+  /** Override the mock provider's models for a scenario. The first is selected at startup. */
+  ompMockModels?: readonly [OmpMockModel, ...OmpMockModel[]];
   /** Compatibility option from the old spawn-per-turn runner. RPC sessions persist naturally. */
   continueSession?: boolean;
 }
@@ -156,6 +158,20 @@ export interface PiMockModel {
   provider: string;
   id: string;
   api: string;
+}
+
+export interface OmpMockModel {
+  id: string;
+  name: string;
+  compat?: Record<string, unknown>;
+}
+
+const defaultOmpMockModel: OmpMockModel = { id: "mock-model", name: "Mock Model" };
+
+export function piMockModelRef(opts: PiRunnerOptions): string {
+  return opts.host === "omp"
+    ? `mock/${opts.ompMockModels?.[0].id ?? defaultOmpMockModel.id}`
+    : "anthropic/claude-haiku-4-5";
 }
 
 export function createPiIsolatedEnv(
@@ -206,7 +222,7 @@ export function ensurePluginAvailable(env: PiIsolatedEnv): void {
 export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
   ensurePluginAvailable(env);
   const host = opts.host ?? "pi";
-  const modelRef = host === "omp" ? "mock/mock-model" : "anthropic/claude-haiku-4-5";
+  const modelRef = piMockModelRef(opts);
   if (opts.historianModel && host !== "pi") throw new Error("historianModel is wired for plain Pi only");
   const historianRef = opts.historianModel
     ? `${opts.historianModel.provider}/${opts.historianModel.id}`
@@ -218,8 +234,10 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
     // Scripted provider replies call tools directly, not through OMP's xd:// transport.
     ...(host === "omp" ? { tools: { xdev: false, intentTracing: false } } : {}),
     defaultProvider: host === "omp" ? "mock" : "anthropic",
-    defaultModel: host === "omp" ? "mock-model" : "claude-haiku-4-5",
-    enabledModels: historianRef ? [modelRef, historianRef] : [modelRef],
+    defaultModel: modelRef.slice(modelRef.indexOf("/") + 1),
+    enabledModels: host === "omp" && opts.ompMockModels
+      ? opts.ompMockModels.map(({ id }) => `mock/${id}`)
+      : historianRef ? [modelRef, historianRef] : [modelRef],
     compaction: { enabled: false },
     retry: { enabled: false },
     quietStartup: true,
@@ -237,17 +255,14 @@ export function writeConfigs(env: PiIsolatedEnv, opts: PiRunnerOptions): void {
             api: opts.ompMockApi ?? "anthropic-messages",
             baseUrl: opts.mockProviderURL,
             apiKey: "test-key-not-real",
-            models: [
-              {
-                id: "mock-model",
-                name: "Mock Model",
+            models: (opts.ompMockModels ?? [defaultOmpMockModel]).map((mockModel) => ({
+                ...mockModel,
                 input: opts.imageInput ? ["text", "image"] : ["text"],
                 contextWindow: opts.modelContextLimit ?? 200000,
                 maxTokens: 8192,
                 reasoning: opts.ompMockApi === "openai-responses",
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-              },
-            ],
+            })),
           },
         },
       }

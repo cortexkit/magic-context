@@ -61,11 +61,15 @@ export function logPiDispatchMismatch(
 			const actual = assistantText.actual.map(
 				(pair): TextEntry => JSON.parse(pair),
 			);
+			const alternate =
+				assistantText.alternate?.map((pair): TextEntry => JSON.parse(pair)) ??
+				[];
 			let first = 0;
 			while (
 				first < expected.length &&
 				first < actual.length &&
-				assistantText.expected[first] === assistantText.actual[first]
+				(assistantText.expected[first] === assistantText.actual[first] ||
+					assistantText.alternate?.[first] === assistantText.actual[first])
 			)
 				first++;
 			const e = expected[first];
@@ -73,13 +77,13 @@ export function logPiDispatchMismatch(
 			const difference =
 				!e || !a
 					? "count"
-					: e[0] === a[0]
+					: e[0] === a[0] || alternate[first]?.[0] === a[0]
 						? "phase"
 						: e[1] === a[1]
 							? "text"
 							: "text+phase";
 			log(
-				`[magic-context][pi] ERROR dispatch assistant text comparison: row=${row} firstEntry=${first} difference=${difference} expectedCount=${expected.length} actualCount=${actual.length} expectedEntries[utf16/phase/sha256-8]=${fingerprints(expected)} actualEntries[utf16/phase/sha256-8]=${fingerprints(actual)}`,
+				`[magic-context][pi] ERROR dispatch assistant text comparison: row=${row} firstEntry=${first} difference=${difference} expectedCount=${expected.length} actualCount=${actual.length} expectedEntries[utf16/phase/sha256-8]=${fingerprints(expected)} actualEntries[utf16/phase/sha256-8]=${fingerprints(actual)} alternateExpectedEntries[utf16/phase/sha256-8]=${fingerprints(alternate)}`,
 			);
 		}
 	} catch {

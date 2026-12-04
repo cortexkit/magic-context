@@ -20,7 +20,7 @@ import {
 	signalPiPendingMaterialization,
 } from "./context-handler";
 import {
-	type PiResponsesUnsignedAlternatives,
+	type PiResponsesTextAlternatives,
 	piResponsesAssistantTexts,
 	piResponsesWireTexts,
 } from "./pi-dispatch-responses-history";
@@ -348,7 +348,7 @@ describe("planner cases from the bug report", () => {
 				const message = turn(check.text, NATIVE, "commentary", {
 					signed: check.signed,
 				});
-				const alternatives: PiResponsesUnsignedAlternatives = {};
+				const alternatives: PiResponsesTextAlternatives = {};
 				const planned = piResponsesAssistantTexts(
 					message,
 					model,

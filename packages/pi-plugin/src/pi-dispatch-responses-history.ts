@@ -59,9 +59,13 @@ function demotedThinking(
 	return undefined;
 }
 
-export interface PiResponsesUnsignedAlternatives {
+export interface PiResponsesTextAlternatives {
 	fallback?: readonly string[];
 	cold?: readonly string[];
+	signed?: {
+		forNative: ReadonlyMap<number, string>;
+		forRebuilt: ReadonlyMap<number, string>;
+	};
 }
 
 /** Cold replay is safe only for plaintext reasoning with no surviving server state. */
@@ -92,7 +96,7 @@ export function piResponsesAssistantTexts(
 	value: unknown,
 	model: PiChatHistoryModel | undefined,
 	host?: PiDispatchHost,
-	alternatives?: PiResponsesUnsignedAlternatives,
+	alternatives?: PiResponsesTextAlternatives,
 ): readonly string[] | undefined {
 	const message = object(value);
 	if (!message || !Array.isArray(message.content)) return undefined;
@@ -233,6 +237,12 @@ export function piResponsesAssistantTexts(
 			"openai-codex-responses",
 		].includes(model?.api ?? "");
 	let unsigned = false;
+	let signedAlternatives:
+		| {
+				forNative: Map<number, string>;
+				forRebuilt: Map<number, string>;
+		  }
+		| undefined;
 	for (const value of payload.items) {
 		const item = object(value);
 		if (item?.type === "reasoning") continue;
@@ -289,16 +299,39 @@ export function piResponsesAssistantTexts(
 				return texts;
 			unsigned = true;
 		}
-		bound++;
+		const blockIndex = bound++;
 		if (!/\S/u.test(text)) continue;
 		output = true;
 		// Phase belongs to the item, not its parts, and still distinguishes entries
 		// with the same visible text.
-		replay.push(textIdentity(wellFormed(text), item.phase));
+		const native = textIdentity(wellFormed(text), item.phase);
+		if (
+			alternatives &&
+			allowUnsigned &&
+			sameModel &&
+			signed &&
+			signature !== undefined &&
+			(signature.phase == null ||
+				signature.phase === "commentary" ||
+				signature.phase === "final_answer")
+		) {
+			// With cold provider state the host can rebuild even a signed item.
+			// That form carries the exact prepared block, edits and label included,
+			// so it cannot reintroduce an earlier version of the text.
+			const rebuilt = texts[blockIndex];
+			if (native !== rebuilt) {
+				signedAlternatives ??= { forNative: new Map(), forRebuilt: new Map() };
+				signedAlternatives.forNative.set(replay.length, rebuilt);
+				signedAlternatives.forRebuilt.set(blockIndex, native);
+			}
+		}
+		replay.push(native);
 	}
 	// Every prepared text block must own exactly one cached text, in order. With
 	// no replayable output OMP converts the blocks instead, so keep their texts.
 	if (!output || bound !== blocks.length) return texts;
+	if (alternatives && signedAlternatives)
+		alternatives.signed = signedAlternatives;
 	// An unsigned turn offers two plans: the native replay (OMP's warm path) and
 	// the block texts (what OMP sends when it converts the blocks instead). Both
 	// are read from the message this pass prepared, its text blocks and the

@@ -781,7 +781,7 @@ describe("complete Responses replay modes", () => {
 				),
 			).toContain("comparison=assistant text");
 		});
-		test(`${host.version}: signed message never gains the unsigned fallback alternative`, () => {
+		test(`${host.version}: a signed rebuilt text keeps its phase in an unsigned fallback plan`, () => {
 			const messages = twoTurns();
 			const signed = messages[3];
 			signed.content[0].text = "§99§ Second";
@@ -792,12 +792,14 @@ describe("complete Responses replay modes", () => {
 			});
 			native(signed).content[0].text = "Second";
 			const input = encode(host, messages, model(), false);
-			expect(
-				piPreparedStructureMismatch(
-					{ input },
-					piPreparedStructure(messages, model(), "omp"),
-				),
-			).toContain("comparison=assistant text");
+			const plan = piPreparedStructure(messages, model(), "omp");
+			expect(piPreparedStructureMismatch({ input }, plan)).toBeUndefined();
+			const last = input.at(-1);
+			expect(last.phase).toBe("final_answer");
+			delete last.phase;
+			expect(piPreparedStructureMismatch({ input }, plan)).toContain(
+				"comparison=assistant text",
+			);
 		});
 		if (host.version.startsWith("17.")) continue;
 		test(`${host.version}: modern cold request mixes only cold-safe native and stateful fallback`, () => {

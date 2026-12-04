@@ -19,6 +19,7 @@ import { StringDecoder } from "node:string_decoder";
 import {
   childEnv,
   createPiIsolatedEnv,
+  piMockModelRef,
   PI_RELOAD_EXTENSION,
   resolvePiHostInvocation,
   type PiIsolatedEnv,
@@ -274,7 +275,7 @@ export class PiRpcClient {
           ...discoveryArgs,
           ...(this.options.hostArgs ?? []),
           "--model",
-          host === "omp" ? "mock/mock-model" : "anthropic/claude-haiku-4-5",
+          piMockModelRef(this.options),
           "--api-key",
           "test-key-not-real",
         ],

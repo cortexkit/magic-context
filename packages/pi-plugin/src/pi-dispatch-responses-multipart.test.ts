@@ -231,3 +231,210 @@ test("Responses text-count diagnostic points to the first missing item", () => {
 		"firstEntry=1 difference=count expectedCount=2 actualCount=1",
 	);
 });
+
+function signedTurn(...items: { item: Item; preparedText: string }[]) {
+	return {
+		...base,
+		content: items.map(({ item: native, preparedText }) =>
+			block(preparedText, native.id, native.phase),
+		),
+		providerPayload: {
+			type: "openaiResponsesHistory",
+			dt: true,
+			items: items.map(({ item: native }) => native),
+		},
+	};
+}
+
+const signedNative = item(["visible"]);
+const signedTyped = "§2§ visible";
+const signedReceipt = () =>
+	prepared(signedTurn({ item: signedNative, preparedText: signedTyped }));
+
+test("signed Responses accepts the exact unlabelled native pair", () => {
+	expect(
+		piPreparedStructureMismatch(wire(signedNative), signedReceipt().structure),
+	).toBeUndefined();
+});
+
+test("signed Responses accepts the exact prepared typed pair", () => {
+	const receipt = signedReceipt().structure;
+	expect(
+		piPreparedStructureMismatch(wire(item([signedTyped])), receipt),
+	).toBeUndefined();
+});
+
+test("signed multipart Responses accepts native parts or the exact prepared typed pair", () => {
+	const native = item(["first", "second"]);
+	const typed = "§2§ firstsecond";
+	const receipt = prepared(signedTurn({ item: native, preparedText: typed }));
+	expect(
+		piPreparedStructureMismatch(wire(native), receipt.structure),
+	).toBeUndefined();
+	expect(
+		piPreparedStructureMismatch(wire(item([typed])), receipt.structure),
+	).toBeUndefined();
+});
+
+test("signed text choices do not create a request plan or relax the call ID check", () => {
+	const turn = signedTurn({ item: signedNative, preparedText: signedTyped });
+	const id = "call_visible|fc_visible";
+	const typedCall = {
+		type: "toolCall",
+		id,
+		name: "read",
+		arguments: { path: "test" },
+	};
+	const nativeCall = {
+		type: "function_call",
+		id: "fc_visible",
+		call_id: "call_visible",
+		name: "read",
+		arguments: '{"path":"test"}',
+	};
+	const receipt = preparePiDispatch(
+		[
+			preparedUser("first"),
+			{
+				...turn,
+				content: [...turn.content, typedCall],
+				providerPayload: {
+					...turn.providerPayload,
+					items: [signedNative, nativeCall],
+				},
+			},
+			{
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				timestamp: 3,
+				content: [{ type: "text", text: "result" }],
+			},
+			preparedUser("second"),
+		],
+		model,
+		true,
+	);
+	const body = {
+		input: [
+			wireUser("first"),
+			item([signedTyped]),
+			nativeCall,
+			{
+				type: "function_call_output",
+				call_id: "call_visible",
+				output: "result",
+			},
+			wireUser("second"),
+		],
+	};
+	expect(receipt.structure?.responsesAlternatives).toBeUndefined();
+	expect(piPreparedStructureMismatch(body, receipt.structure)).toBeUndefined();
+	expect(
+		piPreparedStructureMismatch(
+			{
+				input: body.input.map((row) =>
+					row === nativeCall ? { ...nativeCall, call_id: "unprepared" } : row,
+				),
+			},
+			receipt.structure,
+		),
+	).toContain("comparison=call id");
+});
+
+test("signed Responses accepts the prepared typed placeholder but refuses the old text", () => {
+	const typed = "§2§ [dropped §2§]";
+	const receipt = prepared(
+		signedTurn({ item: item(["[dropped §2§]"]), preparedText: typed }),
+	);
+	expect(
+		piPreparedStructureMismatch(wire(item([typed])), receipt.structure),
+	).toBeUndefined();
+	expect(
+		piPreparedStructureMismatch(wire(item([signedTyped])), receipt.structure) ??
+			"accepted unexpectedly",
+	).toContain("comparison=assistant text");
+});
+
+for (const [label, text, phase] of [
+	["missing the closing label mark", "§2 visible", "commentary"],
+	["missing the opening label mark", "2§ visible", "commentary"],
+	["using the wrong label number", "§3§ visible", "commentary"],
+	["changing a text character", "§2§ visiblE", "commentary"],
+	["using the wrong phase", signedTyped, "final_answer"],
+] as const) {
+	test(`signed Responses refuses typed text ${label}`, () => {
+		expect(
+			piPreparedStructureMismatch(
+				wire(item([text], phase)),
+				signedReceipt().structure,
+			) ?? "accepted unexpectedly",
+		).toContain("comparison=assistant text");
+	});
+}
+
+test("signed Responses accepts typed and native pairs from separate turns in the same request", () => {
+	const second = item(["retained"], "final_answer", "msg_2");
+	const receipt = preparePiDispatch(
+		[
+			preparedUser("first"),
+			signedTurn({ item: signedNative, preparedText: signedTyped }),
+			preparedUser("second"),
+			signedTurn({ item: second, preparedText: "§4§ retained" }),
+			preparedUser("third"),
+		],
+		model,
+		true,
+	);
+	const body = {
+		input: [
+			wireUser("first"),
+			item([signedTyped]),
+			wireUser("second"),
+			second,
+			wireUser("third"),
+		],
+	};
+	expect(piPreparedStructureMismatch(body, receipt.structure)).toBeUndefined();
+});
+
+test("signed Responses diagnostic shows both forms and skips an earlier entry matching only its alternate", () => {
+	const second = item([privateText], "final_answer", "msg_2");
+	const typed = `§4§ ${privateText}`;
+	const receipt = prepared(
+		signedTurn(
+			{ item: signedNative, preparedText: signedTyped },
+			{ item: second, preparedText: typed },
+		),
+	);
+	const body = wire(
+		item([signedTyped]),
+		item([changedText], "final_answer", "msg_2"),
+	);
+	const mismatch = piPreparedStructureMismatch(body, receipt.structure);
+	expect(mismatch).toContain("comparison=assistant text");
+	const lines: string[] = [];
+	if (!mismatch)
+		throw new Error("Expected the changed assistant text to refuse");
+	logPiDispatchMismatch(body, receipt.structure, mismatch, (line) =>
+		lines.push(line),
+	);
+	const line = lines[1];
+	expect(line).toContain(
+		"firstEntry=1 difference=text expectedCount=2 actualCount=2",
+	);
+	expect(line).toMatch(
+		/ expectedEntries\[utf16\/phase\/sha256-8\]=7\/commentary\/[0-9a-f]{8},20\/final_answer\/21374087/u,
+	);
+	expect(line).toMatch(
+		/ alternateExpectedEntries\[utf16\/phase\/sha256-8\]=11\/commentary\/[0-9a-f]{8},24\/final_answer\/[0-9a-f]{8}/u,
+	);
+	expect(line).not.toContain(privateText);
+	expect(line).not.toContain(typed);
+	expect(line).not.toContain(changedText);
+	const issue = new IssuePrivacy({}).logLine(
+		`[2026-11-10T20:00:00.000Z] ${line}`,
+	);
+	expect(issue).toContain("alternateExpectedEntries");
+	expect(issue).not.toMatch(/[0-9a-f]{8},24\/final_answer/u);
+});
