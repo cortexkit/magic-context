@@ -142,6 +142,7 @@ cortexkit-bus-inmemory = "=0.4.1"
 # daemon that supervises the real ck-mc binary, the wire it is driven over,
 # and scratch homes fenced away from the operator's own.
 subc-daemon = { workspace = true }
+subc-config = { workspace = true }
 subc-jsonc = "=0.1.5"
 subc-control = { workspace = true }
 subc-transport = { workspace = true }
