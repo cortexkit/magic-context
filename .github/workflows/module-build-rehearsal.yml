@@ -1,0 +1,139 @@
+name: Module build rehearsal
+
+# Builds the ck-mc module for targets no build machine of ours can produce and
+# keeps the executables as run artifacts. It publishes nothing: no release, no
+# tag, no upload outside this run. It exists until the module has a release
+# lane of its own, so a test install on an Arm Linux or Arm Windows machine
+# has something to install.
+#
+# It runs only on a push to a branch under rehearsal/module-build/, so an
+# ordinary push never pays for it. To build a commit, push it to such a branch.
+on:
+  push:
+    branches: ["rehearsal/module-build/**"]
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_TERM_COLOR: never
+  # The features the module is built with for the machines it runs on. A build
+  # without them silently lacks agent moves, managed settings and memory
+  # sharing.
+  MODULE_FEATURES: agent-data,managed-settings,memory-replica
+  # The oldest C library a Linux build may need. Every module of the fleet
+  # holds this floor, so one install works on the same range of distributions.
+  MAX_GLIBC: "2.28"
+
+jobs:
+  linux:
+    name: ck-mc (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      TARGET: aarch64-unknown-linux-gnu
+      # The module prints this commit in --version; setup compares it.
+      MC_BUILD_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the pinned linker that can target an older C library
+        run: |
+          # A plain build on this runner links against its own glibc (2.39) and
+          # would not start on older distributions. Zig links against the
+          # version named in the target. Both tools are pinned, so a newer
+          # linker on the runner image cannot change the result.
+          python -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install cargo-zigbuild==0.23.4 ziglang==0.16.0
+          ZIG_PATH=$("$RUNNER_TEMP/zigbuild/bin/python" -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).parent / "zig")')
+          ln -s "$ZIG_PATH" "$RUNNER_TEMP/zigbuild/bin/zig"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y binutils
+      - name: Build the release executable for the glibc floor
+        run: |
+          cargo zigbuild --release --locked --target "$TARGET.$MAX_GLIBC" -p mc-module --bin ck-mc --features "$MODULE_FEATURES"
+          mkdir -p out
+          cp "target/$TARGET/release/ck-mc" out/ck-mc
+      - name: Refuse a build that needs a newer C library than the floor
+        run: |
+          # Read the ELF version needs, not strings: text inside the file is
+          # not a dependency. An empty result also fails, so a missing file or
+          # an unexpected static build cannot pass.
+          export LC_ALL=C
+          required=$(readelf --version-info --wide out/ck-mc | awk '
+            /^Version needs section/ { needs = 1; next }
+            /^Version .* section/ { needs = 0 }
+            needs { for (i = 1; i <= NF; i++) if ($i == "Name:" && $(i+1) ~ /^GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?$/) {
+              version = $(i+1); sub(/^GLIBC_/, "", version); print version
+            } }
+          ' | sort -Vu | tail -n 1)
+          if [ -z "$required" ]; then
+            echo "no GLIBC version requirement found in out/ck-mc" >&2
+            exit 1
+          fi
+          highest=$(printf '%s\n' "$MAX_GLIBC" "$required" | sort -V | tail -n 1)
+          if [ "$highest" != "$MAX_GLIBC" ]; then
+            echo "ck-mc requires GLIBC_$required, newer than the floor GLIBC_$MAX_GLIBC" >&2
+            exit 1
+          fi
+          echo "ck-mc: highest required GLIBC_$required <= GLIBC_$MAX_GLIBC"
+      - name: Check that the executable starts on the floor's distribution and names its commit
+        run: |
+          # Debian 10 ships glibc 2.28. No network, and a time limit, so a
+          # probe that started serving by mistake could not hang the job.
+          version=$(docker run --rm --network none -v "$PWD/out:/out:ro" debian:10 timeout 15s /out/ck-mc --version)
+          echo "$version"
+          case "$version" in
+            *"($GITHUB_SHA)"*) ;;
+            *) echo "the version line does not end with the commit" >&2; exit 1 ;;
+          esac
+          docker run --rm --network none -v "$PWD/out:/out:ro" debian:10 timeout 15s /out/ck-mc --print-fences
+          (cd out && sha256sum ck-mc | tee ck-mc.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ck-mc-linux-arm64
+          path: out/
+          if-no-files-found: error
+
+  windows:
+    name: ck-mc (windows-arm64)
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-aarch64-pc-windows-msvc
+      - name: Build the release executable natively
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable-aarch64-pc-windows-msvc
+          # The module prints this commit in --version; setup compares it.
+          MC_BUILD_SHA: ${{ github.sha }}
+        run: |
+          cargo build --release --locked -p mc-module --bin ck-mc --features "$MODULE_FEATURES"
+          mkdir -p out
+          cp target/release/ck-mc.exe out/ck-mc.exe
+      - name: Check that the executable starts and names its commit
+        shell: bash
+        run: |
+          version=$(out/ck-mc.exe --version)
+          echo "$version"
+          case "$version" in
+            *"($GITHUB_SHA)"*) ;;
+            *) echo "the version line does not end with the commit" >&2; exit 1 ;;
+          esac
+          out/ck-mc.exe --print-fences
+          (cd out && sha256sum ck-mc.exe | tee ck-mc.exe.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ck-mc-windows-arm64
+          path: out/
+          if-no-files-found: error
