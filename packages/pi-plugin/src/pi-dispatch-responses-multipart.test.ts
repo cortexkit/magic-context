@@ -629,6 +629,9 @@ test("signed Responses diagnostic shows both forms and skips an earlier entry ma
 	logPiDispatchMismatch(body, receipt.structure, mismatch, (line) =>
 		lines.push(line),
 	);
+	expect(lines[0]).toContain(
+		"expectedCurrent role=assistant parts=2 kinds=1 chars=31",
+	);
 	const line = lines[1];
 	expect(line).toContain(
 		"firstEntry=1 difference=text expectedCount=2 actualCount=2",

@@ -2619,6 +2619,7 @@ export function piDispatchMismatchDiagnostic(
 	const summarize = (
 		rows: readonly MessageStructure[] | undefined,
 		index: number,
+		matchedTo?: MessageStructure,
 	): PiDispatchRowDiagnostic => {
 		const value = rows?.[index];
 		if (!value)
@@ -2631,10 +2632,17 @@ export function piDispatchMismatchDiagnostic(
 				parts: value.responseTexts.length + value.calls.length,
 				kinds:
 					(value.responseTexts.length ? 1 : 0) | (value.calls.length ? 4 : 0),
-				chars: value.responseTexts.reduce(
-					(total, pair) => total + JSON.parse(pair)[0].length,
-					0,
-				),
+				chars: value.responseTexts.reduce((total, pair, slot) => {
+					const wire = matchedTo?.responseTexts?.[slot];
+					// Count the wire item's text only if it matches an exact alternative.
+					// An unmatched entry still reports the primary expected length.
+					const matched =
+						wire !== undefined &&
+						value.responseTextAlternatives?.get(slot)?.includes(wire)
+							? wire
+							: pair;
+					return total + JSON.parse(matched)[0].length;
+				}, 0),
 				injector: "none",
 			};
 		}
@@ -2712,7 +2720,9 @@ export function piDispatchMismatchDiagnostic(
 		) ?? -1;
 	return {
 		row,
-		expected: indices.map((index) => summarize(expected, index)),
+		expected: indices.map((index) =>
+			summarize(expected, index, actual?.[index]),
+		),
 		actual: indices.map((index) => summarize(actual, index)),
 		assistantText,
 		firstInjectorRow,
