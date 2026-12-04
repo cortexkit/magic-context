@@ -14,6 +14,8 @@ import {
 } from "../../features/magic-context/storage";
 import { createTagger } from "../../features/magic-context/tagger";
 import { getSqliteDatabasePath, withSqliteTransformPass } from "../../shared/sqlite";
+import { observeSqliteBusy } from "../../shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { applyPendingOperations } from "./apply-operations";
 import { type MessageLike, type TagTarget, tagMessages } from "./tag-messages";
@@ -230,123 +232,77 @@ describe("pending tool drop persistence", () => {
 });
 
 describe("pending drop writer admission", () => {
-    it("waits for a short writer held during a flush pass before draining queued drops", async () => {
+    it("gives flush writer admission the foreground wait budget before draining queued drops", async () => {
         useTempDataHome("apply-writer-lock-");
-        const db = openDatabase()!;
-        for (let tag = 1; tag <= 2; tag++) {
-            insertTag(db, SES, `call-${tag}`, "tool", 4_000, tag);
-            queuePendingOp(db, SES, tag, "drop");
-        }
-        const applied: number[] = [];
-        const targets = new Map<number, TagTarget>([
-            [
-                1,
-                {
-                    canDrop: () => true,
-                    inputStringBytes: () => 10_000,
-                    drop: () => {
-                        applied.push(1);
-                        return "removed";
-                    },
-                },
-            ],
-            [
-                2,
-                {
-                    canDrop: () => true,
-                    inputStringBytes: () => 10_000,
-                    drop: () => {
-                        applied.push(2);
-                        return "removed";
-                    },
-                },
-            ],
-        ]);
-        const databasePath = getSqliteDatabasePath(db);
-        expect(databasePath).toBeTruthy();
-        let commits = 0;
-        const exec = db.exec.bind(db);
-        db.exec = ((sql: string) => {
-            const result = exec(sql);
-            if (sql === "COMMIT") commits++;
-            return result;
-        }) as typeof db.exec;
-
-        // A child holds the independent SQLite writer lock because the main test
-        // thread blocks synchronously while the flush pass waits to acquire it.
-        // The busy timeout lets the child wait out any other brief writer on the
-        // test database instead of failing before the code under test runs.
-        const script = `
-            import { Database } from "bun:sqlite";
-            const db = new Database(process.env.FLUSH_LOCK_DB);
-            db.exec("PRAGMA busy_timeout = 5000");
-            db.exec("BEGIN IMMEDIATE");
-            console.log("LOCKED");
-            setTimeout(() => {
-                const releasedAt = Date.now();
-                try { db.exec("ROLLBACK"); }
-                finally { db.close(); console.log("RELEASED " + releasedAt); }
-            }, 400);
-        `;
-        const locker = Bun.spawn([process.execPath, "-e", script], {
-            env: { FLUSH_LOCK_DB: databasePath!, PATH: process.env.PATH ?? "" },
-            stdout: "pipe",
-            stderr: "pipe",
-            windowsHide: true,
-        });
-        const stdout = locker.stdout;
-        if (!stdout) throw new Error("writer lock helper did not expose stdout");
-        const reader = stdout.getReader();
-        let output = "";
+        const admission = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+        );
         try {
-            while (!output.includes("LOCKED")) {
-                const next = await reader.read();
-                if (next.done) {
-                    const [exitCode, stderr] = await Promise.all([
-                        locker.exited,
-                        new Response(locker.stderr).text(),
-                    ]);
-                    throw new Error(
-                        `writer lock helper exited before locking (exit ${exitCode}): ${stderr.trim() || "<no stderr>"}`,
-                    );
-                }
-                output += new TextDecoder().decode(next.value);
+            const db = openDatabase()!;
+            for (let tag = 1; tag <= 2; tag++) {
+                insertTag(db, SES, `call-${tag}`, "tool", 4_000, tag);
+                queuePendingOp(db, SES, tag, "drop");
             }
-            const started = performance.now();
-            const startedAt = Date.now();
-            const mutated = withSqliteTransformPass(() =>
-                applyPendingOperations(SES, db, targets, new Set()),
-            );
-            const endedAt = Date.now();
-            const waitMs = performance.now() - started;
-            const exitCode = await locker.exited;
-            expect(exitCode).toBe(0);
-            while (!/RELEASED \d+/.test(output)) {
-                const next = await reader.read();
-                if (next.done) break;
-                output += new TextDecoder().decode(next.value);
-            }
-            const releasedAt = Number(output.match(/RELEASED (\d+)/)?.[1]);
-            // Compare against the helper's own release time, on the shared wall
-            // clock, not a fixed duration: the moment this process reads LOCKED
-            // lags the real lock by however long the pipe takes on a loaded
-            // runner. The drain started while the writer held the lock, and it
-            // could only finish after the writer let go, so it waited.
-            expect(startedAt).toBeLessThan(releasedAt);
-            expect(endedAt).toBeGreaterThanOrEqual(releasedAt);
-            expect(mutated).toBe(true);
-            expect(applied).toEqual([1, 2]);
-            expect([1, 2].map((tag) => getTagById(db, SES, tag)?.status)).toEqual([
-                "dropped",
-                "dropped",
+            const applied: number[] = [];
+            const targets = new Map<number, TagTarget>([
+                [
+                    1,
+                    {
+                        canDrop: () => true,
+                        inputStringBytes: () => 10_000,
+                        drop: () => {
+                            applied.push(1);
+                            return "removed";
+                        },
+                    },
+                ],
+                [
+                    2,
+                    {
+                        canDrop: () => true,
+                        inputStringBytes: () => 10_000,
+                        drop: () => {
+                            applied.push(2);
+                            return "removed";
+                        },
+                    },
+                ],
             ]);
-            expect(getPendingOps(db, SES)).toHaveLength(0);
-            console.log(
-                `flush writer-lock evidence waitMs=${Math.round(waitMs)} heldAfterStartMs=${releasedAt - startedAt} applied=${applied.length} commits=${commits}`,
-            );
+            const databasePath = getSqliteDatabasePath(db);
+            if (!databasePath)
+                throw new Error("Flush writer admission requires a file-backed database");
+            admission.timeouts.length = 0;
+            admission.errors.length = 0;
+            const locker = await startGatedSqliteWriteLocker(databasePath);
+            try {
+                const flush = () =>
+                    withSqliteTransformPass(() =>
+                        applyPendingOperations(SES, db, targets, new Set()),
+                    );
+                // Observe the timeout the synchronous BEGIN would give SQLite, then make
+                // SQLite return BUSY immediately instead of racing a real lock release.
+                expect(flush).toThrow("SQLite writer acquisition remained busy");
+                expect(admission.timeouts).toEqual([2000]);
+                expect(admission.errors).toMatchObject([{ code: "SQLITE_BUSY" }]);
+                expect(applied).toEqual([]);
+                expect(getPendingOps(db, SES)).toHaveLength(2);
+
+                locker.release();
+                expect(await locker.exited).toBe(0);
+                expect(flush()).toBe(true);
+                expect(applied).toEqual([1, 2]);
+                expect([1, 2].map((tag) => getTagById(db, SES, tag)?.status)).toEqual([
+                    "dropped",
+                    "dropped",
+                ]);
+                expect(getPendingOps(db, SES)).toHaveLength(0);
+            } finally {
+                locker.release();
+                await locker.exited;
+            }
         } finally {
-            reader.releaseLock();
-            if (locker.exitCode === null) await locker.exited;
+            closeDatabase();
+            admission.restore();
         }
     });
 });
