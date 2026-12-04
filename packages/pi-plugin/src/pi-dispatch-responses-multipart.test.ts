@@ -164,6 +164,94 @@ for (const signed of [true, false]) {
 	});
 }
 
+const splitNative = item(["first", "second"]);
+const refusalPart = { type: "refusal", refusal: "no" };
+
+function rewriteSplitDrop(
+	text: { type: string; text: string },
+	parts: unknown[],
+	{ omp = true, replacement = "[dropped §2§]" } = {},
+) {
+	const previous = {
+		...base,
+		content: [text],
+		providerPayload: {
+			type: "openaiResponsesHistory",
+			dt: true,
+			items: [{ ...splitNative, content: parts }],
+		},
+	};
+	const edited = { ...previous, content: [{ ...text, text: replacement }] };
+	rewriteNativeAssistantTexts(edited, previous, undefined, {
+		unsignedEdits: omp,
+	});
+	return { edited, previous };
+}
+
+test("a signed multipart item with a refusal part is not collapsed", () => {
+	const parts = [...splitNative.content, refusalPart];
+	const { edited } = rewriteSplitDrop(block("firstsecondno"), parts);
+	expect(edited.providerPayload.items[0].content).toEqual(parts);
+});
+
+test("a signed multipart item with a refusal part stays intact even if its output texts match", () => {
+	const parts = [...splitNative.content, refusalPart];
+	const { edited } = rewriteSplitDrop(block("firstsecond"), parts);
+	expect(edited.providerPayload.items[0].content).toEqual(parts);
+});
+
+test("a signed multipart item whose parts do not join to the block is not collapsed", () => {
+	const { edited } = rewriteSplitDrop(
+		block("firstsecondX"),
+		splitNative.content,
+	);
+	expect(edited.providerPayload.items[0].content).toEqual(splitNative.content);
+});
+
+test("plain Pi never collapses a signed multipart item", () => {
+	const { edited } = rewriteSplitDrop(
+		block("firstsecond"),
+		splitNative.content,
+		{ omp: false },
+	);
+	expect(edited.providerPayload.items[0].content).toEqual(splitNative.content);
+});
+
+test("an unsigned multipart item with a refusal part is not rewritten", () => {
+	const parts = [...splitNative.content, refusalPart];
+	const { edited } = rewriteSplitDrop(
+		{ type: "text", text: "firstsecondno" },
+		parts,
+	);
+	expect(edited.providerPayload.items[0].content).toEqual(parts);
+});
+
+test("an unchanged multipart text is not rewritten", () => {
+	const { edited, previous } = rewriteSplitDrop(
+		block("firstsecond"),
+		splitNative.content,
+		{ replacement: "firstsecond" },
+	);
+	expect(edited.providerPayload).toBe(previous.providerPayload);
+});
+
+test("a wire item with no parts adds no assistant text entry", () => {
+	expect(
+		check(["firstsecond"], item([], "commentary", "msg_empty"), splitNative),
+	).toBeUndefined();
+});
+
+test("a prepared native item with no parts does not consume the next signed block", () => {
+	const turn = signedTurn({
+		item: splitNative,
+		preparedText: "§2§ firstsecond",
+	});
+	turn.providerPayload.items.unshift(item([], "commentary", "msg_empty"));
+	expect(
+		piPreparedStructureMismatch(wire(splitNative), prepared(turn).structure),
+	).toBeUndefined();
+});
+
 const privateText = "private😀firstsecond";
 const changedText = "private😀firstseconD";
 function diagnose(...items: Item[]): string[] {
