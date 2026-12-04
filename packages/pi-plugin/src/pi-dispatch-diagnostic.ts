@@ -47,10 +47,42 @@ export function logPiDispatchMismatch(
 			actual: [a0, a1, a2],
 			assistantText,
 		} = piDispatchMismatchDiagnostic(payload, prepared, mismatch);
-		const comparison =
+		const comparisonLabel =
 			/(?:^| )comparison=(role|call count|result count|call id|result id|name|count|timestamp|content|assistant text|images|image count|alignment|exception)(?:[; ]|$)/u.exec(
 				mismatch,
 			)?.[1] ?? "unknown";
+		// Literal choices let the issue report keep comparison names containing
+		// spaces without allowing arbitrary strings in the same log position.
+		const comparison =
+			comparisonLabel === "role"
+				? "role"
+				: comparisonLabel === "call count"
+					? "call count"
+					: comparisonLabel === "result count"
+						? "result count"
+						: comparisonLabel === "call id"
+							? "call id"
+							: comparisonLabel === "result id"
+								? "result id"
+								: comparisonLabel === "name"
+									? "name"
+									: comparisonLabel === "count"
+										? "count"
+										: comparisonLabel === "timestamp"
+											? "timestamp"
+											: comparisonLabel === "content"
+												? "content"
+												: comparisonLabel === "assistant text"
+													? "assistant text"
+													: comparisonLabel === "images"
+														? "images"
+														: comparisonLabel === "image count"
+															? "image count"
+															: comparisonLabel === "alignment"
+																? "alignment"
+																: comparisonLabel === "exception"
+																	? "exception"
+																	: "unknown";
 		log(
 			`[magic-context][pi] ERROR dispatch structure refused: row=${row} firstInjectorRow=${firstInjectorRow} firstInjectorKind=${firstInjectorKind} foreignRule=${rule} foreignReason=${reason} foreignCount=${count} foreignChars=${chars} foreignGapPrepared=${gapPrepared} foreignGapWire=${gapWire} foreignGapChars=${gapChars} kinds[text=1,image=2,call=4,result=8,thinking=16,other=32] expectedPrevious role=${e0.role} parts=${e0.parts} kinds=${e0.kinds} chars=${e0.chars} injector=${e0.injector}; expectedCurrent role=${e1.role} parts=${e1.parts} kinds=${e1.kinds} chars=${e1.chars} injector=${e1.injector}; expectedNext role=${e2.role} parts=${e2.parts} kinds=${e2.kinds} chars=${e2.chars} injector=${e2.injector}; actualPrevious role=${a0.role} parts=${a0.parts} kinds=${a0.kinds} chars=${a0.chars} injector=${a0.injector}; actualCurrent role=${a1.role} parts=${a1.parts} kinds=${a1.kinds} chars=${a1.chars} injector=${a1.injector}; actualNext role=${a2.role} parts=${a2.parts} kinds=${a2.kinds} chars=${a2.chars} injector=${a2.injector}; comparison=${comparison}`,
 		);
