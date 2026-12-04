@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -15,7 +15,11 @@ import {
 	cleanupTestTempDir,
 	createTestTempDir,
 } from "@magic-context/core/shared/test-temp-dir";
-
+import {
+	hostTurn,
+	track,
+} from "../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
+import * as embeddingBootstrap from "./embedding-bootstrap";
 import magicContextPiExtension, { __test } from "./index";
 
 const previousConfigHome = process.env.XDG_CONFIG_HOME;
@@ -71,8 +75,9 @@ async function startRuntimeWithProvider() {
 	process.env.XDG_CONFIG_HOME = join(root, "config");
 	// Runtimes other tests left running would keep the registrations alive.
 	__test.forgetActivePiRuntimes();
-	let finishDispose!: () => void;
-	const disposeStarted = mock(() => {});
+	const disposal = Promise.withResolvers<void>();
+	const disposeEntered = Promise.withResolvers<void>();
+	const disposeStarted = mock(() => disposeEntered.resolve());
 	const provider: EmbeddingProvider = {
 		modelId: "shutdown-fixture",
 		initialize: async () => true,
@@ -81,9 +86,7 @@ async function startRuntimeWithProvider() {
 		embedBatch: async (texts) => texts.map(() => new Float32Array([1, 0])),
 		dispose: () => {
 			disposeStarted();
-			return new Promise<void>((resolve) => {
-				finishDispose = resolve;
-			});
+			return disposal.promise;
 		},
 	};
 	_setTestProviderFactoryForProject(() => provider);
@@ -97,7 +100,8 @@ async function startRuntimeWithProvider() {
 		runtime,
 		identity: identity!,
 		disposeStarted,
-		finishDispose: () => finishDispose(),
+		disposeEntered: disposeEntered.promise,
+		finishDispose: disposal.resolve,
 	};
 }
 
@@ -111,24 +115,32 @@ async function expectShutdownWaitsForDisposal(
 		sessionManager: { getSessionId: () => "ses-shutdown-embedding" },
 		ui: { setStatus() {} },
 	};
-	let returned = false;
-	const shutdown = fixture.runtime.emit("session_shutdown", ctx).then(() => {
-		returned = true;
+	const drainEntered = Promise.withResolvers<void>();
+	const drain = embeddingBootstrap.shutdownPiProjectEmbeddings;
+	const observeDrain = spyOn(
+		embeddingBootstrap,
+		"shutdownPiProjectEmbeddings",
+	).mockImplementation((db) => {
+		drainEntered.resolve();
+		return drain(db);
 	});
-	const deadline = Date.now() + 10_000;
-	while (
-		fixture.disposeStarted.mock.calls.length === 0 &&
-		Date.now() < deadline
-	)
-		await new Promise((resolve) => setTimeout(resolve, 10));
-	expect(fixture.disposeStarted).toHaveBeenCalledTimes(1);
-	// Give the handler time to reach its end; it must still be waiting.
-	await new Promise((resolve) => setTimeout(resolve, 200));
-	expect(returned).toBe(false);
-
-	fixture.finishDispose();
-	await shutdown;
-	expect(returned).toBe(true);
+	const shutdown = track(fixture.runtime.emit("session_shutdown", ctx));
+	try {
+		await Promise.race([
+			Promise.all([drainEntered.promise, fixture.disposeEntered]),
+			shutdown.promise,
+		]);
+		// The drain is the shutdown hook's last action. Once it is entered,
+		// any return that skipped awaiting it finishes before the next host turn.
+		await hostTurn();
+		expect(fixture.disposeStarted).toHaveBeenCalledTimes(1);
+		expect(shutdown.settled()).toBe(false);
+	} finally {
+		fixture.finishDispose();
+		observeDrain.mockRestore();
+		await shutdown.promise;
+	}
+	expect(shutdown.settled()).toBe(true);
 }
 
 describe("Pi session_shutdown and the embedding worker", () => {

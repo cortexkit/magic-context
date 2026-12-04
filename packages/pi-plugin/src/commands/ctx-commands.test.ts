@@ -14,6 +14,10 @@ import {
 	observeProducerModelsForTest,
 } from "@magic-context/core/hooks/magic-context/producer-window-test-support";
 import { Database } from "@magic-context/core/shared/sqlite";
+import {
+	hostTurn,
+	track,
+} from "../../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
 
 import {
 	consumeDeferredHistoryRefresh,
@@ -76,7 +80,7 @@ function createDb() {
 	return db;
 }
 
-function createMockPi() {
+function createMockPi(onAppend?: (count: number) => void) {
 	const handlers = new Map<string, Handler>();
 	const sent: AppendedEntry[] = [];
 	return {
@@ -87,6 +91,7 @@ function createMockPi() {
 			registerEntryRenderer() {},
 			appendEntry(customType: string, data: AppendedEntry["data"]) {
 				sent.push({ customType, data });
+				onAppend?.(sent.length);
 			},
 			sendMessage() {
 				throw new Error("ctx-status must not use sendMessage");
@@ -444,11 +449,12 @@ describe("Pi Magic Context commands", () => {
 
 	it("/ctx-dream returns to an interactive Pi while the run continues", async () => {
 		const db = createDb();
-		const { pi, handlers, sent } = createMockPi();
-		let finishRegistration: () => void = () => {};
-		const registration = new Promise<void>((resolve) => {
-			finishRegistration = resolve;
+		const reported = Promise.withResolvers<void>();
+		const { pi, handlers, sent } = createMockPi((count) => {
+			if (count === 2) reported.resolve();
 		});
+		const registration = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
 
 		registerCtxDreamCommand(pi as never, {
 			db,
@@ -456,28 +462,33 @@ describe("Pi Magic Context commands", () => {
 			projectIdentity: "/tmp/project",
 			registrationOwner: {},
 			// Stands in for a dream run that takes minutes.
-			ensureRegistered: () => registration,
+			ensureRegistered: () => {
+				entered.resolve();
+				return registration.promise;
+			},
 		});
 
 		// In interactive Pi the command handler is the user's turn: awaiting
 		// the run would freeze the REPL until every dream task finished.
-		const handled = await Promise.race([
+		const handled = track(
 			Promise.resolve(
 				handlers.get("ctx-dream")?.("", { ...createCtx(), hasUI: true }),
-			).then(() => "returned"),
-			new Promise((resolve) => setTimeout(() => resolve("blocked"), 500)),
-		]);
-
-		expect(handled).toBe("returned");
-		expect(sent).toHaveLength(1);
-		expect(sent[0]?.data.text).toContain("Starting dream run");
+			),
+		);
+		try {
+			await Promise.race([entered.promise, handled.promise]);
+			await hostTurn();
+			expect(handled.settled()).toBe(true);
+			expect(sent).toHaveLength(1);
+			expect(sent[0]?.data.text).toContain("Starting dream run");
+		} finally {
+			registration.resolve();
+			await handled.promise;
+		}
 
 		// The detached run still reports its outcome when it ends (here the
 		// project is not registered with the dreamer, so it reports a failure).
-		finishRegistration();
-		for (let i = 0; i < 50 && sent.length < 2; i++) {
-			await new Promise((resolve) => setTimeout(resolve, 10));
-		}
+		await reported.promise;
 		expect(sent).toHaveLength(2);
 		expect(sent[1]?.data.title).toBe("/ctx-dream");
 	});
