@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,10 +51,13 @@ function createCtx() {
 }
 
 async function waitForCalls(fn: { mock: { calls: unknown[] } }, minCalls = 1): Promise<void> {
-    const deadline = Date.now() + 1000;
+    const deadline = performance.now() + 10_000;
 
     while (fn.mock.calls.length < minCalls) {
-        if (Date.now() > deadline) throw new Error("Timed out waiting for async hook work");
+        if (performance.now() > deadline) {
+            const name = fn === checkerMocks.findPluginEntry ? "plugin lookup" : "update toast";
+            throw new Error(`Timed out waiting for ${minCalls} ${name} call(s)`);
+        }
         await new Promise((resolve) => setTimeout(resolve, 0));
     }
 }
@@ -68,6 +71,7 @@ function makeTempStorageDir(): string {
 }
 
 afterEach(() => {
+    jest.useRealTimers();
     mock.restore();
     while (tempDirs.length > 0) {
         const dir = tempDirs.pop();
@@ -150,6 +154,7 @@ describe("auto-update-checker/index", () => {
         checkerMocks.getLocalDevVersion.mockImplementation(() => "0.15.6-dev");
         const { createAutoUpdateCheckerHook } = await freshIndexImport();
         const { ctx, showToast } = createCtx();
+        jest.useFakeTimers();
 
         const hook = createAutoUpdateCheckerHook(
             ctx as Parameters<typeof createAutoUpdateCheckerHook>[0],
@@ -158,25 +163,23 @@ describe("auto-update-checker/index", () => {
                 storageDir: makeTempStorageDir(),
             },
         );
-        // Wait for init-timer check to fire
-        await waitForCalls(showToast);
-        const callsAfterInit = showToast.mock.calls.length;
+        jest.advanceTimersByTime(0);
+        expect(showToast).toHaveBeenCalledTimes(1);
 
         // Firing synthetic events must not trigger more checks
         await hook({ event: { type: "session.created", properties: {} } });
         await hook({ event: { type: "session.created", properties: { info: {} } } });
         await hook({ event: { type: "message.updated", properties: {} } });
 
-        // Give any rogue async work a tick to flush
-        await new Promise((r) => setTimeout(r, 10));
-
-        expect(showToast.mock.calls.length).toBe(callsAfterInit);
+        expect(jest.getTimerCount()).toBe(0);
+        expect(showToast).toHaveBeenCalledTimes(1);
     });
 
     test("disabled hook never schedules a check", async () => {
         checkerMocks.getLocalDevVersion.mockImplementation(() => "0.15.6-dev");
         const { createAutoUpdateCheckerHook } = await freshIndexImport();
         const { ctx, showToast } = createCtx();
+        jest.useFakeTimers();
 
         createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
             enabled: false,
@@ -184,8 +187,8 @@ describe("auto-update-checker/index", () => {
             storageDir: makeTempStorageDir(),
         });
 
-        // Even after waiting longer than initDelayMs would be, no check fires
-        await new Promise((r) => setTimeout(r, 50));
+        expect(jest.getTimerCount()).toBe(0);
+        jest.advanceTimersByTime(0);
         expect(showToast).not.toHaveBeenCalled();
         expect(checkerMocks.getLatestVersion).not.toHaveBeenCalled();
     });
@@ -202,6 +205,7 @@ describe("auto-update-checker/index", () => {
         const { autoUpdateCheckerOptionsFromConfig, createAutoUpdateCheckerHook } =
             await freshIndexImport();
         const { ctx, showToast } = createCtx();
+        jest.useFakeTimers();
 
         createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
             ...autoUpdateCheckerOptionsFromConfig(false),
@@ -210,7 +214,7 @@ describe("auto-update-checker/index", () => {
             storageDir: makeTempStorageDir(),
         });
 
-        await new Promise((r) => setTimeout(r, 50));
+        jest.advanceTimersByTime(0);
         expect(checkerMocks.getLatestVersion).not.toHaveBeenCalled();
         expect(showToast).not.toHaveBeenCalled();
     });
@@ -234,13 +238,14 @@ describe("auto-update-checker/index", () => {
 
         const ctxA = createCtx();
         const ctxB = createCtx();
+        jest.useFakeTimers();
 
         // First instance claims the slot
         createAutoUpdateCheckerHook(ctxA.ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
             initDelayMs: 0,
             storageDir: sharedDir,
         });
-        await waitForCalls(ctxA.showToast);
+        jest.advanceTimersByTime(0);
 
         // Second instance starts after the first wrote the timestamp;
         // a 1-hour interval (default) means it must skip.
@@ -248,7 +253,7 @@ describe("auto-update-checker/index", () => {
             initDelayMs: 0,
             storageDir: sharedDir,
         });
-        await new Promise((r) => setTimeout(r, 50));
+        jest.advanceTimersByTime(0);
 
         expect(ctxA.showToast).toHaveBeenCalledTimes(1);
         expect(ctxB.showToast).not.toHaveBeenCalled();
@@ -324,18 +329,20 @@ describe("auto-update-checker/index", () => {
         checkerMocks.getLocalDevVersion.mockImplementation(() => "0.15.6-dev");
         const { createAutoUpdateCheckerHook } = await freshIndexImport();
         const { ctx, showToast } = createCtx();
+        jest.useFakeTimers();
 
         const abort = new AbortController();
-        // Use a long initDelayMs so we have time to abort before the check fires
+        // Abort while the initialization timer is still pending.
         createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
             initDelayMs: 1000,
             storageDir: makeTempStorageDir(),
             signal: abort.signal,
         });
 
-        // Abort immediately
+        expect(jest.getTimerCount()).toBe(1);
         abort.abort();
-        await new Promise((r) => setTimeout(r, 50));
+        expect(jest.getTimerCount()).toBe(0);
+        jest.advanceTimersByTime(1_000);
 
         expect(showToast).not.toHaveBeenCalled();
     });
@@ -732,17 +739,23 @@ describe("auto-update-checker/index", () => {
         const { createAutoUpdateCheckerHook } = await freshIndexImport();
         const dir = makeTempStorageDir();
         const { ctx, showToast } = createCtx();
+        const now = new Date("2026-08-11T12:00:00Z");
+        const delay = 10;
+        jest.useFakeTimers();
+        jest.setSystemTime(now);
 
         createAutoUpdateCheckerHook(ctx as Parameters<typeof createAutoUpdateCheckerHook>[0], {
-            initDelayMs: 0,
+            initDelayMs: delay,
             storageDir: dir,
         });
-        await waitForCalls(showToast);
 
         const file = join(dir, "last-update-check.json");
+        jest.advanceTimersByTime(delay - 1);
+        expect(existsSync(file)).toBe(false);
+        jest.advanceTimersByTime(1);
+        expect(showToast).toHaveBeenCalledTimes(1);
         expect(existsSync(file)).toBe(true);
         const written = JSON.parse(readFileSync(file, "utf-8")) as { lastCheckedMs: number };
-        expect(typeof written.lastCheckedMs).toBe("number");
-        expect(Date.now() - written.lastCheckedMs).toBeLessThan(5000);
+        expect(written.lastCheckedMs).toBe(now.getTime() + delay);
     });
 });
