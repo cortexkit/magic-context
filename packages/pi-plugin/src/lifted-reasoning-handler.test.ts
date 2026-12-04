@@ -195,7 +195,9 @@ test("reasoning clearing takes the lifted span out of the stored item, and the c
 			supportsImageDetailOriginal: false,
 			nativeHistory: { replay: true, filterReasoning: false },
 		});
-		await (fake.handlers.get("before_provider_request") as any)(
+		// The dispatch check of the guarded context wrapper: undefined lets the
+		// request go; a refusal returns a replacement payload.
+		const verdict = await (fake.handlers.get("before_provider_request") as any)(
 			{ payload: { input } },
 			ctx,
 		);
@@ -203,6 +205,7 @@ test("reasoning clearing takes the lifted span out of the stored item, and the c
 			(message: any) => message.timestamp === 2,
 		);
 		return {
+			verdict,
 			output: JSON.stringify(result.messages),
 			stored: assistant.providerPayload.items[1].content[0].text as string,
 			thinking: assistant.content
@@ -216,6 +219,7 @@ test("reasoning clearing takes the lifted span out of the stored item, and the c
 	try {
 		registerPiContextHandler(fake.pi as never, { db, protectedTags: 20 });
 		const first = await pass();
+		expect(first.verdict).toBeUndefined();
 		expect(aborted).toBe(false);
 		expect(first.stored).toBe(STORED);
 		expect(first.wire).toContain(STORED);
@@ -227,9 +231,11 @@ test("reasoning clearing takes the lifted span out of the stored item, and the c
 		expect(second.stored).toBe(V);
 		expect(second.wire).toContain(V);
 		expect(second.wire).not.toContain(STORED);
+		expect(second.verdict).toBeUndefined();
 		expect(aborted).toBe(false);
 		const third = await pass();
 		expect(third.output).toBe(second.output);
+		expect(third.verdict).toBeUndefined();
 		expect(aborted).toBe(false);
 		// The host's own messages are never changed.
 		expect(raw[1]).toEqual(liftedTurn());
