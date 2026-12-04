@@ -955,3 +955,7 @@ pub(crate) fn no_store() -> ErrorBody {
 pub(crate) fn unavailable(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new(RefusalCode::Unavailable, message)
 }
+
+#[cfg(test)]
+#[path = "source_switch_hold_tests.rs"]
+mod switch_hold_tests;

@@ -44,6 +44,12 @@ use crate::script::Step;
 
 /// Plays a scenario: the mock runner's own test op.
 pub const MOCK_PLAY: &str = "mock.play";
+/// The runner method that serves a page of a sealed move list.
+pub const HARNESS_MOVE_LIST_PAGE: &str = "harness_move.list_page";
+/// The refusal for a move list the runner no longer has.
+pub const HARNESS_MOVE_LIST_GONE: &str = "harness_move_list_gone";
+/// The folder of the move lists the mock serves, one `<list id>.json` each.
+pub const MOVE_LISTS_ENV: &str = "MOCK_RUNNER_MOVE_LISTS";
 
 /// Fetches a `tool-provider/v1` op from the provider (`role.describe` or
 /// `tool.catalog`) the way a plan builder does, and answers with the
@@ -352,6 +358,7 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
         .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
                 operation(ops::SESSION_ENTRIES, ManagementOperationKind::Query),
+                operation(HARNESS_MOVE_LIST_PAGE, ManagementOperationKind::Query),
                 operation(ops::SESSION_APPLIED_VIEW, ManagementOperationKind::Query),
                 operation(ops::SESSION_APPLY_VIEW, ManagementOperationKind::Mutate),
                 operation(ops::SESSION_SEND, ManagementOperationKind::Mutate),
@@ -486,6 +493,7 @@ impl Handler {
                 let request: ReadRequest = wire::params(params)?;
                 Ok(json_of(&self.host(channel)?.read(&request)?))
             }
+            HARNESS_MOVE_LIST_PAGE => self.list_page(channel, &params),
             ops::SESSION_APPLY_VIEW => {
                 let request: ApplyViewRequest = wire::params(params)?;
                 Ok(json_of(&self.host(channel)?.apply_view(request)))
@@ -542,6 +550,42 @@ impl Handler {
             }
             other => Err(Refusal::unknown_method(other)),
         }
+    }
+
+    /// One page of a sealed move list, as a runner serves it to the Magic
+    /// Context module for a harness switch: only to the configured provider,
+    /// from the files in [`MOVE_LISTS_ENV`]'s folder (`<list id>.json`). A
+    /// list with no file is gone.
+    fn list_page(&self, channel: u16, params: &Value) -> Result<Value, Refusal> {
+        let caller = self.callers.lock().expect("callers").get(&channel).cloned();
+        if caller.and_then(|caller| caller.module).as_deref() != Some(self.provider.as_str()) {
+            return Err(Refusal::new(
+                "caller_not_provider",
+                format!("only {} may read move lists", self.provider),
+                None,
+            ));
+        }
+        let id = params["list_id"].as_str().unwrap_or_default();
+        let offset = params["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = params["limit"].as_u64().unwrap_or(0) as usize;
+        let named = !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        let list = std::env::var_os(MOVE_LISTS_ENV)
+            .filter(|_| named)
+            .and_then(|folder| std::fs::read(PathBuf::from(folder).join(format!("{id}.json"))).ok())
+            .ok_or_else(|| Refusal::new(HARNESS_MOVE_LIST_GONE, format!("no list {id}"), None))?;
+        if offset > list.len() {
+            return Err(Refusal::invalid_params("offset", "past the list's end"));
+        }
+        let end = list.len().min(offset.saturating_add(limit));
+        Ok(json!({
+            "list_id": id,
+            "offset": offset,
+            "data_base64": base64(&list[offset..end]),
+            "next_offset": (end < list.len()).then_some(end),
+        }))
     }
 
     /// Send one `tool-provider/v1` op to the provider and report its reply
@@ -705,4 +749,26 @@ impl ModuleHandler for Handler {
 
 fn json_of<T: Serialize>(answer: &T) -> Value {
     serde_json::to_value(answer).expect("answers serialize")
+}
+
+/// Standard base64 with padding, which the move list's pages carry.
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * index)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }

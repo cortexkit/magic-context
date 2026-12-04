@@ -1376,3 +1376,7 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str, record: &Cut) -> Result<
 fn key(one: &Prepared) -> SessionRef {
     SessionRef::new(&one.runner, &one.harness, &one.session)
 }
+
+#[cfg(test)]
+#[path = "receiver_switch_hold_tests.rs"]
+mod switch_hold_tests;

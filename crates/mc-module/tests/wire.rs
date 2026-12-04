@@ -45,6 +45,9 @@ mod synapse;
 #[path = "support/agent_data_wire.rs"]
 mod agent_data_wire;
 
+#[path = "support/harness_switch_wire.rs"]
+mod harness_switch_wire;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A process the test started; killed when the test ends.
