@@ -472,25 +472,44 @@ describe("explicit shared storage resolution", () => {
     });
 
     it("bounds the first schema read behind another connection's exclusive lock", async () => {
+        const { observeSqliteBusy } = await import("../../shared/sqlite-busy-test-support");
+        const { startGatedSqliteLocker } = await import(
+            "../../shared/sqlite-write-locker-test-support"
+        );
         const dir = makeTempDir("storage-db-exclusive-lock-");
         const dbPath = join(dir, "context.db");
         expect(openDatabase(dbPath)).not.toBeNull();
-        closeDatabase();
+        await closeDatabase();
 
-        const holder = new Database(dbPath);
-        holder.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
-        const startedAt = performance.now();
+        const setup = new Database(dbPath);
+        setup.exec("PRAGMA journal_mode=DELETE");
+        const version = getPersistedSchemaVersion(setup);
+        closeQuietly(setup);
+        const locker = await startGatedSqliteLocker(dbPath, "exclusive");
+        const probe = observeSqliteBusy(
+            (sql, method, connection) =>
+                connection.filename === dbPath &&
+                method === "prepare" &&
+                sql ===
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        );
         try {
-            // A genuinely held exclusive lock prevents the schema read. Bound
-            // the fail-closed rejection, not a successful read through a lost lock.
             await expect(openDatabaseAsync({ dbPath, busyTimeoutMs: 35 })).rejects.toThrow(
                 "storage unavailable: database is locked",
             );
-            const elapsedMs = performance.now() - startedAt;
-            expect(elapsedMs).toBeLessThan(1_000);
+            expect(probe.timeouts).toEqual([35]);
+            expect(probe.errors).toEqual([expect.objectContaining({ code: "SQLITE_BUSY" })]);
+            locker.release();
+            expect(await locker.exited).toBe(0);
+
+            const opened = await openDatabaseAsync({ dbPath, busyTimeoutMs: 35 });
+            expect(opened).not.toBeNull();
+            expect(getPersistedSchemaVersion(opened!)).toBe(version);
         } finally {
-            holder.exec("ROLLBACK");
-            closeQuietly(holder);
+            locker.release();
+            await locker.exited;
+            await closeDatabase();
+            probe.restore();
         }
     });
 
