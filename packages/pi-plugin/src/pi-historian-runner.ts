@@ -862,16 +862,18 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				const context = key
 					? resolveProducerContextLimit(key, false)
 					: undefined;
+				const catalogOutput = deps.resolveHostOutputLimit?.(key);
 				const hint =
 					readHint &&
 					context === undefined &&
 					belowFloorProducerHint({
 						context: deps.resolveHostContextLimit?.(key),
-						output: deps.resolveHostOutputLimit?.(key),
+						output: catalogOutput,
 					});
 				return {
 					modelKey: key || undefined,
 					contextLimitTokens: context,
+					publishedOutputTokens: catalogOutput,
 					maxOutputTokens,
 					...(hint && {
 						belowFloorHint: withHistorianHintReserve(
@@ -1407,10 +1409,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						: validatedPass.kind === "no-output"
 							? "empty_output"
 							: piSubagentFailureReason(validatedPass);
-				// A window refusal here comes from a fallback model (the primary was
-				// fitted above). Treat it like any other failed pass: count it, notify,
-				// and keep the reserved drain budget spent even though nothing was
-				// dispatched, so the next trigger does not retry at once.
+				// Keep the retry throttle if a pre-send window check refused the
+				// attempt. Without a dispatch, other failures release the reservation.
 				if (
 					!producerDispatched &&
 					!PRODUCER_PROMPT_FIT_FAILURE_PATTERN.test(errorMsg)

@@ -86,6 +86,8 @@ export interface HistorianProducerWindow {
     inputLimitTokens?: number;
     /** Output tokens reserved inside a shared context window. */
     maxOutputTokens: number;
+    /** Catalog output limit for diagnostics; the actual reserve can differ. */
+    publishedOutputTokens?: number;
     /** Live below-floor metadata can inform a skip, but must never size a prompt. */
     belowFloorHint?: ModelLimit & { reserve: number };
 }
@@ -122,6 +124,7 @@ export function resolveHistorianProducerWindow(
         modelKey,
         contextLimitTokens: context,
         inputLimitTokens: limits.input,
+        publishedOutputTokens: catalogOutput,
         maxOutputTokens: historianProducerReserve(
             context,
             configuredMaxOutputTokens,
@@ -146,10 +149,9 @@ export interface HistorianPromptFitArgs {
     /**
      * The other models the same prompt may be sent to, in chain order (the
      * configured fallbacks, or the session model when no historian primary is
-     * configured). Every attempt
-     * sends the bytes built once from this fit, so the chunk is sized to the
-     * smallest window among `window` and each of these that can hold a minimal
-     * prompt on its own. Models with an unknown window add no limit.
+     * configured). Every fallback sends the bytes built once from this fit.
+     * Only known fallback windows that can hold the minimum prompt affect
+     * sizing. Unknown and hinted windows do not constrain it.
      */
     fallbackWindows?: readonly HistorianProducerWindow[];
     /** Additional limits for sizing only, not models eligible for dispatch. */
@@ -452,7 +454,7 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
     if (args.skipUnfitCandidates) {
         const windows = [args.window, ...(args.fallbackWindows ?? [])];
         const limits = [primary, ...fallbackLimits];
-        let candidateRemains = false;
+        const remainingModels = new Set<string | undefined>();
         // The last otherwise-eligible hint is still sent as unknown. Earlier
         // hints can only defer to a usable candidate later in the same chain.
         for (let index = windows.length - 1; index >= 0; index--) {
@@ -476,20 +478,24 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
                     published: hint ?? {
                         context: window.contextLimitTokens,
                         input: window.inputLimitTokens,
+                        output: window.publishedOutputTokens,
                     },
                     belowFloor: hint !== undefined,
                 };
                 if (hint && args.deferHintSkips) {
                     unfitHints.set(index, refusalInfo);
-                } else if (!hint || candidateRemains) {
+                } else if (
+                    !hint ||
+                    remainingModels.size > (remainingModels.has(window.modelKey) ? 1 : 0)
+                ) {
                     skipped.set(index, refusalInfo);
                     continue;
                 }
             }
-            candidateRemains = true;
+            remainingModels.add(window.modelKey);
         }
         const firstSkip = skipped.get(0);
-        if (!candidateRemains && firstSkip) return { ok: false, reason: firstSkip.reason };
+        if (remainingModels.size === 0 && firstSkip) return { ok: false, reason: firstSkip.reason };
         sizedFor = limits.filter(
             (entry, index): entry is FitLimit =>
                 entry !== undefined && !skipped.has(index) && !windows[index].belowFloorHint,

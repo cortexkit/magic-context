@@ -419,7 +419,7 @@ function dispatchHistorianWindows(
 
     // Keep the normal retry-after selection. Skip known-unfit windows in its
     // suffix. A hint can be wrong, so defer it only to a later, different model
-    // that is not skipped or cooling down. If the suffix has no attempt left,
+    // that is neither skipped nor cooling down. If the suffix has no attempt left,
     // select again from the configured models that aren't known to be too small.
     const plan = (start: typeof selected) => {
         const fallbackChain = historianFallbackChain({
@@ -435,7 +435,7 @@ function dispatchHistorianWindows(
             const knownSkip = known.get(model);
             const hint = hints.get(model);
             if (knownSkip) skipped.set(index, knownSkip);
-            else if (hint && (ready.size > 1 || (ready.size === 1 && !ready.has(model)))) {
+            else if (hint && ready.size > (ready.has(model) ? 1 : 0)) {
                 skipped.set(index, hint);
             } else if (!cooling.has(model)) ready.add(model);
         }
@@ -495,11 +495,16 @@ export async function runValidatedHistorianPass(args: {
     agentId?: string;
     language?: string;
 }): Promise<ValidatedHistorianPassResult> {
-    const note = (message: string) => shared.sessionLog(args.parentSessionId, message);
-    const selected = selectHiddenModelStart(args.model, args.fallbackModels, note);
+    const logHistorianRetryAfter = (message: string) =>
+        shared.sessionLog(args.parentSessionId, message);
+    const selected = selectHiddenModelStart(
+        args.model,
+        args.fallbackModels,
+        logHistorianRetryAfter,
+    );
     const dispatchPlan =
         args.windowDecisions &&
-        dispatchHistorianWindows(args, selected, args.windowDecisions, note);
+        dispatchHistorianWindows(args, selected, args.windowDecisions, logHistorianRetryAfter);
     const start = dispatchPlan ?? selected;
     args = { ...args, model: start.primary, fallbackModels: start.fallbacks };
     const skippedPrimary = dispatchPlan?.skipped.get(0);

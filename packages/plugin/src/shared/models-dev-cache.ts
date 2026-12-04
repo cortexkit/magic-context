@@ -548,7 +548,7 @@ async function refreshModelLimitsOnce(
             v2DraftModelLimits.clear();
         }
         if (merge) {
-            // The sane cache can retain an earlier window when a catalog refresh is torn.
+            // A merge can keep the earlier trusted window when a new row reports an implausibly low limit.
             for (const [key, hint] of hints)
                 producerHints.set(key, apiCache?.has(key) ? null : hint);
             for (const [key, hint] of modeHints) {

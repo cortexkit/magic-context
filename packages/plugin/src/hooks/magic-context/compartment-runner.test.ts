@@ -4285,6 +4285,7 @@ describe("historian prompt sized to the producer window", () => {
         sessionId?: string;
         primary?: ModelInput;
         fallbacks?: ModelInput[];
+        fallbackModelId?: string;
         refuseFirstRequest?: boolean;
         failing?: string[];
         cooldown?: Record<string, number>;
@@ -4354,11 +4355,12 @@ describe("historian prompt sized to the producer window", () => {
         const holderId = "catalog-chain-holder";
         expect(acquireCompartmentLease(db, sessionId, holderId)).not.toBeNull();
         const clock = args.cooldown && spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
-        for (const [model, retryAfterMs] of Object.entries(args.cooldown ?? {})) {
-            hiddenModelCooldowns.record(model, { status: 429, retryAfterMs });
-        }
         let started = 0;
         try {
+            for (const [model, retryAfterMs] of Object.entries(args.cooldown ?? {})) {
+                hiddenModelCooldowns.record(model, { status: 429, retryAfterMs });
+                expect(hiddenModelCooldowns.live().map((entry) => entry.model)).toContain(model);
+            }
             await runCompartmentAgentImpl({
                 client,
                 db,
@@ -4366,6 +4368,7 @@ describe("historian prompt sized to the producer window", () => {
                 historianChunkTokens: args.chunkTokens ?? 10_000,
                 model: args.primary,
                 fallbackModels: args.fallbacks,
+                fallbackModelId: args.fallbackModelId,
                 directory: "/tmp",
                 memoryEnabled: false,
                 onHistorianRunStarted: () => {
@@ -4468,13 +4471,46 @@ describe("historian prompt sized to the producer window", () => {
         expect(run.requests).toEqual(baseline.requests);
     });
 
+    it("an invalid model does not let a hint defer to a cooling fallback", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/hinted",
+            fallbacks: ["no-provider", "issue-window/large"],
+            cooldown: { "issue-window/large": 600_000 },
+            limits: { hinted: hint, large },
+        });
+        expect(run.models).toEqual(["hinted"]);
+    });
+
+    it("keeps the first variant when the only alternative is the same hinted model", async () => {
+        const model = "issue-window/two-variants";
+        const args = {
+            primary: { model, qualifier: "low" },
+            fallbacks: [{ model, qualifier: "high" }],
+        };
+        const baseline = await runCatalogChain({ ...args, limits: {} });
+        const run = await runCatalogChain({ ...args, limits: { "two-variants": hint } });
+        expect(run.requests[0]?.variant).toBe("low");
+        expect(run.requests).toEqual(baseline.requests);
+    });
+
+    it("keeps the implicit-primary prompt-fit refusal when the session model is known unfit", async () => {
+        const run = await runCatalogChain({
+            fallbackModelId: "issue-window/session",
+            fallbacks: ["issue-window/large"],
+            limits: { session: knownSmall, large },
+        });
+        expect(run.requests).toEqual([]);
+        expect(run.failure.failureCount).toBe(1);
+        expect(run.notices[0]).toContain("MC-H05");
+    });
+
     it("reselects eligible attempts when the cooldown suffix has only a known-unfit model", async () => {
         const args = {
             primary: "issue-window/hinted",
             fallbacks: ["issue-window/large", "issue-window/tiny"],
             limits: { hinted: hint, large, tiny: knownSmall },
             sourceRepetitions: 250,
-            cooldown: { "issue-window/hinted": 60_000, "issue-window/large": 120_000 },
+            cooldown: { "issue-window/hinted": 90_000, "issue-window/large": 120_000 },
         };
         const run = await runCatalogChain(args);
         const control = await runCatalogChain({
@@ -4640,14 +4676,27 @@ describe("historian prompt sized to the producer window", () => {
     });
 
     it("skips a known 32000-token window at ratio two for a fitting fallback", async () => {
-        const run = await runCatalogChain({
-            primary: "issue-window/known-small",
-            fallbacks: ["issue-window/large"],
-            limits: { "known-small": knownSmall, large },
-        });
-        expect(run.models).toEqual(["large"]);
-        expect(run.compartments).toEqual([[1, 2]]);
-        expect(run.failure.failureCount).toBe(0);
+        const log = spyOn(logger, "sessionLog");
+        try {
+            const run = await runCatalogChain({
+                primary: "issue-window/known-small",
+                fallbacks: ["issue-window/large"],
+                limits: { "known-small": knownSmall, large },
+            });
+            expect(run.models).toEqual(["large"]);
+            expect(run.compartments).toEqual([[1, 2]]);
+            expect(run.failure.failureCount).toBe(0);
+            const skip = log.mock.calls
+                .map(([, message]) => message)
+                .find((message) =>
+                    message.startsWith("historian: skipping issue-window/known-small:"),
+                );
+            expect(skip ?? "").toContain(
+                "published context=32000 input=unknown output=2048; using issue-window/large",
+            );
+        } finally {
+            log.mockRestore();
+        }
     });
 
     it("counts one MC-H05 when every configured window is known and too small", async () => {

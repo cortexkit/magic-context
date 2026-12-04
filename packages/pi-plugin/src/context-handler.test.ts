@@ -10221,18 +10221,24 @@ it("headless proven overflow joins its background historian before refusing", as
 				}),
 			} as never),
 		);
-		await Promise.race([
-			historianStarted.promise,
-			pass.promise.catch(() => {}),
-		]);
-		await hostTurn();
-		expect(run).toHaveBeenCalledTimes(1);
+		try {
+			await Promise.race([
+				historianStarted.promise,
+				pass.promise.catch(() => {}),
+			]);
+			await hostTurn();
+			expect(run).toHaveBeenCalledTimes(1);
+			expect(pass.settled()).toBe(false);
+		} finally {
+			// The transform continues after its historian exits. Let it finish
+			// before the spy and database are torn down, even on assertion failure.
+			publish.resolve();
+			await pass.promise.catch(() => {});
+		}
+		await expect(pass.promise).rejects.toThrow("this turn was not sent");
 		const deps = run.mock.calls[0]?.[0];
 		expect(deps?.resolveHostContextLimit?.("test/model")).toBe(16_384);
 		expect(deps?.resolveHostOutputLimit?.("test/model")).toBe(2_048);
-		expect(pass.settled()).toBe(false);
-		publish.resolve();
-		await expect(pass.promise).rejects.toThrow("this turn was not sent");
 	} finally {
 		publish.resolve();
 		await awaitInFlightHistorians(sessionId);

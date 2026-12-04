@@ -495,6 +495,48 @@ describe("models-dev-cache (SDK-only)", () => {
         expect(getSdkBelowFloorProducerHint("local", "model-slow")?.context).toBe(7_000);
     });
 
+    test("keeps a sane cached mode when a merge reports its parent below the floor", async () => {
+        const publish = (context: number, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(
+                makeClient([
+                    {
+                        id: "local",
+                        models: {
+                            model: { limit: { context }, experimental: { modes: { fast: {} } } },
+                        },
+                    },
+                ]),
+                { mode },
+            );
+        await publish(64_000, "replace");
+        await publish(8_192, "merge");
+        expect(getSdkWindowGeometry("local", "model-fast")?.derivation.window).toBe(64_000);
+        expect(getSdkBelowFloorProducerHint("local", "model-fast")).toBeUndefined();
+    });
+
+    test("a full refresh removes unlisted exact and mode hints", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([
+                {
+                    id: "local",
+                    models: {
+                        small: {
+                            limit: { context: 16_384 },
+                            experimental: { modes: { fast: {} } },
+                        },
+                    },
+                },
+            ]),
+        );
+        for (const id of ["small", "small-fast"])
+            expect(getSdkBelowFloorProducerHint("local", id)?.context).toBe(16_384);
+        await refreshModelLimitsFromApi(
+            makeClient([{ id: "local", models: { different: { limit: { context: 48_000 } } } }]),
+        );
+        for (const id of ["small", "small-fast"])
+            expect(getSdkBelowFloorProducerHint("local", id)).toBeUndefined();
+    });
+
     test("a synthesized draft row is not a host catalog hint", async () => {
         await refreshModelLimitsFromApi(
             makeClient([{ id: "local", models: { small: { limit: { context: 16_384 } } } }]),

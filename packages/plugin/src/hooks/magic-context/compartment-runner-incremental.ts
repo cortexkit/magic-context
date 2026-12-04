@@ -1086,10 +1086,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             return;
         }
-        // A window refusal here comes from a fallback too small to hold even a
-        // minimal prompt (every other chain model was fitted above). Treat it like
-        // any other failed pass: count it, notify, and keep
-        // the reserved drain budget spent so the next trigger does not retry at once.
+        // A per-send refusal can still occur after fitting. Count it and retain
+        // the drain retry throttle like any other failed pass.
         if (!validatedPass.ok) {
             // Always track historian failures regardless of usage percentage.
             // The emergency abort path at 95% checks failureCount > 0, so failures

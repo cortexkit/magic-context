@@ -1818,6 +1818,28 @@ it("persists a boundary-only marker for a fully filtered Pi head without spawnin
 });
 
 describe("Pi historian prompt sized to the producer window", () => {
+	it("keeps the first Pi variant when the only alternative is the same hinted model", async () => {
+		const model = "test/registry-variants";
+		const { db, runner } = await runHistorianWith({
+			outputs: [successXml()],
+			historianModel: model,
+			thinkingLevel: "low",
+			fallbackModels: [{ model, qualifier: "high" }],
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: () => 16_384,
+			resolveHostOutputLimit: () => 2_048,
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual([model]);
+			expect(runner.run.mock.calls[0]?.[0].thinkingLevel).toBe("low");
+			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+				0,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("after a first-pass skip records the last real Pi fallback failure", async () => {
 		const first = {
 			ok: false as const,
