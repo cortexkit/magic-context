@@ -25,6 +25,7 @@ import { insertMemory } from "./memory/storage-memory";
 import { loadAllEmbeddings, saveEmbedding } from "./memory/storage-memory-embeddings";
 import { backfillMessageFtsRowidMapBatch, recordMessageFtsRowid } from "./message-fts-rowid-map";
 import {
+    _getShadowOverflowOwnersForTests,
     _resetProjectEmbeddingRegistryForTests,
     _setShadowBackfillNowForTests,
     _setTestProviderFactoryForProject,
@@ -983,6 +984,9 @@ describe("shadow embedding historical backfill", () => {
             if (mode === "healthy") {
                 expect(retries).toEqual([]);
                 expect(vectors.size).toBe(4_098);
+                expect(submissions.flat().filter((text) => text === "spill input 64")).toHaveLength(
+                    1,
+                );
             } else {
                 expect(retryTextCalls).toBe(1);
                 expect(vectors.has(Number(ids[0]))).toBe(false);
@@ -1013,6 +1017,319 @@ describe("shadow embedding historical backfill", () => {
     it("keeps deferred IDs out of historical spill with a partial reply", async () => {
         await expectHistoricalSpill("partial reply");
     });
+
+    const spillFiller = Array.from({ length: 4_096 }, (_, index) => String(1_000_000 + index));
+
+    async function expectExcludedLiveRecovery(mode: "throw" | "partial") {
+        const db = useTempDb();
+        const project = "git:excluded-live-recovery";
+        const target = "excluded live target";
+        const held = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let now = 100_000;
+        let faulted = false;
+        let scanDuringLive: string | undefined;
+        _setShadowBackfillNowForTests(() => now);
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes("excluded blocker")) {
+                held.resolve();
+                await release.promise;
+            }
+            if (texts.includes(target) && !faulted) {
+                faulted = true;
+                scanDuringLive = getShadowBackfillStopReason(project, "memory");
+                if (mode === "throw") throw new Error("live provider failure");
+                return texts.map((text) => (text === target ? null : new Float32Array([1, 1])));
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        probeRegister(db, project);
+        const blocker = probeAddMemory(db, project, "excluded blocker");
+        const anchor = probeAddMemory(db, project, "excluded deferred anchor");
+        const spare = probeAddMemory(db, project, "excluded deferred spare");
+        const id = probeAddMemory(db, project, target);
+        const neighbor = probeAddMemory(db, project, "excluded live neighbor");
+        const schedule = spyOn(globalThis, "setTimeout");
+        try {
+            enqueueShadowEmbeddingItems(project, "memory", [blocker]);
+            await held.promise;
+            enqueueShadowEmbeddingItems(project, "memory", [id, neighbor]);
+            enqueueShadowEmbeddingItems(project, "memory", [
+                anchor,
+                spare,
+                ...spillFiller.slice(2),
+                id,
+            ]);
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+            expect(faulted).toBe(true);
+            const vectors = loadAllEmbeddings(db, project, shadowModelId(project));
+            expect(vectors.has(Number(id))).toBe(false);
+            expect(vectors.has(Number(neighbor))).toBe(mode === "partial");
+            expect(getShadowBackfillStopReason(project, "memory")).toBe("drained");
+            const fired = new Set<number>();
+            for (let attempt = 0; attempt < 4; attempt++) {
+                const timer = schedule.mock.calls.findIndex(
+                    ([, delay], index) => Number(delay) >= 60_000 && !fired.has(index),
+                );
+                if (timer < 0) break;
+                fired.add(timer);
+                now += Number(schedule.mock.calls[timer][1]);
+                clearTimeout(schedule.mock.results[timer].value);
+                Reflect.apply(schedule.mock.calls[timer][0], undefined, []);
+                await flushShadowEmbeddingBacklog();
+            }
+            expect(loadAllEmbeddings(db, project, shadowModelId(project)).has(Number(id))).toBe(
+                true,
+            );
+            expect(scanDuringLive).not.toBe("drained");
+        } finally {
+            release.resolve();
+            schedule.mockRestore();
+        }
+    }
+
+    it("keeps an excluded live ID recoverable after a provider throw", async () => {
+        await expectExcludedLiveRecovery("throw");
+    });
+
+    it("keeps an excluded live ID recoverable after a partial reply", async () => {
+        await expectExcludedLiveRecovery("partial");
+    });
+
+    it("keeps overflow recoverable across seeded shadow worker schedules", async () => {
+        const db = useTempDb();
+        const seeds = 500;
+        const startedAt = performance.now();
+        const vector = new Float32Array([1, 1]);
+        const schedule = spyOn(globalThis, "setTimeout");
+        let timerCursor = 0;
+        let now = 100_000;
+        _setShadowBackfillNowForTests(() => now);
+        try {
+            for (let seed = 1; seed <= seeds; seed++) {
+                let state = seed;
+                const pick = (bound: number) => {
+                    state ^= state << 13;
+                    state ^= state >>> 17;
+                    state ^= state << 5;
+                    return (state >>> 0) % bound;
+                };
+                const scope = (["memory", "commit", "chunk"] as const)[(seed - 1) % 3];
+                const full = seed % 2 === 1;
+                const project = `git:shadow-schedule-${seed}`;
+                const trace: string[] = [`${scope} deferred=${full ? "full" : "has room"}`];
+                const held = Promise.withResolvers<void>();
+                const release = Promise.withResolvers<void>();
+                const overflowed: string[] = [];
+                const blockerText = "schedule blocker";
+                let healthy = false;
+                let firstLive = true;
+                let drainedDuringLive = false;
+                let ordinal = 0;
+                useFakeProviders(async (_config, texts) => {
+                    if (texts.includes(blockerText)) {
+                        held.resolve();
+                        await release.promise;
+                        return texts.map(() => vector);
+                    }
+                    const contains = (tag: string) => texts.some((text) => text.includes(tag));
+                    const anchors = contains("deferred anchor");
+                    const isTarget = contains("spill target");
+                    let outcome = "success";
+                    if (!healthy) {
+                        if (anchors && full) outcome = "empty";
+                        else if (isTarget && firstLive) {
+                            firstLive = false;
+                            drainedDuringLive =
+                                getShadowBackfillStopReason(project, scope) === "drained";
+                            const outcomes = ["throw", "partial", "empty", "success"];
+                            outcome =
+                                seed <= 2 ? outcomes[seed - 1] : outcomes[pick(outcomes.length)];
+                        } else if (!anchors) outcome = ["success", "empty", "partial"][pick(3)];
+                    }
+                    trace.push(`provider ${texts.length}${anchors ? " anchors" : ""}: ${outcome}`);
+                    if (outcome === "throw") throw new Error("seeded provider failure");
+                    if (outcome === "empty") return [];
+                    return texts.map((text) =>
+                        outcome === "partial" && text.includes("spill target") ? null : vector,
+                    );
+                });
+                registerProjectEmbedding(
+                    db,
+                    project,
+                    localConfig("model-primary"),
+                    { memoryEnabled: true, gitCommitEnabled: true },
+                    "/tmp/shadow-schedule",
+                );
+                registerProjectShadowEmbedding(
+                    db,
+                    project,
+                    synapseConfig("fp-schedule"),
+                    "/tmp/shadow-schedule",
+                );
+                const tables = {
+                    memory: ["memory_embeddings", "memory_id"],
+                    commit: ["git_commit_embeddings", "sha"],
+                    chunk: ["compartment_chunk_embeddings", "compartment_id"],
+                };
+                const [table, key] = tables[scope];
+                const read = db.prepare(
+                    `SELECT 1 FROM ${table} WHERE ${key} = ? AND model_id = ? LIMIT 1`,
+                );
+                const model =
+                    scope === "chunk" ? shadowChunkModelId(project) : shadowModelId(project);
+                const checkpoint = (requireVectors = false) => {
+                    const { heldIds, scanWillRetry } = _getShadowOverflowOwnersForTests(
+                        project,
+                        scope,
+                    );
+                    const missing = overflowed.filter(
+                        (id) =>
+                            !read.get(id, model) &&
+                            (requireVectors || (!heldIds.has(id) && !scanWillRetry)),
+                    );
+                    if (missing.length > 0)
+                        throw new Error(`lost overflow IDs: ${missing.join(", ")}`);
+                };
+                const add = (text: string) => {
+                    ordinal++;
+                    if (scope === "memory") return probeAddMemory(db, project, text);
+                    if (scope === "commit") {
+                        const commit = makeGitCommit(
+                            (seed * 100 + ordinal).toString(16).padStart(8, "0"),
+                            ordinal,
+                        );
+                        upsertCommits(db, project, [{ ...commit, message: text }]);
+                        saveCommitEmbedding(db, commit.sha, vector, primaryModelId(project));
+                        return commit.sha;
+                    }
+                    const session = `schedule-${seed}-${ordinal}`;
+                    recordSessionProjectIdentity(db, session, project);
+                    const result = db
+                        .prepare(
+                            "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, 1, 'a1', 'assistant', ?)",
+                        )
+                        .run(session, text) as { lastInsertRowid: number | bigint };
+                    recordMessageFtsRowid(db, session, 1, result.lastInsertRowid);
+                    appendCompartments(db, session, [
+                        {
+                            sequence: 0,
+                            startMessage: 1,
+                            endMessage: 1,
+                            startMessageId: "a1",
+                            endMessageId: "a1",
+                            title: text,
+                            content: text,
+                            p1: text,
+                        },
+                    ]);
+                    const [{ id }] = getCompartments(db, session);
+                    const canonical = buildCanonicalChunkTextFromFts(db, session, 1, 1) ?? "";
+                    replaceCompartmentChunkEmbeddings(
+                        db,
+                        chunkCanonicalText(canonical, 1, 1, 8192).map((window) => ({
+                            compartmentId: id,
+                            sessionId: session,
+                            projectPath: project,
+                            window,
+                            modelId: primaryChunkModelId(project),
+                            vector,
+                        })),
+                    );
+                    return String(id);
+                };
+                const flush = async () => {
+                    await flushShadowEmbeddingBacklog(undefined, () => {
+                        trace.push("worker pass");
+                    });
+                    checkpoint();
+                };
+                const fireRetry = async () => {
+                    while (timerCursor < schedule.mock.calls.length) {
+                        const index = timerCursor++;
+                        const [callback, delay] = schedule.mock.calls[index];
+                        if (Number(delay) < 60_000) continue;
+                        now += Number(delay);
+                        trace.push(`clock +${delay}; fire retry`);
+                        clearTimeout(schedule.mock.results[index].value);
+                        Reflect.apply(callback, undefined, []);
+                        await flush();
+                        return true;
+                    }
+                    return false;
+                };
+                try {
+                    enqueueShadowEmbeddingItems(project, "memory", [
+                        probeAddMemory(db, project, blockerText),
+                    ]);
+                    await held.promise;
+                    const anchors = [add("deferred anchor a"), add("deferred anchor b")];
+                    const target = add("spill target");
+                    const neighbor = add("live neighbor");
+                    const live = pick(2) === 0 ? [target, neighbor] : [neighbor, target];
+                    const spills =
+                        seed > 2 && pick(3) === 0 ? [add("spill without live owner")] : [];
+                    overflowed.push(...anchors, target, ...spills);
+                    const filler = spillFiller.slice(anchors.length);
+                    const enqueueLive = () => {
+                        trace.push(`enqueue live ${live.join(",")}`);
+                        enqueueShadowEmbeddingItems(project, scope, live);
+                    };
+                    const enqueueOverflow = () => {
+                        trace.push(`enqueue ${filler.length + overflowed.length} overflow IDs`);
+                        enqueueShadowEmbeddingItems(project, scope, [
+                            ...anchors,
+                            ...filler,
+                            target,
+                            ...spills,
+                        ]);
+                    };
+                    if (pick(2) === 0) {
+                        enqueueLive();
+                        enqueueOverflow();
+                    } else {
+                        enqueueOverflow();
+                        enqueueLive();
+                    }
+                    const fills = seed > 2 && pick(5) === 0 ? 63 : pick(4);
+                    for (let turn = 0; turn < fills; turn++) {
+                        enqueueShadowEmbeddingItems(project, scope, [spillFiller[turn]]);
+                    }
+                    trace.push(`enqueue ${fills} waiting entries; release blocker; flush`);
+                    checkpoint();
+                    release.resolve();
+                    await flush();
+                    if (drainedDuringLive)
+                        throw new Error("the scan retired while live still owned a spill ID");
+                    if (seed > 2 && pick(2) === 0) {
+                        trace.push("try same live request inside duplicate budget; flush");
+                        enqueueLive();
+                        await flush();
+                    }
+                    if (seed > 2 && pick(3) === 0) await fireRetry();
+                    healthy = true;
+                    trace.push("provider healthy; exhaust retry timers");
+                    let retries = 0;
+                    while (await fireRetry()) {
+                        if (++retries > 24) throw new Error("retry loop did not settle");
+                    }
+                    checkpoint(true);
+                } catch (error) {
+                    throw new Error(`seed ${seed}: ${trace.join(" → ")}`, { cause: error });
+                } finally {
+                    release.resolve();
+                    unregisterProjectShadowEmbedding(project);
+                    await unregisterProjectEmbedding(project);
+                }
+            }
+            console.info(
+                `shadow overflow invariant: ${seeds} seeds in ${Math.round(performance.now() - startedAt)} ms`,
+            );
+        } finally {
+            schedule.mockRestore();
+        }
+    }, 120_000);
 
     it("gives the 65th deferred ID a turn on the second attempt", async () => {
         const db = useTempDb();

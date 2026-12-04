@@ -243,6 +243,7 @@ interface ShadowQueueItem {
     scope: ShadowScope;
     ids: string[];
     historical?: true;
+    excludedBy?: DeferredShadowScope;
 }
 
 const shadowRegistrations = new Map<string, ShadowEmbeddingRegistration>();
@@ -1731,24 +1732,30 @@ export function enqueueShadowEmbeddingItems(
 ): void {
     if (ids.length === 0 || !shadowRegistrations.has(projectIdentity)) return;
     if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES || ids.length > SHADOW_MAX_ITEMS_PER_TICK) {
-        const key = `${projectIdentity}:${scope}`;
-        const deferred = deferredShadowScopes.get(key) ?? {
-            projectIdentity,
-            scope,
-            ids: new Set<string>(),
-            scanNeeded: false,
-        };
-        for (const id of ids) {
-            if (deferred.ids.size < SHADOW_MAX_DEFERRED_IDS) deferred.ids.add(id);
-            else if (!deferred.ids.has(id)) deferred.scanNeeded = true;
-        }
-        deferredShadowScopes.set(key, deferred);
+        deferShadowIds(getDeferredShadowScope(projectIdentity, scope), ids);
     } else {
         // A live entry can send a row that an in-flight historical batch also sends.
         // This behavior existed before the queue limit.
         shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
     }
     startShadowWorker();
+}
+
+function getDeferredShadowScope(projectIdentity: string, scope: ShadowScope): DeferredShadowScope {
+    const key = `${projectIdentity}:${scope}`;
+    let deferred = deferredShadowScopes.get(key);
+    if (!deferred) {
+        deferred = { projectIdentity, scope, ids: new Set<string>(), scanNeeded: false };
+        deferredShadowScopes.set(key, deferred);
+    }
+    return deferred;
+}
+
+function deferShadowIds(deferred: DeferredShadowScope, ids: readonly string[]): void {
+    for (const id of ids) {
+        if (deferred.ids.size < SHADOW_MAX_DEFERRED_IDS) deferred.ids.add(id);
+        else if (!deferred.ids.has(id)) deferred.scanNeeded = true;
+    }
 }
 
 function clearShadowOverflowRetries(projectIdentity: string, discard = false): void {
@@ -2011,7 +2018,7 @@ function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
             const primaryModelId = shadowModelIdForScope(primary, scope);
             const shadowModelId = shadowModelIdForScope(shadow, scope);
             const stallKey = `${projectIdentity}:${scope}`;
-            const deferred = deferredShadowScopes.get(stallKey);
+            let deferred = deferredShadowScopes.get(stallKey);
             if (primaryModelId === "off" || shadowModelId === "off") {
                 scopes.delete(scope);
                 shadowBackfillLastIds.delete(stallKey);
@@ -2019,13 +2026,16 @@ function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
                 continue;
             }
             const excludedIds = new Set(deferred?.ids);
-            for (const item of shadowQueue) {
-                if (item.projectIdentity !== projectIdentity || item.scope !== scope) continue;
+            let waitingForLive = false;
+            const exclude = (item: ShadowQueueItem) => {
+                if (item.projectIdentity !== projectIdentity || item.scope !== scope) return;
                 for (const id of item.ids) excludedIds.add(id);
-            }
-            if (inFlight?.projectIdentity === projectIdentity && inFlight.scope === scope) {
-                for (const id of inFlight.ids) excludedIds.add(id);
-            }
+                if (item.historical) return;
+                item.excludedBy = deferred ??= getDeferredShadowScope(projectIdentity, scope);
+                waitingForLive = true;
+            };
+            for (const item of shadowQueue) exclude(item);
+            if (inFlight) exclude(inFlight);
             // Keep a row with its current lane, including deferred IDs in a retry wait.
             const batch = shadowBackfillCandidateBatch(
                 db,
@@ -2037,6 +2047,7 @@ function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
                 excludedIds,
             );
             if (batch.ids.length === 0) {
+                if (waitingForLive) continue;
                 shadowBackfillStopReasons.set(stallKey, "drained");
                 scopes.delete(scope);
                 shadowBackfillLastIds.delete(stallKey);
@@ -2054,9 +2065,9 @@ function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
                         stoppedAt: shadowBackfillNow(),
                     }),
                 );
-                if (deferred?.scanActive) {
+                if (deferred) {
                     deferred.scanActive = false;
-                    if (deferred.ids.size === 0 && !deferred.scanNeeded) {
+                    if (deferred.ids.size === 0 && !deferred.scanNeeded && !deferred.timer) {
                         deferredShadowScopes.delete(stallKey);
                     }
                 }
@@ -2068,6 +2079,7 @@ function pumpShadowBackfill(inFlight?: ShadowQueueItem): void {
                 lastOutcome?.refusalReason === "provider_returned_no_vectors" ||
                 lastOutcome?.refusalReason === "duplicate_submission_budget"
             ) {
+                if (waitingForLive) continue;
                 const writeRefusalReason =
                     lastOutcome?.refusalReason ??
                     (lastOutcome && lastOutcome.writes > 0
@@ -2684,7 +2696,12 @@ async function processDeferredShadowScope(deferred: DeferredShadowScope): Promis
             for (const id of ids) if (deferred.ids.delete(id)) deferred.ids.add(id);
         }
         deferredShadowScopes.delete(key);
-        if (deferred.ids.size > 0 || deferred.scanNeeded || deferred.scanActive) {
+        if (
+            deferred.ids.size > 0 ||
+            deferred.scanNeeded ||
+            deferred.scanActive ||
+            pendingShadowBackfills.get(projectIdentity)?.has(scope)
+        ) {
             deferredShadowScopes.set(key, deferred);
         }
     }
@@ -2702,17 +2719,9 @@ function pumpShadowBackfillSafely(inFlight?: ShadowQueueItem): void {
         logShadowWriteFailure(error);
         for (const [projectIdentity, scopes] of pendingShadowBackfills) {
             for (const scope of scopes) {
-                const key = `${projectIdentity}:${scope}`;
-                const retry = deferredShadowScopes.get(key) ?? {
-                    projectIdentity,
-                    scope,
-                    ids: new Set<string>(),
-                    scanNeeded: true,
-                };
+                const retry = getDeferredShadowScope(projectIdentity, scope);
                 retry.scanNeeded = true;
-                retry.scanActive = false;
                 if (retry.timer === undefined) delayDeferredShadowScope(retry);
-                deferredShadowScopes.set(key, retry);
             }
         }
         pendingShadowBackfills.clear();
@@ -2771,8 +2780,9 @@ async function runShadowWorker(): Promise<void> {
         const isStillCurrent = (): boolean =>
             generationAtStart !== undefined &&
             shadowRegistrations.get(item.projectIdentity)?.generation === generationAtStart;
+        let outcome: ShadowBackfillWriteOutcome | undefined;
         try {
-            const outcome = await processShadowQueueItem(item);
+            outcome = await processShadowQueueItem(item);
             if (item.historical && isStillCurrent()) {
                 shadowBackfillLastWriteOutcomes.set(
                     `${item.projectIdentity}:${item.scope}`,
@@ -2787,6 +2797,23 @@ async function runShadowWorker(): Promise<void> {
                 });
             }
             logShadowWriteFailure(error);
+        }
+        const owner = item.excludedBy;
+        // Rotation keeps the deferred scope. Unregister removes it, so an old call
+        // cannot restore retries after unregister, even if a new lane is active.
+        if (
+            owner &&
+            deferredShadowScopes.get(`${item.projectIdentity}:${item.scope}`) === owner &&
+            outcome?.refusalReason !== "candidate_rows_changed"
+        ) {
+            const currentOutcome = isStillCurrent() ? outcome : undefined;
+            const written = new Set(currentOutcome?.writtenIds);
+            const unwritten = item.ids.filter((id) => !written.has(id));
+            if (unwritten.length > 0) {
+                deferShadowIds(owner, unwritten);
+                if (owner.timer === undefined)
+                    delayDeferredShadowScope(owner, currentOutcome?.retryAt);
+            }
         }
         preferDeferred = shadowRegistrations.size > 0;
         processed += item.ids.length;
@@ -4218,6 +4245,21 @@ export function _setTestProviderFactoryForProject(
 
 export function _setShadowBackfillNowForTests(now: (() => number) | null): void {
     shadowBackfillNow = now ?? (() => Date.now());
+}
+
+export function _getShadowOverflowOwnersForTests(projectIdentity: string, scope: ShadowScope) {
+    const deferred = deferredShadowScopes.get(`${projectIdentity}:${scope}`);
+    const heldIds = new Set(deferred?.ids);
+    for (const item of shadowQueue) {
+        if (item.projectIdentity !== projectIdentity || item.scope !== scope) continue;
+        for (const id of item.ids) heldIds.add(id);
+    }
+    return {
+        heldIds,
+        scanWillRetry: Boolean(
+            pendingShadowBackfills.get(projectIdentity)?.has(scope) || deferred?.scanNeeded,
+        ),
+    };
 }
 
 export function _resetProjectEmbeddingRegistryForTests(): void {
