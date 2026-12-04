@@ -458,9 +458,13 @@ function dispatchHistorianWindows(
     );
     if (eligible.length === 0) return initial;
 
-    // Report why the original suffix was discarded before the retry-after
-    // lines for the replacement. A variant of a cooling model can still occur
-    // later in that suffix, so don't claim we're skipping an eligible model.
+    // First say why the original chain was given up (a model whose window is
+    // too small), then write the retry-pause lines of the replacement chain.
+    // The same provider and model can appear twice in a chain with different
+    // variants (reasoning levels), and a retry pause applies to the model, not
+    // the variant. So collect the pause lines first and write only those for
+    // models this pass will not send to: a line must never say "skipping X"
+    // when a later entry for X is the one that gets the request.
     const retryNotes: { model: string; message: string }[] = [];
     const rerun = plan(
         selectHiddenModelStart(
