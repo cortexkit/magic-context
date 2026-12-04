@@ -856,7 +856,11 @@ describe("runCompartmentAgent wrapup controls", () => {
         const root = createTestTempDirFromPath(join(tmpdir(), "mc-v2-post-historian-"));
         const storePath = join(root, "opencode.db");
         const store = new Database(storePath);
-        const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+        const embeddingsFinished = Promise.withResolvers<void>();
+        const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation((sid, message) => {
+            if (sid === sessionId && message.includes("stage=embeddings status="))
+                embeddingsFinished.resolve();
+        });
         try {
             store.exec(`
                 CREATE TABLE session_message(
@@ -954,11 +958,8 @@ describe("runCompartmentAgent wrapup controls", () => {
             } finally {
                 unregister();
             }
-            // History embedding runs even with memory off. It is
-            // fire-and-forget, so its "embeddings" stage log lands after the
-            // publish returns; one macrotask lets that background step finish
-            // (no provider is registered, so it does no embedding work).
-            await new Promise((resolve) => setTimeout(resolve, 0));
+            // History embedding can finish after the publish returns, even with no provider.
+            await embeddingsFinished.promise;
 
             const counters = getV2StoreReaderDebugCounters();
             expect(getCompartments(db, sessionId).at(-1)?.endMessage).toBe(9_950);
