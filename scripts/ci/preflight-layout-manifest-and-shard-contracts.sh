@@ -12,6 +12,7 @@ check nextest-inventory-self-test python3 scripts/check-nextest-inventory.py --s
 check artifact-wait-self-test python3 scripts/wait-ci-artifact.py --self-test
 check artifact-download-self-test python3 scripts/download-ci-artifact.py --self-test
 check artifact-workflow-contracts bun test scripts/ci-artifact-workflow.test.ts
+check packed-audit-tests bun test scripts/audit-packed-packages.test.ts
 check install-retry-tests python3 scripts/ci/retry-install.test.py -v
 check docker-npm-install-retry-tests python3 tests/docker/npm-install-retry.test.py -v
 check dashboard-apt-tests python3 scripts/ci/rust-dashboard-install-linux-dependencies.test.py -v

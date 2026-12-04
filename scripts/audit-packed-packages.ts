@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
+const OPENCODE_PLUGIN = "@cortexkit/opencode-magic-context";
+const OPENCODE_SDK = "@opencode-ai/sdk";
 const PACKAGES = [
     {
-        name: "@cortexkit/opencode-magic-context",
+        name: OPENCODE_PLUGIN,
         directory: join(REPO_ROOT, "packages/plugin"),
     },
     {
@@ -19,7 +21,16 @@ const PACKAGES = [
     },
 ] as const;
 
-type AuditVia = string | { url?: unknown; source?: unknown; title?: unknown; range?: unknown };
+type AuditAdvisory = {
+    url?: unknown;
+    source?: unknown;
+    title?: unknown;
+    range?: unknown;
+    severity?: unknown;
+    cwe?: unknown;
+};
+type AuditVia = string | AuditAdvisory;
+type PackedPluginProof = { failure: string | null };
 
 export type AuditReport = {
     metadata?: {
@@ -29,8 +40,8 @@ export type AuditReport = {
 };
 
 /**
- * High findings accepted for release, each limited to one advisory set and one
- * dependency path. Every other high or critical finding still fails the audit.
+ * Findings accepted for release, limited by advisory and dependency path.
+ * Every other high or critical finding still fails the audit.
  *
  * toml <= 5.0.0: three CPU denial-of-service bugs in `toml.parse()` on crafted
  * input, and one prototype-pollution bug when it parses a crafted document
@@ -56,34 +67,18 @@ export type AuditReport = {
  * published with: if the range is ever widened, it could reach our own copy,
  * and the audit fails again. Remove the entry when OpenCode updates the pin.
  *
- * cross-spawn 7.0.0 to 7.0.6: command injection on Windows when it starts a
- * batch file with attacker-controlled arguments (GHSA-ghv9-86vm-4v8m, rated
- * critical, reported by npm's audit from 2026-12-01). `@opencode-ai/sdk` pins
- * 7.0.6 and no published SDK depends on a fixed release, so every OpenCode
- * install has this copy with or without Magic Context. The SDK uses it only in
- * the functions that start an OpenCode server or TUI process; Magic Context
- * calls none of them and never passes anything to a spawned command. It reaches
- * the packed plugin two ways, directly through the SDK and through OpenCode's
- * plugin package, so the entry lists both paths. Accepted only for this
- * advisory at the range it was published with; remove the entry when the SDK
- * depends on cross-spawn 7.1.0 or later.
- *
- * A second advisory on the same copy followed on 2026-12-04: argument injection
- * on Windows through backslashes before a double quote (GHSA-m6qr-m48x-3xhh,
- * rated high, cross-spawn 7.0.4 to 7.0.6). It needs the same thing as the first
- * one, a command started with arguments an attacker controls, on the same path
- * through the SDK, and the same reasoning holds: Magic Context calls none of
- * the SDK's process-starting functions. It is listed with its own published
- * range; either of these at another range fails the audit.
- *
- * A third advisory on the same copy followed later on 2026-12-04: command
- * injection on Windows when the command is not a plain program name or path
- * (GHSA-w3gc-668g-rf8f, rated high, cross-spawn 7.0.0 to 7.1.0). It again needs
- * a caller that starts a process through cross-spawn with a command an attacker
- * chooses. Magic Context's published code imports the SDK for type definitions
- * only, so it never reaches that code. Listed with its own published range; a
- * fourth advisory, or any of these at another range, fails the audit. Remove
- * the entry when the SDK depends on cross-spawn 7.1.1 or later.
+ * cross-spawn: accept only command or argument injection (CWE-77, CWE-78,
+ * CWE-88) on the copy reached through the OpenCode SDK, directly or via
+ * `@opencode-ai/plugin`, and only if the packed plugin uses neither the SDK
+ * at runtime nor its process-starting functions or cross-spawn itself.
+ * GHSA-ghv9-86vm-4v8m (2026-12-01) requires a Windows process launch with
+ * attacker-controlled arguments. GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f
+ * (2026-12-04) likewise require a caller to pass attacker-controlled arguments
+ * or a command to cross-spawn, which the packed plugin never does.
+ * Another dependency path, an advisory on the SDK or plugin itself, an
+ * unexpected, missing or unreadable CWE, or a failed pack check still blocks
+ * release on a high or critical finding. Remove this entry when the SDK depends
+ * on a fixed cross-spawn; the audit prints a reminder when nothing matches.
  */
 export const ACCEPTED_ADVISORIES = [
     {
@@ -111,18 +106,33 @@ export const ACCEPTED_ADVISORIES = [
     },
     {
         vulnerablePackage: "cross-spawn",
-        advisories: [
-            "https://github.com/advisories/GHSA-ghv9-86vm-4v8m",
-            "https://github.com/advisories/GHSA-m6qr-m48x-3xhh",
-            "https://github.com/advisories/GHSA-w3gc-668g-rf8f",
-        ],
-        advisoryRanges: [">=7.0.0 <7.1.0", ">=7.0.4 <7.1.0", ">=7.0.0 <7.1.1"],
-        dependentPath: ["@opencode-ai/sdk"],
+        weaknessIds: ["CWE-77", "CWE-78", "CWE-88"],
+        dependentPath: [OPENCODE_SDK],
         // The plugin package depends on the SDK too, so the same copy is also
         // reached one package further out.
-        alsoDependentPaths: [["@opencode-ai/sdk", "@opencode-ai/plugin"]],
+        alsoDependentPaths: [[OPENCODE_SDK, "@opencode-ai/plugin"]],
     },
 ] as const;
+
+export async function inspectPackedPlugin(tarball: Blob): Promise<PackedPluginProof> {
+    // Bun.file is lazy; the archive reader needs the bytes, not the file handle.
+    const archive = new Bun.Archive(await tarball.arrayBuffer());
+    const js = new Bun.Transpiler({ loader: "js" });
+    const jsx = new Bun.Transpiler({ loader: "jsx" });
+    let hasJavaScript = false;
+    for (const [path, file] of await archive.files()) {
+        if (!/\.(?:[cm]?js|jsx)$/.test(path)) continue;
+        hasJavaScript = true;
+        const code = await file.text();
+        const match = /cross-spawn|\bcreateOpencode(?:Server\b|Tui\b|\s*\()/.exec(code);
+        if (match) return { failure: `${path}: contains ${match[0]}` };
+
+        const imports = (path.endsWith(".jsx") ? jsx : js).scanImports(code);
+        const sdk = imports.find(({ path }) => path === OPENCODE_SDK || path.startsWith(`${OPENCODE_SDK}/`));
+        if (sdk) return { failure: `${path}: runtime import of ${sdk.path} (${sdk.kind})` };
+    }
+    return { failure: hasJavaScript ? null : "the packed plugin contains no JavaScript to check" };
+}
 
 /**
  * Splits high and critical findings into accepted and refused. A finding is
@@ -137,7 +147,8 @@ export const ACCEPTED_ADVISORIES = [
 export function classifyHighFindings(
     report: AuditReport,
     rootPackage: string,
-): { accepted: string[]; refused: string[]; unusedExceptions: string[] } {
+    packedPluginProof?: PackedPluginProof,
+): { accepted: string[]; refused: string[]; unusedExceptions: string[]; acceptedCrossSpawn: AuditAdvisory[] } {
     const findings = report.vulnerabilities ?? {};
     const acceptedNames = new Set<string>();
     const usedExceptions = new Set<string>();
@@ -150,18 +161,29 @@ export function classifyHighFindings(
         if (!vulnerable) continue;
         const via = vulnerable.via ?? [];
         const ownAdvisories = via.filter((item) => typeof item !== "string");
+        if ("weaknessIds" in entry) {
+            if (packedPluginProof?.failure !== null) continue;
+            // npm groups copies by package name. If another package is affected
+            // through cross-spawn, the report cannot isolate just the SDK's copy.
+            const consumers = Object.keys(findings).filter((name) =>
+                findings[name].via?.includes(entry.vulnerablePackage),
+            );
+            if (consumers.length !== 1 || consumers[0] !== OPENCODE_SDK) continue;
+        }
         const onlyAccepted =
             ownAdvisories.length > 0 &&
-            ownAdvisories.every(
-                (item) =>
-                    typeof item === "object" &&
-                    item !== null &&
-                    typeof item.url === "string" &&
+            ownAdvisories.every((item) => {
+                if (typeof item !== "object" || item === null) return false;
+                if ("weaknessIds" in entry) {
+                    return Array.isArray(item.cwe) && item.cwe.length > 0 &&
+                        item.cwe.every((id: unknown) => (entry.weaknessIds as readonly unknown[]).includes(id));
+                }
+                return typeof item.url === "string" &&
                     (entry.advisories as readonly string[]).includes(item.url) &&
                     (!("advisoryRanges" in entry) ||
                         (typeof item.range === "string" &&
-                            (entry.advisoryRanges as readonly string[]).includes(item.range))),
-            );
+                            (entry.advisoryRanges as readonly string[]).includes(item.range)));
+            });
         if (!onlyAccepted) continue;
         if ("vulnerableNodes" in entry) {
             const nodes = vulnerable.nodes ?? [];
@@ -219,7 +241,10 @@ export function classifyHighFindings(
     const unusedExceptions = ACCEPTED_ADVISORIES.map((entry) => entry.vulnerablePackage).filter(
         (name) => !usedExceptions.has(name),
     );
-    return { accepted, refused, unusedExceptions };
+    const acceptedCrossSpawn = acceptedNames.has("cross-spawn")
+        ? findings["cross-spawn"].via?.filter((item) => typeof item !== "string") ?? []
+        : [];
+    return { accepted, refused, unusedExceptions, acceptedCrossSpawn };
 }
 
 function run(command: string, args: string[], cwd: string, allowedStatuses = [0]): string {
@@ -247,11 +272,10 @@ function packedFilename(output: string): string {
     return filename;
 }
 
-function auditPackedPackage(
+function packPackage(
     packageInfo: (typeof PACKAGES)[number],
     temporaryRoot: string,
-): Set<string> {
-    const packageRoot = join(temporaryRoot, packageInfo.name.split("/").at(-1) ?? "package");
+): string {
     const packOutput = run(
         "npm",
         ["pack", "--json", "--ignore-scripts", "--pack-destination", temporaryRoot],
@@ -261,7 +285,16 @@ function auditPackedPackage(
     if (!existsSync(tarball)) {
         throw new Error(`npm pack did not create ${tarball}`);
     }
+    return tarball;
+}
 
+function auditPackedPackage(
+    packageName: string,
+    tarball: string,
+    temporaryRoot: string,
+    packedPluginProof: PackedPluginProof,
+): Set<string> {
+    const packageRoot = join(temporaryRoot, packageName.split("/").at(-1) ?? "package");
     mkdirSync(packageRoot, { recursive: true });
     writeFileSync(
         join(packageRoot, "package.json"),
@@ -269,7 +302,7 @@ function auditPackedPackage(
             {
                 name: "magic-context-packed-audit",
                 private: true,
-                dependencies: { [packageInfo.name]: `file:${tarball}` },
+                dependencies: { [packageName]: `file:${tarball}` },
             },
             null,
             2,
@@ -291,24 +324,45 @@ function auditPackedPackage(
 
     const auditOutput = run("npm", ["audit", "--json"], packageRoot, [0, 1]);
     const report = JSON.parse(auditOutput) as AuditReport;
+    return auditPackedReport(report, packageName, packedPluginProof);
+}
+
+export function auditPackedReport(
+    report: AuditReport,
+    packageName: string,
+    packedPluginProof: PackedPluginProof,
+    log: (line: string) => void = console.log,
+): Set<string> {
     const counts = report.metadata?.vulnerabilities;
     if (!counts) {
-        throw new Error(`${packageInfo.name}: npm audit returned no vulnerability metadata`);
+        throw new Error(`${packageName}: npm audit returned no vulnerability metadata`);
     }
     const high = counts.high ?? 0;
     const critical = counts.critical ?? 0;
-    console.log(
-        `[packed-audit] ${packageInfo.name}: low=${counts.low ?? 0} moderate=${counts.moderate ?? 0} high=${high} critical=${critical}`,
+    log(
+        `[packed-audit] ${packageName}: low=${counts.low ?? 0} moderate=${counts.moderate ?? 0} high=${high} critical=${critical}`,
     );
-    const { accepted, refused, unusedExceptions } = classifyHighFindings(report, packageInfo.name);
+    const { accepted, refused, unusedExceptions, acceptedCrossSpawn } = classifyHighFindings(
+        report,
+        packageName,
+        packedPluginProof,
+    );
+    for (const item of acceptedCrossSpawn) {
+        const ghsa = typeof item.url === "string" ? item.url.match(/\/((?:GHSA)-[\w-]+)$/)?.[1] : undefined;
+        const id = ghsa ?? (typeof item.source === "number" || typeof item.source === "string" ? item.source : "unknown");
+        log(
+            `[packed-audit] ${packageName}: accepted ${id} severity=${typeof item.severity === "string" ? item.severity : "unknown"} range=${typeof item.range === "string" ? item.range : "unknown"} cwe=${(item.cwe as string[]).join(",")} because the packed plugin starts no process through the SDK`,
+        );
+    }
     if (accepted.length > 0) {
-        console.log(
-            `[packed-audit] ${packageInfo.name}: accepted by a documented exception: ${accepted.join(", ")}`,
+        log(
+            `[packed-audit] ${packageName}: accepted by a documented exception: ${accepted.join(", ")}`,
         );
     }
     if (refused.length > 0 || ((high > 0 || critical > 0) && accepted.length === 0)) {
+        const failure = report.vulnerabilities?.["cross-spawn"] && packedPluginProof.failure;
         throw new Error(
-            `${packageInfo.name}: packed consumer graph has ${high} high and ${critical} critical vulnerabilities${refused.length ? `: ${refused.join(", ")}` : ""}`,
+            `${packageName}: packed consumer graph has ${high} high and ${critical} critical vulnerabilities${refused.length ? `: ${refused.join(", ")}` : ""}${failure ? `\nPacked plugin proof failed: ${failure}` : ""}`,
         );
     }
     return new Set(ACCEPTED_ADVISORIES.map((e) => e.vulnerablePackage).filter((n) => !unusedExceptions.includes(n)));
@@ -317,9 +371,14 @@ function auditPackedPackage(
 if (import.meta.main) {
     const temporaryRoot = mkdtempSync(join(tmpdir(), "magic-context-packed-audit-"));
     try {
+        const [plugin, ...otherPackages] = PACKAGES;
+        const tarball = packPackage(plugin, temporaryRoot);
+        const proof = await inspectPackedPlugin(Bun.file(tarball));
         const used = new Set<string>();
-        for (const packageInfo of PACKAGES) {
-            for (const name of auditPackedPackage(packageInfo, temporaryRoot)) used.add(name);
+        for (const name of auditPackedPackage(plugin.name, tarball, temporaryRoot, proof)) used.add(name);
+        for (const packageInfo of otherPackages) {
+            const tarball = packPackage(packageInfo, temporaryRoot);
+            for (const name of auditPackedPackage(packageInfo.name, tarball, temporaryRoot, proof)) used.add(name);
         }
         for (const entry of ACCEPTED_ADVISORIES) {
             if (!used.has(entry.vulnerablePackage)) {

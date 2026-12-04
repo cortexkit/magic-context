@@ -316,10 +316,14 @@ test("shared Bun checks select exact package paths rather than archived scratch 
         join(root, "scripts/ci/preflight-check-compiled-contracts.sh"),
     ).text();
     const pins = await Bun.file(join(root, "scripts/ci/preflight-pins-and-lockfiles.sh")).text();
+    const layout = await Bun.file(
+        join(root, "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh"),
+    ).text();
     expect(compiled).toContain("cd packages/e2e-tests");
     expect(compiled).toContain("bun test ./scripts/ci-dists.test.ts");
     expect(pins).toContain("cd packages/e2e-tests");
     expect(pins).toContain("bun test ./tests/opencode2/pins.test.ts");
+    expect(layout).toContain("bun test scripts/audit-packed-packages.test.ts");
 });
 
 async function scratch<T>(body: (path: string) => Promise<T>): Promise<T> {
