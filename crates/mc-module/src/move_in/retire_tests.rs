@@ -98,7 +98,7 @@ fn a_refused_same_name_rerun_discards_the_stage_and_its_retire_hold_together() {
     );
     assert_eq!(
         retire_rows::unfinished_plans(&fixture.context(), "shared").unwrap(),
-        [plan.clone()]
+        std::slice::from_ref(&plan)
     );
 
     let path = fixture.path("context.db");

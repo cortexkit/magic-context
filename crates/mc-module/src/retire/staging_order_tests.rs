@@ -67,7 +67,7 @@ fn discarded_same_name_stage_cannot_write_after_retire_closes_the_chat() {
         let mut other = Connection::open(other_path).unwrap();
         assert_eq!(
             rows::unfinished_plans(&other, CHAT).unwrap(),
-            [mover_key.clone()]
+            std::slice::from_ref(&mover_key)
         );
         assert_eq!(discard_staging(&mut other, &mover_key, None).unwrap(), 1);
         assert!(rows::unfinished_plans(&other, CHAT).unwrap().is_empty());
@@ -127,7 +127,7 @@ fn stage_ready_declines_a_stage_owned_by_a_partial_discard() {
         record(&conn, &key).unwrap().as_ref(),
         read.borrow().as_ref()
     );
-    assert_eq!(rows::unfinished_plans(&conn, CHAT).unwrap(), [key.clone()]);
+    assert_eq!(rows::unfinished_plans(&conn, CHAT).unwrap(), std::slice::from_ref(&key));
     assert_eq!(
         discard_staging(&mut conn, &key, read.borrow().as_ref()).unwrap(),
         1
@@ -411,7 +411,7 @@ fn replacing_a_stage_releases_only_the_previous_attempts_other_chat() {
     let prior = stop_after_staging(&mut conn, &key, "old-destination", TEXT);
     assert_eq!(
         rows::unfinished_plans(&conn, "old-destination").unwrap(),
-        [key.clone()]
+        std::slice::from_ref(&key)
     );
     exit_after_phase("stage/start");
     assert_eq!(
@@ -428,7 +428,7 @@ fn replacing_a_stage_releases_only_the_previous_attempts_other_chat() {
         .is_empty());
     assert_eq!(
         rows::unfinished_plans(&conn, "new-destination").unwrap(),
-        [key.clone()]
+        std::slice::from_ref(&key)
     );
     assert_eq!(rows::unfinished_plans(&conn, CHAT).unwrap(), [key]);
 }
@@ -440,7 +440,7 @@ fn releasing_a_stage_invalidates_a_retire_decision_based_on_the_old_index() {
     let key = runner_progress_key(HARNESS, CHAT);
     stop_after_staging(&mut conn, &key, CHAT, TEXT);
     let seen_epoch = rows::plan_epoch(&conn).unwrap();
-    assert_eq!(rows::unfinished_plans(&conn, CHAT).unwrap(), [key.clone()]);
+    assert_eq!(rows::unfinished_plans(&conn, CHAT).unwrap(), std::slice::from_ref(&key));
     assert_eq!(discard_staging(&mut conn, &key, None).unwrap(), 2);
     let stale = mark(&mut conn, vec![chat()], &[], Some(seen_epoch), 1).unwrap();
     assert_eq!(stale, [(CHAT.to_owned(), Done::Later)]);
