@@ -338,7 +338,10 @@ test("post-historian drop-key collection decodes only the published chunk", asyn
 			true,
 		);
 		expect(counters.queries?.reduce((sum, query) => sum + query.rows, 0)).toBe(100);
-		expect(counters.queries?.every((query) => query.elapsedMs >= 0)).toBe(true);
+		for (const query of counters.queries ?? []) {
+			expect(Number.isFinite(query.elapsedMs)).toBe(true);
+			expect(query.elapsedMs).toBeGreaterThanOrEqual(0);
+		}
 		expect(counters.openReaders).toBe(0);
 		expect(counters.readersOpened).toBe(counters.readersClosed);
 		console.log(
