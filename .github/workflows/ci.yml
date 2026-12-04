@@ -596,20 +596,25 @@ jobs:
           MC_E2E_HOST: opencode2
         run: bash scripts/ci/e2e-host-opencode2-run-background-notification-guard.sh
   e2e-host-omp:
-    name: E2E (Oh My Pi, host behavior)
+    name: E2E (Oh My Pi ${{ matrix.version }}, host behavior)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [18.2.6, 19.4.3]
+    env:
+      MC_E2E_OMP_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-bun
 
-      # OMP runs the same Pi plugin through Pi's extension API; the harness
-      # resolves @oh-my-pi/pi-coding-agent (a workspace dev dependency) when
-      # MC_E2E_HOST=omp.
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
+      - name: Install the selected exact Oh My Pi host
+        run: bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"
       - name: Install opencode
         run: bash scripts/ci/e2e-host-omp-install-opencode.sh
       - uses: ./.github/actions/restore-ci-dists

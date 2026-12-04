@@ -43,6 +43,16 @@ export function resolvePiPackageJson(host: PiRunnerHost = "pi"): string {
     ? process.env.MC_E2E_PI_PACKAGE_JSON
     : process.env.MC_E2E_OMP_PACKAGE_JSON;
   if (explicitPackageJson) return explicitPackageJson;
+  if (host === "omp" && process.env.MC_E2E_OMP_VERSION !== undefined) {
+    // Historical fixtures supply their own manifest above. Normal lane runs
+    // must use the exact installed host, rather than fall back to the workspace.
+    const expected = process.env.MC_E2E_OMP_VERSION;
+    const manifest = process.env.MC_E2E_OMP_MATRIX_PACKAGE_JSON;
+    if (!manifest || !existsSync(manifest)) throw new Error(`MC_E2E_OMP_VERSION=${expected} is not installed`);
+    const { version } = JSON.parse(readFileSync(manifest, "utf8"));
+    if (version !== expected) throw new Error(`MC_E2E_OMP_VERSION=${expected} resolved ${version} in ${manifest}`);
+    return manifest;
+  }
   if (host === "pi") {
     // Adding an alias must not silently change the default host.
     const pinnedVersion = expectedPiHostVersion();

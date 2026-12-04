@@ -2,9 +2,10 @@
 
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
-import { createPiIsolatedEnv } from "./spawn";
+import { createPiIsolatedEnv, resolvePiPackageJson } from "./spawn";
 import { cleanupE2ETempDir } from "../temp-dir";
 import { PassThrough } from "node:stream";
+import { join } from "node:path";
 import {
   attachStrictJsonlReader,
   PiRpcProtocol,
@@ -64,6 +65,34 @@ describe("Pi RPC protocol", () => {
 
     await expect(wait).resolves.toMatchObject({ type: "agent_end" });
   });
+});
+
+it("requires the exact OMP matrix package but preserves explicit historical overrides", async () => {
+  const keys = ["MC_E2E_OMP_VERSION", "MC_E2E_OMP_MATRIX_PACKAGE_JSON", "MC_E2E_OMP_PACKAGE_JSON"] as const;
+  const [version, matrix, override] = keys;
+  const saved = keys.map((key) => process.env[key]);
+  const { baseDir } = createPiIsolatedEnv();
+  const manifest = join(baseDir, "package.json");
+  try {
+    process.env[version] = "19.4.3";
+    delete process.env[matrix];
+    delete process.env[override];
+    expect(() => resolvePiPackageJson("omp")).toThrow("MC_E2E_OMP_VERSION=19.4.3 is not installed");
+    process.env[matrix] = manifest;
+    await Bun.write(manifest, JSON.stringify({ version: "18.2.6" }));
+    expect(() => resolvePiPackageJson("omp")).toThrow("resolved 18.2.6");
+    await Bun.write(manifest, JSON.stringify({ version: "19.4.3" }));
+    expect(resolvePiPackageJson("omp")).toBe(manifest);
+    process.env[override] = join(baseDir, "historical-package.json");
+    expect(resolvePiPackageJson("omp")).toBe(process.env[override]);
+  } finally {
+    for (const [i, key] of keys.entries()) {
+      const value = saved[i];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    cleanupE2ETempDir(baseDir);
+  }
 });
 
 

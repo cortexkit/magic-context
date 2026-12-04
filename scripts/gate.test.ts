@@ -102,6 +102,10 @@ test("local full expands CI's matrices, including both slow modes and every Rust
         ),
     );
     expect(full.some((lane) => lane.id === "rust-raw-replay-review")).toBe(true);
+    expect(full.filter((lane) => lane.id === "e2e-host-omp").map((lane) => lane.key)).toEqual([
+        "e2e-host-omp-18.2.6",
+        "e2e-host-omp-19.4.3",
+    ]);
 });
 
 test("matrix substitutions and once-only checks fail closed on unknown workflow syntax", () => {

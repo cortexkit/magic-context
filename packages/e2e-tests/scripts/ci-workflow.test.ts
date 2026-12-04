@@ -111,6 +111,13 @@ test("artifact consumers start setup immediately and gate tests on artifacts", (
     }
     expect(workflow.jobs["e2e-host-opencode"]!.strategy).toEqual({ "fail-fast": false, matrix: { shard: [0, 1, 2, 3] } });
     expect(workflow.jobs["e2e-host-opencode2"]!.strategy).toEqual({ "fail-fast": false, matrix: { shard: [0, 1, 2], version: openCode2Versions.compatibility } });
+    const omp = workflow.jobs["e2e-host-omp"]!;
+    expect(omp.strategy).toEqual({ "fail-fast": false, matrix: { version: ["18.2.6", "19.4.3"] } });
+    const selectedHost = omp.steps.findIndex((step) =>
+        step.run?.split("\n", 1)[0] === 'bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"');
+    expect(selectedHost).toBeGreaterThan(0);
+    expect(selectedHost).toBeLessThan(omp.steps.findIndex((step) => step.uses === "./.github/actions/restore-ci-dists"));
+    expect(omp.steps[selectedHost]!.run).toContain("scripts/ci/retry-install.py");
 });
 
 test("same-run artifact downloads retry transient failures and guard consumers", () => {
