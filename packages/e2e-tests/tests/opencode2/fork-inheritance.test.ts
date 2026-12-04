@@ -463,7 +463,8 @@ test("a session with no Magic Context state and an over-window history never rea
 		const start = scenario.mock.requests().length;
 		const marker = "first turn Magic Context sees in this long session";
 		// The host waits for the execution to finish even if Magic Context refuses
-		// its model call. Every attempt is also checked by the mock provider, which refuses a request over its size limit.
+		// its model call. Every attempt also passes the mock provider's size check,
+		// which records any request over the window in `oversized`.
 		await turn(scenario.client, sessionId, marker);
 		const served = servedFor(scenario, marker, start);
 		const sizes = served.map((request) => requestTokens(request.body));
