@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
 import { CHECKPOINT_NOTE } from "../../../plugin/src/v2/fold/summary";
-import { CLI, isolation, inspectOpenFiles, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { CLI, isolation, inspectOpenFiles, spawnOpencode2, waitForOpenCode2Observation, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 
 test("a hidden row edited in place expires cold fold provenance and rebuilds once through the shared gate", async () => {
     const fixture = isolation();
@@ -57,11 +57,7 @@ test("a hidden row edited in place expires cold fold provenance and rebuilds onc
         const edited = await turn("first continuation after in-place edit");
         expect(JSON.stringify(edited.body.input)).toContain("AFTER_HIDDEN_EDIT");
         expect(JSON.stringify(edited.body.input)).not.toContain("BEFORE_EDIT_0");
-        // The plugin buffers log writes for up to half a second, so the fold
-        // decision logged during the turn just awaited may not be on disk yet.
         const foldDecision = /m\[0\] HARD fold decision:.*executed=true bustsServedPrefix=true/;
-        const logDeadline = Date.now() + 5_000;
-        while (!foldDecision.test(host.pluginLog().slice(offset)) && Date.now() < logDeadline) await Bun.sleep(100);
         expect(host.pluginLog().slice(offset)).toMatch(foldDecision);
         const defer = await turn("defer after edited history rebuild");
         expect(JSON.stringify((defer.body.input as unknown[]).slice(0, (edited.body.input as unknown[]).length))).toBe(JSON.stringify(edited.body.input));
@@ -228,8 +224,23 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
     fixture.env.MC_OC2_HOST_FOLD_ROWS = "999999";
     const script = join(fixture.root, "toy-mcp.mjs");
     writeFileSync(script, TOY_MCP_SERVER);
+    const observer = join(fixture.root, "catalog-observer");
+    const registry = join(fixture.root, "registered-tools.json");
+    mkdirSync(observer);
+    writeFileSync(join(observer, "server.js"), `
+        import { renameSync, writeFileSync } from "node:fs";
+        const path = ${JSON.stringify(registry)};
+        export default { id: "catalog-observer", async setup(context) {
+            await context.tool.transform(editor => {
+                const tools = editor.list().map(tool => tool.description);
+                writeFileSync(path + ".next", JSON.stringify(tools));
+                renameSync(path + ".next", path);
+            });
+        }};
+    `);
     const server = (name: string) => ({ type: "local", command: [process.execPath, script, name] });
     const host = await spawnOpencode2({ existingIsolation: fixture,
+        probePlugin: observer,
         compactionAuto: false, modelContextLimit: 302000, modelOutputLimit: 1024,
         additionalModelIDs: ["catalog-rebuild"],
         extraConfig: { mcp: { servers: { stable: server("stable"), toggle: server("toggle") } } },
@@ -250,13 +261,14 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
     try {
         source.exec("PRAGMA busy_timeout = 5000");
         await waitForPluginActive(client, fixture.cwd);
+        await waitForPluginActive(client, fixture.cwd, "catalog-observer");
         const status = async (name: string, want: string) => {
             const deadline = Date.now() + 30_000;
             for (;;) {
                 const { data } = await client.mcp.list({ location });
                 const found = data.find(entry => entry.name === name) as { status?: { status?: string } } | undefined;
                 if (found?.status?.status === want) return;
-                if (Date.now() > deadline) throw new Error(`MCP server ${name} never reached ${want}: ${JSON.stringify(data)}`);
+                if (Date.now() > deadline) throw new Error(`MCP server ${name} never reached ${want}: ${JSON.stringify(data)}\n${host.stderr().slice(-8000)}`);
                 await Bun.sleep(100);
             }
         };
@@ -271,13 +283,19 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
             expect(request).toBeDefined();
             return request!;
         };
+        const waitForCatalog = (connected: boolean) => waitForOpenCode2Observation(host,
+            `the OpenCode tool registry to ${connected ? "add" : "remove"} the toggle server's probe`, () => {
+                const tools = existsSync(registry) ? JSON.parse(readFileSync(registry, "utf8")) as string[] : [];
+                const stable = tools.some(description => description.includes("Look up stable fixture record"));
+                const toggle = tools.some(description => description.includes("Probe the toggling fixture server"));
+                return stable && toggle === connected ? true : undefined;
+            });
         const toggle = async (connect: boolean) => {
             if (connect) await client.mcp.connect({ server: "toggle", location });
             else await client.mcp.disconnect({ server: "toggle", location });
             await status("toggle", connect ? "connected" : "disabled");
-            // OpenCode reloads its tool registry 100 ms after a server's tools
-            // change; a prompt sent sooner still sees the previous catalog.
-            await Bun.sleep(1000);
+            // The MCP connection status changes before the host reloads its tools.
+            await waitForCatalog(connect);
         };
         const wire = (value: unknown) => JSON.stringify(value, (key, item) => key === "cache_control" ? undefined : item);
         const hostVersion = spawnSync(CLI, ["--version"], { encoding: "utf8", env: fixture.env }).stdout.trim();
@@ -294,6 +312,7 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
         const catalogRows = () => (source.prepare("SELECT id, data FROM session_message WHERE session_id=? AND type='system' ORDER BY seq").all(session.id) as Array<{ id: string; data: string }>)
             .map(row => ({ id: row.id, ...(JSON.parse(row.data) as { text: string; metadata?: { instructionSources?: string[] } }) }))
             .filter(row => row.metadata?.instructionSources?.includes("core/codemode"));
+        await waitForCatalog(true);
         await turn("Establish the cache.");
         let connected = true;
         for (let i = 0; i < 6; i++) {
@@ -323,7 +342,7 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
                 const { state } = context.prepare("SELECT wrapup_in_progress_state AS state FROM session_meta WHERE session_id=?").get(session.id) as { state: string | null };
                 if (n > 0 && !state) break;
             } finally { context.close(); }
-            if (Date.now() > historyDeadline) throw new Error("the historian published no history");
+            if (Date.now() > historyDeadline) throw new Error(`the historian published no history\n${host.stderr().slice(-8000)}\n${host.pluginLog().slice(-8000)}`);
             await Bun.sleep(100);
         }
         await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
@@ -343,10 +362,7 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
         const compactLogStart = host.pluginLog().length;
         const afterFold = await turn("Continue after the host fold.");
         record("after host fold", afterFold);
-        // The plugin buffers its log for up to half a second.
         const permissionLine = /rewrite permission: allowed=(\w+) ride=(\S+)/;
-        const logDeadline = Date.now() + 5_000;
-        while (!permissionLine.test(host.pluginLog().slice(compactLogStart)) && Date.now() < logDeadline) await Bun.sleep(100);
         const compactLog = host.pluginLog().slice(compactLogStart);
         const permission = permissionLine.exec(compactLog);
         const postCompact = { rebuilt: permission?.[1] === "true", ride: permission?.[2] ?? "not logged",
