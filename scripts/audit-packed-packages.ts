@@ -74,7 +74,16 @@ export type AuditReport = {
  * one, a command started with arguments an attacker controls, on the same path
  * through the SDK, and the same reasoning holds: Magic Context calls none of
  * the SDK's process-starting functions. It is listed with its own published
- * range; a third advisory, or either of these at another range, fails the audit.
+ * range; either of these at another range fails the audit.
+ *
+ * A third advisory on the same copy followed later on 2026-12-04: command
+ * injection on Windows when the command is not a plain program name or path
+ * (GHSA-w3gc-668g-rf8f, rated high, cross-spawn 7.0.0 to 7.1.0). It again needs
+ * a caller that starts a process through cross-spawn with a command an attacker
+ * chooses. Magic Context's published code imports the SDK for type definitions
+ * only, so it never reaches that code. Listed with its own published range; a
+ * fourth advisory, or any of these at another range, fails the audit. Remove
+ * the entry when the SDK depends on cross-spawn 7.1.1 or later.
  */
 export const ACCEPTED_ADVISORIES = [
     {
@@ -105,8 +114,9 @@ export const ACCEPTED_ADVISORIES = [
         advisories: [
             "https://github.com/advisories/GHSA-ghv9-86vm-4v8m",
             "https://github.com/advisories/GHSA-m6qr-m48x-3xhh",
+            "https://github.com/advisories/GHSA-w3gc-668g-rf8f",
         ],
-        advisoryRanges: [">=7.0.0 <7.1.0", ">=7.0.4 <7.1.0"],
+        advisoryRanges: [">=7.0.0 <7.1.0", ">=7.0.4 <7.1.0", ">=7.0.0 <7.1.1"],
         dependentPath: ["@opencode-ai/sdk"],
         // The plugin package depends on the SDK too, so the same copy is also
         // reached one package further out.
