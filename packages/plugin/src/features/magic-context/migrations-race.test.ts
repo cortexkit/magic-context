@@ -4,9 +4,10 @@ import { describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { $ } from "bun";
 import { Database } from "../../shared/sqlite";
+import { observeSqliteBusy, startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     FORK_MIGRATION_VERSION_FLOOR,
@@ -18,6 +19,16 @@ import {
     runMigrationsWithRetry,
 } from "./migrations";
 import { initializeDatabase } from "./storage-db";
+
+const busy = expect.objectContaining({ code: "SQLITE_BUSY" });
+const highestUpstream = (db: Database) =>
+    db
+        .prepare(
+            `SELECT MAX(version) AS version FROM schema_migrations WHERE version < ${FORK_MIGRATION_VERSION_FLOOR}`,
+        )
+        .get();
+const observeMigrationBegins = () =>
+    observeSqliteBusy((sql, method) => method === "exec" && sql.startsWith("BEGIN "));
 
 /**
  * Multi-instance migration race tolerance.
@@ -45,65 +56,83 @@ describe("migration race tolerance", () => {
             `);
             closeQuietly(setup);
 
-            const pluginRoot = process.cwd().endsWith("/packages/plugin")
-                ? process.cwd()
-                : join(process.cwd(), "packages", "plugin");
             const script = `
-                const sqlite = await import(${JSON.stringify(`file://${pluginRoot}/src/shared/sqlite.ts`)});
-                const migrations = await import(${JSON.stringify(`file://${pluginRoot}/src/features/magic-context/migrations.ts`)});
+                import { readSync } from "node:fs";
+                const sqlite = await import(${JSON.stringify(new URL("../../shared/sqlite.ts", import.meta.url).href)});
+                const migrations = await import(${JSON.stringify(new URL("./migrations.ts", import.meta.url).href)});
+                const v51 = migrations.MIGRATIONS.find(migration => migration.version === 51);
+                const up = v51.up;
+                v51.up = db => {
+                    console.log("LOCKED");
+                    readSync(0, Buffer.alloc(1), 0, 1, null);
+                    up(db);
+                };
                 const db = new sqlite.Database(${JSON.stringify(path)});
-                db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL");
                 migrations.runMigrations(db);
-                const version = db.prepare("SELECT MAX(version) AS version FROM schema_migrations WHERE version < ${FORK_MIGRATION_VERSION_FLOOR}").get().version;
-                const forkRow = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ${FORK_MIGRATION_VERSION_FLOOR}").get();
-                const table = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_owner_backfill_state'").get());
                 db.close();
-                console.log(JSON.stringify({ version, forkRow: forkRow != null, table }));
             `;
-
-            const [first, second] = await Promise.all([
-                $`bun -e ${script}`.json() as Promise<{
-                    version: number;
-                    forkRow: boolean;
-                    table: boolean;
-                }>,
-                $`bun -e ${script}`.json() as Promise<{
-                    version: number;
-                    forkRow: boolean;
-                    table: boolean;
-                }>,
-            ]);
-
-            expect(first).toEqual({
-                version: LATEST_MIGRATION_VERSION,
-                forkRow: true,
-                table: true,
+            const child = Bun.spawn([process.execPath, "-e", script], {
+                stdin: "pipe",
+                stdout: "pipe",
+                stderr: "inherit",
+                windowsHide: true,
             });
-            expect(second).toEqual({
-                version: LATEST_MIGRATION_VERSION,
-                forkRow: true,
-                table: true,
-            });
+            const reader = child.stdout.getReader();
+            const probe = observeMigrationBegins();
+            const db = new Database(path);
+            let released = false;
+            const release = () => {
+                if (released) return;
+                released = true;
+                child.stdin.end();
+            };
+            try {
+                const decoder = new TextDecoder();
+                let ready = "";
+                while (!ready.includes("LOCKED\n")) {
+                    const chunk = await reader.read();
+                    if (chunk.done) throw new Error("sibling exited before entering v51");
+                    ready += decoder.decode(chunk.value, { stream: true });
+                }
+                db.exec("PRAGMA busy_timeout=5000");
+                expect(() => runMigrations(db)).toThrow(MigrationLockBusyError);
+                expect(probe.timeouts).toEqual([5000]);
+                expect(probe.errors).toEqual([busy]);
+                expect(highestUpstream(db)).toEqual({ version: 50 });
 
-            const verify = new Database(path);
-            expect(
-                verify
-                    .prepare("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 51")
-                    .get(),
-            ).toEqual({ count: 1 });
-            expect(
-                verify
-                    .prepare("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?")
-                    .get(FORK_MIGRATION_VERSION_FLOOR),
-            ).toEqual({ count: 1 });
-            expect(
-                verify
-                    .prepare(
-                        "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name='tool_owner_backfill_state'",
-                    )
-                    .get(),
-            ).toEqual({ count: 1 });
-            closeQuietly(verify);
+                release();
+                expect(await child.exited).toBe(0);
+                expect(() => runMigrations(db)).not.toThrow();
+                expect(probe.timeouts).toEqual([5000]);
+                expect(highestUpstream(db)).toEqual({ version: LATEST_MIGRATION_VERSION });
+                expect(
+                    db
+                        .prepare(
+                            "SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 51",
+                        )
+                        .get(),
+                ).toEqual({ count: 1 });
+                expect(
+                    db
+                        .prepare(
+                            "SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?",
+                        )
+                        .get(FORK_MIGRATION_VERSION_FLOOR),
+                ).toEqual({ count: 1 });
+                expect(
+                    db
+                        .prepare(
+                            "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name='tool_owner_backfill_state'",
+                        )
+                        .get(),
+                ).toEqual({ count: 1 });
+            } finally {
+                release();
+                await child.exited;
+                reader.releaseLock();
+                closeQuietly(db);
+                probe.restore();
+            }
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
@@ -131,27 +160,30 @@ describe("migration race tolerance", () => {
         closeQuietly(db);
     });
 
-    test("current schema does not take a write lock behind a sibling BEGIN IMMEDIATE", () => {
+    test("current schema does not take a write lock behind a sibling BEGIN IMMEDIATE", async () => {
         const dir = createTestTempDirFromPath(join(tmpdir(), "mc-migration-current-lock-"));
         const path = join(dir, "context.db");
         const setup = new Database(path);
-        const holder = new Database(path);
+        initializeDatabase(setup);
+        runMigrations(setup);
+        setup.close();
+        const probe = observeMigrationBegins();
         const opener = new Database(path);
+        const holder = await startGatedSqliteWriteLocker(path);
         try {
-            initializeDatabase(setup);
-            runMigrations(setup);
-            setup.close();
-
-            holder.exec("PRAGMA busy_timeout=100; BEGIN IMMEDIATE");
-            opener.exec("PRAGMA busy_timeout=50");
-            const startedAt = performance.now();
+            expect(() => opener.exec("BEGIN IMMEDIATE")).toThrow(busy);
+            probe.timeouts.length = 0;
             expect(() => runMigrations(opener)).not.toThrow();
-            expect(performance.now() - startedAt).toBeLessThan(500);
+            expect(probe.timeouts).toEqual([]);
+            expect(highestUpstream(opener)).toEqual({ version: LATEST_MIGRATION_VERSION });
+            holder.release();
+            expect(await holder.exited).toBe(0);
+            expect(() => opener.exec("BEGIN IMMEDIATE; ROLLBACK")).not.toThrow();
         } finally {
-            holder.exec("ROLLBACK");
-            closeQuietly(holder);
+            holder.release();
+            await holder.exited;
             closeQuietly(opener);
-            closeQuietly(setup);
+            probe.restore();
             rmSync(dir, { recursive: true, force: true });
         }
     });
@@ -371,7 +403,7 @@ describe("migration race tolerance", () => {
     test("async migration-lock retry succeeds after a sibling releases its write lock", async () => {
         const dir = createTestTempDirFromPath(join(tmpdir(), "mc-migration-retry-"));
         const path = join(dir, "context.db");
-        let holder: ReturnType<typeof Bun.spawn> | undefined;
+        let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
         try {
             const setup = new Database(path);
             initializeDatabase(setup);
@@ -381,42 +413,36 @@ describe("migration race tolerance", () => {
             );
             closeQuietly(setup);
 
-            // Resolve from the package root like the sibling script above: the suite
-            // runs from the repo root in the combined gate and from packages/plugin in
-            // a package-local run, and a bare cwd path only works for the latter.
-            const holderRoot = process.cwd().endsWith("/packages/plugin")
-                ? process.cwd()
-                : join(process.cwd(), "packages", "plugin");
-            const holderScript = `
-                const { Database } = await import(${JSON.stringify(`file://${holderRoot}/src/shared/sqlite.ts`)});
-                const db = new Database(${JSON.stringify(path)});
-                db.exec("PRAGMA busy_timeout=1; BEGIN IMMEDIATE;");
-                console.log("locked");
-                await new Promise((resolve) => setTimeout(resolve, 100));
-                db.exec("COMMIT");
-                db.close();
-            `;
-            holder = Bun.spawn(["bun", "-e", holderScript], {
-                stdout: "pipe",
-                stderr: "inherit",
-                windowsHide: true,
-            });
-            await holder.stdout?.getReader().read();
-
+            holder = await startGatedSqliteWriteLocker(path);
+            const probe = observeMigrationBegins();
             const db = new Database(path);
             db.exec("PRAGMA busy_timeout=10");
-            await runMigrationsWithRetry(db, { retryDelaysMs: [100, 150] });
-            expect(
-                (
-                    db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get() as {
-                        version: number;
-                    }
-                ).version,
-            ).toBe(LATEST_MIGRATION_VERSION);
-            closeQuietly(db);
-            await holder.exited;
+            const clock = startSqliteRetryClock();
+            const pending = runMigrationsWithRetry(db, { retryDelaysMs: [100, 150] });
+            void pending.catch(() => {});
+            try {
+                expect(probe.timeouts).toEqual([10]);
+                await clock.advance(99);
+                expect(probe.timeouts).toEqual([10]);
+                await clock.advance(1);
+                expect(probe.timeouts).toEqual([10, 10]);
+                expect(probe.errors).toEqual([busy, busy]);
+                expect(highestUpstream(db)).toEqual({ version: 50 });
+                holder.release();
+                expect(await holder.exited).toBe(0);
+                await clock.advance(149);
+                expect(probe.timeouts).toEqual([10, 10]);
+                await clock.advance(1);
+                expect(highestUpstream(db)).toEqual({ version: LATEST_MIGRATION_VERSION });
+                await pending;
+            } finally {
+                clock.restore();
+                closeQuietly(db);
+                probe.restore();
+            }
         } finally {
-            holder?.kill();
+            holder?.release();
+            await holder?.exited;
             rmSync(dir, { recursive: true, force: true });
         }
     });
