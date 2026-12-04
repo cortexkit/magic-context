@@ -168,7 +168,13 @@ pub struct Skipped {
 impl std::fmt::Display for TaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AccountWait(wait, _) => write!(f, "waiting on an account: {}", wait.code),
+            Self::AccountWait(wait, _) => match wait.person_ending.as_deref() {
+                Some(message) if !message.is_empty() => {
+                    write!(f, "waiting for a person ({}): {message}", wait.code)
+                }
+                Some(_) => write!(f, "waiting for a person: {}", wait.code),
+                None => write!(f, "waiting on an account: {}", wait.code),
+            },
             Self::BudgetStopped(_) => f.write_str("the task's token budget is spent"),
             Self::Failed { error, .. } => f.write_str(error),
             Self::Skipped(skipped) => write!(f, "skipped at the step cap: {}", skipped.reason),

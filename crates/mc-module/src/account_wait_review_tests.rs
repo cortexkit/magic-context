@@ -102,6 +102,7 @@ fn refusal() -> AccountWait {
         at_ms: now_ms(),
         send: SendKind::TurnOne,
         refusal: None,
+        person_ending: None,
     }
 }
 

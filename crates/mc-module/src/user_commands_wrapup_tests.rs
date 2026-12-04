@@ -619,6 +619,7 @@ async fn wrapup_waits_for_account_and_failures_pause_without_losing_target() {
                 code: "account_limit_exhausted".into(),
                 send: SendKind::TurnOne,
                 refusal: None,
+                person_ending: None,
             })),
             now,
         )
@@ -657,6 +658,7 @@ fn wait_until(until_ms: i64) -> crate::summary::account_wait::AccountWait {
         code: "account_limit_exhausted".into(),
         send: crate::summary::account_wait::SendKind::TurnOne,
         refusal: None,
+        person_ending: None,
     }
 }
 

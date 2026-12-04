@@ -196,7 +196,7 @@ async fn write<C: RunnerClient + Router>(
                 continuation: false,
                 creates_child: true,
                 keep_child: job.keep_subagents,
-                send: SendKind::TurnOne,
+                send: SendKind::Stretch,
                 cache_ttl: Ttl::Short,
                 plan: None,
                 attribution: Some(Attribution {
@@ -394,7 +394,7 @@ async fn shorten<C: RunnerClient>(
         continuation: true,
         creates_child: false,
         attribution: None,
-        send: SendKind::TurnTwo,
+        send: SendKind::StretchShorten,
         ..*first
     };
     let mut spent = None;

@@ -23,6 +23,7 @@ fn sample<T: serde::de::DeserializeOwned>(set: &str, name: &str) -> T {
 struct Runner {
     base: account_wait_send_tests::Client,
     results: Mutex<VecDeque<RunResult>>,
+    result_after_status: Mutex<Option<RunResult>>,
     status: Option<RunStatus>,
     result_refusal: Option<ClientError>,
     status_refusal: Option<ClientError>,
@@ -51,6 +52,7 @@ impl Runner {
                 account_wait_send_tests::Answer::RunEndsFinal,
             ),
             results: Mutex::new(VecDeque::from([result])),
+            result_after_status: Mutex::default(),
             status: None,
             result_refusal: None,
             status_refusal: None,
@@ -135,6 +137,14 @@ impl RunnerClient for Runner {
         }
         if let Some(refusal) = &self.result_refusal {
             return Err(refusal.clone());
+        }
+        let cleanup_result = if self.status_ids.lock().unwrap().is_empty() {
+            None
+        } else {
+            self.result_after_status.lock().unwrap().take()
+        };
+        if let Some(result) = cleanup_result {
+            return Ok(result);
         }
         let mut results = self.results.lock().unwrap();
         if results.len() > 1 {
@@ -392,34 +402,29 @@ async fn run_awaits_person_status_accepts_the_normalized_provider_code() {
 
 #[tokio::test(start_paused = true)]
 async fn run_awaits_person_result_never_counts_a_summary_failure() {
-    for cancels in [true, false] {
-        let mut result: RunResult = sample(AWAITS, "terminal-sign-in.after.run.result.json");
-        // A person's sign-in has no time, even if a runner supplies old hints.
-        result.awaits.as_mut().unwrap().next_ms = Some(u64::MAX);
-        result.error.as_mut().unwrap().retry_after_secs = Some(1.0);
-        let client = Runner {
-            cancels,
-            ..Runner::ended(result)
-        };
-        let started = tokio::time::Instant::now();
-        let refusal = wait(
-            run(&client, None, &account_wait_send_tests::job())
-                .await
-                .unwrap_err(),
-        );
-        assert_eq!(
-            tokio::time::Instant::now(),
-            started,
-            "ended runs wait at once"
-        );
-        assert_eq!(
-            refusal.until_ms,
-            refusal.at_ms + super::super::account_wait::DEFAULT_WAIT_MS
-        );
-        assert_eq!(*client.sends.lock().unwrap(), 1);
-        assert_eq!(*client.reports.lock().unwrap(), vec![Outcome::Cancelled]);
-        assert_eq!(*client.cancelled.lock().unwrap(), usize::from(cancels));
-    }
+    let mut result: RunResult = sample(AWAITS, "terminal-sign-in.after.run.result.json");
+    // A person who needs to sign in does not have a runner-supplied retry time.
+    result.awaits.as_mut().unwrap().next_ms = Some(u64::MAX);
+    result.error.as_mut().unwrap().retry_after_secs = Some(1.0);
+    let client = Runner::ended(result);
+    let started = tokio::time::Instant::now();
+    let refusal = wait(
+        run(&client, None, &account_wait_send_tests::job())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        tokio::time::Instant::now(),
+        started,
+        "fallbacks do not resend to a provider waiting for sign-in"
+    );
+    assert_eq!(
+        refusal.until_ms,
+        refusal.at_ms + super::super::account_wait::DEFAULT_WAIT_MS
+    );
+    assert_eq!(*client.sends.lock().unwrap(), 3);
+    assert_eq!(*client.reports.lock().unwrap(), vec![Outcome::Cancelled; 3]);
+    assert!(client.cancel_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

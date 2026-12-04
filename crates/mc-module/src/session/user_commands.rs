@@ -415,9 +415,7 @@ impl Session {
     }
 
     fn command_status(&self, settings: &Settings) -> Preview {
-        let wall_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |time| time.as_millis() as i64);
+        let wall_now = crate::summary::account_wait::now_ms();
         let (costs, head) = self.command_costs(self.latest.as_ref());
         let now = self
             .pressure()
@@ -504,7 +502,13 @@ impl Session {
         let (state, effect) = if self.summarizing {
             ("building", "Summaries are running")
         } else if let Some(wait) = wait {
-            let effect = if matches!(
+            let effect = if let Some(message) = &wait.refusal.person_ending {
+                if message.is_empty() {
+                    "Summaries wait for a person"
+                } else {
+                    message
+                }
+            } else if matches!(
                 wait.refusal.code.as_str(),
                 "account_limit_exhausted" | "account_selection_refused"
             ) {

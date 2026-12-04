@@ -95,6 +95,7 @@ struct Invocation {
     started_at: i64,
     ended_at: i64,
     error: Option<&'static str>,
+    person_ending: bool,
     usage: Option<RunUsage>,
 }
 
@@ -238,6 +239,7 @@ impl Record {
                     } else {
                         error.map(|error| observed.error_class.unwrap_or(error))
                     },
+                    person_ending: observed.person_ending,
                     usage: observed.usage,
                 });
             } else if observed.never_delivered {
@@ -322,6 +324,9 @@ impl Record {
             (run.status, run.reason) = match error {
                 None => ("noop", None),
                 Some(SummaryError::SessionStopped(_)) => ("stopped", None),
+                Some(SummaryError::AccountWait(wait)) if wait.person_ending.is_some() => {
+                    ("noop", error.map(summary_error_class))
+                }
                 Some(SummaryError::AccountWait(_) | SummaryError::NeverRan(_))
                     if run.requests.is_empty() =>
                 {
@@ -339,7 +344,9 @@ impl Record {
                                 | SummaryError::PaidThenWait { .. }
                         ) {
                             run.requests
-                                .last()
+                                .iter()
+                                .rev()
+                                .find(|request| !request.person_ending)
                                 .and_then(|request| request.error)
                                 .unwrap_or_else(|| summary_error_class(error))
                         } else {
