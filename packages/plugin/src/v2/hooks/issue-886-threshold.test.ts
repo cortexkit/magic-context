@@ -9,6 +9,7 @@ import {
     resetEmergencyRecoveryRegistryForTest,
 } from "../../features/magic-context/storage-meta-persisted";
 import * as storageTags from "../../features/magic-context/storage-tags";
+import { getActiveCompartmentRun } from "../../hooks/magic-context/compartment-runner";
 import * as incremental from "../../hooks/magic-context/compartment-runner-incremental";
 import * as finalWire from "../../hooks/magic-context/final-wire-token-estimate";
 import * as boundary from "../../hooks/magic-context/protected-tail-boundary";
@@ -396,7 +397,9 @@ test("force band in the reporter's shape: what the summary tail and the drop pro
         for (let step = 0; step < 4 && runs.length === 0; step++) {
             if (step > 0) f.respondWithTool(shellStep(STEPS + step), 262_504, prose.repeat(10));
             passLogs.push(...(await f.pass()).logs);
-            for (let attempt = 0; attempt < 400 && runs.length === 0; attempt++) await Bun.sleep(5);
+            // Admission runs inside the context pass. If it admitted a summary run,
+            // join that run before deciding whether to exercise another pass.
+            await getActiveCompartmentRun(f.session)?.promise;
         }
         const first = { logs: passLogs };
         const window = getProtectionWindowForSession(f.db, f.session, 16_000);
