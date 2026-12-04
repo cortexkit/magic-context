@@ -629,13 +629,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             };
             gate.check_any_runner(harness, id).map_err(|gated| {
                 let mut refusal = gated.refusal();
-                refusal
+                // The gate's detail is an object today. If that ever changes,
+                // the refusal goes out as the gate made it: an app read must
+                // never take the module down over a missing extra field.
+                if let Some(detail) = refusal
                     .detail
                     .get_or_insert_with(|| Value::Object(Default::default()))
                     .as_object_mut()
-                    .expect("move gate detail is an object")
-                    .entry("session")
-                    .or_insert_with(|| session.clone());
+                {
+                    detail
+                        .entry("session")
+                        .or_insert_with(|| session.clone());
+                }
                 refusal
             })?;
         }
