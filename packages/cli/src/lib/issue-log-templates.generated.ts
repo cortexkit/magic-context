@@ -1413,6 +1413,7 @@ const TEMPLATE_DATA = [
 "compartment trigger: cheap-gate skipped (falling through to full read): \x01",
 "historian publish stage: stage=publish-txn status=started elapsed=0.0ms \x01",
 "historian publish stage: stage=validate status=failed elapsed=\x01ms reason=\x01",
+"lifted reasoning spans removed from stored items: items=\x01 spans=\x01 skipped=\x01",
 "native replay state unavailable; retaining native history (continuing): \x01",
 "WARN: [auto-update-checker] Failed to fetch latest version for channel: \x01",
 "[ctx_search] rerank fallback (remote_error); retaining original ranking",
