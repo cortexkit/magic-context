@@ -1,6 +1,28 @@
-import type { ModelCatalogs } from "./types";
+import type { ModelCatalogs, OpencodeEnrichment } from "./types";
 
 export const MODEL_CATALOGS_CACHE_KEY = "magic-context.model-catalogs";
+
+export function createCatalogGeneration() {
+  let latest = 0;
+  return () => {
+    const generation = ++latest;
+    return (commit: () => void) => {
+      if (generation === latest) commit();
+    };
+  };
+}
+
+export function applyOpencodeEnrichment(
+  catalogs: ModelCatalogs,
+  enrichment: OpencodeEnrichment,
+  storage: Pick<Storage, "setItem">,
+): ModelCatalogs {
+  return retainLoadedCatalogs(
+    catalogs,
+    { ...catalogs, opencode: enrichment.models, opencodeVariants: enrichment.variants },
+    storage,
+  );
+}
 
 export function loadCachedModelCatalogs(storage: Pick<Storage, "getItem">): ModelCatalogs {
   try {
