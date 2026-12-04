@@ -13,6 +13,7 @@ import {
     inspectOpenFiles,
     spawnOpencode2,
     waitForPluginActive,
+    waitForOpenCode2HistorianIdle,
 } from "../../src/opencode2-runner/spawn";
 
 const WINDOW = 60_000;
@@ -195,6 +196,7 @@ async function buildSession(
         (rows) => rows.length > before,
         "second wrapup",
     );
+    await waitForOpenCode2HistorianIdle(host, session.id);
     // Flush lets the next turn move the baseline to the newest compartment end.
     await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
     await turn(client, session.id, "Turn 24: settle the baseline");
@@ -210,13 +212,7 @@ async function buildSession(
     await turn(client, session.id, "Turn 25: after the host compaction");
     // Wait for any historian already running, then flush again to put the
     // baseline on the newest compartment end.
-    let count = -1;
-    for (;;) {
-        const next = compartments(host, session.id).length;
-        if (next === count) break;
-        count = next;
-        await Bun.sleep(1_500);
-    }
+    await waitForOpenCode2HistorianIdle(host, session.id);
     await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
     await turn(client, session.id, "Turn 26: settle the baseline after the compaction");
     const latest = compartments(host, session.id).at(-1);
