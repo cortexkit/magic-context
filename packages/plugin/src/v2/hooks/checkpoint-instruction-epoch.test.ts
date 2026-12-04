@@ -379,9 +379,14 @@ test("a restart before the new head's last-good request was saved drops the kept
         const compartmentsBefore = compartments();
         expect(compartmentsBefore).toHaveLength(1);
 
-        // An older saved head cannot yet prove the current head was served.
-        // Stripping the signed block is safe today; expect to keep it once the cold
-        // pass can distinguish a served head from a head a refused pass wrote.
+        // The saved request on disk still describes the old history head, so
+        // after a restart nothing proves the provider ever saw the new one.
+        // The model's thinking block carries a provider signature over the
+        // bytes before it; resending it behind a head the provider may not
+        // have seen risks a rejected request, so the cold pass removes it
+        // (the request is still sent, only without that block). This test
+        // pins that behaviour. It should change to "kept" once a cold pass
+        // can tell a head that was served from one a refused pass wrote.
         await f.restart();
         const replay = await pass();
         const messagesWithoutThinking = held.draft.messages.map((message) => ({
