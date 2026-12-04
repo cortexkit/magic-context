@@ -255,6 +255,9 @@ pub(super) struct LeaseOwner {
     lease: Option<Arc<LocalLease>>,
     issue: Option<Issue>,
     next_issue: Option<Instant>,
+    /// The ordinary pre-I/O reservation, kept separately when a terminal
+    /// answer installs its own later deadline in `next_issue`.
+    issue_retry_at: Option<Instant>,
     issue_pause: Duration,
     outage: Option<Outage>,
     next_fallback: Option<Instant>,
@@ -404,6 +407,7 @@ impl LeaseOwner {
                     // works, keep the accumulated pause if issue is needed again.
                     self.issue_pause = Duration::ZERO;
                     self.next_issue = None;
+                    self.issue_retry_at = None;
                     return Ok(Some(connected));
                 }
                 Err(error) => {
@@ -590,7 +594,10 @@ impl LeaseOwner {
             .is_some_and(|retry| retry.call == CredentialCall::Issue)
         {
             self.terminal = None;
-            self.next_issue = None;
+            // A terminal fallback request can disappear independently of the
+            // ordinary reservation made before that request was sent. Restore
+            // the exact original deadline rather than shortening or rebuilding it.
+            self.next_issue = self.issue_retry_at;
         }
     }
 
@@ -654,7 +661,8 @@ impl LeaseOwner {
         let now = Instant::now();
         let pause = self.issue_pause.max(FIRST_ISSUE_PAUSE);
         self.issue_pause = (pause * 2).min(MAX_ISSUE_PAUSE);
-        self.next_issue = Some(now + pause);
+        self.issue_retry_at = Some(now + pause);
+        self.next_issue = self.issue_retry_at;
         Ok(now)
     }
 

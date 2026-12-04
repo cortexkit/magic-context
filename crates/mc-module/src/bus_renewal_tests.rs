@@ -496,6 +496,109 @@ async fn terminal_issue_after_rule_five_then_usable_socket_does_not_panic() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn abandoned_terminal_fallback_keeps_the_issue_pace() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    {
+        let mut script = provider.script.lock().unwrap();
+        script
+            .renewals
+            .extend(std::iter::repeat_n(answer("ckbus_new_reason"), 2));
+        script.issues.push_back(answer("ckbus_grant_refused"));
+    }
+    let start = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(start));
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(
+        open_owner_at(&mut owner, &provider, ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("ckbus_grant_refused")
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable).await,
+        Ok(None)
+    ));
+
+    // A fresh answer selects another issue, but cannot erase the ordinary
+    // reservation made before the abandoned fallback request was sent.
+    lease.record_sign(Some(answer("ckbus_credential_superseded")));
+    let mut result = Ok(None);
+    for seconds in [0, 3, 1] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        result = open_owner_at(&mut owner, &provider, ready, || {
+            SocketStatus::Down(None)
+        })
+        .await;
+    }
+    assert!(result.is_ok());
+    let issues: Vec<u64> = provider
+        .script
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|(call, _)| *call == "issue")
+        .map(|(_, at)| (*at - start).as_secs())
+        .collect();
+    assert_eq!(issues, [0, 120, 125]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unabandoned_terminal_fallback_waits_for_the_terminal_deadline() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    {
+        let mut script = provider.script.lock().unwrap();
+        script
+            .renewals
+            .extend(std::iter::repeat_n(answer("ckbus_new_reason"), 2));
+        script.issues.push_back(answer("ckbus_grant_refused"));
+    }
+    let start = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(start));
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(
+        open_owner_at(&mut owner, &provider, ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("ckbus_grant_refused")
+    );
+
+    // The ordinary five-second reservation matures first. Without a usable
+    // socket abandoning the request, the terminal sixty-second deadline wins.
+    let mut result = Ok(None);
+    for seconds in [4, 1, 55] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        result = open_owner_at(&mut owner, &provider, ready, down).await;
+    }
+    assert!(result.is_ok());
+    let issues: Vec<u64> = provider
+        .script
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|(call, _)| *call == "issue")
+        .map(|(_, at)| (*at - start).as_secs())
+        .collect();
+    assert_eq!(issues, [0, 120, 180]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn fresh_renewal_answer_issues_at_once_with_a_usable_socket() {
     let provider = credentials();
     let mut owner = LeaseOwner::default();
