@@ -202,12 +202,12 @@ async fn missing_released_and_started_lists_are_gone() {
 }
 
 #[tokio::test]
-async fn wrong_reader_is_unreadable_with_the_runner_code() {
+async fn wrong_reader_is_forbidden_with_the_runner_code() {
     let replay = Replay::refusal(recording!("compaction-runner.wrong_reader.error.json"));
     let refusal = list::read(&replay, &request().session, &list_ref())
         .await
         .unwrap_err();
-    assert_eq!(refusal.code, "list_unreadable");
+    assert_eq!(refusal.code, "list_forbidden");
     assert_eq!(
         refusal.detail,
         Some(json!({"cause": "compaction_not_permitted"}))

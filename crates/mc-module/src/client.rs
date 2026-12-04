@@ -231,9 +231,9 @@ pub trait RunnerClient: Send + Sync + 'static {
     /// `harness_move.list_page`: one page of a move list the chat's runner
     /// sealed for a harness switch, on the same route as `session.entries`
     /// for that chat. `request` is `{list_id, offset, limit}`; the answer is
-    /// the reply's bytes, which the list reader checks itself
-    /// ([`crate::harness_switch::list`]). A client that can't reach a runner
-    /// serves no list.
+    /// the page itself, taken out of the reply's `{"result": …}` envelope,
+    /// which the list reader checks ([`crate::harness_switch::list`]). A
+    /// client that can't reach a runner serves no list.
     fn harness_move_list_page(
         &self,
         _session: &SessionRef,

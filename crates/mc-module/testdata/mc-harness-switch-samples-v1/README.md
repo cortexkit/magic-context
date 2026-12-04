@@ -49,27 +49,46 @@ SHA-256 before it parses anything.
 - `refusal-list-gone.json`, `refusal-list-mismatch.json`,
   `refusal-list-unreadable.json`: the list is no longer there, differs from
   the request (length, checksum, or other chats), or is not a move list.
-- `refusal-session-unknown.json`: the module has no memory of the chat.
+- `refusal-list-forbidden.json`: the runner does not let this module read
+  the list (`detail.cause` is the runner's own code, such as
+  `caller_forbidden` or `compaction_not_permitted`).
+- `refusal-list-name-kept.json`: the list keeps the chat's name; this
+  service moves a chat only to a new name.
+- `refusal-busy.json`: two operations are already running in this module;
+  retry after `retry_after_ms`. Nothing was read.
+- `refusal-session-unknown.json`: the module holds no saved state of the
+  chat (and no move of it is recorded).
 - `refusal-chat-held.json`: another check or move of the same chat runs on
-  this computer (another switch, or an agent-data move).
+  this computer (another switch, or an agent-data move). With
+  `detail.cause: "session_busy"` a job of the chat did not finish within
+  30 seconds; with `"started_outside_service"` the operator's `ck-mc
+  move-in` started a move of these chats, and only it finishes that move.
+- `refusal-another-list.json`: the store holds a started or finished move
+  of these chats for another list (any field differs, not only the
+  messages); refused whatever the `switch_id`, also after a restart.
 - `refusal-not-checked.json`: `move.run` without a successful `move.check`
   of the same list in this module process, and no move of these chats in
   the store. A module restart between check and run also answers this.
 - `refusal-request-conflict.json`: a different request under a
   `switch_id` and operation whose first request is still running or was
   answered (a refused request is not remembered, so any request may follow
-  it). This is answered by
-  the module process that saw the first request. After a module restart,
-  a differing request for the same chats is refused by the mover's own
-  checks instead (`renumber_conflict`, `session_already_moved`,
-  `target_exists`).
+  it). It is answered by the module process that saw the first request,
+  while that process remembers it (at most eight answers, each for at most
+  ten minutes). After that, or after a restart, a request for a move the
+  store holds is checked against that move's whole list instead
+  (`refusal-another-list.json`).
 - `refusal-mover-target-exists.json`: an example of the mover's own refusal
   before its first write; the code is the mover's (`target_exists`,
   `session_already_moved`, `translated_move_requires_new_session`,
   `session_id_kept`, `invalid_messages`, …) and both stores are untouched.
 - `refusal-move-incomplete.json`: the move started and did not finish
   (`detail.rerun: true`). The identical `move.run` finishes it. The message
-  here names the test's simulated stop.
+  here names the test's simulated stop. The same code also answers a move
+  whose task stopped, or whose records could not be read afterwards: the
+  chats stay closed until the identical call reads them.
+- A SQLite lock met before the mover's first write ("database is locked")
+  is `move_failed`: nothing was written, and a person should look; it is not
+  retried by repeating.
 - `refusal-invalid-params.json`, `refusal-unknown-method.json`: the request
   itself is wrong.
 

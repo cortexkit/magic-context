@@ -184,6 +184,13 @@ pub struct MoveReplyReceipt {
     pub reply: String,
 }
 
+/// Whether a session worker may save state for a chat now
+/// ([`Store::set_save_fence`]).
+pub(crate) type SaveFence = Box<dyn Fn(&SessionRef) -> bool + Send + Sync>;
+
+/// The start of the error a fenced save returns.
+pub(crate) const SAVE_FENCED: &str = "save_fenced";
+
 pub struct Store {
     /// Saving before a view is handed to the runner and after the notice job
     /// often writes identical state. Keep one successful value, not an unbounded
@@ -205,6 +212,9 @@ pub struct Store {
     decision_updates: std::sync::atomic::AtomicU64,
     /// When expired view decisions were last deleted.
     decisions_pruned: Mutex<std::time::Instant>,
+    /// Set on the store that serves chats: refuses a session worker's save for
+    /// a chat a move on this computer holds ([`Store::set_save_fence`]).
+    save_fence: std::sync::OnceLock<SaveFence>,
     connection: Mutex<Connection>,
     // Keep the offline-command interlock until after SQLite closes. The lock
     // lives on a sidecar so it never interferes with SQLite's database locks.
@@ -704,9 +714,29 @@ impl Store {
             #[cfg(test)]
             decision_updates: std::sync::atomic::AtomicU64::new(0),
             decisions_pruned: Mutex::new(std::time::Instant::now()),
+            save_fence: std::sync::OnceLock::new(),
             connection: Mutex::new(connection),
             _lease: lease,
             path: path.to_owned(),
+        }
+    }
+
+    /// Make every session save through this store ask `allowed` first. The
+    /// module sets it once on the store that serves chats, from its move
+    /// gate, so a worker that was already running when a move took its chat
+    /// cannot write over the state the mover saves. A mover opens its own
+    /// store, which has no fence.
+    pub(crate) fn set_save_fence(&self, allowed: SaveFence) {
+        let _ = self.save_fence.set(allowed);
+    }
+
+    fn fence(&self, key: &SessionRef) -> Result<(), String> {
+        match self.save_fence.get() {
+            Some(allowed) if !allowed(key) => Err(format!(
+                "{SAVE_FENCED}: chat {}/{} is held by a move on this computer; its state is not saved",
+                key.harness, key.session
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -873,6 +903,7 @@ impl Store {
     }
 
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.fence(key)?;
         self.save_state(key, state, None).map(|_| ())
     }
 
@@ -1051,6 +1082,7 @@ impl Store {
         key: &SessionRef,
         checkpoint: &crate::app_read::persistence::Checkpoint,
     ) -> Result<(), String> {
+        self.fence(key)?;
         let mut connection = self.lock();
         #[cfg(test)]
         let started = std::time::Instant::now();
@@ -1126,6 +1158,7 @@ impl Store {
         rows: &[crate::app_read::IndexRow],
         reverted_from: Option<u64>,
     ) -> Result<(), String> {
+        self.fence(key)?;
         let mut connection = self.lock();
         #[cfg(test)]
         let started = std::time::Instant::now();
@@ -1175,6 +1208,7 @@ impl Store {
         key: &SessionRef,
         writes: &[(DecisionWrite, &serde_json::Value)],
     ) -> Result<(), String> {
+        self.fence(key)?;
         let mut pruned = self
             .decisions_pruned
             .lock()
@@ -1258,6 +1292,7 @@ impl Store {
         content_hash: &str,
         png: &[u8],
     ) -> Result<(), String> {
+        self.fence(key)?;
         self.lock()
             .execute(
                 "INSERT INTO head_murals (runner, harness, session, content_hash, png) VALUES (?1, ?2, ?3, ?4, ?5)

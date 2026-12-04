@@ -364,6 +364,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 tracing::warn!(%error, "ck-mc: could not read local move fences at startup");
             }
         }
+        // A worker that was running when a move took its chat must not save
+        // over what the mover wrote: every session save asks the gate.
+        if let Some(store) = &store {
+            let gate = Arc::clone(journal.gate());
+            store.set_save_fence(Box::new(move |key| gate.save_allowed(key)));
+        }
         let client = Arc::new(client);
         // Every embedding provider these settings resolve to calls Synapse
         // through this client, and the lane each one uses is chosen once for
@@ -581,6 +587,23 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         Arc::clone(&self.inner.config)
     }
 
+    /// The store that serves chats, for a test that writes as a worker does.
+    #[cfg(test)]
+    pub(crate) fn serving_store(&self) -> Option<Arc<Store>> {
+        self.inner.store.clone()
+    }
+
+    /// Whether any worker (running or quiet) is kept for this chat name.
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self, harness: &str, session: &str) -> bool {
+        self.inner
+            .workers
+            .lock()
+            .expect("worker map")
+            .keys()
+            .any(|key| key.harness == harness && key.session == session)
+    }
+
     /// The runner client, for calls a service makes on a chat's routes.
     pub(crate) fn runner_client(&self) -> &C {
         &self.inner.client
@@ -596,6 +619,72 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         for source in self.inner.journal.gate().learn_setup_moves(moves) {
             self.drop_session_locked(&mut set_up, &source, SessionDrop::LocalMove);
         }
+    }
+
+    /// Before a harness switch's mover starts on chats it already holds:
+    /// wait until no worker of either name (harness and session id, any
+    /// runner) has a job in execution, then discard those workers, their
+    /// in-memory sessions and Setup data, without a save. The wait is a
+    /// park, as an agent-data freeze uses: a worker answers it only once it
+    /// takes it off its queue, so the job before it has finished, its save
+    /// included. Once every worker is there, `parked` runs (the caller turns
+    /// its hold into one that stops serving the chats), and only then are the
+    /// workers discarded and let go, so a job queued behind the park meets
+    /// that hold. False when a worker did not get there within `budget`;
+    /// then `parked` does not run, nothing is discarded and the parked
+    /// workers go on.
+    pub(crate) async fn quiesce_chats(
+        &self,
+        names: &[(String, String)],
+        budget: Duration,
+        parked: impl FnOnce(),
+    ) -> bool {
+        let named = |key: &SessionRef| {
+            names
+                .iter()
+                .any(|(harness, session)| &key.harness == harness && &key.session == session)
+        };
+        let (keys, running): (Vec<SessionRef>, Vec<mpsc::UnboundedSender<Job>>) = {
+            let workers = self.inner.workers.lock().expect("worker map");
+            let keys = workers.keys().filter(|key| named(key)).cloned().collect();
+            let running = workers
+                .iter()
+                .filter_map(|(key, slot)| match slot {
+                    Slot::Running(jobs) if named(key) => Some(jobs.clone()),
+                    _ => None,
+                })
+                .collect();
+            (keys, running)
+        };
+        let mut releases = Vec::new();
+        let mut reached = Vec::new();
+        for jobs in running {
+            let (at, here) = oneshot::channel();
+            let (release, until) = oneshot::channel();
+            if jobs.send(Job::Park { at, until }).is_ok() {
+                reached.push(here);
+                releases.push(release);
+            }
+        }
+        // A worker that ended meanwhile drops its answer: it runs nothing.
+        let reached_all = tokio::time::timeout(budget, async {
+            for here in reached {
+                let _ = here.await;
+            }
+        })
+        .await
+        .is_ok();
+        if reached_all {
+            parked();
+            let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+            for key in &keys {
+                self.drop_session_locked(&mut set_up, key, SessionDrop::LocalMove);
+            }
+        }
+        // Released after the discard is queued, so a parked worker's next job
+        // is the discard.
+        drop(releases);
+        reached_all
     }
 
     /// An app read, refused for a session a move holds before the
@@ -2752,6 +2841,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 }
                 // A tools-only session has nothing to keep across a restart.
+                #[cfg(test)]
+                {
+                    let hook = {
+                        let mut hook = BEFORE_WORKER_SAVE.lock().unwrap();
+                        if hook.as_ref().is_some_and(|(key, ..)| key == &held_key) {
+                            hook.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((_, reached, release)) = hook {
+                        let _ = reached.send(());
+                        let _ = release.await;
+                    }
+                }
                 if let (Some(store), Some(session)) = (
                     &inner.store,
                     session.as_ref().filter(|session| session.compacting()),
@@ -2773,10 +2877,38 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                 }
+                // A move took this chat while the job ran: the mover owns its
+                // rows now, so the worker ends without saving anything more.
+                if !inner.journal.gate().save_allowed(&held_key) {
+                    tracing::info!(
+                        runner = %held_key.runner,
+                        harness = %held_key.harness,
+                        session = %held_key.session,
+                        "ck-mc: session: a move on this computer holds the chat; its worker stops without saving"
+                    );
+                    // Leave no dead worker behind for the chat's next job.
+                    let mut workers = inner.workers.lock().expect("worker map");
+                    let mine = own.upgrade();
+                    if let (Some(Slot::Running(sender)), Some(mine)) = (workers.get(&held_key), mine) {
+                        if sender.same_channel(&mine) {
+                            workers.remove(&held_key);
+                        }
+                    }
+                    break;
+                }
             }
         });
     }
 }
+
+/// A test's gate in one chat's worker, right before its end-of-job save:
+/// the worker says it got there and waits to be let go.
+#[cfg(test)]
+type WorkerSaveGate = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(test)]
+pub(crate) static BEFORE_WORKER_SAVE: std::sync::Mutex<Option<WorkerSaveGate>> =
+    std::sync::Mutex::new(None);
 
 /// Retry a failed end-of-job write before releasing the live session.
 fn retry_checkpoint(

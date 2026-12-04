@@ -42,6 +42,21 @@ use subc_protocol::Principal;
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::OnceCell;
 
+/// A `harness_move.list_page` reply as it travels: exactly `{"result":
+/// <page>}`, the envelope the runners put every successful
+/// session-management reply in. Answers the page's own bytes, which the list
+/// reader checks field by field; a reply in any other shape is refused here.
+pub(crate) fn decode_list_page(reply: &[u8]) -> Result<Vec<u8>, ClientError> {
+    let page: Value = cortexkit_role_llm_runner::wire::read_reply(reply).map_err(|error| ClientError {
+        code: Some("invalid_reply".to_owned()),
+        ..ClientError::new(format!(
+            "{}: the reply is not in the result envelope: {error:?}",
+            crate::harness_switch::list::LIST_PAGE
+        ))
+    })?;
+    Ok(serde_json::to_vec(&page).expect("a JSON value serializes"))
+}
+
 pub(crate) fn decode_session_entries(session: &str, reply: &[u8]) -> Result<ReadPage, ClientError> {
     serde_json::from_slice(reply).map_err(|error| {
         if let Some(detail) = serde_json::from_slice(reply)
@@ -1073,20 +1088,24 @@ impl RunnerClient for SubcRunnerClient {
     /// On the chat's own `compaction-runner` route, exactly as
     /// `session.entries`: the runner admits the call for the Magic Context
     /// module its plan names for that chat. Each page has the runner call
-    /// timeout (30 s).
+    /// timeout (30 s). The reply comes in the standard `{"result": …}`
+    /// envelope of the runners' session-management replies; the page inside
+    /// it is what the list reader gets.
     async fn harness_move_list_page(
         &self,
         session: &SessionRef,
         request: Value,
     ) -> Result<Vec<u8>, ClientError> {
-        self.call_raw(
-            session,
-            COMPACTION_RUNNER_ROLE,
-            crate::harness_switch::list::LIST_PAGE,
-            &request,
-            None,
-        )
-        .await
+        let reply = self
+            .call_raw(
+                session,
+                COMPACTION_RUNNER_ROLE,
+                crate::harness_switch::list::LIST_PAGE,
+                &request,
+                None,
+            )
+            .await?;
+        decode_list_page(&reply)
     }
 
     async fn apply_view(

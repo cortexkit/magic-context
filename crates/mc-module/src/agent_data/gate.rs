@@ -203,6 +203,10 @@ struct SwitchHold {
     kind: SwitchKind,
     /// Where the chat is moving to, named in the refusal.
     to: SessionRef,
+    /// Kept after its operation ended, because the mover's records could
+    /// not be read: the chat stays closed until a later operation on it reads
+    /// them (and takes this hold over) or the module restarts.
+    sticky: bool,
 }
 
 #[derive(Debug, Default)]
@@ -610,7 +614,9 @@ impl Gate {
     }
 
     /// Hold every name in `names` for one switch operation, or none of them
-    /// when a switch already holds any. Called by
+    /// when a switch already holds any. A hold that its own operation left
+    /// behind as sticky is taken over: the new operation reads the store
+    /// again before it lets go. Called by
     /// [`super::Journal::hold_for_switch`] under the journal lock, after it
     /// checked that no agent-data move holds them.
     pub(super) fn hold_switch(
@@ -621,10 +627,12 @@ impl Gate {
         token: u64,
     ) -> bool {
         let mut index = self.index.write().expect("agent-data gate");
-        if names
-            .iter()
-            .any(|(harness, session)| index.switch.contains_key(&fence_key(harness, session)))
-        {
+        if names.iter().any(|(harness, session)| {
+            index
+                .switch
+                .get(&fence_key(harness, session))
+                .is_some_and(|hold| !hold.sticky)
+        }) {
             return false;
         }
         for (harness, session) in names {
@@ -634,6 +642,7 @@ impl Gate {
                     token,
                     kind,
                     to: to.clone(),
+                    sticky: false,
                 },
             );
         }
@@ -641,10 +650,55 @@ impl Gate {
         true
     }
 
-    /// Drop every hold of the switch operation `token`.
+    /// Turn the holds of the switch operation `token` into run holds, which
+    /// also stop every surface from serving the names. Called under the
+    /// journal lock.
+    pub(super) fn upgrade_switch(&self, token: u64) {
+        let mut index = self.index.write().expect("agent-data gate");
+        for hold in index.switch.values_mut().filter(|hold| hold.token == token) {
+            hold.kind = SwitchKind::Run;
+        }
+    }
+
+    /// Keep the holds of the switch operation `token` after it ends, closed
+    /// as run holds ([`SwitchHold::sticky`]).
+    pub(super) fn stick_switch(&self, token: u64) {
+        let mut index = self.index.write().expect("agent-data gate");
+        for hold in index.switch.values_mut().filter(|hold| hold.token == token) {
+            hold.kind = SwitchKind::Run;
+            hold.sticky = true;
+        }
+    }
+
+    /// Whether a session worker may save state for `key` now. Not while a
+    /// harness switch's move holds its name, nor once a move on this
+    /// computer recorded the name as moving or moved away: the mover owns
+    /// those rows. Agent-data moves between computers are not part of this:
+    /// their own steps write the state of the sessions they hold.
+    pub(crate) fn save_allowed(&self, key: &SessionRef) -> bool {
+        if !self.any.load(Ordering::Acquire) {
+            return true;
+        }
+        let index = self.index.read().expect("agent-data gate");
+        let name = fence_key(&key.harness, &key.session);
+        let switch = index
+            .switch
+            .get(&name)
+            .is_some_and(|hold| hold.kind == SwitchKind::Run);
+        let local = matches!(
+            index.local.get(&name),
+            Some(LocalMove::Moving { .. } | LocalMove::Away { .. })
+        );
+        !switch && !local
+    }
+
+    /// Drop every hold of the switch operation `token`, except holds left
+    /// sticky.
     pub(super) fn release_switch(&self, token: u64) {
         let mut index = self.index.write().expect("agent-data gate");
-        index.switch.retain(|_, hold| hold.token != token);
+        index
+            .switch
+            .retain(|_, hold| hold.token != token || hold.sticky);
         self.any.store(index.any(), Ordering::Release);
     }
 
@@ -666,6 +720,17 @@ pub(crate) struct SwitchHoldGuard {
 impl SwitchHoldGuard {
     pub(super) fn new(gate: std::sync::Arc<Gate>, token: u64) -> Self {
         Self { gate, token }
+    }
+
+    pub(super) fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// Leave the holds closed after this guard goes: the operation could
+    /// not read the mover's records, so nothing may be served beside a move
+    /// it may have started.
+    pub(crate) fn stick(self) {
+        self.gate.stick_switch(self.token);
     }
 }
 

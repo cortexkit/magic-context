@@ -55,6 +55,12 @@ pub(crate) fn crash_after_phase(phase: &'static str) {
     CRASH_PHASE.with_borrow_mut(|wanted| *wanted = Some(phase));
 }
 
+/// On this thread, run `run` right after the mover's write named `phase`
+/// commits (it may panic, as a crashed task would).
+pub(crate) fn interleave_after(phase: &'static str, run: Box<dyn FnOnce()>) {
+    INTERLEAVE.with_borrow_mut(|hook| *hook = Some((phase, run)));
+}
+
 pub(crate) fn checkpoint_sample(
     _phase: &str,
     duration: Duration,

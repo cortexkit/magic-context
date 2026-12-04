@@ -56,9 +56,9 @@ fn list_ref() -> ListRef {
     serde_json::from_value(list).unwrap()
 }
 
-// The typed runner client uses this decoder. The list client does not: it
-// forwards raw bytes. Use the decoder only in the inner-payload control so
-// the recorded envelopes themselves are still exercised without adaptation.
+// The replies as the runner sent them, at the wire. The fake runner client
+// below passes each through the real client's envelope decoder, so these
+// recordings reach the reader exactly as they would from Thalamus.
 fn inner(body: &[u8]) -> Vec<u8> {
     let page: Value = read_reply(body).unwrap();
     serde_json::to_vec(&page).unwrap()
@@ -79,7 +79,7 @@ impl Replay {
     }
 
     fn payloads(reads: usize) -> Arc<Self> {
-        Self::new((0..reads).flat_map(|_| [Ok(inner(FIRST)), Ok(inner(LAST))]))
+        Self::new((0..reads).flat_map(|_| [Ok(FIRST.to_vec()), Ok(LAST.to_vec())]))
     }
 }
 
@@ -92,11 +92,14 @@ impl RunnerClient for Arc<Replay> {
         assert_eq!(chat, &source().session_ref());
         let frame = serde_json::from_slice(&wire::encode(list::LIST_PAGE, &request)).unwrap();
         self.calls.lock().unwrap().push(frame);
+        // What the real client does with a reply: take the page out of its
+        // `{"result": …}` envelope.
         self.replies
             .lock()
             .unwrap()
             .pop_front()
             .expect("extra page request")
+            .and_then(|reply| crate::transport::decode_list_page(&reply))
     }
 
     async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
@@ -139,31 +142,25 @@ async fn read_list(replay: &Arc<Replay>) -> Result<Vec<u8>, Refusal> {
     list::read(replay, &source().session_ref(), &list_ref()).await
 }
 
-fn assert_envelope_refusal(refusal: Refusal, offset: u64) {
-    assert_eq!(refusal.code, "list_unreadable");
-    assert!(
-        refusal.message.starts_with(&format!(
-            "The page at byte {offset} is not a list page: missing field `list_id`"
-        )),
-        "{refusal:?}"
-    );
-    assert_eq!(refusal.detail, None);
-}
-
+/// Both recorded page replies, unchanged, in their `{"result": …}` envelope,
+/// join to the list; a bare page at the wire is refused before the reader
+/// looks at it.
 #[tokio::test]
-async fn reader_refuses_both_recorded_dispatcher_envelopes() {
+async fn reader_takes_both_recorded_dispatcher_envelopes() {
     let replay = Replay::new([Ok(FIRST.to_vec()), Ok(LAST.to_vec())]);
-    assert_envelope_refusal(read_list(&replay).await.unwrap_err(), 0);
+    let bytes = read_list(&replay).await.unwrap();
+    assert_eq!(bytes.len() as u64, list_ref().bytes);
+    assert!(replay.replies.lock().unwrap().is_empty());
+
+    let replay = Replay::new([Ok(inner(FIRST)), Ok(LAST.to_vec())]);
+    let refusal = read_list(&replay).await.unwrap_err();
+    assert_eq!(refusal.code, "list_unreadable", "{refusal:?}");
+    assert_eq!(refusal.detail, Some(json!({"cause": "invalid_reply"})));
     assert_eq!(
         replay.replies.lock().unwrap().len(),
         1,
-        "the first refusal stopped the read"
+        "the refusal stopped the read"
     );
-
-    // Let the reader reach offset 73, then test the last capture unchanged.
-    let replay = Replay::new([Ok(inner(FIRST)), Ok(LAST.to_vec())]);
-    assert_envelope_refusal(read_list(&replay).await.unwrap_err(), 73);
-    assert!(replay.replies.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -203,7 +200,7 @@ async fn inner_pages_match_the_translate_list_and_recorded_requests() {
 }
 
 #[tokio::test]
-async fn recorded_refusals_map_to_gone_or_unreadable() {
+async fn recorded_refusals_map_to_gone_forbidden_or_unreadable() {
     let cases: [(&str, &[u8], &str, Option<&str>); 6] = [
         (
             "gone",
@@ -226,7 +223,7 @@ async fn recorded_refusals_map_to_gone_or_unreadable() {
         (
             "forbidden",
             recording!("list-forbidden.reply.json"),
-            "list_unreadable",
+            "list_forbidden",
             Some("caller_forbidden"),
         ),
         (
@@ -385,22 +382,13 @@ fn assert_shape(recorded: &Value, actual: &Value) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dispatcher_envelope_blocks_service_but_inner_payload_reaches_the_real_mover() {
+async fn recorded_envelopes_reach_the_real_mover_through_the_service() {
     let _serial = SERIAL.lock().await;
     let bytes = read_list(&Replay::payloads(1)).await.unwrap();
     let request = list::parse(&bytes, &source(), &destination()).unwrap();
     let dir = fixture(&request);
     let path = dir.path();
-
-    let raw = service(path, Replay::new([Ok(FIRST.to_vec()), Ok(LAST.to_vec())]));
     let before = snapshot(path);
-    assert_envelope_refusal(settle(&raw, MOVE_CHECK).await.unwrap_err(), 0);
-    assert_eq!(
-        settle(&raw, MOVE_RUN).await.unwrap_err().code,
-        "not_checked"
-    );
-    assert_eq!(snapshot(path), before);
-    drop(raw);
 
     let report = inspect_runner_list(
         &ContextDb::open_for_move(&path.join("context.db")).unwrap(),

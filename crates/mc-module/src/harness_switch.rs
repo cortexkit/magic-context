@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_compaction::wire::{self, Refusal};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -227,12 +228,21 @@ impl Op {
 /// A finished operation's answer or refusal.
 type Outcome = Result<Value, Refusal>;
 
-/// What [`Switch::start`] leaves a call: the sender of the work's outcome,
-/// when this call must run it, and what to do next.
-type Started = (Option<watch::Sender<Option<Outcome>>>, Begin);
+/// At most this many service operations that read a list run at once; a
+/// further one answers `busy` and reads nothing.
+pub const MAX_READING: usize = 2;
+/// Finished answers kept for a repeat: at most this many ...
+pub const MAX_FINISHED: usize = 8;
+/// ... and each for at most this long. A move whose answer was let go is
+/// answered again from the store; a check runs again.
+pub const FINISHED_FOR: Duration = Duration::from_secs(10 * 60);
+/// The refusal for an operation over [`MAX_READING`].
+pub const BUSY: &str = "busy";
 
 /// One operation's work for one switch id.
 struct Work {
+    /// Tells this piece of work from a later one under the same key.
+    id: u64,
     /// The digest of the request that started it.
     digest: [u8; 32],
     /// The list checksum it was asked for, which `move.run` matches a
@@ -240,16 +250,26 @@ struct Work {
     list_sha256: String,
     /// `None` while it runs.
     outcome: watch::Receiver<Option<Outcome>>,
+    /// When it finished with an answer.
+    finished_at: Option<tokio::time::Instant>,
 }
 
 impl Work {
-    fn finished(&self) -> Option<Outcome> {
-        self.outcome.borrow().clone()
+    fn answer(&self) -> Option<Value> {
+        match &*self.outcome.borrow() {
+            Some(Ok(answer)) => Some(answer.clone()),
+            _ => None,
+        }
     }
 
-    /// The task ended without an answer (it panicked).
-    fn lost(&self) -> bool {
-        self.outcome.borrow().is_none() && self.outcome.has_changed().is_err()
+    /// Its task ended without an answer (it panicked), or it was refused:
+    /// nothing to remember.
+    fn spent(&self) -> bool {
+        match &*self.outcome.borrow() {
+            Some(Err(_)) => true,
+            Some(Ok(_)) => false,
+            None => self.outcome.has_changed().is_err(),
+        }
     }
 }
 
@@ -264,86 +284,141 @@ enum Begin {
 }
 
 /// The service's work, by switch id and operation.
-#[derive(Default)]
 pub struct Switch {
     works: Mutex<HashMap<(String, Op), Work>>,
+    reading: std::sync::Arc<tokio::sync::Semaphore>,
+    ids: std::sync::atomic::AtomicU64,
+}
+
+impl Default for Switch {
+    fn default() -> Self {
+        Self {
+            works: Mutex::default(),
+            reading: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_READING)),
+            ids: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+}
+
+fn conflict(params: &MoveParams, op: Op) -> Refusal {
+    Refusal::new(
+        REQUEST_CONFLICT,
+        format!(
+            "Switch {} already has a different {} request.",
+            params.switch_id,
+            op.name()
+        ),
+        None,
+    )
 }
 
 impl Switch {
-    fn begin(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Begin, Refusal> {
-        let works = self.works.lock().expect("harness switch works");
+    /// Let go of spent work, of answers older than [`FINISHED_FOR`], and of
+    /// the oldest answers over [`MAX_FINISHED`].
+    fn prune(works: &mut HashMap<(String, Op), Work>) {
+        let now = tokio::time::Instant::now();
+        works.retain(|_, work| {
+            !work.spent()
+                && work
+                    .finished_at
+                    .is_none_or(|at| now.duration_since(at) < FINISHED_FOR)
+        });
+        let mut finished: Vec<_> = works
+            .iter()
+            .filter_map(|(key, work)| work.finished_at.map(|at| (at, key.clone())))
+            .collect();
+        if finished.len() > MAX_FINISHED {
+            finished.sort_by_key(|(at, _)| *at);
+            for (_, key) in finished.drain(..finished.len() - MAX_FINISHED) {
+                works.remove(&key);
+            }
+        }
+    }
+
+    /// What a call finds under its key: an answer, work to attach to, a
+    /// conflict, or nothing.
+    fn find(
+        works: &HashMap<(String, Op), Work>,
+        op: Op,
+        params: &MoveParams,
+        digest: [u8; 32],
+    ) -> Result<Begin, Refusal> {
         let Some(work) = works.get(&(params.switch_id.clone(), op)) else {
             return Ok(Begin::Start);
         };
-        // A refused (or lost) piece of work is not remembered: any request
-        // under its key starts afresh.
-        if matches!(work.finished(), Some(Err(_))) || work.lost() {
-            return Ok(Begin::Start);
-        }
         if work.digest != digest {
-            return Err(Refusal::new(
-                REQUEST_CONFLICT,
-                format!(
-                    "Switch {} already has a different {} request.",
-                    params.switch_id,
-                    op.name()
-                ),
-                None,
-            ));
+            return Err(conflict(params, op));
         }
-        Ok(match work.finished() {
-            Some(Ok(answer)) => Begin::Answer(answer),
-            _ => Begin::Attach(work.outcome.clone()),
+        Ok(match work.answer() {
+            Some(answer) => Begin::Answer(answer),
+            None => Begin::Attach(work.outcome.clone()),
         })
     }
 
-    /// Record the work `op` starts, unless an identical call recorded it
-    /// first; the sender is returned only to the call that must run it.
-    fn start(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Started, Refusal> {
+    fn begin(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Begin, Refusal> {
         let mut works = self.works.lock().expect("harness switch works");
-        let key = (params.switch_id.clone(), op);
-        if let Some(work) = works
-            .get(&key)
-            .filter(|work| !matches!(work.finished(), Some(Err(_))) && !work.lost())
-        {
-            if work.digest != digest {
-                return Err(Refusal::new(
-                    REQUEST_CONFLICT,
-                    format!(
-                        "Switch {} already has a different {} request.",
-                        params.switch_id,
-                        op.name()
-                    ),
-                    None,
-                ));
-            }
-            return Ok(match work.finished() {
-                Some(Ok(answer)) => (None, Begin::Answer(answer)),
-                _ => (None, Begin::Attach(work.outcome.clone())),
-            });
+        Self::prune(&mut works);
+        Self::find(&works, op, params, digest)
+    }
+
+    /// Record the work `op` starts, unless an identical call recorded it
+    /// first. Only the call that must run it gets its id and sender.
+    fn start(
+        &self,
+        op: Op,
+        params: &MoveParams,
+        digest: [u8; 32],
+    ) -> Result<(Option<(u64, watch::Sender<Option<Outcome>>)>, Begin), Refusal> {
+        let mut works = self.works.lock().expect("harness switch works");
+        Self::prune(&mut works);
+        match Self::find(&works, op, params, digest)? {
+            Begin::Start => {}
+            found => return Ok((None, found)),
         }
+        let id = self.ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (sender, outcome) = watch::channel(None);
         works.insert(
-            key,
+            (params.switch_id.clone(), op),
             Work {
+                id,
                 digest,
                 list_sha256: params.list.sha256.clone(),
                 outcome: outcome.clone(),
+                finished_at: None,
             },
         );
-        Ok((Some(sender), Begin::Attach(outcome)))
+        Ok((Some((id, sender)), Begin::Attach(outcome)))
+    }
+
+    /// The work `id` under `key` ended: a refusal, given to its callers
+    /// already, is let go; an answer is kept as [`Switch::prune`] allows.
+    fn settle(&self, key: &(String, Op), id: u64, answered: bool) {
+        let mut works = self.works.lock().expect("harness switch works");
+        if let Some(work) = works.get_mut(key).filter(|work| work.id == id) {
+            if answered {
+                work.finished_at = Some(tokio::time::Instant::now());
+            } else {
+                works.remove(key);
+            }
+        }
+        Self::prune(&mut works);
     }
 
     /// Whether this process answered `move.check` with `ok: true` for this
-    /// switch id and list checksum.
+    /// switch id and list checksum, and still remembers it.
     fn checked(&self, params: &MoveParams) -> bool {
         let works = self.works.lock().expect("harness switch works");
         works
             .get(&(params.switch_id.clone(), Op::Check))
             .is_some_and(|work| {
                 work.list_sha256 == params.list.sha256
-                    && matches!(work.finished(), Some(Ok(answer)) if answer["ok"] == true)
+                    && work.answer().is_some_and(|answer| answer["ok"] == true)
             })
+    }
+
+    #[cfg(test)]
+    fn remembered(&self) -> usize {
+        self.works.lock().expect("harness switch works").len()
     }
 }
 
@@ -400,29 +475,44 @@ where
         Begin::Start => {
             // `move.run` is the point of no return: it runs only after this
             // process checked the same list, or to finish (or answer again)
-            // a move the store already holds as started.
-            if op == Op::Run
-                && !switch.checked(&params)
-                && !started_in_store(module, &params).await?
-            {
-                return Err(Refusal::new(
-                    NOT_CHECKED,
-                    format!(
-                        "Switch {} has no successful move.check of this list here, and the store holds no move of these chats.",
-                        params.switch_id
-                    ),
-                    None,
-                ));
+            // a move the store holds as started by this service for this
+            // very list.
+            if op == Op::Run && !switch.checked(&params) {
+                let standing = store_standing(module, &params).await?;
+                if let Some(refusal) = standing.refusal(&params) {
+                    return Err(refusal);
+                }
+                if standing == Standing::Unstarted {
+                    return Err(Refusal::new(
+                        NOT_CHECKED,
+                        format!(
+                            "Switch {} has no successful move.check of this list here, and the store holds no move of these chats.",
+                            params.switch_id
+                        ),
+                        None,
+                    ));
+                }
             }
+            let Ok(permit) = std::sync::Arc::clone(&switch.reading).try_acquire_owned() else {
+                return Err(Refusal::new(
+                    BUSY,
+                    format!("{MAX_READING} harness switch operations are already running here; retry shortly."),
+                    Some(json!({"retry_after_ms": RETRY_AFTER_MS})),
+                ));
+            };
             match switch.start(op, &params, digest)? {
-                (Some(sender), Begin::Attach(outcome)) => {
+                (Some((id, sender)), Begin::Attach(outcome)) => {
                     let module = module.clone();
+                    let key = (params.switch_id.clone(), op);
                     tokio::spawn(async move {
                         let outcome = match op {
                             Op::Check => check(&module, params).await,
                             Op::Run => run(&module, params).await,
                         };
+                        drop(permit);
+                        let answered = outcome.is_ok();
                         let _ = sender.send(Some(outcome));
+                        module.harness_switch().settle(&key, id, answered);
                     });
                     outcome
                 }
@@ -434,7 +524,6 @@ where
     };
     wait(outcome).await
 }
-
 /// The work's outcome, or `running` once [`WAIT`] has passed.
 async fn wait(mut outcome: watch::Receiver<Option<Outcome>>) -> Result<Value, Refusal> {
     match tokio::time::timeout(WAIT, outcome.wait_for(Option::is_some)).await {
@@ -456,8 +545,25 @@ fn store_unavailable() -> Refusal {
     )
 }
 
-fn stopped(error: tokio::task::JoinError) -> Refusal {
-    Refusal::new("internal", format!("The store work stopped: {error}"), None)
+/// A store task that stopped without an answer (it panicked). Fixed
+/// wording: the panic's own text never reaches the caller.
+fn stopped(_: tokio::task::JoinError) -> Refusal {
+    Refusal::new(
+        "internal",
+        "The store work stopped before it answered; send the same request again.",
+        None,
+    )
+}
+
+/// A move that started and did not finish in this attempt: the identical
+/// call finishes it. Also the answer when the mover's records could not be
+/// read after it stopped, because repeating is safe in both cases.
+fn incomplete() -> Refusal {
+    Refusal::new(
+        MOVE_INCOMPLETE,
+        "The move started and did not finish; send the same request again to finish it.",
+        Some(json!({"rerun": true})),
+    )
 }
 
 /// A read-only connection of the work's own.
@@ -491,19 +597,109 @@ fn move_record(
     }))
 }
 
-/// Whether the store already holds this move as started or finished.
-async fn started_in_store<C>(module: &Module<C>, params: &MoveParams) -> Result<bool, Refusal>
+/// The start of the key of the service's own record of a move it started,
+/// in context.db's `schema_migrations_meta`, beside the mover's records.
+pub const RECORD_PREFIX: &str = "mc_harness_switch:";
+
+/// The key of the service's record for the old chat `harness`/`session`,
+/// spelled as the mover's own key for that chat
+/// ([`crate::move_in::fence_key`]), so one exact-key lookup finds both.
+pub fn record_key(harness: &str, session: &str) -> String {
+    format!("{RECORD_PREFIX}{harness}:{session}")
+}
+
+/// What the service records, before the mover starts, about a move it
+/// starts: the new chat and the whole list's SHA-256. The mover's own
+/// records compare only the message rows; this ties a started or finished
+/// move to every field of its list. No chat text.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct ServiceRecord {
+    version: u32,
+    to: Chat,
+    list_sha256: String,
+}
+
+/// How the store stands on a move of the request's chats.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// No mover record names this move: nothing has started.
+    Unstarted,
+    /// The mover's record exists and the service's record names this list:
+    /// resume it, or answer its saved reply.
+    Ours,
+    /// The mover's record exists and the service's record names another
+    /// list.
+    OtherList,
+    /// The mover's record exists and the service has no record: the
+    /// operator's command started it, and only that command finishes it.
+    Outside { finished: bool },
+}
+
+impl Standing {
+    fn read(conn: &rusqlite::Connection, params: &MoveParams) -> Result<Self, Refusal> {
+        let Some(mover) = move_record(conn, &params.source, &params.destination)? else {
+            return Ok(Self::Unstarted);
+        };
+        let ours = crate::move_batches::record(
+            conn,
+            &record_key(&params.source.harness, &params.source.session),
+        )
+        .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?
+        .and_then(|value| serde_json::from_value::<ServiceRecord>(value).ok());
+        Ok(match ours {
+            Some(ours)
+                if ours.list_sha256 == params.list.sha256 && ours.to == params.destination =>
+            {
+                Self::Ours
+            }
+            Some(_) => Self::OtherList,
+            None => Self::Outside {
+                finished: mover["state"] == "moved",
+            },
+        })
+    }
+
+    /// The refusal for a move this request may not touch.
+    fn refusal(&self, params: &MoveParams) -> Option<Refusal> {
+        let chats = format!(
+            "{}/{} to {}/{}",
+            params.source.harness,
+            params.source.session,
+            params.destination.harness,
+            params.destination.session
+        );
+        match self {
+            Self::Unstarted | Self::Ours => None,
+            Self::OtherList => Some(Refusal::new(
+                REQUEST_CONFLICT,
+                format!("The store holds the move of {chats} for another list."),
+                Some(json!({"cause": "another_list"})),
+            )),
+            Self::Outside { finished: true } => Some(Refusal::new(
+                "session_already_moved",
+                format!("The move of {chats} was made outside this service."),
+                None,
+            )),
+            Self::Outside { finished: false } => Some(Refusal::new(
+                CHAT_HELD,
+                format!("The move of {chats} was started outside this service; the command that started it finishes it."),
+                Some(json!({"cause": "started_outside_service"})),
+            )),
+        }
+    }
+}
+
+/// How the store stands on the request's move, read on a connection of
+/// the work's own.
+async fn store_standing<C>(module: &Module<C>, params: &MoveParams) -> Result<Standing, Refusal>
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let (context_db, _) = module.store_paths().ok_or_else(store_unavailable)?;
-    let (source, destination) = (params.source.clone(), params.destination.clone());
-    tokio::task::spawn_blocking(move || {
-        let conn = read_only(&context_db)?;
-        Ok(move_record(&conn, &source, &destination)?.is_some())
-    })
-    .await
-    .map_err(stopped)?
+    let params = params.clone();
+    tokio::task::spawn_blocking(move || Standing::read(&read_only(&context_db)?, &params))
+        .await
+        .map_err(stopped)?
 }
 
 /// Read the list by reference, check it and parse it.
@@ -536,20 +732,26 @@ where
         })
 }
 
-/// `move.check`: read the list, hold both names, and report every obstacle
-/// the mover would meet, writing nothing.
+/// `move.check`: hold both names against other movers, read the list, and
+/// report every obstacle the mover would meet, writing nothing.
 async fn check<C>(module: &Module<C>, params: MoveParams) -> Outcome
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let started = Instant::now();
-    let request = read_list(module, &params).await?;
     let _hold = hold(module, &params, SwitchKind::Check)?;
+    let request = read_list(module, &params).await?;
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let switch_id = params.switch_id.clone();
     let answer = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         before_store_work();
+        // The mover's read-only twin, on connections of its own that make
+        // no startup writes.
+        let db = crate::context_db::ContextDb::open_for_move(&context_db)
+            .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
+        let store = crate::store::Store::open_for_move(&sessions_db)
+            .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
         let summaries = {
             let conn = read_only(&context_db)?;
             let summaries: u64 = conn
@@ -559,12 +761,16 @@ where
                     |row| crate::store::read_unsigned(row, 0),
                 )
                 .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error.to_string(), None))?;
-            if summaries == 0 && move_record(&conn, &params.source, &params.destination)?.is_none()
-            {
+            // A chat is known when the module saved state for it, or when a
+            // move of it to this destination is already recorded.
+            let saved = store
+                .has_rows(&params.source.session_ref())
+                .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
+            if !saved && move_record(&conn, &params.source, &params.destination)?.is_none() {
                 return Err(Refusal::new(
                     SESSION_UNKNOWN,
                     format!(
-                        "This module has no memory of chat {}/{}.",
+                        "This module has no saved state of chat {}/{}.",
                         params.source.harness, params.source.session
                     ),
                     None,
@@ -572,12 +778,6 @@ where
             }
             summaries
         };
-        // The mover's read-only twin, on connections of its own that make
-        // no startup writes.
-        let db = crate::context_db::ContextDb::open_for_move(&context_db)
-            .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
-        let store = crate::store::Store::open_for_move(&sessions_db)
-            .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
         let report = crate::move_in::inspect_runner_list(&db, &store, &request)
             .map_err(|error| Refusal::new(list::LIST_UNREADABLE, error, None))?;
         // The inspection names every kind of obstacle it looks for, with a
@@ -631,83 +831,224 @@ fn before_store_work() {
     }
 }
 
-/// `move.run`: read the list again, hold both names, and run the mover on
-/// exactly those bytes. Whatever the mover wrote is then learned as a
-/// Setup learns it, before the hold ends.
+/// A test's signal, sent when a move starts waiting for the chats'
+/// workers.
+#[cfg(test)]
+pub(crate) static QUIESCING: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
+
+/// A test's switch: the read of the mover's records after it stopped fails.
+#[cfg(test)]
+pub(crate) static FAIL_RECORD_READ: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// How long a move waits for the chats' workers to finish their jobs.
+pub const QUIESCE_BUDGET: Duration = Duration::from_secs(30);
+
+/// What the store says once the mover's task ended, however it ended.
+struct Records {
+    /// The destination's move records, to learn as a Setup learns them.
+    moves: crate::agent_data::gate::SetupMoves,
+    /// A move of these chats is recorded as started or finished.
+    started: bool,
+}
+
+fn read_records(context_db: &std::path::Path, params: &MoveParams) -> Result<Records, String> {
+    #[cfg(test)]
+    if FAIL_RECORD_READ.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("the test failed the read".into());
+    }
+    let mut conn = rusqlite::Connection::open_with_flags(
+        context_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| error.to_string())?;
+    let started = move_record(&conn, &params.source, &params.destination)
+        .map_err(|refusal| refusal.message)?
+        .is_some();
+    let moves = crate::agent_data::gate::SetupMoves::read(
+        &mut conn,
+        &params.destination.session_ref(),
+    )?;
+    Ok(Records { moves, started })
+}
+
+/// `move.run`: hold both names, read the list again, turn the hold into a
+/// run hold, wait for and discard both chats' workers, tie the move to its
+/// list in the store, and run the mover on exactly those bytes. However the
+/// mover's task ends, its records are read and learned as a Setup learns
+/// them before the hold ends; if they can't be read, the names stay closed.
 async fn run<C>(module: &Module<C>, params: MoveParams) -> Outcome
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let started = Instant::now();
+    let hold = hold(module, &params, SwitchKind::Check)?;
     let request = read_list(module, &params).await?;
-    let hold = hold(module, &params, SwitchKind::Run)?;
+    #[cfg(test)]
+    if let Some(quiescing) = QUIESCING.lock().unwrap().take() {
+        let _ = quiescing.send(());
+    }
+    // Wait for the chats' workers under the hold that still lets them serve,
+    // so a job in flight finishes and saves; then, before they are
+    // discarded, turn the hold into the run hold that stops all serving.
+    let parked = module
+        .quiesce_chats(&params.names(), QUIESCE_BUDGET, || {
+            module.journal().upgrade_switch(&hold)
+        })
+        .await;
+    if !parked {
+        return Err(Refusal::new(
+            CHAT_HELD,
+            format!(
+                "A job of one of these chats did not finish within {} seconds; nothing was moved.",
+                QUIESCE_BUDGET.as_secs()
+            ),
+            Some(json!({"cause": "session_busy"})),
+        ));
+    }
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let config = module.settings();
-    let destination = params.destination.session_ref();
-    let (moved, moves) = tokio::task::spawn_blocking(move || {
-        let moved = (|| {
-            // As `ck-mc move-in` does: an agent-data move on another computer
-            // that holds either name refuses before any write.
-            let from = request
-                .source_harness
-                .as_deref()
-                .unwrap_or(&request.session.harness);
-            let from_session = request
-                .source_session
-                .as_deref()
-                .unwrap_or(&request.session.session);
-            crate::agent_data::refuse_offline(
-                &context_db,
-                [
-                    (
-                        request.session.harness.as_str(),
-                        request.session.session.as_str(),
-                    ),
-                    (from, from_session),
-                ],
-            )?;
-            let (db, store) = if request.translates_ids() {
-                (
-                    crate::context_db::ContextDb::open_for_move(&context_db)?,
-                    crate::store::Store::open_for_move(&sessions_db)?,
-                )
-            } else {
-                (
-                    crate::context_db::ContextDb::open(&context_db)?,
-                    crate::store::Store::open(&sessions_db)?,
-                )
-            };
-            #[cfg(test)]
-            before_store_work();
-            crate::move_in::move_in(db, &store, &config, &request)
-        })();
-        // The destination's fence names the whole move, as at its Setup.
-        let moves = rusqlite::Connection::open_with_flags(
+    let work = params.clone();
+    let joined = tokio::task::spawn_blocking(move || -> Result<crate::move_in::Moved, Refusal> {
+        // As `ck-mc move-in` does: an agent-data move that holds either name
+        // refuses before any write.
+        let from = request
+            .source_harness
+            .as_deref()
+            .unwrap_or(&request.session.harness);
+        let from_session = request
+            .source_session
+            .as_deref()
+            .unwrap_or(&request.session.session);
+        crate::agent_data::refuse_offline(
             &context_db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            [
+                (
+                    request.session.harness.as_str(),
+                    request.session.session.as_str(),
+                ),
+                (from, from_session),
+            ],
         )
-        .map_err(|error| error.to_string())
-        .and_then(|mut conn| crate::agent_data::gate::SetupMoves::read(&mut conn, &destination));
-        (moved, moves)
+        .map_err(mover_refusal)?;
+        // Every list this service takes changes the chat's name, so the
+        // stores open without any startup write.
+        let db = crate::context_db::ContextDb::open_for_move(&context_db).map_err(mover_refusal)?;
+        let store = crate::store::Store::open_for_move(&sessions_db).map_err(mover_refusal)?;
+        let record_key = record_key(&work.source.harness, &work.source.session);
+        let prior = db.with_connection(|conn| {
+            let standing = Standing::read(conn, &work)?;
+            if let Some(refusal) = standing.refusal(&work) {
+                return Err(refusal);
+            }
+            if standing != Standing::Unstarted {
+                return Ok(None);
+            }
+            let prior: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM schema_migrations_meta WHERE key = ?1",
+                    [&record_key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| Refusal::new(MOVE_FAILED, error.to_string(), None))?;
+            let record = ServiceRecord {
+                version: 1,
+                to: work.destination.clone(),
+                list_sha256: work.list.sha256.clone(),
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![
+                    record_key,
+                    serde_json::to_string(&record).expect("the record serializes"),
+                ],
+            )
+            .map_err(|error| Refusal::new(MOVE_FAILED, error.to_string(), None))?;
+            Ok(Some(prior))
+        })?;
+        #[cfg(test)]
+        before_store_work();
+        let moved = crate::move_in::move_in(db, &store, &config, &request).map_err(mover_refusal);
+        // Refused before its first write: put the service's record back as it
+        // was, so a refusal leaves both stores as they were.
+        if let (Err(_), Some(prior)) = (&moved, prior) {
+            let restored = crate::context_db::ContextDb::open_for_move(&context_db).and_then(|db| {
+                db.with_connection(|conn| {
+                    if move_record(conn, &work.source, &work.destination)
+                        .map_err(|refusal| refusal.message)?
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                    match &prior {
+                        Some(value) => conn.execute(
+                            "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+                            rusqlite::params![record_key, value],
+                        ),
+                        None => conn.execute(
+                            "DELETE FROM schema_migrations_meta WHERE key = ?1",
+                            [&record_key],
+                        ),
+                    }
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+                })
+            });
+            if let Err(error) = restored {
+                tracing::warn!(
+                    %error,
+                    "ck-mc: harness switch: could not take back its record after the mover refused"
+                );
+            }
+        }
+        moved
     })
-    .await
-    .map_err(stopped)?;
-    match moves {
-        Ok(moves) => module.learn_local_moves(moves),
-        Err(error) => tracing::warn!(
-            switch_id = %params.switch_id,
-            %error,
-            "ck-mc: harness switch: could not read the move records after the mover returned"
-        ),
-    }
+    .await;
+    let (context_db, _) = module.store_paths().ok_or_else(store_unavailable)?;
+    let read = params.clone();
+    let records = tokio::task::spawn_blocking(move || read_records(&context_db, &read))
+        .await
+        .unwrap_or_else(|_| Err("the read of the move records stopped".into()));
+    let records = match records {
+        Ok(records) => records,
+        Err(error) => {
+            tracing::warn!(
+                switch_id = %params.switch_id,
+                %error,
+                "ck-mc: harness switch: could not read the move records after the mover returned"
+            );
+            // Whether the move started is unknown: nothing may serve these
+            // chats beside it until a later read succeeds or the module
+            // restarts.
+            hold.stick();
+            return Err(incomplete());
+        }
+    };
+    module.learn_local_moves(records.moves);
     drop(hold);
-    let moved = moved.map_err(mover_refusal)?;
+    let moved = match joined {
+        Ok(moved) => moved?,
+        Err(error) if records.started => {
+            drop(error);
+            return Err(incomplete());
+        }
+        Err(error) => return Err(stopped(error)),
+    };
     tracing::info!(
         switch_id = %params.switch_id,
         source_advanced = moved.source_advanced,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "ck-mc: harness switch: move.run finished"
     );
+    let late_rows: u64 = moved.late_source_rows.values().sum();
+    if late_rows > 0 {
+        tracing::info!(
+            switch_id = %params.switch_id,
+            late_rows,
+            "ck-mc: harness switch: rows written to the old chat while it moved stay under its old name"
+        );
+    }
     let mut answer = json!({
         "state": "done",
         "view": moved.view,
@@ -719,9 +1060,55 @@ where
     Ok(answer)
 }
 
-/// The mover's error line as a refusal: its own code first, and
-/// `move_incomplete` with `rerun: true` for a move that started and did not
-/// finish, as `ck-mc move-in` answers it.
+/// The codes the mover, its store openings and its offline gate check put
+/// at the start of an error line. Only these become refusal codes; any other
+/// line is `move_failed` with its text.
+const MOVER_CODES: &[&str] = &[
+    "added_row_first",
+    "context_wal_required",
+    "fact_link_crosses_publications",
+    "harness_conflict",
+    "history_head_unavailable",
+    "incoming_move_unfinished",
+    "invalid_messages",
+    "invalid_request",
+    "invalid_search_skip",
+    "move_checkpoint_failed",
+    "move_in_progress",
+    "move_plan_changed",
+    "move_progress_invalid",
+    "move_reply_unavailable",
+    "move_source_changed",
+    "move_store_version_mismatch",
+    "order_differs",
+    "ordinal_mismatch",
+    "ordinal_unanchored",
+    "ordinal_unmapped",
+    "pi_alignment_fallback",
+    "primer_candidate_collision",
+    "primer_message_unmapped",
+    "renumber_conflict",
+    "renumber_plan_has_left_out_endpoint",
+    "renumbering_unsupported",
+    "session_already_moved",
+    "session_id_kept",
+    "session_moved",
+    "session_moving",
+    "session_not_summarized",
+    "state_read_failed",
+    "state_save_failed",
+    "store_in_use",
+    "store_lock",
+    "store_too_new",
+    "summaries_do_not_reach_newest",
+    "summary_covers_no_runner_entry",
+    "target_exists",
+    "translated_move_requires_new_session",
+];
+
+/// The mover's error line as a refusal: its own code when it is one of
+/// [`MOVER_CODES`], and `move_incomplete` with `rerun: true` for a move that
+/// started and did not finish, as `ck-mc move-in` answers it.
 fn mover_refusal(error: String) -> Refusal {
     if let Some(rest) = error.strip_prefix(crate::move_in::MOVE_INCOMPLETE) {
         return Refusal::new(
@@ -731,12 +1118,7 @@ fn mover_refusal(error: String) -> Refusal {
         );
     }
     match error.split_once(':') {
-        Some((code, rest))
-            if !code.is_empty()
-                && code
-                    .bytes()
-                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_')) =>
-        {
+        Some((code, rest)) if MOVER_CODES.contains(&code) => {
             Refusal::new(code, rest.trim_start(), None)
         }
         _ => Refusal::new(MOVE_FAILED, error, None),

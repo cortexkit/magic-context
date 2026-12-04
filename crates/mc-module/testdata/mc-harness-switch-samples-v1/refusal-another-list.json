@@ -1,0 +1,32 @@
+{
+  "refusal": {
+    "code": "request_conflict",
+    "detail": {
+      "cause": "another_list"
+    },
+    "message": "The store holds the move of opencode2/oc-synthetic to claude-code/cc-synthetic for another list."
+  },
+  "request": {
+    "method": "move.run",
+    "params": {
+      "destination": {
+        "harness": "claude-code",
+        "runner": "thalamus-harness",
+        "session": "cc-synthetic"
+      },
+      "list": {
+        "bytes": 956,
+        "id": "list-changed",
+        "messages": 6,
+        "served_by": "source",
+        "sha256": "d1a71616f7b26377efb76959c3f239b34674d99eb1c1ebfb5c8f7cc0218b4277"
+      },
+      "source": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-2"
+    }
+  }
+}

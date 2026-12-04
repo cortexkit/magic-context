@@ -480,6 +480,13 @@ impl Journal {
             .then(|| super::gate::SwitchHoldGuard::new(Arc::clone(&self.gate), token))
     }
 
+    /// Turn a switch operation's holds into run holds, under the journal
+    /// lock, so no agent-data step sees the names between the two kinds.
+    pub(crate) fn upgrade_switch(&self, guard: &super::gate::SwitchHoldGuard) {
+        let _lock = self.contents.lock().expect("agent-data journal");
+        self.gate.upgrade_switch(guard.token());
+    }
+
     /// Make one change durable, then update the gate to match. The lock is
     /// held from reading the current contents until the gate is updated, so
     /// two changes never lose each other, whichever cuts they touch. If the

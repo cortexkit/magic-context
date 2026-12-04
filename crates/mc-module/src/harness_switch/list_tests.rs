@@ -27,6 +27,8 @@ struct Runner {
     gone_from: Option<usize>,
     /// Put one more byte in the first page than asked for.
     oversize: bool,
+    /// How long each page takes to come.
+    delay: Option<std::time::Duration>,
     asked: Mutex<Vec<(SessionRef, Value)>>,
 }
 
@@ -38,6 +40,7 @@ impl Runner {
             pages: pages.to_vec(),
             gone_from: None,
             oversize: false,
+            delay: None,
             asked: Mutex::default(),
         }
     }
@@ -54,6 +57,9 @@ impl RunnerClient for Runner {
             asked.push((session.clone(), request.clone()));
             asked.len() - 1
         };
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.gone_from.is_some_and(|from| page >= from) || request["list_id"] != self.id {
             return Err(ClientError::refused(RUNNER_LIST_GONE, "no such list"));
         }
@@ -116,6 +122,7 @@ fn chat() -> SessionRef {
 
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap()
         .block_on(future)
@@ -272,4 +279,99 @@ fn a_list_parses_only_for_the_chats_the_call_names() {
     same_name["source_runner_entries"] = false.into();
     let refusal = parse(same_name.to_string().as_bytes(), &source(), &destination()).unwrap_err();
     assert_eq!(refusal.code, LIST_UNREADABLE);
+}
+
+/// A runner that serves one byte a second never makes the read last longer
+/// than its deadline (paused clock).
+#[tokio::test(start_paused = true)]
+async fn a_slow_list_read_ends_at_its_deadline() {
+    let list = vec![b'x'; 300];
+    let mut runner = Runner::new(&list, &vec![1; 300]);
+    runner.delay = Some(std::time::Duration::from_secs(1));
+    let started = tokio::time::Instant::now();
+    let refusal = read(&runner, &chat(), &reference(&list)).await.unwrap_err();
+    assert_eq!(started.elapsed(), READ_DEADLINE);
+    assert_eq!(refusal.code, LIST_UNREADABLE);
+    assert_eq!(refusal.detail, Some(json!({"cause": "deadline"})));
+    // The request in flight when the deadline passes may already have gone.
+    assert!((120..=121).contains(&runner.asked.lock().unwrap().len()));
+}
+
+/// A list that does not end within the page ceiling is refused after
+/// exactly that many requests, however small its pages.
+#[test]
+fn a_list_read_ends_at_its_page_ceiling() {
+    let list = vec![b'x'; PAGE_CEILING + 10];
+    let runner = Runner::new(&list, &vec![1; PAGE_CEILING + 10]);
+    let refusal = block_on(read(&runner, &chat(), &reference(&list))).unwrap_err();
+    assert_eq!(refusal.code, LIST_UNREADABLE);
+    assert_eq!(refusal.detail, Some(json!({"cause": "page_ceiling"})));
+    assert_eq!(runner.asked.lock().unwrap().len(), PAGE_CEILING);
+}
+
+/// A runner that does not let this module read the list answers
+/// `list_forbidden` with its own code; other refusals stay unreadable.
+#[test]
+fn a_runner_refusal_of_this_caller_is_forbidden() {
+    struct Refusing(&'static str);
+    impl RunnerClient for Refusing {
+        async fn harness_move_list_page(
+            &self,
+            _: &SessionRef,
+            _: Value,
+        ) -> Result<Vec<u8>, ClientError> {
+            Err(ClientError::refused(self.0, "refused"))
+        }
+        async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+            unreachable!()
+        }
+        async fn apply_view(
+            &self,
+            _: &SessionRef,
+            _: ApplyViewRequest,
+        ) -> Result<ApplyViewAnswer, ClientError> {
+            unreachable!()
+        }
+        async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+            unreachable!()
+        }
+        async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
+            unreachable!()
+        }
+        async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+            unreachable!()
+        }
+        async fn child_result(
+            &self,
+            _: &Child,
+            _: RunResultRequest,
+        ) -> Result<RunResult, ClientError> {
+            unreachable!()
+        }
+    }
+    let list = LIST.as_bytes();
+    for (code, expected) in [
+        ("caller_forbidden", LIST_FORBIDDEN),
+        ("compaction_not_permitted", LIST_FORBIDDEN),
+        ("invalid_params", LIST_UNREADABLE),
+    ] {
+        let refusal = block_on(read(&Refusing(code), &chat(), &reference(list))).unwrap_err();
+        assert_eq!(refusal.code, expected, "{code}");
+        assert_eq!(refusal.detail, Some(json!({"cause": code})), "{code}");
+    }
+}
+
+/// A list that keeps the chat's name is refused when it is parsed, before
+/// any store could be opened for it.
+#[test]
+fn a_list_that_keeps_the_chats_name_is_refused() {
+    let mut kept: Value = serde_json::from_str(LIST).unwrap();
+    kept["session"] = json!({"runner": "thalamus-harness", "harness": "opencode2", "session": "oc-synthetic"});
+    let same = Chat {
+        runner: "thalamus-harness".into(),
+        ..source()
+    };
+    let refusal = parse(kept.to_string().as_bytes(), &source(), &same).unwrap_err();
+    assert_eq!(refusal.code, LIST_UNREADABLE, "{refusal:?}");
+    assert_eq!(refusal.detail, Some(json!({"cause": "name_kept"})));
 }

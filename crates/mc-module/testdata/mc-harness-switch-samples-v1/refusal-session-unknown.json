@@ -1,7 +1,7 @@
 {
   "refusal": {
     "code": "session_unknown",
-    "message": "This module has no memory of chat opencode2/oc-synthetic."
+    "message": "This module has no saved state of chat opencode2/oc-synthetic."
   },
   "request": {
     "method": "move.check",
