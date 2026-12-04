@@ -234,7 +234,8 @@ describe("Pi /ctx-embed progress", () => {
 				getEmbeddingCoverageStatus(db, project, sessionId).session.embedded,
 			).toBe(1);
 			schedule();
-			// An admitted scan claims its slot synchronously, before yielding.
+			// A scan that is admitted records its run state before it first yields,
+			// so no run state here means this second schedule() started no scan.
 			expect(embedRunStateBySession.has(sessionId)).toBe(false);
 		} finally {
 			clearPiEmbedSessionState(sessionId);

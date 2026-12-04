@@ -41,8 +41,9 @@ afterEach(() => {
 
 async function dispatchIndexTimers(ms: number) {
 	jest.advanceTimersByTime(ms);
-	// This branch fits in one page. Index callbacks queue setImmediate work,
-	// followed by the synchronous SQLite write before the next host turn.
+	// The session branch these tests build fits in one index page, so one timer
+	// fire indexes all of it: the callback queues setImmediate work, and that
+	// work does its synchronous SQLite write before the next host turn.
 	await hostTurn();
 }
 
