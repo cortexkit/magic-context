@@ -475,6 +475,21 @@ async fn a_run_moves_and_a_repeat_answers_the_same_bytes_writing_nothing() {
 
     let before = fixture.dump();
     let pages = fixture.pages();
+    // For the check that an older build opens a store this one wrote: keep
+    // a copy of both stores and the answer.
+    if let Some(out) = std::env::var_os("MC_HARNESS_SWITCH_STORE_OUT") {
+        let out = PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        for name in ["context.db", "sessions.db"] {
+            let copy = out.join(name);
+            let _ = std::fs::remove_file(&copy);
+            Connection::open(fixture.path(name))
+                .unwrap()
+                .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                .unwrap();
+        }
+        std::fs::write(out.join("moved.json"), &bytes).unwrap();
+    }
     let again = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(result_bytes(&again), bytes);
     assert_eq!(fixture.pages(), pages, "the repeat read nothing");
@@ -707,6 +722,30 @@ async fn a_mover_refusal_before_any_write_names_its_code() {
     assert_eq!(refusal.code, "target_exists", "{refusal:?}");
     assert_eq!(fixture.dump(), before);
     assert_eq!(fixture.gate().check(&source()), Ok(()));
+}
+
+/// As `ck-mc move-in` does, a move is refused before any write when the
+/// move journal on disk holds either name; an unreadable journal holds every
+/// name.
+#[tokio::test]
+async fn a_run_is_refused_when_the_move_journal_on_disk_holds_the_chats() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    let journal = crate::agent_data::journal::path(&fixture.path("context.db"));
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, "not a readable journal").unwrap();
+    let before = fixture.dump();
+    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    assert_eq!(
+        refusal.code,
+        crate::agent_data::SESSION_MOVING,
+        "{refusal:?}"
+    );
+    assert_eq!(fixture.dump(), before);
 }
 
 #[test]

@@ -39,6 +39,7 @@ Paths are under `crates/mc-module/src/`.
 | `signed_floor.rs`, `move_floor.rs` | Two entries a view must respect. The signed floor: some models sign their reasoning against the bytes before it, so the runner strips that reasoning up to a recorded entry whenever the request's tool list changes, and ck-mc must not count or edit what is already gone. The move floor: the entry a moved session's first view cut through. |
 | `move_in.rs`, `move_renumber.rs`, `rekey.rs` | Offline tools: move a session from a standalone host or another runner, and rename a runner in the store. |
 | `agent_data/` | The `agent-data/v1` participant: moving a runner session's data to another machine (below). |
+| `harness_switch.rs`, `harness_switch/` | The `mc-harness-switch/v1` service, admitted only to Prefrontal: `move.check` and `move.run` run the `move_in` mover on its own task and connections, for a move list read page by page from the runner that sealed it, while both chat names are held in the agent-data gate. A finished move's answer is the mover's receipt in `sessions.db`; which switch asked is remembered only in the running process. |
 | `calibration.rs`, `count.rs`, `tokens.rs`, `prompt_notes.rs` | Token estimates and window geometry, including the notes a runner sends outside the transcript. |
 
 `crates/mc-tokenizer` is the token estimator. `crates/mc-mock-runner` is a runner used only by tests. `crates_old/` holds the 0.49.x module (the retired Rust transform mode and its store); nothing builds it into a release.

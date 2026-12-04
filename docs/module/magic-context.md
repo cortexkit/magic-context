@@ -129,6 +129,7 @@ The stores are ordinary files, not encrypted on disk. The search index contains 
 - Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
 - A project's memory pack, which decides the memory categories and maintenance tasks for the project, is used only when it is trusted. A refused pack is reported by `ck doctor`; for that project memories are not saved and nightly tasks do not run.
 - A local app can read from Magic Context only when the daemon confirms it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.
+- Moving an agent to another harness on the same computer is started in the app and run by core (Prefrontal). Only core can ask Magic Context to check whether a chat's memory can move and to move it (the `mc-harness-switch/v1` service); any other caller is refused when it connects. While Magic Context checks or moves a chat, a move of the same chat to another computer waits, and while it moves one, neither the old nor the new chat is served until the move is recorded.
 - Settings in a project or workspace cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
 
 **Known limits.**

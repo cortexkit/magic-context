@@ -227,6 +227,10 @@ impl Op {
 /// A finished operation's answer or refusal.
 type Outcome = Result<Value, Refusal>;
 
+/// What [`Switch::start`] leaves a call: the sender of the work's outcome,
+/// when this call must run it, and what to do next.
+type Started = (Option<watch::Sender<Option<Outcome>>>, Begin);
+
 /// One operation's work for one switch id.
 struct Work {
     /// The digest of the request that started it.
@@ -295,12 +299,7 @@ impl Switch {
 
     /// Record the work `op` starts, unless an identical call recorded it
     /// first; the sender is returned only to the call that must run it.
-    fn start(
-        &self,
-        op: Op,
-        params: &MoveParams,
-        digest: [u8; 32],
-    ) -> Result<(Option<watch::Sender<Option<Outcome>>>, Begin), Refusal> {
+    fn start(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Started, Refusal> {
         let mut works = self.works.lock().expect("harness switch works");
         let key = (params.switch_id.clone(), op);
         if let Some(work) = works
