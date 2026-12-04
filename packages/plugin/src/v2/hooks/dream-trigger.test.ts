@@ -10,6 +10,7 @@ import {
 } from "../../features/magic-context/dreamer/storage-task-schedule";
 import { insertMemory } from "../../features/magic-context/memory/storage-memory";
 import { openDatabase } from "../../features/magic-context/storage";
+import { aborted } from "../event-subscription.fixture";
 import { startDreamTrigger } from "./dream-trigger";
 import type { V2Context } from "./types";
 
@@ -35,9 +36,7 @@ function contextWithOneExecution(
                 (async function* () {
                     yield { type: "session.execution.succeeded", data: { sessionID: "ses-v2" } };
                     markHandled();
-                    await new Promise<void>((resolve) =>
-                        signal.addEventListener("abort", () => resolve(), { once: true }),
-                    );
+                    await aborted(signal);
                 })(),
         },
     } as never;
@@ -61,6 +60,7 @@ test("OpenCode 2 dream trigger drops unwanted events when the host ignores its s
                 types = options.types;
                 yield { type: "session.step.ended", data: { sessionID: "ses-v2" } };
                 delivered.resolve();
+                await aborted(options.signal);
             },
         },
     };

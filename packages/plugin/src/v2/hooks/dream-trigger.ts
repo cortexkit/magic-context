@@ -11,6 +11,7 @@ import { sameProjectDirectory } from "../../shared/project-directory-key";
 import { V2RetrospectiveRawProvider } from "../retrospective-raw-provider";
 import { gaDatabasePath, V2StoreReader } from "../store-reader";
 import { selectRunnableDreamTasks } from "./dream-manual";
+import { startEventSubscriptionWorker } from "./event-subscription-worker";
 import type { V2Context } from "./types";
 
 export const DREAM_EVENT_TYPES = ["session.execution.succeeded"] as const;
@@ -71,88 +72,76 @@ export function startDreamTrigger(
         openReader?: () => Pick<V2StoreReader, "rootSessionActivity" | "close">;
     },
 ) {
-    const controller = new AbortController();
-    const done = (async () => {
-        try {
-            for await (const value of context.event.subscribe({
-                signal: controller.signal,
-                types: DREAM_EVENT_TYPES,
-            })) {
-                if (controller.signal.aborted) break;
-                const event = value as { type?: string; data?: { sessionID?: string } };
-                if (event?.type !== DREAM_EVENT_TYPES[0]) continue;
-                if (!event.data?.sessionID) continue;
-                if (!(await sessionInThisLocation(context, event.data.sessionID))) continue;
-                const db = openDatabase();
-                if (!db) continue;
-                try {
-                    // Keep the shared retrospective gate current on OC2, which
-                    // does not emit the OC1 message events that maintain these
-                    // keys. Source timestamps, not completion time, align the
-                    // gate with the raw provider's content watermark.
-                    const reader =
-                        args.openReader?.() ??
-                        new V2StoreReader(
-                            gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
-                        );
-                    try {
-                        const activity = reader
-                            .rootSessionActivity([event.data.sessionID])
-                            .get(event.data.sessionID);
-                        if (activity !== undefined)
-                            advanceSessionActivity(db, event.data.sessionID, activity);
-                    } finally {
-                        reader.close();
-                    }
-                    // Scheduled and manual runs share one capability filter so a
-                    // host without a tool loop never records unsupported tasks as failed.
-                    const sampled = args.sample?.();
-                    // `dreamer.disable` is read live, so turning the dreamer off
-                    // stops new runs without a restart.
-                    if ((sampled?.config ?? args.config).disable === true) continue;
-                    const { runnable } = selectRunnableDreamTasks({
-                        tasks: buildDreamTaskRuntimeConfigs(
-                            sampled?.config ?? args.config,
-                            "opencode",
-                            args.language,
-                            args.smartNotesEnabled,
-                        ),
-                        toolsSupported: args.executor.capabilities.tools === true,
-                    });
-                    await runDueTasksForProject({
-                        db,
-                        projectIdentity: args.projectIdentity(),
-                        projectMemoryEnabled: args.projectMemoryEnabled,
-                        smartNotesEnabled: args.smartNotesEnabled,
-                        tasks: runnable,
-                        executor: createDreamTaskExecutor({
-                            hiddenCompletionExecutor: args.executor,
-                            parentSessionId: event.data.sessionID,
-                            sessionDirectory: context.location.directory,
-                            openOpenCodeDb: () => null,
-                            retrospectiveRawProvider: (db) => new V2RetrospectiveRawProvider(db),
-                            language: args.language,
-                            mural: sampled?.mural ?? args.mural,
-                            memoryInjectionBudgetTokens: args.memoryInjectionBudgetTokens,
-                            retinaHandoff: args.retinaHandoff,
-                            transformMode: args.transformMode,
-                            moduleClient: args.moduleClient,
-                            smartNotesEnabled: args.smartNotesEnabled,
-                        }),
-                    });
-                } catch (error) {
-                    log("[magic-context] v2 dream scheduling failed", error);
-                }
-            }
-        } catch (error) {
-            if (!controller.signal.aborted)
-                log("[magic-context] v2 dream event subscription failed", error);
-        }
-    })();
-    return {
-        async dispose() {
-            controller.abort();
-            await done;
+    const { dispose } = startEventSubscriptionWorker(
+        context.event,
+        DREAM_EVENT_TYPES,
+        {
+            subscriptionEnded: (error) =>
+                log("[magic-context] v2 dream event subscription ended; retrying", error),
+            handlerFailed: (error) => log("[magic-context] v2 dream scheduling failed", error),
         },
-    };
+        async (value) => {
+            const event = value as { type?: string; data?: { sessionID?: string } };
+            if (event?.type !== DREAM_EVENT_TYPES[0]) return false;
+            if (!event.data?.sessionID) return false;
+            if (!(await sessionInThisLocation(context, event.data.sessionID))) return false;
+            const db = openDatabase();
+            if (!db) return false;
+            // OpenCode 2 does not emit the OpenCode 1 message events that
+            // maintain the activity ledger. Use the source timestamps, not
+            // completion time, to match the raw provider's content watermark.
+            const reader =
+                args.openReader?.() ??
+                new V2StoreReader(
+                    gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
+                );
+            try {
+                const activity = reader
+                    .rootSessionActivity([event.data.sessionID])
+                    .get(event.data.sessionID);
+                if (activity !== undefined)
+                    advanceSessionActivity(db, event.data.sessionID, activity);
+            } finally {
+                reader.close();
+            }
+            // Scheduled and manual runs share one capability filter so a
+            // host without a tool loop never records unsupported tasks as failed.
+            const sampled = args.sample?.();
+            // `dreamer.disable` is read live, so turning the dreamer off
+            // stops new runs without a restart.
+            if ((sampled?.config ?? args.config).disable === true) return true;
+            const { runnable } = selectRunnableDreamTasks({
+                tasks: buildDreamTaskRuntimeConfigs(
+                    sampled?.config ?? args.config,
+                    "opencode",
+                    args.language,
+                    args.smartNotesEnabled,
+                ),
+                toolsSupported: args.executor.capabilities.tools === true,
+            });
+            await runDueTasksForProject({
+                db,
+                projectIdentity: args.projectIdentity(),
+                projectMemoryEnabled: args.projectMemoryEnabled,
+                smartNotesEnabled: args.smartNotesEnabled,
+                tasks: runnable,
+                executor: createDreamTaskExecutor({
+                    hiddenCompletionExecutor: args.executor,
+                    parentSessionId: event.data.sessionID,
+                    sessionDirectory: context.location.directory,
+                    openOpenCodeDb: () => null,
+                    retrospectiveRawProvider: (db) => new V2RetrospectiveRawProvider(db),
+                    language: args.language,
+                    mural: sampled?.mural ?? args.mural,
+                    memoryInjectionBudgetTokens: args.memoryInjectionBudgetTokens,
+                    retinaHandoff: args.retinaHandoff,
+                    transformMode: args.transformMode,
+                    moduleClient: args.moduleClient,
+                    smartNotesEnabled: args.smartNotesEnabled,
+                }),
+            });
+            return true;
+        },
+    );
+    return { dispose };
 }

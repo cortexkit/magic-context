@@ -1,52 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
-import * as timers from "node:timers/promises";
 import * as logger from "../shared/logger";
+import { flushStream, retryClock } from "./event-subscription.fixture";
 import { HiddenModelActivity } from "./hidden-model-activity";
-
-function flushStream() {
-    return new Promise<void>((done) => setImmediate(done));
-}
-
-function retryClock() {
-    let time = 0;
-    const pending = new Map<() => void, number>();
-    const delays: number[] = [];
-    const now = spyOn(Date, "now").mockImplementation(() => time);
-    const jitter = spyOn(Math, "random").mockReturnValue(0);
-    const wait = spyOn(timers, "setTimeout").mockImplementation(
-        <T>(ms = 0, value?: T, options?: { signal?: AbortSignal }): Promise<T> => {
-            const signal = options?.signal;
-            delays.push(ms);
-            return new Promise<T>((resolve, reject) => {
-                const abort = () => {
-                    pending.delete(finish);
-                    reject(new Error("retry aborted"));
-                };
-                const finish = () => {
-                    pending.delete(finish);
-                    signal?.removeEventListener("abort", abort);
-                    resolve(value as T);
-                };
-                pending.set(finish, time + ms);
-                signal?.addEventListener("abort", abort, { once: true });
-                if (signal?.aborted) abort();
-            });
-        },
-    );
-    return {
-        delays,
-        async advance(ms: number) {
-            time += ms;
-            for (const [finish, at] of [...pending]) if (at <= time) finish();
-            await flushStream();
-        },
-        restore() {
-            wait.mockRestore();
-            jitter.mockRestore();
-            now.mockRestore();
-        },
-    };
-}
 
 test("OpenCode 2 output events are child-scoped and watchers are removed after an attempt", () => {
     const activity = new HiddenModelActivity({

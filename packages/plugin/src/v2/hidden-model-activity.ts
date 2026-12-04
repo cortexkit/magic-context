@@ -12,13 +12,15 @@ export const OUTPUT_EVENT_TYPES: readonly string[] = [
     "session.tool.input.started",
 ];
 
+export const STABLE_EVENT_SUBSCRIPTION_MS = 30_000;
+
 /** Only a stable subscription resets backoff; streams that end immediately must not spin. */
 export async function waitForEventSubscriptionRetry(
     signal: AbortSignal,
     subscribedAt: number,
     retry: number,
 ): Promise<number> {
-    if (Date.now() - subscribedAt >= 30_000) retry = 0;
+    if (Date.now() - subscribedAt >= STABLE_EVENT_SUBSCRIPTION_MS) retry = 0;
     const ceiling = Math.min(30_000, 250 * 2 ** retry);
     try {
         await delay(ceiling * (0.5 + Math.random() * 0.5), undefined, { signal });

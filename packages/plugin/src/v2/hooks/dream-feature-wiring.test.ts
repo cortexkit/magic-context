@@ -3,6 +3,7 @@ import { DreamerConfigSchema } from "../../config/schema/magic-context";
 import * as executors from "../../features/magic-context/dreamer/task-executor";
 import * as scheduler from "../../features/magic-context/dreamer/task-scheduler";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
+import { aborted } from "../event-subscription.fixture";
 import { startDreamTrigger } from "./dream-trigger";
 
 let captured: Parameters<typeof executors.createDreamTaskExecutor>[0];
@@ -26,12 +27,13 @@ beforeAll(async () => {
             location: { directory: "/throwaway/issue709" },
             session: { get: async () => ({ location: { directory: "/throwaway/issue709" } }) },
             event: {
-                subscribe: async function* () {
+                subscribe: async function* ({ signal }: { signal: AbortSignal }) {
                     yield {
                         type: "session.execution.succeeded",
                         data: { sessionID: "ses709dream" },
                     };
                     complete();
+                    await aborted(signal);
                 },
             },
         } as never,

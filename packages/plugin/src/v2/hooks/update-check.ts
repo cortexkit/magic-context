@@ -5,6 +5,7 @@ import { getLatestVersion } from "../../hooks/auto-update-checker/checker";
 import { compareSemverCore } from "../../hooks/auto-update-checker/semver";
 import { log } from "../../shared/logger";
 import { pushNotification } from "../../shared/rpc-notifications";
+import { startEventSubscriptionWorker } from "./event-subscription-worker";
 import type { V2Context } from "./types";
 
 export const UPDATE_EVENT_TYPES = ["session.execution.succeeded"] as const;
@@ -59,51 +60,42 @@ export function startUpdateChecks(
             : getLatestVersion("latest", { signal });
     },
 ) {
-    const controller = new AbortController();
     let lastCheckAt: unknown;
     let loaded = false;
-    const done = (async () => {
-        try {
-            for await (const value of context.event.subscribe({
-                signal: controller.signal,
-                types: UPDATE_EVENT_TYPES,
-            })) {
-                if (controller.signal.aborted) break;
-                if ((value as { type?: string } | null)?.type !== UPDATE_EVENT_TYPES[0]) continue;
-                if (
-                    loaded &&
-                    typeof lastCheckAt === "number" &&
-                    Date.now() - lastCheckAt < 60 * 60 * 1000
-                )
-                    continue;
-                // Re-read at expiry so another host's newer check still suppresses ours.
-                lastCheckAt = await context.storage.get("version-check-at");
-                loaded = true;
-                if (typeof lastCheckAt === "number" && Date.now() - lastCheckAt < 60 * 60 * 1000)
-                    continue;
-                const now = Date.now();
-                await context.storage.set("version-check-at", now);
-                lastCheckAt = now;
-                const latest = await check(controller.signal);
-                const current = packageInfo().version;
-                const comparison = latest ? compareSemverCore(latest, current) : null;
-                if (latest && !controller.signal.aborted && comparison !== null && comparison > 0) {
-                    pushNotification("toast", {
-                        message: formatUpdateAvailableMessage(latest, current),
-                        variant: "info",
-                    });
-                }
-            }
-        } catch (error) {
-            if (!controller.signal.aborted)
-                log("[magic-context] v2 update check unavailable", error);
-        }
-    })();
-    return {
-        done,
-        async dispose() {
-            controller.abort();
-            await done;
+    return startEventSubscriptionWorker(
+        context.event,
+        UPDATE_EVENT_TYPES,
+        {
+            subscriptionEnded: (error) =>
+                log("[magic-context] v2 update event subscription ended; retrying", error),
+            handlerFailed: (error) => log("[magic-context] v2 update check unavailable", error),
         },
-    };
+        async (value, signal) => {
+            if ((value as { type?: string } | null)?.type !== UPDATE_EVENT_TYPES[0]) return false;
+            if (
+                loaded &&
+                typeof lastCheckAt === "number" &&
+                Date.now() - lastCheckAt < 60 * 60 * 1000
+            )
+                return false;
+            // Re-read at expiry so another host's newer check still suppresses ours.
+            lastCheckAt = await context.storage.get("version-check-at");
+            loaded = true;
+            if (typeof lastCheckAt === "number" && Date.now() - lastCheckAt < 60 * 60 * 1000)
+                return true;
+            const now = Date.now();
+            await context.storage.set("version-check-at", now);
+            lastCheckAt = now;
+            const latest = await check(signal);
+            const current = packageInfo().version;
+            const comparison = latest ? compareSemverCore(latest, current) : null;
+            if (latest && !signal.aborted && comparison !== null && comparison > 0) {
+                pushNotification("toast", {
+                    message: formatUpdateAvailableMessage(latest, current),
+                    variant: "info",
+                });
+            }
+            return true;
+        },
+    );
 }

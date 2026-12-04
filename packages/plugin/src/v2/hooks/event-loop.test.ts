@@ -29,6 +29,7 @@ import { resetOpenCodeDbPathStateForTesting } from "../../shared/opencode-db-pat
 import { Database } from "../../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import { getWorkerShutdownStats } from "../../shared/worker-shutdown";
+import { aborted } from "../event-subscription.fixture";
 import { HostFoldIdle } from "../fold/idle";
 import { NativeFoldReplay } from "../fold/native-replay";
 import { HiddenModelActivity } from "../hidden-model-activity";
@@ -41,13 +42,6 @@ type Event = { type: string; data: { sessionID: string; assistantMessageID?: str
 const sessionID = "ses-event-usage";
 const succeeded: Event = { type: "session.execution.succeeded", data: { sessionID } };
 const deleted: Event = { type: "session.deleted", data: { sessionID: "ses-deleted" } };
-
-function aborted(signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return Promise.resolve();
-    return new Promise((resolve) =>
-        signal.addEventListener("abort", () => resolve(), { once: true }),
-    );
-}
 
 async function until(predicate: () => boolean) {
     const deadline = Date.now() + 2000;
