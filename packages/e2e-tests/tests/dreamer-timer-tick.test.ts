@@ -34,8 +34,9 @@ let h: ScenarioHarness;
 const SCHEDULED_TASK = "promote-primers";
 
 /**
- * The timer's first pass waits out the boot-quiet period before it runs, so the
- * watchdog allows ten boot-quiet periods for the task's ledger entry to arrive.
+ * The timer's first pass waits out the boot-quiet period (the pause after
+ * start-up during which no scheduled task may run) before it runs, so the
+ * watchdog allows ten such periods for the task's ledger entry to arrive.
  */
 const TICK_WAIT_MS = 20 * 60_000;
 

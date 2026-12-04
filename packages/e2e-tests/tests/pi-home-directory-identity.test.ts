@@ -129,8 +129,8 @@ describe("pi started in the home directory", () => {
             expect(turn.stdout).toContain("Home index milestone seen.");
 
             // Inspect the real bundle after the common index backfill and one
-            // complete turn, when an OpenCode continuation would normally have
-            // run. This snapshot cannot prove a file was never opened. The joined
+            // complete turn, when the import or backfill of an OpenCode store
+            // would normally have run. This snapshot cannot prove a file was never opened. The joined
             // proof is "Pi startup maps FTS rows without importing or backfilling
             // the OpenCode store" in startup-maintenance-policy.test.ts.
             const databases = openDatabasePaths(pid).sort();
