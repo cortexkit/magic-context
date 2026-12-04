@@ -1,6 +1,7 @@
 interface CommandHelp {
     description: string;
     writes?: string;
+    details?: string;
     options?: Record<string, string>;
     required?: string;
 }
@@ -30,7 +31,8 @@ const mergeIdentityHelp: CommandHelp = {
 export const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
     "": {
         description:
-            "Set up and maintain Magic Context. Add --help to any command to see its options.",
+            "Set up and maintain Magic Context. Run with npx @cortexkit/magic-context@latest. Add --help to any command to see its options.",
+        details: "With no command (or with help), show this overview.",
         options: { "--version, -v": "Print the CLI version and exit." },
     },
     setup: {
@@ -51,7 +53,7 @@ export const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
             "--fix":
                 "Repair supported store or config issues on OpenCode 1 and 2 and Pi, and clear stale plugin caches on OpenCode 2 and Pi. Oh My Pi repairs need --force.",
             "--force":
-                "Force plugin cache cleanup on OpenCode 1 and 2 and Pi, even when current; on Oh My Pi, repair host and Magic Context settings.",
+                "Clear plugin caches even when current on OpenCode 1 and 2; on Pi, repair settings and force cache cleanup; on Oh My Pi, repair host and Magic Context settings.",
             "--clear":
                 "Choose which installed hosts’ plugin caches to delete, then confirm (all hosts).",
             "--verbose": "Print long listings in full (OpenCode 1 and 2).",
@@ -110,18 +112,20 @@ export const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
     "doctor merge-identities": mergeIdentityHelp,
     "doctor merge-identity": {
         ...mergeIdentityHelp,
-        description: "Alias for doctor merge-identities. " + mergeIdentityHelp.description,
+        description: `Alias for doctor merge-identities. ${mergeIdentityHelp.description}`,
     },
     "doctor migrate": {
-        description: "Copy an OpenCode session into a new Pi or Oh My Pi session.",
+        description: "Copy an OpenCode 1 session into a new Pi or Oh My Pi session.",
         writes: "Creates a session JSONL file and copies Magic Context summaries and facts into context.db under the new session ID.",
+        details:
+            "Keeps text, reasoning text, tool calls and results, and token counts. It omits file contents and reasoning signatures. If interrupted, the next migration or plain doctor run resumes or cleans up the incomplete copy.",
         required: "--from opencode --to <pi|omp> --session <id>",
         options: {
             "--from opencode": "Use OpenCode as the source (required).",
             "--to <pi|omp>": "Choose Pi or Oh My Pi as the destination (required).",
             "--session <id>": "Copy this OpenCode session (required).",
             "--max-messages <n>":
-                "Copy at most this many source messages (a positive whole number).",
+                "Copy at most this many of the most recent source messages (a positive whole number).",
             "--dry-run": "Preview the migration without writing files or database rows.",
         },
     },
@@ -190,6 +194,7 @@ export function renderHelp(path: string): string {
     if (children.length) lines.push(`       ${invocation} <command> [options]`);
     lines.push("", command.description);
     if (command.writes) lines.push("", command.writes);
+    if (command.details) lines.push("", command.details);
     lines.push("", "Options:");
     for (const [option, description] of Object.entries(command.options ?? {})) {
         lines.push(`  ${option}  ${description}`);
@@ -204,4 +209,8 @@ export function renderHelp(path: string): string {
         }
     }
     return lines.join("\n");
+}
+
+export function helpHint(path: string): string {
+    return `Run \`magic-context ${path} --help\` for usage.`;
 }

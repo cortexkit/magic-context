@@ -19,6 +19,7 @@ import {
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import { inspectWindowsProcessesSync } from "@magic-context/core/shared/rpc-utils";
 
+import { helpHint } from "../lib/cli-help";
 import { confirm } from "../lib/prompts";
 
 export const PRUNE_DISCOVERY_COMMAND = "magic-context doctor --prune-discovery";
@@ -134,7 +135,9 @@ export async function runPruneDiscoveryCli(
 ): Promise<number> {
     for (const arg of args) {
         if (!["--prune-discovery", "--yes", "-y"].includes(arg)) {
-            throw new Error(`Unknown doctor --prune-discovery option: ${arg}`);
+            throw new Error(
+                `Unknown doctor --prune-discovery option: ${arg}\n${helpHint("doctor --prune-discovery")}`,
+            );
         }
     }
     const yes = args.includes("--yes") || args.includes("-y");

@@ -11,6 +11,8 @@ npx @cortexkit/magic-context@latest doctor
 
 Add `--force` to auto-fix what it can. Add `--issue` to generate a sanitized bug report.
 
+To list the available checks and repairs without running them, use `npx @cortexkit/magic-context@latest doctor --help`. Each subcommand has its own help; for example, `npx @cortexkit/magic-context@latest doctor store init --help` explains when the command creates a database, and `npx @cortexkit/magic-context@latest doctor --prune-discovery --help` explains which connection records it can remove.
+
 ---
 
 ## Plugin not loading

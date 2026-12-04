@@ -39,6 +39,7 @@ import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path"
 import { assertOpenCodeStoreGeneration } from "@magic-context/core/shared/opencode-db-path";
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 
+import { hasHelpFlag, renderHelp } from "../lib/cli-help";
 import {
     backupDatabaseSnapshot,
     getPersistedSchemaVersion,
@@ -492,24 +493,7 @@ function valueAfter(args: string[], flag: string): string | null {
 }
 
 function printMigrateSessionHelp(): void {
-    console.log("");
-    console.log("  doctor migrate-session — re-home an OpenCode session to another directory");
-    console.log("");
-    console.log("  Required:");
-    console.log("    --session <id>     OpenCode session id (ses_...)");
-    console.log("    --to <dir>         Target working directory");
-    console.log("");
-    console.log("  Optional:");
-    console.log("    --memories <a>     Non-interactive memory action:");
-    console.log("                       move-all | move-originated | copy-all |");
-    console.log("                       copy-originated | leave");
-    console.log("    --dry-run          Show the plan; write nothing");
-    console.log("    --yes              Skip the 'OpenCode stopped?' confirmation");
-    console.log("");
-    console.log("  Example:");
-    console.log("    npx @cortexkit/magic-context@latest doctor migrate-session \\");
-    console.log("        --session ses_xxx --to ~/Work/Projects/CortexKit/benchmarks --dry-run");
-    console.log("");
+    console.log(renderHelp("doctor migrate-session"));
 }
 
 async function promptMemoryAction(plan: MigrateSessionPlan): Promise<MemoryAction> {
@@ -538,7 +522,7 @@ async function promptMemoryAction(plan: MigrateSessionPlan): Promise<MemoryActio
 }
 
 export async function runMigrateSessionCli(args: string[]): Promise<number> {
-    if (args.includes("--help") || args.includes("-h")) {
+    if (hasHelpFlag(args)) {
         printMigrateSessionHelp();
         return 0;
     }

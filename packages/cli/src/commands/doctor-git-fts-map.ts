@@ -12,6 +12,7 @@ import {
     ensureStorageDirectorySync,
     writeStorageFileSync,
 } from "@magic-context/core/shared/storage-permissions";
+import { hasHelpFlag, helpHint, renderHelp } from "../lib/cli-help";
 import {
     getPersistedSchemaVersion,
     openExistingContextDatabase,
@@ -236,10 +237,8 @@ export function runDoctorGitFtsMap(
 }
 
 export function runDoctorGitFtsMapCli(args: string[]): number {
-    if (args.includes("--help") || args.includes("-h")) {
-        console.log(
-            "Usage: magic-context doctor git-fts-map [--repair] [--backup-root <dir>]\nRead-only inventory diagnosis by default. --repair requires all hosts stopped and backs up both stores before rewriting only the map. Never rebuilds FTS or advances a schema ledger.",
-        );
+    if (hasHelpFlag(args)) {
+        console.log(renderHelp("doctor git-fts-map"));
         return 0;
     }
     const options: Options = {};
@@ -249,6 +248,7 @@ export function runDoctorGitFtsMapCli(args: string[]): number {
             options.backupRoot = args[++i];
         else {
             console.error(`Unknown/incomplete git-fts-map option: ${args[i]}`);
+            console.error(helpHint("doctor git-fts-map"));
             return 2;
         }
     }

@@ -21,6 +21,7 @@ import {
     openStorageFileSync,
 } from "@magic-context/core/shared/storage-permissions";
 
+import { hasHelpFlag, renderHelp } from "../lib/cli-help";
 import { CLI_SCHEMA_FLOOR_VERSION } from "../lib/database-access";
 import { type PromptIO, promptIO } from "../lib/prompts";
 import {
@@ -552,18 +553,6 @@ function reportSafetyRefusal(
     return REPAIR_DB_EXIT.refused;
 }
 
-function printHelp(): void {
-    console.log("Usage: magic-context doctor repair-db");
-    console.log("");
-    console.log("Back up and salvage the shared context.db using SQLite .recover.");
-    console.log(
-        "If salvage is impossible, an empty reset is offered with a separate confirmation.",
-    );
-    console.log(
-        "Salvage needs a sqlite3 shell built with SQLITE_ENABLE_DBPAGE_VTAB; without one, the command backs up and stops without modifying the database.",
-    );
-}
-
 export async function runRepairDb(options: RunRepairDbOptions = {}): Promise<RepairDbExitCode> {
     const prompts = options.prompts ?? promptIO;
     const deps: RepairDbDeps = { ...DEFAULT_DEPS, ...options.deps };
@@ -782,8 +771,8 @@ export async function runRepairDbCli(
     args: string[],
     options: RunRepairDbOptions = {},
 ): Promise<RepairDbExitCode> {
-    if (args.includes("--help") || args.includes("-h")) {
-        printHelp();
+    if (hasHelpFlag(args)) {
+        console.log(renderHelp("doctor repair-db"));
         return REPAIR_DB_EXIT.salvaged;
     }
     return runRepairDb(options);

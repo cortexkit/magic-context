@@ -294,3 +294,54 @@ test("every dispatched command has its own side-effect-free help", async () => {
         restore();
     }
 });
+
+test("existing option refusals name the option and point to command help", async () => {
+    const errors: string[] = [];
+    const stderr = spyOn(console, "error").mockImplementation((line) => errors.push(line));
+    const sqlite = spyOn(preflight, "runSqlitePreflight").mockResolvedValue(true);
+    try {
+        const results = [];
+        for (const [path, status] of [
+            ["doctor store", 1],
+            ["doctor store init", 1],
+            ["doctor single-store", 1],
+            ["doctor single-store migrate", 1],
+            ["doctor single-store repair-history", 1],
+            ["doctor merge-identities", 1],
+            ["doctor migrate", 1],
+            ["doctor git-fts-map", 2],
+            ["doctor --prune-discovery", 1],
+        ] as const) {
+            for (const option of ["--json", "--not-an-option"]) {
+                errors.length = 0;
+                const code = await main([...path.split(" "), option]).catch((error: unknown) => {
+                    // The executable prints thrown errors and exits 1.
+                    errors.push(error instanceof Error ? error.message : String(error));
+                    return 1;
+                });
+                const text = errors.join("\n");
+                results.push({
+                    path,
+                    option,
+                    status,
+                    code,
+                    namesOption: text.includes(option),
+                    pointsToHelp: text.includes(`magic-context ${path} --help`),
+                });
+            }
+        }
+        expect(results).toEqual(
+            results.map(({ path, option, status }) => ({
+                path,
+                option,
+                status,
+                code: status,
+                namesOption: true,
+                pointsToHelp: true,
+            })),
+        );
+    } finally {
+        sqlite.mockRestore();
+        stderr.mockRestore();
+    }
+});

@@ -9,6 +9,7 @@ import {
     openDatabase,
     resolveDatabasePath,
 } from "@magic-context/core/features/magic-context/storage-db";
+import { helpHint } from "../lib/cli-help";
 import { openExistingDatabase } from "../lib/database-access";
 import { availableDiskBytes, checkDiskSpace, existingDirectoryAncestor } from "../lib/disk-space";
 import { probeHostProcessesUsing } from "./doctor-opencode2-cache";
@@ -347,6 +348,8 @@ export function runDoctorSingleStore(
 }
 
 export function runDoctorSingleStoreCli(args: string[]): number {
+    // Register new subcommands in the CLI dispatch registry and help table.
+    // The help census walks the registry, not the branches inside this runner.
     const prefer: string[] = [];
     const preferHistory: string[] = [];
     const options: SingleStoreOptions = { prefer, preferHistory };
@@ -355,17 +358,20 @@ export function runDoctorSingleStoreCli(args: string[]): number {
         const parsed = parseRepairHistoryArgs(args);
         if (typeof parsed === "string") {
             console.error(parsed);
-            console.error(
-                "Usage: magic-context doctor single-store repair-history --from-backup <dir> [--session <id>]... [--apply [--live]]",
-            );
+            console.error(helpHint("doctor single-store repair-history"));
             return 1;
         }
         return runDoctorSingleStoreRepair(parsed);
     }
     if (command !== "migrate") {
-        console.error(
-            "Usage: magic-context doctor single-store migrate [options] | repair-history --from-backup <dir> [options]",
-        );
+        if (command?.startsWith("-")) {
+            console.error(`Unknown option: ${command}`);
+            console.error(helpHint("doctor single-store"));
+        } else {
+            console.error(
+                "Usage: magic-context doctor single-store migrate [options] | repair-history --from-backup <dir> [options]",
+            );
+        }
         return 1;
     }
     for (let i = 0; i < args.length; i++) {
@@ -382,6 +388,7 @@ export function runDoctorSingleStoreCli(args: string[]): number {
             const value = args[++i];
             if (!value || value.startsWith("--")) {
                 console.error(`Missing value for ${arg}`);
+                console.error(helpHint("doctor single-store migrate"));
                 return 1;
             }
             if (arg === "--ck-mc") options.ckMc = value;
@@ -392,11 +399,13 @@ export function runDoctorSingleStoreCli(args: string[]): number {
                         ? "--prefer requires <project>=store|context"
                         : "--prefer-history requires <session>=store|context",
                 );
+                console.error(helpHint("doctor single-store migrate"));
                 return 1;
             } else if (arg === "--prefer") prefer.push(value);
             else preferHistory.push(value);
         } else {
             console.error(`Unknown option: ${arg}`);
+            console.error(helpHint("doctor single-store migrate"));
             return 1;
         }
     }

@@ -5,6 +5,7 @@ import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path"
 import { assertOpenCodeStoreGeneration } from "@magic-context/core/shared/opencode-db-path";
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 import { writeFileAtomic } from "../lib/atomic-write";
+import { helpHint, renderHelp } from "../lib/cli-help";
 import {
     getPersistedSchemaVersion,
     openExistingContextDatabase,
@@ -1596,40 +1597,7 @@ export function parseMigrateArgs(args: string[]): MigrateCliOptions {
 }
 
 export function printMigrateHelp(): void {
-    console.log(`
-  Magic Context doctor migrate
-  ─────────────────────────────
-
-  Copy OpenCode session message content into a new Pi-compatible JSONL session,
-  PLUS the source session's Magic Context state (compartments + facts)
-  into the shared cortexkit database under the new session id.
-
-  Supported pairs:
-    --from opencode --to pi
-    --from opencode --to omp
-
-  Usage:
-    npx @cortexkit/magic-context@latest doctor migrate \\
-      --from opencode --to <pi|omp> --session ses_xxx [--max-messages N] [--dry-run]
-
-  Fidelity:
-    - text, reasoning text, tool calls, and tool results are preserved
-    - assistant 'usage' fields carry real input/output/cache token counts
-      from the source so Pi's getContextUsage() reports realistic numbers
-    - reasoning signatures are stripped; step-start/step-finish are skipped
-    - file bytes are replaced with <file omitted: name> markers
-    - compartments + session_facts are copied to the new Pi session_id;
-      compartment boundary message IDs are remapped to the corresponding
-      Pi entry IDs (nearest-at-or-before for boundaries that don't have
-      a direct message-level Pi entry), and compartment start/end ordinals
-      are recomputed in the ordinal basis the Pi runtime reader produces
-
-  Crash safety:
-    - each migration is tracked in the shared DB's migration_pending journal
-      and staged outside the sessions tree; an interrupted run is reconciled
-      by phase on the next 'doctor migrate' or plain 'doctor' run, reusing the
-      original Pi session id instead of minting a second one
-`);
+    console.log(renderHelp("doctor migrate"));
 }
 
 /** Human-readable summary lines for a recovery sweep (used by migrate + doctor). */
@@ -1721,7 +1689,7 @@ export async function runMigrateCli(args: string[]): Promise<number> {
             return 0;
         }
         console.error(error instanceof Error ? error.message : String(error));
-        console.error("Run `doctor migrate --help` for usage.");
+        console.error(helpHint("doctor migrate"));
         return 1;
     }
 }

@@ -23,6 +23,7 @@ import {
     ensureStorageDirectorySync,
     writeStorageFileAtomicSync,
 } from "@magic-context/core/shared/storage-permissions";
+import { helpHint } from "../lib/cli-help";
 import {
     CLI_SCHEMA_FLOOR_VERSION,
     openExistingContextDatabase,
@@ -413,7 +414,15 @@ export interface MergeIdentityDeps {
 }
 
 export function runMergeIdentityCli(args: string[], deps: Partial<MergeIdentityDeps> = {}): number {
-    const options = parseMergeIdentityArgs(args);
+    let options: MergeIdentityCliOptions;
+    try {
+        options = parseMergeIdentityArgs(args);
+    } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        throw new Error(`${error.message}\n${helpHint("doctor merge-identities")}`, {
+            cause: error,
+        });
+    }
     if (options.from && !/^(git|dir):/.test(options.from)) {
         // A source folder names its historical folder key, even if it is now a git repo or gone.
         options.from = directoryFallback(options.from);
