@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
@@ -78,6 +78,7 @@ struct State {
     replies: HashMap<SessionRef, VecDeque<CachedAnswer>>,
     reaping_replies: bool,
     memory_jobs: HashMap<u64, HashSet<SessionRef>>,
+    wrapup_stops: HashMap<SessionRef, u64>,
 }
 
 struct CachedAnswer {
@@ -126,9 +127,34 @@ tokio::task_local! {
     static WORK: Work;
 }
 
-struct Work {
+pub(crate) struct Work {
     sessions: Arc<Sessions>,
     id: u64,
+}
+
+impl Work {
+    pub(crate) async fn run<T>(self, work: impl Future<Output = T>) -> T {
+        WORK.scope(self, work).await
+    }
+}
+
+/// Keeps timer launches out between stop admission and the worker recording
+/// the stop. Dropping a discarded job also clears its mark.
+pub(crate) struct WrapupStop {
+    sessions: Weak<Sessions>,
+    owner: SessionRef,
+    ticket: u64,
+}
+
+impl Drop for WrapupStop {
+    fn drop(&mut self) {
+        if let Some(sessions) = self.sessions.upgrade() {
+            let mut state = sessions.0.lock().unwrap();
+            if state.wrapup_stops.get(&self.owner) == Some(&self.ticket) {
+                state.wrapup_stops.remove(&self.owner);
+            }
+        }
+    }
 }
 
 impl Drop for Work {
@@ -194,6 +220,24 @@ impl Sessions {
         if memory_job.is_some_and(|job| state.memory_jobs[&job].contains(owner)) {
             return None;
         }
+        Some(self.register_locked(&mut state, owner, kind, stage))
+    }
+
+    pub(crate) fn register_wrapup_retry(self: &Arc<Self>, owner: &SessionRef) -> Option<Work> {
+        let mut state = self.0.lock().unwrap();
+        if state.wrapup_stops.contains_key(owner) {
+            return None;
+        }
+        Some(self.register_locked(&mut state, owner, Kind::Summary, None))
+    }
+
+    fn register_locked(
+        self: &Arc<Self>,
+        state: &mut State,
+        owner: &SessionRef,
+        kind: Kind,
+        stage: Option<(String, Vec<i64>)>,
+    ) -> Work {
         let id = state.next;
         state.next += 1;
         state.active.insert(
@@ -206,10 +250,10 @@ impl Sessions {
                 stop: None,
             },
         );
-        Some(Work {
+        Work {
             sessions: self.clone(),
             id,
-        })
+        }
     }
 
     pub(crate) fn memory_job(self: &Arc<Self>) -> MemoryJob {
@@ -239,12 +283,22 @@ impl Sessions {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) async fn stop(
         self: &Arc<Self>,
         owner: SessionRef,
         request_id: String,
     ) -> Arc<StopSessionReply> {
-        let mut answer = self.admit(owner, request_id);
+        self.stop_with(owner, request_id, |_| None).await
+    }
+
+    pub(crate) async fn stop_with(
+        self: &Arc<Self>,
+        owner: SessionRef,
+        request_id: String,
+        on_admit: impl FnOnce(WrapupStop) -> Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Arc<StopSessionReply> {
+        let mut answer = self.admit(owner, request_id, on_admit);
         let reply = answer
             .wait_for(Option::is_some)
             .await
@@ -254,7 +308,12 @@ impl Sessions {
         reply
     }
 
-    fn admit(self: &Arc<Self>, owner: SessionRef, request_id: String) -> Answer {
+    fn admit(
+        self: &Arc<Self>,
+        owner: SessionRef,
+        request_id: String,
+        on_admit: impl FnOnce(WrapupStop) -> Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Answer {
         let mut state = self.0.lock().unwrap();
         let now = Instant::now();
         state.expire_replies(now);
@@ -280,6 +339,7 @@ impl Sessions {
         // Register each stop under the same lock that publishes run IDs. No
         // later run can join this snapshot, even while the reply is pending.
         let deadline = now + BUDGET;
+        state.wrapup_stops.insert(owner.clone(), ticket);
         state.expire_rests(now);
         let State {
             active,
@@ -322,6 +382,11 @@ impl Sessions {
             }
         }
         drop(state);
+        let checkpoint = on_admit(WrapupStop {
+            sessions: Arc::downgrade(self),
+            owner: owner.clone(),
+            ticket,
+        });
         // The first answer remains replayable even if that route closes
         // while the parallel model readers are still collecting their ACKs.
         let sessions = Arc::downgrade(self);
@@ -356,6 +421,9 @@ impl Sessions {
                 };
                 counts[kind as usize] += 1;
                 results.push(kind.item(id, outcome));
+            }
+            if let Some(checkpoint) = checkpoint {
+                let _ = timeout_at(deadline, checkpoint).await;
             }
             tracing::info!(%request_id, summary = counts[0], memory_step = counts[1],
                 super_summary = counts[2], outcomes = ?results.iter().map(|item| item.outcome.as_str()).collect::<Vec<_>>(),

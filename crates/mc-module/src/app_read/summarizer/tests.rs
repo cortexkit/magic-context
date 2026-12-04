@@ -73,29 +73,24 @@ fn unchanged_delta() -> Update {
 }
 
 #[tokio::test(start_paused = true)]
-async fn samples_v32() {
+async fn samples_v33() {
     use super::super::tests::{check_tagged_samples, key, replica, tagged_json_samples};
 
     TEST_NOW_MS.scope(NOW, async {
         let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-        let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v31"));
+        let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v32"));
         let key = key();
         let mut replica = replica(None);
         let base = fixture_projection();
         let wrapup = Wrapup { done_messages: 40, runs_done: 2, ..Wrapup::new(NOW - 40_000, 1, 70) };
+        let mut retry = Retry::default();
+        retry.arm_fixture(NOW - 30_000);
         let fixtures = [
-            ("idle", base.clone()),
-            ("idle-counts-unknown", Projection::default()),
-            ("running", Projection { running: true, ..base.clone() }),
-            ("wrapup-running", Projection { running: true, saved: Saved { wrapup: Some(wrapup), ..base.saved.clone() }, ..base.clone() }),
-            ("waiting-account", Projection { wait: Some((Party::Account, NOW + 60_000)), ..base.clone() }),
-            ("waiting-person", Projection { wait: Some((Party::Person, NOW + 60_000)), ..base.clone() }),
-            ("waiting-capacity", Projection { wait: Some((Party::Capacity, NOW + 30_000)), ..base.clone() }),
-            ("paused", Projection { saved: Saved { pause_until_ms: Some(NOW + 30_000), ..base.saved.clone() }, ..base.clone() }),
-            ("paused-until-passed", Projection { saved: Saved { pause_until_ms: Some(NOW - 30_000), ..base.saved.clone() }, ..base.clone() }),
-            ("wrapup-finished", Projection { saved: Saved { wrapup: Some(finished()), ..base.saved.clone() }, ..base.clone() }),
-            ("wrapup-stopped", Projection { saved: Saved { wrapup: Some(ended(Ending::HistoryChanged)), ..base.saved.clone() }, ..base.clone() }),
+            ("paused", Projection { retry: Some(retry), saved: Saved { wrapup: Some(wrapup), paused: true, ..base.saved.clone() }, ..base.clone() }),
+            ("paused-no-timer", Projection { saved: Saved { paused: true, ..base.saved.clone() }, ..base.clone() }),
         ];
+        assert!(samples.remove("summarizer-paused.json").is_some());
+        assert!(samples.remove("summarizer-paused-until-passed.json").is_some());
         let params = json!({"session":key,"section":"summarizer"});
         for (name, projection) in fixtures {
             replica.update_summarizer(&key, projection);
@@ -107,17 +102,7 @@ async fn samples_v32() {
             assert!(samples.insert(format!("{name}.json"), bytes).is_none());
         }
 
-        let params = json!({"sessions":[key]});
-        let mut watch = replica.subscribe("desktop".into(), &params).unwrap();
-        assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
-                replica.update_projection(unchanged_delta(), Some(base));
-        let mut notice = watch.recv().now_or_never().unwrap().unwrap().unwrap();
-        notice["cursor"] = json!("sample:1");
-        let name = "watch-summarizer-change";
-        let sample = json!({"name":name,"request":{"method":"context.watch","params":params},"response":notice});
-        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
-        assert!(samples.insert(format!("{name}.json"), bytes).is_none());
-        check_tagged_samples(&testdata, "v32", samples);
+        check_tagged_samples(&testdata, "v33", samples);
     }).await;
 }
 
@@ -128,15 +113,21 @@ fn saved_checkpoint() -> crate::store::Durable {
             until: 901,
             last_mid: "target".into(),
         }),
+        wrapup_retry: Some({
+            let mut retry = Retry::default();
+            retry.arm_fixture(186_810);
+            retry
+        }),
         summarizer_status: Some(Saved {
             unsummarized_messages: Some(1000),
             unsummarized_tokens: Some(12_000),
-            pause_until_ms: Some(246_810),
+            paused: true,
             wrapup: Some(Wrapup {
                 done_messages: 110,
                 runs_done: 2,
                 ..Wrapup::new(123_456, 1, 900)
             }),
+            ..Default::default()
         }),
         ..Default::default()
     }
@@ -230,6 +221,7 @@ async fn summarizer_cold_legacy_target_has_no_invented_counts_or_progress() {
     let key = SessionRef::new("rollback", "fixture", "status");
     let mut legacy = saved_checkpoint();
     legacy.summarizer_status = None;
+    legacy.wrapup_retry = None;
     store.save(&key, &legacy).unwrap();
     let app = AppRead::new(Some(path), None);
     let params = json!({"session":key,"section":"summarizer"});
@@ -261,6 +253,7 @@ async fn summarizer_released_and_restarted_reads_keep_exact_progress() {
         &key,
         Projection {
             saved: checkpoint.summarizer_status.unwrap(),
+            retry: checkpoint.wrapup_retry,
             ..Default::default()
         },
     );
@@ -286,6 +279,7 @@ async fn summarizer_pre_user_before_setup_does_not_retire_a_finished_wrapup() {
     let key = SessionRef::new("rollback", "fixture", "status");
     let mut checkpoint = saved_checkpoint();
     checkpoint.wrapup_target = None;
+    checkpoint.wrapup_retry = None;
     checkpoint.summarizer_status.as_mut().unwrap().wrapup = Some(finished());
     store.save(&key, &checkpoint).unwrap();
     let module = crate::module::Module::new(
@@ -355,11 +349,11 @@ async fn summarizer_watch_only_hints_for_its_watched_fields() {
                     "account deadline" => projection.wait = Some((Party::Account, NOW + 200)),
                     "paused" => {
                         projection.wait = None;
-                        projection.saved.pause_until_ms = Some(NOW - 1);
+                        projection.saved.paused = true;
                     }
                     "wrapup" => {
                         projection.running = true;
-                        projection.saved.pause_until_ms = None;
+                        projection.saved.paused = false;
                         projection.saved.wrapup = Some(Wrapup::new(NOW, 1, 25));
                     }
                     "publish and restart" => {
@@ -389,6 +383,59 @@ async fn summarizer_watch_only_hints_for_its_watched_fields() {
             projection.saved.unsummarized_tokens = Some(41);
             replica.update_projection(unchanged_delta(), Some(projection));
             assert!(watch.recv().now_or_never().is_none());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_status_and_hints_show_armed_fired_and_spent_retry() {
+    use super::super::tests::{key, replica};
+
+    TEST_NOW_MS
+        .scope(NOW, async {
+            let key = key();
+            let mut replica = replica(None);
+            let mut watch = replica
+                .subscribe("desktop".into(), &json!({"sessions":[key]}))
+                .unwrap();
+            assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+            let mut retry = Retry::default();
+            retry.arm_fixture(NOW);
+            let next = retry.next().unwrap().at_ms;
+            let mut paused = fixture_projection();
+            paused.saved.paused = true;
+            paused.saved.wrapup = Some(Wrapup::new(NOW - 1000, 1, 25));
+            replica.update_projection(unchanged_delta(), Some(paused.clone()));
+            assert!(watch.recv().now_or_never().is_some());
+            assert!(status(&mut replica, &key).get("until_ms").is_none());
+
+            let mut armed = paused.clone();
+            armed.retry = Some(retry);
+            let mut running = paused.clone();
+            running.running = true;
+            let mut spent = paused;
+            spent.retry = Some(
+                serde_json::from_value(json!({"tries":6,"next":null,"stopped":false})).unwrap(),
+            );
+            for (projection, state, until) in [
+                (armed, "paused", Some(next)),
+                (running, "running", None),
+                (spent, "paused", None),
+            ] {
+                replica.update_projection(unchanged_delta(), Some(projection.clone()));
+                let hint = watch
+                    .recv()
+                    .now_or_never()
+                    .expect("timer change hint")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hint["sessions"], json!([key]));
+                let row = status(&mut replica, &key);
+                assert_eq!(row["state"], state);
+                assert_eq!(row.get("until_ms").and_then(Value::as_i64), until);
+                replica.update_projection(unchanged_delta(), Some(projection));
+                assert!(watch.recv().now_or_never().is_none());
+            }
         })
         .await;
 }
@@ -450,7 +497,7 @@ async fn summarizer_wait_expiry_hints_but_failure_pause_is_not_a_wall_clock_time
                 .unwrap();
             assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
             let mut projection = fixture_projection();
-            projection.saved.pause_until_ms = Some(NOW + 5);
+            projection.saved.legacy_pause = Some(NOW + 5);
             projection.wait = Some((Party::Account, NOW + 10));
             replica.update_summarizer(&key, projection.clone());
             assert_eq!(status(&mut replica, &key)["state"], "waiting");
@@ -464,7 +511,7 @@ async fn summarizer_wait_expiry_hints_but_failure_pause_is_not_a_wall_clock_time
             TEST_NOW_MS
                 .scope(NOW + 10, async {
                     assert_eq!(status(&mut replica, &key)["state"], "paused");
-                    assert_eq!(status(&mut replica, &key)["until_ms"], NOW + 5);
+                    assert!(status(&mut replica, &key).get("until_ms").is_none());
                 })
                 .await;
         })

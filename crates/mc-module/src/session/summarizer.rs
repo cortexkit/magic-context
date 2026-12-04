@@ -437,6 +437,10 @@ impl Session {
             .sum();
         self.summarizing = true;
         self.wrapup_attempt = false;
+        self.wrapup_charged_retry = false;
+        if let Some(retry) = &mut self.wrapup_retry {
+            retry.started(false);
+        }
         tracing::info!(
             session = %self.key.session,
             first_ordinal = %from,
@@ -619,7 +623,10 @@ impl Session {
     /// refused turn. A refused try leaves nothing to retry until a newer
     /// message arrives.
     pub(super) fn account_wait_admits(&mut self, usage: f64) -> Option<AccountAdmit> {
-        let now = crate::summary::account_wait::now_ms();
+        self.account_wait_admits_at(usage, crate::summary::account_wait::now_ms())
+    }
+
+    pub(super) fn account_wait_admits_at(&mut self, usage: f64, now: i64) -> Option<AccountAdmit> {
         let newest =
             crate::neutral::last_request_entry(self.index.entries()).map(|entry| entry.mid.clone());
         let session = &self.key.session;
@@ -729,6 +736,7 @@ impl Session {
             wait,
             emergency_at,
         ));
+        self.move_wrapup_deadline_to_wait();
     }
 
     /// The session's summaries wait for an account right now.
@@ -758,6 +766,12 @@ impl Session {
         mut result: Result<Option<run::Summarized>, run::SummaryError>,
         now_ms: i64,
     ) -> Option<run::Continuation> {
+        use super::wrapup_retry::Cause;
+
+        let session_stopped = result.as_ref().is_err_and(run::SummaryError::is_stopped);
+        if session_stopped && self.wrapup_attempt {
+            self.stop_wrapup_retry();
+        }
         let stopped = match result {
             Err(run::SummaryError::SessionStopped(error)) => {
                 result = Err(*error);
@@ -795,6 +809,7 @@ impl Session {
                 }
                 self.restore_floor_lift(lift);
                 self.record_no_progress(settings);
+                self.wrapup_without_publication(now_ms, Cause::Empty);
                 return None;
             }
             // A wait or a proven never-run send says nothing against the
@@ -802,6 +817,7 @@ impl Session {
             // protected-tail floor state, and use the retry deadline
             // without recording a summary failure.
             Err(run::SummaryError::AccountWait(wait) | run::SummaryError::NeverRan(wait)) => {
+                let party = wait.party();
                 if let Some(reservation) = reservation {
                     self.drain.release(reservation);
                 }
@@ -815,6 +831,7 @@ impl Session {
                     .flatten()
                     .map(|entry| entry.mid.clone());
                 self.account_refused_at(wait, emergency_at);
+                self.wrapup_without_publication(now_ms, Cause::Waiting(party));
                 return None;
             }
             // The summarizer failed: the reservation stays spent, so a broken
@@ -839,6 +856,7 @@ impl Session {
                     tracing::warn!(session = %self.key.session, %error, "ck-mc: session: summary failed");
                     self.record_summary_failure(error);
                 }
+                self.wrapup_without_publication(now_ms, Cause::Failure);
                 return None;
             }
         };
@@ -854,6 +872,7 @@ impl Session {
             }
             self.restore_floor_lift(lift);
             self.record_no_progress(settings);
+            self.wrapup_without_publication(now_ms, Cause::Empty);
             return None;
         }
         // The facts are candidates for the second turn, stored with the
@@ -872,7 +891,7 @@ impl Session {
             Some(true) => {}
             Some(false) => {
                 publication.error = "the covered transcript no longer matches".into();
-                self.give_up_publication(publication);
+                self.give_up_publication(publication, now_ms);
                 return None;
             }
             None => {
@@ -892,7 +911,7 @@ impl Session {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 match self.publication_is_current(client, &publication).await {
                     Some(false) => {
-                        self.give_up_publication(publication);
+                        self.give_up_publication(publication, now_ms);
                         return None;
                     }
                     None => break,
@@ -938,7 +957,7 @@ impl Session {
         match self.publication_is_current(client, &publication).await {
             Some(true) => {}
             Some(false) => {
-                self.give_up_publication(*publication);
+                self.give_up_publication(*publication, now_ms);
                 return None;
             }
             None => {
@@ -988,7 +1007,7 @@ impl Session {
         .map(|entries| source.matches(&entries))
     }
 
-    fn give_up_publication(&mut self, publication: PendingPublication) {
+    fn give_up_publication(&mut self, publication: PendingPublication, now_ms: i64) {
         if let Some(telemetry) = &publication.result.telemetry {
             telemetry.stale();
         }
@@ -1002,6 +1021,7 @@ impl Session {
             publication.error
         );
         self.record_summary_failure(error);
+        self.wrapup_without_publication(now_ms, super::wrapup_retry::Cause::Failure);
     }
 
     fn record_summary_failure(&mut self, error: String) {

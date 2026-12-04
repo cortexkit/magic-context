@@ -760,8 +760,9 @@ async fn summarizer_status_keeps_wrapup_during_wait_failure_and_session_stop() {
             assert_eq!(paused["wrapup"], initial);
             assert!(paused["until_ms"].as_i64().is_some());
             assert!(!paused.to_string().contains("not for the apps"));
+            assert_eq!(paused["until_ms"], now + 60_000);
             let mut next = text(25, "new history");
-            next.written_at = paused["until_ms"].as_u64().unwrap() + 1;
+            next.written_at = 120_000;
             session.index.extend([next]);
             assert!(session.pending_wrapup_summary(&settings).is_some());
             session
@@ -776,6 +777,7 @@ async fn summarizer_status_keeps_wrapup_during_wait_failure_and_session_stop() {
                 .await;
             let stopped = summarizer_row(&mut session, now);
             assert_eq!(stopped["state"], "paused");
+            assert!(stopped.get("until_ms").is_none());
             assert_eq!(stopped["wrapup"], initial);
         })
         .await;
@@ -924,6 +926,160 @@ async fn wrapup_preview_survives_append_notice_and_uses_current_boundary_and_fac
     assert_eq!(facts[1].data.value, Some(2400.0));
     assert_eq!(facts[2].data.value, Some(2.0));
     assert_eq!(session.pending_wrapup_summary(&settings).unwrap().until, 25);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_notices_keep_both_message_clock_holds() {
+    for failed in [false, true] {
+        let (mut session, client, settings) = ready();
+        session.index_ready = true;
+        session.view_anchor = true;
+        schedule(&mut session, &client, &settings, 0).await;
+        assert!(session.pending_wrapup_summary(&settings).is_some());
+        let result = if failed {
+            Err(run::SummaryError::Failed("fixture failure".into()))
+        } else {
+            Ok(None)
+        };
+        session
+            .summary_finished(&client, &settings, result, 100000)
+            .await;
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        assert!(
+            session.decide_notice(&settings).summary.is_none(),
+            "notice kept the hold: failed={failed}"
+        );
+        let mut newer = text(25, "new user prompt");
+        newer.written_at = 120_000;
+        session.index.extend([newer]);
+        let run = session
+            .decide_notice(&settings)
+            .summary
+            .expect("new message releases the hold");
+        assert_eq!(run.trigger, Some("wrapup"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_publication_resets_retry_count() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    session.conditions.context_window = 1000;
+    session.conditions.output_reserve = 0;
+    schedule(&mut session, &client, &settings, 0).await;
+    assert!(session.pending_wrapup_summary(&settings).is_some());
+    let now = 100_000;
+    session
+        .summary_finished(&client, &settings, Ok(None), now)
+        .await;
+    let deadline = session.wrapup_retry_deadline().unwrap();
+    let first = session
+        .fire_wrapup_retry(&settings, deadline, deadline.at_ms)
+        .unwrap();
+    assert!(first.until < 25);
+    publish(&mut session, &client, &settings, first.from, first.until).await;
+    assert!(session.pending_wrapup_summary(&settings).is_some());
+    let now = deadline.at_ms;
+    session
+        .summary_finished(&client, &settings, Ok(None), now)
+        .await;
+    assert_eq!(session.wrapup_retry_deadline().unwrap().at_ms, now + 60_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_older_failed_child_arms_the_first_retry() {
+    for ordinary in [true, false] {
+        let (mut session, client, settings) = ready();
+        session.index_ready = true;
+        if ordinary {
+            session.begin_summary(&settings, 1, 5, false, false);
+        } else {
+            schedule(&mut session, &client, &settings, 0).await;
+            assert!(session.pending_wrapup_summary(&settings).is_some());
+        }
+        let p = preview_keep(&mut session, &client, &settings, Some(2)).await;
+        let request = wire::ModuleRunRequest::new(
+            request(&session, Some(2)),
+            p.version,
+            "accept-while-running",
+        );
+        assert_eq!(
+            session
+                .command_run(&client, &settings, &request)
+                .await
+                .unwrap()
+                .outcome,
+            "scheduled"
+        );
+        let now = 100_000;
+        assert!(session.wrapup_retry_deadline().is_none());
+        assert!(!session.wrapup_attempt);
+        session
+            .summary_finished(&client, &settings, Ok(None), now)
+            .await;
+        let deadline = session.wrapup_retry_deadline().unwrap();
+        assert_eq!(deadline.at_ms, now + 60_000);
+        assert!(session
+            .fire_wrapup_retry(&settings, deadline, deadline.at_ms)
+            .is_some());
+        assert_eq!(summarizer_row(&mut session, now)["wrapup"]["runs_done"], 0);
+        session
+            .summary_finished(&client, &settings, Ok(None), deadline.at_ms)
+            .await;
+        assert_eq!(
+            session.wrapup_retry_deadline().unwrap().at_ms,
+            deadline.at_ms + 5 * 60_000
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_older_publication_keeps_the_immediate_continuation() {
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    session.begin_summary(&settings, 1, 5, false, false);
+    schedule(&mut session, &client, &settings, 0).await;
+    publish(&mut session, &client, &settings, 1, 5).await;
+    let row = summarizer_row(&mut session, 100_000);
+    assert_eq!(row["wrapup"]["done_messages"], 4);
+    assert_eq!(row["wrapup"]["runs_done"], 0);
+    assert!(session.wrapup_retry_deadline().is_none());
+    let next = session.pending_wrapup_summary(&settings).unwrap();
+    assert_eq!(next.from, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_yields_to_numbers_floor_and_charges_the_firing() {
+    let (mut session, _, settings) = ready();
+    session.index_ready = true;
+    let entries = session
+        .index
+        .entries()
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            entry.numbers_unknown = entry.ordinal == 24;
+            entry
+        })
+        .collect::<Vec<_>>();
+    session.index = Default::default();
+    session.index.extend(entries);
+    session.wrapup_target = Some(crate::session::wrapup::Target {
+        until: 23,
+        last_mid: "m22".into(),
+    });
+    session.restore_wrapup_retry_schedule(100_000);
+    let mut at = 100_000;
+    for delay in [1, 5, 15, 30, 60, 60] {
+        at += 60_000 * delay;
+        let deadline = session.wrapup_retry_deadline().unwrap();
+        assert_eq!(deadline.at_ms, at);
+        assert!(session.fire_wrapup_retry(&settings, deadline, at).is_none());
+        assert!(!session.summarizing);
+    }
+    assert!(session.wrapup_retry_deadline().is_none());
+    let due = session.decide_notice(&settings).summary.unwrap();
+    assert_eq!(due.trigger, Some("numbers_unknown"));
 }
 
 #[tokio::test]

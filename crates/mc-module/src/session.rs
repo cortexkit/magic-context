@@ -61,6 +61,8 @@ pub struct Session {
     build_move_hold: Option<crate::agent_data::Gated>,
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
+    wrapup_retry: Option<wrapup_retry::Retry>,
+    wrapup_charged_retry: bool,
     summarizer_status: Option<crate::app_read::summarizer::Saved>,
     wrapup_attempt: bool,
     app: crate::app_read::SessionState,
@@ -1309,6 +1311,7 @@ mod tools;
 mod user_commands;
 mod views;
 pub(crate) mod wrapup;
+pub(crate) mod wrapup_retry;
 pub(crate) use statement_order::epoch_admits;
 use statement_order::{Standing, StatedView};
 

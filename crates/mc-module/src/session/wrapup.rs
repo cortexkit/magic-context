@@ -184,6 +184,7 @@ impl Session {
             until,
             last_mid: last.mid.clone(),
         });
+        self.wrapup_retry = None;
         let started_ms = crate::summary::account_wait::now_ms();
         let from = self.summarized_through().map_or(1, |n| n + 1);
         let entries = self.index.entries();
@@ -221,13 +222,27 @@ impl Session {
     }
 
     pub(crate) fn pending_wrapup_summary(&mut self, settings: &Settings) -> Option<run::Request> {
-        if !self.command_managed() || self.wrapup_target.is_none() {
+        if !self.command_managed()
+            || self.wrapup_target.is_none()
+            || self
+                .wrapup_retry
+                .as_ref()
+                .is_some_and(wrapup_retry::Retry::stopped)
+        {
             return None;
         }
         self.summary_due(settings)
     }
 
     pub(super) fn wrapup_summary_due(&mut self, settings: &Settings) -> Option<run::Request> {
+        self.wrapup_summary_due_at(settings, None)
+    }
+
+    pub(super) fn wrapup_summary_due_at(
+        &mut self,
+        settings: &Settings,
+        retry_at: Option<i64>,
+    ) -> Option<run::Request> {
         if self.summarizing || self.has_pending_publication() || !self.features.summarizer {
             return None;
         }
@@ -250,11 +265,14 @@ impl Session {
             return None;
         }
         let target_until = target.until;
-        if self.waits_for_new_history(false) {
+        if retry_at.is_none() && self.waits_for_new_history(false) {
             return None;
         }
         let usage = pass::usage(&self.pressure()).unwrap_or(0.0) * 100.0;
-        let admitted = self.account_wait_admits(usage)?;
+        let admitted = match retry_at {
+            Some(now) => self.account_wait_admits_at(usage, now),
+            None => self.account_wait_admits(usage),
+        }?;
         let window = pass::usable_window(&self.conditions);
         let cap = trigger::per_run_cap(window, settings.execute_threshold_percentage, usage);
         let until = trigger::cap_run(
@@ -279,7 +297,11 @@ impl Session {
             usable: window,
             per_run_cap: cap,
         };
-        self.reservation = Some(self.drain.reserve_wrapup(&quota, requested)?);
+        self.reservation = Some(if retry_at.is_some() {
+            self.drain.reserve_wrapup_retry(&quota, requested)
+        } else {
+            self.drain.reserve_wrapup(&quota, requested)?
+        });
         self.note_account_run(admitted, usage);
         self.run_start = Some(RunStart {
             lift: None,
@@ -287,12 +309,16 @@ impl Session {
         });
         let mut request = self.begin_summary(settings, from, until, false, until == target_until);
         self.wrapup_attempt = true;
+        if let Some(retry) = &mut self.wrapup_retry {
+            retry.started(retry_at.is_none());
+        }
         request.trigger = Some("wrapup");
         Some(request)
     }
 
     fn end_wrapup(&mut self, ending: Ending, now: i64) {
         self.wrapup_target = None;
+        self.wrapup_retry = None;
         if let Some(wrapup) = self
             .summarizer_status
             .as_mut()
@@ -309,6 +335,11 @@ impl Session {
         let Some(target) = &self.wrapup_target else {
             return;
         };
+        if published {
+            if let Some(retry) = &mut self.wrapup_retry {
+                retry.published();
+            }
+        }
         let from = self.summarized_through().map_or(1, |n| n + 1);
         if let Some(wrapup) = self
             .summarizer_status
@@ -331,13 +362,14 @@ impl Session {
     }
 
     pub(crate) fn refresh_summarizer_status(&mut self, counts: Option<(u64, u64)>) {
-        let pause = self.drain.failure_deadline(self.clock());
+        let paused = self.drain.in_failure_backoff(self.clock());
         let saved = self.summarizer_status.get_or_insert_default();
         if let Some((messages, tokens)) = counts {
             saved.unsummarized_messages = Some(messages);
             saved.unsummarized_tokens = Some(tokens);
         }
-        saved.pause_until_ms = pause;
+        saved.paused = paused;
+        saved.legacy_pause = None;
     }
 
     pub(crate) fn settle_wrapup_status(&mut self) {
@@ -377,7 +409,13 @@ impl Session {
             wait: self
                 .account_wait
                 .as_ref()
-                .map(|wait| (wait.refusal.party(), wait.refusal.until_ms)),
+                .map(|wait| (wait.refusal.party(), wait.refusal.until_ms))
+                .or_else(|| {
+                    self.wrapup_retry
+                        .as_ref()
+                        .and_then(wrapup_retry::Retry::waiting)
+                }),
+            retry: self.wrapup_retry.clone(),
         }
     }
 }

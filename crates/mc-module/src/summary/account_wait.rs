@@ -100,7 +100,8 @@ impl SendKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Party {
     Account,
     Person,
@@ -612,6 +613,7 @@ impl Waiting {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_NOW_MS: i64;
+    pub(crate) static TEST_CLOCK: (i64, tokio::time::Instant);
 }
 
 /// The wall clock in milliseconds since the Unix epoch, the clock the
@@ -619,6 +621,12 @@ tokio::task_local! {
 pub fn now_ms() -> i64 {
     #[cfg(test)]
     if let Ok(now) = TEST_NOW_MS.try_with(|now| *now) {
+        return now;
+    }
+    #[cfg(test)]
+    if let Ok(now) =
+        TEST_CLOCK.try_with(|(epoch, start)| epoch + start.elapsed().as_millis() as i64)
+    {
         return now;
     }
     std::time::SystemTime::now()

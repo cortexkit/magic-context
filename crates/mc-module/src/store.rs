@@ -45,6 +45,8 @@ pub struct Durable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_target: Option<crate::session::wrapup::Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_retry: Option<crate::session::wrapup_retry::Retry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summarizer_status: Option<crate::app_read::summarizer::Saved>,
     #[serde(default)]
     pub app: crate::app_read::SessionState,

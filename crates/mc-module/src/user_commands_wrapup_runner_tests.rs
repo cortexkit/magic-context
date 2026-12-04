@@ -2,6 +2,9 @@ use super::*;
 use crate::client::{Child, ClientError};
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
 
+#[path = "wrapup_timer_tests.rs"]
+mod retry;
+
 #[derive(Default)]
 struct Trace {
     runner: Client,
@@ -10,6 +13,7 @@ struct Trace {
     session_sends: Mutex<usize>,
     complete: bool,
     telemetry: Option<TelemetryCase>,
+    retry: Option<Arc<retry::Script>>,
 }
 
 struct SummaryClient(Arc<Trace>);
@@ -32,7 +36,17 @@ impl RunnerClient for SummaryClient {
         session: &SessionRef,
         request: ReadRequest,
     ) -> Result<ReadPage, ClientError> {
-        if self.0.telemetry == Some(TelemetryCase::Empty) && request.detail == Detail::Full {
+        let empty_retry = self
+            .0
+            .retry
+            .as_ref()
+            .filter(|script| script.mode() == retry::Mode::Empty);
+        if (self.0.telemetry == Some(TelemetryCase::Empty) || empty_retry.is_some())
+            && request.detail == Detail::Full
+        {
+            if let Some(script) = empty_retry {
+                script.record_empty();
+            }
             return self.0.runner.read(session, request).await.map(|mut page| {
                 for entry in &mut page.entries {
                     entry.parts.clear();
@@ -65,6 +79,9 @@ impl RunnerClient for SummaryClient {
         child: &Child,
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
+        if let Some(script) = &self.0.retry {
+            script.record_send();
+        }
         self.0.children.lock().unwrap().push((
             child.session.clone(),
             serde_json::to_string(&request).unwrap(),
@@ -93,6 +110,11 @@ impl RunnerClient for SummaryClient {
         let (from, through) = (&captures[1], &captures[2]);
         let next = through.parse::<u64>().unwrap() + 1;
         if self.0.telemetry == Some(TelemetryCase::Failed)
+            || self
+                .0
+                .retry
+                .as_ref()
+                .is_some_and(|script| script.mode() == retry::Mode::Failed)
             || (self.0.telemetry == Some(TelemetryCase::Fallback)
                 && child.session.session.contains("summary-decision-1:"))
         {
@@ -132,6 +154,14 @@ impl crate::routing::Router for SummaryClient {
         &self,
         request: SelectRequest,
     ) -> Result<SelectAnswer, crate::routing::RouteError> {
+        if let Some(script) = self
+            .0
+            .retry
+            .as_ref()
+            .filter(|script| script.mode() == retry::Mode::Account)
+        {
+            return Err(script.refuse_account());
+        }
         let mut selects = self.0.selects.lock().unwrap();
         let number = selects.len() + 1;
         let route = if number == 1 || self.0.telemetry.is_none() {

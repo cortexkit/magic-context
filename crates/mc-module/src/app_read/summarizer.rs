@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::wrapup_retry::Retry;
 use crate::summary::account_wait::Party;
 use rusqlite::OptionalExtension;
 use std::time::Duration;
@@ -11,7 +12,11 @@ const RETENTION_MS: i64 = 10 * 60 * 1000;
 pub struct Saved {
     pub(crate) unsummarized_messages: Option<u64>,
     pub(crate) unsummarized_tokens: Option<u64>,
-    pub(crate) pause_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) paused: bool,
+    // Older checkpoints used a transcript-clock deadline as the pause flag.
+    #[serde(default, skip_serializing, rename = "pause_until_ms")]
+    pub(crate) legacy_pause: Option<i64>,
     pub(crate) wrapup: Option<Wrapup>,
 }
 
@@ -103,6 +108,7 @@ pub(crate) struct Projection {
     pub(crate) saved: Saved,
     pub(crate) running: bool,
     pub(crate) wait: Option<(Party, i64)>,
+    pub(crate) retry: Option<Retry>,
 }
 
 impl Projection {
@@ -114,7 +120,9 @@ impl Projection {
     }
 
     fn wait(&self, now: i64) -> Option<(Party, i64)> {
-        self.wait.filter(|(_, until)| !self.running && now < *until)
+        self.wait.filter(|(_, until)| {
+            !self.running && !self.retry.as_ref().is_some_and(Retry::stopped) && now < *until
+        })
     }
 
     fn deadline(&self, now: i64) -> Option<i64> {
@@ -134,8 +142,15 @@ impl Projection {
                 Party::Person => json!({"state":"waiting","on":"person"}),
                 Party::Capacity => json!({"state":"waiting","on":"capacity","until_ms":until}),
             }
-        } else if let Some(until) = self.saved.pause_until_ms {
-            json!({"state":"paused","until_ms":until})
+        } else if self.saved.paused
+            || self.saved.legacy_pause.is_some()
+            || self.retry.as_ref().is_some_and(Retry::paused)
+        {
+            let mut row = json!({"state":"paused"});
+            if let Some(next) = self.retry.as_ref().and_then(Retry::next) {
+                row["until_ms"] = json!(next.at_ms);
+            }
+            row
         } else {
             json!({"state":"idle"})
         };
@@ -245,30 +260,41 @@ impl Tracker {
     }
 }
 
-fn load(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Saved> {
+fn load(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Projection> {
+    #[derive(serde::Deserialize)]
+    struct Checkpoint {
+        saved: Option<Saved>,
+        retry: Option<Retry>,
+    }
     let text: Option<String> = conn
         .query_row(
-            "SELECT json_extract(state, '$.summarizer_status') FROM sessions
+            "SELECT json_object('saved', json_extract(state, '$.summarizer_status'),
+                                'retry', json_extract(state, '$.wrapup_retry')) FROM sessions
           WHERE runner=?1 AND harness=?2 AND session=?3",
             params![key.runner, key.harness, key.session],
-            |row| row.get::<_, Option<String>>(0),
+            |row| row.get(0),
         )
-        .optional()?
-        .flatten();
-    text.map_or(Ok(Saved::default()), |text| {
-        serde_json::from_str(&text).map_err(|error| {
+        .optional()?;
+    text.map_or(Ok(Projection::default()), |text| {
+        let state: Checkpoint = serde_json::from_str(&text).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 0,
                 rusqlite::types::Type::Text,
                 Box::new(error),
             )
+        })?;
+        Ok(Projection {
+            saved: state.saved.unwrap_or_default(),
+            wait: state.retry.as_ref().and_then(Retry::waiting),
+            retry: state.retry,
+            running: false,
         })
     })
 }
 
 impl Replica {
     fn cold_summarizer(&self, key: &SessionRef) -> Result<Projection, Refusal> {
-        let saved = self
+        let projection = self
             .store
             .as_ref()
             .map(|conn| load(conn, key))
@@ -279,10 +305,7 @@ impl Replica {
                     "The session read projection is not ready.",
                 )
             })?;
-        Ok(Projection {
-            saved: saved.unwrap_or_default(),
-            ..Default::default()
-        })
+        Ok(projection.unwrap_or_default())
     }
 
     pub(super) fn seed_summarizer(&mut self, key: &SessionRef, active: bool) {

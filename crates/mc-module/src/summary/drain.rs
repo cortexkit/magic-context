@@ -93,11 +93,6 @@ impl Drain {
         self.failure_at > 0 && self.failure_at <= now && now - self.failure_at < FAILURE_BACKOFF_MS
     }
 
-    pub(crate) fn failure_deadline(&self, now: i64) -> Option<i64> {
-        self.in_failure_backoff(now)
-            .then(|| self.failure_at.saturating_add(FAILURE_BACKOFF_MS))
-    }
-
     /// Whether the current window is spent and the latch lets nothing past
     /// it, so the trigger need not look at the history at all.
     pub fn exhausted(&mut self, usage: &Usage) -> bool {
@@ -146,16 +141,22 @@ impl Drain {
         if self.in_failure_backoff(usage.now) {
             return None;
         }
+        Some(self.reserve_wrapup_retry(usage, requested))
+    }
+
+    /// The retry timer paid for waiting on a quiet chat whose transcript
+    /// clock cannot advance. The reservation accounting and cap still apply.
+    pub(crate) fn reserve_wrapup_retry(&mut self, usage: &Usage, requested: u64) -> Reservation {
         if !self.window_open(usage.now) {
             self.window_started_at = usage.now;
             self.spent = 0;
         }
         let tokens = requested.min(usage.per_run_cap);
         self.spent = self.spent.saturating_add(tokens);
-        Some(Reservation {
+        Reservation {
             tokens,
             window_started_at: self.window_started_at,
-        })
+        }
     }
 
     /// A run that ended without summarizing anything for a reason other than
