@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -12,7 +12,11 @@ import {
 } from "./worker-shutdown";
 
 const cleanups: (() => void)[] = [];
+// Only the parent's fallback timer is controlled; the worker still sends
+// readiness and exits through its real message port on its own thread.
+beforeEach(() => jest.useFakeTimers({ doNotFake: ["setImmediate"] }));
 afterEach(() => {
+    jest.useRealTimers();
     for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
@@ -40,10 +44,7 @@ test("a worker asked to close shuts its connection and exits by itself", async (
     const { owner, worker, exitCode } = await start("cooperative");
     const before = counts(site);
     const shutdown = createWorkerShutdown(worker, site, 10_000);
-    const started = performance.now();
     await shutdown.close();
-    // Well inside the deadline: the worker exited on its own, it was not terminated.
-    expect(performance.now() - started).toBeLessThan(5_000);
     expect(await exitCode).toBe(0);
     expect(counts(site)).toEqual({ graceful: before.graceful + 1, forced: before.forced });
     owner.exec("PRAGMA busy_timeout=0");
@@ -56,11 +57,23 @@ test("a worker that does not exit is terminated at the deadline", async () => {
     const { worker, exitCode } = await start("deaf");
     const before = counts(site);
     const shutdown = createWorkerShutdown(worker, site, 100);
-    const started = performance.now();
-    await shutdown.close();
-    expect(performance.now() - started).toBeGreaterThanOrEqual(90);
-    await exitCode;
-    expect(counts(site)).toEqual({ graceful: before.graceful, forced: before.forced + 1 });
+    const terminate = spyOn(worker, "terminate");
+    try {
+        const closed = shutdown.close();
+        jest.advanceTimersByTime(99);
+        expect(terminate).not.toHaveBeenCalled();
+        expect(counts(site)).toEqual(before);
+        jest.advanceTimersByTime(1);
+        expect(terminate).toHaveBeenCalledTimes(1);
+        await closed;
+        await exitCode;
+        expect(counts(site)).toEqual({ graceful: before.graceful, forced: before.forced + 1 });
+    } finally {
+        // A bad fallback might not have sent terminate at all.
+        if (terminate.mock.calls.length === 0) void worker.terminate();
+        await exitCode;
+        terminate.mockRestore();
+    }
 });
 
 test("closing twice shares one shutdown, and closing an exited worker is a no-op", async () => {
@@ -102,26 +115,19 @@ function recordingPort() {
     return { port: port as unknown as WorkerClosePort, events, closedWith };
 }
 
-test("closePort removes the close listener before the port closes", async () => {
+test("closePort removes the close listener before the port closes", () => {
     const { port, events, closedWith } = recordingPort();
     const { closePort } = exitOnWorkerClose(port, () => {});
     expect(events.listenerCount("message")).toBe(1);
     closePort();
     // Closing again does not close the port twice.
     closePort();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    jest.runOnlyPendingTimers();
     // Bun 1.3.14 never ends a worker whose port closes with a listener attached.
     expect(closedWith).toEqual([0]);
 });
 
 test("a worker that closes its own port through closePort exits by itself", async () => {
-    const { worker, exitCode } = await start("finish");
-    const outcome = await Promise.race([
-        exitCode,
-        new Promise<string>((resolve) => setTimeout(() => resolve("no exit"), 5_000)),
-    ]);
-    // Terminate only a worker that is still running: on Bun 1.3.14,
-    // terminate() on a worker that has already exited never settles.
-    if (outcome === "no exit") await worker.terminate();
-    expect(outcome).toBe(0);
+    const { exitCode } = await start("finish");
+    expect(await exitCode).toBe(0);
 });
