@@ -1170,7 +1170,8 @@ async fn a_project_whose_folder_is_gone_skips_every_task_and_sends_nothing() {
             &client,
             &Settings::default(),
             PROJECT,
-            "classify-memories"
+            "classify-memories",
+            None,
         ),
         Err(RunNowRefused::Evidence(reason)) if reason.contains(root)
     ));
@@ -1319,7 +1320,7 @@ async fn a_code_reading_run_reads_with_the_tool_provider_that_reads_code_whateve
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
     let (task, _) = engine
-        .run_now(&db, &client, &Settings::default(), PROJECT, "verify")
+        .run_now(&db, &client, &Settings::default(), PROJECT, "verify", None)
         .unwrap();
     assert_eq!(task, "swe:verify");
     settled(&engine).await;
@@ -1348,7 +1349,14 @@ async fn a_started_run_without_a_reader_ends_as_skipped_not_failed() {
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
     engine
-        .run_now(&db, &client, &Settings::default(), PROJECT, "map-memories")
+        .run_now(
+            &db,
+            &client,
+            &Settings::default(),
+            PROJECT,
+            "map-memories",
+            None,
+        )
         .unwrap();
     settled(&engine).await;
     let run: (String, Option<String>, Option<String>, Option<String>) = db

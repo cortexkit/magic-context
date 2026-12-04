@@ -723,7 +723,7 @@ async fn a_refusal_learned_before_the_commit_discards_the_answer() {
         make_due(&db, "project");
         if run_now {
             engine
-                .run_now(&db, &client, &settings, PROJECT, "classify-memories")
+                .run_now(&db, &client, &settings, PROJECT, "classify-memories", None)
                 .unwrap();
         } else {
             engine.tick(&db, &client, &settings, now_ms());

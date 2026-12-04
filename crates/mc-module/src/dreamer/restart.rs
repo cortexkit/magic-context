@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{cron, store, tasks};
-use store::{Due, OwnerKey};
+use store::{Due, OwnerKey, Predecessor};
 
 pub(super) const DELAY_MS: i64 = 120_000;
 const LOCK_GRACE_MS: i64 = 5_000;
@@ -85,7 +85,68 @@ pub(super) fn start_run(
     // The owner lock is already held. Use one transaction so the predecessor
     // and the new row describe the same schedule snapshot.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let predecessor = store::resume_predecessor(&tx, due, None, true)?;
+    let predecessor = store::resume_predecessor(&tx, due, None, true)?.map(Predecessor::id);
+    let id = insert_journaled(&tx, due, kind, profile, now, (holder, pid), predecessor)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub(super) fn pending_retry(
+    conn: &Connection,
+    due: &Due,
+    kind: &str,
+) -> rusqlite::Result<Option<i64>> {
+    if !eligible(kind) {
+        return Ok(None);
+    }
+    Ok(match store::resume_predecessor(conn, due, None, true)? {
+        Some(Predecessor::Interrupted(id)) => Some(id),
+        _ => None,
+    })
+}
+
+/// A manual start only journals a pending restart retry. Check again under
+/// the owner lock and in the insert transaction so the preview cannot
+/// promise a continuation and instead start an unrelated run.
+pub(super) fn start_manual(
+    conn: &mut Connection,
+    due: &Due,
+    kind: &str,
+    profile: &str,
+    now: i64,
+    writer: (&str, u32),
+    retry: Option<i64>,
+) -> rusqlite::Result<Option<i64>> {
+    if !eligible(kind) {
+        return store::start_run(conn, &due.owner, &due.task, kind, profile, now).map(Some);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = store::schedule_of(&tx, &due.owner, &due.task)?;
+    let pending = current
+        .as_ref()
+        .map(|slot| pending_retry(&tx, slot, kind))
+        .transpose()?
+        .flatten();
+    if pending != retry {
+        return Ok(None);
+    }
+    let id = match retry {
+        Some(prior) => insert_journaled(&tx, due, kind, profile, now, writer, Some(prior))?,
+        None => store::start_run(&tx, &due.owner, &due.task, kind, profile, now)?,
+    };
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+fn insert_journaled(
+    conn: &Connection,
+    due: &Due,
+    kind: &str,
+    profile: &str,
+    now: i64,
+    (holder, pid): (&str, u32),
+    predecessor: Option<i64>,
+) -> rusqlite::Result<i64> {
     let batches = serde_json::to_string(&[Header {
         scheduled_run: ScheduledRun {
             schedule: due.schedule.clone(),
@@ -99,14 +160,12 @@ pub(super) fn start_run(
         },
     }])
     .expect("a scheduled run header contains only strings and integers");
-    tx.execute(
+    conn.execute(
         "INSERT INTO dream_task_runs(task, kind, level, owner_id, profile, started_at, batches_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![due.task, kind, due.owner.level, due.owner.owner_id, profile, now, batches],
     )?;
-    let id = tx.last_insert_rowid();
-    tx.commit()?;
-    Ok(id)
+    Ok(conn.last_insert_rowid())
 }
 
 fn header(batches: Option<&str>) -> Option<ScheduledRun> {
@@ -121,7 +180,7 @@ pub(super) fn is_retry(batches: Option<&str>, due: &Due) -> bool {
         .is_some_and(|run| run.schedule == due.schedule && run.resume_at == Some(due.next_due_at))
 }
 
-/// `None` for a run that did not open a cron journal (including Run Now).
+/// `None` for a run that did not open a cron journal.
 pub(super) fn journal_predecessor(
     conn: &Connection,
     run: i64,

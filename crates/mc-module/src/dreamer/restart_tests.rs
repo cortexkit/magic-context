@@ -448,6 +448,111 @@ fn restart_second_upgrade_keeps_lineage_when_a_live_process_reuses_the_pid() {
 }
 
 #[test]
+fn restart_manual_cut_preserves_the_spend_and_two_resume_limit() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("manual-between-retries");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    store::lock(
+        &mut conn,
+        &owner,
+        HOLDER,
+        CLASSIFY,
+        START,
+        START + 1_000_000,
+    )
+    .unwrap();
+    let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    checkpoint(&conn, first, HOLDER, 20, 0, START).unwrap();
+    assert_eq!(
+        recover(&mut conn, START, dead).unwrap().retries[0].number,
+        1
+    );
+
+    let manual_due = due(&conn, &owner, CLASSIFY);
+    assert_eq!(manual_due.next_due_at, START + DELAY_MS);
+    let at = START + 1;
+    store::lock(&mut conn, &owner, HOLDER, CLASSIFY, at, at + 1_000_000).unwrap();
+    let manual = start_manual(
+        &mut conn,
+        &manual_due,
+        CLASSIFY,
+        "swe",
+        at,
+        (HOLDER, DEAD_PID),
+        Some(first),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        store::resumed_budget(&conn, &manual_due, manual)
+            .unwrap()
+            .carry,
+        Some((first, 20))
+    );
+    checkpoint(&conn, manual, HOLDER, 5, 0, at).unwrap();
+    let manual_cut = recover(&mut conn, at + 1, dead).unwrap();
+    assert_eq!(manual_cut.closed, 1);
+    assert_eq!(manual_cut.retries[0].number, 2);
+
+    let next_due = due(&conn, &owner, CLASSIFY);
+    let at = next_due.next_due_at;
+    let next = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, at);
+    assert_eq!(
+        store::resumed_budget(&conn, &next_due, next).unwrap().carry,
+        Some((manual, 25))
+    );
+    let last = recover(&mut conn, at + 1, dead).unwrap();
+    assert!(last.retries.is_empty());
+    assert_eq!(last.limited, [CLASSIFY]);
+    assert_eq!(
+        slot(&conn, &owner, CLASSIFY),
+        cron::next_due(CRON, at + 1).unwrap()
+    );
+}
+
+#[test]
+fn restart_manual_start_refuses_a_moved_retry_but_does_not_journal_an_ordinary_slot() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("manual-stale-retry");
+    store::ensure_schedule(&conn, &owner, CLASSIFY, CRON, START).unwrap();
+    store::due_at(&conn, &owner, CLASSIFY, START).unwrap();
+    let writer = (HOLDER, DEAD_PID);
+    let ordinary_due = due(&conn, &owner, CLASSIFY);
+    let ordinary = start_manual(
+        &mut conn,
+        &ordinary_due,
+        CLASSIFY,
+        "swe",
+        START,
+        writer,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(journal_predecessor(&conn, ordinary).unwrap(), None);
+
+    let first = claim(&mut conn, &owner, CLASSIFY, CLASSIFY, START);
+    recover(&mut conn, START, dead).unwrap();
+    let pending = due(&conn, &owner, CLASSIFY);
+    store::due_at(&conn, &owner, CLASSIFY, pending.next_due_at + 1).unwrap();
+    assert_eq!(
+        start_manual(
+            &mut conn,
+            &pending,
+            CLASSIFY,
+            "swe",
+            START + 1,
+            writer,
+            Some(first)
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(conn.last_insert_rowid(), first);
+}
+
+#[test]
 fn restart_requires_the_same_claimed_schedule_even_when_another_slot_is_due() {
     let mut conn = ContextDb::fresh_in_memory();
     let owner = OwnerKey::project("pj-a");

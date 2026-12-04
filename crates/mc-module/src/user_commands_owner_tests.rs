@@ -1306,6 +1306,69 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
     assert_eq!(stale["outcome"], "preview_stale");
 }
 
+#[tokio::test(start_paused = true)]
+async fn restart_retry_run_now_preview_and_reply_explain_the_remaining_budget() {
+    let owner = Owner::new();
+    dreamer_sees_the_project(&owner);
+    let conn = owner.conn();
+    let (schedule, due): (String, i64) = conn
+        .query_row(
+            "SELECT schedule, next_due_at FROM dream_schedules
+         WHERE owner_id = ?1 AND task = 'swe:classify-memories'",
+            [PROJECT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let journal = json!([{"scheduled_run": {
+        "schedule": schedule, "due_at": due - 120_000, "predecessor": null,
+        "holder": "older-writer", "resume_at": due, "disposition": "retry_scheduled",
+    }}])
+    .to_string();
+    conn.execute(
+        "INSERT INTO dream_task_runs(task, kind, level, owner_id, profile, started_at,
+                                    ended_at, outcome, input_tokens, batches_json)
+         VALUES ('swe:classify-memories', 'classify-memories', 'project', ?1, 'swe', 1,
+                 2, 'interrupted', 20, ?2)",
+        params![PROJECT, journal],
+    )
+    .unwrap();
+    let prior = conn.last_insert_rowid();
+    let args = json!({"task": "classify-memories"});
+    let preview = owner
+        .preview("dreamer_run_now", project(), args.clone())
+        .await
+        .unwrap();
+    let wording = "Continues the interrupted task using its remaining budget.";
+    assert_eq!(preview["effect"], wording);
+
+    // The fingerprint must cover the retry marker, not only the run ID and slot.
+    conn.execute("UPDATE dream_task_runs SET batches_json = json_remove(batches_json, '$[0].scheduled_run.resume_at') WHERE id = ?1", [prior]).unwrap();
+    let stale = owner
+        .run(
+            "dreamer_run_now",
+            project(),
+            args.clone(),
+            preview["version"].as_str().unwrap(),
+            "changed-retry",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale["outcome"], "preview_stale");
+    conn.execute(
+        "UPDATE dream_task_runs SET batches_json = ?2 WHERE id = ?1",
+        params![prior, journal],
+    )
+    .unwrap();
+    let (preview, answer) = owner
+        .apply("dreamer_run_now", project(), args, "retry-now")
+        .await;
+    assert_eq!(preview["effect"], wording);
+    assert_eq!(answer["outcome"], "started");
+    assert_eq!(answer["facts"][1]["label"], wording);
+    let run = answer["facts"][0]["value"].as_f64().unwrap() as i64;
+    assert_eq!(run_ended(&conn, run).await, "nothing_to_do");
+}
+
 /// The wire bodies apps can build against, from these handlers on a
 /// synthetic store, as the bytes a sample file holds: every sample of
 /// `mc-user-commands-samples-v4`, recorded from the current code. The

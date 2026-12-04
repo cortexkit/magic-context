@@ -504,6 +504,19 @@ pub(super) fn prior_request_failures(
     .collect()
 }
 
+pub(super) enum Predecessor {
+    Waiting(i64),
+    Interrupted(i64),
+}
+
+impl Predecessor {
+    pub(super) fn id(self) -> i64 {
+        match self {
+            Self::Waiting(id) | Self::Interrupted(id) => id,
+        }
+    }
+}
+
 /// A wait belongs to the same occurrence only until the next cron slot.
 /// An interruption must point to the exact due time set by startup instead:
 /// a late restart can put that retry after the cron slot that was missed.
@@ -512,7 +525,7 @@ pub(super) fn resume_predecessor(
     due: &Due,
     before: Option<i64>,
     allow_interruptions: bool,
-) -> rusqlite::Result<Option<i64>> {
+) -> rusqlite::Result<Option<Predecessor>> {
     if due.schedule.is_empty() {
         return Ok(None);
     }
@@ -538,15 +551,15 @@ pub(super) fn resume_predecessor(
     let Some((prior, outcome, ended_at, status, batches)) = previous else {
         return Ok(None);
     };
-    let same_occurrence = match outcome.as_str() {
-        "waiting" => {
-            status.as_deref() == Some("waiting")
-                && cron::next_due(&due.schedule, ended_at).is_none_or(|slot| due.next_due_at < slot)
-        }
-        "interrupted" => allow_interruptions && restart::is_retry(batches.as_deref(), due),
-        _ => false,
+    let predecessor = match outcome.as_str() {
+        "waiting" => (status.as_deref() == Some("waiting")
+            && cron::next_due(&due.schedule, ended_at).is_none_or(|slot| due.next_due_at < slot))
+        .then_some(Predecessor::Waiting(prior)),
+        "interrupted" => (allow_interruptions && restart::is_retry(batches.as_deref(), due))
+            .then_some(Predecessor::Interrupted(prior)),
+        _ => None,
     };
-    Ok(same_occurrence.then_some(prior))
+    Ok(predecessor)
 }
 
 pub(super) struct RunBudget {
@@ -570,7 +583,7 @@ pub(super) fn resumed_budget(
             None
         }
         Some(prior) => prior,
-        None => resume_predecessor(conn, due, Some(run), false)?,
+        None => resume_predecessor(conn, due, Some(run), false)?.map(Predecessor::id),
     };
     let history = prior
         .map(|prior| restart::history(conn, &due.owner, &due.task, prior))

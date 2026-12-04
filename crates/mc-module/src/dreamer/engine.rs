@@ -1910,13 +1910,13 @@ impl Engine {
     /// Why the person can't start `kind` for `project` now, or the profile's
     /// task id it would run with the project's schedule row. Recovery must
     /// succeed before the preview or the run reads the schedule.
-    pub fn run_now_check(
+    pub(crate) fn run_now_check(
         &self,
         db: &ContextDb,
         project: &str,
         kind: &str,
         now: i64,
-    ) -> Result<store::Due, RunNowRefused> {
+    ) -> Result<RunNowSlot, RunNowRefused> {
         if !self.start(db, now) {
             return Err(RunNowRefused::Recovering);
         }
@@ -1947,10 +1947,17 @@ impl Engine {
         }
         let task = declaration["id"].as_str().unwrap_or(kind);
         let owner = OwnerKey::project(project);
-        let due = db
-            .with_connection(|conn| store::schedule_of(conn, &owner, task))
+        let slot = db
+            .with_connection(|conn| {
+                let Some(due) = store::schedule_of(conn, &owner, task)?
+                    .filter(|due| !due.schedule.trim().is_empty())
+                else {
+                    return Ok::<_, rusqlite::Error>(None);
+                };
+                let retry = restart::pending_retry(conn, &due, kind)?;
+                Ok(Some(RunNowSlot { due, retry }))
+            })
             .map_err(|error| RunNowRefused::Store(error.to_string()))?
-            .filter(|due| !due.schedule.trim().is_empty())
             .ok_or(RunNowRefused::NotScheduled)?;
         if let Some(missing) =
             folder_missing(&root).or_else(|| missing_evidence(declaration, &root))
@@ -1963,7 +1970,7 @@ impl Engine {
         if held.is_some() || self.running.lock().expect("dreamer runs").contains(&owner) {
             return Err(RunNowRefused::Locked);
         }
-        Ok(due)
+        Ok(slot)
     }
 
     /// Start `kind` for `project` now, for the person. It runs as a
@@ -1971,16 +1978,20 @@ impl Engine {
     /// task's schedule when it ends, so it counts as the task's run. Returns
     /// the profile's task id and the run's id once the run is recorded; the
     /// rest of the run continues in the background.
-    pub fn run_now<C: RunnerClient + Router + Send + Sync + 'static>(
+    pub(crate) fn run_now<C: RunnerClient + Router + Send + Sync + 'static>(
         self: &Arc<Self>,
         db: &Arc<ContextDb>,
         client: &Arc<C>,
         settings: &Settings,
         project: &str,
         kind: &str,
+        approved: Option<&RunNowSlot>,
     ) -> Result<(String, i64), RunNowRefused> {
         let now = now_ms();
-        let due = self.run_now_check(db, project, kind, now)?;
+        let RunNowSlot { due, retry } = self.run_now_check(db, project, kind, now)?;
+        if approved.is_some_and(|approved| approved.retry != retry) {
+            return Err(RunNowRefused::SlotChanged);
+        }
         let (root, profile) = self
             .projects
             .lock()
@@ -2036,15 +2047,32 @@ impl Engine {
             release(self);
             return Err(RunNowRefused::NotSeen);
         }
-        let run_id = match begin_run(db, &due, kind, &profile, None) {
-            Ok(run_id) => run_id,
-            Err(error) => {
+        let run = db.with_connection(|conn| {
+            restart::start_manual(
+                conn,
+                &due,
+                kind,
+                &profile.name,
+                now_ms(),
+                (&self.holder, self.pid),
+                retry,
+            )
+        });
+        let run_id = match run {
+            Ok(Some(run_id)) => run_id,
+            other => {
                 let _ = db.with_connection(|conn| store::unlock(conn, &due.owner, &self.holder));
                 release(self);
-                tell(db, &due.owner);
-                return Err(RunNowRefused::Store(error));
+                return Err(match other {
+                    Err(error) => {
+                        tell(db, &due.owner);
+                        RunNowRefused::Store(format!("recording the run failed: {error}"))
+                    }
+                    _ => RunNowRefused::SlotChanged,
+                });
             }
         };
+        tell(db, &due.owner);
         tracing::info!(
             %run_id,
             task = %due.task,
@@ -2748,11 +2776,19 @@ fn write_locked<T>(
     })
 }
 
+/// A manual run's schedule and the interrupted run it would continue, if any.
+pub(crate) struct RunNowSlot {
+    pub due: store::Due,
+    pub retry: Option<i64>,
+}
+
 /// Why a person's run-now can't start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunNowRefused {
     /// Startup could not yet recover the runs and schedules left by a restart.
     Recovering,
+    /// The interrupted run in the preview is no longer the pending retry.
+    SlotChanged,
     /// No session of the project has been set up in this process, so the
     /// engine doesn't know its folder or profile; or the project's memory
     /// pack was refused, so it runs no nightly task.
