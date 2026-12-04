@@ -128,11 +128,8 @@ impl Projection {
     }
 
     fn wait(&self, now: i64) -> Option<(Party, i64)> {
-        self.wait.filter(|(party, until)| {
-            !self.running
-                && !self.retry.as_ref().is_some_and(Retry::stopped)
-                && (*party == Party::Person || now < *until)
-        })
+        self.wait
+            .filter(|(party, until)| !self.running && (*party == Party::Person || now < *until))
     }
 
     fn deadline(&self, now: i64) -> Option<i64> {

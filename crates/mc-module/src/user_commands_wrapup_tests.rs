@@ -832,6 +832,80 @@ async fn summarizer_status_stops_only_for_a_missing_anchor() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn summarizer_stop_mark_keeps_the_chats_sign_in_and_account_waits() {
+    use crate::summary::account_wait::{AccountWait, SendKind, TEST_NOW_MS};
+    use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
+    use cortexkit_role_llm_runner::run::{states, RunResult};
+
+    let now = 1_800_000_000_000_i64;
+    TEST_NOW_MS
+        .scope(now, async {
+            for party in ["person", "account"] {
+                for case in ["no_stop", "person_stop", "legacy_target"] {
+                    let (mut session, client, settings) = ready();
+                    session.index_ready = true;
+                    session.view_anchor = true;
+                    schedule(&mut session, &client, &settings, 0).await;
+                    match case {
+                        "person_stop" => session.stop_wrapup_retry(),
+                        "legacy_target" => {
+                            let mut durable = session.durable();
+                            durable.wrapup_retry = None;
+                            let index = session.index.clone();
+                            let (mut restored, _, _) = ready();
+                            restored.restore(durable);
+                            restored.index = index;
+                            restored.index_ready = true;
+                            restored.view_anchor = true;
+                            restored.wrapup_timer_ready = true;
+                            session = restored;
+                        }
+                        _ => {}
+                    }
+
+                    // A pressure-triggered summary is not the wrap-up's timer.
+                    session.begin_summary(&settings, 1, 5, false, false);
+                    let until = now + 30 * 60_000;
+                    let wait = if party == "person" {
+                        let mut run = RunResult::new("child", states::PAUSED);
+                        run.awaits = Some(RunAwaits::new(AwaitParty::Person, now as u64));
+                        AccountWait::of_person(&run, SendKind::TurnOne, now).unwrap()
+                    } else {
+                        wait_until(until)
+                    };
+                    session
+                        .summary_finished(
+                            &client,
+                            &settings,
+                            Err(run::SummaryError::AccountWait(wait)),
+                            now,
+                        )
+                        .await;
+                    session.restore_wrapup_retry_schedule(now);
+                    let row = summarizer_row(&mut session, now);
+                    assert_eq!(row["state"], "waiting", "{party}/{case}");
+                    assert_eq!(row["on"], party, "{party}/{case}");
+                    assert!(row["wrapup"].get("ended").is_none());
+                    let facts = preview_keep(&mut session, &client, &settings, Some(0))
+                        .await
+                        .facts
+                        .unwrap();
+                    assert_eq!(facts[3].data.state.as_deref(), Some("paused"));
+                    if party == "account" {
+                        assert_eq!(row["until_ms"], until);
+                        assert_eq!(facts[4].data.value, Some((until - now) as f64));
+                    } else {
+                        assert!(row.get("until_ms").is_none());
+                        assert_eq!(facts.len(), 4);
+                    }
+                    assert_eq!(session.wrapup_retry_deadline().is_none(), case != "no_stop");
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn summarizer_sign_in_wait_ends_when_an_emergency_run_starts() {
     use crate::summary::account_wait::{AccountWait, SendKind, TEST_NOW_MS};
     use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};

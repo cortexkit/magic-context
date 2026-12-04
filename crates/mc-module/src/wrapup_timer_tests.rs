@@ -702,6 +702,69 @@ async fn quiet_wrapup_stop_answers_before_a_parked_worker_can_checkpoint() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn summarizer_cold_stop_keeps_a_saved_person_wait_without_a_hint() {
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let mut saved = f.saved();
+    f.stop(&module).await;
+    let mut retry = serde_json::to_value(saved.wrapup_retry).unwrap();
+    retry["wait"] = json!(["person", EPOCH + MS_PER_MINUTE]);
+    saved.wrapup_retry = serde_json::from_value(retry).unwrap();
+
+    let cold = Fixture::new(Mode::Publish).await;
+    cold.store.save(cold.key(), &saved).unwrap();
+    let module = cold.new_module();
+    let mut watch = module
+        .app_watch("desktop".into(), json!({"sessions":[cold.key()]}))
+        .await
+        .unwrap();
+    assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    let before = cold.status(&module).await;
+    assert_eq!(before["on"], "person");
+    cold.stop(&module).await;
+    assert_eq!(cold.status(&module).await, before);
+    assert!(cold.saved().wrapup_retry.unwrap().stopped());
+    assert!(watch.recv().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_cold_stop_checks_only_the_saved_target() {
+    use crate::agent_data::Host;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let saved = f.saved();
+    f.stop(&module).await;
+
+    let cold = Fixture::new(Mode::Publish).await;
+    cold.store.save(cold.key(), &saved).unwrap();
+    // Unknown or unreadable data elsewhere in a checkpoint must not make the
+    // dispatcher decode it just to decide whether to enqueue a stop.
+    let conn = rusqlite::Connection::open(&cold.store.path).unwrap();
+    conn.execute(
+        "UPDATE sessions SET state=json_set(state,'$.version',json('[]'))",
+        [],
+    )
+    .unwrap();
+    assert!(cold.store.load(cold.key()).is_none());
+    let module = cold.new_module();
+    assert!(!module.active(cold.key()));
+    cold.stop(&module).await;
+    assert!(
+        module.active(cold.key()),
+        "the dispatcher sees the saved target without decoding the rest"
+    );
+    assert!(
+        cold.store.load(cold.key()).is_none(),
+        "the worker does not overwrite undecodable state"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_wrapup_stop_for_a_cold_moving_chat_answers_and_applies_on_abort() {
     use crate::agent_data::journal::{Cut, Moving, MovingState};
     use cortexkit_role_agent_data::step::Step;

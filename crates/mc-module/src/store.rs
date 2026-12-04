@@ -882,6 +882,17 @@ impl Store {
         })
     }
 
+    pub(crate) fn has_saved_wrapup_target(&self, key: &SessionRef) -> bool {
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3
+                   AND json_type(state, '$.wrapup_target') = 'object')",
+                params![key.runner, key.harness, key.session],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
         self.save_state(key, state, None).map(|_| ())
     }

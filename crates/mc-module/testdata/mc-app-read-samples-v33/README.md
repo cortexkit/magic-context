@@ -11,6 +11,9 @@ only differences in JSON samples are:
   a transcript time that can pass while the summarizer is still held.
 - [`summarizer-waiting-person-after-retry-floor.json`](summarizer-waiting-person-after-retry-floor.json)
   still asks for sign-in after the scheduler may try again.
+- [`summarizer-waiting-person-stopped-wrapup.json`](summarizer-waiting-person-stopped-wrapup.json)
+  and [`summarizer-waiting-account-stopped-wrapup.json`](summarizer-waiting-account-stopped-wrapup.json)
+  show real waits even though the wrap-up cannot retry on its timer.
 - [`summarizer-wrapup-recovered.json`](summarizer-wrapup-recovered.json)
   starts at zero progress on the work still uncovered when first seen, and
   does not name a retry time for a target restored without a saved schedule.
@@ -47,6 +50,9 @@ different party. The state can briefly show `running` each time the module
 tries again, then return to `waiting` on `person` if sign-in is still needed.
 An ordinary summary's sign-in wait is shown while the chat is live in the
 module; a wrap-up's is kept with the wrap-up.
+A stopped wrap-up does not hide a sign-in, account or capacity wait. The
+stop mark pauses its retry timer, not the chat's wait; without a real wait
+the stopped wrap-up shows `paused`.
 
 A wrap-up can use up to six model runs started by the timer between
 publications, after delays of 1, 5, 15, 30, 60 and 60 minutes. A run that was
@@ -54,7 +60,8 @@ paid for counts even if it then met a wait. A firing refused before any
 model ran does not spend a paid try. Consecutive refusals back off at the
 same delays, repeating the last 60-minute delay, and never retry before the
 wait ends. A held publication is checked on its own copy of this schedule
-without starting another model run. Any publication, including an ordinary
+without starting another model run, unless the wrap-up is stopped. In that
+case the next job that reads summaries retries the held publication. Any publication, including an ordinary
 summary, resets the try count. The timer gives up 24 hours after acceptance
 or the most recent publication, whichever is later; the target then waits
 for eligible chat activity.

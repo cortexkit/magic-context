@@ -91,10 +91,18 @@ async fn samples_v33() {
         late.arm_fixture(NOW - 60_001);
         let mut expired_window = Retry::default();
         expired_window.arm_fixture(NOW - 24 * 60 * 60_000);
+        let stopped = Projection {
+            timer_live: true,
+            retry: Some(legacy.clone()),
+            saved: Saved { wrapup: Some(wrapup.clone()), ..base.saved.clone() },
+            ..base.clone()
+        };
         let fixtures = [
             ("paused", Projection { timer_live: true, retry: Some(retry), saved: Saved { wrapup: Some(wrapup.clone()), paused: true, ..base.saved.clone() }, ..base.clone() }),
             ("paused-no-timer", Projection { saved: Saved { paused: true, ..base.saved.clone() }, ..base.clone() }),
             ("waiting-person-after-retry-floor", Projection { wait: Some((Party::Person, NOW - 1)), ..base.clone() }),
+            ("waiting-person-stopped-wrapup", Projection { wait: Some((Party::Person, NOW - 1)), ..stopped.clone() }),
+            ("waiting-account-stopped-wrapup", Projection { wait: Some((Party::Account, NOW + 60_000)), ..stopped }),
             ("wrapup-stopped-summarizer-off", Projection { saved: Saved { wrapup: Some(ended(Ending::SummarizerOff)), ..base.saved.clone() }, ..base.clone() }),
             ("wrapup-recovered", Projection { timer_live: true, retry: Some(legacy), saved: Saved { wrapup: Some(Wrapup::new(NOW, 40, 30)), ..base.saved.clone() }, ..base.clone() }),
             ("wrapup-paused-after-retry-window", Projection { timer_live: true, retry: Some(expired_window), saved: Saved { wrapup: Some(wrapup.clone()), ..base.saved.clone() }, ..base.clone() }),

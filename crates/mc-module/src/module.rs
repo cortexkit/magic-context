@@ -313,17 +313,33 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner
             .stop_sessions
             .stop_with(session.clone(), request_id, |mark| {
-                let mut workers = self.inner.workers.lock().expect("worker map");
-                let moving = match self.inner.journal.gate().check(&session) {
-                    Ok(()) => false,
-                    Err(gated) if gated.code == crate::agent_data::gate::SESSION_MOVING => true,
-                    Err(_) => return None,
+                let move_holds_chat = || {
+                    Some(match self.inner.journal.gate().check(&session) {
+                        Ok(()) => false,
+                        Err(gated) if gated.code == crate::agent_data::gate::SESSION_MOVING => true,
+                        Err(_) => return None,
+                    })
                 };
+                let mut workers = self.inner.workers.lock().expect("worker map");
+                let mut moving = move_holds_chat()?;
+                let mut saved_target = false;
+                if !moving && !workers.contains_key(&session) {
+                    // SQLite may have to read a large state even to find its
+                    // target. Let unrelated chats dispatch while it does so.
+                    drop(workers);
+                    saved_target = self
+                        .inner
+                        .store
+                        .as_ref()
+                        .is_some_and(|store| store.has_saved_wrapup_target(&session));
+                    workers = self.inner.workers.lock().expect("worker map");
+                    moving = move_holds_chat()?;
+                }
                 let slot = match workers.entry(session.clone()) {
                     std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        if !moving {
-                            self.inner.store.as_ref()?.load(&session)?.wrapup_target?;
+                        if !moving && !saved_target {
+                            return None;
                         }
                         slot.insert(self.spawn_worker(session.clone()))
                     }
@@ -2889,7 +2905,14 @@ fn stop_saved_wrapup(store: &Store, app: &crate::app_read::AppRead, key: &Sessio
         return;
     };
     saved.wrapup_retry.get_or_insert_default().stop();
-    if store.save(key, &saved).is_ok() {
+    let keeps_asking_for_sign_in = saved
+        .wrapup_retry
+        .as_ref()
+        .and_then(crate::session::wrapup_retry::Retry::waiting)
+        .is_some_and(|(party, _)| party == crate::summary::account_wait::Party::Person);
+    // Saving invalidates the cached read. If the chat still needs sign-in,
+    // don't publish a temporary paused row or hint at a change that didn't happen.
+    if store.save(key, &saved).is_ok() && !keeps_asking_for_sign_in {
         app.summarizer_changed(
             key,
             crate::app_read::summarizer::Projection {
