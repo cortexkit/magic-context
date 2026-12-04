@@ -1,0 +1,105 @@
+use super::*;
+
+fn moving(conn: &Connection, key: &SessionRef) {
+    let fence = serde_json::json!({
+        "state": "moving", "runner": key.runner, "harness": key.harness,
+        "session": "destination", "source_harness": key.harness, "source_session": key.session,
+    });
+    conn.execute(
+        "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+        params![
+            crate::move_in::fence_key(&key.harness, &key.session),
+            fence.to_string()
+        ],
+    )
+    .unwrap();
+}
+
+fn seed_index(f: &Fixture, conn: &mut Connection) {
+    let transcript = f.client.entries.lock().unwrap();
+    super::super::super::messages::index(conn, &f.key.harness, &f.key.session, &transcript)
+        .unwrap();
+}
+
+fn index_rows(conn: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+    [
+        "message_history_fts",
+        "message_fts_rowid_map",
+        "message_history_source",
+        "message_history_index",
+    ]
+    .iter()
+    .map(|table| {
+        let mut query = conn
+            .prepare(&format!("SELECT rowid,* FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let cols = query.column_count();
+        query
+            .query_map([], |row| (0..cols).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn parked_move_revert_notice_truncates_nothing() {
+    let f = Fixture::new(6);
+    let mut conn = Connection::open(&f.path).unwrap();
+    seed_index(&f, &mut conn);
+    let before = index_rows(&conn);
+    assert!(before.iter().all(|table| !table.is_empty()));
+    moving(&conn, &f.key);
+
+    // Call the index batch directly to exercise the check inside truncation.
+    let result = index_batch(
+        f.client.as_ref(),
+        &mut conn,
+        &Default::default(),
+        &f.key,
+        &mut f.client.mark(Some(3)),
+        &mut Activity::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        index_rows(&conn),
+        before,
+        "the parked old name was truncated"
+    );
+    assert!(matches!(result, Progress::Stopped(LocalMoveHold::Moving)));
+}
+
+#[tokio::test]
+async fn parked_move_does_not_publish_already_indexed_activity() {
+    let f = Fixture::new(6);
+    let mut conn = Connection::open(&f.path).unwrap();
+    seed_index(&f, &mut conn);
+    moving(&conn, &f.key);
+    let mut mark = f.client.mark(None);
+    mark.entries = Arc::new(f.client.entries.lock().unwrap().clone());
+    let mut activity = Activity::default();
+    let result = index_batch(
+        f.client.as_ref(),
+        &mut conn,
+        &Default::default(),
+        &f.key,
+        &mut mark,
+        &mut activity,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Progress::Indexed(false)));
+    assert_eq!(activity.newest, Some(6));
+
+    let result = activity
+        .publish(&mut conn, &f.key, false, Instant::now())
+        .unwrap();
+    assert_eq!(
+        last_active(&conn, &f.key),
+        None,
+        "the parked old name's activity was published"
+    );
+    assert!(matches!(result, Progress::Stopped(LocalMoveHold::Moving)));
+}

@@ -8,6 +8,9 @@ use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "move_stop_tests.rs"]
+mod move_stop_tests;
+
 type ReadRange = (Option<u64>, Option<u64>);
 
 #[derive(Clone, Default)]
