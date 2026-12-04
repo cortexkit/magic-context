@@ -240,7 +240,6 @@ test("storage gate defers its opener until the caller returns and never piles up
         now: clock.now,
         open: () => {
             calls++;
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
             return new Promise<null>((resolve) => {
                 release = () => resolve(null);
             });
@@ -271,15 +270,27 @@ test("storage gate defers its opener until the caller returns and never piles up
 
 test("boot wait retains a healthy database when the pending open becomes ready", async () => {
     const database = openDatabase();
+    const opening = Promise.withResolvers<void>();
     const ready = Promise.withResolvers<typeof database>();
     const gate = createV2StorageGate({
-        open: () => ready.promise,
+        open: () => {
+            opening.resolve();
+            return ready.promise;
+        },
     });
-    const pending = probeV2StorageAtBoot(gate, 1000);
-    expect(gate.current()).toBeUndefined();
-    ready.resolve(database);
-    expect(await pending).toBe(database);
-    expect(gate.require()).toBe(database);
+    jest.useFakeTimers();
+    try {
+        const pending = probeV2StorageAtBoot(gate, 1000);
+        await opening.promise;
+        expect(gate.current()).toBeUndefined();
+        // The open becomes ready before the test lets the boot deadline run.
+        ready.resolve(database);
+        expect(await pending).toBe(database);
+        expect(gate.require()).toBe(database);
+    } finally {
+        ready.resolve(database);
+        jest.useRealTimers();
+    }
 });
 
 test("boot wait does not count time an off-thread schema migration spends", async () => {
