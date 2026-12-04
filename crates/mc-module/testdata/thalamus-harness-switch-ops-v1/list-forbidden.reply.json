@@ -1,0 +1,4 @@
+{
+  "code": "caller_forbidden",
+  "message": "this caller may not use this harness move operation"
+}

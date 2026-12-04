@@ -24,6 +24,8 @@ use crate::client::{Child, ClientError};
 
 #[path = "broca_tests.rs"]
 mod broca_tests;
+#[path = "thalamus_tests.rs"]
+mod thalamus_tests;
 
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
 /// The same chats, with a message the store does not know: the mover

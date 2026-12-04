@@ -1,0 +1,42 @@
+{
+  "method": "harness_move.install_view",
+  "params": {
+    "session_id_new": "ses_1234567890abcdef1234567890abcdef",
+    "tag_checkpoint": 42,
+    "view": {
+      "checksum": "33d91883184c1be8bfdb879c51428882a399a1b27c243a966159d5906e533841",
+      "edits": [
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m0",
+            "role": "user",
+            "texts": [
+              "<session-history>\n## 1-3 · Carried summary\nDetails\n\n## 4-6 · Carried summary\nDetails\n</session-history>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "at": "start",
+          "message": {
+            "id": "magic-context:m1",
+            "role": "user",
+            "texts": [
+              "<session-history-since>(no new content since last materialization)</session-history-since>"
+            ]
+          },
+          "op": "insert",
+          "since": 1
+        },
+        {
+          "op": "cut",
+          "since": 1,
+          "through": "99112bf2855ddba9e837836edd0b6d7a7e738aced1db1d3da31b905df014f2f3"
+        }
+      ],
+      "version": 1
+    }
+  }
+}
