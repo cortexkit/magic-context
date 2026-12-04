@@ -47,9 +47,6 @@ use super::{Loader, SettingsSource, Tiers, UserTier};
 /// first answer before it serves the defaults.
 pub const FIRST_STATE_WAIT: Duration = Duration::from_secs(5);
 
-/// Leave time to build and send the answer before the caller's 3 s deadline.
-const CATALOG_PROJECT_WAIT: Duration = Duration::from_secs(2);
-
 /// The file in ck-mc's data folder that holds the last applied view.
 pub const VIEW_FILE: &str = "settings-view.json";
 
@@ -694,31 +691,33 @@ impl Loader {
         false
     }
 
-    /// Tell the catalog whether it can answer, keeping a cold request within
-    /// the caller's budget. Unanswered projects still fall back after the
-    /// first-answer budget, shared across every request for the project.
+    /// Wait inside the catalog request: callers that don't retry would turn
+    /// a catalog refusal into a failed session start. Waiting on a notification
+    /// yields the Tokio worker, though the request keeps its in-flight permit in
+    /// the SDK's shared 64-slot pool. Use one deadline per project so none of
+    /// its requests waits past five seconds from the first wait, even if the
+    /// daemon never sends a view.
     pub(crate) async fn await_catalog_project_config(
         &self,
         handle: &subc_client_rs::ModuleHandle,
         id: &str,
-    ) -> bool {
+    ) {
         let Some(managed) = self.managed.as_ref().filter(|managed| managed.wait) else {
-            return true;
+            return;
         };
         if !self.project_settings_available() || !handle.daemon_supports("config.gate") {
-            return true;
+            return;
         }
         let now = AsyncInstant::now();
         let Some(fallback_at) = managed.project_fallback_deadline(id, now) else {
-            return true;
+            return;
         };
         // Keep asking on later calls even after the fallback, so a late view
         // can replace it. Being unable to queue a refresh isn't a known view.
         self.refresh_project_config(handle, id);
         if now >= fallback_at {
-            return true;
+            return;
         }
-        let request_deadline = now + CATALOG_PROJECT_WAIT;
         let wait = async {
             loop {
                 // Register before checking the cache so a delivery between
@@ -732,10 +731,7 @@ impl Loader {
                 changed.await;
             }
         };
-        tokio::time::timeout_at(request_deadline.min(fallback_at), wait)
-            .await
-            .is_ok()
-            || fallback_at <= request_deadline
+        let _ = tokio::time::timeout_at(fallback_at, wait).await;
     }
 
     fn project_settings_available(&self) -> bool {
