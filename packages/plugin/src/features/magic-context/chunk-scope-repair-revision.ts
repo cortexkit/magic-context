@@ -42,7 +42,12 @@ export function installChunkScopeRepairTriggers(db: Database): void {
     installedAtSchema.set(db, schema_version);
 }
 
-/** Prepare a writable handle without making the repair memo a condition of opening it. */
+/**
+ * Install the triggers on a freshly opened writable connection, best effort.
+ * They only let a later registration skip a scan it has already done; if they
+ * cannot be installed, the connection must still open and every registration
+ * scans as before. The failure is logged once per connection.
+ */
 export function tryInstallChunkScopeRepairTriggers(db: Database): void {
     try {
         installChunkScopeRepairTriggers(db);

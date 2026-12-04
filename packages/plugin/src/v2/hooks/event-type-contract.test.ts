@@ -42,7 +42,10 @@ function comparedEventNames(file: string, isLoop: (node: ts.Node) => boolean): s
                 isEventType(node.expression.expression) &&
                 node.arguments[0]
             ) {
-                // A prefix predicate cannot admit an event the exact filter already dropped.
+                // `type.startsWith("x.")` reads a whole family of event names, but the
+                // host delivers only the exact names in the subscription list. Collect
+                // the prefix as if it were a compared name: the tests below then fail
+                // unless it is itself a listed name, so a family test cannot slip in.
                 addName(node.arguments[0]);
             }
         }

@@ -1033,8 +1033,10 @@ function recordActiveEmbeddingIdentity(
     const discoveryKey = (scope: EmbeddingIdentityScope, model: string) =>
         JSON.stringify([projectIdentity, scope, model]);
     // Once discovery is exhausted, ordinary re-registration only checks keyed
-    // markers and project-indexed repairs. A full slice stays pending so later
-    // observations (including after restart) resume legacy marker discovery.
+    // markers and project-indexed repairs. A scope counts as exhausted only
+    // after its discovery query returned no rows; while the query still returns
+    // rows, the scope is queried again on the next registration. The set lives
+    // in memory, so a restarted process starts discovery over.
     const legacy = scopes
         .filter(
             ([scope, model]) =>
