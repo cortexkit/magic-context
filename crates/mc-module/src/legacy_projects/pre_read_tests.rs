@@ -142,9 +142,16 @@ fn fleet_join_pre_read_leaves_the_write_no_page_to_read() {
     println!("page reads inside the first write: {lines:#?}");
 }
 
-/// Every row of every table, with the times the move wrote (between
-/// `started` and `ended`) shown as `now`.
-fn dump(path: &Path, started: i64, ended: i64) -> Vec<String> {
+/// Every seeded integer in these fixtures is far below this, so an integer at
+/// or above it can only be a time the move wrote (milliseconds since 1970).
+const WALL_CLOCK_FLOOR_MS: i64 = 1_000_000_000_000;
+
+/// Every row of every table, with the times the move wrote shown as `now`.
+///
+/// The times are recognized by magnitude, not by a window measured around the
+/// move: some are stamped by SQLite's own clock (`julianday('now')`, rounded),
+/// which can read a millisecond outside a window taken with the process clock.
+fn dump(path: &Path) -> Vec<String> {
     let conn = Connection::open(path).unwrap();
     let tables: Vec<String> = conn
         .prepare(
@@ -169,7 +176,7 @@ fn dump(path: &Path, started: i64, ended: i64) -> Vec<String> {
                     .map(
                         |index| match row.get::<_, rusqlite::types::Value>(index).unwrap() {
                             rusqlite::types::Value::Integer(value)
-                                if (started..=ended).contains(&value) =>
+                                if value >= WALL_CLOCK_FLOOR_MS =>
                             {
                                 "now".to_owned()
                             }
@@ -236,21 +243,19 @@ fn fleet_join_pre_read_changes_no_result() {
         let path = dir.path().join(format!("{reading}.db"));
         std::fs::copy(&seed, &path).unwrap();
         let db = ContextDb::open(&path).unwrap();
-        let started = super::now_ms();
         let stamp = join("pj-old");
         if reading {
             joins::apply(&db, &stamp).unwrap();
         } else {
             joins::apply_without_pre_read(&db, &stamp).unwrap();
         }
-        let ended = super::now_ms();
         db.with_connection(|conn| {
             assert!(joins::applied(conn, &stamp).unwrap());
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
                 .unwrap();
         });
         drop(db);
-        dumps.push(dump(&path, started, ended));
+        dumps.push(dump(&path));
     }
     assert!(dumps[0].iter().any(|row| row.contains("superseded")));
     assert_eq!(dumps[0], dumps[1]);
