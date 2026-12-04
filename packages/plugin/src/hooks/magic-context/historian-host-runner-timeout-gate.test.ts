@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, jest } from "bun:test";
+import { hostTurn } from "../../features/magic-context/memory/embedding-worker-observer.fixture";
 
 import {
     type HiddenCompletionExecutor,
@@ -16,8 +17,8 @@ import { HistorianHostRunner, type HistorianHostRunnerDeps } from "./historian-h
  * (`attemptTimeoutMs`), exactly as the module's own lane uses the request's timeout.
  * This test claims the same run from a host configured with a short per-attempt
  * timeout and from one with none, lets the first model outlast the request's
- * timeout, and compares what each did inside the same window. It does so for a
- * carrier that waits inside `attempt` (OpenCode 1 and 2) and for one that returns
+ * timeout, and compares their terminal reports at the same deadline. It does so for a
+ * completion executor that waits inside `attempt` (OpenCode 1 and 2) and for one that returns
  * from `attempt` at once and waits inside `collect`.
  *
  * A claim from a module that predates the field carries no timeout, and then each
@@ -55,7 +56,7 @@ function claimOnlyModule(
                     attempt: 1,
                     token: "token-1",
                     prompt: { system: "system", user: "user" },
-                    // Two models: a first attempt that times out falls through to the second.
+                    // A hard timeout leaves the fallback unused: the caller's time is spent.
                     model_chain: ["prov/first", "prov/second"],
                     // The queuing request's wait: its own per-attempt timeout plus the
                     // module's recovery margin.
@@ -75,14 +76,11 @@ function claimOnlyModule(
     };
 }
 
-/**
- * A carrier shaped like the OpenCode 1 child-session one: `attempt` is the
- * synchronous prompt and returns once the model has answered, here after 400ms;
- * `collect` then reads the answer. Each attempt records which model it used.
- */
-function slowModelExecutor(
+/** Hold the first model at dispatch or collection, whichever the host uses to wait. */
+function heldModelExecutor(
     models: string[],
     waitsIn: "attempt" | "collect",
+    hold: () => Promise<void> = async () => {},
 ): HiddenCompletionExecutor {
     return {
         capabilities: { tools: false, harness: "opencode" },
@@ -90,10 +88,10 @@ function slowModelExecutor(
         attempt: async (_handle, request) => {
             const body = (request as { body?: { model?: { modelID?: string } } }).body;
             models.push(String(body?.model?.modelID ?? "?"));
-            if (waitsIn === "attempt") await Bun.sleep(400);
+            if (models.length === 1 && waitsIn === "attempt") await hold();
         },
         collect: async () => {
-            if (waitsIn === "collect") await Bun.sleep(400);
+            if (models.length === 1 && waitsIn === "collect") await hold();
             return {
                 text: "<compartments/>",
                 usage: { input: 0, output: 0, reasoning: 0, cache: 0 },
@@ -104,30 +102,50 @@ function slowModelExecutor(
     };
 }
 
-async function attemptsWithin(
-    windowMs: number,
+async function exerciseAttemptDeadline(
     attemptTimeoutMs: number | undefined,
     requestTimeoutMs: number | undefined,
     waitsIn: "attempt" | "collect" = "attempt",
 ) {
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     const models: string[] = [];
     const reports: string[] = [];
+    const entered = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
     const runner = new HistorianHostRunner({
         call: claimOnlyModule(reports, requestTimeoutMs),
         claimantInstanceId: "install",
         openExecutor: () => ({
-            executor: slowModelExecutor(models, waitsIn),
+            executor: heldModelExecutor(models, waitsIn, () => {
+                entered.resolve();
+                return answer.promise;
+            }),
             sessionDirectory: "/tmp/p",
         }),
         enabled: () => true,
         attemptTimeoutMs: () => attemptTimeoutMs,
     });
-    // The pump is not awaited so the window, not the run, decides what is compared.
-    void runner.pump("ses-1");
-    await Bun.sleep(windowMs);
-    const seen = { models: [...models], reports: [...reports] };
-    void runner.stop();
-    return seen;
+    try {
+        await runner.pump("ses-1");
+        await entered.promise;
+        expect(models).toEqual(["first"]);
+        jest.advanceTimersByTime(149);
+        await hostTurn();
+        expect(reports).toEqual([]);
+        jest.advanceTimersByTime(1);
+        await hostTurn();
+        if (attemptTimeoutMs === undefined && requestTimeoutMs === undefined) {
+            expect(reports).toEqual([]);
+            jest.advanceTimersByTime(250);
+            answer.resolve();
+            await hostTurn();
+        }
+        return { models: [...models], reports: [...reports] };
+    } finally {
+        answer.resolve();
+        await runner.stop();
+        jest.useRealTimers();
+    }
 }
 
 describe("historian host runner: per-attempt timeout", () => {
@@ -136,7 +154,7 @@ describe("historian host runner: per-attempt timeout", () => {
         const reports: string[] = [];
         const done = Promise.withResolvers<void>();
         const call = claimOnlyModule(reports, 1_000);
-        const executor = slowModelExecutor(models, "attempt");
+        const executor = heldModelExecutor(models, "attempt");
         executor.attempt = async (_handle, request) => {
             models.push(request.body.model?.modelID ?? "?");
             throw new HiddenCompletionRefusal(
@@ -172,31 +190,37 @@ describe("historian host runner: per-attempt timeout", () => {
     });
 
     it("attempts one claimed run the same way whichever host claims it", async () => {
-        const shortHost = await attemptsWithin(1_500, 150, 150);
-        const defaultHost = await attemptsWithin(1_500, undefined, 150);
-        console.log(
-            `models attempted in 1500ms: host with a 150ms attempt timeout=${JSON.stringify(shortHost)} host with none=${JSON.stringify(defaultHost)}`,
-        );
-        expect(shortHost).toEqual(defaultHost);
-    }, 10_000);
+        const shortHost = await exerciseAttemptDeadline(150, 150);
+        const defaultHost = await exerciseAttemptDeadline(undefined, 150);
+        expect(shortHost).toEqual({
+            models: ["first"],
+            reports: [
+                JSON.stringify({ code: "timed_out", message: "prompt timed out after 150ms" }),
+            ],
+        });
+        expect(defaultHost).toEqual(shortHost);
+    });
 
     it("holds a carrier that waits inside collect to the same per-attempt timeout", async () => {
-        const waitsInAttempt = await attemptsWithin(1_500, undefined, 150, "attempt");
-        const waitsInCollect = await attemptsWithin(1_500, undefined, 150, "collect");
+        const waitsInAttempt = await exerciseAttemptDeadline(undefined, 150, "attempt");
+        const waitsInCollect = await exerciseAttemptDeadline(undefined, 150, "collect");
         expect(waitsInCollect).toEqual(waitsInAttempt);
+        expect(waitsInCollect.models).toEqual(["first"]);
         expect(waitsInCollect.reports).toEqual([
             JSON.stringify({ code: "timed_out", message: "prompt timed out after 150ms" }),
         ]);
-    }, 10_000);
+    });
 
     it("falls back to the claimant's own timeout when the claim carries none", async () => {
-        const shortHost = await attemptsWithin(1_500, 150, undefined);
-        const defaultHost = await attemptsWithin(1_500, undefined, undefined);
+        const shortHost = await exerciseAttemptDeadline(150, undefined);
+        const defaultHost = await exerciseAttemptDeadline(undefined, undefined);
+        expect(shortHost.models).toEqual(["first"]);
+        expect(defaultHost.models).toEqual(["first"]);
         expect(shortHost.reports).toEqual([
             JSON.stringify({ code: "timed_out", message: "prompt timed out after 150ms" }),
         ]);
         expect(defaultHost.reports).toEqual([
             JSON.stringify({ text: "<compartments/>", length_capped: false }),
         ]);
-    }, 10_000);
+    });
 });
