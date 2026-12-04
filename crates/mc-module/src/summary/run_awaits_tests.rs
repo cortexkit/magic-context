@@ -34,7 +34,9 @@ struct Runner {
     reads: Mutex<usize>,
     failed_reads: usize,
     reports: Mutex<Vec<Outcome>>,
+    report_bytes: Mutex<Vec<String>>,
     selects: Mutex<usize>,
+    stop_after_first_selection: bool,
     queued: bool,
     send_answers: Mutex<VecDeque<Result<SendReply, ClientError>>>,
     sent_ids: Mutex<Vec<String>>,
@@ -63,7 +65,9 @@ impl Runner {
             reads: Mutex::new(0),
             failed_reads: 0,
             reports: Mutex::new(Vec::new()),
+            report_bytes: Mutex::default(),
             selects: Mutex::new(0),
+            stop_after_first_selection: false,
             queued: false,
             send_answers: Mutex::default(),
             sent_ids: Mutex::default(),
@@ -193,18 +197,137 @@ mod restart_resume_tests;
 
 impl Router for Runner {
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
-        *self.selects.lock().unwrap() += 1;
+        let selection = {
+            let mut selects = self.selects.lock().unwrap();
+            *selects += 1;
+            *selects
+        };
+        if self.stop_after_first_selection && selection > 1 {
+            return Err(routing::RouteError {
+                code: "no_route".into(),
+                message: "fixture has no fallback".into(),
+                detail: None,
+            });
+        }
         if !self.select_delay.is_zero() {
             tokio::time::sleep(self.select_delay).await;
         }
         self.base.select(request).await
     }
     async fn report(&self, request: ReportRequest) {
+        self.report_bytes
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&request).unwrap());
         self.reports.lock().unwrap().push(request.outcome);
         if !self.report_delay.is_zero() {
             tokio::time::sleep(self.report_delay).await;
         }
     }
+}
+
+const SAME_SEND_WAIT_NOW: i64 = 1_800_000_000_000;
+
+async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let job = account_wait_send_tests::job();
+    let mut result = RunResult::new("r1", states::ERROR).with_error(RunError::new(
+        "provider",
+        "fixture account wait",
+        "account_limit_exhausted",
+    ));
+    if paid {
+        result.usage = Some(
+            serde_json::from_value(json!({
+                "steps":1, "unreported_steps":0, "input_tokens":100, "output_tokens":20,
+                "cached_input_tokens":50, "cache_write_tokens":5,
+            }))
+            .unwrap(),
+        );
+    }
+    let client = Arc::new(Runner {
+        stop_after_first_selection: true,
+        ..Runner::ended(result)
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&temp.path().join("context.db")).unwrap();
+    let writer = crate::search::background::Background::new(
+        client.clone(),
+        db.path.clone(),
+        db.message_index.clone(),
+    );
+    let telemetry = super::super::telemetry::Record::start(
+        writer.historian_writer(),
+        job.session.clone(),
+        Some("wrapup"),
+    );
+    let error = TEST_NOW_MS
+        .scope(SAME_SEND_WAIT_NOW, async {
+            run_tracked(client.as_ref(), Some(&db), &job, Some(telemetry))
+                .await
+                .unwrap_err()
+        })
+        .await;
+    writer
+        .historian_idle()
+        .await
+        .expect("one observed batch")
+        .unwrap();
+    assert_eq!(*client.sends.lock().unwrap(), 1);
+    assert_eq!(*client.reports.lock().unwrap(), [Outcome::Cancelled]);
+    let observed = db.with_connection(|conn| {
+        let invocations = crate::historian_telemetry_reader::get_subagent_invocations(conn, &job.session.session).unwrap();
+        let record: (String, Option<String>, i64, Option<i64>, Option<i64>) = conn.query_row(
+            "SELECT status, failure_reason, json_extract(facts_by_category_json, '$.requests'),
+             json_extract(facts_by_category_json, '$.not_sent'), json_extract(facts_by_category_json, '$.unconfirmed')
+             FROM historian_runs", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        json!({"routing_reports": *client.report_bytes.lock().unwrap(), "invocations": invocations, "run_record": record})
+    });
+    (error, observed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_send_paid_wait_reaches_the_session_without_losing_the_account_hold() {
+    use crate::summary::account_wait::Party;
+
+    for paid in [false, true] {
+        let (error, _) = same_send_wait(paid).await;
+        let wait = match (paid, error) {
+            (false, SummaryError::AccountWait(wait))
+            | (true, SummaryError::PaidThenWait { wait, .. }) => wait,
+            (_, other) => panic!("wrong session result for paid={paid}: {other:?}"),
+        };
+        assert_eq!(wait.party(), Party::Account);
+        assert_eq!(wait.at_ms, SAME_SEND_WAIT_NOW);
+        assert!(wait.until_ms > SAME_SEND_WAIT_NOW);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_send_wait_preserves_routing_reports_and_observed_run_bytes() {
+    let (_, free) = same_send_wait(false).await;
+    let (_, paid) = same_send_wait(true).await;
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&[free, paid]).unwrap());
+    if let Some(path) = std::env::var_os("MC_SAME_SEND_WAIT_OBSERVATION_OUT") {
+        std::fs::write(path, &bytes).unwrap();
+        return;
+    }
+    let mut baseline: serde_json::Value = serde_json::from_str(include_str!(
+        "../../testdata/same-send-wait-observations.json"
+    ))
+    .unwrap();
+    // The per-call observation and routing report stay byte-identical. The
+    // paid run's final reason now comes from its observed provider failure.
+    assert_eq!(baseline[1]["run_record"][1], "account_wait");
+    baseline[1]["run_record"][1] = "provider_error".into();
+    assert_eq!(
+        bytes,
+        format!("{}\n", serde_json::to_string_pretty(&baseline).unwrap())
+    );
 }
 
 #[tokio::test(start_paused = true)]

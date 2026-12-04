@@ -436,6 +436,17 @@ async fn run_inner<C: RunnerClient + Router>(
                 failure.routing_outcome(!usage.is_empty())
             });
         settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
+        // Route settlement and per-call telemetry describe the runner's wait.
+        // Retry accounting must still charge a send that reported model usage.
+        let outcome = match outcome {
+            Err(Failure::AccountWait(wait) | Failure::NeverRan(wait)) if !usage.is_empty() => {
+                Err(Failure::PaidThenWait {
+                    error: "the summarizer reached a wait after using the model".into(),
+                    wait,
+                })
+            }
+            outcome => outcome,
+        };
         let (wait, failed_on_route) = match outcome {
             Ok(None) if failure.is_none() && paid_failure.is_none() && person_ending.is_some() => {
                 break;
