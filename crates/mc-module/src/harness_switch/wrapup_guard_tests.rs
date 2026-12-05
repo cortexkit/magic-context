@@ -83,7 +83,11 @@ async fn a_chat_moved_to_another_computer_is_answered_moved_without_saved_state(
         .call(WRAPUP_START, &wrapup_params("w1"))
         .await
         .unwrap_err();
-    assert_eq!(refusal.code, crate::agent_data::SESSION_MOVED, "{refusal:?}");
+    assert_eq!(
+        refusal.code,
+        crate::agent_data::SESSION_MOVED,
+        "{refusal:?}"
+    );
 }
 
 /// A chat whose worker is already up to date is not read again: a repeat

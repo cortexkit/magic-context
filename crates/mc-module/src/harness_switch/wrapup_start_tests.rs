@@ -142,7 +142,10 @@ async fn different_wrapup_requests_conflict_while_the_first_is_running() {
         // The first call stopped waiting after five seconds of the paused
         // clock; the work goes on and the identical call finds its answer.
         Err(refusal) if refusal.code == "not_ready" => loop {
-            match fixture.call(WRAPUP_START, &wrapup_params("same-switch")).await {
+            match fixture
+                .call(WRAPUP_START, &wrapup_params("same-switch"))
+                .await
+            {
                 Err(refusal) if refusal.code == "not_ready" => continue,
                 answer => break answer.unwrap(),
             }
@@ -152,7 +155,9 @@ async fn different_wrapup_requests_conflict_while_the_first_is_running() {
     assert_eq!(answer["outcome"], "scheduled", "{answer}");
     let reads = fixture.lists.reads.load(Ordering::SeqCst);
     assert_eq!(
-        fixture.call(WRAPUP_START, &wrapup_params("same-switch")).await,
+        fixture
+            .call(WRAPUP_START, &wrapup_params("same-switch"))
+            .await,
         Ok(answer)
     );
     assert_eq!(

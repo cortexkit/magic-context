@@ -323,24 +323,18 @@ async fn every_way_a_summarizer_watch_ends_removes_its_entry() {
     // keeps its own entry.
     let (_old_feed, old) = crate::app_read::Subscription::for_tests();
     let (_new_feed, new) = crate::app_read::Subscription::for_tests();
-    let older = handler.stream_switch_watch(
-        5,
-        &chat,
-        old,
-        std::future::pending::<()>(),
-        |_| async { true },
-    );
+    let older =
+        handler.stream_switch_watch(5, &chat, old, std::future::pending::<()>(), |_| async {
+            true
+        });
     let mut older = Box::pin(older);
     while entries() == 0 {
         assert!(futures_util::poll!(older.as_mut()).is_pending());
     }
-    let newer = handler.stream_switch_watch(
-        5,
-        &chat,
-        new,
-        std::future::pending::<()>(),
-        |_| async { true },
-    );
+    let newer =
+        handler.stream_switch_watch(5, &chat, new, std::future::pending::<()>(), |_| async {
+            true
+        });
     let mut newer = Box::pin(newer);
     let _ = futures_util::poll!(newer.as_mut());
     // The older one sees its stop sender dropped and ends.

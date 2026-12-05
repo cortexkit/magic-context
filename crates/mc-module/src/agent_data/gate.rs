@@ -384,9 +384,7 @@ impl GateChange {
     /// chat with this harness and session id.
     pub(crate) fn concerns(&self, harness: &str, session: &str) -> bool {
         match self {
-            Self::Names(names) => names
-                .iter()
-                .any(|(h, s)| h == harness && s == session),
+            Self::Names(names) => names.iter().any(|(h, s)| h == harness && s == session),
             Self::ChatId(id) => id == session,
             Self::All => true,
         }

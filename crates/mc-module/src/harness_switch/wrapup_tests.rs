@@ -38,6 +38,10 @@ fn every_reason_has_its_wire_word() {
             Retired::Deciding => (CHAT_HELD, Some(json!({"cause": "retire_deciding"}))),
             Retired::Deleting | Retired::Deleted => (super::super::SESSION_RETIRED, None),
         };
-        assert_eq!((refusal.code.as_str(), refusal.detail), expected, "{state:?}");
+        assert_eq!(
+            (refusal.code.as_str(), refusal.detail),
+            expected,
+            "{state:?}"
+        );
     }
 }

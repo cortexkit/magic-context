@@ -30,14 +30,14 @@ mod cold_wrapup_command_tests;
 mod holds_and_cleanup_tests;
 #[path = "retire_tests.rs"]
 mod retire_tests;
-#[path = "watch_gate_tests.rs"]
-mod watch_gate_tests;
-#[path = "wrapup_guard_tests.rs"]
-mod wrapup_guard_tests;
 #[path = "setup_tests.rs"]
 mod setup_tests;
 #[path = "thalamus_tests.rs"]
 mod thalamus_tests;
+#[path = "watch_gate_tests.rs"]
+mod watch_gate_tests;
+#[path = "wrapup_guard_tests.rs"]
+mod wrapup_guard_tests;
 #[path = "wrapup_samples_tests.rs"]
 mod wrapup_samples_tests;
 #[path = "wrapup_service_tests.rs"]

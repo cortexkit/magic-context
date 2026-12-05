@@ -29,9 +29,12 @@ fn names() -> Vec<(String, String)> {
 
 /// What the retire decided for chat id `session`, if anything.
 fn decided(fixture: &Fixture, session: &str) -> Option<String> {
-    crate::retire::rows::decided(&Connection::open(fixture.path("context.db")).unwrap(), session)
-        .unwrap()
-        .map(|(state, _)| state)
+    crate::retire::rows::decided(
+        &Connection::open(fixture.path("context.db")).unwrap(),
+        session,
+    )
+    .unwrap()
+    .map(|(state, _)| state)
 }
 
 /// A check and a move that hold the chats first: a retire of either chat
@@ -51,7 +54,9 @@ async fn a_switch_holding_the_chats_first_keeps_a_retire_from_them_that_round() 
         let (release, reached) = stop_store_work();
         let module = fixture.module.clone();
         let working =
-            tokio::spawn(async move { handle(&module, &wire::encode(method, &forward("s1"))).await });
+            tokio::spawn(
+                async move { handle(&module, &wire::encode(method, &forward("s1"))).await },
+            );
         reached.await.unwrap();
         let before = fixture.dump();
         let retire = crate::retire::Retire::new(
@@ -110,7 +115,10 @@ async fn a_retire_holding_a_chat_first_refuses_every_switch_operation() {
                     continue;
                 }
                 let refusal = fixture.call(method, &params).await.unwrap_err();
-                assert_eq!(refusal.code, code, "{state:?} {session} {method}: {refusal:?}");
+                assert_eq!(
+                    refusal.code, code,
+                    "{state:?} {session} {method}: {refusal:?}"
+                );
                 if state == Retired::Deciding {
                     assert_eq!(
                         refusal.detail,
@@ -271,7 +279,10 @@ async fn a_lone_service_record_survives_a_retire_and_is_counted() {
     );
     let lone = service_record(&fixture).unwrap();
     assert_eq!(fence(&fixture), None);
-    assert_eq!(unowned(&fixture), [(crate::harness_switch::RECORD_PREFIX, 1)]);
+    assert_eq!(
+        unowned(&fixture),
+        [(crate::harness_switch::RECORD_PREFIX, 1)]
+    );
     let retire = crate::retire::Retire::new(
         crate::retire::tests::support_tests::nothing_listed(),
         fixture.module.retire_host().unwrap(),
@@ -281,7 +292,13 @@ async fn a_lone_service_record_survives_a_retire_and_is_counted() {
         retire.delete_chat(AGENT, "oc-synthetic", &named).await,
         Ok(crate::retire::Done::Deleted)
     );
-    assert_eq!(decided(&fixture, "oc-synthetic").as_deref(), Some("deleted"));
+    assert_eq!(
+        decided(&fixture, "oc-synthetic").as_deref(),
+        Some("deleted")
+    );
     assert_eq!(service_record(&fixture), Some(lone));
-    assert_eq!(unowned(&fixture), [(crate::harness_switch::RECORD_PREFIX, 1)]);
+    assert_eq!(
+        unowned(&fixture),
+        [(crate::harness_switch::RECORD_PREFIX, 1)]
+    );
 }

@@ -180,8 +180,7 @@ where
         Begin::Start => {
             let key = params.chat.session_ref();
             let journal = module.journal();
-            super::refuse_retired(module, &[(key.harness.clone(), key.session.clone())])
-                .await?;
+            super::refuse_retired(module, &[(key.harness.clone(), key.session.clone())]).await?;
             if journal.held_against_switch(&[(key.harness.clone(), key.session.clone())]) {
                 return Err(Refusal::new(
                     CHAT_HELD,
