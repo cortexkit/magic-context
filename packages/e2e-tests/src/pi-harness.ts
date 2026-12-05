@@ -55,6 +55,11 @@ export interface PiTestHarnessOptions {
   ompMockApi?: PiRunnerOptions["ompMockApi"];
   ompMockModels?: PiRunnerOptions["ompMockModels"];
   ompAgentFiles?: PiRunnerOptions["ompAgentFiles"];
+  /**
+   * Create the current schema in the host's store before it starts (the
+   * default). False starts the host on a brand-new store, as on a first install.
+   */
+  prepareStore?: boolean;
 }
 
 const DEFAULT_MOCK_RESPONSE: MockResponse = {
@@ -242,7 +247,11 @@ export class PiTestHarness implements PiHostHarness {
     if (options.workdirIsHome) env.workdir = env.baseDir;
     // A released plugin build under MC_E2E_PI_PLUGIN_ROOT owns an older schema
     // and refuses a database this checkout migrated ahead of it.
-    if (options.magicContextConfig?.enabled !== false && !process.env.MC_E2E_PI_PLUGIN_ROOT) {
+    if (
+      options.prepareStore !== false &&
+      options.magicContextConfig?.enabled !== false &&
+      !process.env.MC_E2E_PI_PLUGIN_ROOT
+    ) {
       try {
         prepareContextDatabase(env.dataDir);
       } catch (error) {
