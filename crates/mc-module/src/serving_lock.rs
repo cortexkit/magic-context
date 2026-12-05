@@ -219,4 +219,4 @@ fn holder(file: &mut File) -> Option<String> {
 
 #[cfg(test)]
 #[path = "serving_lock_tests.rs"]
-mod tests;
+pub(crate) mod tests;

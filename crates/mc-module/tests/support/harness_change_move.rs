@@ -653,23 +653,47 @@ async fn start_destination(
     runner
 }
 
+async fn app_read_fence(module: &Module<HostClient>) {
+    // This requests a reply from the same app reader that handles the queued
+    // move invalidation. The invalidation has sent all its watch frames
+    // before the reader can answer this request.
+    tokio::time::timeout(
+        EXCHANGE_WATCHDOG,
+        module
+            .app_read()
+            .read("sessions.page", json!({"project":PROJECT})),
+    )
+    .await
+    .expect("the app reader did not handle the fence")
+    .unwrap();
+}
+
+async fn queued_watch_events(watch: &mut mc_module::app_read::Subscription) -> Vec<Value> {
+    let mut events = Vec::new();
+    loop {
+        // A cooperative yield is not evidence that the queue is empty.
+        let next = tokio::task::unconstrained(watch.recv());
+        tokio::pin!(next);
+        match poll_once(next.as_mut()).await {
+            std::task::Poll::Ready(result) => events.push(result.unwrap().expect("watch closed")),
+            std::task::Poll::Pending => return events,
+        }
+    }
+}
+
 async fn one_move_notification(
     watch: &mut mc_module::app_read::Subscription,
     from: &SessionRef,
 ) -> Value {
-    let event = tokio::time::timeout(std::time::Duration::from_secs(2), watch.recv())
-        .await
-        .expect("destination Setup did not invalidate the watch")
-        .unwrap()
-        .unwrap();
+    let events = queued_watch_events(watch).await;
+    assert_eq!(
+        events.len(),
+        1,
+        "destination Setup must send one source event: {events:?}"
+    );
+    let event = events.into_iter().next().unwrap();
     assert_eq!(event["kind"], "changes");
     assert_eq!(event["sessions"], json!([from]));
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(30), watch.recv())
-            .await
-            .is_err(),
-        "destination Setup sent a second source event"
-    );
     event
 }
 
@@ -727,22 +751,23 @@ async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
         );
         let moved = run(&dir, &request);
         let offline = app_surfaces(&serving, &source_key, &target_key, total).await;
+        app_read_fence(&serving).await;
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(30), watch.recv())
-                .await
-                .is_err(),
+            queued_watch_events(&mut watch).await.is_empty(),
             "offline move unexpectedly sent a watch event"
         );
         let target = start_destination(source.provider(), target_config, moved, total).await;
+        app_read_fence(&serving).await;
         let forward_event = one_move_notification(&mut watch, &source_key).await;
-        let multi_event = multi_watch.recv().await.unwrap().unwrap();
+        let multi_events = queued_watch_events(&mut multi_watch).await;
+        let (multi_event, later) = multi_events
+            .split_first()
+            .expect("the multi-watch missed the move");
         assert_eq!(multi_event["kind"], "changes");
         assert_eq!(multi_event["sessions"], json!([source_key, alias]));
         // The next event may be for the destination's new projection, but
         // neither alias of the old chat can be sent again.
-        if let Ok(Ok(Some(event))) =
-            tokio::time::timeout(std::time::Duration::from_millis(30), multi_watch.recv()).await
-        {
+        for event in later {
             assert_eq!(event["sessions"], json!([target_key]));
         }
         let serving_target = target.provider().module();
@@ -825,10 +850,9 @@ async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
         );
         let moved = run(&dir, &req);
         let reversed = app_surfaces(&serving_target, &target_key, &fresh.session, total).await;
+        app_read_fence(&serving_target).await;
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(30), reverse_watch.recv())
-                .await
-                .is_err(),
+            queued_watch_events(&mut reverse_watch).await.is_empty(),
             "offline reverse move unexpectedly sent a watch event"
         );
         let reopened =
@@ -836,6 +860,7 @@ async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
         let restarted = app_surfaces(&reopened, &target_key, &fresh.session, total).await;
         let fresh_key = fresh.session.clone();
         let returning = start_destination(target.provider(), fresh, moved, total).await;
+        app_read_fence(&serving_target).await;
         let reverse_event = one_move_notification(&mut reverse_watch, &target_key).await;
         persist_app_project(&dir, &fresh_key);
         let returning_module = returning.provider().module();

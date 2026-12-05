@@ -91,10 +91,12 @@ async fn restart_manual_retry_sends_only_with_its_remaining_budget() {
     assert!(engine.start(&db, now));
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Spent("ok", 1), Ends::Active]));
     let approval = engine.run_now_check(&db, PROJECT, KIND, now).unwrap();
+    let (dispatch, fence) = DispatchFence::observe(&client);
     engine
-        .run_now(&db, &client, &settings, PROJECT, KIND, Some(&approval))
+        .run_now(&db, &dispatch, &settings, PROJECT, KIND, Some(&approval))
         .unwrap();
-    settled(&engine).await;
+    drop(dispatch);
+    fence.settled(&engine).await;
     let report = spend(&db);
     assert_eq!(report[1].0.as_deref(), Some("budget_stopped"));
     assert_eq!(report[0].2 + report[1].2, 21);
@@ -128,8 +130,9 @@ async fn restart_retries_recovery_before_dispatch_or_manual_admission() {
     ));
     let logs = crate::test_log::capture();
     assert!(!engine.start(&db, now));
-    engine.tick(&db, &client, &settings, now);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
     assert!(matches!(
         engine.run_now_check(&db, PROJECT, KIND, now),
         Err(RunNowRefused::Recovering)
@@ -154,8 +157,9 @@ async fn restart_retries_recovery_before_dispatch_or_manual_admission() {
         conn.execute_batch("ROLLBACK; DROP TRIGGER reject_interruption;")
             .unwrap()
     });
-    engine.tick(&db, &client, &settings, now);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
     let rows = spend(&db);
     assert_eq!(rows.len(), 2);
     assert_eq!(
@@ -190,8 +194,9 @@ async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
         &["p/a"],
         &[Ends::Spent("ok", 90_000), Ends::Spent("ok", 110_000)],
     ));
-    unbroken.tick(&baseline, &reference, &settings, now_ms());
-    settled(&unbroken).await;
+    DispatchFence::tick(&unbroken, &baseline, &reference, &settings, now_ms())
+        .settled(&unbroken)
+        .await;
     let reference_run = &spend(&baseline)[0];
     assert_eq!(reference_run.0.as_deref(), Some("budget_stopped"));
     assert_eq!(reference_run.2, 200_000);
@@ -199,11 +204,15 @@ async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
     let (_dir, db) = fixture();
     let old = restarting_engine(OLD_HOLDER, &db, &settings);
     make_due(&db);
+    let second_result = Arc::new(tokio::sync::Notify::new());
     let cut = Arc::new(Client::new(
         &["p/a"],
-        &[Ends::Spent("ok", 90_000), Ends::Active],
+        &[
+            Ends::Spent("ok", 90_000),
+            Ends::HeldResult(Arc::clone(&second_result)),
+        ],
     ));
-    let work = {
+    let mut work = {
         let db = db.clone();
         let cut = cut.clone();
         let settings = settings.clone();
@@ -216,11 +225,9 @@ async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
                 .await;
         })
     };
-    for _ in 0..500 {
-        if cut.children().len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    tokio::select! {
+        () = second_result.notified() => {}
+        result = &mut work => panic!("the run ended before waiting for its second result: {result:?}"),
     }
     assert_eq!(
         cut.children().len(),
@@ -243,11 +250,13 @@ async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
     assert_eq!(schedule(&db).3, Some(retry));
     assert_eq!(locks(&db), 0);
     let resumed = Arc::new(Client::new(&["p/a"], &[Ends::Spent("ok", 110_000)]));
-    engine.tick(&db, &resumed, &settings, retry - 1);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &resumed, &settings, retry - 1)
+        .settled(&engine)
+        .await;
     assert_eq!(runs(&db).len(), 1);
-    engine.tick(&db, &resumed, &settings, retry);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &resumed, &settings, retry)
+        .settled(&engine)
+        .await;
 
     let rows = spend(&db);
     assert_eq!(rows.len(), 2);

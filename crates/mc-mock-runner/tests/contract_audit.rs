@@ -2,8 +2,10 @@
 //! `cortexkit-role-compaction` crate) that the mock runner once broke, one
 //! test each, named by the rule it checks.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::Duration;
 
 use cortexkit_role_compaction::notice::{Event, NoticeAnswer, NoticeRequest};
@@ -17,6 +19,12 @@ use mc_mock_runner::model::Kind;
 use mc_mock_runner::runner::{CallError, Provider, Runner, SessionConfig, UserEdit};
 use mc_mock_runner::script::{Step, Turn};
 use serde_json::Value;
+use tokio::sync::oneshot;
+
+struct HeldRide {
+    requested: oneshot::Sender<u64>,
+    answer: oneshot::Receiver<RideAnswer>,
+}
 
 /// A provider that records what it gets and misbehaves as told.
 #[derive(Default)]
@@ -25,7 +33,7 @@ struct Recording {
     setups: AtomicU64,
     rides: AtomicU64,
     /// Answer rides with a view, after the ride's deadline.
-    late_ride: bool,
+    late_ride: Mutex<Option<HeldRide>>,
     /// Refuse rides as a provider that lost the session.
     unknown_session: bool,
     /// Refuse Setup as a provider without the preset.
@@ -51,11 +59,10 @@ impl Provider for Recording {
         if self.unknown_session {
             return Err(CallError::refused(codes::UNKNOWN_SESSION, "no Setup"));
         }
-        if self.late_ride {
-            tokio::time::sleep(Duration::from_millis(request.deadline_ms + 20)).await;
-            return Ok(RideAnswer::View {
-                view: View::seal(1, Vec::new()),
-            });
+        let held = self.late_ride.lock().unwrap().take();
+        if let Some(held) = held {
+            held.requested.send(request.deadline_ms).unwrap();
+            return Ok(held.answer.await.unwrap());
         }
         Ok(RideAnswer::Nothing)
     }
@@ -116,10 +123,12 @@ async fn setup_restarts_the_notice_count() {
 }
 
 /// A view arriving after the ride's deadline is not applied (compaction contract RD2).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_view_after_the_ride_deadline_is_not_applied() {
+    let (requested, mut deadline_ms) = oneshot::channel();
+    let (reply, answer) = oneshot::channel();
     let provider = Recording {
-        late_ride: true,
+        late_ride: Mutex::new(Some(HeldRide { requested, answer })),
         ..Recording::default()
     };
     let mut runner = Runner::start(config(100_000), provider).await.unwrap();
@@ -128,9 +137,27 @@ async fn a_view_after_the_ride_deadline_is_not_applied() {
         Step::RestartRunner,
         Step::Model(Turn::default()),
     ];
-    tokio::time::timeout(Duration::from_secs(40), runner.play(&script))
+    let mut play = Box::pin(runner.play(&script));
+    std::future::poll_fn(|cx| {
+        assert!(play.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let deadline = Duration::from_millis(deadline_ms.try_recv().unwrap());
+    tokio::time::advance(deadline - Duration::from_millis(1)).await;
+    std::future::poll_fn(|cx| {
+        assert!(play.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_millis(2), play)
         .await
         .expect("the runner stops waiting at the deadline");
+    assert!(reply
+        .send(RideAnswer::View {
+            view: View::seal(1, Vec::new()),
+        })
+        .is_err());
     assert_eq!(runner.provider().rides.load(Ordering::SeqCst), 1);
     assert_eq!(runner.host().applied_version(), None);
 }

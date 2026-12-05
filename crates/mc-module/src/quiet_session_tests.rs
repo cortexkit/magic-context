@@ -322,13 +322,6 @@ impl Fixture {
     }
 }
 
-/// Let woken tasks run on the paused test clock.
-async fn settle() {
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-}
-
 /// The paused runtime runs earlier timers before advancing to this one.
 async fn wait_past_quiet_deadline(quiet_for: Duration) {
     tokio::time::timeout(
@@ -458,9 +451,9 @@ async fn quiet_an_expired_carry_restores_the_same_view_bytes_on_setup() {
     expired.wait_for_quiet().await;
     assert!(expired.quiet());
     expired.module.spawn_quiet_carry_sweep();
-    settle().await;
-    tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
-    settle().await;
+    // Let the paused clock visit the sweeper's timers before this later
+    // timer. The worker has already closed; no background write is timed.
+    tokio::time::sleep(Duration::from_secs(2 * 60 * 60)).await;
     assert!(!expired
         .module
         .inner

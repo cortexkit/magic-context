@@ -130,7 +130,7 @@ impl Batch for WriteBatch {
 /// discards its result when a chat is being deleted.
 #[tokio::test]
 async fn a_run_a_person_starts_is_discarded_while_a_chat_is_being_deleted() {
-    use crate::dreamer::run::tests::{Client, Ends};
+    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
@@ -164,26 +164,19 @@ async fn a_run_a_person_starts_is_discarded_while_a_chat_is_being_deleted() {
         1,
     );
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    let (dispatch, fence) = DispatchFence::observe(&client);
     engine
         .run_now(
             &db,
-            &client,
+            &dispatch,
             &settings,
             "pj-run-now",
             "classify-memories",
             None,
         )
         .unwrap();
-    for _ in 0..500 {
-        if engine.running.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        engine.running.lock().unwrap().is_empty(),
-        "the run never ended"
-    );
+    drop(dispatch);
+    fence.settled(&engine).await;
     let (run, written): (i64, i64) = db
         .with_connection(|conn| {
             conn.query_row(

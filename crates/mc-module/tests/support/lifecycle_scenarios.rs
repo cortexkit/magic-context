@@ -433,7 +433,9 @@ async fn lifecycle_one_worker_handles_setup_notice_and_tool_in_order() {
     )
     .with_newest(newest.clone());
     module.setup(route.clone(), request).unwrap();
-    client.read_started.notified().await;
+    tokio::time::timeout(EXCHANGE_WATCHDOG, client.read_started.notified())
+        .await
+        .expect("Setup did not begin its transcript read");
     let conditions = cortexkit_role_compaction::notice::Conditions::new(
         ModelRef::new("test", "test-model"),
         40_000,
@@ -447,29 +449,25 @@ async fn lifecycle_one_worker_handles_setup_notice_and_tool_in_order() {
         ),
         Ok(NoticeAnswer::Received)
     );
-    let tool_module = module.clone();
-    let tool = tokio::spawn(async move {
-        tool_module
-            .tool(&route, "ctx_reduce", json!({"drop":"3"}))
-            .await
-    });
-    tokio::task::yield_now().await;
+    let tool = module.tool(&route, "ctx_reduce", json!({"drop":"3"}));
+    tokio::pin!(tool);
     assert!(
-        !tool.is_finished(),
+        poll_once(tool.as_mut()).await.is_pending(),
         "a tool overtook Setup's transcript read"
     );
     *client.pause_reads.lock().unwrap() = None;
     pause.add_permits(1);
-    tokio::time::timeout(std::time::Duration::from_secs(5), tool)
+    let answer = tokio::time::timeout(EXCHANGE_WATCHDOG, tool)
         .await
-        .unwrap()
-        .unwrap()
+        .expect("the tool did not answer after releasing Setup")
         .unwrap();
+    assert!(!answer.starts_with("Error:"), "{answer}");
 }
 
 #[tokio::test]
 async fn lifecycle_pre_user_honors_its_budget_behind_a_stuck_job() {
-    let module = Module::new(StuckClient, Settings::default(), None, None);
+    let client = StuckClient::default();
+    let module = Module::new(client.clone(), Settings::default(), None, None);
     let route = Route {
         session: SessionRef::new("mock-runner", "mock", "stuck"),
         project: None,
@@ -487,15 +485,16 @@ async fn lifecycle_pre_user_honors_its_budget_behind_a_stuck_job() {
     )
     .with_newest(cortexkit_role_compaction::read::Cursor::new(1, "m1", "d"));
     module.setup(route.clone(), request).unwrap();
-    let start = std::time::Instant::now();
-    let answer = tokio::time::timeout(
-        mc_module::module::PRE_USER_BUDGET + std::time::Duration::from_millis(500),
+    tokio::time::timeout(EXCHANGE_WATCHDOG, client.read_started.notified())
+        .await
+        .expect("Setup did not begin its held transcript read");
+    tokio::time::pause();
+    let answer = answer_at_deadline(
         module.pre_user(&route.session, "hello", 1),
+        mc_module::module::PRE_USER_BUDGET,
     )
-    .await
-    .expect("pre_user missed its budget");
+    .await;
     assert!(answer.append.is_none());
-    assert!(start.elapsed() >= mc_module::module::PRE_USER_BUDGET);
 }
 
 #[tokio::test]
@@ -522,26 +521,23 @@ async fn lifecycle_tools_answer_while_the_historian_is_still_writing() {
         runner.play(&steps).await;
         runner
     });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        client.child_started.notified(),
-    )
+    tokio::time::timeout(EXCHANGE_WATCHDOG, async {
+        client.child_started.notified().await;
+        let calls = client.child_harnesses.lock().unwrap().len();
+        let answer = module.tool(&route, "ctx_reduce", json!({"drop":"3"})).await;
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(client.child_harnesses.lock().unwrap().len(), calls);
+        assert_eq!(
+            client.held_children.load(Ordering::SeqCst),
+            1,
+            "the worker answered only after the child's result call ended"
+        );
+        *client.pause_children.lock().unwrap() = None;
+        pause.add_permits(1);
+        assert_clean(&play.await.unwrap());
+    })
     .await
-    .expect("the historian did not start");
-    let answer = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        module.tool(&route, "ctx_reduce", json!({"drop":"3"})),
-    )
-    .await
-    .expect("a historian run blocked the worker");
-    assert!(answer.is_ok(), "{answer:?}");
-    *client.pause_children.lock().unwrap() = None;
-    pause.add_permits(1);
-    let runner = tokio::time::timeout(std::time::Duration::from_secs(5), play)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_clean(&runner);
+    .expect("the tool did not answer while the historian was held, or playback never finished");
 }
 
 #[tokio::test]
@@ -583,26 +579,26 @@ async fn contract_update_setup_child_harness_changes_only_future_children() {
         runner.play(&steps).await;
         runner
     });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        client.child_started.notified(),
-    )
+    let mut runner = tokio::time::timeout(EXCHANGE_WATCHDOG, async {
+        client.child_started.notified().await;
+        let calls = client.child_harnesses.lock().unwrap().len();
+        module.setup(route.clone(), setup(Some("child-b"))).unwrap();
+        module
+            .tool(&route, "ctx_reduce", json!({"drop":""}))
+            .await
+            .unwrap();
+        assert_eq!(client.child_harnesses.lock().unwrap().len(), calls);
+        assert_eq!(
+            client.held_children.load(Ordering::SeqCst),
+            1,
+            "Setup finished only after the first child's result call ended"
+        );
+        *client.pause_children.lock().unwrap() = None;
+        pause.add_permits(1);
+        play.await.unwrap()
+    })
     .await
-    .expect("the historian did not start");
-    module.setup(route.clone(), setup(Some("child-b"))).unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        module.tool(&route, "ctx_reduce", json!({"drop":""})),
-    )
-    .await
-    .expect("Setup blocked behind the historian")
-    .unwrap();
-    *client.pause_children.lock().unwrap() = None;
-    pause.add_permits(1);
-    let mut runner = tokio::time::timeout(std::time::Duration::from_secs(5), play)
-        .await
-        .unwrap()
-        .unwrap();
+    .expect("Setup did not finish while the first child was held, or playback never finished");
     // More history, so a summary runs after the Setup change.
     let mut steps = turn("Then d.rs.");
     steps.extend(turn("Then e.rs."));

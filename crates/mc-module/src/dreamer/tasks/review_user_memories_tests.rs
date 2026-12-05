@@ -574,7 +574,7 @@ async fn engine_run(
     Option<String>,
 ) {
     use crate::dreamer::engine::{Engine, Settings};
-    use crate::dreamer::run::tests::Client;
+    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client};
 
     let engine = Arc::new(
         Engine::new("this", vec![Box::new(ReviewUserMemories)])
@@ -599,30 +599,19 @@ async fn engine_run(
     })
     .unwrap();
     let client = Arc::new(Client::new(&["p/a"], ends));
-    engine.tick(db, &client, &settings, now_ms());
-    for _ in 0..500 {
-        let ended: bool = db
-            .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM dream_task_runs WHERE ended_at IS NOT NULL)
-                        AND NOT EXISTS(SELECT 1 FROM dream_locks)",
-                    [],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
-        if ended {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    DispatchFence::tick(&engine, db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
     let (outcome, error) = db
         .with_connection(|conn| {
-            conn.query_row("SELECT outcome, error FROM dream_task_runs", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            conn.query_row(
+                "SELECT outcome, error FROM dream_task_runs WHERE ended_at IS NOT NULL
+                    AND NOT EXISTS(SELECT 1 FROM dream_locks)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
         })
-        .unwrap();
+        .expect("the completed review ended its run and released the store lock");
     (client, outcome, error)
 }
 
@@ -1450,7 +1439,7 @@ fn only_observations_this_review_was_shown_leave_review() {
 #[tokio::test]
 async fn a_due_review_runs_once_for_the_machine_through_the_engine() {
     use crate::dreamer::engine::{Engine, Settings};
-    use crate::dreamer::run::tests::{Client, Ends};
+    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 
     let Store { _dir, db } = fixture();
     let db = Arc::new(db);
@@ -1497,18 +1486,15 @@ async fn a_due_review_runs_once_for_the_machine_through_the_engine() {
     })
     .unwrap();
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply(FULL_REPLY)]));
-    engine.tick(&db, &client, &settings, now_ms());
-    for _ in 0..500 {
-        let unlocked: i64 = db
-            .with_connection(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM dream_locks", [], |row| row.get(0))
-            })
-            .unwrap();
-        if schedules(&db)[0].2.is_some() && unlocked == 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    let locks: i64 = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM dream_locks", [], |row| row.get(0))
+        })
+        .unwrap();
+    assert_eq!(locks, 0, "the completed review released the store lock");
 
     // One child, in the folder of the first project seen.
     assert_eq!(client.children(), ["mc-dream:1.0:0.0"]);

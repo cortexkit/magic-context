@@ -1,0 +1,141 @@
+{
+ "provider_declarations": {
+  "callosum": {
+   "version": 1,
+   "phone_operations": [
+    {
+     "surface": "management",
+     "name": "context.cache_why",
+     "audience": [
+      "app",
+      "phone"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "context.compartment",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "context.head",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "context.head_section",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "context.search",
+     "audience": [
+      "app",
+      "phone"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "context.states",
+     "audience": [
+      "app",
+      "phone"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "context.watch",
+     "audience": [
+      "app",
+      "phone"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "dreamer.run",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "dreamer.runs",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "dreamer.status",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "facts.page",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "memories.get",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "memories.page",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "memories.stats",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "notes.page",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "observations.page",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "session_data.read",
+     "audience": [
+      "app",
+      "phone"
+     ]
+    },
+    {
+     "surface": "management",
+     "name": "sessions.page",
+     "audience": [
+      "app"
+     ]
+    }
+   ]
+  }
+ },
+ "hosts_third_party_code": false
+}

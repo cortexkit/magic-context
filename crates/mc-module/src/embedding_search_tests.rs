@@ -1,12 +1,15 @@
 use super::*;
-use crate::embedding::circuit_tests::Endpoint;
+use crate::embedding::circuit_tests::{without_auto_advance, Endpoint};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ctx_search_returns_keyword_results_within_the_query_embedding_budget() {
-    let server = Endpoint::hanging().await;
-    let provider = crate::embedding::Provider::for_test(&server.url, "test-model");
+    let mut server = Endpoint::hanging().await;
+    // The embedding circuit breaker keeps failure state by URL after the
+    // listener closes. Use a distinct path even if the kernel reuses the port.
+    let url = format!("{}/query-embedding-budget", server.url);
+    let provider = crate::embedding::Provider::for_test(&url, "test-model");
     let (mut session, client, _, _, mut settings) = fixture();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
@@ -27,15 +30,19 @@ async fn ctx_search_returns_keyword_results_within_the_query_embedding_budget() 
     settings.embedding = Some(provider.clone());
     settings.rerank = crate::search::rerank::Reranker::Off;
     let input = serde_json::json!({"query": "zebra parser", "sources": ["memory"]});
-    let started = Instant::now();
-    let output = tokio::time::timeout(
-        Duration::from_secs(6),
-        session.tool(&client, &settings, "ctx_search", &input),
-    )
-    .await
-    .expect("search must not wait for the 30-second background timeout")
-    .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(6));
+    let output = without_auto_advance("keyword search after its embedding budget", async {
+        let search = session.tool(&client, &settings, "ctx_search", &input);
+        tokio::pin!(search);
+        tokio::select! {
+            () = server.read_request() => {},
+            _ = &mut search => panic!("the first search must try to embed its query"),
+        }
+        // Expire the five-second query budget, not the thirty-second
+        // upkeep budget. The search must await the real SQLite read next.
+        tokio::time::advance(Duration::from_millis(5_001)).await;
+        search.await.unwrap()
+    })
+    .await;
     assert!(
         output.contains("zebra parser survives keyword fallback"),
         "{output}"
@@ -46,20 +53,29 @@ async fn ctx_search_returns_keyword_results_within_the_query_embedding_budget() 
     // The search budget expiry is one endpoint failure, shared with upkeep.
     let short =
         provider.with_timeouts_for_test(Duration::from_millis(100), Duration::from_millis(100));
-    for _ in 0..2 {
-        assert!(short.embed_documents(&["upkeep".into()]).await.is_none());
-    }
-    // With the circuit open the search asks the endpoint nothing, so it answers
-    // from keywords at once. The bound is far below the query budget a hanging
-    // endpoint would use up (the first search above), and loose enough for a
-    // busy machine; the connection count below is the exact proof.
-    let output = tokio::time::timeout(
-        Duration::from_secs(2),
-        session.tool(&client, &settings, "ctx_search", &input),
-    )
-    .await
-    .expect("three failures must open the shared endpoint circuit")
-    .unwrap();
+    without_auto_advance("two upkeep embedding deadlines", async {
+        for _ in 0..2 {
+            let inputs = ["upkeep".into()];
+            let upkeep = short.embed_documents(&inputs);
+            tokio::pin!(upkeep);
+            tokio::select! {
+                () = server.read_request() => {},
+                _ = &mut upkeep => panic!("upkeep must still try before three failures"),
+            }
+            tokio::time::advance(Duration::from_millis(101)).await;
+            assert!(upkeep.await.is_none());
+        }
+    })
+    .await;
+    // Keep the circuit clock fixed while SQLite answers. A fourth HTTP
+    // attempt would reach the endpoint instead of returning the keywords.
+    let output = without_auto_advance("keyword search with the circuit open", async {
+        tokio::select! {
+            result = session.tool(&client, &settings, "ctx_search", &input) => result.unwrap(),
+            () = server.read_request() => panic!("search sent a request after three endpoint failures"),
+        }
+    })
+    .await;
     assert!(
         output.contains("zebra parser survives keyword fallback"),
         "{output}"

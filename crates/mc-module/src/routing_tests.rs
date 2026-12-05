@@ -39,15 +39,22 @@ async fn select_harness_requires_the_exact_declared_group() {
 async fn declarations_are_shared_by_provider_and_connection_epoch() {
     let capabilities = Capabilities::default();
     let reads = AtomicUsize::new(0);
-    let describe = || async {
+    let (release, held) = tokio::sync::oneshot::channel();
+    let first = capabilities.select_request("routing", 1, request(), async {
         reads.fetch_add(1, Ordering::SeqCst);
-        tokio::task::yield_now().await;
+        held.await.unwrap();
         Ok(json!({"capabilities": ["select_harness"]}))
-    };
-    let (first, second) = tokio::join!(
-        capabilities.select_request("routing", 1, request(), describe()),
-        capabilities.select_request("routing", 1, request(), describe()),
-    );
+    });
+    let second = capabilities.select_request("routing", 1, request(), async {
+        reads.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"capabilities": ["select_harness"]}))
+    });
+    tokio::pin!(first, second);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert!(futures_util::poll!(&mut second).is_pending());
+    release.send(()).unwrap();
+    let (first, second) = tokio::join!(first, second);
     assert_eq!(first.harness, second.harness);
     assert_eq!(first.harness.as_deref(), Some("claude-code"));
     assert_eq!(reads.load(Ordering::SeqCst), 1);

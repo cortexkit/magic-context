@@ -419,17 +419,36 @@ async fn app_read_lazy_hydration_does_not_emit_a_watch_change() {
         .await
         .unwrap();
     assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    assert_eq!(stats(&app).await, (0, 0), "the watched session starts cold");
     app.read(
         "session_data.read",
         json!({"session":snapshot.key,"section":"meta"}),
     )
     .await
     .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), watch.recv())
-            .await
-            .is_err()
+    assert_eq!(stats(&app).await, (1, 1), "the read hydrates the session");
+
+    // Both operations run on the same reader thread. Closing it after the
+    // update lets the watch drain every notice they produced, in order.
+    app.update(delta(&snapshot));
+    drop(app);
+    // Hang guard for a test that took <340 ms on Linux (8.5 s at 25× for Windows Arm).
+    let notices = tokio::time::timeout(Duration::from_secs(450), async {
+        let mut notices = Vec::new();
+        while let Some(notice) = watch.recv().await.unwrap() {
+            notices.push(notice);
+        }
+        notices
+    })
+    .await
+    .expect("dropping the app reader must close the watch after the queued update");
+    assert_eq!(
+        notices.len(),
+        1,
+        "only the update emits a notice: {notices:?}"
     );
+    assert_eq!(notices[0]["kind"], "changes");
+    assert_eq!(notices[0]["sessions"], json!([snapshot.key]));
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::dreamer::tasks::curate::Curate;
 use crate::dreamer::tasks::curate_workspace::tests::{insert, personal, rule, Row};
 use crate::dreamer::tasks::curate_workspace::CurateWorkspace;
@@ -107,19 +107,17 @@ fn folder(db: &ContextDb, project: &str) -> String {
 }
 
 /// Wait until no run is in progress and no workspace is being checked.
-async fn settled(engine: &Engine) {
-    for _ in 0..500 {
-        if engine.running.lock().unwrap().is_empty() && engine.checking.lock().unwrap().is_empty() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the round never ended");
+async fn settled(engine: &Engine, fence: DispatchFence) {
+    fence.settled(engine).await;
+    assert!(
+        engine.checking.lock().unwrap().is_empty(),
+        "dispatch ended without releasing its workspace check"
+    );
 }
 
 async fn round(engine: &Arc<Engine>, db: &Arc<ContextDb>, client: &Arc<Client>) {
-    engine.tick(db, client, &Settings::default(), now_ms());
-    settled(engine).await;
+    let fence = DispatchFence::tick(engine, db, client, &Settings::default(), now_ms());
+    settled(engine, fence).await;
 }
 
 /// Every schedule row: level, owner, task and schedule.
@@ -223,8 +221,8 @@ async fn a_shared_workspace_gets_one_curate_schedule_and_its_projects_none() {
     settings
         .schedules
         .insert("curate-workspace".into(), "0 5 * * *".into());
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    let fence = DispatchFence::tick(&engine, &db, &client, &settings, now_ms());
+    settled(&engine, fence).await;
     let owner = OwnerKey::workspace("ws-cw-schedule");
     let schedule = db
         .with_connection(|conn| store::schedule_of(conn, &owner, "swe:curate-workspace"))

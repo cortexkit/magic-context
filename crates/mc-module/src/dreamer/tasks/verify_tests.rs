@@ -9,7 +9,7 @@ use crate::context_db::ContextDb;
 use crate::context_migrations::frozen_category_id;
 use crate::dreamer::checkout::tests::Repo;
 use crate::dreamer::engine::{Engine, Settings};
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::memory_profile::{prompt_profile, Profile};
 use crate::memory_writes::normalized_hash;
 
@@ -819,30 +819,33 @@ async fn verify_through_engine(
     engine.see_project(&db, PROJECT, &root, Arc::new(profile), settings, 1);
     db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))
         .unwrap();
-    engine.tick(&db, &client, settings, crate::memory_writes::now_ms());
-    for _ in 0..500 {
-        let ended: bool = db
-            .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM dream_task_runs WHERE ended_at IS NOT NULL)",
-                    [],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
-        if ended {
-            return Ran {
-                db,
-                client,
-                engine,
-                root,
-                _repo: repo,
-                _dir,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    DispatchFence::tick(
+        &engine,
+        &db,
+        &client,
+        settings,
+        crate::memory_writes::now_ms(),
+    )
+    .settled(&engine)
+    .await;
+    let ended: bool = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dream_task_runs WHERE ended_at IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert!(ended, "the completed dispatch did not record its run end");
+    Ran {
+        db,
+        client,
+        engine,
+        root,
+        _repo: repo,
+        _dir,
     }
-    panic!("the run never ended");
 }
 
 /// A broad run of a live memory and one whose code name is gone from the
@@ -980,27 +983,18 @@ async fn a_request_refusal_defers_one_memory_without_stopping_verification() {
         Ends::Reply(r#"<verify><skip id="3" reason="unsure"/></verify>"#),
         Ends::Reply(ARCHIVE_2),
     ]);
-    for _ in 0..500 {
-        if ran.engine.is_idle_for_tests() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     ran.db
         .with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))
         .unwrap();
-    ran.engine.tick(
+    DispatchFence::tick(
+        &ran.engine,
         &ran.db,
         &ran.client,
         &settings,
         crate::memory_writes::now_ms(),
-    );
-    for _ in 0..500 {
-        if ran.engine.is_idle_for_tests() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    )
+    .settled(&ran.engine)
+    .await;
     let next = ran.sent().split_off(initial);
     assert_eq!(next.len(), 3);
     assert!(next.last().unwrap().1.contains("[2]"), "{next:?}");

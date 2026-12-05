@@ -198,7 +198,7 @@ async fn review_probe_older_no_cut_reindexes_visible_tail() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn review_probe_missing_cut_backs_off_until_runner_can_place_it() {
     let dir = scratch("missing-endpoint");
     let entries: Vec<_> = (1..=8).map(|n| text(n, &format!("m{n}"))).collect();
@@ -241,7 +241,7 @@ async fn review_probe_missing_cut_backs_off_until_runner_can_place_it() {
     assert!(client.offered.lock().unwrap().is_empty());
 
     *client.entries.lock().unwrap() = entries.clone();
-    tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    tokio::time::advance(std::time::Duration::from_millis(250)).await;
     let mut n = report(&session, 5);
     n.conditions.last_prompt_tokens = Some(10_000);
     session.notice(&client, &settings, n).await;

@@ -2,6 +2,7 @@
 //! (and rerank) requests, with a stand-in vault answering scoped reads and a
 //! local endpoint that accepts only the keys a test names.
 
+use super::circuit_tests::without_auto_advance;
 use super::*;
 use crate::config::Loader;
 use crate::vault::{Credential, ReadError, Secret, Source, Timing, Vault};
@@ -18,6 +19,7 @@ struct FakeVault {
     answer: Mutex<Option<Result<(String, String), ReadError>>>,
     reads: Mutex<Vec<String>>,
     reports: Mutex<Vec<(String, String, u16)>>,
+    read: tokio::sync::Notify,
 }
 
 impl FakeVault {
@@ -48,19 +50,33 @@ impl FakeVault {
     fn reports(&self) -> Vec<(String, String, u16)> {
         self.reports.lock().unwrap().clone()
     }
+
+    async fn wait_for_reads(&self, count: usize) {
+        // The fake returns the answer without yielding, and HeldKey keeps it
+        // in that same poll. There is no physical I/O to wait for here.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.reads.lock().unwrap().len() < count {
+                self.read.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the vault worker must fetch read {count}"));
+    }
 }
 
 #[async_trait::async_trait]
 impl Source for FakeVault {
     async fn read(&self, credential_id: &str) -> Result<Credential, ReadError> {
         self.reads.lock().unwrap().push(credential_id.to_owned());
-        match self.answer.lock().unwrap().clone().expect("an answer") {
+        let answer = match self.answer.lock().unwrap().clone().expect("an answer") {
             Ok((key, version)) => Ok(Credential {
                 secret: Secret::new(key),
                 version,
             }),
             Err(error) => Err(error),
-        }
+        };
+        self.read.notify_one();
+        answer
     }
 
     async fn report_auth_failure(
@@ -256,7 +272,7 @@ async fn a_vault_key_is_read_at_start_and_sent_as_the_bearer() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_key_rotated_in_the_vault_is_sent_after_the_next_scheduled_read() {
     let endpoint = Endpoint::accepting(&["key-one", "key-two"]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -270,31 +286,31 @@ async fn a_key_rotated_in_the_vault_is_sent_after_the_next_scheduled_read() {
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("the first version is read", || {
-        held_version(&vault).as_deref() == Some("1")
-    })
-    .await;
+    source.wait_for_reads(1).await;
+    assert_eq!(held_version(&vault).as_deref(), Some("1"));
     let provider = || loader.resolve(None, OPUS, 100_000).embedding.unwrap();
-    assert!(provider()
-        .embed_documents(&["a".to_owned()])
-        .await
-        .is_some());
+    assert!(without_auto_advance(
+        "embedding with the first key",
+        provider().embed_documents(&["a".to_owned()])
+    )
+    .await
+    .is_some());
 
     // Rotated in place: no 401 tells ck-mc, only its next scheduled read.
     source.serve("key-two", "2");
-    until("the rotated version is read", || {
-        held_version(&vault).as_deref() == Some("2")
-    })
-    .await;
-    assert!(provider()
-        .embed_documents(&["b".to_owned()])
-        .await
-        .is_some());
+    source.wait_for_reads(2).await;
+    assert_eq!(held_version(&vault).as_deref(), Some("2"));
+    assert!(without_auto_advance(
+        "embedding with the rotated key",
+        provider().embed_documents(&["b".to_owned()])
+    )
+    .await
+    .is_some());
     assert_eq!(endpoint.seen(), [bearer("key-one"), bearer("key-two")]);
     assert!(source.reports().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_key_is_read_again_and_a_second_refusal_is_reported() {
     let endpoint = Endpoint::accepting(&[]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -308,10 +324,13 @@ async fn a_refused_key_is_read_again_and_a_second_refusal_is_reported() {
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("the key is read", || held_version(&vault).is_some()).await;
+    source.wait_for_reads(1).await;
     let provider = loader.resolve(None, OPUS, 100_000).embedding.unwrap();
 
-    assert_eq!(provider.embed_query("query").await, None);
+    assert_eq!(
+        without_auto_advance("the HTTP refusals", provider.embed_query("query")).await,
+        None
+    );
     // Sent, refused, read again at once, sent once more, refused again.
     assert_eq!(endpoint.seen(), [bearer("key-dead"), bearer("key-dead")]);
     assert_eq!(source.reports(), [(KEY_ID.to_owned(), "7".to_owned(), 401)]);
@@ -320,12 +339,19 @@ async fn a_refused_key_is_read_again_and_a_second_refusal_is_reported() {
 
     // That version is not sent again, nor reported again.
     assert_eq!(held_version(&vault), None);
-    assert_eq!(provider.embed_query("query").await, None);
+    assert_eq!(
+        without_auto_advance(
+            "a follow-up with the refused key",
+            provider.embed_query("query")
+        )
+        .await,
+        None
+    );
     assert_eq!(endpoint.seen().len(), 2);
     assert_eq!(source.reports().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_401_cured_by_the_fresh_read_is_not_reported() {
     let endpoint = Endpoint::accepting(&["key-two"]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -339,17 +365,24 @@ async fn a_401_cured_by_the_fresh_read_is_not_reported() {
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("the key is read", || held_version(&vault).is_some()).await;
+    source.wait_for_reads(1).await;
     // Rotated, and the next scheduled read is an hour away.
     source.serve("key-two", "2");
     let provider = loader.resolve(None, OPUS, 100_000).embedding.unwrap();
-    assert_eq!(provider.embed_query("query").await, Some(vec![1.0, 0.0]));
+    assert_eq!(
+        without_auto_advance(
+            "an HTTP refusal then recovery",
+            provider.embed_query("query")
+        )
+        .await,
+        Some(vec![1.0, 0.0])
+    );
     assert_eq!(endpoint.seen(), [bearer("key-one"), bearer("key-two")]);
     assert!(source.reports().is_empty());
     assert_eq!(held_version(&vault).as_deref(), Some("2"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_vault_down_at_start_fails_requests_like_a_timeout_until_it_answers() {
     let capture = crate::test_log::capture();
     let endpoint = Endpoint::accepting(&["key-one"]).await;
@@ -367,12 +400,15 @@ async fn a_vault_down_at_start_fails_requests_like_a_timeout_until_it_answers() 
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("several reads were tried", || source.reads().len() >= 3).await;
+    source.wait_for_reads(3).await;
 
     let provider = loader.resolve(None, OPUS, 100_000).embedding.unwrap();
     // No key yet: the call fails without a request, and the provider's
     // identity is the one stored vectors were written under.
-    assert_eq!(provider.embed_query("query").await, None);
+    assert_eq!(
+        without_auto_advance("a query without a vault key", provider.embed_query("query")).await,
+        None
+    );
     assert!(endpoint.seen().is_empty());
     assert_eq!(
         (provider.model_id(), provider.chunk_model_id()),
@@ -380,8 +416,16 @@ async fn a_vault_down_at_start_fails_requests_like_a_timeout_until_it_answers() 
     );
 
     source.serve("key-one", "1");
-    until("the key is read", || held_version(&vault).is_some()).await;
-    assert_eq!(provider.embed_query("query").await, Some(vec![1.0, 0.0]));
+    source.wait_for_reads(4).await;
+    assert_eq!(held_version(&vault).as_deref(), Some("1"));
+    assert_eq!(
+        without_auto_advance(
+            "a query after vault recovery",
+            provider.embed_query("query")
+        )
+        .await,
+        Some(vec![1.0, 0.0])
+    );
     assert_eq!(endpoint.seen(), [bearer("key-one")]);
     // Once for the outage however many reads failed, once for the recovery.
     assert_eq!(
@@ -402,7 +446,7 @@ async fn a_vault_down_at_start_fails_requests_like_a_timeout_until_it_answers() 
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreachable_vault_keeps_the_key_read_before() {
     let endpoint = Endpoint::accepting(&["key-one"]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -416,19 +460,26 @@ async fn an_unreachable_vault_keeps_the_key_read_before() {
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("the key is read", || held_version(&vault).is_some()).await;
+    source.wait_for_reads(1).await;
+    assert_eq!(held_version(&vault).as_deref(), Some("1"));
     source.fail(ReadError::unavailable(
         "credential_transport",
         "connection lost",
     ));
-    let reads = source.reads().len();
-    until("a refresh failed", || source.reads().len() >= reads + 2).await;
+    source.wait_for_reads(3).await;
     let provider = loader.resolve(None, OPUS, 100_000).embedding.unwrap();
-    assert_eq!(provider.embed_query("query").await, Some(vec![1.0, 0.0]));
+    assert_eq!(
+        without_auto_advance(
+            "a query using the key kept through an outage",
+            provider.embed_query("query")
+        )
+        .await,
+        Some(vec![1.0, 0.0])
+    );
     assert_eq!(endpoint.seen(), [bearer("key-one")]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refusal_is_a_configuration_problem_logged_once_per_change() {
     let capture = crate::test_log::capture();
     let endpoint = Endpoint::accepting(&["key-one"]).await;
@@ -446,9 +497,16 @@ async fn a_refusal_is_a_configuration_problem_logged_once_per_change() {
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("several reads were refused", || source.reads().len() >= 4).await;
+    source.wait_for_reads(4).await;
     let provider = loader.resolve(None, OPUS, 100_000).embedding.unwrap();
-    assert_eq!(provider.embed_query("query").await, None);
+    assert_eq!(
+        without_auto_advance(
+            "a query after a vault refusal",
+            provider.embed_query("query")
+        )
+        .await,
+        None
+    );
     assert!(endpoint.seen().is_empty());
     let refused = || {
         capture
@@ -467,23 +525,28 @@ async fn a_refusal_is_a_configuration_problem_logged_once_per_change() {
         "credential_auth_required",
         "needs reauth",
     ));
-    let reads = source.reads().len();
-    until("the new refusal was read", || {
-        source.reads().len() >= reads + 3
-    })
-    .await;
+    source.wait_for_reads(7).await;
     assert_eq!(refused(), 2);
 
     // A refusal withdraws a key held before (a revoked grant).
     source.serve("key-one", "1");
-    until("the key is read", || held_version(&vault).is_some()).await;
+    source.wait_for_reads(8).await;
+    assert_eq!(held_version(&vault).as_deref(), Some("1"));
     source.fail(ReadError::refused("credential_absent", "revoked"));
-    until("the key is withdrawn", || held_version(&vault).is_none()).await;
-    assert_eq!(provider.embed_query("query").await, None);
+    source.wait_for_reads(9).await;
+    assert_eq!(held_version(&vault), None);
+    assert_eq!(
+        without_auto_advance(
+            "a query after the key is withdrawn",
+            provider.embed_query("query")
+        )
+        .await,
+        None
+    );
     assert!(endpoint.seen().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_project_file_cannot_name_a_vault_key() {
     let capture = crate::test_log::capture();
     let endpoint = Endpoint::accepting(&["key-one"]).await;
@@ -505,7 +568,7 @@ async fn a_project_file_cannot_name_a_vault_key() {
     .unwrap();
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("the user's key is read", || held_version(&vault).is_some()).await;
+    source.wait_for_reads(1).await;
 
     let settings = loader.resolve(Some(&project), OPUS, 100_000);
     let provider = settings.embedding.unwrap();
@@ -517,7 +580,14 @@ async fn a_project_file_cannot_name_a_vault_key() {
             "{vault:apikey:project-named}".into()
         )))
     );
-    assert_eq!(provider.embed_query("query").await, None);
+    assert_eq!(
+        without_auto_advance(
+            "a query with a literal project-file key",
+            provider.embed_query("query")
+        )
+        .await,
+        None
+    );
     assert_eq!(endpoint.seen(), [bearer("{vault:apikey:project-named}")]);
     assert_eq!(source.reads(), [KEY_ID]);
     assert!(source.reports().is_empty());
@@ -563,7 +633,7 @@ async fn file_and_env_keys_are_read_as_before_and_never_from_the_vault() {
     assert!(source.reads().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_vault_key_serves_the_remote_reranker_and_is_read_again_on_401() {
     let endpoint = Endpoint::accepting(&["key-two"]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -577,19 +647,23 @@ async fn a_vault_key_serves_the_remote_reranker_and_is_read_again_on_401() {
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("the key is read", || held_version(&vault).is_some()).await;
+    source.wait_for_reads(1).await;
     source.serve("key-two", "2");
     let crate::search::rerank::Reranker::Remote(remote) =
         loader.resolve(None, OPUS, 100_000).rerank
     else {
         panic!("a remote reranker");
     };
-    let scores = crate::search::rerank::remote_scores(&remote, "query", &["doc".to_owned()]).await;
+    let scores = without_auto_advance(
+        "reranking after key rotation",
+        crate::search::rerank::remote_scores(&remote, "query", &["doc".to_owned()]),
+    )
+    .await;
     assert_eq!(scores.ok(), Some(vec![0.5]));
     assert_eq!(endpoint.seen(), [bearer("key-one"), bearer("key-two")]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_key_text_never_reaches_a_log_line_an_error_or_debug_output() {
     const SECRET: &str = "sk-vault-secret-6f1d9a";
     let capture = crate::test_log::capture();
@@ -605,7 +679,7 @@ async fn the_key_text_never_reaches_a_log_line_an_error_or_debug_output() {
     );
     let loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
     vault.start();
-    until("the key is read", || held_version(&vault).is_some()).await;
+    source.wait_for_reads(1).await;
     let settings = loader.resolve(None, OPUS, 100_000);
     let provider = settings.embedding.clone().unwrap();
     let mut texts = vec![
@@ -615,28 +689,37 @@ async fn the_key_text_never_reaches_a_log_line_an_error_or_debug_output() {
         format!("{:?}", vault.key(KEY_ID)),
     ];
     // Refused twice and reported; the reranker refused too.
-    assert_eq!(provider.embed_query("query").await, None);
+    assert_eq!(
+        without_auto_advance(
+            "HTTP refusals of the mock key",
+            provider.embed_query("query")
+        )
+        .await,
+        None
+    );
     if let crate::search::rerank::Reranker::Remote(remote) = &settings.rerank {
-        let error = crate::search::rerank::remote_scores(remote, "query", &["doc".to_owned()])
-            .await
-            .unwrap_err();
+        let error = without_auto_advance(
+            "reranking with a refused mock key",
+            crate::search::rerank::remote_scores(remote, "query", &["doc".to_owned()]),
+        )
+        .await
+        .unwrap_err();
         texts.push(error.0);
     }
     assert_eq!(source.reports().len(), 1);
     // A newer version, then an unreachable vault, then a refusal.
     source.serve(SECRET, "4");
-    until("the new version is read", || {
-        held_version(&vault).as_deref() == Some("4")
-    })
-    .await;
+    let read = source.reads().len();
+    source.wait_for_reads(read + 1).await;
+    assert_eq!(held_version(&vault).as_deref(), Some("4"));
     source.fail(ReadError::unavailable(
         "credential_transport",
         "connection lost",
     ));
-    let reads = source.reads().len();
-    until("a read failed", || source.reads().len() > reads).await;
+    source.wait_for_reads(read + 2).await;
     source.fail(ReadError::refused("credential_absent", "not_found"));
-    until("the key is withdrawn", || held_version(&vault).is_none()).await;
+    source.wait_for_reads(read + 3).await;
+    assert_eq!(held_version(&vault), None);
 
     let log = capture.text();
     assert!(log.contains("version=3") && log.contains("version=4"));
