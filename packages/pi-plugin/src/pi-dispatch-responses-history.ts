@@ -289,6 +289,9 @@ export function piResponsesAssistantTexts(
 	// Set when the stored text is read as lifted reasoning of a message with no
 	// text block: only a warm request sends it.
 	let liftedOnly = false;
+	// Set when a white-space-only text block's stored item was left out of the
+	// native replay below.
+	let blankSkipped = false;
 	let nativeChoices: Map<number, readonly string[]> | undefined;
 	let rebuiltChoices: Map<number, readonly string[]> | undefined;
 	for (let itemIndex = 0; itemIndex < payload.items.length; itemIndex++) {
@@ -399,7 +402,10 @@ export function piResponsesAssistantTexts(
 			unsigned = true;
 		}
 		const blockIndex = bound++;
-		if (!/\S/u.test(text)) continue;
+		if (!/\S/u.test(text)) {
+			blankSkipped ||= allowUnsigned;
+			continue;
+		}
 		output = true;
 		// Phase belongs to the item, not its parts, and still distinguishes entries
 		// with the same visible text.
@@ -457,7 +463,16 @@ export function piResponsesAssistantTexts(
 	// it offers the same two whole-request plans. So does a message with no
 	// text block whose stored text is its lifted reasoning: replayed as one
 	// row, rebuilt as none.
-	if ((unsigned || severalBlocks || liftedOnly) && alternatives) {
+	//
+	// A white-space-only text block beside other output (blank lines before a
+	// tool call) is the same: Oh My Pi 18.2.1 and later drop its stored item
+	// from a warm replay (`dropEmptyAssistantMessagesForReplay`, pi-ai
+	// utils.ts), so the native plan has no row for it, while a cold rebuild
+	// sends the block as a message item, which only the block texts hold.
+	if (
+		(unsigned || severalBlocks || liftedOnly || blankSkipped) &&
+		alternatives
+	) {
 		alternatives.fallback = texts;
 		alternatives.cold = piResponsesColdReplayable(payload.items)
 			? replay
