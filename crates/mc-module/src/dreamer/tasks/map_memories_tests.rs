@@ -9,7 +9,7 @@ use super::*;
 use crate::context_db::ContextDb;
 use crate::count::Counter;
 use crate::dreamer::engine::{Engine, Settings};
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::memory_profile::{prompt_profile, FRAMES};
 use crate::memory_writes::normalized_hash;
 
@@ -1094,33 +1094,26 @@ fn the_module_runs_the_task_kind() {
 
 /// The run's outcome, proposed and applied counts and dropped list, once
 /// it has ended.
-async fn ended_run(db: &ContextDb) -> (String, i64, i64, Value) {
-    for _ in 0..500 {
-        let ended = db
-            .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT outcome, proposed, applied, dropped_json FROM dream_task_runs
+fn ended_run(db: &ContextDb) -> (String, i64, i64, Value) {
+    let (outcome, proposed, applied, dropped) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT outcome, proposed, applied, dropped_json FROM dream_task_runs
                       WHERE ended_at IS NOT NULL",
-                    [],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                        ))
-                    },
-                )
-                .optional()
-            })
-            .unwrap();
-        if let Some((outcome, proposed, applied, dropped)) = ended {
-            let dropped = dropped.map_or(Value::Null, |text| serde_json::from_str(&text).unwrap());
-            return (outcome, proposed, applied, dropped);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the run never ended");
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+        })
+        .expect("the completed dispatch recorded its run end");
+    let dropped = dropped.map_or(Value::Null, |text| serde_json::from_str(&text).unwrap());
+    (outcome, proposed, applied, dropped)
 }
 
 /// A map run through the engine, ended, and what it ran against.
@@ -1136,8 +1129,7 @@ struct Ran {
 }
 
 impl Ran {
-    /// Memory `id`'s mapping now, read in place: the spawned run may still
-    /// hold the store.
+    /// Memory `id`'s mapping after the completed run.
     fn mapped(&self, id: i64) -> Vec<(String, String)> {
         self.db
             .with_connection(|conn| mapping_rows(conn, id))
@@ -1188,8 +1180,10 @@ async fn through_engine(store: Store, ends: &[Ends], settings: &Settings) -> Ran
     client.plans = vec!["ra"];
     client.catalog = Ok(vec![("read", &["code.read/v1"]), ("grep", &[])]);
     let client = Arc::new(client);
-    engine.tick(&db, &client, settings, now_ms());
-    let run = ended_run(&db).await;
+    DispatchFence::tick(&engine, &db, &client, settings, now_ms())
+        .settled(&engine)
+        .await;
+    let run = ended_run(&db);
     Ran {
         db,
         client,
