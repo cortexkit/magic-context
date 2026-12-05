@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use cortexkit_role_agent_data as contract;
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_compaction::wire;
+use cortexkit_test_support::ckdev_binary;
 use mc_mock_runner::runner::Report;
 use mc_mock_runner::script::Step;
 use mc_mock_runner::subc::{PlayRequest, MOCK_PLAY};
@@ -39,7 +40,7 @@ use subc_protocol::manifest::{
 };
 use subc_protocol::{BindIdentity, RouteTarget, SUBC_MODULE_ID_ENV};
 
-use super::{answer, dev_copy, required_binary, spawn, Process, Root, COUNTER, START_TIMEOUT};
+use super::{answer, required_binary, spawn, Process, Root, COUNTER, START_TIMEOUT};
 
 #[path = "agent_data_samples.rs"]
 mod samples;
@@ -623,13 +624,9 @@ fn open(path: &Path) -> Connection {
 /// through its environment when `moves` is set and left at the build's
 /// default otherwise.
 async fn start_machine(world: &World, dir: &Path, label: &'static str, moves: bool) -> Machine {
-    let daemon = dev_copy(&required_binary("MC_TEST_CK_SUBC_BIN"), dir, "subc");
-    let runner = dev_copy(
-        &required_binary("MC_TEST_MOCK_RUNNER_BIN"),
-        dir,
-        "mock-runner",
-    );
-    let module = dev_copy(Path::new(env!("CARGO_BIN_EXE_ck-mc")), dir, "mc");
+    let daemon = ckdev_binary(required_binary("MC_TEST_CK_SUBC_BIN"));
+    let runner = ckdev_binary(required_binary("MC_TEST_MOCK_RUNNER_BIN"));
+    let module = ckdev_binary(env!("CARGO_BIN_EXE_ck-mc"));
     let stand_in = std::env::current_exe().unwrap();
     let connection_file = dir.join("runtime/subc-connection.json");
     let entry = |program: &Path, args: Value, env: Value| {

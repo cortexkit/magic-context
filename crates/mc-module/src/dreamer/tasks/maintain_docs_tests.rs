@@ -514,6 +514,24 @@ fn an_empty_answer_moves_the_watermark_and_proposes_nothing() {
 }
 
 #[test]
+fn restart_docs_keep_the_already_committed_proposal() {
+    let fixture = Fixture::documented();
+    changed(&fixture);
+    let batch = fixture.batch();
+    crate::dreamer::restart::tests::cut_after_apply(&fixture.db, PROJECT, TASK, KIND, |_| {
+        assert_eq!(fixture.apply(&batch, &replacement()).applied, 1);
+    });
+    let pending = fixture.pending().unwrap();
+    assert_eq!(pending.base_commit, fixture.head());
+    assert_eq!(
+        fixture.commit_recorded().as_deref(),
+        Some(pending.base_commit.as_str())
+    );
+    assert!(matches!(fixture.plan(), Planned::Skip(_)));
+    assert_eq!(fixture.pending().unwrap().id, pending.id);
+}
+
+#[test]
 fn an_answer_whose_changes_all_fail_proposes_nothing_and_moves_the_watermark() {
     let fixture = Fixture::documented();
     changed(&fixture);

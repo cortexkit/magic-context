@@ -113,6 +113,10 @@ impl Worker {
         }
     }
 
+    pub(super) fn is_quiet(&self) -> bool {
+        self.quiet
+    }
+
     /// The session has a job again: make the check its quiet time held back.
     pub(super) fn wake(&mut self) {
         if std::mem::take(&mut self.quiet) && std::mem::take(&mut self.deferred) {

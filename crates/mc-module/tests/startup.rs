@@ -1,7 +1,7 @@
 //! Production startup uses only the disposable homes provided by these tests.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn command(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ck-mc"));
@@ -27,6 +27,82 @@ fn command(root: &Path) -> Command {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn manifest_probe(root: &Path) -> Command {
+    let mut probe = Command::new(env!("CARGO_BIN_EXE_ck-mc"));
+    probe
+        .env_clear()
+        .current_dir(root)
+        .arg("--manifest")
+        .stdin(Stdio::null());
+    probe
+}
+
+fn offline_manifest(output: Output) -> serde_json::Value {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let _: subc_protocol::manifest::ModuleManifest =
+        serde_json::from_value(manifest.clone()).unwrap();
+    assert!(manifest["provenance"].get("launch_nonce_source").is_none());
+    manifest
+}
+
+#[test]
+fn manifest_probe_works_without_a_connection_or_a_home() {
+    let root = tempfile::tempdir().unwrap();
+    let expected = offline_manifest(manifest_probe(root.path()).output().unwrap());
+    assert_eq!(expected["module_id"], mc_module::MODULE_ID);
+    // Neither malformed launch information nor a stale transport name is
+    // relevant to an offline manifest, even when it records a build commit.
+    let stale = offline_manifest(
+        manifest_probe(root.path())
+            .env("SUBC_LAUNCH_NONCE", "stale-nonce")
+            .env("SUBC_LAUNCH_NONCE_FD", "invalid descriptor spec")
+            .env("SUBC_LAUNCH_NONCE_PIPE", "not a launch pipe")
+            .env("SUBC_LAUNCH_NONCE_PIPE_FALLBACK", "env")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(stale, expected);
+    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+}
+
+// Unix passes the launch nonce as an inherited pipe descriptor. Hold another
+// reader on the same pipe to observe whether the child consumes any bytes.
+#[cfg(unix)]
+#[test]
+fn manifest_probe_does_not_consume_an_inherited_nonce_pipe() {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    for kind in ["valid", "stale", "invalid"] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"fixture launch nonce").unwrap();
+        drop(writer);
+        let mut reader = std::fs::File::from(OwnedFd::from(reader));
+        let inode = reader.metadata().unwrap().ino();
+        let handoff = match kind {
+            "valid" => format!("0:{inode}"),
+            "stale" => format!("0:{}", inode ^ 1),
+            _ => "invalid descriptor spec".into(),
+        };
+        offline_manifest(
+            manifest_probe(root.path())
+                .stdin(Stdio::from(reader.try_clone().unwrap()))
+                .env("SUBC_LAUNCH_NONCE_FD", handoff)
+                .env("SUBC_LAUNCH_NONCE", "unused environment nonce")
+                .output()
+                .unwrap(),
+        );
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).unwrap();
+        assert_eq!(remaining, b"fixture launch nonce", "{kind} handoff");
+    }
+    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
 }
 
 fn startup_logs(path: &Path) -> String {
@@ -64,6 +140,134 @@ fn probes_need_no_connection_and_create_no_files() {
         }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
+    let templates = command(root.path())
+        .arg("--print-templates")
+        .output()
+        .unwrap();
+    // scripts/place-ck-mc.sh adds --version so older engines that lack the
+    // template probe print the version instead of opening the stores.
+    let with_fallback = command(root.path())
+        .args(["--print-templates", "--version"])
+        .output()
+        .unwrap();
+    assert!(templates.status.success(), "{templates:?}");
+    assert!(!templates.stdout.is_empty());
+    assert_eq!(with_fallback.status, templates.status);
+    assert_eq!(with_fallback.stdout, templates.stdout);
+    assert_eq!(with_fallback.stderr, templates.stderr);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn manifest_probe_matches_the_registration_hello() {
+    use std::time::Duration;
+    use subc_transport::connection_file::{self, ConnectionInfo, Endpoint};
+
+    // This peer stops at HELLO, before any daemon settings or routes are
+    // available. Capture the full manifest; the catalog exposes only a subset.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+    for (enabled, module_id) in [("0", "manifest-test-module"), ("1", " ")] {
+        let root = tempfile::tempdir().unwrap();
+        let expected = offline_manifest(
+            manifest_probe(root.path())
+                .env(mc_module::agent_data::ENV, enabled)
+                .env(subc_protocol::SUBC_MODULE_ID_ENV, module_id)
+                .env(subc_protocol::SUBC_LAUNCH_NONCE_ENV, "test-launch-nonce")
+                .output()
+                .unwrap(),
+        );
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+        assert_eq!(
+            expected["module_id"],
+            if module_id.trim().is_empty() {
+                mc_module::MODULE_ID
+            } else {
+                module_id
+            }
+        );
+        let claims = expected["capabilities"]["provides"].as_array().unwrap();
+        let moves_on = if mc_module::agent_data::ENV_HONOURED {
+            enabled == "1"
+        } else {
+            mc_module::agent_data::FEATURE
+        };
+        assert_eq!(
+            claims
+                .iter()
+                .any(|claim| claim == cortexkit_role_agent_data::PROVIDES),
+            moves_on
+        );
+        assert_eq!(
+            expected["provides"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|role| role["service_id"] == cortexkit_role_agent_data::SERVICE_ID),
+            moves_on
+        );
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let connection = ConnectionInfo {
+            schema: connection_file::SCHEMA_VERSION,
+            wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+            endpoints: vec![Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: vec![0x42; connection_file::KEY_LEN],
+            daemon_id: [0x61; connection_file::DAEMON_ID_LEN],
+            pid: std::process::id(),
+            daemon_ver: "0.0.0".into(),
+        };
+        let path = root.path().join("connection.json");
+        connection_file::write_atomic(&path, &connection).unwrap();
+        let mut serve = command(root.path());
+        serve
+            .current_dir(root.path())
+            .env(mc_module::agent_data::ENV, enabled)
+            .env(subc_protocol::SUBC_MODULE_ID_ENV, module_id)
+            .env(subc_protocol::SUBC_LAUNCH_NONCE_ENV, "test-launch-nonce")
+            .arg("--subc")
+            .arg(path)
+            .arg("--manifest")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let child = tokio::process::Command::from(serve)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut child_wait = Box::pin(child.wait_with_output());
+        let hello = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            subc_transport::authenticate_server(
+                &mut peer,
+                &connection.key,
+                &connection.daemon_id,
+                &connection.daemon_ver,
+                HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            subc_transport::read_frame(&mut peer)
+                .await
+                .unwrap()
+                .expect("module sends HELLO")
+        };
+        let frame = tokio::select! {
+            frame = tokio::time::timeout(HANG_GUARD, hello) => frame.expect("module reaches HELLO"),
+            output = &mut child_wait => panic!("module exited before HELLO: {:?}", output.unwrap()),
+        };
+        assert_eq!(frame.header.ty, subc_protocol::FrameType::Hello);
+        let mut body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        let mut actual = body["manifest"].take();
+        if let Some(provenance) = actual["provenance"].as_object_mut() {
+            assert_eq!(provenance.remove("launch_nonce_source"), Some("env".into()));
+        }
+        assert_eq!(actual, expected, "MAGIC_CONTEXT_AGENT_DATA={enabled}");
+    }
 }
 
 #[test]
@@ -86,7 +290,12 @@ fn startup_creates_a_missing_context_db() {
     let data = root.path().join("data/cortexkit/magic-context");
     // The missing connection ends startup after the stores are ready.
     let output = command(root.path())
-        .args(["--subc", "missing-connection.json"])
+        .args([
+            "--subc",
+            "missing-connection.json",
+            "--extra-launch-arg",
+            "value",
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());

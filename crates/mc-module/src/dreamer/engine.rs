@@ -53,7 +53,7 @@ use super::lease::{self, Clock, Lease, RoleLeases, Standing};
 use super::run::{self, TaskError, TaskReply, TaskRun};
 use super::store::{self, OwnerKey, RunEnd, Settled};
 use super::task::{Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskContext};
-use super::tasks;
+use super::{restart, tasks};
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
 use crate::memory_profile::Profile;
@@ -61,8 +61,8 @@ use crate::routing::{Router, DREAM_DEMANDS};
 use crate::summary::account_wait::ROUTING_NOT_READY;
 use crate::workspace_members::{Lookup, WorkspaceMembers};
 
-/// How long a lock lasts without renewal: longer than one batch may take,
-/// so a live run always renews it before it lapses.
+/// How long a lock lasts without renewal: longer than one model batch.
+/// A stalled writer can still be alive when its lock expires.
 const LOCK_MS: i64 = run::RUN_TIMEOUT.as_millis() as i64 + 5 * 60_000;
 
 /// How often the engine looks for due tasks. A schedule names minutes, so a
@@ -77,7 +77,7 @@ pub struct Settings {
     /// listed runs on its default schedule.
     pub schedules: HashMap<String, String>,
     /// The input and output token budget for a scheduled occurrence,
-    /// including any retries after account waits.
+    /// including retries after account waits or a module restart.
     pub budget_tokens: u64,
     /// The projects the dreamer runs for, by id; `None` for every project
     /// with a session in this process. The dreamer then acts as if only
@@ -254,10 +254,24 @@ struct Project {
     settings: Settings,
 }
 
+#[derive(Default)]
+struct StartupRecovery {
+    ready: bool,
+    reported: Vec<RecoveryFailure>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryFailure {
+    Sqlite(rusqlite::ErrorCode),
+    StoreRead,
+}
+
 /// The dreamer of one module process.
 pub struct Engine {
     /// Names this process in the locks it holds.
     holder: String,
+    pid: u32,
+    recovery: Mutex<StartupRecovery>,
     tasks: Vec<Box<dyn Task>>,
     projects: Mutex<HashMap<String, Project>>,
     /// Where the person's own tasks run ([`Task::global`]): the first project
@@ -308,11 +322,25 @@ pub type EmbeddingSource = Arc<dyn Fn(&str) -> Option<crate::embedding::Provider
 type MuralEnabled = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 impl Engine {
+    /// Two processes with the same numeric PID must still be distinct lock
+    /// holders when they share the store across process namespaces.
+    pub(crate) fn for_process(tasks: Vec<Box<dyn Task>>) -> Self {
+        static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        Self::new(
+            HOLDER
+                .get_or_init(|| process_holder(std::process::id()))
+                .clone(),
+            tasks,
+        )
+    }
+
     /// An engine whose runs open no lease until [`Self::with_leases`] gives
     /// it Entorhinal: until then every run is skipped as unanswered.
     pub fn new(holder: impl Into<String>, tasks: Vec<Box<dyn Task>>) -> Self {
         Self {
             holder: holder.into(),
+            pid: std::process::id(),
+            recovery: Mutex::default(),
             tasks,
             projects: Mutex::default(),
             global: Mutex::default(),
@@ -381,16 +409,61 @@ impl Engine {
         }
     }
 
-    /// Close the runs a stopped process left open. Called once at start.
-    pub fn start(&self, db: &ContextDb, now: i64) {
-        match db.with_connection(|conn| store::close_interrupted(conn, now)) {
-            Ok(0) => {}
-            Ok(closed) => tracing::info!(
-                closed_count = %closed,
-                "ck-mc: dreamer: runs left open by a stopped process were marked interrupted"
-            ),
+    /// Recover before dispatch. If the startup attempt fails, a later round
+    /// or Run Now can try again, but a successful pass is never repeated.
+    pub fn start(&self, db: &ContextDb, now: i64) -> bool {
+        let mut state = self.recovery.lock().expect("dreamer recovery");
+        if state.ready {
+            return true;
+        }
+        match db.with_connection(|conn| {
+            restart::recover(
+                conn,
+                now,
+                restart::pid_namespace().as_deref(),
+                restart::probe_pid,
+            )
+        }) {
+            Ok(recovery) => {
+                if recovery.closed > 0 {
+                    tracing::info!(
+                        closed_count = %recovery.closed,
+                        "ck-mc: dreamer: open runs were marked interrupted during startup recovery"
+                    );
+                }
+                for retry in recovery.retries {
+                    tracing::info!(
+                        kind = %retry.kind,
+                        resume = %retry.number,
+                        spend = "checkpointed",
+                        "ck-mc: dreamer: an interrupted task is due again in the same slot"
+                    );
+                }
+                for kind in recovery.limited {
+                    tracing::info!(
+                        %kind,
+                        "ck-mc: dreamer: an interrupted task reached the same-slot resume limit"
+                    );
+                }
+                for kind in recovery.alive {
+                    tracing::info!(
+                        %kind,
+                        "ck-mc: dreamer: an interrupted task did not resume because its previous writer is still running"
+                    );
+                }
+                state.ready = true;
+                true
+            }
             Err(error) => {
-                tracing::warn!(%error, "ck-mc: dreamer: closing interrupted runs failed")
+                let class = match error {
+                    rusqlite::Error::SqliteFailure(code, _) => RecoveryFailure::Sqlite(code.code),
+                    _ => RecoveryFailure::StoreRead,
+                };
+                if !state.reported.contains(&class) {
+                    tracing::warn!(?class, "ck-mc: dreamer: closing interrupted runs failed");
+                    state.reported.push(class);
+                }
+                false
             }
         }
     }
@@ -925,6 +998,9 @@ impl Engine {
         settings: &Settings,
         now: i64,
     ) {
+        if !self.start(db, now) {
+            return;
+        }
         let due = match db.with_connection(|conn| store::due(conn, now)) {
             Ok(due) => due,
             Err(error) => {
@@ -1403,7 +1479,7 @@ impl Engine {
             failures: 0,
             watermark: None,
         };
-        let (run, end) = match begin_run(db, &due, kind, &seen.profile) {
+        let (run, end) = match begin_run(db, &due, kind, &seen.profile, None) {
             Ok(run_id) => {
                 tracing::info!(
                     %run_id,
@@ -1449,8 +1525,9 @@ impl Engine {
             });
         }
         let ended = now_ms();
-        if let Err(error) = db.with_connection(|conn| {
-            store::settle_once(conn, &owner, task, workspace, run, &end, ended)
+        if let Err(error) = db.with_connection(|conn| match run {
+            Some(run) => store::finish_once(conn, &owner, task, workspace, run, &end, ended),
+            None => store::settle_once(conn, &owner, task, workspace, None, &end, ended),
         }) {
             tracing::warn!(
                 %task,
@@ -1650,34 +1727,39 @@ impl Engine {
             close(leases).await;
             return;
         }
-        let end = match begin_run(db, &due, &kind, profile) {
+        let (run, end) = match begin_run(db, &due, &kind, profile, Some((&self.holder, self.pid))) {
             Ok(run_id) => {
-                self.run_task(
-                    db,
-                    client,
-                    settings,
-                    &due,
-                    carrier,
-                    &kind,
-                    &declaration,
-                    root,
-                    profile,
-                    run_id,
-                    members.as_deref(),
-                    std::slice::from_ref(&due.owner),
-                    reader.as_deref(),
-                    &leases,
-                )
-                .await
+                let end = self
+                    .run_task(
+                        db,
+                        client,
+                        settings,
+                        &due,
+                        carrier,
+                        &kind,
+                        &declaration,
+                        root,
+                        profile,
+                        run_id,
+                        members.as_deref(),
+                        std::slice::from_ref(&due.owner),
+                        reader.as_deref(),
+                        &leases,
+                    )
+                    .await;
+                (Some(run_id), end)
             }
-            Err(error) => RunEnd {
-                outcome: "failed".into(),
-                error: Some(error),
-                ..RunEnd::default()
-            },
+            Err(error) => (
+                None,
+                RunEnd {
+                    outcome: "failed".into(),
+                    error: Some(error),
+                    ..RunEnd::default()
+                },
+            ),
         };
         close(leases).await;
-        self.finish_due(db, &due, &end);
+        self.finish_due(db, &due, run, &end);
     }
 
     /// The workspace and its projects a run of `kind` for `owner` is given
@@ -1757,9 +1839,8 @@ impl Engine {
         }
     }
 
-    /// Settle a finished run's schedule as its outcome says, then release
-    /// the owner's lock.
-    fn finish_due(&self, db: &ContextDb, due: &store::Due, end: &RunEnd) {
+    /// Record the run and its schedule together, then release the owner's lock.
+    fn finish_due(&self, db: &ContextDb, due: &store::Due, run: Option<i64>, end: &RunEnd) {
         if end.outcome != "waiting" || end.error.as_deref() != Some(ROUTING_NOT_READY) {
             self.clear_routing_refusals(due);
         }
@@ -1800,9 +1881,11 @@ impl Engine {
         // otherwise (skipped by a later round because its project lost its
         // pack meanwhile, or settled by another process) leaves that result
         // as it is.
-        if let Err(error) =
-            db.with_connection(|conn| store::settle_slot(conn, due, &settled, None, now_ms()))
-        {
+        let now = now_ms();
+        if let Err(error) = db.with_connection(|conn| match run {
+            Some(run) => store::finish_slot(conn, due, run, end, &settled, now, &self.holder),
+            None => store::settle_slot(conn, due, &settled, None, now).map(drop),
+        }) {
             tracing::warn!(
                 task = %due.task,
                 owner_id = %due.owner.owner_id,
@@ -1825,15 +1908,18 @@ impl Engine {
     }
 
     /// Why the person can't start `kind` for `project` now, or the profile's
-    /// task id it would run with the project's schedule row. Reads only: the
-    /// preview of a run-now asks this, and the run asks it again.
-    pub fn run_now_check(
+    /// task id it would run with the project's schedule row. Recovery must
+    /// succeed before the preview or the run reads the schedule.
+    pub(crate) fn run_now_check(
         &self,
         db: &ContextDb,
         project: &str,
         kind: &str,
         now: i64,
-    ) -> Result<store::Due, RunNowRefused> {
+    ) -> Result<RunNowSlot, RunNowRefused> {
+        if !self.start(db, now) {
+            return Err(RunNowRefused::Recovering);
+        }
         // The admission a scheduled run takes: a project whose memory pack
         // was refused runs no nightly task. Such a project is also forgotten
         // as seen, and the person is told the same.
@@ -1861,10 +1947,17 @@ impl Engine {
         }
         let task = declaration["id"].as_str().unwrap_or(kind);
         let owner = OwnerKey::project(project);
-        let due = db
-            .with_connection(|conn| store::schedule_of(conn, &owner, task))
+        let slot = db
+            .with_connection(|conn| {
+                let Some(due) = store::schedule_of(conn, &owner, task)?
+                    .filter(|due| !due.schedule.trim().is_empty())
+                else {
+                    return Ok::<_, rusqlite::Error>(None);
+                };
+                let retry = restart::pending_retry(conn, &due, kind)?;
+                Ok(Some(RunNowSlot { due, retry }))
+            })
             .map_err(|error| RunNowRefused::Store(error.to_string()))?
-            .filter(|due| !due.schedule.trim().is_empty())
             .ok_or(RunNowRefused::NotScheduled)?;
         if let Some(missing) =
             folder_missing(&root).or_else(|| missing_evidence(declaration, &root))
@@ -1877,7 +1970,7 @@ impl Engine {
         if held.is_some() || self.running.lock().expect("dreamer runs").contains(&owner) {
             return Err(RunNowRefused::Locked);
         }
-        Ok(due)
+        Ok(slot)
     }
 
     /// Start `kind` for `project` now, for the person. It runs as a
@@ -1885,16 +1978,20 @@ impl Engine {
     /// task's schedule when it ends, so it counts as the task's run. Returns
     /// the profile's task id and the run's id once the run is recorded; the
     /// rest of the run continues in the background.
-    pub fn run_now<C: RunnerClient + Router + Send + Sync + 'static>(
+    pub(crate) fn run_now<C: RunnerClient + Router + Send + Sync + 'static>(
         self: &Arc<Self>,
         db: &Arc<ContextDb>,
         client: &Arc<C>,
         settings: &Settings,
         project: &str,
         kind: &str,
+        approved: Option<&RunNowSlot>,
     ) -> Result<(String, i64), RunNowRefused> {
         let now = now_ms();
-        let due = self.run_now_check(db, project, kind, now)?;
+        let RunNowSlot { due, retry } = self.run_now_check(db, project, kind, now)?;
+        if approved.is_some_and(|approved| approved.retry != retry) {
+            return Err(RunNowRefused::SlotChanged);
+        }
         let (root, profile) = self
             .projects
             .lock()
@@ -1950,15 +2047,32 @@ impl Engine {
             release(self);
             return Err(RunNowRefused::NotSeen);
         }
-        let run_id = match begin_run(db, &due, kind, &profile) {
-            Ok(run_id) => run_id,
-            Err(error) => {
+        let run = db.with_connection(|conn| {
+            restart::start_manual(
+                conn,
+                &due,
+                kind,
+                &profile.name,
+                now_ms(),
+                (&self.holder, self.pid),
+                retry,
+            )
+        });
+        let run_id = match run {
+            Ok(Some(run_id)) => run_id,
+            other => {
                 let _ = db.with_connection(|conn| store::unlock(conn, &due.owner, &self.holder));
                 release(self);
-                tell(db, &due.owner);
-                return Err(RunNowRefused::Store(error));
+                return Err(match other {
+                    Err(error) => {
+                        tell(db, &due.owner);
+                        RunNowRefused::Store(format!("recording the run failed: {error}"))
+                    }
+                    _ => RunNowRefused::SlotChanged,
+                });
             }
         };
+        tell(db, &due.owner);
         tracing::info!(
             %run_id,
             task = %due.task,
@@ -2008,13 +2122,13 @@ impl Engine {
                     }
                     // The run is already recorded, so it ends as skipped,
                     // as one whose tools are missing does.
-                    Err(reason) => end_skipped(&db, run_id, &due, reason),
+                    Err(reason) => end_skipped(run_id, &due, reason),
                 },
                 // The run is already recorded, so it ends as skipped, which
                 // settles its schedule as a scheduled run's skip does.
-                Err(missing) => end_skipped(&db, run_id, &due, missing),
+                Err(missing) => end_skipped(run_id, &due, missing),
             };
-            engine.finish_due(&db, &due, &end);
+            engine.finish_due(&db, &due, Some(run_id), &end);
             engine
                 .running
                 .lock()
@@ -2024,7 +2138,7 @@ impl Engine {
         Ok((task, run_id))
     }
 
-    /// Run one task to its end and record the end in its run's row.
+    /// Run one task to its end; the caller records the outcome with its schedule.
     /// `carrier` is the project the run runs with ([`Self::carrier_refused`]),
     /// checked before planning, before each batch, and by the write gate at
     /// each write ([`Self::commit`]).
@@ -2058,15 +2172,6 @@ impl Engine {
             _ => {
                 end.outcome = "failed".into();
                 end.error = Some(format!("no task kind {kind}"));
-                if let Err(error) =
-                    db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
-                {
-                    tracing::warn!(
-                        %run_id,
-                        %error,
-                        "ck-mc: dreamer: recording the end of a run failed"
-                    );
-                }
                 return end;
             }
         };
@@ -2086,15 +2191,6 @@ impl Engine {
         if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
             end.outcome = "skipped".into();
             end.error = Some(reason);
-            if let Err(error) =
-                db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
-            {
-                tracing::warn!(
-                    %run_id,
-                    %error,
-                    "ck-mc: dreamer: recording the end of a run failed"
-                );
-            }
             return end;
         }
         let embedding = match (&owner, &self.embedding) {
@@ -2225,15 +2321,6 @@ impl Engine {
             tokens = %end.input_tokens + end.output_tokens,
             "ck-mc: dreamer: a task run ended"
         );
-        if let Err(error) =
-            db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
-        {
-            tracing::warn!(
-                %run_id,
-                %error,
-                "ck-mc: dreamer: recording the end of a run failed"
-            );
-        }
         end
     }
 
@@ -2275,27 +2362,28 @@ impl Engine {
                 }
             }
         }
-        let (resumed_run, carried) =
-            match db.with_connection(|conn| store::resumed_budget(conn, due, run_id)) {
-                Ok(Some((prior, tokens))) => {
-                    tracing::info!(
-                        %run_id,
-                        task = %due.task,
-                        owner_id = %due.owner.owner_id,
-                        %tokens,
-                        "ck-mc: dreamer: a run carried over tokens from account waits"
-                    );
-                    (Some(prior), tokens)
-                }
-                Ok(None) => (None, 0),
-                Err(error) => {
-                    end.outcome = "failed".into();
-                    end.error = Some(format!(
-                        "reading the scheduled occurrence's token spend: {error}"
-                    ));
-                    return;
-                }
-            };
+        let budget = match db.with_connection(|conn| store::resumed_budget(conn, due, run_id)) {
+            Ok(budget) => budget,
+            Err(error) => {
+                end.outcome = "failed".into();
+                end.error = Some(format!(
+                    "reading the scheduled occurrence's token spend: {error}"
+                ));
+                return;
+            }
+        };
+        let (resumed_run, carried) = budget.carry.map_or((None, 0), |(prior, tokens)| {
+            if budget.last_waited {
+                tracing::info!(
+                    %run_id,
+                    task = %due.task,
+                    owner_id = %due.owner.owner_id,
+                    %tokens,
+                    "ck-mc: dreamer: a run carried over tokens from account waits"
+                );
+            }
+            (Some(prior), tokens)
+        });
         // The run's children are attributed to the task, and to the project
         // when a project owns the run; a workspace's or the person's run
         // serves no one project.
@@ -2367,6 +2455,33 @@ impl Engine {
                 }),
             };
             let result = run::run(client, &job, batch.as_ref()).await;
+            if budget.journaled {
+                let usage = match &result {
+                    Ok(reply) => reply.usage.as_ref(),
+                    Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
+                    Err(TaskError::AccountWait(_, usage)) => usage.as_deref(),
+                    Err(TaskError::BudgetStopped(usage) | TaskError::Failed { usage, .. }) => {
+                        usage.as_ref()
+                    }
+                };
+                let (input, output) = run::usage_tokens(usage);
+                if (input != 0 || output != 0)
+                    && db
+                        .with_connection(|conn| {
+                            restart::checkpoint(
+                                conn,
+                                run_id,
+                                &self.holder,
+                                end.input_tokens.saturating_add(input),
+                                end.output_tokens.saturating_add(output),
+                                now_ms(),
+                            )
+                        })
+                        .is_err()
+                {
+                    tracing::warn!("ck-mc: dreamer: checkpointing a batch's token spend failed");
+                }
+            }
             // Nor is an answer written once that is learned while the batch
             // ran; what it cost is still counted.
             if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
@@ -2661,9 +2776,19 @@ fn write_locked<T>(
     })
 }
 
+/// A manual run's schedule and the interrupted run it would continue, if any.
+pub(crate) struct RunNowSlot {
+    pub due: store::Due,
+    pub retry: Option<i64>,
+}
+
 /// Why a person's run-now can't start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunNowRefused {
+    /// Startup could not yet recover the runs and schedules left by a restart.
+    Recovering,
+    /// The interrupted run in the preview is no longer the pending retry.
+    SlotChanged,
     /// No session of the project has been set up in this process, so the
     /// engine doesn't know its folder or profile; or the project's memory
     /// pack was refused, so it runs no nightly task.
@@ -2690,9 +2815,13 @@ fn begin_run(
     due: &store::Due,
     kind: &str,
     profile: &Profile,
+    scheduled_writer: Option<(&str, u32)>,
 ) -> Result<i64, String> {
-    match db.with_connection(|conn| {
-        store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms())
+    match db.with_connection(|conn| match scheduled_writer {
+        Some((holder, pid)) => {
+            restart::start_run(conn, due, kind, &profile.name, now_ms(), holder, pid)
+        }
+        None => store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms()),
     }) {
         Ok(id) => {
             tell(db, &due.owner);
@@ -2700,6 +2829,12 @@ fn begin_run(
         }
         Err(error) => Err(format!("recording the run failed: {error}")),
     }
+}
+
+fn process_holder(pid: u32) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let nonce = RandomState::new().hash_one((pid, std::time::SystemTime::now()));
+    format!("ck-mc:{pid}:{nonce:016x}")
 }
 
 /// Close every watch of `leases`, releasing their roles, and wait until
@@ -2713,7 +2848,7 @@ async fn close(leases: Vec<Lease>) {
 /// End run `run_id`, already recorded, as skipped for `reason`: a run the
 /// person started that can't run on this stack or whose role this computer
 /// doesn't hold. Its schedule settles as a scheduled run's skip does.
-fn end_skipped(db: &ContextDb, run_id: i64, due: &store::Due, reason: String) -> RunEnd {
+fn end_skipped(run_id: i64, due: &store::Due, reason: String) -> RunEnd {
     let end = RunEnd {
         outcome: "skipped".into(),
         error: Some(reason),
@@ -2726,9 +2861,6 @@ fn end_skipped(db: &ContextDb, run_id: i64, due: &store::Due, reason: String) ->
         reason = %end.error.as_deref().unwrap_or_default(),
         "ck-mc: dreamer: a task run was skipped"
     );
-    if let Err(error) = db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms())) {
-        tracing::warn!(%run_id, %error, "ck-mc: dreamer: recording the end of a run failed");
-    }
     end
 }
 

@@ -937,6 +937,37 @@ fn apply_pool() -> Store {
     store(&rows)
 }
 
+#[test]
+fn restart_classification_skips_the_committed_batch() {
+    let remaining = BATCH_SIZE as i64 + 1;
+    let db = store(&(1..=remaining).map(row).collect::<Vec<_>>());
+    let batches = db.batches();
+    assert_eq!(batches.len(), 2);
+    let answer = manifest(
+        &batches[0]
+            .read
+            .iter()
+            .map(|(id, _)| (*id, r#"importance="75" scope="project" shareable="false""#))
+            .collect::<Vec<_>>(),
+    );
+    crate::dreamer::restart::tests::cut_after_apply(
+        &db.db,
+        PROJECT,
+        "swe:classify-memories",
+        KIND,
+        |run| {
+            assert_eq!(db.apply(&batches[0], &answer, run).applied, BATCH_SIZE);
+        },
+    );
+    assert_eq!(
+        db.batches()
+            .iter()
+            .flat_map(|batch| batch.read.iter().map(|(id, _)| *id))
+            .collect::<Vec<_>>(),
+        [remaining]
+    );
+}
+
 /// What the reply in the apply tests says about memories 4 to 10: what they
 /// already hold.
 fn confirmed(from: i64) -> Vec<(i64, &'static str)> {

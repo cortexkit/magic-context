@@ -24,6 +24,11 @@ impl Session {
             build_move_hold: None,
             command_answers: Default::default(),
             wrapup_target: None,
+            wrapup_retry: None,
+            wrapup_timer_ready: false,
+            wrapup_charged_retry: false,
+            summarizer_status: None,
+            wrapup_attempt: false,
             app: Default::default(),
             app_projection: Default::default(),
             app_decisions: Vec::new(),
@@ -341,6 +346,8 @@ impl Session {
             move_reply: None,
             command_answers: self.command_answers_for_save(),
             wrapup_target: self.wrapup_target.clone(),
+            wrapup_retry: self.wrapup_retry.clone(),
+            summarizer_status: self.summarizer_status.clone(),
             app: self.app.clone(),
             compaction: (!self.tools_only).then(|| (self.features, self.conditions.clone())),
             preset: (!self.tools_only).then(|| self.preset.as_str().to_owned()),
@@ -385,6 +392,11 @@ impl Session {
         durable.move_reply = None;
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
+        self.wrapup_retry = durable.wrapup_retry;
+        if self.wrapup_target.is_some() && self.wrapup_retry.is_none() {
+            self.stop_wrapup_retry();
+        }
+        self.summarizer_status = durable.summarizer_status;
         self.app = durable.app.clone();
         self.tools_only = false;
         if let Some(preset) = durable
@@ -573,6 +585,10 @@ impl Session {
         let late = std::mem::take(&mut self.late_statements);
         self.set_up(client, settings, route, request, features)
             .await;
+        if !self.summaries_unread {
+            self.wrapup_timer_ready = true;
+            self.restore_wrapup_progress(crate::summary::account_wait::now_ms());
+        }
         let read = self.runner_reads.since(before);
         tracing::info!(
             session = %self.key.session,

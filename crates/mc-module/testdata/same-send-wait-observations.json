@@ -1,0 +1,47 @@
+[
+  {
+    "invocations": [],
+    "routing_reports": [
+      "{\"decision_id\":\"decision-1\",\"outcome\":\"cancelled\"}"
+    ],
+    "run_record": [
+      "noop",
+      "account_wait",
+      0,
+      1,
+      null
+    ]
+  },
+  {
+    "invocations": [
+      {
+        "cache_read_tokens": 50,
+        "cache_write_tokens": 5,
+        "ended_at": 1800000000000,
+        "error": "provider_error",
+        "harness": "pi",
+        "id": 1,
+        "input_tokens": 100,
+        "model_id": "model-1",
+        "output_tokens": 20,
+        "parent_invocation_id": null,
+        "provider_id": "test",
+        "session_id": "head",
+        "started_at": 1800000000000,
+        "status": "failed",
+        "subagent": "historian",
+        "task": "turn_one"
+      }
+    ],
+    "routing_reports": [
+      "{\"decision_id\":\"decision-1\",\"outcome\":\"cancelled\",\"usage\":{\"run_id\":\"head:mc-summary:1-4:decision-1:turn-one:turn1\",\"input_tokens\":100,\"cached_input_tokens\":50,\"cache_write_tokens\":5,\"output_tokens\":20}}"
+    ],
+    "run_record": [
+      "failed",
+      "account_wait",
+      1,
+      null,
+      null
+    ]
+  }
+]

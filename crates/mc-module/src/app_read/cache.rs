@@ -66,6 +66,9 @@ impl Replica {
     /// activation reaches this thread after the release.
     pub(super) fn release(&mut self, key: &SessionRef) {
         self.cache.active.remove(key);
+        if self.store.is_some() && self.summarizers.release(key, summarizer::status_now()) {
+            self.watches.changed(key.clone());
+        }
         self.evict_idle(Instant::now());
     }
 
@@ -102,7 +105,7 @@ impl Replica {
         self.cache.used.insert(key.clone(), now);
         if let Some(updates) = self.cache.pending.remove(key) {
             for update in updates {
-                self.apply_update(update);
+                self.apply_update(update, false);
             }
         }
         self.evict_idle(now);

@@ -96,9 +96,17 @@ python3 -c 'import os,sys; print(os.stat(sys.argv[-1]).st_ino)' "$@"
  if [ "$1" = show ]; then
   if [ "$2" = '{OLD}:crates/mc-module/src/main.rs' ]; then
     case "${{FAKE_TEMPLATE_DISPATCH:-present}}" in
-      present) cat crates/mc-module/src/main.rs; exit 0 ;;
+      present) exit 0 ;;
+      historical) echo '        .any(|arg| arg == "--print-templates")'; exit 0 ;;
       comment) echo '        // .any(|arg| arg == "--print-templates")'; exit 0 ;;
       unavailable) exit 128 ;;
+    esac
+  fi
+  if [ "$2" = '{OLD}:crates/mc-module/src/cli/commands.rs' ]; then
+    case "${{FAKE_TEMPLATE_DISPATCH:-present}}" in
+      present) cat crates/mc-module/src/cli/commands.rs; exit 0 ;;
+      comment) echo '// const PRINT_TEMPLATES: &str = "--print-templates";'; exit 0 ;;
+      historical|unavailable) exit 128 ;;
     esac
   fi
   case "$2:${{FAKE_MISSING_EPOCHS:-}}" in
@@ -450,10 +458,14 @@ esac
 
     def test_templates_accept_a_superset(self):
         self.env["FAKE_STAGED_TEMPLATES"] = "mc.reminder.v1 aaa\nmc.reminder.v2 bbb"
-        run = self.run_script()
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("templates: every template the deployed build publishes is still published", run.stdout)
-        self.assertTrue(Path(self.env["FAKE_TEMPLATE_PROBES"]).exists())
+        for dispatch in ("present", "historical"):
+            with self.subTest(dispatch=dispatch):
+                self.env["FAKE_TEMPLATE_DISPATCH"] = dispatch
+                Path(self.env["FAKE_TEMPLATE_PROBES"]).unlink(missing_ok=True)
+                run = self.run_script()
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("templates: every template the deployed build publishes is still published", run.stdout)
+                self.assertTrue(Path(self.env["FAKE_TEMPLATE_PROBES"]).exists())
 
     def test_templates_refuse_missing_ids_and_changed_digests_without_retirement(self):
         self.env["FAKE_DEPLOYED_TEMPLATES"] = "mc.changed.v1 aaa\nmc.missing.v1 bbb\nmc.same.v1 ccc"
