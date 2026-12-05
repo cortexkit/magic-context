@@ -125,6 +125,12 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
     use subc_transport::{authenticate_server, read_frame, write_frame, ConnectionInfo, Endpoint};
     use tokio::net::TcpListener;
 
+    const RETRY_DEADLINE: Duration = Duration::from_secs(2);
+    // This only guards the accepted loopback socket's authentication. The old
+    // filtered test spent 2.01 s in total, 2 s of it in the retry deadline;
+    // about 0.01 s remained on Linux, or 0.25 s at 25 times for Windows Arm.
+    const AUTH_WATCHDOG: Duration = Duration::from_secs(120);
+
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("connection.json");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -150,7 +156,7 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
                 &info.key,
                 &info.daemon_id,
                 &info.daemon_ver,
-                Duration::from_secs(2),
+                AUTH_WATCHDOG,
             )
             .await
             .unwrap();
@@ -159,6 +165,9 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
     );
     let consumer = consumer.unwrap();
     let mut wire = wire;
+    // Connection and authentication above are real socket work. Only the
+    // route retry/deadline timers below use the paused clock.
+    tokio::time::pause();
     for expected_back in [Some(false), None] {
         let mut opens = 0;
         let start = tokio::time::Instant::now();
@@ -169,34 +178,48 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
             BindIdentity::new("test", "core"),
             br#"{"method":"persona.workspace_document"}"#.to_vec(),
             CallOptions {
-                route_retry_deadline: Duration::from_secs(2),
+                route_retry_deadline: RETRY_DEADLINE,
                 ..CallOptions::default()
             },
         );
         tokio::pin!(call);
         let result = loop {
-            tokio::select! {
+            // Every exchange is an actual socket frame. Once the fake daemon
+            // has answered, paused Tokio time drives only the client's retry
+            // backoff and route deadline until the next frame or the result.
+            let request = tokio::select! {
+                biased;
                 result = &mut call => break result,
-                frame = read_frame(&mut wire) => {
-                    let request = frame.unwrap().unwrap();
-                    let body: Value = serde_json::from_slice(&request.body).unwrap();
-                    let (ty, reply) = match body["op"].as_str() {
-                        Some("server.describe") => (FrameType::Response, json!({"op":"server.describe", "protocol_ver":PROTOCOL_VERSION, "subc_ops":[], "capabilities":[], "connected_clients":1})),
-                        Some("route.open") => {
-                            opens += 1;
-                            let mut refusal = json!({"code":"target_unavailable", "message":"core is disabled"});
-                            if let Some(expected) = expected_back {
-                                refusal["detail"] = json!({"expected_back":expected});
-                            }
-                            (FrameType::Error, refusal)
-                        }
-                        _ => panic!("unexpected request: {body}"),
-                    };
-                    let flags = Flags::new(false, Priority::Interactive, false).with_daemon_origin();
-                    let reply = Frame::build(ty, flags, 0, 0, request.header.corr, serde_json::to_vec(&reply).unwrap()).unwrap();
-                    write_frame(&mut wire, &reply).await.unwrap();
+                frame = read_frame(&mut wire) => frame.unwrap().unwrap(),
+            };
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let (ty, reply) = match body["op"].as_str() {
+                Some("server.describe") => (
+                    FrameType::Response,
+                    json!({"op":"server.describe", "protocol_ver":PROTOCOL_VERSION, "subc_ops":[], "capabilities":[], "connected_clients":1}),
+                ),
+                Some("route.open") => {
+                    opens += 1;
+                    let mut refusal =
+                        json!({"code":"target_unavailable", "message":"core is disabled"});
+                    if let Some(expected) = expected_back {
+                        refusal["detail"] = json!({"expected_back":expected});
+                    }
+                    (FrameType::Error, refusal)
                 }
-            }
+                _ => panic!("unexpected request: {body}"),
+            };
+            let flags = Flags::new(false, Priority::Interactive, false).with_daemon_origin();
+            let reply = Frame::build(
+                ty,
+                flags,
+                0,
+                0,
+                request.header.corr,
+                serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+            write_frame(&mut wire, &reply).await.unwrap();
         };
         let error = result.unwrap_err();
         assert_eq!(
@@ -216,14 +239,17 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
         }
         if expected_back.is_some() {
             assert_eq!(opens, 1);
-            assert!(
-                start.elapsed() < Duration::from_secs(1),
-                "took {:?}",
-                start.elapsed()
-            );
+            assert_eq!(start.elapsed(), Duration::ZERO);
         } else {
             assert!(opens > 1);
-            assert!(start.elapsed() >= Duration::from_secs(2));
+            // The paused clock can observe the one-millisecond timer tick that
+            // follows the deadline; no physical elapsed time is involved.
+            assert!(
+                (RETRY_DEADLINE..=RETRY_DEADLINE + Duration::from_millis(1))
+                    .contains(&start.elapsed()),
+                "retry deadline took {:?}",
+                start.elapsed()
+            );
         }
     }
 }
