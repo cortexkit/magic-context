@@ -122,7 +122,11 @@ function hostAssistant(row: LiftedRow): any {
 
 function history(assistant: unknown): any[] {
 	return [
-		{ role: "user", content: [{ type: "text", text: "question" }], timestamp: 1 },
+		{
+			role: "user",
+			content: [{ type: "text", text: "question" }],
+			timestamp: 1,
+		},
 		assistant,
 		{
 			role: "toolResult",
@@ -171,7 +175,9 @@ function check(messages: unknown[], model: typeof modelA, replay: boolean) {
 	return {
 		mismatch: piPreparedStructureMismatch({ input }, prepared.structure),
 		wire: input
-			.filter((item: any) => item.type === "message" && item.role === "assistant")
+			.filter(
+				(item: any) => item.type === "message" && item.role === "assistant",
+			)
 			.map((item: any) =>
 				item.content.map((part: any) => part.text).join(""),
 			) as string[],
@@ -280,7 +286,8 @@ describe("request check: after reasoning clearing the stored item loses the clea
 		const snapshot = snapshotLiftedNativeItems([original]);
 		const prepared = tag(structuredClone(original));
 		prepared.content = prepared.content.filter(
-			(block: any, index: number) => !(block.type === "thinking" && index === 0),
+			(block: any, index: number) =>
+				!(block.type === "thinking" && index === 0),
 		);
 		const payload = prepared.providerPayload;
 		expect(stripEmptiedLiftedSpans([prepared], snapshot)).toEqual({
@@ -292,7 +299,9 @@ describe("request check: after reasoning clearing the stored item loses the clea
 	});
 
 	test("a lifted block only partly cleared keeps the spans of the block that kept its text", () => {
-		const row = LIFTED_ROWS.find((entry) => entry.name.startsWith("two spans"))!;
+		const row = LIFTED_ROWS.find((entry) =>
+			entry.name.startsWith("two spans"),
+		)!;
 		const original = hostAssistant(row);
 		const snapshot = snapshotLiftedNativeItems([original]);
 		const prepared = tag(structuredClone(original));
@@ -313,7 +322,9 @@ describe("request check: drops of lifted messages", () => {
 				const before = tag(structuredClone(original));
 				const prepared = structuredClone(before);
 				if (cleared) clear(prepared);
-				const block = prepared.content.find((part: any) => part.type === "text");
+				const block = prepared.content.find(
+					(part: any) => part.type === "text",
+				);
 				block.text = "[dropped §2§]";
 				// The drop's own write into the stored item, then the strip.
 				rewriteNativeAssistantTexts(prepared, before, undefined, {
@@ -324,7 +335,9 @@ describe("request check: drops of lifted messages", () => {
 				expect(warm.wire).toContain("[dropped §2§]");
 				expect(warm.wire).not.toContain(row.item);
 				expect(warm.mismatch).toBeUndefined();
-				expect(check(history(prepared), modelA, false).mismatch).toBeUndefined();
+				expect(
+					check(history(prepared), modelA, false).mismatch,
+				).toBeUndefined();
 			});
 	}
 });

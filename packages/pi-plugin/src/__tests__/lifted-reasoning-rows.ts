@@ -18,14 +18,22 @@ export const providerSummary = {
 	summary: true,
 };
 /** The same block on 17.1.7 and 18.2.6 after a restart: no signature, no summary key. */
-export const restartedSummary = { type: "thinking", thinking: "Provider summary" };
+export const restartedSummary = {
+	type: "thinking",
+	thinking: "Provider summary",
+};
 export const lifted = (thinking: string) => ({ type: "thinking", thinking });
 export const text = (value: string, phase?: string) => ({
 	type: "text",
 	text: value,
 	textSignature: signature(phase),
 });
-export const call = { type: "toolCall", id: "call_1|fc_1", name: "read", arguments: {} };
+export const call = {
+	type: "toolCall",
+	id: "call_1|fc_1",
+	name: "read",
+	arguments: {},
+};
 
 export function items(itemText: string, phase?: string) {
 	return [
@@ -131,4 +139,3 @@ export const LIFTED_ROWS: LiftedRow[] = [
 		item: `${R}</think>${V}`,
 	},
 ];
-

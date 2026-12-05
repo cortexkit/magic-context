@@ -80,7 +80,11 @@ function liftedTurn() {
 				summary: true,
 			},
 			{ type: "thinking", thinking: R, duration: 0 },
-			{ type: "text", text: V, textSignature: JSON.stringify({ v: 1, id: ID }) },
+			{
+				type: "text",
+				text: V,
+				textSignature: JSON.stringify({ v: 1, id: ID }),
+			},
 			{ type: "toolCall", id: "call_1|fc_1", name: "read", arguments: {} },
 		],
 		providerPayload: {
@@ -212,8 +216,12 @@ test("reasoning clearing takes the lifted span out of the stored item, and the c
 				.filter((block: any) => block.type === "thinking")
 				.map((block: any) => block.thinking),
 			wire: input
-				.filter((item: any) => item.type === "message" && item.role === "assistant")
-				.map((item: any) => item.content.map((part: any) => part.text).join("")),
+				.filter(
+					(item: any) => item.type === "message" && item.role === "assistant",
+				)
+				.map((item: any) =>
+					item.content.map((part: any) => part.text).join(""),
+				),
 		};
 	};
 	try {

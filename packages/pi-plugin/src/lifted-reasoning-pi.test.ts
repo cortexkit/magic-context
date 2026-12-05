@@ -23,7 +23,10 @@ const label = (content: unknown[]) => {
 	return content.map((block) =>
 		(block as { type: string }).type === "text" &&
 		/\S/u.test((block as { text: string }).text)
-			? { ...(block as object), text: `§${tag++}§ ${(block as { text: string }).text}` }
+			? {
+					...(block as object),
+					text: `§${tag++}§ ${(block as { text: string }).text}`,
+				}
 			: block,
 	);
 };
@@ -61,12 +64,16 @@ describe("lifted reasoning: every host relation matches its blocks", () => {
 		const row = LIFTED_ROWS.find((entry) => entry.name.startsWith("two spans"));
 		const [match] = matchLiftedMessage(row!.content, items(row!.item)) ?? [];
 		expect([...match.spans.keys()]).toEqual([1, 2]);
-		expect(match.spans.get(1)).toEqual([[0, `<thinking>${R}</thinking>`.length]]);
+		expect(match.spans.get(1)).toEqual([
+			[0, `<thinking>${R}</thinking>`.length],
+		]);
 		expect(match.textBlocks).toEqual([2, 4]);
 	});
 
 	test("two adjacent spans both belong to the one lifted block", () => {
-		const row = LIFTED_ROWS.find((entry) => entry.name.startsWith("two adjacent"));
+		const row = LIFTED_ROWS.find((entry) =>
+			entry.name.startsWith("two adjacent"),
+		);
 		const [match] = matchLiftedMessage(row!.content, items(row!.item)) ?? [];
 		expect(match.spans.get(1)).toHaveLength(2);
 	});
@@ -97,7 +104,11 @@ describe("lifted reasoning: still refused", () => {
 			[providerSummary, lifted(`${R.slice(0, -1)}G`), text(V)],
 			`<thinking>${R}</thinking>${V}`,
 		],
-		["text before the tag that no block holds", reporter, `x<thinking>${R}</thinking>${V}`],
+		[
+			"text before the tag that no block holds",
+			reporter,
+			`x<thinking>${R}</thinking>${V}`,
+		],
 		[
 			"text between the closing and the visible text that no block holds",
 			reporter,
@@ -105,11 +116,7 @@ describe("lifted reasoning: still refused", () => {
 		],
 		[
 			"a span whose block carries a signature",
-			[
-				providerSummary,
-				{ ...lifted(R), thinkingSignature: "sig" },
-				text(V),
-			],
+			[providerSummary, { ...lifted(R), thinkingSignature: "sig" }, text(V)],
 			`<thinking>${R}</thinking>${V}`,
 		],
 		[
@@ -311,9 +318,9 @@ describe("lifted reasoning: determinism", () => {
 		expect(
 			isUnsignedThinking({ ...lifted(""), thinkingSignature: undefined }),
 		).toBe(true);
-		expect(isUnsignedThinking({ ...providerSummary, thinkingSignature: "" })).toBe(
-			false,
-		);
+		expect(
+			isUnsignedThinking({ ...providerSummary, thinkingSignature: "" }),
+		).toBe(false);
 		expect(isUnsignedThinking({ ...lifted(R), redacted: true })).toBe(false);
 	});
 });

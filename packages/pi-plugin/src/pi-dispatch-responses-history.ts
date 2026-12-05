@@ -1,4 +1,7 @@
-import { type LiftedItemMatch, matchLiftedMessage } from "./lifted-reasoning-pi";
+import {
+	type LiftedItemMatch,
+	matchLiftedMessage,
+} from "./lifted-reasoning-pi";
 import {
 	hookCleanedTextMatchesBlock,
 	isPiDropPlaceholder,
