@@ -33,6 +33,10 @@ import {
 	stripEmptiedLiftedSpans,
 } from "./native-replay-pi";
 import {
+	type PiResponsesTextAlternatives,
+	piResponsesAssistantTexts,
+} from "./pi-dispatch-responses-history";
+import {
 	piPreparedStructureMismatch,
 	preparePiDispatch,
 } from "./pi-dispatch-structure";
@@ -1116,3 +1120,295 @@ describe("drops", () => {
 	});
 });
 
+describe("conditions the request check and the clearing record rely on", () => {
+	const VISIBLE = "Visible reply.";
+
+	/** Give the reply's tool call other ids, so two copies can share a request. */
+	const renameCalls = (message: any, suffix: string) => {
+		for (const block of message.content)
+			if (block.type === "toolCall")
+				block.id = `call_probe_0_${suffix}|fc_probe_0_${suffix}`;
+		for (const item of itemsOf(message))
+			if (item.type === "function_call") {
+				item.id = `fc_probe_0_${suffix}`;
+				item.call_id = `call_probe_0_${suffix}`;
+			}
+	};
+	/** Rewrite each text block's signature, as the host would have signed it. */
+	const resign = (
+		message: any,
+		change: (signature: Record<string, unknown>) => void,
+	) => {
+		for (const block of message.content)
+			if (block.type === "text" && block.textSignature) {
+				const signature = JSON.parse(block.textSignature);
+				change(signature);
+				block.textSignature = JSON.stringify(signature);
+			}
+	};
+	/** Another id for the stored message items (only the first with `firstOnly`). */
+	const rekey = (message: any, suffix: string, firstOnly = false) => {
+		const items = messageItemsOf(message);
+		for (const item of firstOnly ? items.slice(0, 1) : items) {
+			const id = item.id;
+			item.id = `${id}${suffix}`;
+			resign(message, (signature) => {
+				if (signature.id === id) signature.id = item.id;
+			});
+		}
+	};
+	const rephase = (message: any, phase: string) => {
+		for (const item of messageItemsOf(message)) item.phase = phase;
+		resign(message, (signature) => {
+			signature.phase = phase;
+		});
+	};
+	/** One request history holding several replies, each followed by its results. */
+	const historyOf = (assistants: any[]) => [
+		{
+			role: "user",
+			content: [{ type: "text", text: "question" }],
+			timestamp: 1,
+		},
+		...assistants.flatMap((assistant, index) => [
+			assistant,
+			...assistant.content
+				.filter((block: any) => block.type === "toolCall")
+				.map((block: any) => ({
+					role: "toolResult",
+					toolCallId: block.id,
+					toolName: "read",
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+					timestamp: 3 + index,
+				})),
+		]),
+		{ role: "user", content: [{ type: "text", text: "next" }], timestamp: 9 },
+	];
+	const warmOf = (assistants: any[]) =>
+		check(summaryHost, historyOf(assistants), modelA, true);
+	/** One pass that clears the reasoning of every reply: one snapshot, then the strip. */
+	const clearAll = (originals: any[]) => {
+		const snapshot = snapshotLiftedNativeItems(originals);
+		const prepared = structuredClone(originals);
+		for (const message of prepared) clear(message);
+		return {
+			prepared,
+			outcome: stripEmptiedLiftedSpans(prepared, snapshot),
+		};
+	};
+	const closedVisible = () =>
+		build(summaryHost, shapeNamed("closed-in-b-visible"), "disk");
+
+	for (const name of ["closed-in-b-visible", "visible-first-done"])
+		test(`${name}: only Oh My Pi's check reads the stored items`, async () => {
+			const message = await build(summaryHost, shapeNamed(name), "disk");
+			const omp: PiResponsesTextAlternatives = {};
+			expect(piResponsesAssistantTexts(message, modelA, "omp", omp)).toEqual(
+				storedTexts(message).map((text) => JSON.stringify([text, null])),
+			);
+			// Stock Pi has no inline-tag scanner, so it never builds this reply;
+			// its check keeps the block texts.
+			expect(omp.fallback).toBeDefined();
+			expect(piResponsesAssistantTexts(message, modelA, "pi", {})).toEqual(
+				omp.fallback,
+			);
+		});
+
+	test("an item phase the check cannot read keeps the block texts", async () => {
+		const message = await build(
+			summaryHost,
+			shapeNamed("unrelated-full"),
+			"disk",
+		);
+		const plain: PiResponsesTextAlternatives = {};
+		expect(piResponsesAssistantTexts(message, modelA, "omp", plain)).toEqual(
+			storedTexts(message).map((text) => JSON.stringify([text, null])),
+		);
+		// The second item holds no text block, so `matchLiftedSpanAcrossItems`
+		// does not compare its phase; the check must still refuse to send it
+		// under that phase.
+		messageItemsOf(message)[1].phase = "not-a-phase";
+		expect(read(message)).toBeDefined();
+		const odd: PiResponsesTextAlternatives = {};
+		expect(piResponsesAssistantTexts(message, modelA, "omp", odd)).toEqual(
+			plain.fallback,
+		);
+		expect(odd.fallback).toBeUndefined();
+	});
+
+	test("choices made for the block texts are not applied to the stored items", async () => {
+		const message = await closedVisible();
+		// Before 18.22.1 the host rebuilds a partial-answer block without its
+		// phase, so the block texts carry a second choice for that block.
+		rephase(message, "partial_answer");
+		expect(read(message)).toBeDefined();
+		const alternatives: PiResponsesTextAlternatives = {};
+		expect(
+			piResponsesAssistantTexts(message, modelA, "omp", alternatives),
+		).toEqual(
+			storedTexts(message).map((text) =>
+				JSON.stringify([text, "partial_answer"]),
+			),
+		);
+		// The choice is indexed by block, not by stored item: it belongs to the
+		// rebuilt plan only.
+		expect(alternatives.rebuiltChoices?.size).toBe(1);
+		expect(alternatives.primaryChoices).toBeUndefined();
+	});
+
+	test("two replies with the same stored items are not told apart: nothing is stripped and the request stops", async () => {
+		const original = await closedVisible();
+		const duplicate = structuredClone(original);
+		renameCalls(duplicate, "duplicate");
+		const { prepared, outcome } = clearAll([original, duplicate]);
+		expect(outcome.items).toBe(0);
+		expect(outcome.skipped).toBeGreaterThan(0);
+		expect(prepared.map(itemsOf)).toEqual([original, duplicate].map(itemsOf));
+		expect(warmOf(prepared).mismatch).toBeDefined();
+	});
+
+	test("an item whose key two replies share never counts as rewritten", async () => {
+		const original = await closedVisible();
+		// The other reply shares only the second item (id, phase and text).
+		const other = structuredClone(original);
+		renameCalls(other, "other");
+		rekey(other, "_other", true);
+		const snapshot = snapshotLiftedNativeItems([original, other]);
+		const prepared = structuredClone(original);
+		const previous = structuredClone(original);
+		prepared.content.find((block: any) => block.type === "text").text = VISIBLE;
+		const rewritten = new Set<string>();
+		rewriteNativeAssistantTexts(prepared, previous, undefined, {
+			unsignedEdits: true,
+			rewritten,
+		});
+		expect(rewritten.size).toBe(1);
+		const otherPrepared = structuredClone(other);
+		const outcome = stripEmptiedLiftedSpans(
+			[prepared, otherPrepared],
+			snapshot,
+			rewritten,
+		);
+		// The other reply was not rewritten and keeps every stored item; the
+		// rewritten one keeps its first item too, so its request stops.
+		expect(outcome.items).toBe(0);
+		expect(otherPrepared).toEqual(other);
+		expect(storedTexts(prepared)).toEqual([`<thinking>${A}`, VISIBLE]);
+		expect(warmOf([prepared, other]).mismatch).toBeDefined();
+	});
+
+	const clearedApart = async (change: (message: any) => void) => {
+		const original = await closedVisible();
+		const other = structuredClone(original);
+		renameCalls(other, "other");
+		change(other);
+		const single = clearAll([original]).outcome;
+		expect(single.items).toBeGreaterThan(0);
+		const { prepared, outcome } = clearAll([original, other]);
+		expect(outcome).toEqual({
+			items: 2 * single.items,
+			spans: 2 * single.spans,
+			skipped: 0,
+		});
+		expect(warmOf(prepared).mismatch).toBeUndefined();
+	};
+	test("replies whose items differ only in id are cleared apart", () =>
+		clearedApart((other) => rekey(other, "_other")));
+	test("replies whose items differ only in phase are cleared apart", () =>
+		clearedApart((other) => rephase(other, "commentary")));
+
+	test("a rewrite records the stored item it replaces, signed or rewritten by the host's hook", () => {
+		const keysOf = (signed: boolean) => {
+			const message: any = {
+				role: "assistant",
+				api: modelA.api,
+				provider: modelA.provider,
+				model: modelA.id,
+				content: [
+					{
+						type: "text",
+						text: "Original answer.",
+						...(signed
+							? {
+									textSignature: JSON.stringify({
+										v: 1,
+										id: "msg_hook",
+										phase: "final_answer",
+									}),
+								}
+							: {}),
+					},
+				],
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: modelA.provider,
+					dt: true,
+					items: [
+						{
+							type: "message",
+							role: "assistant",
+							id: "msg_hook",
+							phase: "final_answer",
+							status: "completed",
+							content: [{ type: "output_text", text: "Original answer." }],
+						},
+					],
+				},
+			};
+			const previous = structuredClone(message);
+			message.content[0].text = "Compressed answer.";
+			const rewritten = new Set<string>();
+			rewriteNativeAssistantTexts(message, previous, undefined, {
+				unsignedEdits: true,
+				rewritten,
+			});
+			expect(storedTexts(message)).toEqual(["Compressed answer."]);
+			return [...rewritten];
+		};
+		const signed = keysOf(true);
+		expect(signed).toHaveLength(1);
+		expect(keysOf(false)).toEqual(signed);
+	});
+
+	test("a clear and a rewrite in one pass take each span out once", async () => {
+		const message = await closedVisible();
+		const rewritten = new Set<string>();
+		const { prepared, outcome } = pass(
+			message,
+			(assistant) => {
+				const previous = structuredClone(assistant);
+				assistant.content.find((block: any) => block.type === "text").text =
+					VISIBLE;
+				clear(assistant);
+				rewriteNativeAssistantTexts(assistant, previous, undefined, {
+					unsignedEdits: true,
+					rewritten,
+				});
+			},
+			rewritten,
+		);
+		expect(outcome).toEqual({ items: 1, spans: 1, skipped: 0 });
+		expect(storedTexts(prepared)).toEqual([VISIBLE]);
+	});
+
+	test("only a span that reaches a second item is recorded as crossing", async () => {
+		const records = async (name: string) => [
+			...(snapshotLiftedNativeItems([
+				await build(summaryHost, shapeNamed(name), "disk"),
+			])?.values() ?? []),
+		];
+		// A span open into the reasoning item only, and a fenced span, which
+		// ends at the border: one piece each.
+		for (const name of ["one-item-full", "fence"]) {
+			const found = await records(name);
+			expect(found.length).toBeGreaterThan(0);
+			for (const record of found) expect(record?.crossings).toBeUndefined();
+		}
+		expect(
+			(await records("unrelated-full")).some(
+				(record) => (record?.crossings?.length ?? 0) > 0,
+			),
+		).toBe(true);
+	});
+});

@@ -456,6 +456,8 @@ export function mayHoldSpanAcrossItems(items: readonly unknown[]): boolean {
 				LIFTED_REASONING_TAGS.some((tag) => text.includes(tag.open));
 		}
 	}
+	// Both conditions only save work: `matchLiftedSpanAcrossItems` checks the
+	// message count and the opening itself and decides every reply alone.
 	return opening && (messages > 1 || (messages === 1 && followedByReasoning));
 }
 
@@ -615,6 +617,8 @@ export function matchLiftedSpanAcrossItems(
 	content: readonly unknown[],
 	items: readonly unknown[],
 ): LiftedSpanAcrossItems | undefined {
+	// Only saves work on replies that cannot hold such a span; the reading
+	// below decides every reply alone.
 	if (!mayHoldSpanAcrossItems(items)) return undefined;
 	const sequence: AcrossEntry[] = [];
 	let ordinal = 0;
@@ -879,14 +883,16 @@ export function matchLiftedSpanAcrossItems(
 		matches.push({ itemIndex, textBlocks, spans, itemText: text });
 		open = endsOpen;
 		blocked = false;
-		if (endsOpen === undefined) crossing = undefined;
-		else if (endsOpen.open !== FENCE_OPEN && endPiece) {
-			// Starts a new crossing, or continues the one this item carried in.
-			if (!crossing) {
-				crossing = [endPiece];
-				crossings.push(crossing);
-			}
-		} else crossing = undefined;
+		// A span still open at the end of this item (`endPiece` is set exactly
+		// when `endsOpen` is) starts a new crossing, or continues the one this
+		// item carried in. A fenced span ends at the border: the next item
+		// carries nothing in, so its crossing keeps one piece and is dropped
+		// below with every other crossing that never reached a second item.
+		if (endPiece === undefined) crossing = undefined;
+		else if (!crossing) {
+			crossing = [endPiece];
+			crossings.push(crossing);
+		}
 	}
 
 	for (; cursor < sequence.length; cursor++) {
