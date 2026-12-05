@@ -4925,8 +4925,14 @@ describe("createTransform historian failure handling", () => {
         });
         const createSession = mock(async () => ({ data: { id: "ses-recovery-child" } }));
         const prompt = mock(async () => ({}));
+        const runner = await import("./compartment-runner");
+        const realStart = runner.startCompartmentAgent;
+        const start = spyOn(runner, "startCompartmentAgent").mockImplementation((...args) =>
+            realStart(...args),
+        );
         const transform = createTransform({
             historianModel: "test/recovery-producer",
+            language: "zh",
             tagger: createTagger(),
             scheduler: { shouldExecute: mock(() => "defer" as const) },
             contextUsageMap: new Map([
@@ -4989,6 +4995,8 @@ describe("createTransform historian failure handling", () => {
         await transform({}, { messages: firstPass });
         await getActiveCompartmentRun("ses-recovery")?.promise;
 
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(start.mock.calls[0]?.[0]?.language).toBe("zh");
         expect(createSession).toHaveBeenCalledTimes(1);
         expect(
             drainNotifications(0, "ses-recovery").some((notice) =>
@@ -5005,6 +5013,7 @@ describe("createTransform historian failure handling", () => {
         expect(getActiveCompartmentRun("ses-recovery")).toBeUndefined();
 
         expect(createSession).toHaveBeenCalledTimes(1);
+        start.mockRestore();
     });
 });
 

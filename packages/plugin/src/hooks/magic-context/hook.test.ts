@@ -884,6 +884,42 @@ describe("magic-context hook", () => {
         }
     });
 
+    it("passes the configured language to an automatic historian start on OpenCode 1", async () => {
+        process.env.XDG_DATA_HOME = makeTempDir("hook-historian-language-data-");
+        const projectDir = makeTempDir("hook-historian-language-project-");
+        const sessionId = "ses-hook-historian-language";
+        createOpenCodeDbForHook(sessionId, [{ id: "u1", role: "user", text: "hello" }]);
+
+        const deps = createMockDeps();
+        deps.directory = projectDir;
+        deps.config = { ...deps.config, language: "zh" } as MagicContextDeps["config"];
+        const hook = requireHook(createMagicContextHook(deps));
+        const db = openDatabase();
+        recordSessionProjectIdentity(db, sessionId, resolveProjectIdentity(projectDir));
+        updateSessionMeta(db, sessionId, { compartmentInProgress: true });
+
+        const runner = await import("./compartment-runner");
+        const start = spyOn(runner, "startCompartmentAgent").mockImplementation(() => {});
+        try {
+            await hook["experimental.chat.messages.transform"]!(
+                {},
+                {
+                    messages: [
+                        {
+                            info: { id: "u1", role: "user", sessionID: sessionId },
+                            parts: [{ type: "text", text: "hello" }],
+                        },
+                    ] as never,
+                },
+            );
+
+            expect(start).toHaveBeenCalledTimes(1);
+            expect(start.mock.calls[0]?.[0]?.language).toBe("zh");
+        } finally {
+            start.mockRestore();
+        }
+    });
+
     it("initializes the dream queue table during setup", () => {
         process.env.XDG_DATA_HOME = makeTempDir("hook-dream-queue-init-");
         requireHook(createMagicContextHook(createMockDeps()));
