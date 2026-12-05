@@ -572,7 +572,8 @@ def rust_function_matches(code, ends, events, clock, tokio, start, stop, starts_
         if rejects_ready and is_async and not (is_test or asserted):
             future_arg = rust_split_at(code, ends, end, closing, ",") + 1
             if RUST_PENDING.fullmatch(code[future_arg:closing]):
-                # This helper provides a timer, not evidence that an operation did not happen.
+                # An async helper that awaits a never-ready future under a timeout is
+                # only a timer: its expiry says nothing about an operation not happening.
                 continue
         if (rejects_ready or (asserted and rust_negative(asserted, "wait_result", "result"))
             or (tail.startswith("{") and rust_match_expects_expiry(code, ends, tail_start))):

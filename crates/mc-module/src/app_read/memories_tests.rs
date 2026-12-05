@@ -40,8 +40,10 @@ fn memory_sharing_stats_has_the_same_computer_state_for_every_owner() {
     }
 }
 
-// The deadline is imposed by the test because the local projection has no
-// hub attempt or production read deadline that the fixture can observe.
+// This test puts a real time limit of its own around the read. The read is
+// answered from this computer's tables and never contacts the sharing hub, so
+// the fixture has no hub attempt and no product deadline to observe; the
+// limit only shows that an unreachable hub does not make the read wait.
 #[tokio::test]
 async fn memory_sharing_stats_uses_the_same_read_deadline_when_the_hub_is_unreachable() {
     use crate::replica::sharing::{Sharing, State};
