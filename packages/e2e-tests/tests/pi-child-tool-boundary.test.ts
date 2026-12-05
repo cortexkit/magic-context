@@ -16,6 +16,7 @@ import {
 } from "../../pi-plugin/src/subagent-runner";
 import { OMP_CHILD_TOOL_CONFIG } from "../../pi-plugin/src/subagent-tool-boundary";
 import { MockProvider } from "../src/mock-provider/server";
+import { prepareContextStore } from "../src/prepare-context-db";
 import { forEachHost } from "../src/scenario-hosts";
 import { cleanupE2ETempDir, createE2ETempDir } from "../src/temp-dir";
 
@@ -157,6 +158,12 @@ export default function(pi) {
 			};
 			if (storageFailure)
 				writeFileSync(env.MAGIC_CONTEXT_STORAGE_DIR!, "not a directory");
+			// In production the parent host has created the store before it starts
+			// any hidden child. A child that finds a brand-new store runs the
+			// migration guard instead, which refuses while any other Pi or Oh My Pi
+			// process is alive on the machine, such as the background daemon an
+			// earlier test's Oh My Pi 19.4 host leaves behind for a few seconds.
+			else prepareContextStore(env.MAGIC_CONTEXT_STORAGE_DIR!);
 			try {
 				const readers =
 					host === "omp"

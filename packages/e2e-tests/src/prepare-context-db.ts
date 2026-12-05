@@ -10,6 +10,16 @@ import { openDatabase } from "../../plugin/src/features/magic-context/storage-db
  * prevents an unrelated local Pi session from making the extension fail closed.
  */
 export function prepareContextDatabase(dataDir: string): void {
-  const dbPath = join(dataDir, "cortexkit", "magic-context", "context.db");
+  prepareContextStore(join(dataDir, "cortexkit", "magic-context"));
+}
+
+/**
+ * Same as prepareContextDatabase, for a store directory named directly, as
+ * MAGIC_CONTEXT_STORAGE_DIR names it. A test that starts hidden Pi children
+ * itself uses this where production has the parent host create the store
+ * before it starts any child.
+ */
+export function prepareContextStore(storageDir: string): void {
+  const dbPath = join(storageDir, "context.db");
   if (!openDatabase(dbPath)) throw new Error(`failed to initialize isolated context database at ${dbPath}`);
 }
