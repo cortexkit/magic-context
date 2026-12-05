@@ -1828,6 +1828,29 @@ mod core_attempt_tests {
     }
 }
 
+/// One `summarizer.watch`'s entry in [`Handler`]'s watch map, removed when
+/// this is dropped: the stream's handler holds it for as long as it
+/// streams, so every way the stream ends removes the entry. A newer watch
+/// of the same chat on the same route replaces the entry under another id;
+/// the older registration then leaves the newer entry alone.
+struct SwitchWatchRegistration<'a> {
+    watches: &'a Mutex<HashMap<(u16, String), (u64, tokio::sync::oneshot::Sender<()>)>>,
+    key: (u16, String),
+    id: u64,
+}
+
+impl Drop for SwitchWatchRegistration<'_> {
+    fn drop(&mut self) {
+        let mut watches = self
+            .watches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if watches.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            watches.remove(&self.key);
+        }
+    }
+}
+
 /// Serves the provider ops for the daemon.
 pub struct Handler {
     module: Module<SubcRunnerClient>,
@@ -1847,9 +1870,13 @@ pub struct Handler {
     /// prefrontal's module binds one ([`harness_switch_admission`]).
     switch_bound: Mutex<HashSet<u16>>,
     /// Every `summarizer.watch` streaming on a harness switch route, by
-    /// channel and chat, with the sender that ends it
-    /// (`summarizer.unwatch`, or the route bound again).
-    switch_watches: Mutex<HashMap<(u16, String), tokio::sync::oneshot::Sender<()>>>,
+    /// channel and chat, with the id of its registration and the sender
+    /// that ends it (`summarizer.unwatch`, a newer watch of the chat there,
+    /// or the route bound again). An entry lives exactly as long as its
+    /// stream: however the stream ends, its handler removes it in the same
+    /// step ([`SwitchWatchRegistration`]). So the map holds one entry per
+    /// live stream, and the daemon's bound on concurrent streams bounds it.
+    switch_watches: Mutex<HashMap<(u16, String), (u64, tokio::sync::oneshot::Sender<()>)>>,
     /// Every route the daemon bound under a flow's scope, by channel, with
     /// its stamp. Such a route reaches only the flow operations
     /// ([`crate::docs_proposals::flow`]), whatever surface it targets.
@@ -2539,19 +2566,41 @@ impl Handler {
                 Ok(subscription) => subscription,
                 Err(refusal) => return Some(refusal_outcome(refusal)),
             };
-        let stopped = self.switch_watch_register(channel, &chat);
-        let watching = crate::harness_switch::watch_loop(
-            &self.module,
+        self.stream_switch_watch(
+            channel,
             &chat,
             subscription,
+            ctx.cancelled(),
             |bytes| async move { ctx.emit(bytes).await.is_ok() },
-        );
+        )
+        .await;
+        Some(HandlerOutcome::Streamed)
+    }
+
+    /// Stream one `summarizer.watch` of `chat` on `channel` until it ends:
+    /// `cancelled` resolves, `summarizer.unwatch` or a newer watch of the
+    /// chat on this route or the route bound again stops it, or the watch
+    /// itself ends (its subscription ended, or `emit` failed because the
+    /// caller's connection is gone). Its entry in the watch map is removed
+    /// on each of these, and when this future is dropped unfinished.
+    async fn stream_switch_watch<F, Fut>(
+        &self,
+        channel: u16,
+        chat: &crate::harness_switch::Chat,
+        subscription: crate::app_read::Subscription,
+        cancelled: impl std::future::Future,
+        emit: F,
+    ) where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let (stopped, _registration) = self.switch_watch_register(channel, chat);
+        let watching = crate::harness_switch::watch_loop(&self.module, chat, subscription, emit);
         tokio::select! {
-            _ = ctx.cancelled() => {}
+            _ = cancelled => {}
             _ = stopped => {}
             () = watching => {}
         }
-        Some(HandlerOutcome::Streamed)
     }
 
     fn switch_watch_name(chat: &crate::harness_switch::Chat) -> String {
@@ -2561,17 +2610,32 @@ impl Handler {
     /// Record a `summarizer.watch` of `chat` on `channel`. The receiver
     /// resolves when the watch must end: `summarizer.unwatch` of the chat on
     /// this route, a newer watch of it there, or the channel bound again.
+    /// Dropping the returned registration removes the entry, unless a newer
+    /// watch has replaced it.
     fn switch_watch_register(
         &self,
         channel: u16,
         chat: &crate::harness_switch::Chat,
-    ) -> tokio::sync::oneshot::Receiver<()> {
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        SwitchWatchRegistration<'_>,
+    ) {
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = (channel, Self::switch_watch_name(chat));
         let (stop, stopped) = tokio::sync::oneshot::channel();
         self.switch_watches
             .lock()
             .expect("harness switch watches")
-            .insert((channel, Self::switch_watch_name(chat)), stop);
-        stopped
+            .insert(key.clone(), (id, stop));
+        (
+            stopped,
+            SwitchWatchRegistration {
+                watches: &self.switch_watches,
+                key,
+                id,
+            },
+        )
     }
 
     /// End the watch of `chat` on `channel`; whether there was one.

@@ -138,9 +138,9 @@ async fn a_summarizer_watch_ends_on_unwatch_and_when_its_route_is_bound_again() 
     handler
         .on_bind(&bind(5, crate::MODULE_ID, reserved("prefrontal")))
         .await;
-    let mut watched = handler.switch_watch_register(5, &chat("a"));
-    let mut other_chat = handler.switch_watch_register(5, &chat("b"));
-    let mut other_route = handler.switch_watch_register(6, &chat("a"));
+    let (mut watched, _watched) = handler.switch_watch_register(5, &chat("a"));
+    let (mut other_chat, _other_chat) = handler.switch_watch_register(5, &chat("b"));
+    let (mut other_route, _other_route) = handler.switch_watch_register(6, &chat("a"));
     assert!(handler.switch_unwatch(5, &chat("a")));
     assert_eq!(
         watched.try_recv(),
@@ -175,4 +175,178 @@ async fn a_summarizer_watch_ends_on_unwatch_and_when_its_route_is_bound_again() 
         other_route.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     );
+}
+
+/// Every way a `summarizer.watch` stream ends removes its entry from the
+/// handler's watch map at once: cancelled, `summarizer.unwatch`, the route
+/// bound again, the watch ending (its subscription ended, or a hint could
+/// not be sent because the caller's connection is gone), and the stream's
+/// future dropped unfinished. A watch replaced by a newer one of the same
+/// chat on the same route leaves the newer entry in place.
+#[tokio::test]
+async fn every_way_a_summarizer_watch_ends_removes_its_entry() {
+    let handler = handler();
+    handler
+        .on_bind(&bind(5, crate::MODULE_ID, reserved("prefrontal")))
+        .await;
+    let chat = crate::harness_switch::Chat {
+        harness: "opencode2".into(),
+        session: "watched".into(),
+        runner: "thalamus".into(),
+    };
+    let entries = || handler.switch_watches.lock().unwrap().len();
+    let (h, c) = (&handler, &chat);
+    // Run `stream` until its entry is in the map, then `end` it, and wait
+    // for the stream to finish.
+    async fn ends<S: std::future::Future<Output = ()>, E: std::future::Future>(
+        entries: impl Fn() -> usize,
+        stream: S,
+        end: impl FnOnce() -> E,
+    ) {
+        let ending = async {
+            while entries() == 0 {
+                tokio::task::yield_now().await;
+            }
+            end().await;
+        };
+        tokio::join!(stream, ending);
+    }
+
+    // 1. Cancelled.
+    let (_feed, subscription) = crate::app_read::Subscription::for_tests();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    ends(
+        entries,
+        handler.stream_switch_watch(5, &chat, subscription, cancelled, |_| async { true }),
+        || async move { cancel.send(()).unwrap() },
+    )
+    .await;
+    assert_eq!(entries(), 0, "cancelled");
+
+    // 2. Unwatched.
+    let (_feed, subscription) = crate::app_read::Subscription::for_tests();
+    ends(
+        entries,
+        handler.stream_switch_watch(
+            5,
+            &chat,
+            subscription,
+            std::future::pending::<()>(),
+            |_| async { true },
+        ),
+        || async move { assert!(h.switch_unwatch(5, c)) },
+    )
+    .await;
+    assert_eq!(entries(), 0, "unwatched");
+
+    // 3. The route bound again.
+    let (_feed, subscription) = crate::app_read::Subscription::for_tests();
+    ends(
+        entries,
+        handler.stream_switch_watch(
+            5,
+            &chat,
+            subscription,
+            std::future::pending::<()>(),
+            |_| async { true },
+        ),
+        || async move {
+            h.on_bind(&bind(5, crate::MODULE_ID, reserved("prefrontal")))
+                .await
+        },
+    )
+    .await;
+    assert_eq!(entries(), 0, "bound again");
+
+    // 4. The watch ended: its subscription ended.
+    let (feed, subscription) = crate::app_read::Subscription::for_tests();
+    ends(
+        entries,
+        handler.stream_switch_watch(
+            5,
+            &chat,
+            subscription,
+            std::future::pending::<()>(),
+            |_| async { true },
+        ),
+        || async move { drop(feed) },
+    )
+    .await;
+    assert_eq!(entries(), 0, "subscription ended");
+
+    // 5. The caller's connection is gone: a real change of the gate (a move
+    // hold on the chat) makes the watch send a hint, which fails.
+    let (_feed, subscription) = crate::app_read::Subscription::for_tests();
+    let mut hold = None;
+    let slot = &mut hold;
+    ends(
+        entries,
+        handler.stream_switch_watch(
+            5,
+            &chat,
+            subscription,
+            std::future::pending::<()>(),
+            |_| async { false },
+        ),
+        || async move {
+            *slot = h.module.journal().hold_for_switch(
+                &[(c.harness.clone(), c.session.clone())],
+                crate::agent_data::gate::SwitchKind::Run,
+                &SessionRef::new("thalamus-harness", "claude-code", "cc-synthetic"),
+            );
+            assert!(slot.is_some());
+        },
+    )
+    .await;
+    assert_eq!(entries(), 0, "the hint could not be sent");
+    drop(hold);
+
+    // 6. The stream's future dropped unfinished (the handler's task ended
+    // with the caller's connection).
+    let (_feed, subscription) = crate::app_read::Subscription::for_tests();
+    {
+        let stream = handler.stream_switch_watch(
+            5,
+            &chat,
+            subscription,
+            std::future::pending::<()>(),
+            |_| async { true },
+        );
+        let mut stream = Box::pin(stream);
+        while entries() == 0 {
+            assert!(futures_util::poll!(stream.as_mut()).is_pending());
+        }
+    }
+    assert_eq!(entries(), 0, "dropped");
+
+    // A newer watch of the same chat on the route ends the older one and
+    // keeps its own entry.
+    let (_old_feed, old) = crate::app_read::Subscription::for_tests();
+    let (_new_feed, new) = crate::app_read::Subscription::for_tests();
+    let older = handler.stream_switch_watch(
+        5,
+        &chat,
+        old,
+        std::future::pending::<()>(),
+        |_| async { true },
+    );
+    let mut older = Box::pin(older);
+    while entries() == 0 {
+        assert!(futures_util::poll!(older.as_mut()).is_pending());
+    }
+    let newer = handler.stream_switch_watch(
+        5,
+        &chat,
+        new,
+        std::future::pending::<()>(),
+        |_| async { true },
+    );
+    let mut newer = Box::pin(newer);
+    let _ = futures_util::poll!(newer.as_mut());
+    // The older one sees its stop sender dropped and ends.
+    assert!(futures_util::poll!(older.as_mut()).is_ready());
+    drop(older);
+    assert_eq!(entries(), 1, "the newer watch keeps its entry");
+    drop(newer);
+    assert_eq!(entries(), 0);
 }
