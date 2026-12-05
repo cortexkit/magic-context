@@ -82,6 +82,7 @@ test("Pi startup maps FTS rows without importing or backfilling the OpenCode sto
         db.exec(`
             INSERT INTO message_history_fts(session_id, message_ordinal, message_id, role, content)
             VALUES ('legacy-pi', 1, 'pi-message', 'user', 'indexed in Pi');
+            DELETE FROM message_fts_rowid_map_backfill_state;
             UPDATE message_time_backfill_state
             SET cursor_session_id = 'opencode-progress', cursor_ordinal = 42, updated_at = 1234
             WHERE id = 1;

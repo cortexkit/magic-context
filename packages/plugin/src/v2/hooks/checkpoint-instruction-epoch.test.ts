@@ -9,10 +9,12 @@ import {
     loadPersistedLkgSlot,
     saveLkgSlotToDb,
 } from "../../hooks/magic-context/lkg-persist";
+import { readServedMarker, recordServedCapture } from "../../hooks/magic-context/lkg-served-marker";
 import {
     captureSlot,
     dropSlot,
     getInMemorySlot,
+    type LkgSlot,
     registerLkgPersistence,
 } from "../../hooks/magic-context/lkg-slot";
 import { getServedCheckCountersForTest } from "../../hooks/magic-context/served-check";
@@ -373,13 +375,25 @@ async function serveHeldWithPendingSaves(
     const pass = addThinking(f, 211_000, { storeThinking: true });
     const held = await pass();
     const latest = getInMemorySlot(f.session)!;
+    expect(readServedMarker(f.db, f.session)).toMatchObject({
+        servedCaptureId: latest.servedCaptureId,
+        fullCoverage: latest.fullCoverage,
+    });
     expect(held.bytes).toContain(thinking);
     expect(held.logs).toContainEqual(expect.stringContaining("held=true reason=heavy_reasoning"));
     expect(latest.jsonPrefix).not.toBe(old.jsonPrefix);
     expect(latest.capturedAt).toBeGreaterThan(old.capturedAt);
     expect(durableLastGoodDigest(f)).toBe(foldDigest(old.jsonPrefix));
     expect(pending).toHaveLength(2);
-    return { old, latest, pass, held };
+    return { old, latest: persistedCapture(latest), pass, held };
+}
+
+function persistedCapture({
+    fullCoverage: _,
+    servedCaptureWithheld: __,
+    ...stored
+}: LkgSlot): LkgSlot {
+    return stored;
 }
 
 async function expectColdStripOnce(pass: ReturnType<typeof addThinking>) {
@@ -727,6 +741,10 @@ test("busy disposal stops after its first session and leaves the next session's 
         expect(saves.pending).toHaveLength(2);
         const siblingCapture = getInMemorySlot(sibling)!;
         expect(siblingCapture).toBeDefined();
+        expect(readServedMarker(f.db, sibling)).toMatchObject({
+            servedCaptureId: siblingCapture.servedCaptureId,
+            fullCoverage: siblingCapture.fullCoverage,
+        });
         expect(loadPersistedLkgSlot(f.db, f.session)).toBeUndefined();
         expect(loadPersistedLkgSlot(f.db, sibling)).toBeUndefined();
 
@@ -750,7 +768,7 @@ test("busy disposal stops after its first session and leaves the next session's 
         }
         for (const save of saves.pending.splice(0)) save();
         expect(loadPersistedLkgSlot(f.db, f.session)).toBeUndefined();
-        expect(loadPersistedLkgSlot(f.db, sibling)).toEqual(siblingCapture);
+        expect(loadPersistedLkgSlot(f.db, sibling)).toEqual(persistedCapture(siblingCapture));
     } finally {
         saves.restore();
         await f.cleanup();
@@ -762,12 +780,24 @@ test("dispose does not replace a different request already stored at a later cap
     const saves = holdLastGoodSaves();
     try {
         const { old, latest } = await serveHeldWithPendingSaves(f, saves.pending);
-        const other = {
-            ...old,
-            jsonPrefix: old.jsonPrefix.replace(newlyCoveredNotice, "The other instance's notice."),
-            capturedAt: latest.capturedAt + 1,
-        };
-        expect(saveLkgSlotToDb(f.db, f.session, other)).toBe(true);
+        const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
+        const sibling = openTestDb(file);
+        let other: LkgSlot;
+        try {
+            other = {
+                ...old,
+                jsonPrefix: old.jsonPrefix.replace(
+                    newlyCoveredNotice,
+                    "The other instance's notice.",
+                ),
+                capturedAt: latest.capturedAt + 1,
+                servedCaptureId: recordServedCapture(sibling, f.session, true),
+            };
+            expect(other.servedCaptureId).toBeDefined();
+            expect(saveLkgSlotToDb(sibling, f.session, other)).toBe(true);
+        } finally {
+            sibling.close();
+        }
         expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(other);
         await f.disposeHook();
         for (const save of saves.pending.splice(0)) save();
@@ -783,10 +813,10 @@ test("ordering limit: a later identical save does not advance the stored time, s
     const saves = holdLastGoodSaves();
     try {
         const { old, latest, pass } = await serveHeldWithPendingSaves(f, saves.pending);
-        // Use the two actual captured heads, and place the distinct capture between
-        // two identical publications from another writer in the wall-clock ordering.
-        const first = { ...latest, capturedAt: 1 };
-        const disposed = { ...old, capturedAt: 2 };
+        // Compaction-off publishers still use timestamps alone. Exercise that
+        // ordering with the two actual heads but without their served markers.
+        const first = { ...latest, capturedAt: 1, servedCaptureId: undefined };
+        const disposed = { ...old, capturedAt: 2, servedCaptureId: undefined };
         expect(saveLkgSlotToDb(f.db, f.session, first)).toBe(true);
         expect(saveLkgSlotToDb(f.db, f.session, { ...first, capturedAt: 3 })).toBe(true);
         expect(loadPersistedLkgSlot(f.db, f.session)).toEqual(first);

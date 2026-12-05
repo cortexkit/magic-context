@@ -286,19 +286,25 @@ async function reconcileHookSession(
 }
 
 async function waitForAutoEmbedDrain(sessionId: string): Promise<void> {
-    const state = () => ({
-        active: embedRunStateBySession.has(sessionId),
-        complete: autoEmbedAttemptedBySession.has(sessionId),
-        retryAt: autoEmbedRetryAfterBySession.get(sessionId),
+    const finished = () =>
+        !embedRunStateBySession.has(sessionId) &&
+        (autoEmbedAttemptedBySession.has(sessionId) || autoEmbedRetryAfterBySession.has(sessionId));
+    if (finished()) return;
+    const done = Promise.withResolvers<void>();
+    const remove = embedRunStateBySession.delete.bind(embedRunStateBySession);
+    const deleting = spyOn(embedRunStateBySession, "delete").mockImplementation((id) => {
+        const result = remove(id);
+        if (id === sessionId)
+            queueMicrotask(() => {
+                if (finished()) done.resolve();
+            });
+        return result;
     });
-    await waitFor(
-        `auto-embed drain to settle for ${sessionId}`,
-        () => {
-            const { active, complete, retryAt } = state();
-            return !active && (complete || retryAt !== undefined);
-        },
-        state,
-    );
+    try {
+        await done.promise;
+    } finally {
+        deleting.mockRestore();
+    }
 }
 
 /**

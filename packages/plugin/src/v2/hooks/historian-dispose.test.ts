@@ -96,6 +96,7 @@ test("drops the scheduled historian before reading history when its OpenCode 2 i
         area: "historian-dispose",
         historian: true,
         instructions: false,
+        configOverrides: { historian: { disable: false, turn_two: "off" } },
     });
     f.onCleanup(() => createExecutor.mockRestore());
     try {

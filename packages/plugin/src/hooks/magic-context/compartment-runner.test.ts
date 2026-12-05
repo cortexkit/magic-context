@@ -4490,13 +4490,6 @@ describe("historian prompt sized to the producer window", () => {
                 return {};
             });
         }
-        if (args.beforeDispatch) {
-            const get = client.session.get as unknown as ReturnType<typeof mock>;
-            get.mockImplementationOnce(async () => {
-                args.beforeDispatch?.();
-                return { data: { directory: "/tmp/catalog" } };
-            });
-        }
         if (args.refuseFirstRequest) {
             prompt.mockImplementationOnce(async () => {
                 throw new Error("context_length_exceeded");
@@ -4549,7 +4542,9 @@ describe("historian prompt sized to the producer window", () => {
                 fallbackModelId: args.fallbackModelId,
                 directory: "/tmp",
                 memoryEnabled: false,
+                historianTurnTwo: "off",
                 onHistorianRunStarted: () => {
+                    args.beforeDispatch?.();
                     started++;
                 },
                 compartmentLeaseHolderId: holderId,

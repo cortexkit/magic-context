@@ -146,9 +146,7 @@ it("failed upper-reclaim cleanup never waits for a competing writer", async () =
 	const { dir } = createTestTempDir("pi-fit-cleanup-");
 	const path = join(dir, "claims.db");
 	const probe = observeSqliteBusy(
-		(sql, method) =>
-			method === "run" &&
-			sql.startsWith("UPDATE session_meta SET trailing_blank_decisions"),
+		(sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
 	);
 	const db = createTestDb(path);
 	const sessionId = "fit-cleanup-busy";

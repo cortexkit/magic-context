@@ -1121,12 +1121,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             return;
         }
 
-        // Past every synchronous no-op early-return and immediately before the
-        // first `await` (client.session.get below): we are now committed to a
-        // real historian pass. Signal the caller so startCompartmentAgent keeps
-        // the active-run registration; a synchronous no-op above never reaches
-        // here, so its lingering registration is cleared instead of blocking the
-        // same transform pass's pending-op drain.
+        // The chunk is ready to send. Keep the active-run registration past this
+        // point; a pass that found no chunk must not hold the pending-op drain.
         historianRunStarted = true;
         deps.onHistorianRunStarted?.();
         if (deps.recoveryTriggerReason) {

@@ -149,6 +149,10 @@ describe("repairMissingHistoryBoundary", () => {
                 "prepare host retirement",
                 "BEGIN IMMEDIATE",
                 "apply retirement",
+                "SAVEPOINT mc_tx_sp",
+                "SAVEPOINT mc_tx_sp",
+                "RELEASE mc_tx_sp",
+                "RELEASE mc_tx_sp",
                 "COMMIT",
             ]);
         } finally {

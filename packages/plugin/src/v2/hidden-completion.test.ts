@@ -3781,16 +3781,16 @@ test("rescore and memory-check slots coexist with retained historian turns throu
     });
     let nextHistorian: Promise<Awaited<ReturnType<typeof executor.open>>> | undefined;
     try {
-        await eventually(() => f.creates.length === 3);
         const [score, check] = await Promise.all([scorePromise, checkPromise]);
+        expect(f.creates).toHaveLength(3);
         expect(f.creates[1].agent).toBe("rescore");
         expect(f.creates[1].metadata.role).toBe("rescore");
         expect(f.creates[1].permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
         await executor.attempt(historian, request());
         executor.detach?.(historian);
         nextHistorian = executor.open({ ...run, kind: "historian", agent: "historian" });
-        await eventually(() => f.creates.length === 4);
         await nextHistorian;
+        expect(f.creates).toHaveLength(4);
         await executor.attempt(historian, {
             ...request("cheap", { parts: [{ type: "text", text: "turn two" }] }),
             // Detach frees the queue; a retained child's next request must opt into conversation replay.
