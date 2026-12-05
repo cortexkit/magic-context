@@ -194,8 +194,9 @@ impl Session {
         if let Some(ordinal) = self.index.ordinal_of(mid) {
             return Placed::At(ordinal);
         }
+        let reader = self.read_wait.reader(client);
         let read = crate::reads::named_detail(
-            client,
+            &reader,
             &self.key,
             vec![mid.to_owned()],
             self.limits,
@@ -203,7 +204,9 @@ impl Session {
             |mids| Select::Mids { mids },
         )
         .await;
-        self.count_read(read.as_ref().ok().map(Vec::len));
+        if !reader.skipped() {
+            self.count_read(read.as_ref().ok().map(Vec::len));
+        }
         match read {
             Ok(entries) => entries
                 .iter()
@@ -215,7 +218,7 @@ impl Session {
                 if error.code.as_deref()
                     == Some(cortexkit_role_compaction::wire::codes::TRANSIENT) =>
             {
-                if log_failures {
+                if log_failures && !reader.wait_logged() {
                     tracing::info!(
                         session = %self.key.session,
                         %mid,

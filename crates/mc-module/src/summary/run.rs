@@ -67,6 +67,7 @@ pub const KEPT_CHILD_DAYS: u32 = 7;
 #[derive(Clone, Debug)]
 pub struct Request {
     pub limits: crate::reads::Limits,
+    pub(crate) read_wait: crate::reads::ReadWaitHandle,
     pub session: SessionRef,
     pub(crate) trigger: Option<&'static str>,
     /// Snapshot the child's route when the run starts. Later Setup updates
@@ -327,9 +328,17 @@ async fn run_inner<C: RunnerClient + Router>(
 ) -> Result<Option<Summarized>, SummaryError> {
     // The same deadline covers preparation, retries and route fallbacks.
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
-    let entries = tokio::time::timeout_at(deadline, read_range(client, job))
+    let reader = job.read_wait.reader(client);
+    let entries = tokio::time::timeout_at(deadline, read_range(&reader, job))
         .await
-        .map_err(|_| TIMED_OUT)??;
+        .map_err(|_| TIMED_OUT)?
+        .map_err(|error| {
+            if reader.wait_logged() {
+                SummaryError::TranscriptReadWait(error)
+            } else {
+                SummaryError::Failed(error)
+            }
+        })?;
     if entries.is_empty() {
         return Ok(None);
     }
@@ -659,6 +668,8 @@ pub enum SummaryError {
     PaidThenWait { error: String, wait: AccountWait },
     /// Any other failure, as text.
     Failed(String),
+    /// The transcript read failed with a retry time. The wait is already logged.
+    TranscriptReadWait(String),
     /// The runner refused the send but said a short retry could succeed.
     RetryableSend { error: String, floor: Duration },
     /// An ended run with the runner's structured failure and reason.
@@ -685,6 +696,7 @@ impl std::fmt::Display for SummaryError {
                 wait.until_ms
             ),
             Self::Failed(error)
+            | Self::TranscriptReadWait(error)
             | Self::Uncertain(error)
             | Self::PaidThenWait { error, .. }
             | Self::RetryableSend { error, .. } => f.write_str(error),
@@ -848,9 +860,9 @@ impl From<SummaryError> for Failure {
         match error {
             SummaryError::AccountWait(wait) => Self::AccountWait(wait),
             SummaryError::NeverRan(wait) => Self::NeverRan(wait),
-            SummaryError::Failed(error) | SummaryError::RetryableSend { error, .. } => {
-                Self::Failed(error)
-            }
+            SummaryError::Failed(error)
+            | SummaryError::TranscriptReadWait(error)
+            | SummaryError::RetryableSend { error, .. } => Self::Failed(error),
             SummaryError::RunFailed(error) => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
             SummaryError::StoppedBeforeSend => Self::Stopped(Box::new(error)),
@@ -2532,7 +2544,7 @@ pub(crate) fn backoff(retry: usize) -> Duration {
 }
 
 /// The messages from `job.from` up to `job.until`, in full.
-pub(super) async fn read_range<C: RunnerClient>(
+pub(super) async fn read_range<C: crate::reads::EntryReader>(
     client: &C,
     job: &Request,
 ) -> Result<Vec<cortexkit_role_compaction::read::Entry>, String> {

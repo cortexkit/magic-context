@@ -211,8 +211,9 @@ impl Session {
                 // the same refusal for those tags with or without the record,
                 // and keeping it honours the compaction contract's rule that
                 // ck-mc never asks the runner for those tags again.
+                let reader = self.read_wait.reader(client);
                 crate::expand::run(
-                    client,
+                    &reader,
                     &self.key,
                     self.limits,
                     input,
@@ -623,7 +624,8 @@ impl Session {
         let archived = if missing.is_empty() {
             Vec::new()
         } else {
-            match crate::reads::by_tags_placed(client, &self.key, missing, self.limits).await {
+            let reader = self.read_wait.reader(client);
+            match crate::reads::by_tags_placed(&reader, &self.key, missing, self.limits).await {
                 Ok(entries) => entries,
                 Err(crate::reads::TagsRead::NumbersUnknown(refused)) => {
                     self.numbers_unknown_tags.extend(refused.iter().copied());

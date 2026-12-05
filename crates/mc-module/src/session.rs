@@ -81,6 +81,7 @@ pub struct Session {
     render_failed: render_failed::State,
     conditions: Conditions,
     limits: crate::reads::Limits,
+    read_wait: crate::reads::ReadWait,
     window_over_budget: bool,
     child_harness: Option<String>,
     /// Only runners that opt in can verify the policy members in a view's checksum.
