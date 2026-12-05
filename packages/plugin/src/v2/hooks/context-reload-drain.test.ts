@@ -79,8 +79,8 @@ function pauseWindow(f: Oc2ContextFixture, window: Window, barrier: Gate) {
     }
 }
 
-async function atGate<T>(entered: Promise<void>, pending: Promise<T>) {
-    await Promise.race([
+async function atGate<T, U>(entered: Promise<U>, pending: Promise<T>): Promise<U> {
+    return Promise.race([
         entered,
         pending.then(() => {
             throw new Error("The hook settled before reaching the gate");
@@ -91,13 +91,14 @@ async function atGate<T>(entered: Promise<void>, pending: Promise<T>) {
 function watchPoolDrain() {
     const started = Promise.withResolvers<V2StoreReaderPool>();
     const original = V2StoreReaderPool.prototype.closeWhenIdle;
-    const spy = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(
-        function (this: V2StoreReaderPool, timeoutMs) {
-            const pending = original.call(this, timeoutMs);
-            started.resolve(this);
-            return pending;
-        },
-    );
+    const spy = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(function (
+        this: V2StoreReaderPool,
+        timeoutMs,
+    ) {
+        const pending = original.call(this, timeoutMs);
+        started.resolve(this);
+        return pending;
+    });
     return { started: started.promise, restore: () => spy.mockRestore() };
 }
 
@@ -137,7 +138,7 @@ async function pausedContext(window: Window, expire = false, compactionOff = fal
         shutdown = f.disposeHook().then(() => {
             disposed = true;
         });
-        await atGate(drain.started.then(() => {}), shutdown);
+        const pool = await atGate(drain.started, shutdown);
         if (expire) {
             jest.advanceTimersByTime(999);
             await new Promise<void>((resolve) => setImmediate(resolve));
@@ -149,6 +150,7 @@ async function pausedContext(window: Window, expire = false, compactionOff = fal
         }
         barrier.release();
         const turn = await pass;
+        expect(pool.isClosed()).toBe(true);
         if (expire && !compactionOff) {
             expectReload(turn.error);
             expect(interrupt).toHaveBeenCalledWith({ sessionID: f.session });
@@ -167,7 +169,9 @@ async function pausedContext(window: Window, expire = false, compactionOff = fal
         }
     } finally {
         barrier.release();
-        await Promise.allSettled([pass, shutdown]);
+        await pass;
+        jest.advanceTimersByTime(1000);
+        await shutdown;
         jest.useRealTimers();
         notice.mockRestore();
         interrupt.mockRestore();
@@ -219,12 +223,13 @@ test("a refused pool hold uses the same reload refusal before opening a reader",
     const f = await oc2ContextFixture(1073, { area });
     const original = V2StoreReaderPool.prototype.open;
     let pool: V2StoreReaderPool | undefined;
-    const open = spyOn(V2StoreReaderPool.prototype, "open").mockImplementation(
-        function (this: V2StoreReaderPool, path) {
-            pool = this;
-            return original.call(this, path);
-        },
-    );
+    const open = spyOn(V2StoreReaderPool.prototype, "open").mockImplementation(function (
+        this: V2StoreReaderPool,
+        path,
+    ) {
+        pool = this;
+        return original.call(this, path);
+    });
     let release: (() => void) | undefined;
     const notice = spyOn(notifications, "pushNotification");
     try {
@@ -291,13 +296,16 @@ test("compaction holds the pool while waiting for storage", async () => {
     try {
         await atGate(barrier.entered, pass);
         shutdown = f.disposeHook();
-        await atGate(drain.started.then(() => {}), shutdown);
-        expect((await drain.started).isClosed()).toBe(false);
+        const pool = await atGate(drain.started, shutdown);
+        expect(pool.isClosed()).toBe(false);
         barrier.release();
         expect(await pass).toHaveProperty("summary");
+        expect(pool.isClosed()).toBe(true);
     } finally {
         barrier.release();
-        await Promise.allSettled([pass, shutdown]);
+        await Promise.allSettled([pass]);
+        jest.advanceTimersByTime(1000);
+        await shutdown;
         jest.useRealTimers();
         drain.restore();
         storage.mockRestore();
@@ -305,36 +313,44 @@ test("compaction holds the pool while waiting for storage", async () => {
     }
 });
 
-const marker = "mc:hidden:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222";
+const marker =
+    "mc:hidden:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222";
 const hiddenPrompt = "calibrated prompt";
 const child = "ses-reload-child";
 
 async function withDisposingHiddenChild(run: (f: Oc2ContextFixture) => Promise<void>) {
     const f = await oc2ContextFixture(1076, { area });
     const apply = HiddenChildHook.prototype.apply;
-    const hook = spyOn(HiddenChildHook.prototype, "apply").mockImplementationOnce(
-        function (this: HiddenChildHook, draft) {
-            this.registerAttempt(marker, {
-                childSessionId: child,
-                identity: {
-                    parentSessionId: f.session,
-                    directory: process.env.XDG_DATA_HOME!,
-                    agent: "historian",
-                    kind: "historian",
-                    system: "system",
-                    timeoutMs: 1000,
-                },
-                request: { body: { parts: [{ type: "text", text: hiddenPrompt }] } },
-                shaped: false,
-            });
-            return apply.call(this, draft);
-        },
-    );
+    const hook = spyOn(HiddenChildHook.prototype, "apply").mockImplementationOnce(function (
+        this: HiddenChildHook,
+        draft,
+    ) {
+        this.registerAttempt(marker, {
+            childSessionId: child,
+            identity: {
+                parentSessionId: f.session,
+                directory: process.env.XDG_DATA_HOME!,
+                agent: "historian",
+                kind: "historian",
+                system: "system",
+                timeoutMs: 1000,
+            },
+            request: { body: { parts: [{ type: "text", text: hiddenPrompt }] } },
+            shaped: false,
+        });
+        return apply.call(this, draft);
+    });
     const barrier = gate();
     const original = V2StoreReaderPool.prototype.closeWhenIdle;
     const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(
         async function (this: V2StoreReaderPool, timeoutMs) {
-            await barrier.pause();
+            const release = this.hold();
+            this.close();
+            try {
+                await barrier.pause();
+            } finally {
+                release();
+            }
             return original.call(this, timeoutMs);
         },
     );
