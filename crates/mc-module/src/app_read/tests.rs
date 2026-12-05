@@ -1504,6 +1504,52 @@ fn samples_v31() {
     check_tagged_samples(&testdata, "v31", samples);
 }
 
+#[test]
+fn samples_v34() {
+    use super::fixture_tests::{Fixture, PROJECT, T};
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v33"));
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let method = "memories.page";
+    let mut answer = |params: &Value| {
+        let mut result = replica.read(method, params).unwrap();
+        result["as_of_ms"] = json!(T);
+        result
+    };
+    // Rerun the recorded search requests before carrying their bytes forward.
+    for (name, bytes) in &samples {
+        let sample: Value = serde_json::from_slice(bytes).unwrap();
+        let request = &sample["request"];
+        let params = &request["params"];
+        if request["method"] == method && params["text"].is_string() {
+            assert_eq!(answer(params), sample["response"]["result"], "{name}");
+        }
+    }
+    for (name, params, expected) in [
+        (
+            "memories-page-search-partial",
+            json!({"level":"project","owner":PROJECT,"text":"thresh execu"}),
+            6,
+        ),
+        (
+            "memories-page-search-global",
+            json!({"level":"global","text":"ISTAN work"}),
+            21,
+        ),
+    ] {
+        let result = answer(&params);
+        let rows = result["memories"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{name}");
+        assert_eq!(rows[0]["id"], expected, "{name}");
+        let sample = json!({"name":name,"request":{"method":method,"params":params},"response":{"result":result}});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        assert!(samples.insert(format!("{name}.json"), bytes).is_none());
+    }
+    check_tagged_samples(&testdata, "v34", samples);
+}
+
 fn sample_dreamer_status(replica: &mut Replica, params: &Value) -> Value {
     let mut result = replica.read("dreamer.status", params).unwrap();
     result["as_of_ms"] = json!(super::fixture_tests::T);

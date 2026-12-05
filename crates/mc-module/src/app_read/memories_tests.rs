@@ -276,7 +276,7 @@ fn cursors_belong_to_their_read_and_filters_and_limits_are_bounded() {
 }
 
 #[test]
-fn search_uses_the_index_for_projects_and_a_substring_for_the_person() {
+fn search_finds_existing_project_and_person_matches() {
     let fixture = Fixture::new();
     let mut replica = fixture.replica();
     let found = read(
@@ -316,6 +316,320 @@ fn search_uses_the_index_for_projects_and_a_substring_for_the_person() {
     // A memory of the person names the project it came from.
     assert_eq!(person["memories"][1]["source"]["project"], PROJECT);
     assert!(person["memories"][1].get("embedded").is_none());
+}
+
+const SEARCH_OWNERS: [(&str, &str); 3] = [
+    ("project", EMPTY),
+    ("workspace", "ws-search"),
+    ("global", "self"),
+];
+
+fn seed_search_rows(fixture: &Fixture, contents: &[&str]) {
+    let conn = fixture.context();
+    for (scope, (level, owner)) in SEARCH_OWNERS.into_iter().enumerate() {
+        for (i, content) in contents.iter().enumerate() {
+            super::fixture_tests::insert(
+                &conn,
+                100 + 100 * scope as i64 + i as i64,
+                level,
+                owner,
+                "NAMING",
+                content,
+                T,
+            );
+        }
+    }
+}
+
+fn search_contents(replica: &mut Replica, level: &str, owner: &str, text: &str) -> Vec<String> {
+    let result = read(
+        replica,
+        "memories.page",
+        json!({"level":level,"owner":owner,"text":text}),
+    )
+    .unwrap_or_else(|refusal| panic!("{level} {text:?}: {refusal:?}"));
+    result["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["content"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn search_matches_partial_words_ignoring_ascii_case_at_every_level() {
+    let fixture = Fixture::new();
+    seed_search_rows(
+        &fixture,
+        &["Renew the subscription.", "A separate reminder."],
+    );
+    let mut replica = fixture.replica();
+    // Test global separately from the index-backed levels: its base search
+    // already found a single partial word.
+    let results = SEARCH_OWNERS.map(|(level, owner)| {
+        ["subscri", "SUBSCRI"].map(|text| search_contents(&mut replica, level, owner, text))
+    });
+    assert_eq!(
+        results.map(|queries| queries.map(|contents| contents == ["Renew the subscription."])),
+        [[true; 2]; 3]
+    );
+}
+
+#[test]
+fn search_requires_all_words_in_any_order_at_every_level() {
+    let fixture = Fixture::new();
+    let both = "The subscription renewed. File the receipt.";
+    seed_search_rows(
+        &fixture,
+        &[both, "The subscription failed.", "Save the receipt."],
+    );
+    let mut replica = fixture.replica();
+    for (level, owner) in SEARCH_OWNERS {
+        assert_eq!(
+            search_contents(&mut replica, level, owner, "receipt\u{2003}subscription"),
+            [both],
+            "{level}"
+        );
+    }
+}
+
+#[test]
+fn search_uses_unicode_lowercase_for_partial_words_at_every_level() {
+    let fixture = Fixture::new();
+    let samples = "ÜMLAUT ÖLSORTE STRAẞEN ПРИВЕТ İSTANBUL Kısa";
+    seed_search_rows(&fixture, &[samples]);
+    let lower: String = fixture
+        .context()
+        .query_row("SELECT lower(?)", [samples], |row| row.get(0))
+        .unwrap();
+    assert_eq!(lower, "Ümlaut Ölsorte straẞen ПРИВЕТ İstanbul kısa");
+    let mut replica = fixture.replica();
+    for (level, owner) in SEARCH_OWNERS {
+        for text in ["üml", "öls", "straß", "при", "i\u{307}stan", "ısa"] {
+            assert_eq!(
+                search_contents(&mut replica, level, owner, text),
+                [samples],
+                "{level} {text:?}"
+            );
+        }
+        assert!(
+            search_contents(&mut replica, level, owner, "strass").is_empty(),
+            "{level}"
+        );
+        assert!(
+            search_contents(&mut replica, level, owner, "isa").is_empty(),
+            "{level}"
+        );
+        // The global substring rule does not remove a dot above a letter.
+        assert!(
+            !search_contents(&mut replica, level, owner, "istanb")
+                .iter()
+                .any(|text| text == samples),
+            "{level}"
+        );
+    }
+    assert_eq!(
+        search_contents(&mut replica, "global", "self", "istanbul"),
+        ["Works in Istanbul."]
+    );
+    assert_eq!(
+        search_contents(&mut replica, "global", "self", "İstanbul"),
+        [samples]
+    );
+}
+
+#[test]
+fn search_preserves_base_matches() {
+    let fixture = Fixture::new();
+    let run = "Run the check. It includes a cross-check.";
+    let runs = "The check runs daily.";
+    seed_search_rows(&fixture, &[run, runs, "A cross project check."]);
+    let mut replica = fixture.replica();
+    for (level, owner) in SEARCH_OWNERS.into_iter().take(2) {
+        for (text, expected) in [
+            ("running", &[runs, run][..]),
+            ("daily running", &[runs]),
+            ("cross-check running", &[run]),
+            ("check \"run\"", &[runs, run]),
+        ] {
+            assert_eq!(
+                search_contents(&mut replica, level, owner, text),
+                expected,
+                "{level} {text:?}"
+            );
+        }
+    }
+    for (text, expected) in [("CHECK RUNS", runs), ("cross-check", run)] {
+        assert_eq!(
+            search_contents(&mut replica, "global", "self", text),
+            [expected],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn search_combines_index_and_substring_matches_per_word() {
+    let fixture = Fixture::new();
+    let both = "Run the subscription check.";
+    seed_search_rows(&fixture, &[both, "Run the check.", "Save a subscription."]);
+    let mut replica = fixture.replica();
+    for (level, owner) in SEARCH_OWNERS.into_iter().take(2) {
+        for text in ["running subscri", "subscri running"] {
+            assert_eq!(
+                search_contents(&mut replica, level, owner, text),
+                [both],
+                "{level} {text:?}"
+            );
+        }
+    }
+    assert!(search_contents(&mut replica, "global", "self", "running subscri").is_empty());
+}
+
+#[test]
+fn search_treats_syntax_as_literal_at_every_level() {
+    let fixture = Fixture::new();
+    let literal = r#""needle" *needle* %needle% _needle_ -needle NEAR content:"#;
+    seed_search_rows(&fixture, &[literal, "xneedlex is not the literal."]);
+    let mut replica = fixture.replica();
+    for (level, owner) in SEARCH_OWNERS {
+        for text in [
+            r#""needle""#,
+            "*needle*",
+            "%needle%",
+            "_needle_",
+            "-needle",
+            "NEAR",
+            "content:",
+            "' % _ * \" NEAR",
+        ] {
+            assert_eq!(
+                search_contents(&mut replica, level, owner, text),
+                [literal],
+                "{level} {text:?}"
+            );
+        }
+        for text in ["\"", "*", "%", "_", "'", "- !"] {
+            let refusal = read(
+                &mut replica,
+                "memories.page",
+                json!({"level":level,"owner":owner,"text":text}),
+            )
+            .unwrap_err();
+            assert_eq!(refusal.code, "invalid_params", "{level} {text:?}");
+            assert_eq!(refusal.detail, Some(json!({"field":"text"})));
+        }
+    }
+}
+
+#[test]
+fn search_pages_sparse_matches_before_applying_the_limit() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    for i in 0..96 {
+        let content = if i % 17 == 4 {
+            format!("Subscription receipt {i}.")
+        } else {
+            format!("Subscription payment {i}.")
+        };
+        super::fixture_tests::insert(&conn, 1000 + i, "project", EMPTY, "NAMING", &content, T);
+    }
+    let mut replica = fixture.replica();
+    let mut params = json!({"level":"project","owner":EMPTY,"limit":2,"text":"receip subscri"});
+    for (expected, more) in [
+        (&[1089, 1072][..], true),
+        (&[1055, 1038][..], true),
+        (&[1021, 1004][..], false),
+    ] {
+        let page = read(&mut replica, "memories.page", params.clone()).unwrap();
+        assert_eq!(ids(&page, "memories"), expected);
+        assert_eq!(page.get("next").is_some(), more, "{page}");
+        if more {
+            params["cursor"] = page["next"].clone();
+        }
+    }
+    params["text"] = json!("subscri receip");
+    assert_eq!(
+        read(&mut replica, "memories.page", params)
+            .unwrap_err()
+            .code,
+        "bad_cursor"
+    );
+}
+
+#[test]
+fn search_combines_with_status_and_category() {
+    let fixture = Fixture::new();
+    seed_search_rows(
+        &fixture,
+        &[
+            "Subscription renews.",
+            "Subscription changed.",
+            "Subscription failed.",
+            "Subscription ended.",
+            "Payment failed.",
+        ],
+    );
+    fixture
+        .context()
+        .execute_batch(
+            "UPDATE memories SET status = 'archived' WHERE id IN (101, 102, 103, 104);
+         UPDATE memories SET category = 'swe:config-values' WHERE id = 102;",
+        )
+        .unwrap();
+    let mut replica = fixture.replica();
+    let result = read(
+        &mut replica,
+        "memories.page",
+        json!({"level":"project","owner":EMPTY,"status":"archived","category":"swe:naming","text":"subscri"}),
+    ).unwrap();
+    assert_eq!(ids(&result, "memories"), [103, 101]);
+}
+
+#[test]
+#[ignore = "measures the first page on an owner of 60,000 memories"]
+fn search_first_page_cost() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 60000),
+              texts(i, paragraph) AS (
+                SELECT i, CASE WHEN i % 120 = 0
+                               THEN 'A subscription receipt now expires. Verify the renewal.'
+                               ELSE 'A transaction receipt now expires. Verify the reversal.' END
+                  FROM n
+              )
+         INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+             normalized_hash, importance, seen_count, first_seen_at, created_at, updated_at,
+             last_seen_at, status, verification_status)
+         SELECT 1000 + i, 'project', ?1, 'swe:naming', 'NAMING',
+                paragraph || substr(printf('%05d ', i) || ?2, 1, 300 - length(paragraph)),
+                printf('%05d', i), 50, 1, ?3, ?3, ?3, ?3, 'active', 'unverified'
+           FROM texts",
+        params![
+            EMPTY,
+            "Review the records with accounting before filing the report. ".repeat(5),
+            T
+        ],
+    )
+    .unwrap();
+    assert_eq!(conn.query_row(
+        "SELECT count(*), avg(length(content)) FROM memories WHERE level = 'project' AND owner_id = ?",
+        [EMPTY], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+    ).unwrap(), (60_000, 300.0));
+    let mut replica = fixture.replica();
+    for text in ["subscri", "receipt expires verify subscri"] {
+        let request = json!({"level":"project","owner":EMPTY,"text":text,"limit":50});
+        let start = std::time::Instant::now();
+        let page = read(&mut replica, "memories.page", request).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(ids(&page, "memories").len(), 50);
+        assert!(page.get("next").is_some());
+        eprintln!(
+            "60,000 memories × 300 bytes, first page {text:?}: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
 }
 
 #[test]

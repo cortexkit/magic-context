@@ -193,7 +193,7 @@ impl Fixture {
     }
 }
 
-fn insert(
+pub(super) fn insert(
     conn: &Connection,
     id: i64,
     level: &str,

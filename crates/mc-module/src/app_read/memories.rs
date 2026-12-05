@@ -6,7 +6,8 @@
 //! (`idx_memories_owner_status`, the observation and backlog indexes); the
 //! reads sort only that owner's rows.
 
-use rusqlite::types::Value as Sql;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Type, Value as Sql};
 use rusqlite::OptionalExtension;
 
 use super::pages::{self, Keyset, Page};
@@ -151,17 +152,62 @@ fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Vec<Sql>)> {
     Ok((value, key))
 }
 
-/// The search over a project's or workspace's memories: each word must
-/// appear in the text, through the full-text index. Each word is quoted, so
-/// nothing the person types is read as query syntax. A word with no letter
-/// or digit holds no token the index could match, so it is left out.
-fn fts_query(text: &str) -> Option<String> {
-    let words: Vec<String> = text
-        .split_whitespace()
-        .filter(|word| word.chars().any(char::is_alphanumeric))
-        .map(|word| format!("content : \"{}\"", word.replace('"', "\"\"")))
-        .collect();
-    (!words.is_empty()).then(|| words.join(" AND "))
+// SQLite's lower() only handles ASCII. Lower each character independently so
+// a word lowers the same way on its own and inside a longer piece of text.
+fn search_lower(text: &str) -> String {
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.chars().flat_map(char::to_lowercase).collect()
+    }
+}
+
+fn register_search_lower(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "mc_memory_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |ctx| {
+            let text = ctx.get_raw(0).as_str().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+            })?;
+            Ok(search_lower(text))
+        },
+    )
+}
+
+fn search_predicate(words: &[&str], indexed: bool, sql: &mut String, binds: &mut Vec<Sql>) {
+    match words {
+        [] => (),
+        [word] => {
+            // instr has no wildcard syntax. The FTS alternative matches
+            // each quoted phrase with stemming, restricted to content.
+            sql.push_str("(instr(mc_memory_lower(m.content), ?) > 0");
+            binds.push(Sql::Text(search_lower(word)));
+            if indexed {
+                sql.push_str(
+                    " OR m.id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)",
+                );
+                binds.push(Sql::Text(format!(
+                    "content : \"{}\"",
+                    word.replace('"', "\"\"")
+                )));
+            }
+            sql.push(')');
+        }
+        _ => {
+            // Group ANDs so even a long list of short words stays below
+            // SQLite's expression-depth limit.
+            let (left, right) = words.split_at(words.len() / 2);
+            sql.push('(');
+            search_predicate(left, indexed, sql, binds);
+            sql.push_str(" AND ");
+            search_predicate(right, indexed, sql, binds);
+            sql.push(')');
+        }
+    }
 }
 
 impl Replica {
@@ -254,11 +300,14 @@ impl Replica {
         };
         let category = pages::optional(p, "category")?;
         let text = pages::optional(p, "text")?;
-        let search = match text {
-            Some(text) if level == "global" => Some(Sql::Text(text.to_owned())),
-            Some(text) => Some(Sql::Text(fts_query(text).ok_or_else(|| invalid("text"))?)),
-            None => None,
-        };
+        let words: Vec<_> = text
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .collect();
+        if text.is_some() && words.is_empty() {
+            return Err(invalid("text"));
+        }
         let limit = pages::limit(p, 200)?;
         let keyset = Keyset::new(
             "memories.page",
@@ -293,15 +342,10 @@ impl Replica {
             sql.push_str(" AND m.category = ?");
             binds.push(Sql::Text(category.into()));
         }
-        if let Some(search) = search {
-            // Global memories aren't in the full-text index, so their search
-            // is a plain substring match.
-            sql.push_str(if level == "global" {
-                " AND instr(lower(m.content), lower(?)) > 0"
-            } else {
-                " AND m.id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)"
-            });
-            binds.push(search);
+        if !words.is_empty() {
+            register_search_lower(conn).map_err(pages::store_error)?;
+            sql.push_str(" AND ");
+            search_predicate(&words, level != "global", &mut sql, &mut binds);
         }
         if let Some(after) = after {
             sql.push_str(
