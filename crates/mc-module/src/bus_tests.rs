@@ -548,6 +548,9 @@ pub(crate) struct TestBus {
     pub opened: AtomicUsize,
     /// The bucket names watches were opened on.
     pub watched: Mutex<Vec<String>>,
+    /// Completes a test's wait for the watch handshake, rather than asking the
+    /// scheduler to run the watcher often enough for a state poll to observe it.
+    watch_opened: tokio::sync::Notify,
     watch_failures: Mutex<BTreeMap<String, RegisterFailure>>,
     /// Signalled to end every watch open now.
     cut: tokio::sync::watch::Sender<WatchEnd>,
@@ -573,6 +576,7 @@ impl TestBus {
             down: AtomicBool::new(false),
             opened: AtomicUsize::new(0),
             watched: Mutex::new(Vec::new()),
+            watch_opened: tokio::sync::Notify::new(),
             watch_failures: Mutex::default(),
             cut: tokio::sync::watch::channel(WatchEnd::Cut).0,
         })
@@ -691,6 +695,7 @@ impl Registers for TestRegisters {
         let watch = Register::watch(&self.0.kv, key)
             .await
             .map_err(|error| error.to_string())?;
+        self.0.watch_opened.notify_one();
         Ok(Box::new(TestWatch {
             watch,
             cut: self.0.cut.subscribe(),
@@ -769,15 +774,14 @@ async fn every_user_of_the_bus_shares_one_session() {
     assert_eq!(publisher.round(&db, wakes.take()).await.len(), 1);
     // The watch on Entorhinal's changes opens its watch on it.
     let state = Arc::new(crate::entorhinal_changes::WatchState::default());
+    let watch_opened = test_bus.watch_opened.notified();
     let follow = crate::entorhinal_changes::spawn_marker(
         bus.clone(),
         state,
         crate::entorhinal_changes::KEY,
         || {},
     );
-    while test_bus.watched.lock().unwrap().is_empty() {
-        tokio::task::yield_now().await;
-    }
+    watch_opened.await;
     drop(follow);
     // The docs notices publish on it.
     let (fixture, id) = proposed();
