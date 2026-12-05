@@ -310,8 +310,9 @@ describe("request check: after reasoning clearing the stored item loses the clea
 	});
 
 	test("a lifted block edited rather than emptied is left alone, counted, and its request refused", () => {
-		// No lane edits a thinking text partly; if one did, the pairing must
-		// not read the block as kept or emptied.
+		// Nothing in Magic Context shortens a thinking text (clearing empties it,
+		// the strips remove it); if something did, the pairing must not read the
+		// block as kept or emptied.
 		const row = LIFTED_ROWS[1];
 		const original = hostAssistant(row);
 		const snapshot = snapshotLiftedNativeItems([original]);
@@ -423,9 +424,10 @@ describe("request check: a span whose text no block holds exactly is refused", (
 });
 
 describe("request check: the lifted reading is Oh My Pi only", () => {
-	// Plain Pi has no healer and never replays a stored item, so the two new
-	// acceptances that need no lifted block must not reach it: the deleted
-	// stray </think>, and one stored item standing for several text blocks.
+	// Plain Pi never moves inline reasoning out of the reply and never replays
+	// a stored item, so the two new acceptances that need no lifted block must
+	// not reach it: the deleted stray </think>, and one stored item standing
+	// for several text blocks.
 	const shapes: [string, unknown[], string][] = [
 		[
 			"a </think> the host deleted from the visible text",
@@ -448,7 +450,8 @@ describe("request check: the lifted reading is Oh My Pi only", () => {
 				.filter((block) => block.type === "text")
 				.map((block) => JSON.stringify([block.text, null]));
 			const pi: PiResponsesTextAlternatives = {};
-			// Plain Pi keeps base's answer: the prepared texts, no other forms.
+			// Plain Pi returns what it returned before this change: only the
+			// prepared texts, with no other forms recorded.
 			expect(piResponsesAssistantTexts(message, modelA, "pi", pi)).toEqual(
 				prepared,
 			);

@@ -23,8 +23,9 @@ import { createFakePi, createTestDb, fakeContext } from "./test-utils.test";
 // every pass replays the clear (replayClearedReasoningPi). The pass returns
 // the stored item without the cleared span, the dispatch check built from that
 // output accepts the warm request, and a later pass that gets a fresh copy
-// from the host returns the same bytes. The clear on a busting pass
-// (clearOldReasoningPi) is exercised on real hosts, not here.
+// from the host returns the same bytes. The first clear, on a pass allowed
+// to rewrite the cached prompt (clearOldReasoningPi), is exercised on real
+// hosts, not here.
 const { dir: root, cleanup } = createTestTempDir("mc-lifted-handler-");
 const environment = {
 	HOME: join(root, "home"),
