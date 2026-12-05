@@ -10,6 +10,7 @@ import {
 } from "./__tests__/omp-log-files";
 import { matchLiftedMessage } from "./lifted-reasoning-pi";
 import {
+	piNativeDropWireMismatch,
 	rewriteNativeAssistantTexts,
 	snapshotLiftedNativeItems,
 	stripEmptiedLiftedSpans,
@@ -576,6 +577,43 @@ describe("still refused", () => {
 			matchLiftedMessage(content, [{ ...item, role: "user" }], PROVIDER),
 		).toBeUndefined();
 	});
+
+	test("stored text left over after the last block", () => {
+		// The last block kept its signature, so it consumes exactly its own
+		// text: whatever follows it in the stored item belongs to no block.
+		const segments: Segment[] = [
+			{ thinking: "R1" },
+			{ piece: "§1§ Unsigned" },
+			{ thinking: "R2" },
+			{ piece: "Signed" },
+		];
+		const blocks = hostBlocks(segments);
+		expect("textSignature" in (blocks[3] as object)).toBe(true);
+		const stored = storedText(segments);
+		expect(
+			matchLiftedMessage(blocks, storedItems(stored), PROVIDER),
+		).toHaveLength(1);
+		expect(
+			matchLiftedMessage(blocks, storedItems(`${stored}TRAILING`), PROVIDER),
+		).toBeUndefined();
+	});
+
+	test("a block that only starts with a drop placeholder is not one", () => {
+		// Only the exact `[dropped §N§]` text is Magic Context's own and
+		// compared as written; anything around it makes it model text, which
+		// the hook would have cleaned.
+		const segments: Segment[] = [
+			{ thinking: "R" },
+			{ piece: "[dropped §1§]SUFFIX" },
+		];
+		const blocks = hostBlocks(segments);
+		expect((blocks[1] as { text: string }).text).toBe("[dropped ]SUFFIX");
+		const changed = blocks.slice();
+		changed[1] = { type: "text", text: "[dropped §1§]SUFFIX" };
+		expect(
+			matchLiftedMessage(changed, storedItems(storedText(segments)), PROVIDER),
+		).toBeUndefined();
+	});
 });
 
 /** The assistant turn as the host hands it to the context event. */
@@ -630,6 +668,9 @@ function check(messages: unknown[], model: typeof modelA, replay: boolean) {
 	});
 	return {
 		mismatch: piPreparedStructureMismatch({ input }, prepared.structure),
+		// The request check's separate guard for dropped blocks: the request
+		// must carry each dropped block's placeholder as a part of its own.
+		nativeDrop: piNativeDropWireMismatch({ input }, prepared.nativeDrops),
 		wire: input
 			.filter(
 				(item: any) => item.type === "message" && item.role === "assistant",
@@ -643,9 +684,15 @@ function check(messages: unknown[], model: typeof modelA, replay: boolean) {
 function expectSent(messages: unknown[], warmWire: string[]) {
 	const warm = check(messages, modelA, true);
 	expect(warm.mismatch).toBeUndefined();
+	expect(warm.nativeDrop).toBeUndefined();
 	expect(warm.wire).toEqual(warmWire);
-	expect(check(messages, modelA, false).mismatch).toBeUndefined();
-	expect(check(messages, modelB, true).mismatch).toBeUndefined();
+	for (const other of [
+		check(messages, modelA, false),
+		check(messages, modelB, true),
+	]) {
+		expect(other.mismatch).toBeUndefined();
+		expect(other.nativeDrop).toBeUndefined();
+	}
 }
 
 const MIXED: Segment[] = [
@@ -715,17 +762,30 @@ describe("request check", () => {
 					index === 0 ? "[dropped §1201§]" : undefined,
 			],
 			[
+				// In the mixed reply this is the block that kept its signature.
+				"second visible block dropped",
+				(_text: string, index: number) =>
+					index === 1 ? "[dropped §1202§]" : undefined,
+			],
+			[
 				"old text compressed",
 				(value: string) => `${value.slice(0, 12)} (short)`,
 			],
 		] as const)
-			for (const cleared of [false, true])
-				test(`${name}: ${edit}${cleared ? " and reasoning cleared" : ""}, the stored copy becomes the visible blocks`, () => {
+			for (const cleared of ["no", "before", "in place"] as const)
+				test(`${name}: ${edit}${cleared === "no" ? "" : cleared === "before" ? " and reasoning cleared" : " and reasoning cleared in place, as the host's pass clears it"}, the stored copy becomes the visible blocks`, () => {
 					const original = hostAssistant(content, text);
 					const snapshot = snapshotLiftedNativeItems([original]);
 					const source = structuredClone(original);
-					const prepared = structuredClone(original);
-					if (cleared) clear(prepared);
+					// In a real pass the prepared message is a copy of the message
+					// whose thinking blocks are the same objects, and reasoning
+					// clearing empties them in place: the message from before the
+					// pass's text edits shows the clearing too.
+					const prepared =
+						cleared === "in place"
+							? { ...source, content: [...source.content] }
+							: structuredClone(original);
+					if (cleared !== "no") clear(prepared);
 					prepared.content = label(prepared.content);
 					let index = 0;
 					const expected: string[] = [];
@@ -741,11 +801,48 @@ describe("request check", () => {
 						unsignedEdits: true,
 						rewritten,
 					});
-					expect(rewritten.size).toBe(1);
-					stripEmptiedLiftedSpans([prepared], snapshot, rewritten);
+					// With the thinking emptied in place the message no longer reads
+					// at commit time; the end of the pass writes the item instead.
+					expect(rewritten.size).toBe(cleared === "in place" ? 0 : 1);
+					const stripped = stripEmptiedLiftedSpans(
+						[prepared],
+						snapshot,
+						rewritten,
+					);
+					expect(stripped.items).toBe(cleared === "in place" ? 1 : 0);
+					// One output_text part per text block, so a drop placeholder is a
+					// part of its own.
+					expect(
+						prepared.providerPayload.items[0].content.map(
+							(part: any) => part.text,
+						),
+					).toEqual(expected);
 					expectSent(history(prepared), [expected.join("")]);
 				});
 	}
+
+	test("a text block missing from the prepared reply: the stored copy is left for the check to refuse", () => {
+		// The recorded blocks and the prepared ones can no longer be paired
+		// one by one, so the end of the pass does not guess which text the item
+		// should now hold.
+		const text = storedText(REPORTED);
+		const original = hostAssistant(hostBlocks(REPORTED), text);
+		const snapshot = snapshotLiftedNativeItems([original]);
+		const source = structuredClone(original);
+		const prepared = { ...source, content: [...source.content] };
+		clear(prepared);
+		const first = prepared.content.findIndex(
+			(block: any) => block.type === "text",
+		);
+		prepared.content.splice(first, 1);
+		prepared.content = label(prepared.content);
+		rewriteNativeAssistantTexts(prepared, source, undefined, {
+			unsignedEdits: true,
+		});
+		expect(stripEmptiedLiftedSpans([prepared], snapshot).skipped).toBe(1);
+		expect(prepared.providerPayload.items[0].content[0].text).toBe(text);
+		expect(check(history(prepared), modelA, true).mismatch).toBeDefined();
+	});
 });
 
 describe("request check: the same reply ending in a tool call", () => {

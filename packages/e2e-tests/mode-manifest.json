@@ -142,7 +142,7 @@
             "path": "tests/omp-lifted-unsigned-text.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
-            "rationale": "Real OMP lifts inline reasoning from a reply whose visible pieces echo tag notation; after Magic Context's assistant_message hook removes it and OMP drops the text signatures, the same-model requests that replay the stored item are sent, with and without a tool call and after a restart. PID lsof verifies throwaway-store containment.",
+            "rationale": "Real OMP lifts inline reasoning from a reply whose visible pieces echo tag notation; after Magic Context's assistant_message hook removes it and OMP drops the text signatures, the same-model requests that replay the stored item are sent, with and without a tool call and after a restart. Later reasoning clearing, a drop of a visible block, old-text compression, and a drop and a clear in either order each reach the replayed copy: every later request is sent without the removed text, reasoning or copied notation, also after a restart. PID lsof verifies throwaway-store containment.",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["omp"]
         },

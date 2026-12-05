@@ -404,14 +404,20 @@ export function piNativeDropExpectations(
 		const items = replayableNativeItems(message, model);
 		if (!items) continue;
 		const slots = nativeTextSlots(message.content, items);
+		// An item that stands for several text blocks has no one block's stale
+		// text; the placeholder must still stand in it as a part of its own.
+		const shared = itemSharedByTextBlocks(message.content, items);
 		let ordinal = 0;
 		for (const block of message.content) {
 			if (!isRecord(block) || block.type !== "text") continue;
 			const slot = slots?.[ordinal++];
 			if (typeof block.text !== "string" || !isPiDropPlaceholder(block.text))
 				continue;
-			const native =
-				"textSignature" in block ? signedItemText(block, items) : slot?.text;
+			const native = shared
+				? undefined
+				: "textSignature" in block
+					? signedItemText(block, items)
+					: slot?.text;
 			expectations.push({
 				message: index,
 				placeholder: block.text,
@@ -515,8 +521,14 @@ function hookProvider(message: Record<string, unknown>): string {
  * per-block mirroring below cannot write it. When any of its text blocks
  * changed in this pass (a drop placeholder, compressed text), the item's text
  * becomes the blocks' current texts in order, without the label tagging puts
- * in front. The inline reasoning spans leave with the old text, as they do
- * when the edit of a single text block replaces its item's whole text.
+ * in front (`writeBlockTextsIntoItem`). The inline reasoning spans leave with
+ * the old text, as they do when the edit of a single text block replaces its
+ * item's whole text.
+ *
+ * This reads the message as it was before the pass's text edits. When
+ * reasoning clearing already emptied its thinking blocks (it empties them in
+ * place, so the earlier copy shows it too), the message no longer reads and
+ * `stripEmptiedLiftedSpans` makes the same write at the end of the pass.
  *
  * Returns the content indices of the item's text blocks, which the caller
  * then leaves alone, or undefined when the message is not read this way.
@@ -560,15 +572,71 @@ function rebuildHookRewrittenItem(
 	const handled = new Set(read.textBlocks);
 	if (!changed) return handled;
 	const item = envelope.items[read.itemIndex] as Record<string, unknown>;
-	const first = (item.content as unknown[])[0];
-	if (!isRecord(first)) return undefined;
+	if (!isRecord((item.content as unknown[])[0])) return undefined;
 	const replacedKey = storedItemKey(item);
 	if (replacedKey !== undefined) rewritten?.add(replacedKey);
-	replaceNativeItem(envelope, read.itemIndex, {
-		...item,
-		content: [{ ...first, text: texts.join("") }],
-	});
+	writeBlockTextsIntoItem(envelope, read.itemIndex, texts);
 	return handled;
+}
+
+/**
+ * Write the current texts of the text blocks a stored item stands for into
+ * that item, one output_text part per block in block order, each part a copy
+ * of the item's first part with its text replaced. This is the form Oh My Pi
+ * itself stores for a reply whose text blocks it can pair with output_text
+ * parts, and it keeps a drop placeholder a part of its own: the request check
+ * finds a dropped block by its exact `[dropped §N§]` part
+ * (`piNativeDropWireMismatch`), and the host joins the parts without
+ * separators, so the text the model sees is the blocks' texts in order.
+ */
+function writeBlockTextsIntoItem(
+	envelope: NativeEnvelope,
+	itemIndex: number,
+	texts: readonly string[],
+): void {
+	const item = envelope.items[itemIndex] as Record<string, unknown>;
+	const first = (item.content as Record<string, unknown>[])[0];
+	replaceNativeItem(envelope, itemIndex, {
+		...item,
+		content: texts.map((text) => ({ ...first, text })),
+	});
+}
+
+/**
+ * Whether the one stored message item of a reply stands for several of its
+ * text blocks, at least one of which Oh My Pi's assistant-message hook
+ * rewrote: the shape `matchLiftedMessage` reads with `pieces`. No text block
+ * owns such an item, so one block's edit cannot be written over it and its
+ * text is not one block's own native text.
+ */
+function itemSharedByTextBlocks(
+	content: readonly unknown[],
+	items: readonly unknown[],
+): boolean {
+	const texts = content.filter(
+		(block): block is Record<string, unknown> =>
+			isRecord(block) && block.type === "text",
+	);
+	return (
+		texts.length > 1 &&
+		texts.some((block) => !("textSignature" in block)) &&
+		items.filter((item) => isRecord(item) && item.type === "message").length ===
+			1
+	);
+}
+
+/**
+ * The text of every text block of a message in order, without the label
+ * tagging puts in front, or undefined when a text block holds no string.
+ */
+function textBlockTexts(content: readonly unknown[]): string[] | undefined {
+	const texts: string[] = [];
+	for (const block of content) {
+		if (!isRecord(block) || block.type !== "text") continue;
+		if (typeof block.text !== "string") return undefined;
+		texts.push(block.text.replace(TAG_LABEL, ""));
+	}
+	return texts;
 }
 
 /**
@@ -618,6 +686,16 @@ export function rewriteNativeAssistantTexts(
 	const rebuilt = unsignedEdits
 		? rebuildHookRewrittenItem(envelope, previous.content, options.rewritten)
 		: undefined;
+	// The rebuild could not read a message whose one stored message item
+	// stands for several text blocks (reasoning clearing emptied its thinking
+	// in place). Writing a signed block's new text over that whole item would
+	// take the other blocks' text out of it, so the item is left to the end of
+	// the pass, which reads it from the snapshot taken before any edit
+	// (`stripEmptiedLiftedSpans`).
+	const sharedUnread =
+		unsignedEdits &&
+		rebuilt === undefined &&
+		itemSharedByTextBlocks(previous.content, arrivedItems);
 	for (let index = 0; index < content.length; index++) {
 		if (rebuilt?.has(index)) continue;
 		const part = content[index];
@@ -658,6 +736,7 @@ export function rewriteNativeAssistantTexts(
 				continue;
 			}
 		}
+		if (sharedUnread && identity !== undefined) continue;
 		const sameIdentity = (value: unknown) => {
 			const other = textIdentity(value);
 			return (
@@ -755,6 +834,13 @@ interface LiftedItemRecord {
 	 * (`LiftedItemMatch.pieces`), each with the text its block held.
 	 */
 	readonly pieces?: LiftedItemMatch["pieces"];
+	/**
+	 * Set with `pieces`: the text of every text block of the message, all of
+	 * which that reading binds to this item, without the label tagging puts in
+	 * front. The end of the pass compares them with the blocks as they are
+	 * then to find a visible edit the item has not taken yet.
+	 */
+	readonly texts?: readonly string[];
 }
 
 /**
@@ -842,6 +928,9 @@ export function snapshotLiftedNativeItems(
 				: matchLiftedSpanAcrossItems(message.content, storedItems);
 		if (!matches && !reply && !across) continue;
 		let thinking: string[] | undefined;
+		const texts = matches?.some((match) => match.pieces)
+			? textBlockTexts(message.content)
+			: undefined;
 		for (const match of across?.matches ??
 			matches ?? [reply as LiftedItemMatch]) {
 			// An item with no span equals its text blocks: nothing to take out.
@@ -879,7 +968,9 @@ export function snapshotLiftedNativeItems(
 							thinking,
 							spans: match.spans,
 							withoutText: !matches && !across,
-							...(match.pieces ? { pieces: match.pieces } : {}),
+							...(match.pieces
+								? { pieces: match.pieces, ...(texts ? { texts } : {}) }
+								: {}),
 							...(across
 								? {
 										acrossItems: true as const,
@@ -917,8 +1008,8 @@ export interface PiLiftedStripOutcome {
  * recorded ones by position: with the same count each one must still hold its
  * original text or be empty, and with none left all were removed. Any other
  * shape is left untouched and counted in `skipped`. A pass that empties
- * nothing leaves every item byte for byte as it is, and replaying the same
- * decisions on a later pass gives the same bytes.
+ * nothing and edits no visible text leaves every item byte for byte as it is,
+ * and replaying the same decisions on a later pass gives the same bytes.
  *
  * `rewrittenItems` holds the keys (as the snapshot keys an item) of the
  * stored items `rewriteNativeAssistantTexts` replaced on this pass, as they
@@ -1000,6 +1091,32 @@ export function stripEmptiedLiftedSpans(
 					crossing.others.some(wasRewritten)
 				)
 					emptied.push(crossing.ordinal);
+			// An item read through the hook's cleanup whose visible text changed
+			// in this pass (a drop placeholder, compressed text) and that the
+			// commit-time rebuild (`rebuildHookRewrittenItem`) left alone: it reads
+			// the message as it stood before the pass's text edits, and when
+			// reasoning clearing already emptied the thinking blocks there (it
+			// empties them in place) the message no longer reads. The recorded
+			// pieces would put the old visible text back, so the item becomes the
+			// blocks' current texts instead, as the rebuild would have written it,
+			// and every span leaves with the old text. With a text block added or
+			// lost the blocks cannot be paired, and the item is left as it is for
+			// the request check to refuse.
+			if (record.texts) {
+				const recorded = record.texts;
+				const now = textBlockTexts(content);
+				if (!now || now.length !== recorded.length) {
+					outcome.skipped++;
+					continue;
+				}
+				if (now.some((value, index) => value !== recorded[index])) {
+					writeBlockTextsIntoItem(envelope, itemIndex, now);
+					outcome.items++;
+					for (const taken of record.spans.values())
+						outcome.spans += taken.length;
+					continue;
+				}
+			}
 			if (emptied.length === 0) continue;
 			// What leaves the text: the emptied spans, and for text blocks the
 			// host's hook rewrote, the tag notation and white space the hook took
