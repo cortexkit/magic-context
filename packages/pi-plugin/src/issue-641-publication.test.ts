@@ -93,7 +93,7 @@ test("expired deferred publication cannot flush LKG, served capture or a transfo
 		now = 32000;
 		callbacks[0]();
 		flushPiServedArrayLedger();
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await decisions.waitForWrites(sessionId);
 		expect(getSlot(sessionId)).toBeUndefined();
 		expect(existsSync(getPiServedArrayLedgerPath(sessionId, root))).toBe(false);
 		expect(written).toBe(0);

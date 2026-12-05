@@ -1,0 +1,11 @@
+{
+  "method": "session.discard",
+  "params": {
+    "sessionRef": "02020202020202020202020202020202"
+  },
+  "reply": {
+    "result": {
+      "floor": 0
+    }
+  }
+}

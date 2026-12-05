@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the CI watchdog with local stub commands."""
 
-import importlib.util
 import os
 from pathlib import Path
 from queue import Queue
@@ -10,17 +9,48 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from subprocess_test_support import helper_args, load_helper, start_ready_child
+
 
 HELPER = Path(__file__).with_name("run-unit-shard.py").resolve()
-SPEC = importlib.util.spec_from_file_location("run_unit_shard", HELPER)
-assert SPEC is not None and SPEC.loader is not None
-WATCHDOG = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(WATCHDOG)
+WATCHDOG = load_helper(HELPER)
 OUTER_LIMIT = 60
 FILES = ["./src/alpha.test.ts", "./src/beta.test.ts", "./src/missing.test.ts"]
+ANNOUNCE_AND_BLOCK = """
+from threading import Event
+pending = Path('child-ready.next')
+pending.touch()
+pending.replace('child-ready')
+Event().wait()
+"""
+
+
+def run_ready_helper():
+    helper_args(HELPER)
+    launch = subprocess.Popen
+    ready_at = None
+
+    def clock():
+        # The watchdog still expires in real time, but the test stub's startup
+        # does not spend the budget intended for its deliberately hung phase.
+        return 0 if ready_at is None else time.monotonic() - ready_at
+
+    def popen(command, *args, **kwargs):
+        nonlocal ready_at
+        if command[0] != sys.executable:  # Process table probes are not stubs.
+            return launch(command, *args, **kwargs)
+        child, _ = start_ready_child(command, *args, popen=launch, **kwargs)
+        ready_at = time.monotonic()
+        return child
+
+    with mock.patch.object(subprocess, "Popen", side_effect=popen):
+        with mock.patch.object(WATCHDOG, "time", SimpleNamespace(monotonic=clock)):
+            return WATCHDOG.main()
 
 
 class ChildIdentityTests(unittest.TestCase):
@@ -56,17 +86,20 @@ class UnitShardTests(unittest.TestCase):
         self.env = {**os.environ, "GITHUB_WORKSPACE": str(self.root)}
         self.env.pop("UNIT_HANG_REPORT_FILE", None)
 
-    def launch(self, source, seconds):
+    def launch(self, source, seconds, ready=False):
+        entry = [str(Path(__file__).resolve()), "--run-ready-helper"] if ready else [str(HELPER)]
         return subprocess.Popen(
-            [sys.executable, str(HELPER), "--files", str(self.files), "--", sys.executable, "-u", "-c", source],
+            [sys.executable, "-B", *entry, "--files", str(self.files), "--", sys.executable, "-u", "-c", source],
             cwd=self.root, env={**self.env, "UNIT_SHARD_TIMEOUT_SECONDS": str(seconds)},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 
-    def run_stub(self, source, seconds=30):
-        with self.launch(source, seconds) as process:
+    def run_stub(self, source, seconds=30, ready=False):
+        with self.launch(source, seconds, ready) as process:
             try:
                 stdout, stderr = process.communicate(timeout=OUTER_LIMIT)
+            except subprocess.TimeoutExpired as error:
+                self.fail(f"watchdog waiting for unit shard helper {process.pid} to return: {error}")
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -79,14 +112,13 @@ class UnitShardTests(unittest.TestCase):
 
     def test_hang_reports_partial_progress_and_reaps_child(self):
         result = self.run_stub("""
-import os, sys, time
+import os, sys
 from pathlib import Path
 Path('child-pid').write_text(str(os.getpid()))
 print('src/alpha.test.ts:', file=sys.stderr)
 print('\\x1b[1msrc/beta.test.ts:\\x1b[0m', file=sys.stderr)
 print('./src/missing.test.ts')
-time.sleep(60)
-""", seconds=2)
+""" + ANNOUNCE_AND_BLOCK, seconds=0.1, ready=True)
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertEqual(result.stdout, b"./src/missing.test.ts\n")
         report = self.default_report.read_text()
@@ -103,13 +135,12 @@ time.sleep(60)
         self.env["UNIT_HANG_REPORT_FILE"] = str(report_path)
         pid_file = self.root / "grandchild-pid"
         result = self.run_stub("""
-import os, subprocess, sys, time
+import os, subprocess, sys
 from pathlib import Path
-grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', 'grandchild-marker'])
+grandchild = subprocess.Popen([sys.executable, '-c', 'from threading import Event; Event().wait()', 'grandchild-marker'])
 Path('grandchild-pid').write_text(str(grandchild.pid))
 Path('child-pid').write_text(str(os.getpid()))
-time.sleep(60)
-""", seconds=2)
+""" + ANNOUNCE_AND_BLOCK, seconds=0.1, ready=True)
         grandchild = int(pid_file.read_text())
         self.addCleanup(os.kill, grandchild, signal.SIGTERM)
         child = int((self.root / "child-pid").read_text())
@@ -163,4 +194,6 @@ sys.stderr.buffer.write(b'last stderr line\\n')
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--run-ready-helper"]:
+        sys.exit(run_ready_helper())
     unittest.main()

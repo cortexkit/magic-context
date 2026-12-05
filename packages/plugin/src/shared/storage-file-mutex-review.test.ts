@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,6 +10,14 @@ import { listOpenFiles } from "./test-open-files";
 import { createTestTempDir } from "./test-temp-dir";
 
 const mutex = join(import.meta.dir, "storage-file-mutex.ts");
+let now = 0;
+let restoreClock: () => void;
+beforeEach(() => {
+    now = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    restoreClock = () => clock.mockRestore();
+});
+afterEach(() => restoreClock());
 
 test("mutex removes its empty directory after sequential operations and thrown work", () => {
     const { dir: root, cleanup } = createTestTempDir("mc-mutex-sequence-");
@@ -154,12 +162,11 @@ test("mutex retries when retirement removes the lock directory before validation
 
 async function holder(root: string) {
     const script = `
-import { existsSync } from 'node:fs';
+ import { readSync } from 'node:fs';
 import { withStorageFileMutex } from ${JSON.stringify(mutex)};
 withStorageFileMutex(${JSON.stringify(join(root, "locks"))}, () => {
  console.log('HELD');
- const pause = new Int32Array(new SharedArrayBuffer(4));
- while (!existsSync(${JSON.stringify(join(root, "release"))})) Atomics.wait(pause, 0, 0, 10);
+  readSync(0, Buffer.alloc(1), 0, 1, null);
 });`;
     const child = Bun.spawn([process.execPath, "--eval", script], {
         env: {
@@ -171,12 +178,21 @@ withStorageFileMutex(${JSON.stringify(join(root, "locks"))}, () => {
         },
         stdout: "pipe",
         stderr: "pipe",
+        stdin: "pipe",
         windowsHide: true,
     });
     const reader = child.stdout.getReader();
-    const first = await reader.read();
-    expect(new TextDecoder().decode(first.value)).toContain("HELD");
-    reader.releaseLock();
+    try {
+        const decoder = new TextDecoder();
+        let ready = "";
+        while (!ready.includes("HELD\n")) {
+            const chunk = await reader.read();
+            if (chunk.done) throw new Error("mutex holder exited before acquiring its ticket");
+            ready += decoder.decode(chunk.value, { stream: true });
+        }
+    } finally {
+        reader.releaseLock();
+    }
     if (process.platform === "darwin") {
         const files = listOpenFiles(child.pid);
         // A paused child's isolation cannot be established from a missing inventory.
@@ -194,6 +210,35 @@ withStorageFileMutex(${JSON.stringify(join(root, "locks"))}, () => {
     return child;
 }
 
+function expectMutexRefusalAtDeadline(directory: string, budgetMs = 200) {
+    const deadline = now + budgetMs;
+    const waitedAt: number[] = [];
+    const wait = spyOn(Atomics, "wait").mockImplementation(() => {
+        waitedAt.push(now);
+        // The native retry sleep is synchronous. Move to one tick before
+        // expiry on the first suspension and to expiry on the second.
+        now = waitedAt.length === 1 ? deadline - 1 : now + 1;
+        return "timed-out";
+    });
+    let entered = false;
+    try {
+        expect(() =>
+            withStorageFileMutex(
+                directory,
+                () => {
+                    entered = true;
+                },
+                budgetMs,
+            ),
+        ).toThrow("Storage safety publication lock is unavailable");
+        expect(entered).toBe(false);
+        expect(waitedAt).toEqual([deadline - budgetMs, deadline - 1]);
+        expect(readdirSync(directory)).toHaveLength(1);
+    } finally {
+        wait.mockRestore();
+    }
+}
+
 test.skipIf(process.platform === "win32")(
     "independent mutex: paused live holder is not taken over, dead holder is reclaimed",
     async () => {
@@ -201,17 +246,7 @@ test.skipIf(process.platform === "win32")(
         const child = await holder(root);
         try {
             process.kill(child.pid, "SIGSTOP");
-            const start = performance.now();
-            expect(() =>
-                withStorageFileMutex(
-                    join(root, "locks"),
-                    () => {
-                        throw new Error("LIVE HOLDER WAS TAKEN OVER");
-                    },
-                    200,
-                ),
-            ).toThrow("Storage safety publication lock is unavailable");
-            expect(performance.now() - start).toBeLessThan(2500);
+            expectMutexRefusalAtDeadline(join(root, "locks"));
             process.kill(child.pid, "SIGKILL");
             await child.exited;
             let reached = false;
@@ -245,22 +280,12 @@ test.skipIf(process.platform === "win32")(
             const ticket = join(locks, readdirSync(locks)[0]!);
             expect(JSON.parse(readFileSync(ticket, "utf8")).birth).toBeString();
             writeFileSync(ticket, "inconclusive owner identity", { mode: 0o600 });
-            const start = performance.now();
-            let entered = false;
-            expect(() =>
-                withStorageFileMutex(
-                    locks,
-                    () => {
-                        entered = true;
-                    },
-                    200,
-                ),
-            ).toThrow("Storage safety publication lock is unavailable");
-            expect(entered).toBe(false);
-            expect(performance.now() - start).toBeLessThan(2500);
-            expect(readdirSync(locks)).toHaveLength(1);
+            expectMutexRefusalAtDeadline(locks);
+            child.stdin.end();
+            expect(await child.exited).toBe(0);
+            expect(withStorageFileMutex(locks, () => "acquired")).toBe("acquired");
         } finally {
-            child.kill("SIGKILL");
+            if (child.exitCode === null) child.kill("SIGKILL");
             await child.exited;
             cleanup();
         }
@@ -279,23 +304,14 @@ test.skipIf(process.platform === "win32")(
                     throw Object.assign(new Error("Denied PID probe"), { code: "EPERM" });
                 },
             });
-            const start = performance.now();
-            let entered = false;
-            expect(() =>
-                withStorageFileMutex(
-                    join(root, "locks"),
-                    () => {
-                        entered = true;
-                    },
-                    200,
-                ),
-            ).toThrow("Storage safety publication lock is unavailable");
-            expect(entered).toBe(false);
-            expect(performance.now() - start).toBeLessThan(2500);
-            expect(readdirSync(join(root, "locks"))).toHaveLength(1);
+            const locks = join(root, "locks");
+            expectMutexRefusalAtDeadline(locks);
+            child.stdin.end();
+            expect(await child.exited).toBe(0);
+            expect(withStorageFileMutex(locks, () => "acquired")).toBe("acquired");
         } finally {
             __resetRpcIdentityTestHooks();
-            child.kill("SIGKILL");
+            if (child.exitCode === null) child.kill("SIGKILL");
             await child.exited;
             cleanup();
         }
@@ -401,9 +417,7 @@ test("when the unwritten ticket cannot be removed, the write error wins and the 
         remover.mockRestore();
         // The empty ticket still has a live owner, so a later acquisition waits for
         // it and refuses within its budget.
-        expect(() => withStorageFileMutex(directory, () => "blocked", 100)).toThrow(
-            "Storage safety publication lock is unavailable",
-        );
+        expectMutexRefusalAtDeadline(directory, 100);
     } finally {
         logged.mockRestore();
         remover.mockRestore();

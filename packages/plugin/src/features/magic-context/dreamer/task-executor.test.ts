@@ -417,11 +417,8 @@ describe("createDreamTaskExecutor — curate", () => {
                 session_id TEXT NOT NULL REFERENCES session(id)
             );
         `);
-        let resolveWriter: (() => void) | undefined;
-        const writerSettled = new Promise<void>((resolve) => {
-            resolveWriter = resolve;
-        });
-        let writerError: unknown;
+        const releaseWriter = Promise.withResolvers<void>();
+        let writerSettled: Promise<unknown> | undefined;
         const deleted: string[] = [];
         const archived: unknown[] = [];
         const logSpy = spyOn(logger, "log").mockImplementation(() => {});
@@ -439,17 +436,11 @@ describe("createDreamTaskExecutor — curate", () => {
                     return { data: { id: "delayed-child" } };
                 }),
                 prompt: mock(async () => {
-                    setTimeout(() => {
-                        try {
-                            opencodeDb
-                                .prepare("INSERT INTO part (id, session_id) VALUES (?, ?)")
-                                .run("final-part", "delayed-child");
-                        } catch (error) {
-                            writerError = error;
-                        } finally {
-                            resolveWriter?.();
-                        }
-                    }, 200);
+                    writerSettled = releaseWriter.promise.then(() =>
+                        opencodeDb
+                            .prepare("INSERT INTO part (id, session_id) VALUES (?, ?)")
+                            .run("final-part", "delayed-child"),
+                    );
                     throw new Error("prompt timed out after 1200000ms");
                 }),
                 abort: mock(async () => ({})),
@@ -482,10 +473,11 @@ describe("createDreamTaskExecutor — curate", () => {
                     leaseKey: leaseKeyFor("curate", project),
                 },
             );
-            await writerSettled;
-
             expect(result).toMatchObject({ status: "failed" });
-            expect(writerError).toBeUndefined();
+            // The pending prompt operation can still write after the executor has finished cleaning up.
+            expect(writerSettled).toBeDefined();
+            releaseWriter.resolve();
+            await writerSettled;
             expect(
                 opencodeDb.prepare("SELECT id FROM part WHERE id = ?").get("final-part"),
             ).toEqual({ id: "final-part" });
@@ -516,6 +508,8 @@ describe("createDreamTaskExecutor — curate", () => {
             expect(swept).toBe(1);
             expect(deleted).toEqual(["delayed-child"]);
         } finally {
+            releaseWriter.resolve();
+            await writerSettled?.catch(() => {});
             closeQuietly(opencodeDb);
         }
     });
@@ -1889,16 +1883,14 @@ describe("createDreamTaskExecutor — parent session resolution", () => {
             });
         }
 
-        // Delay session.list so the resolution await spans both concurrent calls
-        // — the exact window the old flag-before-await memo leaked undefined into.
-        let listCalls = 0;
+        const lookupStarted = Promise.withResolvers<void>();
+        const parent = Promise.withResolvers<{ data: { id: string }[] }>();
         const createParentIds: Array<string | undefined> = [];
         const client = {
             session: {
                 list: mock(async () => {
-                    listCalls += 1;
-                    await new Promise((r) => setTimeout(r, 20));
-                    return { data: [{ id: "real-parent-session" }] };
+                    lookupStarted.resolve();
+                    return parent.promise;
                 }),
                 create: mock(async (args: { body?: { parentID?: string } }) => {
                     createParentIds.push(args.body?.parentID);
@@ -1921,20 +1913,22 @@ describe("createDreamTaskExecutor — parent session resolution", () => {
         const docsKey = leaseKeyFor("maintain-docs", project);
         expect(acquireLease(db, "h-curate", curateKey)).toBe(true);
         expect(acquireLease(db, "h-docs", docsKey)).toBe(true);
-        await Promise.all([
-            executor(
-                { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
-                { db, projectIdentity: project, holderId: "h-curate", leaseKey: curateKey },
-            ),
-            executor(
-                { task: "maintain-docs", schedule: "0 4 * * 0", timeoutMinutes: 20 },
-                { db, projectIdentity: project, holderId: "h-docs", leaseKey: docsKey },
-            ),
-        ]);
+        const curate = executor(
+            { task: "curate", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            { db, projectIdentity: project, holderId: "h-curate", leaseKey: curateKey },
+        );
+        await Promise.race([lookupStarted.promise, curate]);
+        // The docs task gets to parent resolution while the curation lookup is held.
+        const docs = executor(
+            { task: "maintain-docs", schedule: "0 4 * * 0", timeoutMinutes: 20 },
+            { db, projectIdentity: project, holderId: "h-docs", leaseKey: docsKey },
+        );
+        parent.resolve({ data: [{ id: "real-parent-session" }] });
+        await Promise.all([curate, docs]);
 
         // Without a Git repository, maintain-docs skips its child session;
         // curation still receives the resolved parent session.
-        expect(listCalls).toBe(1);
+        expect(client.session.list).toHaveBeenCalledTimes(1);
         expect(createParentIds.length).toBe(1);
         expect(createParentIds.every((id) => id === "real-parent-session")).toBe(true);
     });

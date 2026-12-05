@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import type { SmartNoteCapabilityApi } from "./capabilities";
 import { __sandboxRunnerTest, runCompiledSmartNoteCheck } from "./sandbox-runner";
 
@@ -81,8 +81,26 @@ test.each([
     __sandboxRunnerTest.setAfterContextDisposal((context) => {
         disposed.push({ contextAlive: context.alive, runtimeAlive: context.runtime.alive });
     });
-    expect(
-        await runCompiledSmartNoteCheck({ compiledCheck, capabilities, timeoutMs: 50 }),
-    ).toMatchObject({ ok: false, cancelled: false });
+    let read = false;
+    let now = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => (read ? (now += 10) : 0));
+    try {
+        expect(
+            await runCompiledSmartNoteCheck({
+                compiledCheck,
+                capabilities: {
+                    ...capabilities,
+                    readFile: async () => {
+                        read = true;
+                        return "ready";
+                    },
+                },
+                timeoutMs: 50,
+            }),
+        ).toMatchObject({ ok: false, cancelled: false });
+        expect(read).toBe(true);
+    } finally {
+        clock.mockRestore();
+    }
     expect(disposed).toEqual([{ contextAlive: false, runtimeAlive: false }]);
 });

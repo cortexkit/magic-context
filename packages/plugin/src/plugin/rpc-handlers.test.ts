@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -176,6 +176,7 @@ test("deferred attribution recovers calibration without mutating live routes; on
         tool_call_tokens: 10000,
     };
     let attributionCalls = 0;
+    jest.useFakeTimers();
     try {
         seedSessionMeta(db, meta);
         expect(
@@ -198,7 +199,7 @@ test("deferred attribution recovers calibration without mutating live routes; on
         ).toBeUndefined();
         expect(attributionCalls).toBe(0);
         expect(recovery).not.toHaveBeenCalled();
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        jest.advanceTimersByTime(0);
         expect(attributionCalls).toBe(1);
         expect(recovery).toHaveBeenCalledWith(session);
         expect([...live.liveModelBySession]).toEqual(beforeModels);
@@ -221,6 +222,7 @@ test("deferred attribution recovers calibration without mutating live routes; on
         expect(sidebar.systemPromptTokens).toBe(saved.parts.system_prompt);
         expect(sidebar.toolDefinitionTokens).toBe(saved.parts.tool_definitions);
     } finally {
+        jest.useRealTimers();
         recovery.mockRestore();
         tools.mockRestore();
         db.close();

@@ -1,11 +1,84 @@
 import { describe, expect, it } from "bun:test";
-import { type AuditReport, classifyHighFindings } from "./audit-packed-packages";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { resolve } from "node:path";
+import ts from "../packages/plugin/node_modules/typescript/lib/typescript.js";
+import {
+    auditPackedReport,
+    type AuditReport,
+    classifyHighFindings,
+    inspectPackedPackage,
+} from "./audit-packed-packages";
 
 const ROOT = "@cortexkit/opencode-magic-context";
 const advisory = (id: string) => ({
     source: 1,
     title: "toml-node advisory",
     url: `https://github.com/advisories/${id}`,
+});
+
+function forbiddenSourceImport(path: string, code: string): string | undefined {
+    const file = ts.createSourceFile(path, code, ts.ScriptTarget.Latest);
+    function visit(node: ts.Node): string | undefined {
+        let specifier: ts.Node | undefined;
+        let typeOnly = false;
+        if (ts.isImportDeclaration(node)) {
+            specifier = node.moduleSpecifier;
+            typeOnly = node.importClause?.isTypeOnly === true;
+        } else if (ts.isExportDeclaration(node)) {
+            specifier = node.moduleSpecifier;
+            typeOnly = node.isTypeOnly;
+        } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+            specifier = node.moduleReference.expression;
+            typeOnly = node.isTypeOnly;
+        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+            specifier = node.argument.literal;
+            typeOnly = true;
+        } else if (ts.isCallExpression(node) && (
+            node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) && node.expression.text === "require")
+        )) {
+            specifier = node.arguments[0];
+        }
+        if (specifier && ts.isStringLiteralLike(specifier)) {
+            const name = specifier.text;
+            if (name === "cross-spawn" || name.startsWith("cross-spawn/")) return name;
+            if (!typeOnly && (name === "@opencode-ai/sdk" || name.startsWith("@opencode-ai/sdk/"))) return name;
+        }
+        return ts.forEachChild(node, visit);
+    }
+    return visit(file);
+}
+
+describe("published npm package sources", () => {
+    it("flags a fixture with a runtime SDK import but accepts import type", () => {
+        const path = "fixture.ts";
+        expect(forbiddenSourceImport(path, 'import { Config } from "@opencode-ai/sdk/v2";')).toBe("@opencode-ai/sdk/v2");
+        expect(forbiddenSourceImport(path, 'import type { Config } from "@opencode-ai/sdk/v2";')).toBeUndefined();
+        expect(forbiddenSourceImport(path, 'const sdk = require("@opencode-ai/sdk");')).toBe("@opencode-ai/sdk");
+        expect(forbiddenSourceImport(path, 'type Config = import("@opencode-ai/sdk").Config;')).toBeUndefined();
+        expect(forbiddenSourceImport(path, 'import type { SpawnOptions } from "cross-spawn";')).toBe("cross-spawn");
+    });
+
+    it("uses the SDK only for types and never imports cross-spawn", async () => {
+        const root = resolve(import.meta.dir, "..");
+        const sources = new Bun.Glob("**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}");
+        const paths = ["packages/plugin/index.js", "packages/plugin/tui.js"];
+        // The plugin, Pi extension and CLI publish bundles from src. The plugin
+        // also ships source entry points and bundles code from retina-local-fs.
+        for (const name of ["plugin", "pi-plugin", "cli", "retina-local-fs"]) {
+            const directory = `packages/${name}/src`;
+            for (const path of sources.scanSync({ cwd: resolve(root, directory) })) {
+                if (/\.(?:test|spec)\.[^.]+$/.test(path) || path.split("/").includes("__tests__")) continue;
+                paths.push(`${directory}/${path}`);
+            }
+        }
+        const violations: string[] = [];
+        for (const path of paths) {
+            const name = forbiddenSourceImport(path, await Bun.file(resolve(root, path)).text());
+            if (name) violations.push(`${path}: ${name}`);
+        }
+        expect(violations).toEqual([]);
+    });
 });
 const TOML_ADVISORIES = [
     "GHSA-4qx8-w7c3-pj3p",
@@ -188,51 +261,207 @@ describe("packed audit exceptions", () => {
         expect(classifyHighFindings({ vulnerabilities: fixed }, ROOT).unusedExceptions).toContain("zod");
     });
 
-    /** The report npm audit gives for the packed plugin since 2026-12-01. */
-    const crossSpawnChain = (): NonNullable<AuditReport["vulnerabilities"]> => ({
+    /**
+     * The report npm audit gives for the packed plugin. `advisories` is how many
+     * of the three cross-spawn advisories it lists, in the order npm began
+     * reporting them: one on 2026-12-01, the second and the third on 2026-12-04.
+     * Every earlier report must stay accepted.
+     */
+    const injectionAdvisory = (id: string, severity: string, range: string, cwe: unknown) => ({
+        ...advisory(id),
+        title: "cross-spawn advisory",
+        severity,
+        range,
+        cwe,
+    });
+    const crossSpawnChain = (advisories = 3): NonNullable<AuditReport["vulnerabilities"]> => ({
         ...tomlChain(),
         "cross-spawn": {
             severity: "critical",
-            via: [{ ...advisory("GHSA-ghv9-86vm-4v8m"), range: ">=7.0.0 <7.1.0" }],
+            via: [
+                injectionAdvisory("GHSA-ghv9-86vm-4v8m", "critical", ">=7.0.0 <7.1.0", ["CWE-78"]),
+                injectionAdvisory("GHSA-m6qr-m48x-3xhh", "high", ">=7.0.4 <7.1.0", ["CWE-88"]),
+                injectionAdvisory("GHSA-w3gc-668g-rf8f", "high", ">=7.0.0 <7.1.1", ["CWE-78"]),
+            ].slice(0, advisories),
         },
         "@opencode-ai/sdk": { severity: "critical", via: ["cross-spawn"] },
         "@opencode-ai/plugin": { severity: "critical", via: ["@opencode-ai/sdk", "effect"] },
         [ROOT]: { severity: "critical", via: ["@opencode-ai/plugin", "@opencode-ai/sdk"] },
     });
 
-    it("cross-spawn exception accepts the SDK's copy on both paths to the plugin", () => {
-        const result = classifyHighFindings({ vulnerabilities: crossSpawnChain() }, ROOT);
-        expect(result.refused).toEqual([]);
-        expect(result.accepted).toHaveLength(6);
-        expect(result.unusedExceptions).toEqual(["zod", "effect"]);
+    async function withTarball<T>(
+        use: (tarball: Blob) => Promise<T>,
+        path = "package/dist/index.js",
+        code = 'const deps = { "@opencode-ai/sdk": "1.17.11" };',
+    ): Promise<T> {
+        const scratch = resolve(import.meta.dir, "../target/scratch");
+        await mkdir(scratch, { recursive: true });
+        const directory = await mkdtemp(`${scratch}/packed-audit-test-`);
+        try {
+            const tarball = resolve(directory, "package.tgz");
+            await Bun.Archive.write(tarball, { [path]: code }, { compress: "gzip" });
+            return await use(Bun.file(tarball));
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
+    }
+    const packed = (path?: string, code?: string) => withTarball(inspectPackedPackage, path, code);
+    const crossSpawnReport = (vulnerabilities = crossSpawnChain()): AuditReport => ({
+        metadata: { vulnerabilities: { high: 2, critical: 4 } },
+        vulnerabilities,
     });
 
-    it("cross-spawn exception refuses another advisory, a widened range and another path", () => {
-        const second = crossSpawnChain();
-        second["cross-spawn"].via?.push(advisory("GHSA-new-advisory"));
-        expect(classifyHighFindings({ vulnerabilities: second }, ROOT).refused).toContain(
-            "cross-spawn (critical)",
+    it("accepts the three published injection advisories on the SDK paths", async () => {
+        const proof = await packed();
+        expect(proof.failure).toBeNull();
+        for (const advisories of [1, 2, 3]) {
+            const result = classifyHighFindings(
+                { vulnerabilities: crossSpawnChain(advisories) },
+                ROOT,
+                proof,
+            );
+            expect(result.refused).toEqual([]);
+            expect(result.accepted).toHaveLength(6);
+            expect(result.acceptedCrossSpawn).toHaveLength(advisories);
+            expect(result.unusedExceptions).toEqual(["zod", "effect"]);
+        }
+    });
+
+    it("accepts and prints a fourth injection advisory at a new range", async () => {
+        const vulnerabilities = crossSpawnChain();
+        vulnerabilities["cross-spawn"].via?.push(
+            injectionAdvisory("GHSA-4444-4444-4444", "high", "<8.0.0", ["CWE-78"]),
         );
+        const lines: string[] = [];
+        await withTarball((tarball) =>
+            auditPackedReport(crossSpawnReport(vulnerabilities), ROOT, tarball, (line) => lines.push(line)),
+        );
+        const reason = "because the packed plugin starts no process through the SDK";
+        expect(lines.filter((line) => line.endsWith(reason))).toEqual([
+            `[packed-audit] ${ROOT}: accepted GHSA-ghv9-86vm-4v8m severity=critical range=>=7.0.0 <7.1.0 cwe=CWE-78 ${reason}`,
+            `[packed-audit] ${ROOT}: accepted GHSA-m6qr-m48x-3xhh severity=high range=>=7.0.4 <7.1.0 cwe=CWE-88 ${reason}`,
+            `[packed-audit] ${ROOT}: accepted GHSA-w3gc-668g-rf8f severity=high range=>=7.0.0 <7.1.1 cwe=CWE-78 ${reason}`,
+            `[packed-audit] ${ROOT}: accepted GHSA-4444-4444-4444 severity=high range=<8.0.0 cwe=CWE-78 ${reason}`,
+        ]);
+    });
 
-        const widened = crossSpawnChain();
-        widened["cross-spawn"].via = [{ ...advisory("GHSA-ghv9-86vm-4v8m"), range: "<8.0.0" }];
-        const widenedResult = classifyHighFindings({ vulnerabilities: widened }, ROOT);
-        expect(widenedResult.refused).toContain("cross-spawn (critical)");
-        expect(widenedResult.refused).toContain(`${ROOT} (critical)`);
+    it("uses each audited package's own tarball proof", async () => {
+        const findings = crossSpawnChain();
+        const report: AuditReport = {
+            metadata: { vulnerabilities: { critical: 2 } },
+            vulnerabilities: {
+                "cross-spawn": findings["cross-spawn"],
+                "@opencode-ai/sdk": findings["@opencode-ai/sdk"],
+            },
+        };
+        const lines: string[] = [];
+        const log = (line: string) => lines.push(line);
+        const used = await withTarball(
+            (tarball) => auditPackedReport(report, "@example/clean", tarball, log),
+            "package/dist/cli.js",
+            "#!/usr/bin/env node\nexport {};",
+        );
+        expect(used.has("cross-spawn")).toBe(true);
+        expect(lines.filter((line) =>
+            line.startsWith("[packed-audit] @example/clean: accepted GHSA-") &&
+            line.endsWith("because the packed package starts no process through the SDK"),
+        )).toHaveLength(3);
 
-        // A dependency of ours that brings its own cross-spawn is not covered.
+        await expect(withTarball(
+            (tarball) => auditPackedReport(report, "@example/runtime-sdk", tarball, log),
+            "package/dist/runtime.js",
+            '#!/usr/bin/env node\nimport "@opencode-ai/sdk/v2";',
+        )).rejects.toThrow(
+            "Packed package proof failed: package/dist/runtime.js: runtime import of @opencode-ai/sdk/v2",
+        );
+        expect(lines.some((line) => line.startsWith("[packed-audit] @example/runtime-sdk: accepted"))).toBe(false);
+    });
+
+    it("accepts an advisory carrying multiple allowed weakness ids", async () => {
+        const vulnerabilities = crossSpawnChain();
+        vulnerabilities["cross-spawn"].via?.push(
+            injectionAdvisory("GHSA-4444-4444-4444", "high", "*", ["CWE-77", "CWE-88"]),
+        );
+        expect(classifyHighFindings({ vulnerabilities }, ROOT, await packed()).refused).toEqual([]);
+    });
+
+    for (const [label, cwe] of [
+        ["CWE-506", ["CWE-506"]],
+        ["CWE-1333", ["CWE-1333"]],
+        ["no weakness ids", undefined],
+        ["an empty weakness list", []],
+        ["mixed allowed and forbidden ids", ["CWE-78", "CWE-506"]],
+        ["an unreadable weakness list", "CWE-78"],
+        ["an unreadable weakness id", ["CWE-78", 78]],
+    ] as const) {
+        it(`refuses a cross-spawn advisory with ${label}`, async () => {
+            const vulnerabilities = crossSpawnChain();
+            vulnerabilities["cross-spawn"].via?.push(
+                injectionAdvisory("GHSA-4444-4444-4444", "high", "<8.0.0", cwe),
+            );
+            const result = classifyHighFindings({ vulnerabilities }, ROOT, await packed());
+            expect(result.refused).toContain("cross-spawn (critical)");
+            expect(result.refused).toContain(`${ROOT} (critical)`);
+            expect(result.acceptedCrossSpawn).toEqual([]);
+        });
+    }
+
+    for (const [label, path, code, match] of [
+        ["cross-spawn text", "package/dist/chunks/worker.js", '// "cross-spawn"', "cross-spawn"],
+        ["a static SDK import", "package/src/tui/entry.mjs", 'import "@opencode-ai/sdk/v2";', "@opencode-ai/sdk/v2"],
+        ["a dynamic SDK import", "package/dist/worker.mjs", 'await import("@opencode-ai/sdk");', "@opencode-ai/sdk"],
+        ["an SDK require", "package/dist/worker.cjs", 'require("@opencode-ai/sdk/server");', "@opencode-ai/sdk/server"],
+        ["createOpencodeServer", "package/dist/v2/server.js", "fn = createOpencodeServer;", "createOpencodeServer"],
+        ["createOpencodeTui", "package/dist/tui.js", "fn = createOpencodeTui;", "createOpencodeTui"],
+        ["createOpencode", "package/index.js", "createOpencode ();", "createOpencode ("],
+    ] as const) {
+        it(`refuses the three advisories when the packed plugin contains ${label}`, async () => {
+            const lines: string[] = [];
+            const report = crossSpawnReport();
+            const proof = await packed(path, code);
+            const result = classifyHighFindings(report, ROOT, proof);
+            expect(result.refused).toContain("cross-spawn (critical)");
+            expect(result.acceptedCrossSpawn).toEqual([]);
+            expect(proof.failure).toContain(match);
+            await expect(withTarball(
+                (tarball) => auditPackedReport(report, ROOT, tarball, (line) => lines.push(line)),
+                path,
+                code,
+            )).rejects.toThrow(
+                `Packed package proof failed: ${path}:`,
+            );
+            expect(lines.some((line) => line.includes("because the packed plugin"))).toBe(false);
+        });
+    }
+
+    it("refuses the SDK chain when there is no packed JavaScript proof", async () => {
+        expect(classifyHighFindings(crossSpawnReport(), ROOT).refused).toContain("cross-spawn (critical)");
+        await expect(withTarball(
+            (tarball) => auditPackedReport(crossSpawnReport(), ROOT, tarball, () => {}),
+            "package/dist/index.d.ts",
+            "export {};",
+        )).rejects.toThrow(
+            "the packed package contains no JavaScript to check",
+        );
+    });
+
+    it("refuses cross-spawn reached through another dependency", async () => {
         const otherPath = crossSpawnChain();
         otherPath["some-other-dependency"] = { severity: "critical", via: ["cross-spawn"] };
         otherPath[ROOT].via = ["@opencode-ai/plugin", "@opencode-ai/sdk", "some-other-dependency"];
-        const otherResult = classifyHighFindings({ vulnerabilities: otherPath }, ROOT);
+        const otherResult = classifyHighFindings({ vulnerabilities: otherPath }, ROOT, await packed());
         expect(otherResult.refused).toContain("some-other-dependency (critical)");
+        expect(otherResult.refused).toContain("cross-spawn (critical)");
         expect(otherResult.refused).toContain(`${ROOT} (critical)`);
-
-        // A new advisory on the SDK itself is not covered either.
-        const sdkOwn = crossSpawnChain();
-        sdkOwn["@opencode-ai/sdk"].via?.push(advisory("GHSA-sdk-own"));
-        expect(classifyHighFindings({ vulnerabilities: sdkOwn }, ROOT).refused).toContain(
-            "@opencode-ai/sdk (critical)",
-        );
     });
+
+    for (const name of ["@opencode-ai/sdk", "@opencode-ai/plugin"]) {
+        it(`refuses an own injection advisory on ${name}`, async () => {
+            const vulnerabilities = crossSpawnChain();
+            vulnerabilities[name].via?.push(injectionAdvisory("GHSA-sdk-own", "critical", "*", ["CWE-78"]));
+            const result = classifyHighFindings({ vulnerabilities }, ROOT, await packed());
+            expect(result.refused).toContain(`${name} (critical)`);
+            expect(result.refused).toContain(`${ROOT} (critical)`);
+        });
+    }
 });

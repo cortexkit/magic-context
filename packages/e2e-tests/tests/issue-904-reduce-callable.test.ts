@@ -476,7 +476,8 @@ async function runPressure(
 		await h.sendPrompt(sessionId, `${marker} read logs part ${part}`);
 	await h.sendPrompt(sessionId, `${marker} pressure one`);
 	await h.sendPrompt(sessionId, `${marker} pressure two`);
-	await h.waitForMockQuiescence({ label: `${marker} settled` });
+	const final = scenarioRequests(h, marker).at(-1);
+	expect(bodyText(final?.messages)).toContain(`${marker} pressure two`);
 	return sessionId;
 }
 
@@ -726,13 +727,13 @@ forEachHost(import.meta.url, null, (host) => {
 						() => {
 							const requests = h.mock
 								.requests()
-								.map((request) => request.body)
-								.filter(isChild);
-							return requests.some(lastIsToolResult) ? requests : null;
+								.filter((request) => isChild(request.body));
+							return requests.some((request) =>
+								lastIsToolResult(request.body) && request.responseCompletedAt !== undefined,
+							) ? requests.map((request) => request.body) : null;
 						},
-						{ timeoutMs: 120_000, label: "task child finished its read" },
+						{ timeoutMs: 120_000, label: "mock answered the task child's tool result" },
 					);
-					await h.waitForMockQuiescence({ label: "task child settled" });
 					const children = readEvents(run.events).filter(
 						(event) => event.agent?.kind === "sub",
 					);

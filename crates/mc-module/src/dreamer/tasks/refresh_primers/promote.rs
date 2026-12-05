@@ -137,11 +137,14 @@ pub(crate) fn candidates_for_promotion(
     project: &str,
     now: i64,
 ) -> rusqlite::Result<Vec<Candidate>> {
+    // A candidate of a chat a retire closed is never promoted: a parked
+    // delete may have left it stored.
     conn.prepare(&format!(
         "SELECT {CANDIDATE_COLUMNS} FROM primer_candidates
-          WHERE project_path = ?1 AND source_message_time >= ?2
+          WHERE project_path = ?1 AND source_message_time >= ?2 AND NOT {closed}
           ORDER BY project_path, harness, session_id, source_start_message_id,
-                   source_end_message_id, id"
+                   source_end_message_id, id",
+        closed = crate::retire::rows::closed_sql("primer_candidates.session_id")
     ))?
     .query_map(params![project, now - CANDIDATE_TTL_MS], candidate)?
     .collect()

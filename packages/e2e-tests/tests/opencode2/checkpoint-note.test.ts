@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
@@ -13,6 +13,7 @@ import {
     inspectOpenFiles,
     isolation,
     spawnOpencode2,
+    waitForOpenCode2Observation,
     waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
 
@@ -27,7 +28,6 @@ const TURNS = [
     "first continuation after the checkpoint",
     "first continuation after a host restart",
 ];
-const TTL_MS = 5000;
 type Branch = "control" | "automatic" | "manual";
 
 test("OpenCode 2 checkpoints store the note while every request stays byte-identical across the fold and a restart", async () => {
@@ -47,12 +47,20 @@ test("OpenCode 2 checkpoints store the note while every request stays byte-ident
         modelContextLimit: 200000,
         modelOutputLimit: 1024,
         magicContextConfig: {
-            cache_ttl: `${TTL_MS / 1000}s`,
+            cache_ttl: "never",
             temporal_awareness: false,
             historian: { disable: true },
             dreamer: { disable: true },
             memory: { enabled: false },
         },
+    };
+    const configPath = join(fixture.env.XDG_CONFIG_HOME!, "cortexkit", "magic-context.jsonc");
+    const setCacheTtl = (cache_ttl: string) => {
+        const { mtimeMs } = statSync(configPath);
+        writeFileSync(configPath, JSON.stringify({ ...JSON.parse(readFileSync(configPath, "utf8")), cache_ttl }));
+        // Guarantee that the live config reader observes the edit even if both
+        // writes land in the same filesystem timestamp tick.
+        utimesSync(configPath, mtimeMs / 1000 + 2, mtimeMs / 1000 + 2);
     };
     const dbPath = join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!);
     const snapshot = mkdtempSync(join(dirname(fixture.root), "mc-opencode2-note-snapshot-"));
@@ -132,11 +140,16 @@ test("OpenCode 2 checkpoints store the note while every request stays byte-ident
                     })),
                 );
                 client = await boot();
+                const waitForCheckpoint = () => waitForOpenCode2Observation(host!, `${branch} checkpoint completion for ${sessionID}`, () =>
+                    checkpoints(sessionID).find((row) => row.status === "completed"));
                 for (const [index, text] of TURNS.entries()) {
+                    if (index === 1) {
+                        // Only the second response window is eligible for an idle
+                        // checkpoint. Zero TTL exercises natural admission without
+                        // waiting out a production cache lifetime.
+                        setCacheTtl("0");
+                    }
                     if (index === 2) {
-                        // Every branch idles past the cache lifetime, so all three
-                        // serve the next turn from the same clock state.
-                        const idleUntil = Date.now() + TTL_MS + 1500;
                         if (branch === "manual") {
                             await client.session.compact({ sessionID });
                             await client.session.wait(
@@ -144,15 +157,8 @@ test("OpenCode 2 checkpoints store the note while every request stays byte-ident
                                 { signal: AbortSignal.timeout(60000) },
                             );
                         }
-                        while (Date.now() < idleUntil) await Bun.sleep(100);
-                        if (branch === "automatic") {
-                            const deadline = Date.now() + 30000;
-                            while (
-                                !checkpoints(sessionID).some((row) => row.status === "completed") &&
-                                Date.now() < deadline
-                            )
-                                await Bun.sleep(100);
-                        }
+                        if (branch !== "control") await waitForCheckpoint();
+                        setCacheTtl("never");
                     }
                     if (index === 3) {
                         await host!.stopHost();

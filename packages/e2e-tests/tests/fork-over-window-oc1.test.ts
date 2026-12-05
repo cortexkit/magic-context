@@ -146,12 +146,15 @@ it(
         const attempts: Array<{ attempt: number; served: number[] }> = [];
         for (let attempt = 0; attempt < 10; attempt++) {
             const start = h.mock.requests().length;
+            const logOffset = pluginLog().length;
             const marker = `fork attempt ${attempt}`;
-            await prompt(fork, marker).catch(() => undefined);
-            await Bun.sleep(500);
+            await prompt(fork, marker);
             const served = servedFor(marker, start);
             attempts.push({ attempt, served });
             if (served.length > 0) break;
+            // A completed synchronous prompt without a provider request counts
+            // only if this attempt positively recorded the local refusal.
+            expect(pluginLog().slice(logOffset)).toContain(`[${fork}] over-window first pass not sent`);
         }
         const log = pluginLog();
         const lines = log

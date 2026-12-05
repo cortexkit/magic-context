@@ -107,6 +107,7 @@ fn main() {
             // Models
             commands::get_opencode_install_state,
             commands::get_model_catalogs,
+            commands::get_opencode_enrichment,
             commands::test_embedding_endpoint,
             // User Memories
             commands::get_user_memories,

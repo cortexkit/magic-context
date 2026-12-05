@@ -87,6 +87,105 @@ fn profile_read(event: TraceEvent<'_>) {
 }
 
 #[test]
+#[ignore = "same-name move lock measurements at 30,000 and 300,000 messages"]
+fn same_name_move_stage_checksum_lock_measurement() {
+    measure_stage_checksum_lock(false);
+}
+
+#[test]
+#[ignore = "name-changing move lock measurements at 30,000 and 300,000 messages"]
+fn name_changing_move_stage_checksum_lock_measurement() {
+    measure_stage_checksum_lock(true);
+}
+
+fn measure_stage_checksum_lock(changes_name: bool) {
+    for scale in [1, 10] {
+        let messages = MESSAGES * scale;
+        let other_search = UNRELATED_SEARCH_ROWS * scale;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(ContextDb::create_for_tests(&path).unwrap());
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        // A same-name move can read the harnessless search copy without
+        // treating its own harness-scoped rows as a destination collision.
+        seed_search_rows(&tx, messages, changes_name);
+        if changes_name {
+            // A name-changing move has to serve a complete first view at
+            // its destination. Seed summaries through its newest entry.
+            seed_summaries_through(&tx, messages / 100, messages);
+        }
+        seed_other_search_after(&tx, other_search, messages);
+        seed_memory(&tx, scale);
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        assert_population(&conn, scale);
+        let size = std::fs::metadata(&path).unwrap().len();
+        drop(conn);
+
+        let prefix = if changes_name { 'd' } else { 's' };
+        let transcript: Vec<_> = (1..=messages)
+            .map(|n| {
+                if changes_name {
+                    json!({"source_entry":n,"source_mid":format!("s{n}"),"entry":n,"mid":format!("{prefix}{n}")})
+                } else {
+                    json!({"source_entry":n,"entry":n,"mid":format!("{prefix}{n}")})
+                }
+            })
+            .collect();
+        let request: MoveRequest = serde_json::from_value(json!({
+            "session":{"runner":"timing-runner","harness": if changes_name {"claude-code"} else {"opencode2"},"session":if changes_name {"moved-chat"} else {"moving-chat"}},
+            "source_harness":"opencode2","source_session":"moving-chat","source_runner_entries":true,
+            "preset":"head","model":{"provider":"test","model":"model"},
+            "context_window":100_000,"output_reserve":1_000,"now":10,
+            "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
+            "newest":{"ordinal":messages,"mid":format!("{prefix}{messages}"),"digest":"synthetic"},
+            "messages":transcript,
+        }))
+        .unwrap();
+        let db = ContextDb::open_for_move(&path).unwrap();
+        let digest_read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = digest_read.clone();
+        db.with_connection(|conn| conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Profile(stmt, duration) = event {
+                if stmt.sql().starts_with("SELECT key,value FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1) ORDER BY key") {
+                    observed.lock().unwrap().push(duration);
+                }
+            }
+        })).unwrap());
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        samples();
+        let time = Instant::now();
+        move_in(
+            db,
+            &store,
+            &crate::pass::Settings::default().into(),
+            &request,
+        )
+        .unwrap();
+        let holds = samples();
+        let ready = holds
+            .iter()
+            .find(|(phase, _)| phase == "stage/ready")
+            .unwrap()
+            .1;
+        let longest = holds.iter().max_by_key(|(_, elapsed)| *elapsed).unwrap();
+        let progress = crate::move_batches::record(
+            &Connection::open(&path).unwrap(),
+            &runner::progress_key("opencode2", "moving-chat"),
+        )
+        .unwrap()
+        .unwrap();
+        let batches = progress["batches"].as_u64().unwrap();
+        assert!(batches > messages as u64 / 32);
+        let read = digest_read.lock().unwrap();
+        assert_eq!(read.len(), 1);
+        eprintln!("STAGE_PROOF changes_name={changes_name} scale={scale} messages={messages} foreign_search={other_search} memories={} bytes={size} batches={batches} stage_ready={ready:?} digest_read={:?} longest={longest:?} wall={:?}", 52_337 * scale, read[0], time.elapsed());
+    }
+}
+
+#[test]
 #[ignore = "30,000-message runner moves beside millions of unrelated search and memory rows"]
 fn runner_move_memory_scan_lock_measurement() {
     for other_search in [0, UNRELATED_SEARCH_ROWS] {
@@ -335,6 +434,10 @@ fn seed_summaries(tx: &Connection, count: i64) {
     seed_summaries_at_size(tx, MESSAGES, count);
 }
 
+fn seed_summaries_through(tx: &Connection, count: i64, messages: i64) {
+    seed_summaries_at_size(tx, messages, count);
+}
+
 pub(super) fn seed_summaries_at_size(tx: &Connection, messages: i64, count: i64) {
     for sequence in 1..=count {
         let last = sequence * messages / count;
@@ -351,7 +454,22 @@ fn seed_messages(tx: &Connection) {
     seed_messages_at_size(tx, MESSAGES, false);
 }
 
+fn seed_search_rows(tx: &Connection, messages: i64, with_source: bool) {
+    seed_search_rows_with(tx, messages, false, with_source);
+}
+
 pub(super) fn seed_messages_at_size(tx: &Connection, messages: i64, oversized: bool) -> Vec<usize> {
+    seed_search_rows_with(tx, messages, oversized, true)
+}
+
+/// `with_source` false leaves out the harness-scoped source rows, so a
+/// same-name move reads only the harnessless search copy.
+fn seed_search_rows_with(
+    tx: &Connection,
+    messages: i64,
+    oversized: bool,
+    with_source: bool,
+) -> Vec<usize> {
     let mut source = tx.prepare("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
         VALUES ('moving-chat','opencode2',?1,?2,'digest','hash','user',1)").unwrap();
     let mut fts = tx
@@ -369,7 +487,9 @@ pub(super) fn seed_messages_at_size(tx: &Connection, messages: i64, oversized: b
     let mut bytes = Vec::new();
     for n in 1..=messages {
         let mid = format!("s{n}");
-        source.execute(params![mid, n]).unwrap();
+        if with_source {
+            source.execute(params![mid, n]).unwrap();
+        }
         let text = if oversized && n <= 32 {
             &oversized_text
         } else if n % 500 == 0 {
@@ -386,10 +506,14 @@ pub(super) fn seed_messages_at_size(tx: &Connection, messages: i64, oversized: b
 }
 
 fn seed_other_search(tx: &Connection, count: i64) {
+    seed_other_search_after(tx, count, MESSAGES);
+}
+
+fn seed_other_search_after(tx: &Connection, count: i64, after: i64) {
     if count == 0 {
         return;
     }
-    seed_other_search_chunk(tx, count, MESSAGES, 0);
+    seed_other_search_chunk(tx, count, after, 0);
 }
 
 pub(super) fn seed_other_search_chunk(tx: &Connection, count: i64, messages: i64, offset: i64) {

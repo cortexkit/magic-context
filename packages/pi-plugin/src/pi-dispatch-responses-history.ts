@@ -1,4 +1,8 @@
 import {
+	type LiftedItemMatch,
+	matchLiftedMessage,
+} from "./lifted-reasoning-pi";
+import {
 	hookCleanedTextMatchesBlock,
 	isPiDropPlaceholder,
 	nativeTextMatchesBlock,
@@ -6,8 +10,12 @@ import {
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import type { PiDispatchHost } from "./pi-dispatch-structure";
-
-const MAX_TEXT_UNITS = 32 * 1024 * 1024;
+import {
+	concatenateOutputText,
+	isPiResponsesTextPhase,
+	MAX_TEXT_UNITS,
+	type PiResponsesTextPhase,
+} from "./pi-responses-output-text";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -22,11 +30,17 @@ function wellFormed(text: string): string {
 	);
 }
 
-function textIdentity(text: string, phase: unknown): string {
-	return JSON.stringify([
-		text,
-		phase === "commentary" || phase === "final_answer" ? phase : null,
-	]);
+function readablePhase(
+	phase: unknown,
+): phase is PiResponsesTextPhase | null | undefined {
+	return phase === undefined || phase === null || isPiResponsesTextPhase(phase);
+}
+
+function textIdentity(
+	text: string,
+	phase: PiResponsesTextPhase | null | undefined,
+): string {
+	return JSON.stringify([text, phase ?? null]);
 }
 
 function signaturePhase(block: Record<string, unknown>): unknown {
@@ -57,9 +71,21 @@ function demotedThinking(
 	return undefined;
 }
 
-export interface PiResponsesUnsignedAlternatives {
+export type PiResponsesTextChoices = ReadonlyMap<number, readonly string[]>;
+
+export interface PiResponsesTextAlternatives {
 	fallback?: readonly string[];
 	cold?: readonly string[];
+	primaryChoices?: PiResponsesTextChoices;
+	rebuiltChoices?: PiResponsesTextChoices;
+	unreadablePhase?: true;
+}
+
+function unreadablePhase(
+	alternatives: PiResponsesTextAlternatives | undefined,
+): undefined {
+	if (alternatives) alternatives.unreadablePhase = true;
+	return undefined;
 }
 
 /** Cold replay is safe only for plaintext reasoning with no surviving server state. */
@@ -90,12 +116,13 @@ export function piResponsesAssistantTexts(
 	value: unknown,
 	model: PiChatHistoryModel | undefined,
 	host?: PiDispatchHost,
-	alternatives?: PiResponsesUnsignedAlternatives,
+	alternatives?: PiResponsesTextAlternatives,
 ): readonly string[] | undefined {
 	const message = object(value);
 	if (!message || !Array.isArray(message.content)) return undefined;
 	if (piOmitsTruncatedAssistant(message)) return [];
 	const texts: string[] = [];
+	let typedChoices: Map<number, readonly string[]> | undefined;
 	const blocks: Record<string, unknown>[] = [];
 	const sameModel =
 		model !== undefined &&
@@ -153,14 +180,21 @@ export function piResponsesAssistantTexts(
 			return undefined;
 		units += block.text.length;
 		if (units > MAX_TEXT_UNITS) return undefined;
-		texts.push(
-			textIdentity(
-				wellFormed(block.text),
-				sameModel ? signaturePhase(block) : undefined,
-			),
-		);
+		const text = wellFormed(block.text);
+		const phase = sameModel ? signaturePhase(block) : undefined;
+		if (!readablePhase(phase)) return unreadablePhase(alternatives);
+		// Oh My Pi before 18.22.1 parses a v1 signature's id but omits the
+		// partial_answer phase when rebuilding the text. Native replay retains it.
+		// We do not know the host version here: accept both exact typed pairs
+		// for this phase only, never a phase-less copy of a different text.
+		if (alternatives && host === "omp" && phase === "partial_answer") {
+			typedChoices ??= new Map();
+			typedChoices.set(texts.length, [textIdentity(text, undefined)]);
+		}
+		texts.push(textIdentity(text, phase));
 		blocks.push(block);
 	}
+	if (alternatives && typedChoices) alternatives.primaryChoices = typedChoices;
 	// Oh My Pi emits each text block as an output_text item and keeps commentary,
 	// so collapsing role rows must retain every block rather than just the first.
 	// @oh-my-pi/pi-ai/src/providers/openai-shared.ts:2503-2531 (18.10.4).
@@ -231,8 +265,14 @@ export function piResponsesAssistantTexts(
 			"openai-codex-responses",
 		].includes(model?.api ?? "");
 	let unsigned = false;
-	for (const value of payload.items) {
-		const item = object(value);
+	// Set when a stored item stands for several prepared text blocks, so the
+	// rebuilt forms differ from the native one in their number of rows.
+	let severalBlocks = false;
+	let lifted: readonly LiftedItemMatch[] | undefined | null = null;
+	let nativeChoices: Map<number, readonly string[]> | undefined;
+	let rebuiltChoices: Map<number, readonly string[]> | undefined;
+	for (let itemIndex = 0; itemIndex < payload.items.length; itemIndex++) {
+		const item = object(payload.items[itemIndex]);
 		if (item?.type === "reasoning") continue;
 		if (item?.type === "function_call" || item?.type === "custom_tool_call") {
 			output = true;
@@ -244,66 +284,121 @@ export function piResponsesAssistantTexts(
 		// comparison for the request; the native-drop check at dispatch still
 		// covers its dropped parts.
 		if (item?.type !== "message") return undefined;
-		if (item.role !== "assistant" || !Array.isArray(item.content)) return texts;
-		const itemTexts: string[] = [];
-		for (const value of item.content) {
-			const part = object(value);
-			const block = blocks[bound];
+		if (item.role !== "assistant") return texts;
+		const phase = item.phase;
+		if (!readablePhase(phase)) return unreadablePhase(alternatives);
+		if (!Array.isArray(item.content)) return texts;
+		if (item.content.length === 0) continue;
+		const text = concatenateOutputText(item.content);
+		const block = blocks[bound];
+		if (!block || text === undefined) return texts;
+		let signature: Record<string, unknown> | undefined;
+		try {
+			if (typeof block.textSignature === "string")
+				signature = object(JSON.parse(block.textSignature));
+		} catch {
+			return texts;
+		}
+		const identityMatches =
+			signature?.v === 1 &&
+			typeof signature.id === "string" &&
+			item.id === signature.id &&
+			item.phase === signature.phase;
+		let signed =
+			identityMatches && nativeTextMatchesBlock(text, block.text as string);
+		// Oh My Pi lifts reasoning the model wrote inline in its reply into a
+		// thinking block of its own, while the stored item keeps the original
+		// text and a warm request sends it. Accept the stored text when it is
+		// exactly this item's prepared blocks written back out (see
+		// `matchLiftedMessage`); the blocks may be several text blocks signed
+		// with this item's id. They are always blocks[bound] onward: the match
+		// needs every text block signed and each id and phase to form one
+		// contiguous run naming one item, and every earlier item consumed only
+		// blocks carrying its own id and phase.
+		let blockCount = 1;
+		if (!signed && identityMatches && allowUnsigned) {
+			if (lifted === null)
+				lifted = matchLiftedMessage(message.content, payload.items);
+			const match = lifted?.find((entry) => entry.itemIndex === itemIndex);
+			if (match) {
+				signed = true;
+				blockCount = match.textBlocks.length;
+			}
+		}
+		if (blockCount > 1) {
+			bound += blockCount;
+			severalBlocks = true;
+			if (!/\S/u.test(text)) continue;
+			output = true;
+			replay.push(textIdentity(wellFormed(text), phase));
+			continue;
+		}
+		if (!signed) {
+			// OMP removes the signature when its assistant-message hook rewrites
+			// text, yet whenever native replay is warm it still sends the stored
+			// native item with that item's phase; the signature does not decide
+			// that. Accept the block only when the hook's own cleanup of the
+			// native text equals it (see `hookCleanedTextMatchesBlock`), which
+			// holds whether or not the host copied the cleaned text into the
+			// native item. Unrelated visible edits must not inherit the native
+			// text or phase.
+			//
+			// A dropped block is sent as the placeholder itself. When the native
+			// item already carries those exact bytes, OMP replays them with the
+			// item's own phase, so bind the block to that item. The hook's cleanup
+			// cannot describe this pair: it would strip the placeholder's tag.
+			const droppedPlaceholder =
+				isPiDropPlaceholder(block.text as string) && text === block.text;
 			if (
-				!block ||
-				part?.type !== "output_text" ||
-				typeof part.text !== "string"
+				!allowUnsigned ||
+				"textSignature" in block ||
+				(!droppedPlaceholder &&
+					!hookCleanedTextMatchesBlock(text, block.text as string))
 			)
 				return texts;
-			let signature: Record<string, unknown> | undefined;
-			try {
-				if (typeof block.textSignature === "string")
-					signature = object(JSON.parse(block.textSignature));
-			} catch {
-				return texts;
-			}
-			const signed =
-				signature?.v === 1 &&
-				typeof signature.id === "string" &&
-				item.id === signature.id &&
-				item.phase === signature.phase &&
-				nativeTextMatchesBlock(part.text, block.text as string);
-			if (!signed) {
-				// OMP removes the signature when its assistant-message hook rewrites
-				// text, yet whenever native replay is warm it still sends the stored
-				// native item with that item's phase; the signature does not decide
-				// that. Accept the block only when the hook's own cleanup of the
-				// native text equals it (see `hookCleanedTextMatchesBlock`), which
-				// holds whether or not the host copied the cleaned text into the
-				// native item. Unrelated visible edits must not inherit the native
-				// text or phase.
-				//
-				// A dropped block is sent as the placeholder itself. When the native
-				// item already carries those exact bytes, OMP replays them with the
-				// item's own phase, so bind the block to that item. The hook's cleanup
-				// cannot describe this pair: it would strip the placeholder's tag.
-				const droppedPlaceholder =
-					isPiDropPlaceholder(block.text as string) && part.text === block.text;
-				if (
-					!allowUnsigned ||
-					"textSignature" in block ||
-					(!droppedPlaceholder &&
-						!hookCleanedTextMatchesBlock(part.text, block.text as string))
-				)
-					return texts;
-				unsigned = true;
-			}
-			bound++;
-			itemTexts.push(part.text);
+			unsigned = true;
 		}
-		if (!itemTexts.some((text) => /\S/u.test(text))) continue;
+		const blockIndex = bound++;
+		if (!/\S/u.test(text)) continue;
 		output = true;
-		for (const text of itemTexts)
-			replay.push(textIdentity(wellFormed(text), item.phase));
+		// Phase belongs to the item, not its parts, and still distinguishes entries
+		// with the same visible text.
+		const native = textIdentity(wellFormed(text), phase);
+		if (
+			alternatives &&
+			allowUnsigned &&
+			sameModel &&
+			signed &&
+			signature !== undefined &&
+			(signature.phase == null || isPiResponsesTextPhase(signature.phase))
+		) {
+			// The host replays a stored item only while it still holds the provider
+			// session that produced it. After a model switch or in a freshly loaded
+			// session it has none, and it rebuilds the message from the visible
+			// block instead, even when the block carries a provider signature.
+			// That form carries the exact prepared block, edits and label included,
+			// so it cannot reintroduce an earlier version of the text.
+			const rebuilt = texts[blockIndex];
+			const omitted = typedChoices?.get(blockIndex) ?? [];
+			const choices = [rebuilt, ...omitted].filter((pair) => pair !== native);
+			if (choices.length) {
+				nativeChoices ??= new Map();
+				nativeChoices.set(replay.length, choices);
+			}
+			if (native !== rebuilt) {
+				rebuiltChoices ??= new Map(typedChoices);
+				rebuiltChoices.set(blockIndex, [native, ...omitted]);
+			}
+		}
+		replay.push(native);
 	}
 	// Every prepared text block must own exactly one cached text, in order. With
 	// no replayable output OMP converts the blocks instead, so keep their texts.
 	if (!output || bound !== blocks.length) return texts;
+	if (alternatives) {
+		alternatives.primaryChoices = nativeChoices;
+		alternatives.rebuiltChoices = rebuiltChoices ?? typedChoices;
+	}
 	// An unsigned turn offers two plans: the native replay (OMP's warm path) and
 	// the block texts (what OMP sends when it converts the blocks instead). Both
 	// are read from the message this pass prepared, its text blocks and the
@@ -316,7 +411,11 @@ export function piResponsesAssistantTexts(
 	// historical tag strip is written into the paired native item as well (`rewriteNativeAssistantTexts`,
 	// `applyNativeResponseTagReplayPi`), so both alternatives carry the pass's
 	// choice and a request still holding the stored native bytes is refused.
-	if (unsigned && alternatives) {
+	//
+	// A stored item that stands for several text blocks is replayed as one row
+	// but rebuilt as one row per block, which per-row choices cannot express;
+	// it offers the same two whole-request plans.
+	if ((unsigned || severalBlocks) && alternatives) {
 		alternatives.fallback = texts;
 		alternatives.cold = piResponsesColdReplayable(payload.items)
 			? replay
@@ -330,24 +429,10 @@ export function piResponsesWireTexts(
 	value: unknown,
 	phase?: unknown,
 ): readonly string[] | undefined {
-	if (
-		phase !== undefined &&
-		phase !== null &&
-		phase !== "commentary" &&
-		phase !== "final_answer"
-	)
-		return undefined;
+	if (!readablePhase(phase)) return undefined;
 	if (typeof value === "string") return [textIdentity(value, phase)];
 	if (!Array.isArray(value)) return undefined;
-	const texts: string[] = [];
-	let units = 0;
-	for (const partValue of value) {
-		const part = object(partValue);
-		if (part?.type !== "output_text" || typeof part.text !== "string")
-			return undefined;
-		units += part.text.length;
-		if (units > MAX_TEXT_UNITS) return undefined;
-		texts.push(textIdentity(part.text, phase));
-	}
-	return texts;
+	if (value.length === 0) return [];
+	const text = concatenateOutputText(value);
+	return text === undefined ? undefined : [textIdentity(text, phase)];
 }

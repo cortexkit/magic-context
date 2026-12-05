@@ -75,7 +75,18 @@ pub(crate) async fn read<C: RunnerClient>(
         }
         None => ContextAnswer::NotAnswering,
     };
-    resolve(&project, &agent, &crate::memory_profile::installed())
+    let mut context = resolve(&project, &agent, &crate::memory_profile::installed());
+    // Entorhinal refuses `context.session` for a retired or merged agent
+    // with `gone`; remember it so the session is not recorded for that
+    // agent again (see `MemoryContext::agent_gone`).
+    context.agent_gone = matches!(
+        &agent,
+        ContextAnswer::Refused {
+            code: RefusalCode::Gone,
+            ..
+        }
+    );
+    context
 }
 
 /// The project and workspace Entorhinal places `folder` in now, or `None`

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   addModelRow,
   editModelCell,
+  modelCellValue,
   modelValues,
   overrideModels,
   removeModelRow,
@@ -32,6 +33,11 @@ describe("per-model override table", () => {
       default: 10000,
       "provider/model": 0,
     });
+  });
+
+  it("keeps cells blank when a model name only matches an inherited object property", () => {
+    expect(modelCellValue(undefined, "toString")).toBeUndefined();
+    expect(modelCellValue({ toString: "1h" }, "toString")).toBe("1h");
   });
 
   it("clears a cell to its inherited default instead of retaining the override", () => {

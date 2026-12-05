@@ -25,10 +25,9 @@ function decodeCounterObserver() {
 const key = Symbol.for(${JSON.stringify(V2_STORE_READER_DEBUG_COUNTER_KEY)});
 export default { id: "bounded-reader-observer", async setup(context) {
     globalThis[key] = { decodedRows: 0, operations: {} };
-    await context.session.hook("context", async draft => {
-        // The adapter schedules reconciliation with a zero-delay timer. Yielding to
-        // the timer queue captures its first page before its setImmediate continuation.
-        await new Promise(resolve => setTimeout(resolve, 0));
+    await context.session.hook("context", draft => {
+        // Snapshot when the managed context hook hands back the draft. The
+        // background index walk is not part of building this provider request.
         appendFileSync(${JSON.stringify(trace)}, JSON.stringify({
             sessionID: draft.sessionID,
             counters: globalThis[key],

@@ -247,9 +247,8 @@ test("keeps a project change off the OpenCode 2 wire and transcript while showin
                     .run(from);
             }
             const before = f.source.prepare("SELECT * FROM session_message ORDER BY seq").all();
+            // The context pass delivers the binding notice before returning.
             await f.run([user("tail")]);
-            // Yield so an asynchronous attempt to append a notice would already be recorded.
-            await Bun.sleep(0);
             expect(f.synthetic).not.toHaveBeenCalled();
             expect(f.source.prepare("SELECT * FROM session_message ORDER BY seq").all()).toEqual(
                 before,

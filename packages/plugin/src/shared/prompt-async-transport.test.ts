@@ -97,6 +97,34 @@ function request(signal?: AbortSignal) {
     };
 }
 
+function freezePollClock() {
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+}
+
+const drainHostReplies = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+async function advancePoll(ms: number) {
+    jest.advanceTimersByTime(ms);
+    // Let the mock host replies reach the waiter before driving its next timer.
+    await drainHostReplies();
+}
+
+function observeRun(run: Promise<unknown>) {
+    let result: { status: "fulfilled" | "rejected"; value: unknown } | undefined;
+    void run.then(
+        (value) => {
+            result = { status: "fulfilled", value };
+        },
+        (value: unknown) => {
+            result = { status: "rejected", value };
+        },
+    );
+    return () => result;
+}
+
+afterEach(() => jest.useRealTimers());
+
 describe("supportsPromptAsync", () => {
     test("requires both prompt_async and session status", () => {
         expect(supportsPromptAsync(asyncHost({ plan: ["settle"] }).client)).toBe(true);
@@ -157,15 +185,26 @@ describe("promptAsyncAndWaitForIdle", () => {
     });
 
     test("fails when no run starts within the start grace", async () => {
+        freezePollClock();
         const host = asyncHost({ plan: ["idle-pending"] });
         host.promptAsync.mockImplementation(async () => ({ data: undefined }));
 
-        await expect(
+        const result = observeRun(
             promptAsyncAndWaitForIdle(host.client, request(), {
                 pollIntervalMs: 1,
                 startGraceMs: 20,
             }),
-        ).rejects.toThrow("did not start a run");
+        );
+        await drainHostReplies();
+        await advancePoll(19);
+        expect(result()).toBeUndefined();
+        await advancePoll(1);
+        expect(result()).toEqual({
+            status: "rejected",
+            value: expect.objectContaining({
+                message: expect.stringContaining("did not start a run"),
+            }),
+        });
     });
 
     test("ignores provider errors and retry parts from before the current send", async () => {
@@ -217,15 +256,23 @@ describe("promptAsyncAndWaitForIdle", () => {
     });
 
     test("stops waiting as soon as the caller's signal aborts", async () => {
+        freezePollClock();
         const host = asyncHost({ plan: ["busy"] });
         const controller = new AbortController();
-        setTimeout(() => controller.abort(), 20);
-
-        await expect(
+        const result = observeRun(
             promptAsyncAndWaitForIdle(host.client, request(controller.signal), {
                 pollIntervalMs: 5,
             }),
-        ).rejects.toBeDefined();
+        );
+        await drainHostReplies();
+        await advancePoll(5);
+        expect(host.polls()).toBe(1);
+        expect(result()).toBeUndefined();
+        const reason = new Error("caller cancelled");
+        controller.abort(reason);
+        await drainHostReplies();
+        expect(result()).toEqual({ status: "rejected", value: reason });
+        expect(host.polls()).toBe(1);
     });
 });
 
@@ -253,6 +300,7 @@ describe("dreamer budget on an async child", () => {
         expect(states).toEqual([{ spent: 58, finalizeFired: true, sessionId: "ses-child" }]);
     });
     test("finalizes a zero-usage OpenCode mapper at 58 steps, before the hard ceiling", async () => {
+        freezePollClock();
         const messages: unknown[] = [];
         let sends = 0;
         let aborted = false;
@@ -303,22 +351,28 @@ describe("dreamer budget on an async child", () => {
                 },
             },
         };
-        await promptAsyncAndWaitForIdle(
-            client as never,
-            {
-                ...request(),
-                signal: AbortSignal.timeout(200),
-                body: { ...request().body, agent: "dreamer-memory-mapper" },
-            },
-            {
-                tokenBudget: 3_000_000,
-                pollIntervalMs: 1,
-                startGraceMs: 100,
-                onBudgetUpdate: (state) => states.push(state),
-            },
+        const result = observeRun(
+            promptAsyncAndWaitForIdle(
+                client as never,
+                {
+                    ...request(),
+                    body: { ...request().body, agent: "dreamer-memory-mapper" },
+                },
+                {
+                    tokenBudget: 3_000_000,
+                    pollIntervalMs: 1,
+                    startGraceMs: 100,
+                    onBudgetUpdate: (state) => states.push(state),
+                },
+            ),
         );
+        await drainHostReplies();
+        await advancePoll(1);
         expect(sends).toBe(2);
+        expect(aborted).toBe(true);
         expect(states).toContainEqual(expect.objectContaining({ finalizeFired: true, spent: 0 }));
+        await advancePoll(1);
+        expect(result()).toEqual({ status: "fulfilled", value: undefined });
     });
     test("sums prompt usage across validation retries in the same child", async () => {
         const messages: unknown[] = [];
@@ -527,6 +581,7 @@ describe("dreamer budget on an async child", () => {
         });
     }
     test("finalizes once, refuses two tool calls, and keeps agent and tools unchanged", async () => {
+        freezePollClock();
         const messages: Array<{
             info: {
                 id: string;
@@ -584,16 +639,22 @@ describe("dreamer budget on an async child", () => {
                 },
             },
         } as never;
-        const run = promptAsyncAndWaitForIdle(
-            client,
-            {
-                ...request(),
-                body: { agent: "dreamer-memory-mapper", parts: [{ type: "text", text: "go" }] },
-            },
-            { pollIntervalMs: 1, tokenBudget: 100 },
+        const result = observeRun(
+            promptAsyncAndWaitForIdle(
+                client,
+                {
+                    ...request(),
+                    body: { agent: "dreamer-memory-mapper", parts: [{ type: "text", text: "go" }] },
+                },
+                { pollIntervalMs: 1, tokenBudget: 100 },
+            ),
         );
-        // Wait for the follow-up to be enqueued before simulating the tool hook.
-        while (prompts.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+        await drainHostReplies();
+        await advancePoll(1);
+        // The follow-up has been sent; leave its next status poll parked while
+        // the host attempts the tool calls.
+        expect(prompts).toHaveLength(2);
+        expect(result()).toBeUndefined();
         const before = createDroppedInputToolExecuteBeforeHook();
         await expect(
             before({ sessionID: "ses-child", tool: "read" }, { args: { path: "a" } }),
@@ -601,7 +662,11 @@ describe("dreamer budget on an async child", () => {
         await expect(
             before({ sessionID: "ses-child", tool: "read" }, { args: { path: "b" } }),
         ).rejects.toThrow("Out of token budget");
-        await expect(run).rejects.toThrow("token_budget");
+        await advancePoll(1);
+        expect(result()).toEqual({
+            status: "rejected",
+            value: expect.objectContaining({ message: expect.stringContaining("token_budget") }),
+        });
         expect(prompts).toHaveLength(2);
         expect(capturedTools[0]).not.toBe("[]");
         expect(capturedTools[1]).toBe(capturedTools[0]);
@@ -842,26 +907,32 @@ describe("tool refusals at finalize submission", () => {
 
 describe("prompt_async transport under the retry chain", () => {
     test("our slice stays the only timer and aborts the busy child when it expires", async () => {
+        freezePollClock();
         const host = asyncHost({ plan: ["busy"] });
         const transport = createPromptAsyncTransport(host.client, "ses-child", {
             pollIntervalMs: 5,
         });
         expect(transport).toBeDefined();
 
-        let caught: unknown;
-        try {
-            await promptSyncWithValidatedOutputRetry(host.client, request(), {
+        const result = observeRun(
+            promptSyncWithValidatedOutputRetry(host.client, request(), {
                 transport,
                 timeoutMs: 60,
                 fallbackModels: ["anthropic/claude-sonnet-4-6"],
                 fetchOutput: async () => "unused",
                 validateOutput: (output: string) => output,
-            });
-        } catch (error) {
-            caught = error;
-        }
-
-        expect((caught as Error).message).toBe("prompt timed out after 60ms");
+            }),
+        );
+        await drainHostReplies();
+        await advancePoll(59);
+        expect(host.polls()).toBeGreaterThan(0);
+        expect(host.abort).not.toHaveBeenCalled();
+        expect(result()).toBeUndefined();
+        await advancePoll(1);
+        expect(result()).toEqual({
+            status: "rejected",
+            value: expect.objectContaining({ message: "prompt timed out after 60ms" }),
+        });
         expect(host.promptAsync).toHaveBeenCalledTimes(1);
         expect(host.prompt).not.toHaveBeenCalled();
         expect(host.abort).toHaveBeenCalledWith({ path: { id: "ses-child" } });
@@ -869,13 +940,25 @@ describe("prompt_async transport under the retry chain", () => {
 });
 
 test("an idle accepted user row is not a no-output completion after 30 seconds", async () => {
+    freezePollClock();
     const host = asyncHost({ plan: ["idle-pending"] });
-    await expect(
+    const result = observeRun(
         promptAsyncAndWaitForIdle(host.client, request(), {
-            pollIntervalMs: 1,
-            startGraceMs: 20,
+            pollIntervalMs: 10_000,
+            startGraceMs: 30_000,
         }),
-    ).rejects.toThrow("settled assistant");
+    );
+    await drainHostReplies();
+    await advancePoll(10_000);
+    expect(host.polls()).toBe(1);
+    await advancePoll(10_000);
+    await advancePoll(9_999);
+    expect(result()).toBeUndefined();
+    await advancePoll(1);
+    expect(result()).toEqual({
+        status: "rejected",
+        value: expect.objectContaining({ message: expect.stringContaining("settled assistant") }),
+    });
 });
 
 test("an early child session error preserves DeepSeek's unsupported-model 400 without waiting for an assistant", async () => {

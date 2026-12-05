@@ -519,7 +519,10 @@ fn select_facts(
                AND p.commit_order IS NOT NULL
                AND f.category IN (SELECT value FROM json_each(?4))
                AND f.id NOT IN (SELECT value FROM json_each(?5))
-             ORDER BY p.commit_order, f.id LIMIT ?3"
+               AND NOT {closed}
+             ORDER BY p.commit_order, f.id LIMIT ?3",
+            // A fact of a chat a retire closed is never sent to the model.
+            closed = crate::retire::rows::closed_sql("p.source_session_id")
         ))?
         .query_map(
             params![
@@ -979,8 +982,31 @@ fn charge_stage(
         "UPDATE memory_stage_attempts SET state = ?2 WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
         params![stage, state],
     )?;
+    // A retired session's material it held is gone: its copies go too.
+    crate::retire::scrub::after_close(&tx, stage)?;
     tx.commit()?;
     Ok(true)
+}
+
+/// The checks a reply goes through before it is consumed, and the revoke
+/// it leads to, for the retire's tests: a stage that lost a retired
+/// session's fact is revoked uncharged.
+#[cfg(test)]
+pub(crate) fn consume_check_for_tests(
+    conn: &mut Connection,
+    stage: &str,
+) -> rusqlite::Result<bool> {
+    let request: Value = conn
+        .query_row(
+            "SELECT request_json FROM memory_stage_attempts WHERE stage_key = ?1",
+            params![stage],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|text| serde_json::from_str(&text).unwrap_or(Value::Null))?;
+    if reservations_intact(conn, stage, &request)? {
+        return Ok(false);
+    }
+    revoke(conn, stage, false)
 }
 
 /// Revoke an open stage: its facts go back to `retryable` without spending
@@ -1015,6 +1041,8 @@ fn revoke(conn: &mut Connection, stage: &str, items_unsent: bool) -> rusqlite::R
          WHERE reserved_stage_key = ?1 AND state = 'in_flight'",
         params![stage],
     )?;
+    // A retired session's material it held is gone: its copies go too.
+    crate::retire::scrub::after_close(&tx, stage)?;
     tx.commit()?;
     Ok(true)
 }
@@ -1316,6 +1344,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         "UPDATE memory_stage_attempts SET state = 'resolved' WHERE stage_key = ?1 AND state = 'replied'",
                         params![stage],
                     )?;
+                    // A retired session's material it held is gone: its
+                    // copies go too.
+                    crate::retire::scrub::after_close(&tx, stage)?;
                 }
                 tx.commit()
             })
@@ -1898,10 +1929,15 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         });
                         self.db
                             .with_connection(|conn| {
-                                conn.execute(
+                                let tx = conn.transaction()?;
+                                tx.execute(
                                     "UPDATE memory_check_attempts SET reply_json = ?2, state = 'resolved' WHERE check_key = ?1",
                                     params![key, reply.to_string()],
-                                )
+                                )?;
+                                // A retired chat's fact it decided is gone:
+                                // its copies of that chat's text go too.
+                                crate::retire::scrub::check_closed(&tx, &key)?;
+                                tx.commit()
                             })
                             .map_err(|error| error.to_string())?;
                         reply
@@ -1934,10 +1970,13 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         }
                         self.db
                             .with_connection(|conn| {
-                                conn.execute(
+                                let tx = conn.transaction()?;
+                                tx.execute(
                                     "UPDATE memory_check_attempts SET state = 'transport_failed' WHERE check_key = ?1",
                                     params![key],
-                                )
+                                )?;
+                                crate::retire::scrub::check_closed(&tx, &key)?;
+                                tx.commit()
                             })
                             .map_err(|error| error.to_string())?;
                         return Ok(Ok(Err((

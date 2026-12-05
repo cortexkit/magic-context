@@ -159,6 +159,13 @@ test("artifact consumers start setup immediately and gate tests on artifacts", (
     }
     expect(workflow.jobs["e2e-host-opencode"]!.strategy).toEqual({ "fail-fast": false, matrix: { shard: [0, 1, 2, 3] } });
     expect(workflow.jobs["e2e-host-opencode2"]!.strategy).toEqual({ "fail-fast": false, matrix: { shard: [0, 1, 2], version: openCode2Versions.compatibility } });
+    const omp = workflow.jobs["e2e-host-omp"]!;
+    expect(omp.strategy).toEqual({ "fail-fast": false, matrix: { version: ["18.2.6", "19.4.3"] } });
+    const selectedHost = omp.steps.findIndex((step) =>
+        step.run?.split("\n", 1)[0] === 'bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"');
+    expect(selectedHost).toBeGreaterThan(0);
+    expect(selectedHost).toBeLessThan(omp.steps.findIndex((step) => step.uses === "./.github/actions/restore-ci-dists"));
+    expect(omp.steps[selectedHost]!.run).toContain("scripts/ci/retry-install.py");
 });
 
 test("same-run artifact downloads retry transient failures and guard consumers", () => {
@@ -312,8 +319,8 @@ test("Windows uses an independent archive per native target and feature set", as
     const partCount = Number(windows.env.MC_WINDOWS_LIB_PARTS);
     expect(partCount).toBeGreaterThan(1);
     expect(partition.strategy.matrix.part).toEqual(Array.from({ length: partCount }, (_, index) => index + 1));
-    expect(partCount).toBe(8);
-    expect(JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!)).toEqual([0, 21, 33, 33, 34, 18, 27, 32, 18]);
+    expect(partCount).toBe(10);
+    expect(JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!)).toEqual([0, 33, 34, 18, 18, 21, 18, 18, 18, 32, 33]);
     for (const [job, run] of [[partition, "Run lib partition"], [probe, "Run existing lib probes from the default archive"]] as const) {
         expect(job.needs).toBe(archiveId);
         expect(job.if).toBe("${{ !cancelled() }}");

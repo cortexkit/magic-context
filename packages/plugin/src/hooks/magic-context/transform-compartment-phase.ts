@@ -102,6 +102,7 @@ export function historianJoinFailClosedMessage(input: {
 
 interface RunCompartmentPhaseArgs {
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
+    isHistorianInstanceDisposed?: () => boolean;
     compactionMarkerStrategy?: HiddenCompartmentRunnerDeps["compactionMarkerStrategy"];
     canRunCompartments: boolean;
     fullFeatureMode: boolean;
@@ -479,6 +480,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         return {
             client: args.client,
             hiddenCompletionExecutor: args.hiddenCompletionExecutor,
+            isHistorianInstanceDisposed: args.isHistorianInstanceDisposed,
             compactionMarkerStrategy: args.compactionMarkerStrategy,
             db: args.db,
             sessionId: args.sessionId,
@@ -718,6 +720,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                 {
                     client: args.client,
                     hiddenCompletionExecutor: args.hiddenCompletionExecutor,
+                    isHistorianInstanceDisposed: args.isHistorianInstanceDisposed,
                     compactionMarkerStrategy: args.compactionMarkerStrategy,
                     db: args.db,
                     sessionId: args.sessionId,

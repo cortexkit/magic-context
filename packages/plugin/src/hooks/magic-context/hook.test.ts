@@ -285,6 +285,28 @@ async function reconcileHookSession(
     __setReconciliationSettledForTests(undefined);
 }
 
+async function waitForAutoEmbedDrain(sessionId: string): Promise<void> {
+    const finished = () =>
+        !embedRunStateBySession.has(sessionId) &&
+        (autoEmbedAttemptedBySession.has(sessionId) || autoEmbedRetryAfterBySession.has(sessionId));
+    if (finished()) return;
+    const done = Promise.withResolvers<void>();
+    const remove = embedRunStateBySession.delete.bind(embedRunStateBySession);
+    const deleting = spyOn(embedRunStateBySession, "delete").mockImplementation((id) => {
+        const result = remove(id);
+        if (id === sessionId)
+            queueMicrotask(() => {
+                if (finished()) done.resolve();
+            });
+        return result;
+    });
+    try {
+        await done.promise;
+    } finally {
+        deleting.mockRestore();
+    }
+}
+
 /**
  * Incremental indexing first checks that the session's canonical ordinals are
  * prepared. That check starts a worker and gives it only 250 ms; when it
@@ -745,7 +767,9 @@ describe("magic-context hook", () => {
         // bounded number of times. A long retry delay is a real failure (an
         // error or deferred work) and is not waited out.
         const maxRetryPasses = 3;
-        const maxWaitedRetryDelayMs = 2_000;
+        const maxShortRetryDelayMs = 2_000;
+        let now = Date.now();
+        const clock = spyOn(Date, "now").mockImplementation(() => now);
         // The logger is silent under bun test. Capture its calls so a failed
         // drain reports the original error or deferral, not just its retry time.
         const drainLogs: string[] = [];
@@ -755,21 +779,16 @@ describe("magic-context hook", () => {
             }
         });
         const waitForDrainOutcome = async (): Promise<void> => {
-            const settled = () =>
-                !embedRunStateBySession.has(sessionId) &&
-                (autoEmbedAttemptedBySession.has(sessionId) ||
-                    autoEmbedRetryAfterBySession.has(sessionId));
             let retryPasses = 0;
             let retryDelayMs = 0;
             for (;;) {
-                while (!settled()) {
-                    await new Promise((resolve) => setTimeout(resolve, 10));
-                }
+                await waitForAutoEmbedDrain(sessionId);
                 if (autoEmbedAttemptedBySession.has(sessionId)) break;
-                retryDelayMs = (autoEmbedRetryAfterBySession.get(sessionId) ?? 0) - Date.now();
-                if (retryPasses >= maxRetryPasses || retryDelayMs > maxWaitedRetryDelayMs) break;
+                const retryAt = autoEmbedRetryAfterBySession.get(sessionId) ?? 0;
+                retryDelayMs = retryAt - now;
+                if (retryPasses >= maxRetryPasses || retryDelayMs > maxShortRetryDelayMs) break;
                 retryPasses++;
-                await new Promise((resolve) => setTimeout(resolve, Math.max(0, retryDelayMs) + 10));
+                now = Math.max(now, retryAt);
                 await runTransform();
             }
             // A retry instead of the latch means the drain stopped short.
@@ -810,7 +829,6 @@ describe("magic-context hook", () => {
                 total: 7,
                 embedded: 7,
             });
-            await new Promise((resolve) => setTimeout(resolve, 30));
             expect(userRows()).toEqual([]);
             expect(prompts.prompt).not.toHaveBeenCalled();
             expect(prompts.promptAsync).not.toHaveBeenCalled();
@@ -846,6 +864,7 @@ describe("magic-context hook", () => {
             expect(userRows()).toEqual([]);
         } finally {
             logSpy.mockRestore();
+            clock.mockRestore();
             clearEmbedSessionState(sessionId);
             hostDb.close();
         }
@@ -926,17 +945,9 @@ describe("magic-context hook", () => {
             // the drain was aborted or the embedding identity changed, records
             // completion or a retry. Wait for that outcome rather than a fixed
             // deadline, which a loaded machine can overrun.
-            const drainSettled = () =>
-                !embedRunStateBySession.has(sessionId) &&
-                (autoEmbedAttemptedBySession.has(sessionId) ||
-                    autoEmbedRetryAfterBySession.has(sessionId));
-            while (!drainSettled()) {
-                await new Promise((resolve) => setTimeout(resolve, 10));
-            }
+            await waitForAutoEmbedDrain(sessionId);
             // A retry instead of a latch means the drain stopped short.
             expect(autoEmbedAttemptedBySession.has(sessionId)).toBe(true);
-            await new Promise((resolve) => setTimeout(resolve, 30));
-
             expect(getEmbeddingCoverageStatus(db, projectIdentity, sessionId).session).toEqual({
                 total: 3,
                 embedded: 3,
@@ -1270,6 +1281,11 @@ describe("magic-context hook", () => {
     it("checks the dream schedule in the background after message updates", async () => {
         process.env.XDG_DATA_HOME = makeTempDir("hook-dream-schedule-");
         const promptMocks = createPromptMocks();
+        const retired = Promise.withResolvers<void>();
+        promptMocks.deleteSession.mockImplementation(async () => {
+            retired.resolve();
+            return { data: undefined };
+        });
         const deps = createMockDeps(promptMocks);
         deps.directory = "/repo/project";
         deps.config = {
@@ -1355,7 +1371,7 @@ describe("magic-context hook", () => {
                 },
             });
 
-            await new Promise((resolve) => setTimeout(resolve, 0));
+            await retired.promise;
 
             expect(promptMocks.createSession).toHaveBeenCalledTimes(1);
             expect(promptMocks.deleteSession).toHaveBeenCalledTimes(1); // resolved prompt is safe to retire inline

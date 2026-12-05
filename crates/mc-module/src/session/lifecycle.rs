@@ -159,6 +159,7 @@ impl Session {
             statement_late: false,
             late_statements: 0,
             runner_reads: RunnerReads::default(),
+            agent_recorded: false,
         }
     }
 
@@ -182,6 +183,25 @@ impl Session {
     /// Whether the session's memory context is known yet.
     pub fn has_memory_context(&self) -> bool {
         self.memory_context.is_some()
+    }
+
+    /// Whether the session's memory context was resolved from Entorhinal
+    /// refusing its agent as gone (retired or merged).
+    pub(crate) fn agent_reported_gone(&self) -> bool {
+        self.memory_context
+            .as_ref()
+            .is_some_and(|context| context.agent_gone)
+    }
+
+    /// The session's preset.
+    pub(crate) fn preset(&self) -> crate::catalog::Preset {
+        self.preset
+    }
+
+    /// `true` the first time it is asked for this loaded session, and
+    /// `false` after: the session's agent is recorded once per load.
+    pub(crate) fn take_agent_record(&mut self) -> bool {
+        !std::mem::replace(&mut self.agent_recorded, true)
     }
 
     /// Switch the session to the workspace Entorhinal now places its project

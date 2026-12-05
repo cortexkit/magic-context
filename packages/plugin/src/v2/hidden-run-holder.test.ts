@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { join, sep } from "node:path";
 import { createTestTempDir } from "../shared/test-temp-dir";
@@ -174,8 +174,10 @@ test("a host-normalized location does not make the holder look displaced", async
 
 test("concurrent first holder placements start one archive without waiting for it", async () => {
     const { dir, cleanup } = createTestTempDir("oc2-holder-archive-");
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     const pending = Promise.withResolvers<void>();
     const started = Promise.withResolvers<void>();
+    const holdersCreated = Promise.withResolvers<void>();
     const calls: string[] = [];
     const archive = {
         update: ({ sessionID }: { sessionID: string }) => {
@@ -185,24 +187,33 @@ test("concurrent first holder placements start one archive without waiting for i
         },
         log() {},
     };
-    const create: CreateHolder = async (input) => input;
+    let creates = 0;
+    const create: CreateHolder = async (input) => {
+        if (++creates === 2) holdersCreated.resolve();
+        return input;
+    };
     try {
         const placed = Promise.all([
             hiddenRunPlacement(create, dir, undefined, archive),
             hiddenRunPlacement(create, dir, undefined, archive),
         ]);
-        const [first, second] = await Promise.race([
-            placed,
-            started.promise.then(async () => {
-                await Bun.sleep(125);
-                throw new Error("holder placement waited for the archive");
-            }),
-        ]);
+        let placements: Awaited<typeof placed> | undefined;
+        void placed.then((value) => {
+            placements = value;
+        });
+        await Promise.all([holdersCreated.promise, started.promise]);
+        // Both holder creates have returned. Drain their continuations without
+        // permitting the archive to finish or its timer to expire.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!placements) throw new Error("holder placement waited for the archive");
+        const [first, second] = placements;
         expect(calls).toEqual([first.parentID]);
         expect(second.parentID).toBe(first.parentID);
         expect(second.id).not.toBe(first.id);
     } finally {
         pending.resolve();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        jest.useRealTimers();
         cleanup();
     }
 });
@@ -254,23 +265,44 @@ test("failed archive attempts leave placements usable, retry on the next placeme
 
 test("a stalled archive expires without holding child placement or blocking the next attempt", async () => {
     const { dir, cleanup } = createTestTempDir("oc2-holder-archive-stalled-");
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
     const pending = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
     try {
         let attempts = 0;
         const archive = {
-            update: () => (++attempts === 1 ? pending.promise : Promise.resolve()),
+            update: () => {
+                if (++attempts !== 1) return Promise.resolve();
+                started.resolve();
+                return pending.promise;
+            },
             log() {},
         };
         const create: CreateHolder = async (input) => input;
-        const first = await hiddenRunPlacement(create, dir, undefined, archive);
+        let first: Awaited<ReturnType<typeof hiddenRunPlacement>> | undefined;
+        void hiddenRunPlacement(create, dir, undefined, archive).then((value) => {
+            first = value;
+        });
+        await started.promise;
+        await settle();
+        if (!first) throw new Error("holder placement waited for the archive");
         expect(attempts).toBe(1);
-        // The unresolved host call cannot consume the hidden child setup budget.
-        await Bun.sleep(300);
+
+        jest.advanceTimersByTime(249);
         const second = await hiddenRunPlacement(create, dir, undefined, archive);
         expect(second.parentID).toBe(first.parentID);
+        expect(attempts).toBe(1);
+
+        jest.advanceTimersByTime(1);
+        await settle();
+        const afterExpiry = await hiddenRunPlacement(create, dir, undefined, archive);
+        expect(afterExpiry.parentID).toBe(first.parentID);
         expect(attempts).toBe(2);
     } finally {
         pending.resolve();
+        await settle();
+        jest.useRealTimers();
         cleanup();
     }
 });

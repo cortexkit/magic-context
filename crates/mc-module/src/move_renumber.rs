@@ -1129,8 +1129,10 @@ fn checksum(messages: &[HostMessage]) -> String {
 /// the rewrite moves the ranges of its table (see `Rewrite::ranges`).
 const PARKED_ORDINAL: i64 = 1 << 40;
 
+pub(crate) const PROGRESS_PREFIX: &str = "mode3_renumber:";
+
 pub fn record_key(harness: &str, session: &str) -> String {
-    format!("mode3_renumber:{harness}:{session}")
+    format!("{PROGRESS_PREFIX}{harness}:{session}")
 }
 
 /// Check the endpoint ids a saved plan will leave behind without converting
@@ -1210,6 +1212,10 @@ pub(crate) fn renumber_for_move(
         }
     }
     let plan = crate::move_batches::Plan::default();
+    plan.guard(&[session]);
+    if let Some((_, to)) = destination {
+        plan.guard(&[to]);
+    }
     let record = plan_renumber(conn, harness, session, numbering, &plan, None)?;
     plan.stage(conn, &key, record)
 }

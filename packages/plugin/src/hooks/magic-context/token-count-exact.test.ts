@@ -3,7 +3,7 @@
 import { describe, expect, it } from "bun:test";
 import { createRequire } from "node:module";
 import { estimateTokens } from "./read-session-formatting";
-import { encodeTokensExactly } from "./token-count-exact";
+import { encodeTokensExactly, getMergedPieceCountForTest } from "./token-count-exact";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -84,13 +84,7 @@ describe("exact token counts", () => {
         expect(encodeTokensExactly(tokenizer, text)).toEqual(tokenizer.encode(text, "all"));
     });
 
-    it("counts 3 MB of base64 in time linear in its length", () => {
-        // Nearly every base64 piece is new, so the library's merge cache evicts on
-        // almost every piece once full; its eviction walks past earlier deletions
-        // and 4 MB took about 17 s. The check compares scaling rather than wall
-        // time, because a shared CI runner is several times slower than a laptop:
-        // ten times the input costs about 11x here, while the library's own path
-        // costs about 70x on the same pair.
+    it("counts 3 MB of base64 without per-piece cache evictions", () => {
         const base64Image = (length: number, seed: number): string => {
             const random = rng(seed);
             const bytes = Buffer.alloc(length);
@@ -99,27 +93,76 @@ describe("exact token counts", () => {
             }
             return `data:image/png;base64,${bytes.toString("base64")}`;
         };
-        const timed = (text: string): number => {
-            const started = performance.now();
-            estimateTokens(text);
-            return performance.now() - started;
+        // Tokenizer construction is not part of merge-cache work.
+        estimateTokens("warm the tokenizer");
+        const measure = (text: string) => {
+            const before = getMergedPieceCountForTest();
+            const remove = Map.prototype.delete;
+            let evictions = 0;
+            let tokens: number;
+            Map.prototype.delete = function (key) {
+                evictions += 1;
+                return remove.call(this, key);
+            };
+            try {
+                tokens = estimateTokens(text);
+            } finally {
+                Map.prototype.delete = remove;
+            }
+            return {
+                tokens,
+                merges: getMergedPieceCountForTest() - before,
+                evictions,
+            };
         };
-        // Warm the counter so the small sample doesn't carry first-call setup.
-        estimateTokens(base64Image(24_000, 5));
-        const small = Math.min(timed(base64Image(240_000, 3)), timed(base64Image(240_000, 7)));
-        const large = base64Image(2_400_000, 11);
-        expect(estimateTokens(large)).toBeGreaterThan(1_000_000);
-        expect(timed(large) / small).toBeLessThan(30);
+        const small = measure(base64Image(600_000, 11));
+        // Both inputs cross the cache generation boundary. Deleting the oldest
+        // entry for each miss makes Map's iterator walk past earlier deletions.
+        expect(small.merges).toBeGreaterThan(50_000);
+        expect(small.evictions).toBe(0);
+        const large = measure(base64Image(2_400_000, 11));
+        expect(large.merges).toBeGreaterThan(small.merges);
+        expect(large.merges).toBeLessThanOrEqual(4 * small.merges);
+        expect(large.tokens).toBeGreaterThan(1_000_000);
+        expect(large.evictions).toBe(0);
     }, 60_000);
 
-    it("counts a 300,000-character unbroken run promptly", () => {
-        // The library's merge takes about 0.75 s at 40,000 characters and grows
-        // with the square of the length, so this run would take about 40 s.
+    it("counts a 300,000-character unbroken run without shifting the remaining merge candidates", () => {
         let text = "";
         const random = rng(7);
         while (text.length < 300_000) text += String.fromCharCode(97 + Math.floor(random() * 26));
-        const started = performance.now();
+
+        estimateTokens("warm the tokenizer");
+        function shiftedSlots(piece: string) {
+            const before = getMergedPieceCountForTest();
+            const splice = Array.prototype.splice;
+            let shifted = 0;
+            let tokens: number;
+            Array.prototype.splice = function (
+                this: unknown[],
+                ...args: [start: number, deleteCount?: number, ...items: unknown[]]
+            ) {
+                const [start, removed, ...inserted] = args;
+                if (removed !== undefined && removed !== inserted.length) {
+                    shifted += Math.max(0, this.length - start - removed);
+                }
+                return Reflect.apply(splice, this, args);
+            };
+            try {
+                tokens = estimateTokens(piece);
+            } finally {
+                Array.prototype.splice = splice;
+            }
+            expect(getMergedPieceCountForTest() - before).toBe(1);
+            expect(tokens).toBeGreaterThan(piece.length / 3);
+            return shifted;
+        }
+
+        // The rescan-and-splice merge moves the entire remaining suffix on each
+        // merge. Heap updates must not have that cost even at these smaller sizes.
+        const small = shiftedSlots(text.slice(0, 512));
+        const large = shiftedSlots(text.slice(0, 2048));
+        expect(large).toBeLessThanOrEqual(4 * small + 2048);
         expect(estimateTokens(text)).toBeGreaterThan(100_000);
-        expect(performance.now() - started).toBeLessThan(5_000);
     }, 20_000);
 });

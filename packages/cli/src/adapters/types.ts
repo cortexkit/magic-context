@@ -12,7 +12,12 @@
  * structures; async work lives in the command layer.
  */
 
-export type HarnessKind = "opencode" | "pi" | "omp";
+export const HARNESS_NAMES = { opencode: "OpenCode", pi: "Pi", omp: "Oh My Pi" } as const;
+export type HarnessKind = keyof typeof HARNESS_NAMES;
+
+export function isHarnessKind(value: string): value is HarnessKind {
+    return Object.hasOwn(HARNESS_NAMES, value);
+}
 
 export interface HarnessConfigPaths {
     /** Primary config dir (e.g. `~/.config/opencode`, `~/.pi/agent`). */

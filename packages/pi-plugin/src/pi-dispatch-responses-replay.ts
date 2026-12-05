@@ -1,5 +1,8 @@
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
-import { piResponsesColdReplayable } from "./pi-dispatch-responses-history";
+import {
+	type PiResponsesTextChoices,
+	piResponsesColdReplayable,
+} from "./pi-dispatch-responses-history";
 
 /**
  * Oh My Pi's native replay of an assistant turn's tool calls on the OpenAI
@@ -180,6 +183,7 @@ export interface PiResponsesReplayRow {
 	wireCalls?: (string | undefined)[];
 	wireResults?: (string | undefined)[];
 	responseTexts?: string[];
+	responseTextAlternatives?: Map<number, readonly string[]>;
 }
 
 /** One prepared row of a request plan; an assistant row also carries the plan's texts for it. */
@@ -188,6 +192,7 @@ export type PiResponsesPlanEntry<R extends PiResponsesReplayRow> =
 	| {
 			row: R;
 			texts: readonly string[];
+			textAlternatives?: PiResponsesTextChoices;
 			/** Set when this plan sends the turn's stored items. */
 			replayed?: PiResponsesReplayedCalls;
 	  };
@@ -196,7 +201,7 @@ type ReplayItem<R> =
 	| { kind: "other"; row: R }
 	/** A placeholder output (OMP's repair) has no prepared row. */
 	| { kind: "output"; id: string; row?: R }
-	| { kind: "text"; text: string; source: R }
+	| { kind: "text"; text: string; alternatives?: readonly string[]; source: R }
 	| { kind: "call"; id: string; wire: string; source: R };
 
 type BatchKind = "call" | "output" | "assistant-message" | "other";
@@ -338,15 +343,20 @@ export function piResponsesReplayRows<R extends PiResponsesReplayRow>(
 			items.push({ kind: "output", id: wire, row });
 			continue;
 		}
-		const { texts, replayed } = entry;
+		const { texts, textAlternatives, replayed } = entry;
+		const textItem = (index: number): ReplayItem<R> => ({
+			kind: "text",
+			text: texts[index],
+			alternatives: textAlternatives?.get(index),
+			source: row,
+		});
 		if (replayed) {
 			const textSlots = replayed.order.filter((kind) => kind === "text");
 			if (textSlots.length !== texts.length) return undefined;
 			let text = 0;
 			let call = 0;
 			for (const kind of replayed.order) {
-				if (kind === "text")
-					items.push({ kind: "text", text: texts[text++], source: row });
+				if (kind === "text") items.push(textItem(text++));
 				else {
 					items.push({
 						kind: "call",
@@ -359,7 +369,8 @@ export function piResponsesReplayRows<R extends PiResponsesReplayRow>(
 			}
 			continue;
 		}
-		for (const text of texts) items.push({ kind: "text", text, source: row });
+		for (let index = 0; index < texts.length; index++)
+			items.push(textItem(index));
 		for (let index = 0; index < row.calls.length; index++) {
 			const wire = row.wireCalls?.[index];
 			if (wire === undefined) return undefined;
@@ -398,8 +409,14 @@ export function piResponsesReplayRows<R extends PiResponsesReplayRow>(
 			open = assistant(item.source);
 			rows.push(open);
 		}
-		if (item.kind === "text") open.responseTexts?.push(item.text);
-		else {
+		if (item.kind === "text") {
+			const index = open.responseTexts?.length;
+			if (index !== undefined && item.alternatives !== undefined) {
+				open.responseTextAlternatives ??= new Map();
+				open.responseTextAlternatives.set(index, item.alternatives);
+			}
+			open.responseTexts?.push(item.text);
+		} else {
 			open.calls.push(item.id);
 			open.wireCalls?.push(item.wire);
 		}

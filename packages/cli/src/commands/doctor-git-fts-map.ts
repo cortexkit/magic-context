@@ -12,6 +12,8 @@ import {
     ensureStorageDirectorySync,
     writeStorageFileSync,
 } from "@magic-context/core/shared/storage-permissions";
+import { hasHelpFlag, helpHint, renderHelp } from "../lib/cli-help";
+import { commandTokens } from "../lib/cli-options";
 import {
     getPersistedSchemaVersion,
     openExistingContextDatabase,
@@ -236,19 +238,18 @@ export function runDoctorGitFtsMap(
 }
 
 export function runDoctorGitFtsMapCli(args: string[]): number {
-    if (args.includes("--help") || args.includes("-h")) {
-        console.log(
-            "Usage: magic-context doctor git-fts-map [--repair] [--backup-root <dir>]\nRead-only inventory diagnosis by default. --repair requires all hosts stopped and backs up both stores before rewriting only the map. Never rebuilds FTS or advances a schema ledger.",
-        );
+    if (hasHelpFlag(args)) {
+        console.log(renderHelp("doctor git-fts-map"));
         return 0;
     }
     const options: Options = {};
-    for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--repair") options.repair = true;
-        else if (args[i] === "--backup-root" && args[i + 1] && !args[i + 1]?.startsWith("--"))
-            options.backupRoot = args[++i];
+    for (const token of commandTokens("doctor git-fts-map", args)) {
+        if (token.kind === "option" && token.name === "--repair") options.repair = true;
+        else if (token.kind === "option" && token.name === "--backup-root" && token.value)
+            options.backupRoot = token.value;
         else {
-            console.error(`Unknown/incomplete git-fts-map option: ${args[i]}`);
+            console.error(`Unknown/incomplete git-fts-map option: ${token.raw}`);
+            console.error(helpHint("doctor git-fts-map"));
             return 2;
         }
     }

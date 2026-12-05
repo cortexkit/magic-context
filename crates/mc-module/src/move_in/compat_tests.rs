@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "finished_store_pin.rs"]
+mod finished_store_pin;
 use crate::summary::stretch::{fingerprint, writer_input};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -71,11 +74,13 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
         params![request.session.runner, request.session.harness, request.session.session]).unwrap();
     conn.execute("VACUUM INTO ?1", [without_receipt.to_str().unwrap()])
         .unwrap();
+    // The full-store pin guards this schema's layout and data. Equality
+    // with the schema-113 mover is checked separately by its projected pin.
     compare_pin(
         "MC_CAPTURE_MOVE_COMPAT",
         include_str!("../../testdata/harness-change-move/same-id-bytes.sha256"),
         [
-            ("context.db rows", canonical_context(&context)),
+            ("context.db rows", canonical_context(&context, false)),
             (
                 "sessions.db without move_reply",
                 std::fs::read(without_receipt).unwrap(),
@@ -85,9 +90,23 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
             ("fence", serde_json::to_vec::<Value>(&fence).unwrap()),
         ],
     );
+    compare_pin(
+        "MC_CAPTURE_SAME_ID_113",
+        include_str!("../../testdata/harness-change-move/same-id-113.sha256"),
+        [(
+            "context.db projected rows",
+            canonical_context(&context, true),
+        )],
+    );
 }
 
-fn canonical_context(path: &std::path::Path) -> Vec<u8> {
+fn canonical_context(path: &std::path::Path, only_113: bool) -> Vec<u8> {
+    use rusqlite::types::Value::Text;
+
+    use crate::context_migrations::retire_114::TABLES;
+    use crate::move_batches::GUARD;
+    use crate::retire::rows::PLAN_EPOCH_KEY;
+
     let conn = Connection::open(path).unwrap();
     let mut list = conn
         .prepare("SELECT name FROM pragma_table_list WHERE schema='main' ORDER BY name")
@@ -99,22 +118,70 @@ fn canonical_context(path: &std::path::Path) -> Vec<u8> {
         .unwrap();
     let mut image = Vec::new();
     for table in tables {
+        if only_113 && TABLES.contains(&table.as_str()) {
+            continue;
+        }
         // Pin both the inventory and the full physical column list. A new
         // table or column changes this hash even when it contains no data.
         let name = crate::move_batches::quoted(&table);
         let mut stmt = conn.prepare(&format!("SELECT * FROM {name}")).unwrap();
         let columns = stmt.column_count();
         let names = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
-        let mut rows = stmt
+        let rows = stmt
             .query_map([], |row| {
                 (0..columns)
                     .map(|column| row.get::<_, rusqlite::types::Value>(column))
                     .collect::<Result<Vec<_>, _>>()
-                    .map(|values| format!("{values:?}"))
             })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .filter_map(|mut row| {
+                if only_113 {
+                    match (table.as_str(), row.as_mut_slice()) {
+                        ("sqlite_schema", [_, _, Text(owner), ..])
+                            if TABLES.contains(&owner.as_str()) =>
+                        {
+                            return None
+                        }
+                        ("sqlite_schema", [_, _, _, page, _]) => {
+                            // SQLite can move a table or index to a different
+                            // page without changing its catalog definition.
+                            *page = rusqlite::types::Value::Integer(0);
+                        }
+                        ("schema_migrations", [rusqlite::types::Value::Integer(114), ..]) => {
+                            return None
+                        }
+                        ("schema_migrations_meta", [Text(key), Text(value)]) => {
+                            if key == PLAN_EPOCH_KEY {
+                                return None;
+                            }
+                            if [
+                                crate::move_in::RUNNER_PROGRESS_PREFIX,
+                                crate::move_renumber::PROGRESS_PREFIX,
+                                crate::move_in::REKEY_PROGRESS_PREFIX,
+                                "agent_data_install:",
+                            ]
+                            .iter()
+                            .any(|prefix| key.starts_with(prefix))
+                            {
+                                if let Ok(Value::Object(mut members)) = serde_json::from_str(value)
+                                {
+                                    members.remove(GUARD);
+                                    let mut canonical = Value::Object(members);
+                                    canonical.sort_all_objects();
+                                    *value = canonical.to_string();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(format!("{row:?}"))
+            })
+            .collect();
         rows.sort_unstable();
         image.push((table, names, rows));
     }
@@ -184,15 +251,32 @@ fn runner_only_move_preserves_base_store_reply_and_view_bytes() {
     .unwrap_err();
     assert!(refusal.starts_with("session_already_moved:"), "{refusal}");
     drop(store);
+    // The logical pin covers every readable row, including rowids. The
+    // physical pin also catches changes to data SQLite no longer references.
+    let context_bytes = read(&context);
+    finished_store_pin::assert_finished_context(
+        &context,
+        include_str!("../../testdata/harness-change-move/runner-only-full.json"),
+    );
+    // The physical file pin includes the current migration and bookkeeping.
+    // Only the projected rows pin compares this store with the schema-113 mover.
     compare_pin(
         "MC_CAPTURE_RUNNER_ONLY_COMPAT",
         include_str!("../../testdata/harness-change-move/runner-only-bytes.sha256"),
         [
-            ("context.db", read(&context)),
+            ("context.db", context_bytes),
             ("sessions.db", read(&state)),
             ("reply", serde_json::to_vec(&moved).unwrap()),
             ("view", serde_json::to_vec(&moved.view).unwrap()),
         ],
+    );
+    compare_pin(
+        "MC_CAPTURE_RUNNER_ONLY_113",
+        include_str!("../../testdata/harness-change-move/runner-only-113.sha256"),
+        [(
+            "context.db projected rows",
+            canonical_context(&context, true),
+        )],
     );
 }
 

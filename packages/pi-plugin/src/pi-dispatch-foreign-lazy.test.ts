@@ -52,10 +52,44 @@ test("argument identity threshold includes 64 characters and excludes 63", () =>
 		const result = piCheckPreparedDispatch(wire(body), prepared, evidence);
 		if (size === 64)
 			expect(result.mismatch).toContain(
-				"another extension added a message identical to session content",
+				"foreign rule=3 reason=session-content count=0",
 			);
 		else expect(result.mismatch).toBeUndefined();
 	}
+});
+
+const unattributed =
+	"a message in the request is identical to session content at another position; this check cannot tell what added it";
+test.each([
+	0, 1,
+])("session-content refusal stays neutral with %i other candidate rows", (count) => {
+	const prior = { ...prompt, content: "previous session message" };
+	const evidence = piForeignEvidence(
+		{ getEntries: () => [{ type: "message", id: "prior", message: prior }] },
+		[prompt],
+	);
+	piProtectPreparedRows(evidence, managed, prepared);
+	const payload = wire(prior.content);
+	if (count) payload.messages.unshift({ role: "user", content: "added row" });
+	const refusal = piCheckPreparedDispatch(payload, prepared, evidence).mismatch;
+	expect(refusal).toContain(
+		`foreign rule=3 reason=session-content count=${count} chars=${count * "added row".length};`,
+	);
+	expect(refusal).toContain(unattributed);
+	expect(refusal).not.toContain("another extension");
+});
+
+test("the other candidate row is accepted without the matching session row", () => {
+	const prior = { ...prompt, content: "previous session message" };
+	const evidence = piForeignEvidence(
+		{ getEntries: () => [{ type: "message", id: "prior", message: prior }] },
+		[prompt],
+	);
+	piProtectPreparedRows(evidence, managed, prepared);
+	const result = piCheckPreparedDispatch(wire("added row"), prepared, evidence);
+	expect(result.mismatch).toBeUndefined();
+	expect(result.foreign?.count).toBe(1);
+	expect(result.foreign?.chars).toBe(9);
 });
 
 test("unknown message roles fail closed even when they were cut from the prepared turn", () => {

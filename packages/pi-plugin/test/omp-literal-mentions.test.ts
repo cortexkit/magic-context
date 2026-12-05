@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,9 +7,9 @@ import { closeDatabase } from "../../plugin/src/features/magic-context/storage";
 import { PiSubagentRunner } from "../src/subagent-runner";
 import { MockProvider } from "../../e2e-tests/src/mock-provider/server";
 
-for (const delivery of ["argv", "stdin"] as const) {
+describe("OMP child message on stdin", () => {
     for (const mention of ["internal", "existing-file"] as const) {
-        it(`real OMP ${delivery} neutralizes ${mention} mentions`, async () => {
+        it(`neutralizes ${mention} mentions`, async () => {
             const parent = join(realpathSync(tmpdir()), "magic-context", "issue-779");
             mkdirSync(parent, { recursive: true });
             const root = mkdtempSync(join(parent, "mentions-"));
@@ -59,12 +59,12 @@ for (const delivery of ["argv", "stdin"] as const) {
                     const opened = execFileSync("lsof", ["-Fn", "-p", String(pid)], { encoding: "utf8" });
                     const databases = opened.split("\n").filter((line) => /^n.*\.db(?:-wal|-shm)?$/.test(line)).map((line) => line.slice(1));
                     expect(databases.every((path) => path.startsWith(`${root}/`))).toBe(true);
-                    console.log(`OMP ${delivery} ${mention} lsof pid=${pid} databases=${JSON.stringify(databases)}`);
+                    console.log(`OMP stdin ${mention} lsof pid=${pid} databases=${JSON.stringify(databases)}`);
                     isolated = true;
                 };
                 mock.addMatcher(() => { inspectFiles(); return null; });
                 const events: Array<Record<string, unknown>> = [];
-                const runner = new PiSubagentRunner({ invocation, platform: delivery === "stdin" ? "win32" : "linux", subagentExtensions: [] });
+                const runner = new PiSubagentRunner({ invocation, subagentExtensions: [] });
                 const result = await runner.run({
                     agent: "historian", model: "mock/mock-model", systemPrompt: "Reply once with the requested text.",
                     userMessage: mention === "internal" ? "see @skill://name here" : "see @mentioned.txt here",
@@ -76,7 +76,7 @@ for (const delivery of ["argv", "stdin"] as const) {
                 });
                 const end = events.find((event) => event.type === "agent_end");
                 const messages = end?.messages as Array<{ role: string }> | undefined;
-                console.log(`OMP ${pkg.version} ${delivery} ${mention}: ${JSON.stringify({ result, agent_end: !!end, roles: messages?.map((message) => message.role), fileMention: messages?.filter((message) => message.role === "fileMention") })}`);
+                console.log(`OMP ${pkg.version} stdin ${mention}: ${JSON.stringify({ result, agent_end: !!end, roles: messages?.map((message) => message.role), fileMention: messages?.filter((message) => message.role === "fileMention") })}`);
                 expect(isolated).toBe(true);
                 expect(result).toMatchObject({ ok: true, assistantText: "Copied @skill://name and plain @agent://foo" });
                 expect(end).toBeDefined();
@@ -91,4 +91,4 @@ for (const delivery of ["argv", "stdin"] as const) {
             }
         }, 60_000);
     }
-}
+});

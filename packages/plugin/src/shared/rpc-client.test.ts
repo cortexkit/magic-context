@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -96,7 +96,7 @@ async function waitFor(condition: () => boolean, label: string, timeoutMs = 2_00
         if (condition()) return;
         await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    throw new Error(`Timed out waiting for ${label}`);
+    throw new Error(`Watchdog: still waiting for ${label}`);
 }
 
 async function openSocket(
@@ -110,7 +110,10 @@ async function openSocket(
               headers: { Authorization: `Bearer ${token}` },
           });
     await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error("socket open timed out")), 2_000);
+        const timeout = setTimeout(
+            () => reject(new Error("Watchdog: waiting for RPC socket open")),
+            2_000,
+        );
         ws.addEventListener(
             "open",
             () => {
@@ -139,7 +142,7 @@ function waitForJsonMessage<T extends { type?: string }>(
     return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
             ws.removeEventListener("message", onMessage);
-            reject(new Error("socket message timed out"));
+            reject(new Error("Watchdog: waiting for a matching RPC socket message"));
         }, timeoutMs);
         const onMessage = (event: MessageEvent) => {
             let message: T;
@@ -326,23 +329,32 @@ describe("MagicContextRpcClient", () => {
             };
             if (message.type === "notification") notifications.push(message.notification);
         });
+        const hello = async (sessionId: string) => {
+            const ack = waitForJsonMessage(ws, (message) => message.type === "hello-ack");
+            ws.send(JSON.stringify({ type: "hello", token: record?.token, sessionId }));
+            await ack;
+        };
 
         try {
-            ws.send(JSON.stringify({ type: "hello", token: record?.token, sessionId: "ses_A" }));
-            await waitForJsonMessage(ws, (message) => message.type === "hello-ack");
+            await hello("ses_A");
             expect(isTuiConnected("ses_A")).toBe(true);
 
-            ws.send(JSON.stringify({ type: "hello", token: record?.token, sessionId: "ses_B" }));
-            await waitForJsonMessage(ws, (message) => message.type === "hello-ack");
+            await hello("ses_B");
             expect(isTuiConnected("ses_A")).toBe(false);
             expect(isTuiConnected("ses_B")).toBe(true);
 
-            ws.send(JSON.stringify({ type: "hello", token: record?.token, sessionId: "ses_B" }));
-            await waitForJsonMessage(ws, (message) => message.type === "hello-ack");
-            pushNotification("live", { ok: true }, "ses_B");
-            await waitFor(() => notifications.length >= 1, "one live notification");
-            await new Promise((resolve) => setTimeout(resolve, 50));
-            expect(notifications).toHaveLength(1);
+            await hello("ses_B");
+            pushNotification("live", { ok: true }, "ses_B", { liveOnly: true });
+            // The next ack follows every live send on the same socket. The live-only
+            // push is not replayed by this hello, so any duplicate came from a live sink.
+            await hello("ses_B");
+            expect(notifications).toEqual([
+                expect.objectContaining({
+                    type: "live",
+                    sessionId: "ses_B",
+                    payload: { ok: true },
+                }),
+            ]);
 
             ws.close();
             await waitFor(() => !isTuiConnected(), "socket sink cleanup");
@@ -438,11 +450,32 @@ describe("MagicContextRpcClient", () => {
         await closeServer(dead);
         writePortFile(storageDir, directory, port);
 
-        const client = new MagicContextRpcClient(storageDir, directory);
-        await expect(client.call("value")).rejects.toThrow(
-            "Magic Context RPC server not available",
+        jest.useFakeTimers({ doNotFake: ["queueMicrotask", "setImmediate"] });
+        const schedule = setTimeout;
+        let retries = 0;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(
+            (callback, ms, ...args) => {
+                const handle = schedule(callback, ms, ...args);
+                if (ms === 500) {
+                    retries++;
+                    // A failed health probe schedules its own backoff. Keep probe
+                    // deadlines parked until the real socket has refused the connection.
+                    queueMicrotask(() => jest.advanceTimersByTime(500));
+                }
+                return handle;
+            },
         );
-    }, 20_000);
+        try {
+            const client = new MagicContextRpcClient(storageDir, directory);
+            await expect(client.call("value")).rejects.toThrow(
+                "Magic Context RPC server not available",
+            );
+            expect(retries).toBe(27);
+        } finally {
+            timer.mockRestore();
+            jest.useRealTimers();
+        }
+    });
 
     test("re-resolves and retries transient 5xx responses", async () => {
         const storageDir = makeTempDir();

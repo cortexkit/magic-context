@@ -63,14 +63,6 @@ function providerFor(endpoint: string, maxInputTokens?: number): OpenAICompatibl
     });
 }
 
-async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!condition()) {
-        if (Date.now() > deadline) throw new Error("condition not reached in time");
-        await Bun.sleep(5);
-    }
-}
-
 const flushEmbeddings = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe("OpenAICompatibleEmbeddingProvider HTTP 429 back-pressure", () => {
@@ -91,25 +83,45 @@ describe("OpenAICompatibleEmbeddingProvider HTTP 429 back-pressure", () => {
             index === 0 ? { status: 429, headers: { "Retry-After": "2" } } : { status: 200 },
         );
         const provider = providerFor(server.endpoint, 8_000);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const started = Date.now();
+        const cooldown = Promise.withResolvers<void>();
+        const logged = spyOn(logger, "log").mockImplementation((message) => {
+            if (message.includes("rate limited (HTTP 429)")) cooldown.resolve();
+        });
+        const sent = spyOn(globalThis, "fetch");
+        const controller = new AbortController();
+        try {
+            const first = provider.embedBatch(["alpha", "beta"], controller.signal);
+            expect(await Promise.race([cooldown.promise.then(() => "cooldown"), first])).toBe(
+                "cooldown",
+            );
+            expect(provider._getRateLimitedUntil()).toBe(started + 2_000);
+            // Both the retry and a new background batch must be held until Retry-After.
+            const second = provider.embedBatch(["gamma"], controller.signal, "passage");
+            await flushEmbeddings();
+            jest.advanceTimersByTime(1_999);
+            await flushEmbeddings();
+            // HTTP delivery can lag behind dispatch, so inspect the calls at the client.
+            expect(sent).toHaveBeenCalledTimes(1);
+            jest.advanceTimersByTime(1);
+            await flushEmbeddings();
+            expect(sent).toHaveBeenCalledTimes(3);
 
-        const first = provider.embedBatch(["alpha", "beta"]);
-        await waitFor(() => provider._getRateLimitedUntil() > 0);
-        // A second background batch issued during the cooldown must also wait.
-        const second = provider.embedBatch(["gamma"], undefined, "passage");
-
-        const [firstVectors, secondVectors] = await Promise.all([first, second]);
-
-        expect(firstVectors.every((vector) => vector !== null)).toBe(true);
-        expect(secondVectors.every((vector) => vector !== null)).toBe(true);
-        const [rateLimitedAt, ...afterCooldown] = server.arrivals;
-        expect(afterCooldown).toHaveLength(2);
-        // Zero requests inside the 2 s window that Retry-After asked for.
-        for (const arrival of afterCooldown) {
-            expect(arrival - (rateLimitedAt as number)).toBeGreaterThanOrEqual(1_990);
+            const [firstVectors, secondVectors] = await Promise.all([first, second]);
+            expect(firstVectors).toHaveLength(2);
+            expect(firstVectors.every((vector) => vector !== null)).toBe(true);
+            expect(secondVectors).toHaveLength(1);
+            expect(secondVectors[0]).not.toBeNull();
+            expect(server.arrivals).toEqual([started, started + 2_000, started + 2_000]);
+            expect(provider._getCircuitState()).toBe("closed");
+            expect(provider._getFailureCount()).toBe(0);
+            expect(provider.getLastFailureReason()).toBeNull();
+        } finally {
+            controller.abort();
+            sent.mockRestore();
+            logged.mockRestore();
         }
-        expect(provider._getCircuitState()).toBe("closed");
-        expect(provider._getFailureCount()).toBe(0);
-        expect(provider.getLastFailureReason()).toBeNull();
     });
 
     test("429s never count toward the circuit breaker", async () => {
@@ -246,12 +258,18 @@ describe("OpenAICompatibleEmbeddingProvider HTTP 429 back-pressure", () => {
         server = startFakeEmbeddingServer(() => ({ status: 429 }));
         const provider = providerFor(server.endpoint, 8_000);
 
-        const before = Date.now();
-        expect(await provider.embed("query", undefined, "query")).toBeNull();
-        const after = Date.now();
-        const until = provider._getRateLimitedUntil();
-        expect(until - after).toBeGreaterThanOrEqual(1_000 - (after - before));
-        expect(until - before).toBeLessThanOrEqual(1_250 + (after - before));
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const start = Date.parse("2026-01-01T00:00:00Z");
+        jest.setSystemTime(start);
+        const jitter = spyOn(Math, "random").mockReturnValue(0.5);
+        try {
+            // HTTP delivery still runs normally. Only the cooldown's clock and
+            // jitter are fixed, so the first 429 always records the same deadline.
+            expect(await provider.embed("query", undefined, "query")).toBeNull();
+            expect(provider._getRateLimitedUntil()).toBe(start + 1_125);
+        } finally {
+            jitter.mockRestore();
+        }
     });
 
     test("one log line per cooldown, not per rate-limited call", async () => {

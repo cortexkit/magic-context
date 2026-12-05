@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -80,7 +80,9 @@ import { getActiveCompartmentRun, registerActiveCompartmentRun } from "./compart
 import { createToolExecuteAfterHook } from "./hook-handlers";
 import { HOST_BREAKDOWN_KEY, HOST_BREAKDOWN_VERSION } from "./host-token-breakdown";
 import { injectM0M1 } from "./inject-compartments";
-import { captureSlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
+import { loadPersistedLkgSlot, saveLkgSlotToDb } from "./lkg-persist";
+import * as lkgServedMarker from "./lkg-served-marker";
+import { captureSlot, getInMemorySlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
 import { onNoteTrigger } from "./note-nudger";
 import { requestPendingMaterialization } from "./pending-materialization";
 import { __ignoredNotificationTest } from "./send-session-notification";
@@ -297,8 +299,13 @@ for (const generation of ["v1", "v2"] as const) {
                 parts: [{ type: "text", text: "A real user question to account for." }],
             },
         ];
-        await transform({}, { messages });
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            await transform({}, { messages });
+            jest.advanceTimersByTime(0);
+        } finally {
+            jest.useRealTimers();
+        }
         const row = db
             .prepare("SELECT value FROM session_render_cache WHERE session_id=? AND cache_key=?")
             .get(sessionId, HOST_BREAKDOWN_KEY) as { value: string };
@@ -1616,26 +1623,31 @@ describe("createTransform", () => {
                 parts: [{ type: "text", text: "record this pass" }],
             },
         ];
-        const bindDecision = async (messageId: string): Promise<void> => {
-            expect(
-                scheduleOpenCodeTransformDecisionWrite({
-                    db,
-                    sessionId,
-                    messageId,
-                    inputTokens: 40_000,
-                }),
-            ).toBe(true);
-            await new Promise((resolve) => setTimeout(resolve, 5));
+        const bindDecision = (messageId: string): void => {
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            try {
+                expect(
+                    scheduleOpenCodeTransformDecisionWrite({
+                        db,
+                        sessionId,
+                        messageId,
+                        inputTokens: 40_000,
+                    }),
+                ).toBe(true);
+                jest.advanceTimersByTime(0);
+            } finally {
+                jest.useRealTimers();
+            }
         };
 
         await transform({}, { messages: messages() });
-        await bindDecision("decision-response-a");
+        bindDecision("decision-response-a");
         liveModelBySession.set(sessionId, {
             providerID: "test-provider",
             modelID: "model-b",
         });
         await transform({}, { messages: messages() });
-        await bindDecision("decision-response-b");
+        bindDecision("decision-response-b");
 
         const rows = db
             .prepare(
@@ -1662,6 +1674,158 @@ describe("createTransform", () => {
             },
         ]);
         expect(rows[0]?.materialize_reason).not.toBe(rows[1]?.materialize_reason);
+    });
+
+    it("a pass that captures after the last-good drain still gets its ordinary save", async () => {
+        useTempDataHome("last-good-after-drain-");
+        const db = openDatabase()!;
+        const sessionId = "last-good-after-drain";
+        const transform = createTransform({
+            db,
+            tagger: createTagger(),
+            scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+            contextUsageMap: new Map(),
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+            trackLastGoodForDispose: true,
+        });
+        // The transform's drain must not suppress a deferred save if a pass
+        // reaches capture after the drain has run.
+        transform.disposeLastGood();
+        await transform(
+            {},
+            {
+                messages: [
+                    {
+                        info: { id: "late-user", role: "user", sessionID: sessionId },
+                        parts: [{ type: "text", text: "A request served after the drain." }],
+                    },
+                ],
+            },
+        );
+        const capture = getInMemorySlot(sessionId);
+        expect(capture?.lastInputMessageId).toBe("late-user");
+        const { fullCoverage, servedCaptureWithheld, ...storedCapture } = capture!;
+        expect(servedCaptureWithheld).toBeUndefined();
+        await new Promise<void>((done) => setImmediate(done));
+        expect(loadPersistedLkgSlot(db, sessionId)).toEqual(storedCapture);
+        expect(lkgServedMarker.readServedMarker(db, sessionId)?.fullCoverage).toBe(fullCoverage);
+    });
+
+    function lastGoodDisposalFixture(sessionId: string) {
+        useTempDataHome("last-good-dispose-");
+        const db = openDatabase()!;
+        const databaseFile = db.prepare("PRAGMA database_list").get() as { file: string };
+        const sibling = new Database(databaseFile.file);
+        const transform = createTransform({
+            db,
+            tagger: createTagger(),
+            scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+            contextUsageMap: new Map(),
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+            trackLastGoodForDispose: true,
+        });
+        const prior = {
+            capturedAt: 1,
+            jsonPrefix: '[{"text":"the sibling\'s given request"}]',
+            inputIdSeq: [],
+            inputContentDigests: [],
+            lastInputMessageId: "previous-user",
+            modelKey: null,
+            providerKey: null,
+            servedCaptureId: lkgServedMarker.recordServedCapture(sibling, sessionId, true),
+        };
+        expect(prior.servedCaptureId).toBeDefined();
+        expect(saveLkgSlotToDb(sibling, sessionId, prior)).toBe(true);
+        const serve = () =>
+            transform(
+                {},
+                {
+                    messages: [
+                        {
+                            info: { id: "current-user", role: "user", sessionID: sessionId },
+                            parts: [
+                                { type: "text", text: "The request this instance just served." },
+                            ],
+                        },
+                    ],
+                },
+            );
+        const storedPair = () => ({
+            slot: db.prepare("SELECT * FROM lkg_slots WHERE session_id = ?").get(sessionId),
+            chunks: db
+                .prepare("SELECT * FROM lkg_slot_chunks WHERE session_id = ? ORDER BY chunk")
+                .all(sessionId),
+            marker: db
+                .prepare("SELECT * FROM lkg_served_markers WHERE session_id = ?")
+                .get(sessionId),
+        });
+        return { db, sibling, transform, prior, serve, storedPair };
+    }
+
+    it("shutdown leaves another writer's certified pair untouched when the newer served capture has no marker", async () => {
+        const sessionId = "last-good-unowned-on-shutdown";
+        const { db, sibling, transform, prior, serve, storedPair } =
+            lastGoodDisposalFixture(sessionId);
+        const record = spyOn(lkgServedMarker, "recordServedCapture").mockReturnValueOnce(undefined);
+        try {
+            await serve();
+            const capture = getInMemorySlot(sessionId)!;
+            expect(capture.capturedAt).toBeGreaterThan(prior.capturedAt);
+            expect(capture.lastInputMessageId).toBe("current-user");
+            expect(capture.servedCaptureId).toBeUndefined();
+            expect(capture.servedCaptureWithheld).toBeUndefined();
+            const before = storedPair();
+            expect(before.slot).toMatchObject({ served_capture_id: prior.servedCaptureId });
+            expect(before.marker).toMatchObject({ served_capture_id: prior.servedCaptureId });
+            const changes = db.prepare("SELECT total_changes() AS count");
+            const beforeChanges = changes.get();
+            transform.disposeLastGood();
+            await new Promise<void>((done) => setImmediate(done));
+            expect(changes.get()).toEqual(beforeChanges);
+            expect(storedPair()).toEqual(before);
+        } finally {
+            record.mockRestore();
+            sibling.close();
+        }
+    });
+
+    it.each([
+        -1, 0, 1,
+    ])("shutdown saves an owned capture only if its stored timestamp is strictly older (%i)", async (offset) => {
+        const sessionId = `last-good-owned-on-shutdown-${offset}`;
+        const { db, sibling, transform, prior, serve, storedPair } =
+            lastGoodDisposalFixture(sessionId);
+        try {
+            await serve();
+            const capture = getInMemorySlot(sessionId)!;
+            expect(capture.servedCaptureId).toBeDefined();
+            expect(capture.servedCaptureId).not.toBe(prior.servedCaptureId);
+            db.prepare("UPDATE lkg_slots SET captured_at = ? WHERE session_id = ?").run(
+                capture.capturedAt + offset,
+                sessionId,
+            );
+            const before = storedPair();
+            transform.disposeLastGood();
+            if (offset < 0) {
+                expect(loadPersistedLkgSlot(db, sessionId)?.jsonPrefix).toBe(capture.jsonPrefix);
+                expect(lkgServedMarker.checkLkgDurability(db, sessionId)).toEqual({
+                    durable: true,
+                    servedCaptureId: capture.servedCaptureId,
+                });
+            } else {
+                expect(storedPair()).toEqual(before);
+            }
+        } finally {
+            sibling.close();
+        }
     });
 
     it("captures distinct LKG prefixes and token telemetry consumed by sidebar snapshots", async () => {
@@ -4031,6 +4195,21 @@ describe("createTransform protected tail", () => {
 });
 
 describe("createTransform shrinking model-switch overflow pre-arm", () => {
+    async function expectNoProactiveArm(runPass: () => Promise<unknown>): Promise<void> {
+        const log = spyOn(loggerModule, "sessionLog");
+        try {
+            await runPass();
+            // A tiny fixture can clear an erroneous arm in the same pass.
+            expect(
+                log.mock.calls.some(([, message]) =>
+                    String(message).includes("arming overflow recovery proactively"),
+                ),
+            ).toBe(false);
+        } finally {
+            log.mockRestore();
+        }
+    }
+
     const OLD_MODEL = { providerID: "anthropic", modelID: "claude-big-512k" };
     const NEW_MODEL = { providerID: "openai", modelID: "gpt-5.5" };
     const NEW_KEY = "openai/gpt-5.5";
@@ -4138,7 +4317,6 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
         const log = spyOn(loggerModule, "sessionLog");
         try {
             await transform({}, { messages: switchTurnMessages("ses-shrink") });
-            await new Promise((resolve) => setTimeout(resolve, 0));
             const lines = log.mock.calls.map(([, text]) => String(text));
             // Armed THIS pass so the existing bump-to-95% compacts before the
             // oversized request is sent (not one pass late from the provider error).
@@ -4252,24 +4430,9 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 73,
             inputTokens: 200_000,
         });
-        await transform(
-            {},
-            {
-                messages: [
-                    {
-                        info: {
-                            id: "m-user-1",
-                            role: "user",
-                            sessionID: "ses-fits",
-                            model: NEW_MODEL,
-                        },
-                        parts: [{ type: "text", text: "continue" }],
-                    },
-                ],
-            },
+        await expectNoProactiveArm(() =>
+            transform({}, { messages: switchTurnMessages("ses-fits").slice(-1) }),
         );
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(getOverflowState(db, "ses-fits").needsEmergencyRecovery).toBe(false);
     });
 
@@ -4294,24 +4457,9 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 90,
             inputTokens: 300_000,
         });
-        await transform(
-            {},
-            {
-                messages: [
-                    {
-                        info: {
-                            id: "m-user-1",
-                            role: "user",
-                            sessionID: "ses-same",
-                            model: NEW_MODEL,
-                        },
-                        parts: [{ type: "text", text: "continue" }],
-                    },
-                ],
-            },
+        await expectNoProactiveArm(() =>
+            transform({}, { messages: switchTurnMessages("ses-same").slice(-1) }),
         );
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(getOverflowState(db, "ses-same").needsEmergencyRecovery).toBe(false);
     });
 
@@ -4334,9 +4482,9 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
             percentage: 58,
             inputTokens: 300_000,
         });
-        await transform({}, { messages: switchTurnMessages("ses-shrink-sub") });
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
+        await expectNoProactiveArm(() =>
+            transform({}, { messages: switchTurnMessages("ses-shrink-sub") }),
+        );
         expect(getOverflowState(db, "ses-shrink-sub").needsEmergencyRecovery).toBe(false);
     });
 
@@ -4386,7 +4534,6 @@ describe("createTransform shrinking model-switch overflow pre-arm", () => {
                     ],
                 },
             );
-            await new Promise((resolve) => setTimeout(resolve, 0));
             // The arm fired; the tiny request this fixture sends is then
             // admitted, which ends the recovery on the same pass.
             const lines = log.mock.calls.map(([, text]) => String(text));
@@ -4458,8 +4605,6 @@ describe("createTransform historian failure handling", () => {
                 },
             );
         }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(abort).toHaveBeenCalledTimes(2);
         expect(loadProtectedTailMeta(db, "ses-empty-head-escape").recoveryNoEligibleHeadCount).toBe(
             2,
@@ -4516,8 +4661,6 @@ describe("createTransform historian failure handling", () => {
                 },
             );
         }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
         expect(abort).toHaveBeenCalledTimes(3);
         expect(
             loadProtectedTailMeta(db, "ses-empty-head-escape-95").recoveryNoEligibleHeadCount,
@@ -4678,7 +4821,6 @@ describe("createTransform historian failure handling", () => {
         await transform({}, { messages: secondPass });
         incrementHistorianFailure(db, "ses-emergency", "503 overloaded");
         await transform({}, { messages: thirdPass });
-        await new Promise((resolve) => setTimeout(resolve, 0));
 
         const emergencyNotifications = (
             prompt.mock.calls as unknown as Array<
@@ -5017,7 +5159,7 @@ describe("createTransform historian failure handling", () => {
         ];
 
         await transform({}, { messages: firstPass });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await getActiveCompartmentRun("ses-recovery")?.promise;
 
         expect(createSession).toHaveBeenCalledTimes(1);
         expect(
@@ -5032,7 +5174,7 @@ describe("createTransform historian failure handling", () => {
         });
 
         await transform({}, { messages: secondPass });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(getActiveCompartmentRun("ses-recovery")).toBeUndefined();
 
         expect(createSession).toHaveBeenCalledTimes(1);
     });

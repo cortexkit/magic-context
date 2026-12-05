@@ -121,6 +121,18 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-113", Command::Root, "Prepare a context store for an older build.")
     },
+    Rollback114 => Spec {
+        synopsis: "--db PATH [--check] [--give-up-deleted-record]",
+        writes: "Downgrades context.db from schema 114 to 113, dropping the record of which agent each session belongs to; a 114 build records it again. It also clears the retire mark of the memory contexts stored in sessions.db beside it. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the context.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+            ("--give-up-deleted-record", "Downgrade even when chats of retired agents were deleted here. The record of which chats were deleted goes, so a deleted chat id could then be started again here."),
+        ],
+        notes: "Run it before rollback-context-113 when going back further. It refuses while a retired agent's chat is being deleted: start this build first so it finishes.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-114", Command::Root, "Prepare a context store for a build from before chat deletion on retire.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

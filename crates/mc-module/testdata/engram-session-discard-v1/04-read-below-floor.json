@@ -1,0 +1,15 @@
+{
+  "error": {
+    "code": "below_floor",
+    "detail": {
+      "floor": 6
+    },
+    "message": "below_floor"
+  },
+  "method": "session.read",
+  "params": {
+    "fromOffset": 0,
+    "limit": 6,
+    "sessionRef": "01010101010101010101010101010101"
+  }
+}

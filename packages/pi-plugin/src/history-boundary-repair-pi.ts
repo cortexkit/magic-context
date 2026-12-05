@@ -179,8 +179,10 @@ export function repairPiHistoryBoundary(
 				target &&
 				(!anchor || realId(target) !== realId(anchor.endMessageId))
 			) {
-				queuePiHistoryRetirement(db, sessionId, target);
-				return true;
+				return () => {
+					queuePiHistoryRetirement(db, sessionId, target);
+					return true;
+				};
 			}
 		},
 	});

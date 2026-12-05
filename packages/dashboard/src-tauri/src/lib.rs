@@ -34,6 +34,7 @@ use std::path::PathBuf;
 /// Resolution is two `stat` calls, so doing it per command is cheap.
 pub struct AppState {
     resolve_db_path: fn() -> Option<PathBuf>,
+    opencode_enrichment: commands::OpencodeEnrichment,
 }
 
 impl AppState {
@@ -46,6 +47,7 @@ impl AppState {
     pub fn with_resolver(resolve: fn() -> Option<PathBuf>) -> Self {
         Self {
             resolve_db_path: resolve,
+            opencode_enrichment: Default::default(),
         }
     }
 

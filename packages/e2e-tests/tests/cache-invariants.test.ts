@@ -459,9 +459,13 @@ async function waitForLeaseFree(sessionId: string, label: string): Promise<void>
     );
 }
 
+function findScenarioBusts(requests: Parameters<typeof findBusts>[0]) {
+    return findBusts(requests, { ompAnthropic: h.host === "omp" });
+}
+
 function assertNoBusts(label: string): void {
     const requests = mainAgentRequests(h.mock.requests());
-    const busts = findBusts(requests);
+    const busts = findScenarioBusts(requests);
     if (busts.length > 0) {
         // Surface the exact wire divergence so a CI failure is actionable.
         console.error(`[cache-invariant:${label}] ${busts.length} bust(s):\n${formatBustReport(busts)}`);
@@ -743,7 +747,7 @@ forEachHost(import.meta.url, null, (host) => {
                 //#then — analyze only the post-execute defer window
                 const deferRequests = mainAgentRequests(h.mock.requests().slice(firstDeferIndex));
                 expect(deferRequests.length).toBeGreaterThanOrEqual(4);
-                const busts = findBusts(deferRequests);
+                const busts = findScenarioBusts(deferRequests);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:A2-post-execute-defer] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -929,7 +933,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                     // Whole-wire no-bust is asserted only over the trailing defer
                     // pair. The surface request may legitimately bust once.
                     const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                    const busts = findBusts(replayPair);
+                    const busts = findScenarioBusts(replayPair);
                     if (busts.length > 0) {
                         console.error(
                             `[cache-invariant:B9-soft-publish] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -1010,7 +1014,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 setDefer("B10 replay 2");
                 await h.sendPrompt(sessionId, "B10 turn 7: defer replay again.");
                 const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                const busts = findBusts(replayPair);
+                const busts = findScenarioBusts(replayPair);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:B10-foreign-memory] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -1028,7 +1032,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 expect(extractM0(idle)).toBe(m0Baseline!);
                 expect(extractM1(idle)).toBe(extractM1(replayPair.at(-1)!.body)!);
                 expect(wireValueText(idle)).not.toContain("B10 fresh rule");
-                expect(findBusts(mainAgentRequests(h.mock.requests()).slice(-2))).toEqual([]);
+                expect(findScenarioBusts(mainAgentRequests(h.mock.requests()).slice(-2))).toEqual([]);
 
                 //#then — changed system/model inputs supply a genuine HARD trigger.
                 const hardBody = await foldOnCacheKeyChange(sessionId, "B10 turn 9: changed cache key HARD-refolds m[0].");
@@ -1105,7 +1109,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                     setDefer("B10 own replay 2");
                     await h.sendPrompt(sessionId, "B10 own turn 7: defer replay again.");
                     const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                    expect(findBusts(replayPair).length).toBe(0);
+                    expect(findScenarioBusts(replayPair).length).toBe(0);
                     for (const request of replayPair) expect(extractM1(request.body)).toBe(m1);
                 },
                 220_000,
@@ -1199,7 +1203,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 setDefer("B11 replay 2");
                 await h.sendPrompt(sessionId, "B11 turn 7: defer replay again.");
                 const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                const busts = findBusts(replayPair);
+                const busts = findScenarioBusts(replayPair);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:B11-foreign-update] ${busts.length} bust(s):\n${formatBustReport(busts)}`,
@@ -1215,7 +1219,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 expect(extractM0(idle)).toBe(m0Baseline!);
                 expect(extractM1(idle)).toBe(m1Baseline!);
                 expect(wireValueText(idle)).not.toContain("B11 revised rule");
-                expect(findBusts(mainAgentRequests(h.mock.requests()).slice(-2))).toEqual([]);
+                expect(findScenarioBusts(mainAgentRequests(h.mock.requests()).slice(-2))).toEqual([]);
 
                 //#then — a changed cache key admits the canonical update into m[0].
                 const hardBody = await foldOnCacheKeyChange(sessionId, "B11 turn 9: changed cache key HARD-refolds m[0].");
@@ -1289,7 +1293,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 expect(extractM0(idle)).toBe(extractM0(surfaceReq.body)!);
                 expect(extractM1(idle)).toBe(extractM1(surfaceReq.body)!);
                 expect(wireValueText(idle)).not.toContain("B12 delta rule");
-                expect(findBusts(mainAgentRequests(h.mock.requests()).slice(-2))).toEqual([]);
+                expect(findScenarioBusts(mainAgentRequests(h.mock.requests()).slice(-2))).toEqual([]);
 
                 //#when — a system/model change already loses the provider prefix.
                 await foldOnCacheKeyChange(sessionId, "B12 turn 7: changed cache key HARD-refolds m[0].");
@@ -1317,7 +1321,7 @@ describe("cache invariants — m[0]/m[1] taxonomy (B class)", () => {
                 expect(new Set(after.map((r) => extractM0(r.body))).size).toBe(1);
                 expect(new Set(after.map((r) => extractM1(r.body))).size).toBe(1);
                 const replayPair = mainAgentRequests(h.mock.requests()).slice(-2);
-                const busts = findBusts(replayPair);
+                const busts = findScenarioBusts(replayPair);
                 if (busts.length > 0) {
                     console.error(
                         `[cache-invariant:B12-hard-refold] ${busts.length} bust(s):\n${formatBustReport(busts)}`,

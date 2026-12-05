@@ -296,7 +296,7 @@ describe("every pinned runner and encoder", () => {
 					if (phase !== undefined)
 						expect([encoder.version, sent.mismatch]).toEqual([
 							encoder.version,
-							expect.stringContaining("comparison=content"),
+							expect.stringContaining("comparison=assistant text"),
 						]);
 				}
 			});

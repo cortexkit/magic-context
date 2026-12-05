@@ -28,7 +28,7 @@ impl Fx {
         self.0.path().join(name)
     }
     fn conn(&self) -> Connection {
-        Connection::open(self.path("context.db")).unwrap()
+        crate::retire::metadata::test_guard::open(self.path("context.db")).unwrap()
     }
     fn run(&self, request: &MoveRequest) -> Result<Moved, String> {
         let (db, store) = if request.translates_ids() {

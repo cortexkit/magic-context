@@ -82,8 +82,6 @@ describe("runEmbedHistoryDrain", () => {
         const embed = spyOn(registry, "embedSessionCompartmentChunks");
         embed.mockImplementation(async (_db, _identity, _session, options) => {
             if (options?.signal) signals.push(options.signal);
-            // Let the competing start run to completion before this drain reads its signal.
-            await new Promise((resolve) => setTimeout(resolve, 10));
             return options?.signal?.aborted
                 ? { status: "aborted" as const, embedded: 1, total: 4, failed: 0 }
                 : { status: "done" as const, embedded: 3, total: 4, failed: 0 };
@@ -93,11 +91,17 @@ describe("runEmbedHistoryDrain", () => {
 
         const first = runEmbedHistoryDrain(deps(progress), "ses-race");
         const second = runEmbedHistoryDrain(deps(progress), "ses-race");
-        finishRegistration();
 
-        expect(await second).toBe("Embedding is already running for this session.");
+        try {
+            // While the first registration is held, the competing start must
+            // return without requesting project registration again.
+            expect(registrations()).toBe(1);
+            expect(await second).toBe("Embedding is already running for this session.");
+        } finally {
+            finishRegistration();
+            await Promise.allSettled([first, second]);
+        }
         expect(await first).toBe("Embedded 3 compartments of history for semantic search.");
-        expect(registrations()).toBe(1);
         expect(signals).toHaveLength(1);
         expect(signals[0]?.aborted).toBe(false);
     });

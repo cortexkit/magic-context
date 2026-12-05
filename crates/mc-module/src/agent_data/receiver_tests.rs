@@ -398,16 +398,24 @@ impl Machine {
         } = self;
         drop(module);
         crate::agent_data::crash::drain_store_work(&db).await;
-        let journal = Arc::new(Journal::load(journal_file::path(&db)));
-        source::sweep(&db, &journal);
-        let module = Module::with_journal(
-            Mover(Arc::clone(&shared)),
-            Settings::default(),
-            Some(ContextDb::open(&db).unwrap()),
-            Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
-            journal,
+        // The real start's order ([`crate::start::start`]), then the
+        // recovery `main.rs` runs once the module is registered.
+        let module = crate::start::start(
+            ContextDb::open(&db).unwrap(),
+            &db,
             agent_data,
-        );
+            |context, journal| {
+                Module::with_journal(
+                    Mover(Arc::clone(&shared)),
+                    Settings::default(),
+                    Some(context),
+                    Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+                    journal,
+                    agent_data,
+                )
+            },
+        )
+        .unwrap();
         module.inner.agent_data.recover(&module).await;
         Self {
             module,
@@ -418,7 +426,7 @@ impl Machine {
     }
 
     fn conn(&self) -> Connection {
-        Connection::open(&self.db).unwrap()
+        crate::retire::metadata::test_guard::open(&self.db).unwrap()
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, ErrorBody> {

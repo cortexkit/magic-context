@@ -110,7 +110,7 @@ impl MoveRequest {
                     .is_some_and(|rows| rows.iter().any(|row| row.source_mid.is_some())))
     }
 
-    fn changes_name(&self) -> bool {
+    pub fn changes_name(&self) -> bool {
         self.source_harness
             .as_deref()
             .is_some_and(|harness| harness != self.session.harness)
@@ -224,9 +224,17 @@ fn not_summarized(session: &str, reaches: Option<&str>, request: &MoveRequest) -
 }
 
 pub(crate) const FENCE_PREFIX: &str = "mode3_move:";
+pub(crate) const REKEY_PROGRESS_PREFIX: &str = "mode3_rekey:";
+pub(crate) use runner::{
+    progress_key as runner_progress_key, PROGRESS_PREFIX as RUNNER_PROGRESS_PREFIX,
+};
 
 pub fn fence_key(harness: &str, session: &str) -> String {
     format!("{FENCE_PREFIX}{harness}:{session}")
+}
+
+pub(crate) fn rekey_progress_key(session: &str) -> String {
+    format!("{REKEY_PROGRESS_PREFIX}{session}")
 }
 
 /// Return the stored tag floor and row count for one harness and session.
@@ -408,9 +416,12 @@ pub fn move_in(
         "view_checksum": view.checksum,
         "moved_at": request.now,
     });
-    db.with_connection(|conn| {
+    #[cfg(test)]
+    runner::before_final_fence();
+    let fenced = db.with_connection(|conn| {
         verify_source_unchanged(conn, &key.session, source, &key.harness)?;
         crate::move_batches::transaction(conn, "fence", |tx| {
+            refuse_retired(tx, &key.session)?;
             for fence in &fences {
                 tx.execute(
                     "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
@@ -420,7 +431,8 @@ pub fn move_in(
             }
             Ok(())
         })
-    })?;
+    });
+    take_back_if_retired(store, key, fenced)?;
     Ok(Moved {
         view,
         tag_checkpoint,
@@ -433,11 +445,45 @@ pub fn move_in(
     })
 }
 
+/// The refusal [`refuse_retired`] gives.
+const SESSION_RETIRED: &str = "session_retired";
+
+/// Inside a move's last write, the one that commits it: refuse when a retire
+/// is deleting this chat id, deleted it, or parked its delete. A serving
+/// module may have decided the delete while this offline command ran, after
+/// the check made before it started; committing would leave the chat moved
+/// in over a delete.
+pub(super) fn refuse_retired(tx: &Connection, session: &str) -> Result<(), String> {
+    if crate::retire::rows::closed_chat(tx, session).map_err(|error| error.to_string())? {
+        return Err(format!(
+            "{SESSION_RETIRED}: {session} is being deleted or was deleted by a retire of its agent; the move is not committed and its saved state is taken back"
+        ));
+    }
+    Ok(())
+}
+
+/// After the last write: when it refused because the chat was retired, take
+/// back the `sessions.db` state the move saved, which the retire's delete
+/// may already have passed.
+pub(super) fn take_back_if_retired<T>(
+    store: &Store,
+    key: &SessionRef,
+    fenced: Result<T, String>,
+) -> Result<T, String> {
+    match fenced {
+        Err(error) if error.starts_with(SESSION_RETIRED) => {
+            store.clear_session_overwriting(key)?;
+            Err(error)
+        }
+        other => other,
+    }
+}
+
 /// Move every session/harness table, including schema-discovered virtual
 /// tables. A mixed source/destination table is a conflict unless a durable
 /// plan proves that the split belongs to an interrupted move.
 fn rekey(conn: &mut Connection, session: &str, from: &str, to: &str) -> Result<(), String> {
-    let key = format!("mode3_rekey:{session}");
+    let key = rekey_progress_key(session);
     if let Some(record) = crate::move_batches::record(conn, &key)? {
         if record["from"] != from || record["to"] != to {
             return Err(format!(
@@ -450,6 +496,7 @@ fn rekey(conn: &mut Connection, session: &str, from: &str, to: &str) -> Result<(
         return Ok(());
     }
     let plan = crate::move_batches::Plan::default();
+    plan.guard(&[session]);
     for table in crate::move_batches::session_tables(conn)? {
         let rows = crate::move_batches::harness_rows(conn, &table, session)?;
         let old = rows.iter().any(|(_, h)| h == from);

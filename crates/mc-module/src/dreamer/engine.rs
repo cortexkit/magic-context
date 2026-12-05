@@ -720,6 +720,15 @@ impl Engine {
                     .carrier_refused(gate.owner, gate.carrier)
                     .map(Gated::Refused),
             };
+            // A run that showed a model rows of a chat a retire deleted since
+            // must not store what it derived from them: its whole result is
+            // discarded, updates of existing memories included.
+            let stop = match stop {
+                Some(stop) => Some(stop),
+                None => crate::retire::fence::chat_closed_since(tx, gate.run_id)
+                    .map_err(|error| error.to_string())?
+                    .map(Gated::Refused),
+            };
             if let Some(stop) = stop {
                 *stopped.borrow_mut() = Some(stop);
                 return Err("the write was stopped before its commit".into());
@@ -2048,7 +2057,7 @@ impl Engine {
             return Err(RunNowRefused::NotSeen);
         }
         let run = db.with_connection(|conn| {
-            restart::start_manual(
+            let run_id = restart::start_manual(
                 conn,
                 &due,
                 kind,
@@ -2056,7 +2065,14 @@ impl Engine {
                 now_ms(),
                 (&self.holder, self.pid),
                 retry,
-            )
+            )?;
+            // As for a scheduled run: before the run reads anything, which
+            // chats a retire had already closed, so its write gate can tell
+            // one closed while it ran.
+            if let Some(run_id) = run_id {
+                crate::retire::fence::mark_run(conn, run_id)?;
+            }
+            Ok::<_, rusqlite::Error>(run_id)
         });
         let run_id = match run {
             Ok(Some(run_id)) => run_id,
@@ -2817,11 +2833,17 @@ fn begin_run(
     profile: &Profile,
     scheduled_writer: Option<(&str, u32)>,
 ) -> Result<i64, String> {
-    match db.with_connection(|conn| match scheduled_writer {
-        Some((holder, pid)) => {
-            restart::start_run(conn, due, kind, &profile.name, now_ms(), holder, pid)
-        }
-        None => store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms()),
+    match db.with_connection(|conn| {
+        let run_id = match scheduled_writer {
+            Some((holder, pid)) => {
+                restart::start_run(conn, due, kind, &profile.name, now_ms(), holder, pid)?
+            }
+            None => store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms())?,
+        };
+        // Before the run reads anything: which chats a retire had already
+        // closed, so its write gate can tell one closed while it ran.
+        crate::retire::fence::mark_run(conn, run_id)?;
+        Ok::<_, rusqlite::Error>(run_id)
     }) {
         Ok(id) => {
             tell(db, &due.owner);
@@ -3016,3 +3038,7 @@ mod refused_tests;
 #[cfg(test)]
 #[path = "engine_planning_tests.rs"]
 mod planning_tests;
+
+#[cfg(test)]
+#[path = "engine_retire_tests.rs"]
+mod retire_tests;

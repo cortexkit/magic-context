@@ -1,11 +1,34 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { basename, join } from "node:path";
 import {
+	getSlot,
+	resetLkgSlotsForTest,
+} from "@magic-context/core/hooks/magic-context/lkg-slot";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../plugin/src/shared/sqlite-write-locker-test-support";
+import {
+	assertPiRefusedDispatch,
 	piBlockedDispatches,
 	registerPiGuardedContext,
 } from "./__tests__/dispatch-probe";
-import type { PiContextBudget } from "./pi-context-budget";
+import {
+	__test,
+	clearContextHandlerSession,
+	registerPiContextHandler,
+} from "./context-handler";
+import * as historyBoundary from "./history-boundary-repair-pi";
+import { PI_CONTEXT_BUDGET, type PiContextBudget } from "./pi-context-budget";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
-import { fakeContext, userMessage } from "./test-utils.test";
+import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
+import { getPiServedTagNumbers } from "./served-array-ledger";
+import {
+	createFakePi,
+	createTestDb,
+	fakeContext,
+	textOf,
+	userMessage,
+} from "./test-utils.test";
 
 function dispatchHarness() {
 	__setPiHarnessKindForTesting("omp");
@@ -109,106 +132,100 @@ test.failing("combined review: a previous side context must not authorize a late
 	expect(h.stops).toBe(1);
 });
 
-test.skipIf(process.env.MC_COMBINED_TIMING !== "1")(
-	"combined review timing: a 20s writer refuses before OMP's 30s deadline",
-	async () => {
-		const { join } = await import("node:path");
-		const { createTestTempDir } = await import(
-			"../../plugin/src/shared/test-temp-dir"
-		);
-		const { createFakePi, createTestDb, textOf } = await import(
-			"./test-utils.test"
-		);
-		const { registerPiContextHandler, clearContextHandlerSession, __test } =
-			await import("./context-handler");
-		const { getSlot, resetLkgSlotsForTest } = await import(
-			"../../plugin/src/hooks/magic-context/lkg-slot"
-		);
-		const { getPiServedTagNumbers } = await import("./served-array-ledger");
-		const { dir, cleanup } = createTestTempDir("combined-writer-20s-");
-		const db = createTestDb(join(dir, "context.db"));
-		const sessionId = "combined-writer-20s";
-		const raw = Array.from({ length: 6000 }, (_, index) =>
-			userMessage(`message ${index} ${"ordinary words ".repeat(7)}`, index + 1),
-		);
-		const holder = Bun.spawn(
-			[
-				"python3",
-				"-u",
-				"-c",
-				'import sqlite3,sys,time;c=sqlite3.connect(sys.argv[1]);c.execute("BEGIN IMMEDIATE");print("locked",flush=True);time.sleep(20);c.rollback()',
-				join(dir, "context.db"),
-			],
-			{ stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true },
-		);
-		const restoreHistory = __test.setInFlightHistorianForTests(
-			sessionId,
-			new Promise<void>(() => {}),
-		);
+test("a held writer exhausts admission before OMP's context deadline", async () => {
+	__setPiHarnessKindForTesting("omp");
+	const { dir, cleanup } = createTestTempDir("combined-held-writer-");
+	const path = join(dir, "context.db");
+	let entered = Promise.withResolvers<void>();
+	const probe = observePiWriterAdmission(() => entered.resolve());
+	const db = createTestDb(path);
+	// Serving the retry records tag numbers in a file keyed by session ID. Give
+	// each repetition a new key so it cannot load a prior run's record.
+	const sessionId = basename(dir);
+	const raw = [userMessage("request behind a held writer", 1)];
+	const history = Promise.withResolvers<void>();
+	const restoreHistory = __test.setInFlightHistorianForTests(
+		sessionId,
+		history.promise,
+	);
+	try {
+		const fake = createFakePi();
+		registerPiContextHandler(fake.pi as never, { db });
+		const ctx = {
+			...fakeContext(sessionId, dir, ["u1"], raw),
+			getContextUsage: () => ({
+				tokens: 960000,
+				percent: 96,
+				contextWindow: 1000000,
+			}),
+		};
+		const handler = fake.handlers.get("context");
+		if (!handler) throw new Error("context handler missing");
+		const holder = await startGatedSqliteWriteLocker(path);
+		const clock = startSqliteRetryClock();
+		const jitter = spyOn(Math, "random").mockReturnValue(0.5);
+		entered = Promise.withResolvers<void>();
+		probe.timeouts.length = 0;
+		const flush = () => new Promise<void>((done) => setImmediate(done));
 		try {
-			const reader = holder.stdout.getReader();
-			expect(new TextDecoder().decode((await reader.read()).value)).toContain(
-				"locked",
-			);
-			reader.releaseLock();
-			const fake = createFakePi();
-			registerPiContextHandler(fake.pi as never, {
-				db,
-				protectedTags: 6100,
-				autoSearch: { enabled: true, scoreThreshold: 0.5, minPromptChars: 10 },
-			});
-			const ctx = {
-				...fakeContext(
-					sessionId,
-					process.cwd(),
-					raw.map((_, i) => `entry-${i}`),
-					raw,
-				),
-				getContextUsage: () => ({
-					tokens: 960000,
-					percent: 96,
-					contextWindow: 1000000,
-				}),
-			};
-			const start = performance.now();
-			const handler = fake.handlers.get("context");
-			if (!handler) throw new Error("context handler missing");
-			const error = await Promise.resolve(
+			let settled = false;
+			const pending = Promise.resolve(
 				handler({ messages: raw } as never, ctx as never),
-			).then(
-				() => null,
-				(reason: unknown) => reason,
+			)
+				.then(
+					() => null,
+					(reason: unknown) => reason,
+				)
+				.finally(() => {
+					settled = true;
+				});
+			await Promise.race([entered.promise, pending]);
+			await flush();
+			expect(probe.timeouts).toEqual([25]);
+			await clock.advance(500);
+			for (let retry = 0; retry < 15; retry++) await clock.advance(1000);
+			await clock.advance(999);
+			expect(settled).toBe(false);
+			expect(probe.timeouts).toEqual(Array(17).fill(25));
+			await clock.advance(1);
+			await flush();
+			expect(settled).toBe(true);
+			expect(String(await pending)).toContain("storage is busy");
+			expect(probe.timeouts).toEqual([...Array(17).fill(25), 0]);
+			expect(probe.busyTimeouts).toEqual(probe.timeouts);
+			expect(performance.now()).toBe(PI_CONTEXT_BUDGET.writerMs);
+			expect(performance.now()).toBeLessThan(PI_CONTEXT_BUDGET.outcomeMs);
+			expect(PI_CONTEXT_BUDGET.outcomeMs).toBeLessThan(
+				PI_CONTEXT_BUDGET.hostDeadlineMs,
 			);
-			const elapsed = performance.now() - start;
-			expect(error).not.toBeNull();
-			expect(elapsed).toBeLessThan(30000);
-			expect(holder.exitCode).toBeNull();
 			expect(
 				db.prepare("SELECT * FROM tags WHERE session_id=?").all(sessionId),
 			).toEqual([]);
 			expect(getSlot(sessionId)).toBeUndefined();
 			expect(getPiServedTagNumbers(sessionId).size).toBe(0);
-			console.log(
-				"COMBINED_WRITER_20S",
-				JSON.stringify({
-					elapsedMs: elapsed,
-					holdMs: 20000,
-					messages: raw.length,
-					outcome: String(error),
-					managedPrefix: textOf(raw[0]).includes("§"),
-				}),
-			);
 		} finally {
-			await holder.exited;
-			restoreHistory();
-			clearContextHandlerSession(sessionId);
-			resetLkgSlotsForTest();
-			db.close();
-			cleanup();
+			jitter.mockRestore();
+			clock.restore();
+			holder.release();
+			expect(await holder.exited).toBe(0);
 		}
-	},
-	40000,
-);
+		history.resolve();
+		restoreHistory();
+		const served = (await handler(
+			{ messages: raw } as never,
+			fakeContext(sessionId, dir, ["u1"], raw) as never,
+		)) as { messages: typeof raw };
+		expect(textOf(served.messages[0])).toContain("§");
+	} finally {
+		history.resolve();
+		restoreHistory();
+		clearContextHandlerSession(sessionId);
+		resetLkgSlotsForTest();
+		db.close();
+		probe.restore();
+		cleanup();
+	}
+});
 
 test("combined review: expired cold auto-search must not freeze an unserved skip", async () => {
 	const { spyOn } = await import("bun:test");
@@ -273,56 +290,81 @@ test("combined review: expired cold auto-search must not freeze an unserved skip
 	}
 });
 
-test.skipIf(process.env.MC_COMBINED_STALL !== "1")(
-	"combined review timing: synchronous branch projection stays below OMP's deadline",
-	async () => {
-		const { createFakePi, createTestDb } = await import("./test-utils.test");
-		const { registerPiContextHandler, clearContextHandlerSession } =
-			await import("./context-handler");
-		const db = createTestDb();
-		const sessionId = "combined-blocked-branch";
-		const fake = createFakePi();
-		registerPiContextHandler(fake.pi as never, { db });
-		const raw = [userMessage("branch projection stall", 1)];
-		const ctx = fakeContext(sessionId, process.cwd(), ["u1"], raw);
-		const readBranch = ctx.sessionManager.getBranch;
-		let calls = 0;
-		ctx.sessionManager.getBranch = () => {
-			calls++;
-			// A host callback is synchronous; the plugin cannot preempt its disk or
-			// CPU work with Promise.race. Exercise that boundary with real time.
-			Bun.sleepSync(31000);
+function overdueBranchFixture() {
+	__setPiHarnessKindForTesting("omp");
+	const db = createTestDb();
+	const sessionId = "combined-overdue-branch";
+	const fake = createFakePi();
+	registerPiContextHandler(fake.pi as never, { db });
+	const raw = [userMessage("branch projection stall", 1)];
+	const ctx = fakeContext(sessionId, process.cwd(), ["u1"], raw);
+	const readBranch = ctx.sessionManager.getBranch;
+	const clock = startSqliteRetryClock();
+	const branch = spyOn(ctx.sessionManager, "getBranch").mockImplementation(
+		() => {
+			// A synchronous host call cannot yield to the deadline timer. Advance the
+			// monotonic clock without awaiting or running a real host stall.
+			clock.elapse(PI_CONTEXT_BUDGET.hostDeadlineMs + 1);
 			return readBranch();
-		};
-		try {
-			const handler = fake.handlers.get("context");
-			if (!handler) throw new Error("context handler missing");
-			const start = performance.now();
-			const error = await Promise.resolve(
-				handler({ messages: raw } as never, ctx as never),
-			).then(
-				() => null,
-				(reason: unknown) => reason,
-			);
-			const elapsed = performance.now() - start;
-			expect(calls).toBe(1);
-			expect(error).not.toBeNull();
-			expect(
-				db.prepare("SELECT * FROM tags WHERE session_id=?").all(sessionId),
-			).toEqual([]);
-			console.log(
-				"COMBINED_SYNC_STALL",
-				JSON.stringify({
-					elapsedMs: elapsed,
-					stallMs: 31000,
-					outcome: String(error),
-				}),
-			);
-			expect(elapsed).toBeLessThan(30000);
-		} finally {
+		},
+	);
+	return {
+		db,
+		sessionId,
+		raw,
+		branch,
+		invoke(name: string, event: unknown) {
+			const handler = fake.handlers.get(name);
+			if (!handler) throw new Error(`${name} handler missing`);
+			return handler(event as never, ctx as never);
+		},
+		close() {
+			clock.restore();
+			branch.mockRestore();
 			clearContextHandlerSession(sessionId);
 			db.close();
-		}
-	},
-	45000,
-);
+		},
+	};
+}
+
+test("an over-deadline synchronous branch projection refuses at the first checkpoint after returning", async () => {
+	const h = overdueBranchFixture();
+	const repair = spyOn(historyBoundary, "repairPiHistoryBoundary");
+	try {
+		const before = structuredClone(h.raw);
+		await expect(
+			Promise.resolve(h.invoke("context", { messages: h.raw })),
+		).rejects.toThrow("stage=branch projection");
+		expect(h.branch).toHaveBeenCalledTimes(1);
+		expect(repair).not.toHaveBeenCalled();
+		expect(
+			h.db.prepare("SELECT * FROM tags WHERE session_id=?").all(h.sessionId),
+		).toEqual([]);
+		expect(
+			h.db
+				.prepare("SELECT * FROM session_meta WHERE session_id=?")
+				.get(h.sessionId),
+		).toBeNull();
+		expect(h.raw).toEqual(before);
+		expect(getSlot(h.sessionId)).toBeUndefined();
+	} finally {
+		repair.mockRestore();
+		h.close();
+	}
+});
+
+test("OMP dispatch cannot send a request after synchronous branch projection outlasts the host deadline", async () => {
+	const h = overdueBranchFixture();
+	try {
+		h.invoke("agent_start", {});
+		await expect(
+			Promise.resolve(h.invoke("context", { messages: h.raw })),
+		).rejects.toThrow("stage=branch projection");
+		assertPiRefusedDispatch(
+			h.invoke("before_provider_request", { payload: { messages: h.raw } }),
+			"Magic Context",
+		);
+	} finally {
+		h.close();
+	}
+});

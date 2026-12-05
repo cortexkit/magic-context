@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import {
     existsSync,
     mkdirSync,
@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as storagePermissions from "../shared/storage-permissions";
 import { createTestTempDirFromPath } from "../shared/test-temp-dir";
 import {
     type LegacyConfigSource,
@@ -23,6 +24,20 @@ function tmp(): string {
 
 function src(path: string, label = "legacy"): LegacyConfigSource {
     return { path, label };
+}
+
+function observeMigrationLock(lockDir: string, age: number) {
+    mkdirSync(lockDir, { recursive: true });
+    utimesSync(lockDir, 1_700_000_000, 1_700_000_000);
+    const now = spyOn(Date, "now").mockReturnValue(statSync(lockDir).mtimeMs + age);
+    const mkdir = spyOn(storagePermissions, "ensureStorageDirectorySync");
+    return {
+        attempts: () => mkdir.mock.calls.filter(([path]) => path === lockDir).length,
+        restore() {
+            mkdir.mockRestore();
+            now.mockRestore();
+        },
+    };
 }
 
 describe("migrateConfigFile (location migration)", () => {
@@ -67,58 +82,55 @@ describe("migrateConfigFile (location migration)", () => {
 
     it("reclaims a stale (crashed-holder) lock in one shot without blocking init", () => {
         const dir = tmp();
+        const target = join(dir, ".cortexkit", "magic-context.jsonc");
+        const lockDir = `${target}.lock`;
+        const lock = observeMigrationLock(lockDir, 4_001);
         try {
-            const target = join(dir, ".cortexkit", "magic-context.jsonc");
             const legacy = join(dir, "magic-context.jsonc");
             writeFileSync(legacy, '{"enabled":false}');
-            // A leftover lock dir from a crashed holder, aged past the stale
-            // threshold. The non-blocking lock removes it and re-attempts mkdir
-            // once (no busy-wait, no synchronous sleep), so migration proceeds
-            // and init is never frozen.
-            const lockDir = `${target}.lock`;
-            mkdirSync(lockDir, { recursive: true });
-            // Backdate the lock dir's mtime well past CONFIG_LOCK_STALE_MS (4s).
-            const old = Date.now() - 60_000;
-            utimesSync(lockDir, new Date(old), new Date(old));
-            const start = Date.now();
             const r = migrateConfigFile({
                 scope: "project",
                 targetPath: target,
                 legacySources: [src(legacy)],
             });
-            const elapsed = Date.now() - start;
-            // Effectively instant — no timeout budget is ever waited.
-            expect(elapsed).toBeLessThan(1_000);
+            expect(lock.attempts()).toBe(2);
             expect(r.migrated).toBe(true);
             expect(existsSync(target)).toBe(true);
+            expect(existsSync(lockDir)).toBe(false);
         } finally {
+            lock.restore();
             rmSync(dir, { recursive: true, force: true });
         }
     });
 
     it("skips migration this run (no block) when a LIVE holder owns the lock", () => {
         const dir = tmp();
+        const target = join(dir, ".cortexkit", "magic-context.jsonc");
+        const lockDir = `${target}.lock`;
+        // Age equal to the stale threshold must still be treated as live. The
+        // fixture owns the directory until it explicitly removes it.
+        const lock = observeMigrationLock(lockDir, 4_000);
         try {
-            const target = join(dir, ".cortexkit", "magic-context.jsonc");
             const legacy = join(dir, "magic-context.jsonc");
             writeFileSync(legacy, '{"enabled":false}');
-            // A FRESH lock dir (live holder, not stale): we must not block waiting
-            // for it — return immediately with migrated:false and leave the
-            // target absent (the loader read-legacy-on-conflict covers this run;
-            // the next init retries once the holder releases).
-            mkdirSync(`${target}.lock`, { recursive: true });
-            const start = Date.now();
-            const r = migrateConfigFile({
-                scope: "project",
-                targetPath: target,
-                legacySources: [src(legacy)],
-            });
-            const elapsed = Date.now() - start;
-            expect(elapsed).toBeLessThan(1_000);
+            const migrate = () =>
+                migrateConfigFile({
+                    scope: "project",
+                    targetPath: target,
+                    legacySources: [src(legacy)],
+                });
+            const r = migrate();
+            expect(lock.attempts()).toBe(1);
             expect(r.migrated).toBe(false);
             expect(r.conflict).toBe(false);
             expect(existsSync(target)).toBe(false);
+            expect(existsSync(lockDir)).toBe(true);
+            expect(existsSync(legacy)).toBe(true);
+            rmSync(lockDir, { recursive: true });
+            expect(migrate().migrated).toBe(true);
+            expect(lock.attempts()).toBe(2);
         } finally {
+            lock.restore();
             rmSync(dir, { recursive: true, force: true });
         }
     });

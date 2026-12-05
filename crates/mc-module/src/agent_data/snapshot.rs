@@ -272,6 +272,15 @@ pub(super) fn read_checked(
 ) -> Result<Encoded, ReadError> {
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     let version = crate::context_db::live_schema_version(&tx).map_err(|error| error.to_string())?;
+    // A chat a retire is deleting or deleted is never exported: it would
+    // travel without its owner and come back to life on another computer.
+    if crate::retire::rows::closed_chat(&tx, &session.session).map_err(|error| error.to_string())? {
+        return Err(format!(
+            "chat {} belonged to a retired agent and its data is deleted on this computer",
+            session.session
+        )
+        .into());
+    }
     let rows = checked_rows(&tx, &session.harness, &session.session)?;
     tx.finish().map_err(|error| error.to_string())?;
     Ok(encode(session, version, &rows))

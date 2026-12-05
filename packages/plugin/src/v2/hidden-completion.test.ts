@@ -333,16 +333,17 @@ class Rows {
     }
 }
 
-/**
- * Waits for work the executor deliberately does not make its callers wait on: session removal is
- * queued so a hidden run never blocks on host cleanup.
- */
-async function eventually(check: () => boolean, timeoutMs = 2000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!check()) {
-        if (Date.now() >= deadline) throw new Error("Timed out waiting for queued cleanup");
-        await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+function observeAttempt(attempt: Promise<void>) {
+    let result: { status: "fulfilled" } | { status: "rejected"; error: unknown } | undefined;
+    void attempt.then(
+        () => {
+            result = { status: "fulfilled" };
+        },
+        (error: unknown) => {
+            result = { status: "rejected", error };
+        },
+    );
+    return () => result;
 }
 
 async function setup(
@@ -367,7 +368,15 @@ async function setup(
     const db = new Database(":memory:");
     db.exec("CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     const rows = new Rows();
-    const activity = new HiddenModelActivity();
+    const activity = new HiddenModelActivity({
+        async *subscribe({ signal }) {
+            // These fixtures inject the exact progress event at the chosen step.
+            if (!signal.aborted)
+                await new Promise<void>((done) =>
+                    signal.addEventListener("abort", () => done(), { once: true }),
+                );
+        },
+    });
     const hook = new HiddenChildHook();
     const children = new Map<
         string,
@@ -392,6 +401,7 @@ async function setup(
     let removeError: Error | undefined;
     let removeHook: HiddenChildHost["removeSession"];
     let delayRowMs = 0;
+    let scheduleRow: ((write: () => void) => void) | undefined;
     let omitUsage = false;
     let omitCache = false;
     let rawTokens = false;
@@ -475,7 +485,8 @@ async function setup(
                 if (reasoningOnly)
                     row.data.content = [{ type: "reasoning", text: "private reasoning" }];
             };
-            if (delayRowMs > 0) setTimeout(write, delayRowMs);
+            if (scheduleRow) scheduleRow(write);
+            else if (delayRowMs > 0) setTimeout(write, delayRowMs);
             else write();
         },
         async wait() {},
@@ -557,6 +568,9 @@ async function setup(
         },
         setDelayRow(value: number) {
             delayRowMs = value;
+        },
+        setRowScheduler(scheduler?: (write: () => void) => void) {
+            scheduleRow = scheduler;
         },
         setOmitUsage(value: boolean) {
             omitUsage = value;
@@ -2198,13 +2212,32 @@ describe("OpenCode 2 hidden child completion", () => {
     });
 
     test("times out and interrupts a hidden run with no terminal rows", async () => {
-        const state = await setup(undefined, { writeRows() {} });
+        const dispatched = Promise.withResolvers<string>();
+        const state = await setup(undefined, {
+            writeRows(_rows, sessionId) {
+                dispatched.resolve(sessionId);
+            },
+        });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         const handle = await state.executor.open({ ...run, timeoutMs: 40 });
         try {
-            await expect(state.executor.attempt(handle, request())).rejects.toThrow("timed out");
+            const attempt = state.executor.attempt(handle, request());
+            const result = observeAttempt(attempt);
+            expect(await Promise.race([dispatched.promise, attempt])).toBe(handle.id);
+            jest.advanceTimersByTime(39);
+            await flush();
+            expect(result()).toBeUndefined();
+            expect(state.interrupts).toEqual([]);
+            jest.advanceTimersByTime(1);
+            await flush();
+            expect(result()).toMatchObject({
+                status: "rejected",
+                error: { message: expect.stringContaining("timed out") },
+            });
             expect(state.interrupts).toEqual([handle.id]);
         } finally {
             await close(state.executor, handle, false);
+            jest.useRealTimers();
             state.db.close();
         }
     });
@@ -2428,6 +2461,7 @@ describe("OpenCode 2 hidden child completion", () => {
 
     test("fails an outcome-only failed assistant in one poll with persisted host detail", async () => {
         const state = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         try {
             state.setTerminalOutcome("failed");
             state.setEventSessionError({
@@ -2437,6 +2471,9 @@ describe("OpenCode 2 hidden child completion", () => {
             const handle = await state.executor.open({ ...run, timeoutMs: 40 });
             const pollsBefore = state.rows.latestAssistantCalls;
             const failure = state.executor.attempt(handle, request());
+            const result = observeAttempt(failure);
+            await flush();
+            expect(result()).toMatchObject({ status: "rejected" });
             await expect(failure).rejects.toThrow("outcome=failed");
             await expect(failure).rejects.toThrow("ProviderModelNotFoundError");
             await expect(failure).rejects.toThrow(
@@ -2445,18 +2482,23 @@ describe("OpenCode 2 hidden child completion", () => {
             expect(state.rows.latestAssistantCalls - pollsBefore).toBe(1);
             await close(state.executor, handle, false);
         } finally {
+            jest.useRealTimers();
             state.db.close();
         }
     });
 
     test("fails an outcome-only idle row in one poll", async () => {
         const state = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         try {
             state.setTerminalRowType("idle");
             state.setTerminalOutcome("failed");
             const handle = await state.executor.open({ ...run, timeoutMs: 40 });
             const pollsBefore = state.rows.latestIdleCalls;
             const failure = state.executor.attempt(handle, request());
+            const result = observeAttempt(failure);
+            await flush();
+            expect(result()).toMatchObject({ status: "rejected" });
             await expect(failure).rejects.toThrow("outcome=failed");
             await expect(failure).rejects.toThrow('"type":"idle"');
             expect(state.rows.latestIdleCalls - pollsBefore).toBe(1);
@@ -2469,26 +2511,35 @@ describe("OpenCode 2 hidden child completion", () => {
             await state.executor.attempt(recovered, request());
             await close(state.executor, recovered, true);
         } finally {
+            jest.useRealTimers();
             state.db.close();
         }
     });
 
     test("treats every OpenCode 2.0.12 assistant outcome as terminal", async () => {
         const state = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         try {
             state.setTerminalOutcome("interrupted");
             const interrupted = await state.executor.open({ ...run, timeoutMs: 40 });
-            await expect(state.executor.attempt(interrupted, request())).rejects.toThrow(
-                "outcome=interrupted",
-            );
+            const failure = state.executor.attempt(interrupted, request());
+            const interruptedResult = observeAttempt(failure);
+            await flush();
+            expect(interruptedResult()).toMatchObject({
+                status: "rejected",
+                error: { message: expect.stringContaining("outcome=interrupted") },
+            });
             await close(state.executor, interrupted, false);
 
             state.setTerminalOutcome("succeeded");
             const succeeded = await state.executor.open({ ...run, timeoutMs: 40 });
-            await state.executor.attempt(succeeded, request());
+            const success = observeAttempt(state.executor.attempt(succeeded, request()));
+            await flush();
+            expect(success()).toEqual({ status: "fulfilled" });
             expect((await state.executor.collect(succeeded, 50)).text).toBeNull();
             await close(state.executor, succeeded, true);
         } finally {
+            jest.useRealTimers();
             state.db.close();
         }
     });
@@ -2562,23 +2613,52 @@ describe("OpenCode 2 hidden child completion", () => {
     });
 
     test("does not treat an old assistant as completion when wait returns immediately", async () => {
-        const state = await setup();
+        let prompts = 0;
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                if (++prompts === 1) rows.append(sessionID, "old persisted completion");
+            },
+        });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         try {
-            const first = await state.executor.open(run);
-            await state.executor.attempt(first, request());
-            await close(state.executor, first, true);
+            // runRetrospectiveTask prompts one open child to screen for findings
+            // and then to investigate them. The first assistant row stays visible.
+            const handle = await state.executor.open(run);
+            await state.executor.attempt(handle, request());
+            const readPrevious = Promise.withResolvers<string | undefined>();
+            const latestAssistant = state.rows.latestAssistant.bind(state.rows);
+            const reader = spyOn(state.rows, "latestAssistant").mockImplementation((id) => {
+                const row = latestAssistant(id);
+                readPrevious.resolve(row?.id);
+                return row;
+            });
+            try {
+                const previous = latestAssistant(handle.id);
+                expect(previous).toBeDefined();
+                let finished = false;
+                const attempt = state.executor.attempt(handle, request()).then(() => {
+                    finished = true;
+                });
+                expect(await Promise.race([readPrevious.promise, attempt])).toBe(previous?.id);
+                // The fake OpenCode wait() has returned and the first read saw
+                // only the previous row. Drain that read before publishing a new one.
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                expect(finished).toBe(false);
 
-            state.setCompletion("new persisted completion");
-            state.setDelayRow(250);
-            const second = await state.executor.open(run);
-            const started = Date.now();
-            await state.executor.attempt(second, request());
-            expect(Date.now() - started).toBeGreaterThanOrEqual(180);
-            expect((await state.executor.collect(second, 50)).text).toBe(
+                state.rows.append(handle.id, "new persisted completion");
+                jest.advanceTimersByTime(200);
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                expect(finished).toBe(true);
+                await attempt;
+            } finally {
+                reader.mockRestore();
+            }
+            expect((await state.executor.collect(handle, 50)).text).toBe(
                 "new persisted completion",
             );
-            await close(state.executor, second, true);
+            await close(state.executor, handle, true);
         } finally {
+            jest.useRealTimers();
             state.db.close();
         }
     });
@@ -2636,19 +2716,20 @@ describe("OpenCode 2 hidden child completion", () => {
     test("abort interrupts and retires the child before the next open", async () => {
         const state = await setup();
         try {
-            state.setDelayRow(1000);
+            const submitted = Promise.withResolvers<string>();
+            state.setRowScheduler(() => submitted.resolve("row held"));
             const handle = await state.executor.open(run);
             const controller = new AbortController();
-            setTimeout(() => controller.abort(), 20);
-            await expect(
-                state.executor.attempt(handle, {
-                    ...request(),
-                    signal: controller.signal,
-                }),
-            ).rejects.toThrow("aborted");
+            const attempt = state.executor.attempt(handle, {
+                ...request(),
+                signal: controller.signal,
+            });
+            expect(await Promise.race([submitted.promise, attempt])).toBe("row held");
+            controller.abort();
+            await expect(attempt).rejects.toThrow("aborted");
             await close(state.executor, handle, false);
             expect(state.interrupts).toEqual(["child-1"]);
-            state.setDelayRow(0);
+            state.setRowScheduler();
             const fresh = await state.executor.open(run);
             expect(fresh.id).toBe("child-2");
             await close(state.executor, fresh, false);
@@ -2969,11 +3050,12 @@ for (const failure of ["prompt timed out after 30000ms", "provider unavailable"]
 test("hidden tool-loop charges settled usage once across polls and the final completion", async () => {
     const fixture = await setup();
     const originalPrompt = fixture.host.prompt;
-    let release!: () => void;
-    fixture.host.wait = () =>
-        new Promise<void>((resolve) => {
-            release = resolve;
-        });
+    const waiting = Promise.withResolvers<string>();
+    const release = Promise.withResolvers<void>();
+    fixture.host.wait = ({ sessionID }) => {
+        waiting.resolve(sessionID);
+        return release.promise;
+    };
     fixture.host.prompt = async (input) => {
         await originalPrompt(input);
         const row = fixture.rows.latestAssistant(input.sessionID)!;
@@ -2990,22 +3072,30 @@ test("hidden tool-loop charges settled usage once across polls and the final com
             onBudgetUpdate: (state: { spent: number }) => spent.push(state.spent),
         },
     });
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     try {
         const attempt = fixture.executor.attempt(handle, request());
-        await eventually(() => reads.mock.calls.length >= 2);
+        expect(await Promise.race([waiting.promise, attempt])).toBe(handle.id);
+        const readsBeforeFirstPoll = reads.mock.calls.length;
+        jest.advanceTimersByTime(200);
+        expect(reads.mock.calls.length).toBeGreaterThan(readsBeforeFirstPoll);
         expect(spent).toEqual([]);
         const row = fixture.rows.latestAssistant(handle.id)!;
         row.data.tokens = { input: 101, output: 11, cache: { read: 7, write: 5 } };
         row.data.finish = "tool-calls";
-        await eventually(() => spent.length === 1);
+        jest.advanceTimersByTime(200);
+        expect(spent).toEqual([113]);
         const readCount = reads.mock.calls.length;
-        await eventually(() => reads.mock.calls.length > readCount);
+        jest.advanceTimersByTime(200);
+        expect(reads.mock.calls.length).toBeGreaterThan(readCount);
         expect(spent).toEqual([113]);
         fixture.rows.append(handle.id, "done");
-        release();
+        release.resolve();
         await attempt;
         expect(spent).toEqual([113, 226]);
     } finally {
+        release.resolve();
+        jest.useRealTimers();
         reads.mockRestore();
         await close(fixture.executor, handle, true);
         fixture.db.close();
@@ -3065,7 +3155,8 @@ test("hidden tool-loop stops investigation on a finished step without reported u
 
 test("hidden tool-loop hard-stops when an in-flight row receives final usage", async () => {
     const fixture = await setup();
-    fixture.setDelayRow(1200);
+    const submitted = Promise.withResolvers<string>();
+    fixture.setRowScheduler(() => submitted.resolve("row held"));
     const executor = fixture.executor;
     let finalized: boolean | undefined;
     const handle = await executor.open({
@@ -3079,25 +3170,41 @@ test("hidden tool-loop hard-stops when an in-flight row receives final usage", a
             },
         },
     });
-    const attempt = executor.attempt(handle, request());
-    await eventually(() => fixture.requests.length > 0);
-    // The fixture's assistant reports 101 input, 7 cache read and 5 cache write tokens.
-    const row = fixture.rows.append(handle.id, "", { omitFinish: true, usage: false });
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     const reads = spyOn(fixture.rows, "assistantSince");
-    await eventually(() => reads.mock.calls.length >= 2);
-    row.data.tokens = { input: 101, output: 11, cache: { read: 7, write: 5 } };
-    row.data.finish = "tool-calls";
-    await expect(attempt).rejects.toMatchObject({ name: "DreamTokenBudgetExceeded" });
-    expect(fixture.interrupts).toContain(handle.id);
-    expect(fixture.requests).toHaveLength(1);
-    expect(finalized).toBe(false);
-    reads.mockRestore();
-    await executor.close(handle, {
-        promptSettled: false,
-        privacySensitive: true,
-        context: "test",
-        log: () => {},
-    });
+    try {
+        let failure: unknown;
+        const attempt = executor.attempt(handle, request()).catch((error: unknown) => {
+            failure = error;
+        });
+        expect(await Promise.race([submitted.promise, attempt])).toBe("row held");
+        const row = fixture.rows.append(handle.id, "", { omitFinish: true, usage: false });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const beforePoll = reads.mock.calls.length;
+        jest.advanceTimersByTime(200);
+        expect(reads.mock.calls.length).toBeGreaterThan(beforePoll);
+        expect(fixture.interrupts).toEqual([]);
+        // The same in-flight row now has the assistant's final usage.
+        row.data.tokens = { input: 101, output: 11, cache: { read: 7, write: 5 } };
+        row.data.finish = "tool-calls";
+        jest.advanceTimersByTime(200);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(failure).toMatchObject({ name: "DreamTokenBudgetExceeded" });
+        await attempt;
+        expect(fixture.interrupts).toContain(handle.id);
+        expect(fixture.requests).toHaveLength(1);
+        expect(finalized).toBe(false);
+    } finally {
+        reads.mockRestore();
+        jest.useRealTimers();
+        await executor.close(handle, {
+            promptSettled: false,
+            privacySensitive: true,
+            context: "test",
+            log: () => {},
+        });
+        fixture.db.close();
+    }
 });
 
 describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
@@ -3674,16 +3781,16 @@ test("rescore and memory-check slots coexist with retained historian turns throu
     });
     let nextHistorian: Promise<Awaited<ReturnType<typeof executor.open>>> | undefined;
     try {
-        await eventually(() => f.creates.length === 3);
         const [score, check] = await Promise.all([scorePromise, checkPromise]);
+        expect(f.creates).toHaveLength(3);
         expect(f.creates[1].agent).toBe("rescore");
         expect(f.creates[1].metadata.role).toBe("rescore");
         expect(f.creates[1].permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
         await executor.attempt(historian, request());
         executor.detach?.(historian);
         nextHistorian = executor.open({ ...run, kind: "historian", agent: "historian" });
-        await eventually(() => f.creates.length === 4);
         await nextHistorian;
+        expect(f.creates).toHaveLength(4);
         await executor.attempt(historian, {
             ...request("cheap", { parts: [{ type: "text", text: "turn two" }] }),
             // Detach frees the queue; a retained child's next request must opt into conversation replay.

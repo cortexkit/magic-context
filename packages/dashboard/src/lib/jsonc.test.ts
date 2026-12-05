@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { parse } from "comment-json";
-import { parseJsonc, patchDreamerTasksJsonc, removeDreamerBlockJsonc } from "./jsonc";
+import {
+  parseJsonc,
+  patchConfigJsonc,
+  patchDreamerTasksJsonc,
+  removeDreamerBlockJsonc,
+} from "./jsonc";
 
 function asRecord(value: unknown): Record<string, unknown> {
   expect(typeof value).toBe("object");
@@ -119,6 +124,15 @@ describe("dashboard JSONC patching", () => {
     }`;
 
     expect(() => parseJsonc(polluted)).toThrow(/prototype-pollution/);
+  });
+
+  it("patches model keys matching inherited object properties as additions or removals", () => {
+    const source = '{ "cache_ttl": { "default": "5m", "toString": "1h" } }';
+    const removed = patchConfigJsonc(source, { cache_ttl: { default: "5m" } });
+    expect(parseJsonc(removed)).toEqual({ cache_ttl: { default: "5m" } });
+
+    const added = patchConfigJsonc(removed, { cache_ttl: { default: "5m", toString: "1h" } });
+    expect(parseJsonc(added)).toEqual({ cache_ttl: { default: "5m", toString: "1h" } });
   });
 
   it("#given a project override #when reverting #then only the dreamer block is removed", () => {

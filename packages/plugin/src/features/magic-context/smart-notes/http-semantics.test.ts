@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import * as https from "node:https";
 
@@ -245,28 +245,42 @@ test("access and transient statuses remain failures even if guest swallows them"
 });
 
 test("timeouts remain transient even when compiled code catches them", async () => {
+    const entered = Promise.withResolvers<void>();
     const httpGet = (url: string) =>
         guardedSmartNoteHttpGet(url, {
             signal,
             resolver,
             timeoutMs: 10,
-            requestAddress: async () => {
-                await Bun.sleep(30);
-                return { status: 200, body: "{}" };
+            requestAddress: async (_validation, _candidate, { signal }) => {
+                await new Promise<void>((resolve) => {
+                    signal.addEventListener("abort", () => resolve(), { once: true });
+                    entered.resolve();
+                });
+                return { status: 200, body: "late" };
             },
         });
-    const result = await check(
-        httpGet,
-        `function check(cap) {
-        try {cap.httpGet("${resource}");} catch(e) {}
-        return {met:true};
-    }`,
-    );
-    expect(result.ok).toBe(false);
-    if (!result.ok && !result.cancelled) {
-        expect(result.network).toBe(true);
-        expect(result.persistent).toBe(false);
-        expect(result.error).toContain("request timed out");
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    try {
+        const pending = check(
+            httpGet,
+            `function check(cap) {
+                try {cap.httpGet("${resource}");} catch(e) {}
+                return {met:true};
+            }`,
+        );
+        expect(await Promise.race([entered.promise.then(() => "entered"), pending])).toBe(
+            "entered",
+        );
+        jest.advanceTimersByTime(10);
+        expect(await pending).toMatchObject({
+            ok: false,
+            cancelled: false,
+            network: true,
+            persistent: false,
+            error: expect.stringContaining("request timed out"),
+        });
+    } finally {
+        jest.useRealTimers();
     }
 });
 

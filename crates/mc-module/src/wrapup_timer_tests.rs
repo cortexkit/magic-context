@@ -6,6 +6,10 @@ use tokio::time::Instant;
 const EPOCH: i64 = 1_800_000_000_000;
 const MS_PER_MINUTE: i64 = 60_000;
 
+// A retired chat's wrap-up retry, on this file's fixture.
+#[path = "wrapup_retire_tests.rs"]
+mod retire_tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Failed,

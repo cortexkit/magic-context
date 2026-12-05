@@ -708,7 +708,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             numbers_refused, numbers_floor_held, numbers_covered, numbers_views_held,
             numbers_running_logged, numbers_unknown_tags, reoffer_pending, signed_floor,
             disproved_floor, statement_seq, statement_epoch, statement_late, late_statements,
-            runner_reads,
+            runner_reads, agent_recorded,
         ],
         by_handle: [live_move_gate, db, store],
         not_compared: [view_validation, head_summaries, app_projection],

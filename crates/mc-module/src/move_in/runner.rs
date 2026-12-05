@@ -19,14 +19,21 @@ thread_local! {
     pub(super) static BEFORE_RUNNER_STATE_SAVE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
 }
 
-const PROGRESS_PREFIX: &str = "mode3_runner_move:";
+pub(crate) const PROGRESS_PREFIX: &str = "mode3_runner_move:";
+
+#[cfg(test)]
+pub(super) fn before_final_fence() {
+    if let Some(hook) = BEFORE_FINAL_FENCE.with_borrow_mut(Option::take) {
+        hook();
+    }
+}
 pub(super) const TRIGGER_METADATA: &[&str] = &[
     "compartment_history_versions",
     "session_meta",
     "session_meta_collection_revisions",
 ];
 
-pub(super) fn progress_key(harness: &str, session: &str) -> String {
+pub(crate) fn progress_key(harness: &str, session: &str) -> String {
     format!("{PROGRESS_PREFIX}{harness}:{session}")
 }
 
@@ -62,6 +69,64 @@ impl<'a> RunnerMove<'a> {
             from_fence: fence_key(source, session_id),
             to_fence: fence_key(&target.harness, &target.session),
         }
+    }
+
+    fn check_entry(&self, conn: &Connection, path: &std::path::Path) -> Result<(), String> {
+        let target = &self.request.session;
+        if !self.request.changes_name() {
+            return Ok(());
+        }
+        if !move_batches::record(conn, &self.from_fence)?
+            .is_some_and(|fence| fence["state"] == "moving")
+        {
+            // An already closed name takes precedence over a journal move.
+            // Once started, only finalization checks the retire invariant.
+            move_batches::check_retire_closed(conn, self.session_id)?;
+            if target.session != self.session_id {
+                move_batches::check_retire_closed(conn, &target.session)?;
+            }
+        }
+        crate::agent_data::refuse_offline_move_journal(
+            path,
+            [
+                (self.source, self.session_id),
+                (&target.harness, &target.session),
+            ],
+        )
+    }
+
+    /// An older mover could commit both provisional fences before it knew
+    /// about the retire index. Register such a move before replay resumes.
+    fn adopt_retire_index(&self, conn: &mut Connection) -> Result<(), String> {
+        use crate::retire::rows;
+
+        let ids = self.retire_ids();
+        for id in &ids {
+            if !rows::unfinished_plans(conn, id)
+                .map_err(|error| error.to_string())?
+                .contains(&self.progress_key)
+            {
+                return move_batches::transaction(conn, "runner/retire_hold", |tx| {
+                    // Another mover may have finalized since the read.
+                    if self.moving(tx)?.is_some() {
+                        rows::name_plan(tx, &ids, &self.progress_key)
+                            .map_err(|error| error.to_string())?;
+                        rows::bump_plan_epoch(tx).map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.session_id.to_owned()];
+        let target = &self.request.session.session;
+        if target != self.session_id {
+            ids.push(target.clone());
+        }
+        ids
     }
 
     fn finished_reply(&self, conn: &Connection, store: &Store) -> Result<Option<Moved>, String> {
@@ -283,6 +348,7 @@ impl<'a> RunnerMove<'a> {
             return Err("target_exists: destination already has runner state".into());
         }
         let plan = Plan::default();
+        plan.guard(&[session_id, &target.session]);
         let mut record = crate::move_renumber::plan_with_report(
             conn,
             (source, session_id),
@@ -329,14 +395,20 @@ pub(super) fn inspect(
 ) -> crate::move_renumber::RunnerMoveObstacles {
     let report = RefCell::new(crate::move_renumber::RunnerMoveObstacles::default());
     let movement = RunnerMove::new(request);
-    let prepared = crate::agent_data::refuse_offline(
-        &db.path,
-        [
-            (movement.source, movement.session_id),
-            (&request.session.harness, &request.session.session),
-        ],
-    )
-    .and_then(|()| db.with_connection(|conn| movement.prepare(conn, store, Some(&report))));
+    let prepared = db.with_connection(|conn| {
+        if request.changes_name() {
+            movement.check_entry(conn, &db.path)?;
+        } else {
+            crate::agent_data::refuse_offline(
+                &db.path,
+                [
+                    (movement.source, movement.session_id),
+                    (&request.session.harness, &request.session.session),
+                ],
+            )?;
+        }
+        movement.prepare(conn, store, Some(&report))
+    });
     let mut report = report.into_inner();
     match prepared {
         Ok(Prepared::Start(_, record, _, preview)) => {
@@ -414,6 +486,7 @@ fn run(
     let (source, session_id) = (movement.source, movement.session_id);
     let (from_fence, to_fence) = (&movement.from_fence, &movement.to_fence);
     let (prepared, fingerprint) = db.with_connection(|conn| {
+        movement.check_entry(conn, &db.path)?;
         if let Some(reply) = movement.finished_reply(conn, store)? {
             return Ok::<_, String>((Prepared::Reply(reply), None));
         }
@@ -463,7 +536,12 @@ fn run(
                     )?;
                     return Ok((Some(reply), None));
                 }
-                move_batches::resume(conn, &movement.progress_key)?;
+                if guarded {
+                    movement.adopt_retire_index(conn)?;
+                    move_batches::resume_guarded(conn, &movement.progress_key)?;
+                } else {
+                    move_batches::resume(conn, &movement.progress_key)?;
+                }
                 Ok::<_, String>((None, view))
             })?;
             if let Some(reply) = finished {
@@ -585,9 +663,7 @@ fn run(
     #[cfg(test)]
     super::tests::after_commit("runner/state_save")?;
     #[cfg(test)]
-    if let Some(hook) = BEFORE_FINAL_FENCE.with_borrow_mut(Option::take) {
-        hook();
-    }
+    before_final_fence();
     let mut fence = json!({
         "version": 3, "session": target.session, "harness": target.harness,
         "runner": target.runner, "state": "moved", "source_runner_entries": true,
@@ -598,7 +674,7 @@ fn run(
     if let Some(previous_move) = previous_move {
         fence["previous_move"] = previous_move;
     }
-    let ((late, finalized), fence_hold) = db.with_connection(|conn| {
+    let fenced = db.with_connection(|conn| {
         // The original plugin fence is deliberately not removed. Updating the
         // source-runner fence records its outgoing move and prevents a repeat.
         if !guarded {
@@ -651,6 +727,17 @@ fn run(
                     return Ok((late, false));
                 }
             }
+            let ids = movement.retire_ids();
+            if request.changes_name() {
+                for id in &ids {
+                    if crate::retire::rows::closed_chat(tx, id).map_err(|error| error.to_string())? {
+                        tracing::error!(session = %id, "ck-mc move-in: a retire closed a chat while its runner move was unfinished");
+                        return Err(format!("retire ordering fault: chat {id} closed during the move"));
+                    }
+                }
+            } else {
+                super::refuse_retired(tx, session_id)?;
+            }
             let late = if guarded {
                 let mut late =
                     snapshot::clean_late_source(tx, (source, session_id), target, request)?;
@@ -682,9 +769,19 @@ fn run(
                 )
                 .map_err(|e| e.to_string())?;
             }
+            if request.changes_name() {
+                crate::retire::rows::unname_plan(tx, &ids, &movement.progress_key)
+                    .map_err(|error| error.to_string())?;
+                crate::retire::rows::bump_plan_epoch(tx).map_err(|error| error.to_string())?;
+            }
             Ok((late, true))
         })
-    })?;
+    });
+    let ((late, finalized), fence_hold) = if request.changes_name() {
+        fenced?
+    } else {
+        super::take_back_if_retired(store, target, fenced)?
+    };
     let removed_search_rows = late.removed_search_rows;
     let report_late = late.any() || removed_search_rows != 0;
     if late.any() {

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import { PiContextBudget } from "./pi-context-budget";
 import {
@@ -19,6 +20,7 @@ import {
 	PiTagHydrationError,
 	startPiTagSnapshotWorker,
 } from "./tag-snapshot-worker-client-pi";
+import { holdTagSnapshotCredit } from "./tag-snapshot-worker-credit.fixture";
 
 it("a deadline-terminated session cannot refuse another session's hydration", async () => {
 	const root = createTestTempDirFromPath(
@@ -27,6 +29,9 @@ it("a deadline-terminated session cannot refuse another session's hydration", as
 	const path = join(root, "context.db");
 	const db = new Database(path);
 	const sessions = ["deadline-slow", "deadline-small", "deadline-third"];
+	const clock = startSqliteRetryClock();
+	const credit = holdTagSnapshotCredit();
+	const workerDeadline = 600;
 	try {
 		initializeDatabase(db);
 		runMigrations(db);
@@ -39,30 +44,29 @@ it("a deadline-terminated session cannot refuse another session's hydration", as
 				insert.run(session, 1, "entry-1");
 		})();
 		const constructed: string[] = [];
-		let packets = 0;
 		__setPiTagSnapshotWorkerForTests(db, (request, cached) => {
 			constructed.push(request.sessionId);
 			const slow = request.sessionId === sessions[0];
-			return startPiTagSnapshotWorker(
-				{ ...request, test: slow ? { pageDelayMs: 50 } : undefined },
-				{
-					cached,
-					deadlineMs: slow ? 600 : 5000,
-					beforeAck: async (message) => {
-						if (slow && message.type === "packet") packets++;
-					},
+			return startPiTagSnapshotWorker(request, {
+				cached,
+				deadlineMs: slow ? workerDeadline : undefined,
+				beforeAck: async (message) => {
+					if (slow && message.type === "packet") await credit.beforeAck();
 				},
-			);
+			});
 		});
-		let failure: unknown;
-		try {
-			await ensurePiTagSnapshotReady(db, sessions[0], new PiContextBudget());
-		} catch (error) {
-			failure = error;
-		}
+		const failed = Promise.resolve(
+			ensurePiTagSnapshotReady(db, sessions[0], new PiContextBudget()),
+		).catch((error: unknown) => error);
+		const entered = await Promise.race([
+			credit.reached.then(() => "packet"),
+			failed,
+		]);
+		expect(entered).toBe("packet");
+		await clock.advance(workerDeadline);
+		const failure = await failed;
 		expect(failure).toBeInstanceOf(PiTagHydrationError);
 		expect(failure).toMatchObject({ code: "deadline" });
-		expect(packets).toBeGreaterThan(0);
 		await drainPiTagSnapshotSession(sessions[0]);
 		// The failed session still backs off; another session must not inherit it.
 		await expect(
@@ -85,7 +89,9 @@ it("a deadline-terminated session cannot refuse another session's hydration", as
 		}
 		expect(constructed).toEqual(sessions);
 	} finally {
+		credit.release();
 		for (const session of sessions) cancelPiTagSnapshotSession(session);
+		clock.restore();
 		await Promise.all(sessions.map(drainPiTagSnapshotSession));
 		db.close();
 		rmSync(root, { recursive: true, force: true });

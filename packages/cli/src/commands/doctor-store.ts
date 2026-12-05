@@ -4,6 +4,7 @@ import {
     openDatabase,
     resolveDatabasePath,
 } from "@magic-context/core/features/magic-context/storage-db";
+import { helpHint } from "../lib/cli-help";
 import { openExistingContextDatabase } from "../lib/database-access";
 
 export function runDoctorStoreInit(print: (line: string) => void = console.log): number {
@@ -40,8 +41,16 @@ export function runDoctorStoreInit(print: (line: string) => void = console.log):
 }
 
 export function runDoctorStoreCli(args: string[]): number {
+    // Register new subcommands in the CLI dispatch registry and help table.
+    // The help census walks the registry, not the branches inside this runner.
     if (args.length !== 1 || args[0] !== "init") {
-        console.error("Usage: magic-context doctor store init");
+        const flag = args.find((arg) => arg.startsWith("-"));
+        if (flag) {
+            console.error(`Unknown option: ${flag}`);
+            console.error(helpHint(args[0] === "init" ? "doctor store init" : "doctor store"));
+        } else {
+            console.error("Usage: magic-context doctor store init");
+        }
         return 1;
     }
     return runDoctorStoreInit();

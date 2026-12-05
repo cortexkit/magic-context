@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import type { EmbeddingConfig } from "../../../config/schema/magic-context";
 import { estimateTokens } from "../../../hooks/magic-context/read-session-formatting";
 import { CHUNK_WINDOW_SAFETY_RATIO } from "../compartment-chunk-embedding";
@@ -691,6 +691,7 @@ describe("OpenAICompatibleEmbeddingProvider circuit breaker", () => {
     });
 
     test("outer caller abort doesn't count against the circuit", async () => {
+        const requested = Promise.withResolvers<void>();
         // Fetch that respects the incoming signal and throws AbortError on abort.
         fetchSpy.mockImplementation((async (_url, init) => {
             const signal = (init as RequestInit | undefined)?.signal;
@@ -701,8 +702,10 @@ describe("OpenAICompatibleEmbeddingProvider circuit breaker", () => {
                         err.name = "AbortError";
                         reject(err);
                     });
+                    requested.resolve();
                 });
             }
+            requested.reject(new Error("fetch did not receive an abort signal"));
             return successResponse();
         }) as FetchLike);
 
@@ -710,14 +713,19 @@ describe("OpenAICompatibleEmbeddingProvider circuit breaker", () => {
         const outerController = new AbortController();
         const outerSignal = outerController.signal;
 
-        // Schedule an outer abort — caller gave up.
-        setTimeout(() => outerController.abort(), 30);
-
-        const result = await provider.embed("hang but outer aborts", outerSignal);
-        expect(result).toBeNull();
-        // The caller's abort must NOT count as an endpoint failure. Endpoint
-        // might be perfectly healthy — caller just gave up.
-        expect(provider._getFailureCount()).toBe(0);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            const pending = provider.embed("hang but outer aborts", outerSignal);
+            await Promise.race([requested.promise, pending]);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+            outerController.abort();
+            expect(await pending).toBeNull();
+            // An endpoint can be healthy even when its caller stops waiting.
+            expect(provider._getFailureCount()).toBe(0);
+        } finally {
+            outerController.abort();
+            jest.useRealTimers();
+        }
     });
 
     test("treats 200 with empty body as a typed failure (no SyntaxError leak)", async () => {

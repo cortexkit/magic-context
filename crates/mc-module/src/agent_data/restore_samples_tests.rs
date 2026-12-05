@@ -1,4 +1,4 @@
-//! The archive and restore samples of `mc-agent-data-archive-v1`, recorded
+//! The archive and restore samples of `mc-agent-data-archive-v1.2`, recorded
 //! from the real handlers so the files cannot drift from what ck-mc sends.
 
 use super::restore::{
@@ -8,7 +8,7 @@ use super::*;
 
 use crate::agent_data::sample_files as files;
 
-pub(super) const FOLDER: &str = "testdata/mc-agent-data-archive-v1";
+pub(super) const FOLDER: &str = "testdata/mc-agent-data-archive-v1.2";
 pub(super) const PREFIXES: &[&str] = &["service-", "archive-", "restore-"];
 
 const SESSION: &str = "sample-head";
@@ -125,9 +125,9 @@ async fn agent_data_archive_samples_v1_restore() {
     assert_eq!(reply, json!({}));
 
     // A file whose snapshot was read at a store version this build cannot
-    // install.
+    // install: the one just below the oldest it reads.
     let d = Machine::new(&a.shared);
-    let older = i64::from(crate::context_db::SCHEMA_VERSION) - 1;
+    let older = crate::agent_data::formats::SHAPES[0].0 - 1;
     super::restore::seal_snapshot(
         &a.shared,
         super::restore::UNREADABLE,

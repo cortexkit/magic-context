@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use regex::Regex;
 
 use crate::health::summaries;
-use crate::{calibration, catalog, config, context_db, doctor, memory_profile};
+use crate::{calibration, catalog, config, context_db, doctor, memory_profile, retire};
 
 // Paths are relative to the crate. Take the bytes from the actual product
 // constants, not a second inclusion that could hide a change to those constants.
@@ -36,6 +36,14 @@ fn visit_embedded_text(mut visit: impl FnMut(&str, &str, &[u8])) {
     );
     entry!("testdata/context-schema.sql", context_db::FRESH_SCHEMA);
     entry!("doctor-manifest.json", doctor::MANIFEST);
+    entry!(
+        "testdata/retire-schema-inventory.txt",
+        retire::decide::SCHEMA_INVENTORY
+    );
+    entry!(
+        "testdata/retire-trigger-inventory.txt",
+        retire::decide::TRIGGER_INVENTORY
+    );
     entry!("src/health-summary/context-db.txt", summaries::CONTEXT_DB);
     entry!("src/health-summary/sessions-db.txt", summaries::SESSIONS_DB);
     entry!(
@@ -153,6 +161,26 @@ pub(crate) fn production_source(source: &str) -> String {
         production.push('\n');
     }
     production
+}
+
+/// A source file's text as tests that read source compare it: with LF line
+/// ends, whatever the checkout wrote (Git for Windows checks text files out
+/// with CRLF unless `.gitattributes` pins them).
+pub(crate) fn source_text(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+/// `path` below `root`, its components joined with `/` on every platform,
+/// so a test can compare it with a name written in the source.
+pub(crate) fn relative_name(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub(crate) fn rust_sources(dir: &Path, files: &mut Vec<PathBuf>) {

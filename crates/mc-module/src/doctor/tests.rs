@@ -62,7 +62,7 @@ impl Fixture {
     }
 
     fn context(&self) -> Connection {
-        Connection::open(self.data.join(CONTEXT_DB)).unwrap()
+        crate::retire::metadata::test_guard::open(self.data.join(CONTEXT_DB)).unwrap()
     }
 
     fn data(&self) -> files::DataDir {

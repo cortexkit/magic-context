@@ -8,40 +8,67 @@ import {
     withAsyncPrivilegedWriter,
     withPrivilegedWriter,
 } from "./sqlite";
+import { observeSqliteBusy, startSqliteRetryClock } from "./sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "./sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "./test-temp-dir";
 
 describe("writer acquisition", () => {
     test("exhausted async admission preserves the foreground budget and never invokes the callback", async () => {
         const dir = createTestTempDirFromPath(join(tmpdir(), "mc-writer-budget-"));
         const path = join(dir, "context.db");
-        const blocker = new Database(path);
-        blocker.exec(
-            "CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER)",
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
         );
         const db = new Database(path);
-        db.exec("PRAGMA busy_timeout=5000");
-        blocker.exec("BEGIN IMMEDIATE");
+        db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+            CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER);
+            CREATE TABLE result(value TEXT)`);
+        const locker = await startGatedSqliteWriteLocker(path);
+        const clock = startSqliteRetryClock();
+        const abort = new AbortController();
         let calls = 0;
-        let ticks = 0;
-        const timer = setInterval(() => ticks++, 50);
-        const started = performance.now();
+        let settled = false;
+        const write = () => {
+            calls++;
+            db.exec("INSERT INTO result VALUES ('once')");
+        };
+        const pending = withAsyncPrivilegedWriter(db, write, { signal: abort.signal }).finally(
+            () => {
+                settled = true;
+            },
+        );
+        void pending.catch(() => {});
         try {
-            await expect(withAsyncPrivilegedWriter(db, () => calls++)).rejects.toThrow(
-                "acquisition remained busy",
-            );
-            expect(performance.now() - started).toBeGreaterThanOrEqual(16_500);
-            expect(performance.now() - started).toBeLessThan(17_500);
-            expect(ticks).toBeGreaterThan(100);
+            await clock.advance(0);
+            await clock.advance(500);
+            for (let retry = 0; retry < 15; retry++) await clock.advance(1000);
+            await clock.advance(999);
+            expect(settled).toBe(false);
+            expect(probe.timeouts).toEqual(Array(17).fill(25));
+            await clock.advance(1);
+            expect(probe.timeouts).toEqual([...Array(17).fill(25), 0]);
+            await clock.advance(0);
+            expect(settled).toBe(true);
+            await expect(pending).rejects.toThrow("acquisition remained busy");
             expect(calls).toBe(0);
+            expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
             expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            await withAsyncPrivilegedWriter(db, write);
+            expect(calls).toBe(1);
+            expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "once" }]);
         } finally {
-            clearInterval(timer);
-            blocker.exec("ROLLBACK");
-            blocker.close();
+            abort.abort();
+            await pending.catch(() => {});
+            clock.restore();
+            locker.release();
+            await locker.exited;
             db.close();
+            probe.restore();
             rmSync(dir, { recursive: true, force: true });
         }
-    }, 30000);
+    });
 
     test("busy callback rolls back without retrying mutations", () => {
         const db = new Database(":memory:");

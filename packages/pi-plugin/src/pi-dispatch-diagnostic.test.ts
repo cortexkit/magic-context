@@ -7,6 +7,27 @@ import {
 	piPreparedStructureMismatch,
 } from "./pi-dispatch-structure";
 
+for (const label of [
+	"assistant text",
+	"call count",
+	"result count",
+	"image count",
+	"call id",
+	"result id",
+]) {
+	test(`issue report keeps the dispatch comparison label ${label}`, () => {
+		const lines: string[] = [];
+		logPiDispatchMismatch({}, undefined, `comparison=${label}`, (line) =>
+			lines.push(line),
+		);
+		expect(lines).toHaveLength(1);
+		const issue = new IssuePrivacy({}).logLine(
+			`[2026-11-10T20:00:00.000Z] ${lines[0]}`,
+		);
+		expect(issue).toContain(`comparison=${label}`);
+	});
+}
+
 for (const api of [
 	"google-generative-ai",
 	"anthropic-messages",

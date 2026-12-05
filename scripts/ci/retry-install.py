@@ -23,6 +23,10 @@ def terminate(process):
             stdout=subprocess.DEVNULL,
         )
     else:
+        # SIGKILL goes to the attempt's process group; wait below reaps only
+        # the direct child. Descendants can still be in kernel teardown when
+        # scratch is reset. Image builds may have no reaper for orphaned
+        # zombies, so waiting for the group to disappear could hang the build.
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:

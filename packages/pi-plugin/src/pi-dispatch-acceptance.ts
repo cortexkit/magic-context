@@ -30,7 +30,7 @@ export function piCheckPreparedDispatch(
 	// need the conservative reader instead; the hint never proves admission.
 	const countHint =
 		rowCounts &&
-		mismatch.includes("comparison=count") &&
+		/comparison=(?:count|call count|result count)$/u.test(mismatch) &&
 		!prepared?.anthropicOptional &&
 		!prepared?.responsesAlternatives &&
 		!prepared?.imageBudget
@@ -76,6 +76,6 @@ export function piCheckPreparedDispatch(
 					? 2
 					: 1;
 	return {
-		mismatch: `${mismatch}; foreign rule=${rule} reason=${reason} count=${foreign.count} chars=${foreign.chars}${reason === "ambiguous-rewrite" ? ` gapPrepared=${foreign.gapPrepared ?? 0} gapWire=${foreign.gapWire ?? 0} gapChars=${foreign.gapChars ?? 0}; another extension is adding messages beside a rewritten untagged prepared row (maximum 4 rows, 32768 characters)` : reason === "search-limit" ? "; another extension is adding messages after Magic Context's pass; bounded reconciliation search exhausted (maximum 64 comparator runs)" : reason === "limit" ? "; another extension is adding messages after Magic Context's pass (maximum 4 rows, 32768 characters)" : reason === "unreadable-branch" ? "; the host's complete session entries could not be read" : reason === "session-content" ? "; another extension added a message identical to session content" : ""}`,
+		mismatch: `${mismatch}; foreign rule=${rule} reason=${reason} count=${foreign.count} chars=${foreign.chars}${reason === "ambiguous-rewrite" ? ` gapPrepared=${foreign.gapPrepared ?? 0} gapWire=${foreign.gapWire ?? 0} gapChars=${foreign.gapChars ?? 0}; another extension is adding messages beside a rewritten untagged prepared row (maximum 4 rows, 32768 characters)` : reason === "search-limit" ? "; another extension is adding messages after Magic Context's pass; bounded reconciliation search exhausted (maximum 64 comparator runs)" : reason === "limit" ? "; another extension is adding messages after Magic Context's pass (maximum 4 rows, 32768 characters)" : reason === "unreadable-branch" ? "; the host's complete session entries could not be read" : reason === "session-content" ? "; a message in the request is identical to session content at another position; this check cannot tell what added it" : ""}`,
 	};
 }

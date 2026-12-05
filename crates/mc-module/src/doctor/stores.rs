@@ -80,6 +80,7 @@ pub(super) fn check_with_open(
     }
     let mut unreadable = Vec::new();
     let mut in_use = Vec::new();
+    let mut missing_plans = std::collections::BTreeSet::new();
     let sessions_header = header(data, SESSION_DB);
     let sessions_current =
         matches!(&sessions_header, Ok(Some(found)) if *found == crate::store::SCHEMA_VERSION);
@@ -101,6 +102,7 @@ pub(super) fn check_with_open(
         Err(_) => record_unreadable(data, &mut unreadable, "sessions", SESSION_DB),
         _ => (),
     }
+    let mut sessions_unknown = Vec::new();
     if !scan.expired(budget) {
         let mut sessions = data.sidecars(SESSION_DB);
         if sessions_current
@@ -111,7 +113,12 @@ pub(super) fn check_with_open(
                 budget,
                 &mut scan,
                 immutable,
-                |conn| super::packs::read(&conn, budget, findings),
+                |conn| {
+                    // Tables a retire does not know, named in its finding.
+                    sessions_unknown = crate::retire::decide::unknown_tables_in(&conn, "sessions")
+                        .unwrap_or_default();
+                    super::packs::read(&conn, budget, findings)
+                },
             )
         {
             record_unreadable(data, &mut unreadable, "sessions", SESSION_DB);
@@ -139,7 +146,17 @@ pub(super) fn check_with_open(
                 budget,
                 &mut scan,
                 open,
-                |mut conn| read_context(&mut conn, budget, unix_ms, sessions.clear(), findings),
+                |mut conn| {
+                    missing_plans = read_context(
+                        &mut conn,
+                        budget,
+                        unix_ms,
+                        sessions.clear(),
+                        &sessions_unknown,
+                        findings,
+                    )?;
+                    Ok(())
+                },
             ) {
                 record_unreadable(data, &mut unreadable, "context", CONTEXT_DB);
             }
@@ -170,21 +187,36 @@ pub(super) fn check_with_open(
         ));
     }
     let path = journal::path(Path::new(CONTEXT_DB));
-    if !scan.expired(budget) {
-        match check_journal(data, &path, budget) {
-            Ok(()) => (),
-            Err(JournalError::TooLarge(bytes)) => scan.journal_bytes = Some(bytes),
-            Err(JournalError::TimedOut) => scan.timed_out = true,
+    let move_journal = if !scan.expired(budget) {
+        match read_journal(data, &path, budget) {
+            Ok(contents) => Some(contents),
+            Err(JournalError::TooLarge(bytes)) => {
+                scan.journal_bytes = Some(bytes);
+                None
+            }
+            Err(JournalError::TimedOut) => {
+                scan.timed_out = true;
+                None
+            }
             #[cfg(windows)]
-            Err(JournalError::ReparsePoint) => scan.lookup_failed += 1,
-            Err(JournalError::Unreadable) => findings.push(finding(
-                "moves.journal_unreadable",
-                Severity::Error,
-                "Magic Context cannot read its session-move journal and will refuse to serve sessions.",
-                vec![path_evidence("path", data, &path)],
-            )),
+            Err(JournalError::ReparsePoint) => {
+                scan.lookup_failed += 1;
+                None
+            }
+            Err(JournalError::Unreadable) => {
+                findings.push(finding(
+                    "moves.journal_unreadable",
+                    Severity::Error,
+                    "Magic Context cannot read its session-move journal and will refuse to serve sessions.",
+                    vec![path_evidence("path", data, &path)],
+                ));
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
+    report_missing_plans(&missing_plans, move_journal.as_ref(), findings);
     scan.expired(budget);
     scan
 }
@@ -247,8 +279,9 @@ fn read_context(
     budget: &Budget,
     unix_ms: i64,
     sessions_closed: bool,
+    sessions_unknown: &[String],
     findings: &mut Vec<Finding>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<std::collections::BTreeSet<(String, String)>> {
     attach_progress_handler(conn, budget)?;
     let found = live_schema_version(conn)?;
     if let Some(finding) = context_version(found) {
@@ -257,8 +290,436 @@ fn read_context(
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
+        let plans = retire_left_stored(conn, sessions_unknown, findings)?;
+        search_rows_without_owner(conn, findings)?;
+        return Ok(plans);
+    }
+    Ok(Default::default())
+}
+
+fn search_rows_without_owner(
+    conn: &Connection,
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
+    let rows = conn.query_row(
+        "SELECT count(*) FROM message_history_fts WHERE session_id IS NULL",
+        [],
+        |row| crate::store::read_unsigned(row, 0),
+    )?;
+    if rows > 0 {
+        findings.push(finding(
+            "retire.search_rows_without_owner",
+            Severity::Info,
+            "Some search rows name no chat and cannot be attributed to one; they stay stored.",
+            vec![count("rows", rows)],
+        ));
     }
     Ok(())
+}
+
+/// Chats of a retired agent Entorhinal lists that this computer left
+/// stored, whole, because a condition of their delete does not hold: one
+/// count with the count of each reason. Apart from them, the moved chats it
+/// lists that hold nothing here ([`retire_refs`]).
+fn retire_left_stored(
+    conn: &Connection,
+    sessions_unknown: &[String],
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<std::collections::BTreeSet<(String, String)>> {
+    retire_store_not_known(conn, sessions_unknown, findings)?;
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(Default::default());
+    }
+    retire_refs(conn, findings)?;
+    retire_list_member(conn, findings)?;
+    let moves = crate::retire::move_records::MoveRecords::read(conn)?;
+    let unowned: Vec<_> = moves.unowned().collect();
+    if !unowned.is_empty() {
+        let total: usize = unowned.iter().map(|(_, n)| n).sum();
+        let mut details = vec![count("count", total as u64)];
+        let legacy = moves.unowned_legacy_count();
+        if legacy > 0 {
+            details.push(count("legacy_fences_may_hold_summary_text", legacy as u64));
+        }
+        details.extend(
+            unowned
+                .into_iter()
+                .map(|(family, n)| count(family.trim_end_matches(':'), n as u64)),
+        );
+        findings.push(finding(
+            "retire.unowned_move_records",
+            Severity::Warning,
+            "Move records that name no owner were left stored. A legacy fence may hold summary text.",
+            details,
+        ));
+    }
+    let unknown = crate::retire::metadata::unknown(conn)?;
+    if !unknown.is_empty() {
+        let mut details = vec![count("count", unknown.values().sum())];
+        let slots = (MOST_EVIDENCE - 2) / 2;
+        for (i, (family, n)) in unknown.iter().take(slots).enumerate() {
+            details.push(code(&format!("family_{}_code", i + 1), &table_code(family)));
+            details.push(count(&format!("family_{}_count", i + 1), *n));
+        }
+        if unknown.len() > slots {
+            details.push(count("families_not_shown", (unknown.len() - slots) as u64));
+        }
+        findings.push(finding(
+            "retire.unknown_metadata_families",
+            Severity::Warning,
+            "Metadata rows in unrecognized key families were left stored.",
+            details,
+        ));
+    }
+    let parked: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM retire_chats WHERE state = 'parked'",
+        [],
+        |row| crate::store::read_unsigned(row, 0),
+    )?;
+    if parked > 0 {
+        findings.push(finding(
+            "retire.parked",
+            Severity::Warning,
+            "The delete of some chats of a retired Alfonso failed the same way at three starts in a row and is no longer tried; those chats stay closed and part of their data may remain.",
+            vec![count("count", parked)],
+        ));
+    }
+    let reasons: Vec<(String, u64)> = conn
+        .prepare(
+            "SELECT reason, COUNT(*) FROM retire_chats WHERE state = 'left_stored'
+              GROUP BY reason ORDER BY reason",
+        )?
+        .query_map([], |row| {
+            Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total: u64 = reasons.iter().map(|(_, n)| n).sum();
+    let missing_plans = crate::retire::rows::missing_plan_records(conn)?;
+    if total > 0 {
+        let mut details = vec![count("count", total)];
+        details.extend(reasons.iter().map(|(reason, n)| count(reason, *n)));
+        // Chats left stored while a move's plan is unfinished: the plans,
+        // so a mover that died is found and resumed. Gathered first, so
+        // their count and their first names keep a place when the unknown
+        // parts of a store are named too.
+        let plans = if reasons
+            .iter()
+            .any(|(reason, _)| reason == crate::retire::deciding::MOVE_UNFINISHED)
+        {
+            let sessions: Vec<String> = conn
+                .prepare(
+                    "SELECT session FROM retire_chats
+                      WHERE state = 'left_stored' AND reason = ?1 ORDER BY session",
+                )?
+                .query_map([crate::retire::deciding::MOVE_UNFINISHED], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut plans = std::collections::BTreeSet::new();
+            for session in sessions {
+                let mut indexed = crate::retire::rows::unfinished_plans(conn, &session)?;
+                indexed.retain(|name| !missing_plans.contains(&(session.clone(), name.clone())));
+                if indexed.is_empty() {
+                    plans.extend(moves.unfinished_keys(&session).map(str::to_owned));
+                } else {
+                    plans.extend(indexed);
+                }
+            }
+            plans
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        if !plans.is_empty() {
+            details.push(count("unfinished_plans", plans.len() as u64));
+        }
+        // Chats left stored because a store holds tables this build does
+        // not know: name the tables, so the inventory can name them. With
+        // plans to name as well, they get half of the places left.
+        if reasons
+            .iter()
+            .any(|(reason, _)| reason == crate::retire::decide::STORE_NOT_KNOWN)
+        {
+            let context = crate::retire::decide::unknown_tables(conn)?;
+            let mut room = MOST_EVIDENCE.saturating_sub(details.len());
+            if !plans.is_empty() {
+                room /= 2;
+            }
+            details.extend(unknown_parts(&context, sessions_unknown, room));
+        }
+        let room = MOST_EVIDENCE.saturating_sub(details.len());
+        for (n, plan) in plans.iter().take(room.min(20)).enumerate() {
+            details.push(code(
+                &format!("unfinished_plan_{}_code", n + 1),
+                &table_code(plan),
+            ));
+        }
+        findings.push(finding(
+            "retire.left_stored",
+            Severity::Info,
+            "Some chats of a retired Alfonso were left stored on this computer, because a condition of their delete does not hold.",
+            details,
+        ));
+    }
+    Ok(missing_plans)
+}
+
+fn report_missing_plans(
+    names: &std::collections::BTreeSet<(String, String)>,
+    journal: Option<&journal::Contents>,
+    findings: &mut Vec<Finding>,
+) {
+    use cortexkit_role_agent_data::step::Step;
+    use journal::MovingState;
+
+    if names.is_empty() {
+        return;
+    }
+    let mut explained = std::collections::BTreeMap::new();
+    if let Some(journal) = journal {
+        for (cut, record) in &journal.cuts {
+            if record.step != Step::Imported {
+                continue;
+            }
+            for item in &record.imported {
+                let Some(moving) = journal
+                    .session(&item.runner, &item.harness, &item.session)
+                    .and_then(|entry| entry.moving.as_ref())
+                    .filter(|moving| &moving.cut == cut)
+                else {
+                    continue;
+                };
+                let activated = match (moving.state, record.activate_request.is_some()) {
+                    (MovingState::Activating, true) => true,
+                    // Activation can write the retire hold before updating
+                    // the journal. Until that update, it still looks staged.
+                    (MovingState::Staged, false) => false,
+                    _ => continue,
+                };
+                let key = crate::agent_data::install::key(cut, &item.harness, &item.session);
+                explained.insert((item.session.clone(), key), activated);
+            }
+        }
+    }
+    let (mut absent, mut starting, mut installing) = (0, 0, 0);
+    for pair in names {
+        match explained.get(pair) {
+            Some(true) => installing += 1,
+            Some(false) => starting += 1,
+            None if journal.is_none() && pair.1.starts_with("agent_data_install:") => starting += 1,
+            None => absent += 1,
+        }
+    }
+    for (n, key, severity, message) in [
+        (
+            absent,
+            "retire.missing_move_record",
+            Severity::Warning,
+            "A retire hold names a move or restore that no longer has a record.",
+        ),
+        (
+            starting,
+            "retire.restore_may_be_starting",
+            Severity::Info,
+            "A retire hold with no progress record may be a restore that is starting.",
+        ),
+        (
+            installing,
+            "retire.restore_in_progress",
+            Severity::Info,
+            "A retire hold belongs to a restore in progress.",
+        ),
+    ] {
+        if n > 0 {
+            findings.push(finding(key, severity, message, vec![count("count", n)]));
+        }
+    }
+}
+
+/// The tables of either store this build does not fully know, by the same
+/// check a retire makes before its first write in a round. While there is
+/// one, retire deletes nothing: such a table may hold a chat's rows the
+/// delete would leave behind, and a store of an earlier build's shape may
+/// lack a table retire writes to.
+fn retire_store_not_known(
+    conn: &Connection,
+    sessions_unknown: &[String],
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
+    let context = crate::retire::decide::unknown_tables(conn)?;
+    if context.is_empty() && sessions_unknown.is_empty() {
+        return Ok(());
+    }
+    let mut details = vec![count(
+        "count",
+        (context.len() + sessions_unknown.len()) as u64,
+    )];
+    let room = MOST_EVIDENCE.saturating_sub(details.len());
+    details.extend(unknown_parts(&context, sessions_unknown, room));
+    findings.push(finding(
+        "retire.store_not_known",
+        Severity::Warning,
+        "A store holds tables or triggers this build does not fully know, so retire deletes no chat of a retired Alfonso until the module is updated.",
+        details,
+    ));
+    Ok(())
+}
+
+/// Moved chats of a retired agent that were never opened here and for which
+/// this computer holds nothing to delete, by what was found.
+fn retire_refs(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_refs')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(());
+    }
+    let found: Vec<(String, u64)> = conn
+        .prepare("SELECT found, COUNT(*) FROM retire_refs GROUP BY found ORDER BY found")?
+        .query_map([], |row| {
+            Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total: u64 = found.iter().map(|(_, n)| n).sum();
+    if total > 0 {
+        let mut details = vec![count("count", total)];
+        details.extend(found.iter().map(|(found, n)| count(found, *n)));
+        findings.push(finding(
+            "retire.moved_chats_not_here",
+            Severity::Info,
+            "Some moved chats of a retired Alfonso were never opened on this computer and nothing of them was found to delete here.",
+            details,
+        ));
+    }
+    Ok(())
+}
+
+/// The module's last recorded observation that Entorhinal's list of retired
+/// agents' chats has a member this build does not know. Such a list is never
+/// acted on, so retire stays paused until the module is updated. The doctor
+/// reads the store while the module is stopped, so this is what the module
+/// last saw, with when it first saw it, not the present state.
+fn retire_list_member(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    let Some((path, since_ms)) = crate::retire::rows::unknown_member(conn)? else {
+        return Ok(());
+    };
+    let path = match table_code(&path) {
+        coded if coded.is_empty() => "-".to_owned(),
+        coded => coded,
+    };
+    findings.push(finding(
+        "retire.list_member_unknown",
+        Severity::Warning,
+        "The module's last recorded observation: Entorhinal's list of retired Alfonsos' chats has a member this build does not know, so retire is paused until the module is updated.",
+        vec![
+            code("member_path_code", &path),
+            evidence(
+                "since",
+                EvidenceValue::TimestampMs(u64::try_from(since_ms).unwrap_or(0)),
+            ),
+        ],
+    ));
+    Ok(())
+}
+
+/// The details that name what of the two stores a retire does not fully
+/// know (`context` and `sessions` are [`crate::retire::decide::unknown_tables_in`]'s
+/// entries): each table as `unknown_table_<n>_code` (`store.table`), each
+/// trigger as `unknown_trigger_<n>_code` (`store.table.trigger`, the table
+/// it is on and its name). A finding holds at most [`MOST_EVIDENCE`]
+/// details, so at most `room` details are returned. When not every part
+/// fits, the shown names are shared in turn between the four kinds (the
+/// first store's tables and triggers, the session store's tables and
+/// triggers), so a long list of one kind does not hide the others, and a
+/// last detail `not_shown` says how many parts are not named.
+fn unknown_parts(context: &[String], sessions: &[String], room: usize) -> Vec<Evidence> {
+    let kinds: [Vec<(&str, &String)>; 4] = [
+        tables_of("context", context, false),
+        tables_of("context", context, true),
+        tables_of("sessions", sessions, false),
+        tables_of("sessions", sessions, true),
+    ];
+    let total: usize = kinds.iter().map(Vec::len).sum();
+    // One place for the count of what is not named, when not all fit.
+    let names = if total > room {
+        room.saturating_sub(1)
+    } else {
+        total
+    };
+    let mut shares = [0usize; 4];
+    let mut given = 0;
+    while given < names {
+        for (share, kind) in shares.iter_mut().zip(&kinds) {
+            if given < names && *share < kind.len() {
+                *share += 1;
+                given += 1;
+            }
+        }
+    }
+    let mut details = Vec::new();
+    let (mut tables, mut triggers) = (0, 0);
+    for (kind, share) in kinds.iter().zip(shares) {
+        for (store, entry) in kind.iter().take(share) {
+            match crate::retire::decide::trigger_entry(entry) {
+                Some((trigger, table)) => {
+                    triggers += 1;
+                    details.push(code(
+                        &format!("unknown_trigger_{triggers}_code"),
+                        &table_code(&format!("{store}.{table}.{trigger}")),
+                    ));
+                }
+                None => {
+                    tables += 1;
+                    details.push(code(
+                        &format!("unknown_table_{tables}_code"),
+                        &table_code(&format!("{store}.{entry}")),
+                    ));
+                }
+            }
+        }
+    }
+    if total > given && room > 0 {
+        details.push(count("not_shown", (total - given) as u64));
+    }
+    details
+}
+
+/// The entries of one store's list of unknown parts that are triggers
+/// (`triggers`) or tables, with the store's name.
+fn tables_of<'a>(
+    store: &'static str,
+    entries: &'a [String],
+    triggers: bool,
+) -> Vec<(&'static str, &'a String)> {
+    entries
+        .iter()
+        .filter(|entry| crate::retire::decide::trigger_entry(entry).is_some() == triggers)
+        .map(|entry| (store, entry))
+        .collect()
+}
+
+/// How many details one doctor finding may hold (`cortexkit-doctor`'s
+/// limit).
+const MOST_EVIDENCE: usize = 16;
+
+/// A table name as a doctor code value: lower case, with any other byte a
+/// code can't hold shown as `-`, at most 64 bytes.
+fn table_code(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect()
 }
 
 pub(super) fn attach_progress_handler(
@@ -419,9 +880,13 @@ fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalErro
     })
 }
 
-fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), JournalError> {
+fn read_journal(
+    data: &DataDir,
+    path: &Path,
+    budget: &Budget,
+) -> Result<journal::Contents, JournalError> {
     let Some(file) = open_journal(data, path)? else {
-        return Ok(());
+        return Ok(journal::Contents::default());
     };
     let len = file.metadata().map_err(|_| JournalError::Unreadable)?.len();
     let limit = budget.journal_limit();
@@ -453,8 +918,7 @@ fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), Jou
     if budget.expired() {
         return Err(JournalError::TimedOut);
     }
-    journal::parse(&bytes).map_err(|_| JournalError::Unreadable)?;
-    Ok(())
+    journal::parse(&bytes).map_err(|_| JournalError::Unreadable)
 }
 
 fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
@@ -562,3 +1026,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "stores_retire_tests.rs"]
+mod retire_tests;

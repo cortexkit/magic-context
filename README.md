@@ -62,6 +62,8 @@ npx @cortexkit/magic-context@latest setup
 
 Auto-detects which harnesses you have installed (OpenCode, Pi, OMP, or any combination) and configures each one: it registers the plugin, turns off the host's built-in compaction, helps you pick models for the historian and dreamer, and resolves conflicts with other context-management plugins. Restart the harness afterwards to load Magic Context. Target a specific harness with `--harness opencode`, `--harness pi`, or `--harness omp`.
 
+Run `npx @cortexkit/magic-context@latest --help` to list the CLI commands. Add `--help` or `-h` to any command or subcommand to see its options without running it. Unknown or mistyped options stop the command before it does any work.
+
 > **Why disable built-in compaction?** Magic Context manages context itself. The host's compaction would interfere with its cache-aware deferred operations and double-compress.
 
 ### Manual setup (OpenCode)

@@ -4,10 +4,13 @@
 import argparse
 from email.message import Message
 import hashlib
+from http import HTTPStatus
 import http.client
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import random
 import re
 import shutil
 import socket
@@ -20,6 +23,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import zipfile
+
+from ci_artifact_rate_limit import DEFAULT_MAX_WAIT_MINUTES, rate_limit, wait_out_rate_limit
 
 RETRY_DELAYS = (10, 30, 60)
 MAX_ATTEMPTS = len(RETRY_DELAYS) + 1
@@ -50,43 +55,62 @@ def is_transient(error):
 
 def describe_error(error):
     if isinstance(error, HTTPError):
-        return f"HTTP {error.code} {error.reason}"
-    return f"{type(error).__name__}: {error}"
-
-
-def retry_call(operation, label, pause=time.sleep, *, extra_retryable_statuses=()):
-    """Retry transient transport failures and explicitly allowed HTTP statuses."""
-    for attempt in range(MAX_ATTEMPTS):
         try:
-            return operation()
+            phrase = HTTPStatus(error.code).phrase
+        except ValueError:
+            phrase = ""
+        return f"HTTP {error.code} {phrase}".rstrip()
+    return type(error).__name__
+
+
+def retry_call(operation, label, pause=time.sleep, *, extra_retryable_statuses=(), deadline=None,
+               clock=time.monotonic, wall_clock=time.time, uniform=random.uniform):
+    """Retry transient transport failures and explicitly allowed HTTP statuses."""
+    if deadline is None:
+        deadline = clock() + DEFAULT_MAX_WAIT_MINUTES * 60
+    attempt = limits = 0
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise DownloadError(f"{label}: artifact API request exceeded the total wait cap")
+        try:
+            return operation(min(60, remaining))
         except Exception as error:
             detail = describe_error(error)
-            if isinstance(error, HTTPError):
-                error.close()
+            try:
+                limit = rate_limit(error, wall_clock(), 60 * 2 ** min(limits, 10))
+            finally:
+                if isinstance(error, HTTPError) and error.fp is not None:
+                    error.close()
+            if limit is not None:
+                wait_out_rate_limit(limit, deadline, label, clock, wall_clock, pause,
+                                    lambda line: print(line, file=sys.stderr, flush=True), uniform)
+                limits += 1
+                continue
             if not (is_transient(error) or
                     isinstance(error, HTTPError) and error.code in extra_retryable_statuses):
                 raise DownloadError(f"{label}: failed immediately ({detail})") from error
             if attempt == MAX_ATTEMPTS - 1:
                 raise DownloadError(f"{label}: failed after {MAX_ATTEMPTS} attempts ({detail})") from error
-            pause(RETRY_DELAYS[attempt])
-    raise AssertionError("unreachable")
+            pause(max(0, min(RETRY_DELAYS[attempt], deadline - clock())))
+            attempt += 1
 
 
 def api_url(api_base, repository, route):
     return api_base.rstrip("/") + "/repos/" + quote(repository, safe="/") + route
 
 
-def request_json(url, token):
+def request_json(url, token, timeout):
     request = Request(url, headers={
         "Authorization": "Bearer " + token,
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     })
-    with urlopen(request, timeout=60) as response:
+    with urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 
-def artifact_metadata(args, token):
+def artifact_metadata(args, token, *, deadline=None):
     base = api_url(args.api_url, args.repository, "")
     if args.artifact_id:
         artifact_id = args.artifact_id
@@ -96,8 +120,9 @@ def artifact_metadata(args, token):
             "per_page": 100,
         })
         inventory = retry_call(
-            lambda: request_json(base + route, token),
+            lambda timeout: request_json(base + route, token, timeout),
             f"artifact lookup for {args.artifact_name}",
+            deadline=deadline,
         )
         matches = [item for item in inventory.get("artifacts", [])
                    if item.get("name") == args.artifact_name and not item.get("expired")]
@@ -113,23 +138,24 @@ def artifact_metadata(args, token):
     # that script has seen the artifact. GitHub can answer 404 for such an id for a moment, so a 404
     # here is retried; a wrong id fails after the retries.
     metadata = retry_call(
-        lambda: request_json(base + f"/actions/artifacts/{quote(str(artifact_id), safe='')}", token),
+        lambda timeout: request_json(base + f"/actions/artifacts/{quote(str(artifact_id), safe='')}", token, timeout),
         f"artifact metadata for {args.artifact_name or artifact_id}",
         extra_retryable_statuses=(404,),
+        deadline=deadline,
     )
     if metadata.get("expired"):
         raise DownloadError(f"artifact not downloaded: artifact {artifact_id} is expired")
     return base, metadata
 
 
-def download_archive(url, token, archive_path):
+def download_archive(url, token, archive_path, timeout):
     request = Request(url, headers={
         "Authorization": "Bearer " + token,
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     })
     opener = build_opener(StripAuthorizationRedirectHandler)
-    with opener.open(request, timeout=60) as response, archive_path.open("wb") as output:
+    with opener.open(request, timeout=timeout) as response, archive_path.open("wb") as output:
         while True:
             chunk = response.read(CHUNK_SIZE)
             if not chunk:
@@ -170,7 +196,8 @@ def extract_archive(archive_path, destination):
 
 def download_artifact(args):
     token = os.environ["GH_TOKEN"]
-    base, metadata = artifact_metadata(args, token)
+    deadline = time.monotonic() + args.max_wait_minutes * 60
+    base, metadata = artifact_metadata(args, token, deadline=deadline)
     artifact_id = metadata.get("id")
     if artifact_id is None:
         raise DownloadError("artifact not downloaded: GitHub returned metadata without an artifact ID")
@@ -180,14 +207,14 @@ def download_artifact(args):
         with tempfile.TemporaryDirectory(prefix="ci-artifact-") as temporary:
             archive_path = Path(temporary) / "artifact.zip"
 
-            def fetch_and_verify():
-                download_archive(archive_url, token, archive_path)
+            def fetch_and_verify(timeout):
+                download_archive(archive_url, token, archive_path, timeout)
                 verify_digest(archive_path, metadata.get("digest"))
 
             label = f"artifact download for {metadata.get('name', artifact_id)}"
             try:
                 # The lookup proved the artifact exists; GitHub can serve its archive later than its metadata.
-                retry_call(fetch_and_verify, label, extra_retryable_statuses=(404,))
+                retry_call(fetch_and_verify, label, extra_retryable_statuses=(404,), deadline=deadline)
             except DownloadError as error:
                 if isinstance(error.__cause__, HTTPError) and error.__cause__.code == 404:
                     raise DownloadError(
@@ -214,9 +241,12 @@ def main():
     parser.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID"))
+    parser.add_argument("--max-wait-minutes", type=float, default=DEFAULT_MAX_WAIT_MINUTES)
     args = parser.parse_args()
     if not args.repository or not args.run_id:
         parser.error("GITHUB_REPOSITORY and GITHUB_RUN_ID are required")
+    if not 0 < args.max_wait_minutes <= 360:
+        parser.error("maximum wait must be positive and no more than six hours")
     try:
         metadata = download_artifact(args)
     except Exception as error:
@@ -228,9 +258,57 @@ def main():
 
 
 class RetryTests(unittest.TestCase):
+    def run_rate_limited_download(self, *, archive_delay):
+        args = argparse.Namespace(artifact_id=None, artifact_name="build", api_url="https://api.example.invalid",
+                                  repository="owner/repo", run_id="123", path="unused", max_wait_minutes=2)
+        metadata = {"id": 42, "name": "build"}
+        now = [0]
+        pauses = []
+
+        def pause(seconds):
+            pauses.append(seconds)
+            now[0] += seconds
+
+        def limited(seconds):
+            headers = Message()
+            headers["Retry-After"] = str(seconds)
+            headers["X-Private"] = "secret-response-header"
+            return HTTPError("https://api.example.invalid", 403, "secret-response-reason", headers,
+                             io.BytesIO(b'{"message":"secret-response-body"}'))
+
+        retry = retry_call
+        with mock.patch.dict(os.environ, GH_TOKEN="secret-token"), \
+             mock.patch.object(time, "monotonic", lambda: now[0]), \
+             mock.patch(f"{__name__}.retry_call", lambda *a, **kw: retry(*a, **kw, pause=pause, clock=lambda: now[0],
+                          wall_clock=lambda: now[0], uniform=lambda low, high: high)), \
+             mock.patch(f"{__name__}.request_json", side_effect=[limited(30), {"artifacts": [metadata]}, limited(40), metadata]) as lookup, \
+             mock.patch(f"{__name__}.download_archive", side_effect=[limited(archive_delay), None]) as download, \
+             mock.patch(f"{__name__}.verify_digest"), mock.patch(f"{__name__}.extract_archive"), \
+             mock.patch("builtins.print") as logs:
+            if archive_delay == 10:
+                self.assertEqual(download_artifact(args), metadata)
+                self.assertEqual(download.call_count, 2)
+                self.assertEqual(pauses, [35, 45, 15])
+                self.assertEqual(logs.call_count, 3)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "secondary rate limit resets in 1 minute, beyond this job's wait cap"):
+                    download_artifact(args)
+                self.assertEqual(download.call_count, 1)
+                self.assertEqual(pauses, [35, 45])
+                self.assertEqual(logs.call_count, 2)
+        self.assertEqual(lookup.call_count, 4)
+        for secret in ("secret-response-header", "secret-response-body", "secret-response-reason", "secret-token"):
+            self.assertNotIn(secret, str(logs.call_args_list))
+
+    def test_inventory_metadata_and_archive_share_rate_limit_handling(self):
+        self.run_rate_limited_download(archive_delay=10)
+
+    def test_archive_uses_remaining_cap_after_inventory_and_metadata(self):
+        self.run_rate_limited_download(archive_delay=45)
+
     def test_archive_404_retries_then_succeeds(self):
         args = argparse.Namespace(artifact_id="42", artifact_name=None, api_url="https://api.example.invalid",
-                                  repository="owner/repo", path="unused")
+                                  repository="owner/repo", path="unused", max_wait_minutes=40)
         metadata = {"id": 42, "name": "build"}
         missing = HTTPError("https://api.example.invalid", 404, "Not Found", Message(), None)
         with mock.patch.dict(os.environ, GH_TOKEN="token"), \
@@ -246,7 +324,7 @@ class RetryTests(unittest.TestCase):
 
     def test_archive_403_fails_immediately(self):
         args = argparse.Namespace(artifact_id="42", artifact_name=None, api_url="https://api.example.invalid",
-                                  repository="owner/repo", path="unused")
+                                  repository="owner/repo", path="unused", max_wait_minutes=40)
         forbidden = HTTPError("https://api.example.invalid", 403, "Forbidden", Message(), None)
         with mock.patch.dict(os.environ, GH_TOKEN="token"), \
              mock.patch(f"{__name__}.request_json", return_value={"id": 42, "name": "build"}), \
@@ -259,7 +337,7 @@ class RetryTests(unittest.TestCase):
 
     def test_archive_404_exhaustion_explains_metadata_was_found(self):
         args = argparse.Namespace(artifact_id="42", artifact_name=None, api_url="https://api.example.invalid",
-                                  repository="owner/repo", path="unused")
+                                  repository="owner/repo", path="unused", max_wait_minutes=40)
         missing = HTTPError("https://api.example.invalid", 404, "Not Found", Message(), None)
         with mock.patch.dict(os.environ, GH_TOKEN="token"), \
              mock.patch(f"{__name__}.request_json", return_value={"id": 42, "name": "build"}), \
@@ -321,7 +399,7 @@ class RetryTests(unittest.TestCase):
         calls = []
         pauses = []
 
-        def request():
+        def request(timeout):
             calls.append(None)
             if len(calls) == 1:
                 raise HTTPError("https://api.example.invalid", 502, "Bad Gateway", Message(), None)
@@ -335,7 +413,7 @@ class RetryTests(unittest.TestCase):
         calls = []
         pauses = []
 
-        def request():
+        def request(timeout):
             calls.append(None)
             if len(calls) == 1:
                 raise URLError(ConnectionResetError("connection reset"))
@@ -349,7 +427,7 @@ class RetryTests(unittest.TestCase):
         calls = []
         pauses = []
 
-        def request():
+        def request(timeout):
             calls.append(None)
             raise HTTPError("https://api.example.invalid", 404, "Not Found", Message(), None)
 
@@ -362,7 +440,7 @@ class RetryTests(unittest.TestCase):
         calls = []
         pauses = []
 
-        def request():
+        def request(timeout):
             calls.append(None)
             raise HTTPError("https://api.example.invalid", 503, "Service Unavailable", Message(), None)
 

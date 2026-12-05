@@ -284,7 +284,7 @@ async fn r2_crash_at_every_write_of_an_other_lineage_activate() {
     .unwrap()
     .unwrap();
     let points = plan.passed();
-    assert_eq!(points.len(), 54);
+    assert_eq!(points.len(), 55);
     eprintln!("Other-lineage restore write points: {}", points.len());
     for (index, point) in points.iter().enumerate() {
         let occurrence = points[..index].iter().filter(|p| *p == point).count();
@@ -303,14 +303,25 @@ async fn r2_crash_at_every_write_of_an_other_lineage_activate() {
         );
         let recorded = a.entry("s1").unwrap().baseline;
         let a = reboot_machine(a, true).await;
-        if point == "activate undo image written" {
+        if point == "activate undo image written" || point == "activate claimed" {
             assert_eq!(
                 a.moving("s1"),
                 Some((RESTORE_THIRD.into(), MovingState::Staged))
             );
             assert_eq!(a.gate("s1"), Err(SESSION_MOVING));
             assert_eq!(recorded, old_baseline);
-            assert_eq!(stores_and_journal(&a), before);
+            // Before the journal records the install the stores are as
+            // before, but for the claim of the chat once it is made: the
+            // store names the install as an unfinished plan of the chat.
+            let (mut context, sessions, journal) = stores_and_journal(&a);
+            let claim = |row: &String| row.contains("retire_plan:s1");
+            assert_eq!(
+                context.iter().filter(|row| claim(row)).count(),
+                usize::from(point == "activate claimed"),
+                "{point}"
+            );
+            context.retain(|row| !claim(row));
+            assert_eq!((context, sessions, journal), before, "{point}");
         } else {
             assert_eq!(a.status(RESTORE_THIRD).await, "activated", "{point}");
             assert_eq!(a.gate("s1"), Ok(()), "{point}");

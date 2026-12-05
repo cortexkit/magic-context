@@ -119,8 +119,20 @@ mod reach_tests;
 mod reconcile_tests;
 
 #[cfg(test)]
+#[path = "messages_statement_tests.rs"]
+mod statement_tests;
+
+#[cfg(test)]
 #[path = "text_budget_tests.rs"]
 mod text_budget_tests;
+
+#[cfg(test)]
+#[path = "retire_hold_tests.rs"]
+mod retire_hold_tests;
+
+#[cfg(test)]
+#[path = "retire_park_tests.rs"]
+mod retire_park_tests;
 
 #[cfg(test)]
 mod attribution_tests {
@@ -630,8 +642,12 @@ fn insert(
 ) -> rusqlite::Result<bool> {
     let number = entry.ordinal as i64;
     let role = role_name(entry);
+    // Each statement is prepared once per connection and reused: preparing
+    // it anew for every message also compiles any trigger on its table,
+    // which made a bulk index several times slower while a retire's fence
+    // stood.
     let source_timing = crate::notice_cost_timing::span("search.source_insert");
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO message_history_source
             (session_id, message_id, message_ordinal, source_version, normalized_content_hash, role, harness, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -639,34 +655,35 @@ fn insert(
             message_ordinal = excluded.message_ordinal, source_version = excluded.source_version,
             normalized_content_hash = excluded.normalized_content_hash, role = excluded.role,
             updated_at = excluded.updated_at",
-        params![session, entry.mid, number, entry.digest.to_string(), content_hash(content), role, harness, now_ms()],
-    )?;
+    )?
+    .execute(params![session, entry.mid, number, entry.digest.to_string(), content_hash(content), role, harness, now_ms()])?;
     drop(source_timing);
     if content.is_empty() {
         return Ok(false);
     }
     let fts_timing = crate::notice_cost_timing::span("search.fts_insert");
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![session, number, entry.mid, role, content],
-    )?;
+    )?
+    .execute(params![session, number, entry.mid, role, content])?;
     drop(fts_timing);
     let _timing = crate::notice_cost_timing::span("search.rowid_insert");
     let rowid = conn.last_insert_rowid();
-    let mapped = conn.execute(
-        "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, message_ordinal) DO NOTHING",
-        params![session, number, rowid, entry.written_at as i64],
-    )?;
+    let mapped = conn
+        .prepare_cached(
+            "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, message_ordinal) DO NOTHING",
+        )?
+        .execute(params![session, number, rowid, entry.written_at as i64])?;
     if mapped == 0 {
         // Unlike a paired append, replacing a map entry can leave its old
         // FTS row without a map entry.
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE message_fts_rowid_map SET fts_rowid = ?3, message_time_ms = ?4
              WHERE session_id = ?1 AND message_ordinal = ?2",
-            params![session, number, rowid, entry.written_at as i64],
-        )?;
+        )?
+        .execute(params![session, number, rowid, entry.written_at as i64])?;
     }
     Ok(mapped == 0)
 }
@@ -693,6 +710,16 @@ pub(super) enum WriteOutcome {
 #[cfg(test)]
 thread_local! {
     static LEGACY_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_BATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` on this thread once, right after the indexer's next write
+/// transaction commits and before it opens the following one, so a test can
+/// put another writer between the two.
+#[cfg(test)]
+pub(crate) fn after_next_index_commit(hook: Box<dyn FnOnce()>) {
+    AFTER_BATCH.with_borrow_mut(|slot| *slot = Some(hook));
 }
 
 /// Let cleanup tests simulate the search rows an older indexer could leave
@@ -720,7 +747,58 @@ pub(crate) fn reconcile_for_move_test(
     reconcile(conn, &IndexGeneration::default(), harness, session, entries).map(|_| ())
 }
 
+/// Whether nothing may be written for the chat now, asked once at the start
+/// of each of the indexer's write transactions, before its first write: a
+/// retire is deleting the chat, deleted it or parked its delete, or a local
+/// move holds its name or took it away. Either answer makes the caller
+/// write nothing and drop the chat's queued work. The full-text table is
+/// virtual and cannot carry the retire fence's trigger, so this question is
+/// what keeps a deleted chat's text out of it.
 pub(super) fn write_hold(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
+    // Runs no statement unless a retire's fence may stand in this process;
+    // a refused write is then counted on the chat's retire row, as the
+    // fence's triggers count theirs.
+    if crate::retire::fence::message_text_fenced(tx, session)? {
+        return Ok(Some(crate::agent_data::gate::LocalMoveHold::Retired));
+    }
+    move_hold(tx, harness, session)
+}
+
+/// End a write transaction that [`write_hold`] stopped. On a retire's
+/// answer `write_hold` counted the refused write on the chat's retire row,
+/// and only that count is committed; a move's answer wrote nothing, and the
+/// transaction ends without a write.
+pub(super) fn end_stopped(
+    tx: rusqlite::Transaction<'_>,
+    hold: crate::agent_data::gate::LocalMoveHold,
+) -> rusqlite::Result<()> {
+    if hold == crate::agent_data::gate::LocalMoveHold::Retired {
+        tx.commit()
+    } else {
+        drop(tx);
+        Ok(())
+    }
+}
+
+/// [`write_hold`]'s question asked before any write transaction, so a held
+/// chat costs no runner read and no write lock. It writes nothing: the
+/// write transaction asks again and counts.
+pub(super) fn read_hold(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
+    if crate::retire::fence::chat_closed_while_fenced(conn, session)? {
+        return Ok(Some(crate::agent_data::gate::LocalMoveHold::Retired));
+    }
+    move_hold(conn, harness, session)
+}
+
+fn move_hold(
     tx: &Connection,
     harness: &str,
     session: &str,
@@ -781,6 +859,7 @@ fn index_batches(
         #[cfg(any(test, feature = "context-db-timing"))]
         let clock = crate::search_write_timing::Clock::start();
         if let Some(hold) = write_hold(&tx, harness, session)? {
+            end_stopped(tx, hold)?;
             return Ok(WriteOutcome::Stopped(hold));
         }
         let mut index_changed = false;
@@ -836,6 +915,10 @@ fn index_batches(
         #[cfg(any(test, feature = "context-db-timing"))]
         if let Some(clock) = clock {
             clock.stop().save("search/append", rows, text_bytes);
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_BATCH.with_borrow_mut(Option::take) {
+            hook();
         }
         if stopped {
             break;
@@ -895,8 +978,8 @@ pub fn forget_from(
 ) -> rusqlite::Result<()> {
     let from_number = from_ordinal as i64;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if write_hold(&tx, harness, session)?.is_some() {
-        return Ok(());
+    if let Some(hold) = write_hold(&tx, harness, session)? {
+        return end_stopped(tx, hold);
     }
     if watermark(&tx, session)? >= from_number {
         delete_from(&tx, session, from_number)?;

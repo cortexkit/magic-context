@@ -248,14 +248,18 @@ const runner = {
   return { child: null, result: { ok: true, durationMs: 1, assistantText: JSON.stringify({ verdicts: ids.map(id => ({ id, verdict: options.systemPrompt === cfg.systems.disproof || options.systemPrompt === cfg.systems.support ? "yes" : "no" })) }), meta: { reportedProvider: "test", reportedModel: "model" } } };
  }
 };
+const heartbeatTimers = new Set();
+const setIntervalForOwner = globalThis.setInterval;
+globalThis.setInterval = (...args) => {
+ const timer = setIntervalForOwner(...args);
+ heartbeatTimers.add(timer);
+ return timer;
+};
 schedulePiHistorianTurnTwo({ formatInstructions: cfg.formatInstructions, db, projectPath: cfg.projectPath, publicationId: cfg.publicationId, sessionId: "ses-review-r2", child, runner, options: { agent: "historian", systemPrompt: "historian system", userMessage: "first", temperature: 0 }, turnOneText: "first", memoryEnabled: true, autoPromote: true, validatedProfiles: cfg.profiles, log: line => out({ event: "log", line }) });
 createInterface({ input: process.stdin }).on("line", async command => {
  if (command === "starve") {
-  const start = performance.now();
+  for (const timer of heartbeatTimers) clearInterval(timer);
   out({ event: "starving" });
-  // This intentionally blocks the event loop, not the clock or the lease writer.
-  while (performance.now() - start < 64_000) {}
-  out({ event: "resumed" });
  }
  if (command === "finish") {
   finish();
@@ -679,15 +683,22 @@ describe.skipIf(!enabled)("S8 independent review round two", () => {
 			await withOwner(0, async (db, f, owner) => {
 				const ready = await owner.wait("ready");
 				const stageKey = ready.stage_key ?? "";
-				const expiry = JSON.parse(ready.request_json ?? "{}").piRpcLease
-					.expiresAt as number;
 				owner.command("starve");
 				await owner.wait("starving");
-				await delay(61_000);
-				const before = Date.now();
-				expect(recoverLostPiRpcStages(db)).toBe(1);
-				const after = Date.now();
-				expect(recoverLostPiRpcStages(db)).toBe(0);
+				const row = db
+					.prepare(
+						"SELECT request_json FROM memory_stage_attempts WHERE stage_key=?",
+					)
+					.get(stageKey) as { request_json: string };
+				const expiry = JSON.parse(row.request_json).piRpcLease
+					.expiresAt as number;
+				const now = spyOn(Date, "now").mockReturnValue(expiry + 1_000);
+				try {
+					expect(recoverLostPiRpcStages(db)).toBe(1);
+					expect(recoverLostPiRpcStages(db)).toBe(0);
+				} finally {
+					now.mockRestore();
+				}
 				const takeovers = logs.filter((entry) =>
 					entry.line.startsWith("Pi RPC lease takeover "),
 				);
@@ -697,9 +708,8 @@ describe.skipIf(!enabled)("S8 independent review round two", () => {
 				const stale = Number(
 					/stale_ms=(\d+)$/.exec(takeovers[0]?.line ?? "")?.[1],
 				);
-				expect(stale).toBeGreaterThanOrEqual(before - expiry);
-				expect(stale).toBeLessThanOrEqual(after - expiry);
-				process.kill(owner.child.pid ?? 0, 0);
+				expect(stale).toBe(1_000);
+				expect(owner.child.exitCode).toBeNull();
 				expect(owner.events.some((event) => event.event === "finished")).toBe(
 					false,
 				);
