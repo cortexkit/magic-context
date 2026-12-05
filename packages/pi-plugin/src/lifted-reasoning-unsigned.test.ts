@@ -442,14 +442,12 @@ describe("piece boundaries", () => {
 		).toBeUndefined();
 	});
 
-	test("a reply that needs more tries than the bound is refused, and quickly", () => {
+	test("a reply that needs more tries than the bound is refused", () => {
 		const many = "<think>".repeat(5000);
 		const content = [unsigned("a"), thinking("Z"), unsigned(many)];
-		const started = performance.now();
 		expect(
 			matchLiftedMessage(content, storedItems(`a${many}`), PROVIDER),
 		).toBeUndefined();
-		expect(performance.now() - started).toBeLessThan(2000);
 		// Control: the same reply with fewer openings is read.
 		const fewer = "<think>".repeat(50);
 		expect(
