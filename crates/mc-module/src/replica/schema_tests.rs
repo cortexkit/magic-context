@@ -191,6 +191,26 @@ fn a_delete_of_a_row_never_sent_leaves_nothing_and_of_a_sent_row_a_tombstone() {
 /// still has its change captured.
 #[test]
 fn a_write_waiting_on_another_connection_during_an_apply_is_still_captured() {
+    use std::{sync::mpsc, time::Duration};
+
+    struct Busy {
+        tried: mpsc::Sender<()>,
+        committed: mpsc::Receiver<()>,
+    }
+    // SQLite's busy handler is a function pointer, so keep its channels in
+    // the waiting writer's thread, not in shared process state.
+    thread_local! {
+        static BUSY: std::cell::RefCell<Option<Busy>> = const { std::cell::RefCell::new(None) };
+    }
+    fn wait_for_apply(_: i32) -> bool {
+        BUSY.with(|busy| {
+            busy.borrow_mut().take().is_some_and(|busy| {
+                busy.tried.send(()).is_ok()
+                    && busy.committed.recv_timeout(Duration::from_secs(60)).is_ok()
+            })
+        })
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
@@ -207,10 +227,12 @@ fn a_write_waiting_on_another_connection_during_an_apply_is_still_captured() {
         [],
     )
     .unwrap();
+    let (tried, waiting) = mpsc::channel();
+    let (commit, committed) = mpsc::channel();
     let writer = std::thread::spawn(move || {
-        let conn = Connection::open(&path).unwrap();
-        conn.busy_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        BUSY.with(|busy| busy.replace(Some(Busy { tried, committed })));
+        conn.busy_handler(Some(wait_for_apply)).unwrap();
         conn.execute(
             "INSERT INTO memories (level, owner_id, category, origin_category, content,
                  normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
@@ -225,9 +247,12 @@ fn a_write_waiting_on_another_connection_during_an_apply_is_still_captured() {
         )
         .unwrap()
     });
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    waiting
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the independent write must encounter SQLite's apply transaction lock");
     tx.execute("DELETE FROM replica_applying", []).unwrap();
     tx.commit().unwrap();
+    commit.send(()).unwrap();
     assert_eq!(writer.join().unwrap(), "A local write.");
 }
 
