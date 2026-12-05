@@ -5,7 +5,9 @@ import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
 import * as notifications from "../../shared/rpc-notifications";
-import { V2StoreReaderPool } from "../store-reader";
+import { NativeFoldReplay } from "../fold/native-replay";
+import { FoldOwner } from "../fold/owner";
+import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { HiddenChildHook } from "./hidden-child";
 import { HEAD_IDS } from "./payload";
@@ -273,8 +275,7 @@ test("compaction after disposal refuses without opening a reader", async () => {
     }
 });
 
-test("compaction holds the pool while waiting for storage", async () => {
-    const barrier = gate();
+function pauseStorageProbe(barrier: Gate) {
     const original = storageGate.createV2StorageGate;
     let armed = false;
     const storage = spyOn(storageGate, "createV2StorageGate").mockImplementationOnce((options) => {
@@ -287,10 +288,21 @@ test("compaction holds the pool while waiting for storage", async () => {
             },
         };
     });
+    return {
+        arm: () => {
+            armed = true;
+        },
+        restore: () => storage.mockRestore(),
+    };
+}
+
+test("compaction holds the pool while waiting for storage", async () => {
+    const barrier = gate();
+    const storage = pauseStorageProbe(barrier);
     const f = await oc2ContextFixture(1075, { area });
     const drain = watchPoolDrain();
     jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
-    armed = true;
+    storage.arm();
     const pass = f.prepareCompaction();
     let shutdown: Promise<void> | undefined;
     try {
@@ -308,7 +320,119 @@ test("compaction holds the pool while waiting for storage", async () => {
         await shutdown;
         jest.useRealTimers();
         drain.restore();
-        storage.mockRestore();
+        storage.restore();
+        await f.cleanup();
+    }
+});
+
+async function expectExpiredPass(f: Oc2ContextFixture, barrier: Gate, run: () => Promise<unknown>) {
+    const drain = watchPoolDrain();
+    const interrupt = spyOn(f.hostSession, "interrupt");
+    const notice = spyOn(notifications, "pushNotification");
+    jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+    const pass = run().catch((error: unknown) => error);
+    let shutdown: Promise<void> | undefined;
+    try {
+        await atGate(barrier.entered, pass);
+        shutdown = f.disposeHook();
+        const pool = await atGate(drain.started, shutdown);
+        jest.advanceTimersByTime(1000);
+        await shutdown;
+        expect(pool.isClosed()).toBe(false);
+        barrier.release();
+        expectReload(await pass);
+        expect(interrupt).toHaveBeenCalledWith({ sessionID: f.session });
+        expect(notice).toHaveBeenCalledWith(
+            "toast",
+            { message: reloadMessage, variant: "error" },
+            f.session,
+        );
+        expect(f.sessionLogs().some((line) => line.includes(reloadMessage))).toBe(true);
+        expect(pool.isClosed()).toBe(true);
+    } finally {
+        barrier.release();
+        await pass;
+        await shutdown;
+        jest.useRealTimers();
+        notice.mockRestore();
+        interrupt.mockRestore();
+        drain.restore();
+    }
+}
+
+test("expired compaction stops before reading the watermark after the storage probe", async () => {
+    const barrier = gate();
+    const storage = pauseStorageProbe(barrier);
+    const f = await oc2ContextFixture(1077, { area });
+    const readWatermark = spyOn(V2StoreReader.prototype, "latestSequenceForIds");
+    try {
+        storage.arm();
+        await expectExpiredPass(f, barrier, () => f.prepareCompaction());
+        expect(readWatermark).not.toHaveBeenCalled();
+    } finally {
+        readWatermark.mockRestore();
+        storage.restore();
+        await f.cleanup();
+    }
+});
+
+test("expired compaction does not return an admitted native fold", async () => {
+    const f = await oc2ContextFixture(1078, { area });
+    const barrier = gate();
+    const original = NativeFoldReplay.prototype.supply;
+    const supply = spyOn(NativeFoldReplay.prototype, "supply").mockImplementationOnce(
+        async function (this: NativeFoldReplay, args) {
+            const admitted = await original.call(this, args);
+            if (admitted) await barrier.pause();
+            return admitted;
+        },
+    );
+    try {
+        f.compartment(4);
+        await f.pass();
+        await expectExpiredPass(f, barrier, () => f.nativeFold(3));
+    } finally {
+        supply.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("expired compaction does not return the fallback fold", async () => {
+    const f = await oc2ContextFixture(1079, { area });
+    const barrier = gate();
+    const original = FoldOwner.prototype.supply;
+    const supply = spyOn(FoldOwner.prototype, "supply").mockImplementationOnce(async function (
+        this: FoldOwner,
+        args,
+    ) {
+        const fold = await original.call(this, args);
+        await barrier.pause();
+        return fold;
+    });
+    try {
+        await expectExpiredPass(f, barrier, () => f.prepareCompaction());
+    } finally {
+        supply.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("expired context refuses after the post-run admission commit", async () => {
+    const f = await oc2ContextFixture(1080, { area });
+    const barrier = gate();
+    const original = NativeFoldReplay.prototype.commitEditedAdmission;
+    const commit = spyOn(
+        NativeFoldReplay.prototype,
+        "commitEditedAdmission",
+    ).mockImplementationOnce(async function (this: NativeFoldReplay, sessionID) {
+        const stored = await original.call(this, sessionID);
+        await barrier.pause();
+        return stored;
+    });
+    try {
+        await expectExpiredPass(f, barrier, async () => (await f.attempt()).error);
+    } finally {
+        commit.mockRestore();
         await f.cleanup();
     }
 });
