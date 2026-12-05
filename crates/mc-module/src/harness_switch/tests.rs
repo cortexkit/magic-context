@@ -1129,7 +1129,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     assert_eq!(present, names);
 }
 
-// ---- The fix round after the independent review ----
+// ---- Moves inside the serving process: workers, panics, the store record, reservations, bounds ----
 
 fn route(session: SessionRef) -> crate::route::Route {
     crate::route::Route {
@@ -1173,7 +1173,7 @@ fn stop_worker_save(
     (here, release)
 }
 
-/// REVIEW PROBE, kept as a regression: a worker save that comes after the
+/// Regression test: a worker save that comes after the
 /// mover saved the new chat's state must not erase the move's saved reply.
 /// The save goes through the store that serves chats, as a worker's does.
 #[tokio::test]
@@ -1211,7 +1211,7 @@ async fn review_1204_a_destination_save_cannot_erase_the_move_receipt() {
     assert_eq!(result_bytes(&repeated), expected);
 }
 
-/// H1: a destination job admitted before the move is waited for: the move
+/// A destination job admitted before the move is waited for: the move
 /// does not start while it runs; released, the job saves, and the mover then
 /// refuses the occupied destination, writing nothing.
 #[tokio::test]
@@ -1249,7 +1249,7 @@ async fn a_move_waits_for_a_running_destination_job_and_then_refuses_the_occupie
     assert!(!fixture.module.has_worker("claude-code", "cc-synthetic"));
 }
 
-/// H1: an idle worker of the new chat is discarded before the mover starts;
+/// An idle worker of the new chat is discarded before the mover starts;
 /// after the move neither name has a worker, and after a restart the
 /// identical call answers the saved reply byte for byte from the mover's
 /// own saved state.
@@ -1292,7 +1292,7 @@ async fn a_move_discards_an_idle_destination_worker_and_its_saved_state_is_the_m
     assert_eq!(reply["view"], moved["view"]);
 }
 
-/// H1: a job that does not finish within the wait refuses the move
+/// A job that does not finish within the wait refuses the move
 /// `chat_held`, nothing written, and the chats are served again.
 #[tokio::test(start_paused = true)]
 async fn a_move_refuses_when_a_job_does_not_finish_in_time() {
@@ -1321,7 +1321,7 @@ async fn a_move_refuses_when_a_job_does_not_finish_in_time() {
     release.send(()).unwrap();
 }
 
-/// H1(b): the store that serves chats refuses a save for a chat a move
+/// The store that serves chats refuses a save for a chat a move
 /// holds, or one recorded as moved away, and allows it again afterwards.
 #[tokio::test]
 async fn a_worker_save_is_refused_while_a_move_holds_the_chat() {
@@ -1350,7 +1350,7 @@ async fn a_worker_save_is_refused_while_a_move_holds_the_chat() {
     serving.save(&destination(), &state).unwrap();
 }
 
-/// REVIEW PROBE, kept as a regression (H2): a real panic after the mover's
+/// Regression test: a real panic after the mover's
 /// first committed write keeps both names closed, and the caller is told to
 /// repeat, not `internal`; the panic's text is not in the answer.
 #[tokio::test]
@@ -1385,7 +1385,7 @@ async fn review_1204_a_panic_after_a_write_keeps_both_names_gated() {
     }
 }
 
-/// H2: a panic before the mover wrote anything answers `internal` in fixed
+/// A panic before the mover wrote anything answers `internal` in fixed
 /// words and leaves the chats free.
 #[tokio::test]
 async fn a_panic_before_any_write_frees_the_chats_in_fixed_words() {
@@ -1410,7 +1410,7 @@ async fn a_panic_before_any_write_frees_the_chats_in_fixed_words() {
     );
 }
 
-/// H2: when the mover's records cannot be read after it returned, both
+/// When the mover's records cannot be read after it returned, both
 /// names stay closed and the caller is told to repeat; the repeat reads
 /// them, finishes, and lets the chats go.
 #[tokio::test]
@@ -1447,7 +1447,7 @@ async fn a_failed_read_of_the_move_records_keeps_both_names_closed_until_a_repea
     assert!(!fixture.gate().switch_held("claude-code", "cc-synthetic"));
 }
 
-/// REVIEW PROBE, kept as a regression (H4): an earlier run reserves the
+/// Regression test: an earlier run reserves the
 /// chats before its first list page, so a later agent-data move is refused.
 #[tokio::test(start_paused = true)]
 async fn review_1204_a_running_run_reserves_chats_before_reading_the_list() {
@@ -1500,7 +1500,7 @@ fn interrupt_next_move() {
     }));
 }
 
-/// REVIEW PROBE, kept as a regression (H3): after a restart, a different
+/// Regression test: after a restart, a different
 /// list for the same chats is refused, not answered with the old move.
 #[tokio::test]
 async fn review_1204_a_finished_move_rejects_a_different_list_after_restart() {
@@ -1529,7 +1529,7 @@ async fn review_1204_a_finished_move_rejects_a_different_list_after_restart() {
     assert_eq!(fixture.dump(), before);
 }
 
-/// H3: a started (interrupted) or finished move is tied to its whole list.
+/// A started (interrupted) or finished move is tied to its whole list.
 /// A list that differs only in its tag floor, model or time is refused with
 /// nothing written, under the same and a new switch id, in the same process
 /// and after a restart; the identical request still finishes or answers.
@@ -1586,7 +1586,7 @@ async fn a_move_in_the_store_is_tied_to_its_whole_list() {
     }
 }
 
-/// H3: a move the operator's command started is not this service's to
+/// A move the operator's command started is not this service's to
 /// finish or answer.
 #[tokio::test]
 async fn a_move_started_outside_the_service_is_not_answered_for() {
@@ -1623,7 +1623,7 @@ async fn a_move_started_outside_the_service_is_not_answered_for() {
     }
 }
 
-/// F5: a chat is known by the module's saved state for it, not by its
+/// A chat is known by the module's saved state for it, not by its
 /// summaries.
 #[tokio::test]
 async fn a_chat_is_known_by_its_saved_state() {
@@ -1646,7 +1646,7 @@ async fn a_chat_is_known_by_its_saved_state() {
     assert_eq!(answer["ok"], false, "{answer}");
 }
 
-/// H5: at most two operations that read a list run at once; a third
+/// At most two operations that read a list run at once; a third
 /// answers `busy` and reads nothing.
 #[tokio::test(start_paused = true)]
 async fn a_third_operation_at_once_is_busy() {
@@ -1692,7 +1692,7 @@ async fn a_third_operation_at_once_is_busy() {
     assert!(fixture.pages() > pages);
 }
 
-/// H6: a refusal is let go once given; finished answers are kept at most
+/// A refusal is let go once given; finished answers are kept at most
 /// eight at a time and at most ten minutes, after which a check runs again.
 #[tokio::test]
 async fn the_work_map_is_bounded() {
