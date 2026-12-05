@@ -872,6 +872,49 @@ async fn a_followed_run_in_flight_shows_no_wait_and_arms_no_timer() {
         .await;
 }
 
+/// A stop admitted after a followed run's give-up asked for one finds the
+/// follow ended (the follow's own test of the same name shows its reply):
+/// the session gets the give-up, which changes nothing in the chat, and then
+/// the stop of a chat with no run. That stop, as for any idle chat, stops a
+/// saved wrap-up's retries, so neither its timer nor the pending wrap-up
+/// starts a run again; it gives the chat's ordinary passes no rest, so the
+/// next one may send the chunk again.
+#[tokio::test(start_paused = true)]
+async fn a_stop_admitted_after_the_give_up_asked_finds_the_follow_ended() {
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, settings) = session(dir.path());
+            with_wrapup(&mut session);
+            keep_dispatched_as(&session, true, None);
+            let before = session.clone();
+            let _follow = session.restart_follow(&settings).expect("followed");
+            session
+                .summary_finished(&client, &settings, Ok(None), NOW)
+                .await;
+            assert!(changed_fields(&before, &session).is_empty());
+            // The stop's job on the session worker, for a chat with no run.
+            session.stop_wrapup_retry();
+            // As the session worker does after each job.
+            session.restore_wrapup_retry_schedule(NOW);
+            assert!(session.wrapup_retry_deadline().is_none(), "no timer");
+            assert!(
+                session.pending_wrapup_summary(&settings).is_none(),
+                "no wrap-up run"
+            );
+            let next = session
+                .summary_due(&settings)
+                .expect("the ordinary pass is not held");
+            assert!(next.follow.is_none(), "a sent run");
+            // With a wrap-up saved, the ordinary pass of a notice is the
+            // wrap-up's run, as after any idle chat's stop: the stop holds
+            // only the timer's and the pending wrap-up's retries.
+            assert_eq!(next.trigger, Some("wrapup"));
+        })
+        .await;
+}
+
 /// A "Summarize history" accepted while a followed wrap-up run is in flight
 /// is a new wrap-up, which that run did not start for: the run's publication
 /// does not count as the new wrap-up's run, as for a sent run in flight.

@@ -267,7 +267,9 @@ pub(crate) fn inherited(
         .as_ref()
         .and_then(|shape| shape.floor_lift.clone());
     let give_up = |reason: &'static str| {
-        supersede(db, session, &record.send.stage_key, reason);
+        // Setup tracks no work of the chat, so no stop can be pending for
+        // a follow here: one admitted now is a stop of a chat with no run.
+        supersede(db, session, &record.send.stage_key, reason, || false);
         Some(Inherited::GivenUp(floor_lift.clone()))
     };
     // The sending process reports every run of a routing decision together
@@ -314,10 +316,28 @@ pub(crate) fn inherited(
     })))
 }
 
-/// Give the record up, so the next pass sends its chunk again. A record
-/// whose update failed stays open: the next pass supersedes it when it
-/// sends, and a later process may follow it again.
-fn supersede(db: &ContextDb, session: &SessionRef, stage: &str, reason: &'static str) {
+/// Give the record up, so the next pass sends its chunk again, unless
+/// `stopped` says a stop of the chat has been admitted: then nothing is
+/// written and `false` is returned, and the caller ends the follow as that
+/// stop ends it. `stopped` is asked last, immediately before the write, so
+/// a stop is either seen here or admitted after the follow gave up; one
+/// admitted later finds a chat with no run. A record whose update failed
+/// stays open: the next pass supersedes it when it sends, and a later
+/// process may follow it again.
+fn supersede(
+    db: &ContextDb,
+    session: &SessionRef,
+    stage: &str,
+    reason: &'static str,
+    stopped: impl FnOnce() -> bool,
+) -> bool {
+    #[cfg(test)]
+    tests::gate::pause(tests::gate::At::BeforeStopCheck);
+    if stopped() {
+        return false;
+    }
+    #[cfg(test)]
+    tests::gate::pause(tests::gate::At::AfterStopCheck);
     match db.with_connection(|conn| turn_one::supersede(conn, stage)) {
         Ok(_) => ended(session, stage, "given_up", reason),
         Err(error) => tracing::warn!(
@@ -328,6 +348,70 @@ fn supersede(db: &ContextDb, session: &SessionRef, stage: &str, reason: &'static
             "ck-mc: historian: a followed first turn's send record could not be updated"
         ),
     }
+    true
+}
+
+/// A stop of the chat admitted before the follow read the run ends it as a
+/// stop before an ordinary run's send ends: nothing was read, so nothing is
+/// reported, and the record stays for a later process.
+fn stopped_before_read(session: &SessionRef, stage: &str) -> SummaryError {
+    ended(session, stage, "kept", "stopped");
+    run::stopped_before_summary_send(None, None)
+}
+
+/// What a follow that has read its run's result needs to end, given up or
+/// stopped.
+struct AfterResult<'a> {
+    db: &'a ContextDb,
+    session: &'a SessionRef,
+    stage: &'a str,
+    decision_id: &'a str,
+    deadline: tokio::time::Instant,
+    usage: &'a [(String, StepUsage)],
+    reading: Option<&'a Reading>,
+}
+
+impl AfterResult<'_> {
+    /// The chat's stop ended the follow: reported to routing as cancelled,
+    /// with the usage read, as an ordinary run's stop is, and the record
+    /// kept for a later process.
+    async fn stopped<C: Router>(&self, client: &C) {
+        report(
+            client,
+            self.session,
+            self.stage,
+            self.decision_id,
+            self.deadline,
+            Failure::Stopped(Box::new(SummaryError::StoppedBeforeSend))
+                .routing_outcome(!self.usage.is_empty()),
+            self.usage,
+        )
+        .await;
+        ended(self.session, self.stage, "kept", "stopped");
+    }
+
+    /// Give the record up, unless a stop of the chat was admitted before the
+    /// write: then the follow ends as a stop in the result wait ends it.
+    async fn give_up<C: Router>(
+        &self,
+        client: &C,
+        reason: &'static str,
+    ) -> Result<Option<Summarized>, SummaryError> {
+        if supersede(self.db, self.session, self.stage, reason, || {
+            stop_admitted(self.reading)
+        }) {
+            return Ok(None);
+        }
+        self.stopped(client).await;
+        Err(run::stopped_before_summary_send(None, None))
+    }
+}
+
+/// The question the follow's waits ask ([`Reading::requested`]), asked once:
+/// has a stop of the chat been admitted for this run? It is set under the
+/// same lock that admits the stop.
+fn stop_admitted(reading: Option<&Reading>) -> bool {
+    reading.is_some_and(|reading| reading.deadline().is_some())
 }
 
 /// One of a fixed set of labels for why a store write failed.
@@ -503,7 +587,11 @@ async fn report<C: Router>(
 /// end gives the run up: the record is superseded, nothing is reported to
 /// routing, and `Ok(None)` leaves the session as the restart left it, so its
 /// next ordinary pass decides what to send. A stop is a stop, as for an
-/// ordinary run.
+/// ordinary run, and every give-up asks for one immediately before it
+/// writes ([`supersede`]): a stop admitted before the run is read ends the
+/// follow as a stop before a send; one admitted while the run's state and
+/// messages are read is met by the result wait, as those reads meet it; one
+/// admitted after the result is read ends it as a stop in the result wait.
 pub(super) async fn run<C: RunnerClient + Router>(
     client: &C,
     db: Option<&ContextDb>,
@@ -523,9 +611,14 @@ pub(super) async fn run<C: RunnerClient + Router>(
     let session = &job.session;
     let stage = record.send.stage_key.as_str();
     let deadline = tokio::time::Instant::now() + run::RUN_TIMEOUT;
+    // Before the run is read, the stop question is the one starting to read
+    // it asks ([`Reading::start`]).
     let give_up = |reason| {
-        supersede(db, session, stage, reason);
-        Ok(None)
+        if supersede(db, session, stage, reason, crate::stop_session::stopping) {
+            Ok(None)
+        } else {
+            Err(stopped_before_read(session, stage))
+        }
     };
     let Some((model, decision_id)) = recorded_model(&record.model, shape) else {
         return give_up("record_incomplete");
@@ -572,8 +665,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
     // is a stop before its send, and a stop while it is read is handled by
     // the same wait.
     let Ok(reading) = Reading::start() else {
-        ended(session, stage, "kept", "stopped");
-        return Err(run::stopped_before_summary_send(None, None));
+        return Err(stopped_before_read(session, stage));
     };
     if let Some(reading) = &reading {
         reading.named(&run_id);
@@ -581,6 +673,14 @@ pub(super) async fn run<C: RunnerClient + Router>(
     if let Some(telemetry) = telemetry {
         telemetry.followed();
     }
+    // While the run's state and messages are read, a stop admitted before a
+    // give-up is written is met as these reads meet a stop: the give-up is
+    // not written, and the result wait below ends the run as a stop.
+    let given_up = |reason| {
+        supersede(db, session, stage, reason, || {
+            stop_admitted(reading.as_ref())
+        })
+    };
     let state = tokio::select! {
         biased;
         () = Reading::requested(reading.as_ref()) => None,
@@ -588,7 +688,12 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     let state = match state {
         Some(Ok(state)) => Some(state),
-        Some(Err(reason)) => return give_up(reason),
+        Some(Err(reason)) => {
+            if given_up(reason) {
+                return Ok(None);
+            }
+            None
+        }
         None => None,
     };
     tracing::info!(
@@ -610,15 +715,21 @@ pub(super) async fn run<C: RunnerClient + Router>(
             () = Reading::requested(reading.as_ref()) => None,
             read = tokio::time::timeout_at(deadline, run::read_range(client, &asked_job)) => Some(read),
         };
-        match read {
+        let unusable = match read {
             Some(Ok(Ok(entries))) => {
                 match rebuild(db, entries, follow, &asked_job, recorded, &prompts) {
-                    Ok(chunk) => rebuilt = Some(chunk),
-                    Err(reason) => return give_up(reason),
+                    Ok(chunk) => {
+                        rebuilt = Some(chunk);
+                        None
+                    }
+                    Err(reason) => Some(reason),
                 }
             }
-            Some(_) => return give_up("unread"),
-            None => {}
+            Some(_) => Some("unread"),
+            None => None,
+        };
+        if unusable.is_some_and(given_up) {
+            return Ok(None);
         }
     }
     if let (Some(telemetry), Some(rebuilt)) = (telemetry, &rebuilt) {
@@ -659,33 +770,33 @@ pub(super) async fn run<C: RunnerClient + Router>(
             result.as_ref().err().map(CallError::telemetry_class),
         );
     }
+    // Once the result is read, a stop admitted before a give-up is written
+    // ends the follow as a stop in the result wait does.
+    let after = AfterResult {
+        db,
+        session,
+        stage,
+        decision_id: &decision_id,
+        deadline,
+        usage: &usage,
+        reading: reading.as_ref(),
+    };
     let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
         Ok(reply) => reply,
         Err(error) => {
             return match stopped(error) {
                 Some(error) => {
-                    report(
-                        client,
-                        session,
-                        stage,
-                        &decision_id,
-                        deadline,
-                        Failure::Stopped(Box::new(SummaryError::StoppedBeforeSend))
-                            .routing_outcome(!usage.is_empty()),
-                        &usage,
-                    )
-                    .await;
-                    ended(session, stage, "kept", "stopped");
+                    after.stopped(client).await;
                     Err(error)
                 }
                 // Errors, refusals, waits and runs still going at the
                 // deadline are the ordinary path's to meet again.
-                None => give_up("run_not_completed"),
+                None => after.give_up(client, "run_not_completed").await,
             };
         }
     };
     if reply.length_capped {
-        return give_up("reply_cut_off");
+        return after.give_up(client, "reply_cut_off").await;
     }
     let rebuilt = match rebuilt {
         Some(rebuilt) => rebuilt,
@@ -695,10 +806,10 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 Ok(Ok(entries)) => {
                     match rebuild(db, entries, follow, &asked_job, recorded, &prompts) {
                         Ok(rebuilt) => rebuilt,
-                        Err(reason) => return give_up(reason),
+                        Err(reason) => return after.give_up(client, reason).await,
                     }
                 }
-                _ => return give_up("unread"),
+                _ => return after.give_up(client, "unread").await,
             }
         }
     };
@@ -724,7 +835,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         job.project.as_deref(),
         telemetry,
     ) else {
-        return give_up("reply_invalid");
+        return after.give_up(client, "reply_invalid").await;
     };
     // The report the process that sent the run would have sent for it.
     report(
