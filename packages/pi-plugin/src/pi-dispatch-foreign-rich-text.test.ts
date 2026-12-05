@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { piCheckPreparedDispatch } from "./pi-dispatch-acceptance";
 import {
 	piForeignEvidence,
+	piMaterializeForeignEvidence,
 	piProtectPreparedRows,
 } from "./pi-dispatch-foreign";
 import { piPreparedStructure } from "./pi-dispatch-structure";
+import { piForeignSessionContent } from "./pi-foreign-session-index";
 import {
 	settlePiRichTextRows,
 	snapshotPiRichTextRows,
@@ -69,7 +71,7 @@ function scenario(
 		id: `e${index}`,
 		message,
 	}));
-	const check = (returned: Message[], typedWire: string) => {
+	const check = (returned: Message[], typedWire: string, extra = FOREIGN) => {
 		const prepared = piPreparedStructure(
 			returned,
 			{ api, provider: "test", id: "test" },
@@ -87,7 +89,7 @@ function scenario(
 						content: [{ type: "text", text: "first answer" }],
 					},
 			user(typedWire),
-			user(FOREIGN),
+			user(extra),
 		];
 		const payload = google
 			? { contents: rows }
@@ -150,3 +152,126 @@ for (const api of ["google-generative-ai", "anthropic-messages"] as const)
 			expect(result.foreign?.count).toBe(1);
 		});
 	});
+
+// A copy of a session message must never pass as a row another extension
+// added. The host sends a message that keeps its rich text in its rendered
+// form (an <ATT> element for a wrapped paste, an <MDL> element for a bound
+// model mention), which the message's content does not hold; the session
+// content test knows that form too.
+const paste = {
+	type: "paste",
+	n: 1,
+	ref: 1,
+	wrapped: true,
+	content: "paste text",
+};
+const boundModel = { type: "model", selector: "a/b", agent: "m1", name: "B" };
+const secret = { type: "secret", id: "made-up-key" };
+const KEPT: [string, Message, string][] = [
+	[
+		"wrapped paste",
+		{
+			role: "user",
+			content: [{ type: "text", text: "see paste text end" }],
+			richText: ["see ", paste, " end"],
+		},
+		'see <ATT id="1">\npaste text\n</ATT> end',
+	],
+	[
+		"bound model mention",
+		{
+			role: "user",
+			content: [{ type: "text", text: "ask ^a/b now" }],
+			richText: ["ask ", boundModel, " now"],
+		},
+		'ask <MDL id="1" agent="m1" name="B"/> now',
+	],
+	[
+		"plain list whose content differed",
+		{
+			role: "user",
+			content: [{ type: "text", text: " typed message issue://7" }],
+			richText: ["typed message ", mention],
+		},
+		"typed message issue://7",
+	],
+];
+for (const api of ["google-generative-ai", "anthropic-messages"] as const)
+	describe(`${api}: session content in the form the host sends it`, () => {
+		for (const [name, typed, rendered] of KEPT) {
+			test(`an untagged copy of a ${name} row is refused as session content`, () => {
+				const s = scenario(api, typed);
+				expect(Array.isArray(s.settled[2].richText)).toBe(true);
+				for (const copy of [
+					rendered,
+					`<!-- +2h -->\n${rendered}`,
+					`${rendered}\n\n<ctx-search-hint>H</ctx-search-hint>`,
+				]) {
+					const result = s.check(s.settled, `§3§ ${rendered}`, copy);
+					expect(result.mismatch).toBeDefined();
+					expect(JSON.stringify(result)).toContain("session-content");
+				}
+			});
+			test(`a real foreign row beside a ${name} row is accepted`, () => {
+				const s = scenario(api, typed);
+				const result = s.check(s.settled, `§3§ ${rendered}`);
+				expect(result.mismatch).toBeUndefined();
+				expect(result.foreign?.count).toBe(1);
+			});
+		}
+		test("a secret mention has no outline: a row holding the message's strings in order is refused", () => {
+			const s = scenario(api, {
+				role: "user",
+				content: [{ type: "text", text: "use @s:made-up-key here" }],
+				richText: ["use ", secret, " here"],
+			});
+			const wire = "§3§ use $$MADEUPKEY_ABC:L$$ here";
+			expect(
+				s.check(s.settled, wire, "use $$MADEUPKEY_ABC:L$$ here").mismatch,
+			).toBeDefined();
+			expect(s.check(s.settled, wire).mismatch).toBeUndefined();
+		});
+	});
+
+describe("rendered session forms come from the stored entries and from the hook input", () => {
+	const stored = {
+		role: "user",
+		content: [{ type: "text", text: "see paste text end" }],
+		richText: ["see ", paste, " end"],
+		timestamp: 1,
+	};
+	const copy = 'see <ATT id="1">\npaste text\n</ATT> end';
+	test("a message only in the stored entries (cut from the request) is known", () => {
+		const evidence = piForeignEvidence(
+			[{ type: "message", id: "e0", message: stored }],
+			[],
+		);
+		expect(piMaterializeForeignEvidence(evidence)).toBe(true);
+		expect(piForeignSessionContent(evidence, copy, { role: "user" })).toBe(
+			true,
+		);
+	});
+	test("a message only in the hook input (not yet stored) is known", () => {
+		const evidence = piForeignEvidence([], [stored]);
+		expect(piMaterializeForeignEvidence(evidence)).toBe(true);
+		expect(piForeignSessionContent(evidence, copy, { role: "user" })).toBe(
+			true,
+		);
+	});
+	test("a session without rich text builds no rendered forms", () => {
+		const plain = {
+			role: "user",
+			content: [{ type: "text", text: "see paste text end" }],
+			timestamp: 1,
+		};
+		const evidence = piForeignEvidence(
+			[{ type: "message", id: "e0", message: plain }],
+			[plain],
+		);
+		expect(piMaterializeForeignEvidence(evidence)).toBe(true);
+		expect(evidence.richForms).toBeUndefined();
+		expect(piForeignSessionContent(evidence, copy, { role: "user" })).toBe(
+			false,
+		);
+	});
+});

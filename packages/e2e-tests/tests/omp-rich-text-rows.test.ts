@@ -11,6 +11,11 @@ import {
 import { piEncodeChainTail } from "../../pi-plugin/src/pi-dispatch-chain-tail";
 import { piChainDeltaMismatch } from "../../pi-plugin/src/pi-dispatch-rich-text-row";
 import {
+	piForeignEvidence,
+	piForeignSessionContent,
+	piMaterializeForeignEvidence,
+} from "../../pi-plugin/src/pi-foreign-session-index";
+import {
 	settlePiRichTextRows,
 	snapshotPiRichTextRows,
 } from "../../pi-plugin/src/rich-text-rows-pi";
@@ -324,27 +329,46 @@ describe.if(richHost)(`Oh My Pi ${hostVersion} rich-text user rows`, () => {
 				[{ type: "text", text: ` ${rendering}` }],
 				[{ type: "text", text: `${rendering} ` }],
 				[{ type: "text", text: `${rendering}x` }],
-				[{ type: "text", text: rendering }, { type: "text", text: "EXTRA" }],
+				[
+					{ type: "text", text: rendering },
+					{ type: "text", text: "EXTRA" },
+				],
 			]) {
-				const host = { role: "user", content, richText: list, attribution: "user", timestamp: 1 };
+				const host = {
+					role: "user",
+					content,
+					richText: list,
+					attribution: "user",
+					timestamp: 1,
+				};
 				const message = structuredClone(host) as Record<string, unknown>;
 				message.richText = host.richText;
 				const texts = content.map((part) => part.text);
 				message.content = [
-					{ type: "text", text: `§9§ ${texts[0]}\n\n<ctx-search-hint>H</ctx-search-hint>` },
+					{
+						type: "text",
+						text: `§9§ ${texts[0]}\n\n<ctx-search-hint>H</ctx-search-hint>`,
+					},
 					...texts.slice(1).map((text) => ({ type: "text", text })),
 				];
 				const snapshot = snapshotPiRichTextRows([host], ["entry-0"]);
 				if (!snapshot) throw new Error("no snapshot");
-				settlePiRichTextRows({ messages: [message], entryIds: ["entry-0"], snapshot, report: () => {} });
+				settlePiRichTextRows({
+					messages: [message],
+					entryIds: ["entry-0"],
+					snapshot,
+					report: () => {},
+				});
 				expect(Array.isArray(message.richText)).toBe(true);
-				expect(rowText(hostRows([message], "openai-codex-responses", undefined)[0])).toBe(
-					`§9§ ${rendering}\n\n<ctx-search-hint>H</ctx-search-hint>`,
-				);
+				expect(
+					rowText(hostRows([message], "openai-codex-responses", undefined)[0]),
+				).toBe(`§9§ ${rendering}\n\n<ctx-search-hint>H</ctx-search-hint>`);
 				cases += 1;
 			}
 		}
-		console.info(`plain lists with a differing content kept on ${hostVersion}: ${cases}`);
+		console.info(
+			`plain lists with a differing content kept on ${hostVersion}: ${cases}`,
+		);
 	});
 
 	test("returned lists match the continued-request model; any change outside a paste body fails it", () => {
@@ -485,6 +509,45 @@ describe.if(richHost)(`Oh My Pi ${hostVersion} rich-text user rows`, () => {
 		);
 		for (const line of accepted.slice(0, 10)) console.info(`ACCEPTED ${line}`);
 		expect(accepted).toEqual([]);
+	});
+
+	test("every form the host sends a stored rich message in is recognised as session content", () => {
+		let forms = 0;
+		const missed: string[] = [];
+		const kinds = Object.values(RENDERED);
+		for (let seed = 1; seed <= 200; seed += 1) {
+			const next = random(seed + 20_000);
+			const plain = plainList(seed, false);
+			const list = [
+				...(Array.isArray(plain) ? plain : [plain]),
+				...(next() < 0.8 ? [kinds[Math.floor(next() * kinds.length)]] : []),
+				...(next() < 0.5 ? [" tail text"] : []),
+			];
+			const steering = next() < 0.3;
+			const host = stored(list, 1, false, steering);
+			const evidence = piForeignEvidence(
+				[{ type: "message", id: "e0", message: host }],
+				[host],
+			);
+			expect(piMaterializeForeignEvidence(evidence)).toBe(true);
+			const rendered = rowText(hostRows([host])[0]);
+			const tagged = {
+				...host,
+				richText: [
+					"§9§ <!-- +2h -->\n",
+					...list,
+					"\n\n<ctx-search-hint>H</ctx-search-hint>",
+				],
+			};
+			for (const text of [rendered, rowText(hostRows([tagged])[0])]) {
+				if (!piForeignSessionContent(evidence, text, { role: "user" }))
+					missed.push(JSON.stringify({ seed, list, steering, text }));
+				forms += 1;
+			}
+		}
+		console.info(
+			`rendered session forms recognised on ${hostVersion}: ${forms}`,
+		);
 	});
 
 	test("a row with a secret mention has no plan in a continued request", () => {
