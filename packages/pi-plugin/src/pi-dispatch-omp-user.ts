@@ -107,3 +107,32 @@ export function piOmpUserHistory(
 					],
 	};
 }
+
+/**
+ * OMP 19.4.2+ rebuilds a user message's text from `richText` and discards the
+ * persisted `content` text. Model the plain cases; atoms need the host's
+ * obfuscator and media formatter, so refuse rather than guess their projection.
+ */
+export function piOmpRichTextText(richText: unknown): string | undefined {
+	const parts: unknown[] = [];
+	const append = (value: unknown): void => {
+		if (Array.isArray(value)) {
+			for (const part of value) append(part);
+		} else if (value) {
+			parts.push(value);
+		}
+	};
+	append(richText);
+	let text = "";
+	for (const part of parts) {
+		if (typeof part === "string") {
+			text += part;
+			continue;
+		}
+		const record = object(part);
+		if (record?.type !== "md" || typeof record.data !== "string")
+			return undefined;
+		text += record.data;
+	}
+	return text;
+}

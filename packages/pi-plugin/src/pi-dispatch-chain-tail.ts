@@ -4,7 +4,7 @@ import {
 } from "./pi-dispatch-agent-history";
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
-import { piOmpUserHistory } from "./pi-dispatch-omp-user";
+import { piOmpRichTextText, piOmpUserHistory } from "./pi-dispatch-omp-user";
 import { piResponsesReplayedCalls } from "./pi-dispatch-responses-replay";
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
 import { ompVersionBefore } from "./pi-harness-kind";
@@ -197,6 +197,31 @@ export function piEncodeChainTail(
 			)
 		)
 			continue;
+		// OMP 19.4.2+ drops the persisted content text for user turns and
+		// rebuilds it from richText. The context hook tags content, so using it
+		// here would put a tag on the wire the host never sends.
+		if (
+			message.role === "user" &&
+			message.richText !== undefined &&
+			!ompVersionBefore(ompHostVersion, [19, 4, 2])
+		) {
+			const projected = piOmpRichTextText(message.richText);
+			if (projected === undefined) return undefined;
+			message = {
+				...message,
+				content:
+					typeof message.content === "string"
+						? projected
+						: [
+								{ type: "text", text: projected },
+								...(Array.isArray(message.content)
+									? message.content.filter(
+											(part) => object(part)?.type === "image",
+										)
+									: []),
+							],
+			};
+		}
 		message = piOmpUserHistory(message);
 		if (message.role === "custom" || message.role === "hookMessage") {
 			// The context hook sees the persisted custom message, before OMP turns
