@@ -79,6 +79,7 @@ pub(crate) struct Reader<'a, C> {
     wait: ReadWaitHandle,
     foreground: bool,
     disposition: AtomicU8,
+    retry_deadline: Mutex<Option<Instant>>,
 }
 
 impl<'a, C> Reader<'a, C> {
@@ -88,6 +89,7 @@ impl<'a, C> Reader<'a, C> {
             wait,
             foreground,
             disposition: AtomicU8::new(0),
+            retry_deadline: Mutex::new(None),
         }
     }
 
@@ -99,6 +101,14 @@ impl<'a, C> Reader<'a, C> {
         self.disposition.load(Ordering::Relaxed) == SKIPPED
     }
 
+    /// Time left on the last read's retry instruction, if there was one.
+    pub(crate) fn retry_remaining(&self) -> Option<Duration> {
+        self.retry_deadline
+            .lock()
+            .unwrap()
+            .map(|until| until.saturating_duration_since(Instant::now()))
+    }
+
     async fn read<T>(
         &self,
         session: &SessionRef,
@@ -106,6 +116,7 @@ impl<'a, C> Reader<'a, C> {
         call: impl Future<Output = Result<T, ClientError>>,
     ) -> Result<T, ClientError> {
         self.disposition.store(0, Ordering::Relaxed);
+        *self.retry_deadline.lock().unwrap() = None;
         let Some(state) = self.wait.0.upgrade() else {
             return call.await;
         };
@@ -119,6 +130,7 @@ impl<'a, C> Reader<'a, C> {
             } else if let Some((until, error)) = &slot.wait {
                 if Instant::now() < *until {
                     self.disposition.store(SKIPPED, Ordering::Relaxed);
+                    *self.retry_deadline.lock().unwrap() = Some(*until);
                     return Err(error.clone());
                 }
             }
@@ -148,8 +160,11 @@ impl<'a, C> Reader<'a, C> {
                                 slot.generation += 1;
                             }
                         } else {
+                            *self.retry_deadline.lock().unwrap() = Some(retry_at);
                             return answer;
                         }
+                        *self.retry_deadline.lock().unwrap() =
+                            slot.wait.as_ref().map(|wait| wait.0);
                         self.disposition.store(LOGGED, Ordering::Relaxed);
                         tracing::warn!(
                             session = %session.session,
