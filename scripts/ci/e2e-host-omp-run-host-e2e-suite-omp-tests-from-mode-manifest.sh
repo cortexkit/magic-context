@@ -3,7 +3,17 @@
 set -euo pipefail
 mkdir -p "${TMPDIR:-/tmp}/magic-context"
 root=$(mktemp -d "${TMPDIR:-/tmp}/magic-context/omp-host.XXXXXXXX")
-trap 'rm -rf -- "$root"' EXIT
+finished=0
+cleanup() {
+    status=$?
+    if [[ "$status" -eq 0 && "$finished" -ne 1 ]]; then
+        echo 'Oh My Pi host tests exited before finishing' >&2
+        status=1
+    fi
+    rm -rf -- "$root" || true
+    exit "$status"
+}
+trap cleanup EXIT
 export TMPDIR="$root"
 cd packages/e2e-tests
 set -o pipefail
@@ -12,3 +22,4 @@ if [ -z "${files// /}" ]; then echo 'mode manifest selected no files'; exit 1; f
 echo "Running OMP host tests from mode manifest: $files"
 # shellcheck disable=SC2086 # The repository-controlled file list must expand into Bun arguments.
 bun test --timeout 600000 $files
+finished=1
