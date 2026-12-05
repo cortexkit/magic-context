@@ -1,6 +1,8 @@
 /// <reference types="bun-types" />
 
 import { afterAll, afterEach, beforeAll, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { TestHarness } from "../src/harness";
 import { forEachHost } from "../src/scenario-hosts";
 
@@ -83,6 +85,16 @@ function hasTagPrefixedUserMessage(body: Record<string, unknown>): boolean {
 }
 
 let h: TestHarness;
+
+function pluginLog(): string {
+    return readFileSync(join(h.dataDir, "cortexkit", "magic-context-e2e.log"), "utf8");
+}
+
+async function observeSubagentState(phase: string, predicate: () => boolean): Promise<void> {
+    await h.waitFor(predicate, { timeoutMs: 30_000, label: phase }).catch((error: unknown) => {
+        throw new Error(`Watchdog waiting for ${phase}\n${pluginLog().slice(-8000)}`, { cause: error });
+    });
+}
 
 forEachHost(import.meta.url, "subagent behavior", () => {
     beforeAll(async () => {
@@ -240,6 +252,13 @@ forEachHost(import.meta.url, "subagent behavior", () => {
                 },
             });
             await h.sendPrompt(child, "subagent spike: this would trigger historian in a primary.");
+            const readPressure = h.contextDb().prepare(
+                "SELECT last_context_percentage AS percentage FROM session_meta WHERE session_id = ?",
+            );
+            await observeSubagentState("subagent pressure spike persisted before the historian admission pass", () => {
+                const row = readPressure.get(child) as { percentage: number } | null;
+                return (row?.percentage ?? 0) >= 40;
+            });
 
             // One more turn to let the transform process the post-spike state.
             h.mock.setDefault({
@@ -253,8 +272,9 @@ forEachHost(import.meta.url, "subagent behavior", () => {
             });
             await h.sendPrompt(child, "subagent post-spike turn.");
 
-            // Give any async runner a chance — we shouldn't see historian fire.
-            await Bun.sleep(500);
+            // Historian admission is recorded inside the transform, before the
+            // provider sees the follow-up. A delayed worker cannot hide admission.
+            expect(pluginLog()).not.toContain(`[magic-context][${child}] compartment trigger: firing`);
 
             const historianRequests = h.mock
                 .requests()
@@ -418,16 +438,19 @@ forEachHost(import.meta.url, "subagent behavior", () => {
                 label: "child is_subagent=true",
             });
 
-            try {
-                await h.sendPrompt(child, "subagent turn that will overflow", {
-                    timeoutMs: 15_000,
-                });
-            } catch {
-                // expected — provider returned 400
-            }
+            await expect(h.sendPrompt(child, "subagent turn that will overflow", {
+                timeoutMs: 30_000,
+            })).rejects.toThrow("maximum context length is 120000 tokens");
 
-            // Allow event bus delivery for any state the plugin may record.
-            await Bun.sleep(1_000);
+            // The limit is written by the same handler that can arm recovery.
+            // Wait for that write, not just for the host to return the error.
+            const readLimit = h.contextDb().prepare(
+                "SELECT detected_context_limit AS limit_value FROM session_meta WHERE session_id = ?",
+            );
+            await observeSubagentState("subagent provider error recorded the detected limit", () => {
+                const row = readLimit.get(child) as { limit_value: number } | null;
+                return row?.limit_value === 120_000;
+            });
 
             // CRITICAL: the plugin must NOT have triggered emergency recovery
             // for the subagent. Emergency recovery runs historian, and
@@ -455,6 +478,6 @@ forEachHost(import.meta.url, "subagent behavior", () => {
                 .filter((r) => isHistorianRequest(r.body));
             expect(historianReqs.length).toBe(0);
         },
-        45_000,
+        90_000,
     );
 });

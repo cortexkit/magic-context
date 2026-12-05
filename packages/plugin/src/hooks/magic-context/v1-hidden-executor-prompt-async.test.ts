@@ -312,7 +312,7 @@ function slowHost(options: { runMs: number; hostRequestTimerMs: number }) {
     };
     const prompt = mock(async () => {
         startRun();
-        await Bun.sleep(options.hostRequestTimerMs);
+        await new Promise<void>((resolve) => setTimeout(resolve, options.hostRequestTimerMs));
         if (running) throw new DOMException("The operation timed out.", "TimeoutError");
         return {};
     });
@@ -436,19 +436,24 @@ describe("OpenCode 1 historian under a host request timer", () => {
         try {
             const executor = createV1HiddenCompletionExecutor(h.client, db, "/repo");
             const handle = await executor.open(run("historian"));
+            freezeTime();
+            const dispatched = Promise.withResolvers<void>();
             h.promptAsync.mockImplementationOnce(async () => {
-                setTimeout(() => {
-                    recordPromptSessionError("ses-child", {
-                        name: "APIError",
-                        data: { message: "overloaded" },
-                    });
-                }, 50);
+                dispatched.resolve();
                 return { data: undefined };
             });
 
             // Resolves like the synchronous prompt did, so the historian's retry
             // loop does not send the prompt into this child a second time.
-            await executor.attempt(handle, request);
+            const attempt = executor.attempt(handle, request);
+            await dispatched.promise;
+            recordPromptSessionError("ses-child", {
+                name: "APIError",
+                data: { message: "overloaded" },
+            });
+            await flushHost();
+            jest.advanceTimersByTime(1_000);
+            await attempt;
             expect(h.promptAsync).toHaveBeenCalledTimes(1);
             await expect(executor.collect(handle, 50)).rejects.toThrow("overloaded");
         } finally {

@@ -208,8 +208,8 @@ forEachHost(import.meta.url, "issue 938: image tool outputs and recomp markers",
             await h.sendPrompt(sessionId, `IMAGES_938: generate storyboard frames, batch ${batch + 1}`, {
                 timeoutMs: 300_000,
             });
+            expect(pending).toHaveLength(0);
         }
-        await h.waitForMockQuiescence({ label: "image turns" });
 
         const imageRows = () =>
             h
@@ -244,7 +244,7 @@ forEachHost(import.meta.url, "issue 938: image tool outputs and recomp markers",
         pending = [(body, usage) => toolUse(body, "ctx_reduce", { drop: oldest.join(",") }, usage)];
         await h.sendPrompt(sessionId, "REDUCE_938: the first storyboard frames are final", { timeoutMs: 300_000 });
         await h.sendPrompt(sessionId, "AFTER_REDUCE_938: continue", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "after reduce" });
+        expect(JSON.stringify(usageOfLastMain().body.messages)).toContain("AFTER_REDUCE_938");
 
         const after = imageRows();
         expect(after.filter((row) => oldest.includes(row.tag_number)).map((row) => row.status)).toEqual(
@@ -344,7 +344,6 @@ export default function (pi) {
         await h.sendPrompt(sessionId, "RAW_ONE_938: draw the first frame", { timeoutMs: 300_000 });
         pending = [(body) => toolUse(body, "generate_image", { index: 1 }, usage)];
         await h.sendPrompt(sessionId, "RAW_TWO_938: draw the second frame", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "raw turns" });
 
         const branch = async () => {
             await h.invokeExtensionCommand("e2e-branch-snapshot");
@@ -415,7 +414,6 @@ export default function (pi) {
         });
 
         await h.sendPrompt(sessionId, "AFTER_RECOMP_938: draw nothing, just answer", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "after recomp" });
         const mainBodies = () =>
             h
                 .mock.requests()
@@ -423,6 +421,7 @@ export default function (pi) {
                 .map((request) => JSON.stringify(request.body.messages));
         // The rebuilt history cuts the request at once.
         const afterRecomp = mainBodies().at(-1)!;
+        expect(afterRecomp).toContain("AFTER_RECOMP_938");
         expect(afterRecomp).toContain("REBUILT_HISTORY_938");
         expect(afterRecomp).not.toContain("RAW_ONE_938");
         expect(afterRecomp).not.toContain("RAW_TWO_938");
@@ -434,10 +433,11 @@ export default function (pi) {
 
         await h.invokeExtensionCommand("ctx-flush");
         await h.sendPrompt(sessionId, "AFTER_FLUSH_938: one more answer", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "after flush" });
         expect(await h.hasNativeCompactionMarker(rebuiltEnd.end_message)).toBe(true);
         expect(getPendingPiCompactionMarkerState(h.contextDb() as never, sessionId)).toBeNull();
-        expect(mainBodies().at(-1)).not.toContain("RAW_ONE_938");
+        const afterFlush = mainBodies().at(-1)!;
+        expect(afterFlush).toContain("AFTER_FLUSH_938");
+        expect(afterFlush).not.toContain("RAW_ONE_938");
 
         // Rebuilt from the journal, the host itself no longer loads the summarized messages.
         await h.restart();
@@ -446,8 +446,8 @@ export default function (pi) {
         expect(hostMessages).not.toContain("RAW_TWO_938");
         expect(hostMessages).toContain("AFTER_RECOMP_938");
         await h.sendPrompt(sessionId, "AFTER_RESTART_938: still there?", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "after restart" });
         const afterRestart = mainBodies().at(-1)!;
+        expect(afterRestart).toContain("AFTER_RESTART_938");
         expect(afterRestart).toContain("REBUILT_HISTORY_938");
         expect(afterRestart).not.toContain("RAW_ONE_938");
         expect(afterRestart).not.toContain("PRE_RECOMP_MARKER_938");
@@ -515,7 +515,7 @@ export default function (pi) {
         const sessionId = await h.createSession();
         pending = [(body) => toolUse(body, "generate_image", { index: 0 }, usage)];
         await h.sendPrompt(sessionId, "EARLY_TURN_938: draw frame zero", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "early turn" });
+        expect(pending).toHaveLength(0);
 
         pending = [(body) => toolUse(body, "generate_image", { index: 1 }, usage)];
         // Hold the tool-result step until ctx-recomp publishes its summary,
@@ -563,11 +563,9 @@ export default function (pi) {
             releaseReply();
         }
         await liveTurn;
-        await h.waitForMockQuiescence({ label: "live turn" });
 
         await h.invokeExtensionCommand("ctx-flush");
         await h.sendPrompt(sessionId, "AFTER_MID_TURN_ONE_938: answer", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "first prompt after the recomp" });
         expect(await h.hasNativeCompactionMarker(rebuilt.end_message)).toBe(true);
         expect(getPendingPiCompactionMarkerState(h.contextDb() as never, sessionId)).toBeNull();
         const sessionFile = (await h.getState()).sessionFile;
@@ -600,6 +598,7 @@ export default function (pi) {
             return text.includes(`[dropped §${promptTag}§]`) || text.includes(`§${promptTag}§ LIVE_PROMPT_938`);
         };
         const first = mainBodies().at(-1)!;
+        expect(JSON.stringify(first.messages)).toContain("AFTER_MID_TURN_ONE_938");
         expect(servesPrompt(first)).toBe(true);
         expect(JSON.stringify(first.messages)).toContain("REBUILT_MID_TURN_938");
         expect(JSON.stringify(first.messages)).not.toContain("EARLY_TURN_938");
@@ -607,8 +606,8 @@ export default function (pi) {
         // The next request, the first built from the branch the marker trimmed,
         // only appends to the one before it.
         await h.sendPrompt(sessionId, "AFTER_MID_TURN_TWO_938: answer", { timeoutMs: 300_000 });
-        await h.waitForMockQuiescence({ label: "second prompt after the recomp" });
         const second = mainBodies().at(-1)!;
+        expect(JSON.stringify(second.messages)).toContain("AFTER_MID_TURN_TWO_938");
         const firstMessages = withoutCacheControl(first.messages) as unknown[];
         const secondMessages = withoutCacheControl(second.messages) as unknown[];
         expect(servesPrompt(second)).toBe(true);

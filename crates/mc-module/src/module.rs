@@ -168,6 +168,18 @@ struct Inner<C> {
     worker_stretches_quiet: std::sync::atomic::AtomicBool,
 }
 
+/// Why a session's worker is stopped and what the process holds for it is
+/// dropped ([`Module::drop_session`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
+    /// A move released it to another machine.
+    Released,
+    /// A move replaced its rows with another machine's copy.
+    Replaced,
+    /// Its agent was retired; its data is about to be deleted.
+    Retired,
+}
+
 enum Job {
     Command {
         request: crate::user_commands::Request,
@@ -214,11 +226,11 @@ enum Job {
         at: oneshot::Sender<bool>,
         until: oneshot::Receiver<()>,
     },
-    /// Drop the jobs held during a move and stop the worker. The `cut`
-    /// identifies a move in the agent-data journal, not a local move.
+    /// Drop the held jobs and stop the worker. Only an agent-data move
+    /// has a journal cut; a local move needs no extra discard log.
     Discard {
         cut: Option<String>,
-        replaced: bool,
+        cause: Option<Dropped>,
     },
     /// A timer queues a checkpoint job without owning the session or writing to storage.
     AppCheckpoint {
@@ -264,6 +276,7 @@ enum Job {
 enum SessionDrop<'a> {
     Released(&'a str),
     Replaced(&'a str),
+    Retired,
     LocalMove,
     Idle,
 }
@@ -917,6 +930,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 continue;
             };
             gate.check_any_runner(harness, id).map_err(|gated| {
+                // A chat being deleted is answered as one this module does
+                // not hold.
+                if gated.retired {
+                    return crate::app_read::error(
+                        "session_not_found",
+                        "No session matches the reference.",
+                    );
+                }
                 let mut refusal = gated.refusal();
                 // The gate's detail is an object today. If that ever changes,
                 // the refusal goes out as the gate made it: an app read must
@@ -986,13 +1007,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// `replaced` by an install, the cached project and the app reads'
     /// projection of the session under any runner go too: context and app
     /// reads match a session by harness and id, and both would otherwise
-    /// answer from the rows the install replaced.
-    fn drop_session(&self, session: &SessionRef, cut: &str, replaced: bool) {
+    /// answer from the rows the install replaced. A retired agent's session
+    /// is dropped the same way before its rows are deleted.
+    fn drop_session(&self, session: &SessionRef, cut: &str, cause: Dropped) {
         let mut set_up = self.inner.set_up.lock().expect("setup sessions");
-        let cause = if replaced {
-            SessionDrop::Replaced(cut)
-        } else {
-            SessionDrop::Released(cut)
+        let cause = match cause {
+            Dropped::Replaced => SessionDrop::Replaced(cut),
+            Dropped::Released => SessionDrop::Released(cut),
+            Dropped::Retired => SessionDrop::Retired,
         };
         self.drop_session_locked(&mut set_up, session, cause);
     }
@@ -1026,16 +1048,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         self.inner.app_read.forget_session(session, scope);
         Self::forget_setup(&self.inner, set_up, session, cause);
-        let cut = match cause {
-            SessionDrop::Released(cut) | SessionDrop::Replaced(cut) => Some(cut),
-            _ => None,
+        let (cut, dropped) = match cause {
+            SessionDrop::Released(cut) => (Some(cut), Some(Dropped::Released)),
+            SessionDrop::Replaced(cut) => (Some(cut), Some(Dropped::Replaced)),
+            SessionDrop::Retired => (None, Some(Dropped::Retired)),
+            _ => (None, None),
         };
         let discard = |slot: &Slot| {
             // A quiet session has no worker: what it kept goes with its slot.
             if let Slot::Running(worker) = slot {
                 let _ = worker.send(Job::Discard {
                     cut: cut.map(str::to_owned),
-                    replaced: matches!(cause, SessionDrop::Replaced(_)),
+                    cause: dropped,
                 });
             }
         };
@@ -1756,6 +1780,152 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         entorhinal_changes::spawn_marker(bus, state, entorhinal_changes::KEY, move || {
             module.registry_changed();
         })
+    }
+
+    /// Delete retired agents' chat data ([`crate::retire`]): a round at
+    /// start and whenever Entorhinal's agent-identity marker on `bus`
+    /// changes. Without `context.db` nothing runs. Keep the returned handle
+    /// until shutdown to keep following the marker.
+    pub fn spawn_retire(&self, bus: Arc<crate::bus::Bus>) -> Option<MarkerTask> {
+        let retire = self.retire()?;
+        tokio::spawn(Arc::clone(&retire).run());
+        Some(entorhinal_changes::spawn_marker(
+            bus,
+            Arc::new(entorhinal_changes::WatchState::for_marker(
+                "retired agents' chat data is looked for again",
+            )),
+            crate::retire::AGENTS_MARKER,
+            move || retire.marker_changed(),
+        ))
+    }
+
+    /// Hold in the move Gate every chat id a retire closed (being deleted
+    /// or deleted), so none is served. Read at start, before any request is
+    /// served; `Err` when the list can't be read, and then the module must
+    /// not serve, since an unread list may name any chat.
+    pub fn hold_closed_chats(&self) -> Result<usize, String> {
+        let Some(db) = self.inner.db.as_deref() else {
+            return Ok(0);
+        };
+        let closed = db
+            .with_connection(|conn| crate::retire::rows::closed(conn))
+            .map_err(|error| format!("the chats a retire closed could not be read: {error}"))?;
+        let gate = self.inner.journal.gate();
+        for (session, state) in &closed {
+            let state = if state == "deleting" {
+                crate::agent_data::gate::Retired::Deleting
+            } else {
+                crate::agent_data::gate::Retired::Deleted
+            };
+            gate.hold_retired(session, state);
+        }
+        Ok(closed.len())
+    }
+
+    /// Stop every loaded chat with id `session` whose data a retire may
+    /// delete: drop it from memory, stop its worker and wait until the
+    /// worker and every summary or filing run it started have ended, and
+    /// drop its pending search work.
+    fn stop_retired(&self, session: &str) -> crate::retire::Stopped {
+        let mut keys: Vec<SessionRef> = self
+            .inner
+            .workers
+            .lock()
+            .expect("worker map")
+            .keys()
+            .filter(|key| key.session == session)
+            .cloned()
+            .collect();
+        keys.extend(
+            self.inner
+                .set_up
+                .lock()
+                .expect("setup sessions")
+                .keys()
+                .filter(|key| key.session == session)
+                .cloned(),
+        );
+        keys.sort_by(|a, b| (&a.runner, &a.harness).cmp(&(&b.runner, &b.harness)));
+        keys.dedup();
+        let workers: Vec<_> = {
+            let map = self.inner.workers.lock().expect("worker map");
+            keys.iter()
+                .filter_map(|key| match map.get(key) {
+                    Some(Slot::Running(worker)) => Some(worker.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for key in &keys {
+            self.drop_session(key, "", Dropped::Retired);
+            if let Some(search) = &self.inner.search {
+                search.forget(key);
+            }
+        }
+        let runs = Arc::clone(&self.inner.runs);
+        let module = self.clone();
+        Box::pin(async move {
+            for worker in workers {
+                worker.closed().await;
+            }
+            // A summary or filing run keeps its own guard until it ends; its
+            // late writes meet the store's fence meanwhile.
+            while keys.iter().any(|key| runs.running(key)) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // A job that was running when the chat was dropped may have
+            // published it to the app reads or queued search work again.
+            for key in &keys {
+                module.drop_session(key, "", Dropped::Retired);
+                if let Some(search) = &module.inner.search {
+                    search.forget(key);
+                }
+            }
+        })
+    }
+
+    /// What a retire reaches of this module: its background writer, its
+    /// `sessions.db`, the move Gate and its workers.
+    pub(crate) fn retire_host(&self) -> Option<crate::retire::ModuleHost> {
+        let writer = self.inner.search.as_ref()?.context_writer();
+        let module = self.clone();
+        Some(crate::retire::ModuleHost {
+            writer,
+            store: self.inner.store.clone(),
+            gate: Arc::clone(self.inner.journal.gate()),
+            stop: Box::new(move |session| module.stop_retired(session)),
+            journal: Arc::clone(&self.inner.journal),
+            discard: {
+                let client = Arc::clone(&self.inner.client);
+                Box::new(move |session_ref| {
+                    let client = Arc::clone(&client);
+                    Box::pin(async move {
+                        client
+                            .door_call(
+                                "session.discard",
+                                serde_json::json!({"sessionRef": session_ref}),
+                                Duration::from_secs(10),
+                            )
+                            .await
+                    })
+                })
+            },
+        })
+    }
+
+    /// The retire over this module's stores and workers.
+    pub(crate) fn retire(
+        &self,
+    ) -> Option<
+        Arc<crate::retire::Retire<crate::retire::wire::Entorhinal<C>, crate::retire::ModuleHost>>,
+    > {
+        let host = self.retire_host()?;
+        Some(crate::retire::Retire::new(
+            crate::retire::wire::Entorhinal {
+                client: Arc::clone(&self.inner.client),
+            },
+            host,
+        ))
     }
 
     /// Whether the watch on Entorhinal's change markers is up.
@@ -2898,9 +3068,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         continue;
                     }
-                    Job::Discard { cut, replaced } => {
-                        if let Some(cut) = cut {
-                            let what = if replaced {
+                    Job::Discard { cut, cause } => {
+                        if cause == Some(Dropped::Retired) {
+                            tracing::info!(
+                                runner = %held_key.runner,
+                                harness = %held_key.harness,
+                                session = %held_key.session,
+                                job_count = %held.len(),
+                                "ck-mc: session: stopping the session's worker because its agent was retired and its data is deleted"
+                            );
+                        } else if let Some(cut) = cut {
+                            let what = if cause == Some(Dropped::Replaced) {
                                 "had its rows replaced by an installed snapshot"
                             } else {
                                 "was released from this machine"
@@ -2972,7 +3150,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                             existing
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
-                                .await
+                                .await;
+                            crate::retire::record_setup(
+                                inner
+                                    .search
+                                    .as_ref()
+                                    .map(|search| search.context_writer())
+                                    .as_ref(),
+                                &route,
+                                existing,
+                            );
                         }
                         _ => {
                             let mut fresh =
@@ -2993,6 +3180,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             fresh
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
+                            crate::retire::record_setup(
+                                inner
+                                    .search
+                                    .as_ref()
+                                    .map(|search| search.context_writer())
+                                    .as_ref(),
+                                &route,
+                                &mut fresh,
+                            );
                             if fresh.supports_stretch_writes() {
                                 stretches.request();
                             }
@@ -3492,11 +3688,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
     }
 
     fn forget(&self, session: &SessionRef, cut: &str) {
-        self.drop_session(session, cut, false);
+        self.drop_session(session, cut, Dropped::Released);
     }
 
     fn reset(&self, session: &SessionRef, cut: &str) {
-        self.drop_session(session, cut, true);
+        self.drop_session(session, cut, Dropped::Replaced);
     }
 
     fn active(&self, session: &SessionRef) -> bool {

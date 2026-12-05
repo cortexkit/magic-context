@@ -60,8 +60,6 @@ jobs:
           # Placement tests read two historical revisions and check their ancestry.
           fetch-depth: 0
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -79,7 +77,8 @@ jobs:
           tar -czf ci-dists.tar.gz packages/plugin/dist packages/pi-plugin/dist packages/cli/dist packages/retina-local-fs/dist packages/dashboard/dist tests/docker/.generated
           sha256sum ci-dists.tar.gz > ci-dists.sha256
           printf '%s\n' "$GITHUB_SHA" > ci-dists.commit
-      - uses: actions/upload-artifact@v4
+      - name: Publish CI artifact
+        uses: actions/upload-artifact@v4
         with:
           name: ci-dists-${{ github.sha }}-${{ github.run_attempt }}
           path: |
@@ -131,8 +130,6 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       # node:sqlite (the Pi / OpenCode-Desktop SQLite backend) is only reachable
       # under Node, not Bun. Node 24 also strips the smoke script's inline TS.
@@ -205,8 +202,6 @@ jobs:
         run: git fetch --no-tags --depth=1 origin "$(grep -v '^#' .github/standalone-differential-base)"
 
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       - name: Install dependencies
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -249,8 +244,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - uses: ./.github/actions/restore-ci-dists
       - name: Run full corpora and isolated timing checks once per mode
@@ -269,8 +262,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - name: Install dependencies
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - uses: ./.github/actions/restore-ci-dists
@@ -308,8 +299,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - name: Require plugin unit and packaging legs
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
@@ -323,8 +312,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - name: Require Pi unit legs
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
@@ -338,8 +325,6 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       - name: Install dependencies
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -359,8 +344,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -379,8 +362,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       - name: Install workspace dependencies
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -400,8 +381,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -423,8 +402,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -448,8 +425,6 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
@@ -511,8 +486,6 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       # The host resolver selects the exact matrix version from the
       # pi-plugin workspace aliases installed by Bun.
@@ -563,8 +536,6 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
       # The OpenCode 2 harness spawns the real GA host from @opencode/cli, a
       # workspace dev dependency whose postinstall unpacks the platform binary
@@ -611,8 +582,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - name: Install the selected exact host
@@ -624,22 +593,25 @@ jobs:
           MC_E2E_HOST: opencode2
         run: bash scripts/ci/e2e-host-opencode2-run-background-notification-guard.sh
   e2e-host-omp:
-    name: E2E (Oh My Pi, host behavior)
+    name: E2E (Oh My Pi ${{ matrix.version }}, host behavior)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [18.2.6, 19.4.3]
+    env:
+      MC_E2E_OMP_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
 
-      # OMP runs the same Pi plugin through Pi's extension API; the harness
-      # resolves @oh-my-pi/pi-coding-agent (a workspace dev dependency) when
-      # MC_E2E_HOST=omp.
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
+      - name: Install the selected exact Oh My Pi host
+        run: bash scripts/ci/e2e-host-omp-install-the-selected-exact-host.sh "$MC_E2E_OMP_VERSION"
       - name: Install opencode
         run: bash scripts/ci/e2e-host-omp-install-opencode.sh
       - uses: ./.github/actions/restore-ci-dists
@@ -701,8 +673,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:
@@ -761,7 +731,8 @@ jobs:
           tool: cargo-nextest@0.9.138
       - name: Compile the complete lib once and prove inventory equality
         run: bash scripts/ci/rust-lib-archive-compile-the-complete-lib-once-and-prove-inventory-equality.sh
-      - uses: actions/upload-artifact@v4
+      - name: Publish CI artifact
+        uses: actions/upload-artifact@v4
         with:
           name: rust-lib-${{ github.sha }}-${{ github.run_attempt }}
           path: ci-rust-lib/
@@ -832,8 +803,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - name: Require every Rust leg
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
@@ -852,8 +821,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-        with:
-          bun-version: latest
       - name: Require every CI leg
         env:
           CI_NEEDS: ${{ toJSON(needs) }}

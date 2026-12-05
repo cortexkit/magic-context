@@ -83,8 +83,13 @@ import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import { tagTranscript } from "@magic-context/core/shared/tag-transcript";
 import { patchSessionMeta } from "../../plugin/src/features/magic-context/__tests__/session-meta-fixture";
+import {
+	hostTurn,
+	track,
+} from "../../plugin/src/features/magic-context/memory/embedding-worker-observer.fixture";
 import { isPrefixBoundThinkingModel } from "../../plugin/src/features/magic-context/overflow-detection";
 import * as decisionLogs from "../../plugin/src/features/magic-context/transform-decision-log";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import { clearAutoSearchForPiSession } from "./auto-search-pi";
 import {
@@ -117,6 +122,7 @@ import {
 	materializeM0Pi,
 	mustMaterializePi,
 } from "./inject-compartments-pi";
+import { PI_CONTEXT_BUDGET } from "./pi-context-budget";
 import * as piHistorian from "./pi-historian-runner";
 import {
 	classifyPiOutgoingFit,
@@ -723,7 +729,9 @@ describe("Pi project binding retry", () => {
 				.prepare(
 					"SELECT sql FROM sqlite_master WHERE name = 'session_projects'",
 				)
-				.get() as { sql: string }
+				.get() as {
+				sql: string;
+			}
 		).sql;
 		try {
 			db.exec("DROP TABLE session_projects");
@@ -1856,7 +1864,9 @@ describe("Pi fallback tag adoption", () => {
 			capturePiServedArray(
 				sessionId,
 				[toolResultMessage(callId, "[dropped §20§]")],
-				{ servedTagNumbers: [20] },
+				{
+					servedTagNumbers: [20],
+				},
 			);
 			tagger.bindToolTag(sessionId, callId, piOwner, 10);
 			tagger.bindToolTag(sessionId, callId, realOwner, 20);
@@ -1921,7 +1931,9 @@ describe("Pi fallback tag adoption", () => {
 			capturePiServedArray(
 				sessionId,
 				[toolResultMessage(callId, "§31§ result")],
-				{ servedTagNumbers: [31] },
+				{
+					servedTagNumbers: [31],
+				},
 			);
 			tagger.bindToolTag(sessionId, callId, piOwner, 30);
 			tagger.bindToolTag(sessionId, callId, realOwner, 31);
@@ -2198,7 +2210,9 @@ describe("Pi fallback tag adoption", () => {
 			capturePiServedArray(
 				sessionId,
 				[toolResultMessage(callId, "§91§ result")],
-				{ servedTagNumbers: [91] },
+				{
+					servedTagNumbers: [91],
+				},
 			);
 			tagger.bindToolTag(sessionId, callId, piOwner, 90);
 			tagger.bindToolTag(sessionId, callId, realOwner, 91);
@@ -2468,15 +2482,15 @@ describe("registerPiContextHandler", () => {
 			const messages = [userMessage("hello", 1)] as never[];
 
 			await handler({ messages }, fakeContext("ses-context") as never);
-			// The reconciliation runs asynchronously behind event-loop yields, so a
-			// fixed number of microtask hops is not enough under full-suite load.
-			// Poll with a wall-clock deadline instead of assuming a hop count.
-			const deadline = Date.now() + 5_000;
+			const deadline = Date.now() + 20_000;
 			while (!isSessionReconciled("ses-context") && Date.now() < deadline) {
 				await new Promise((resolve) => setTimeout(resolve, 10));
 			}
 
-			expect(isSessionReconciled("ses-context")).toBe(true);
+			if (!isSessionReconciled("ses-context"))
+				throw new Error(
+					"watchdog waiting for initial Pi message index reconciliation",
+				);
 		} finally {
 			closeQuietly(db);
 		}
@@ -8685,7 +8699,7 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 				ctx as never,
 			);
 
-			await new Promise((resolve) => setTimeout(resolve, 150));
+			await decisionLogs.__test.waitForWrites(sessionId);
 
 			// The first pass records a row too, bound to e4, the reply to its
 			// request. Read the drop pass's row: e5 answered that pass's request.
@@ -9006,7 +9020,10 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 				ctx2 as never,
 			);
 
-			await new Promise((resolve) => setTimeout(resolve, 150));
+			await Promise.all([
+				decisionLogs.__test.waitForWrites(session1),
+				decisionLogs.__test.waitForWrites(session2),
+			]);
 
 			// Each session's first pass records a row too, bound to the reply to
 			// its request (e4, e24). Read each drop pass's row: e5 and e25 answered
@@ -10150,11 +10167,12 @@ it("headless proven overflow joins its background historian before refusing", as
 	const sessionId = "pi-headless-fit-join";
 	const fake = createFakePi();
 	Object.assign(fake.pi, { getAllTools: () => [] });
-	let settled = false;
+	const historianStarted = Promise.withResolvers<void>();
+	const publish = Promise.withResolvers<void>();
 	const run = spyOn(piHistorian, "runPiHistorian").mockImplementation(
 		async () => {
-			await Bun.sleep(100);
-			settled = true;
+			historianStarted.resolve();
+			await publish.promise;
 		},
 	);
 	registerPiContextHandler(fake.pi as never, {
@@ -10176,7 +10194,7 @@ it("headless proven overflow joins its background historian before refusing", as
 			: userMessage(i === 0 ? "word ".repeat(100000) : "continue", i + 1),
 	);
 	try {
-		await expect(
+		const pass = track(
 			handler({ messages: messages as never[] }, {
 				...fakeContext(
 					sessionId,
@@ -10187,16 +10205,39 @@ it("headless proven overflow joins its background historian before refusing", as
 				hasUI: false,
 				getSystemPrompt: () => "You are helpful.",
 				model: { provider: "mock", id: "mock", contextWindow: 50000 },
+				modelRegistry: {
+					find: (provider: string, id: string) =>
+						provider === "test" && id === "model"
+							? { contextWindow: 16_384, maxTokens: 2_048 }
+							: undefined,
+				},
 				getContextUsage: () => ({
 					tokens: 45000,
 					percent: 90,
 					contextWindow: 50000,
 				}),
 			} as never),
-		).rejects.toThrow("this turn was not sent");
-		expect(run).toHaveBeenCalledTimes(1);
-		expect(settled).toBe(true);
+		);
+		try {
+			await Promise.race([
+				historianStarted.promise,
+				pass.promise.catch(() => {}),
+			]);
+			await hostTurn();
+			expect(run).toHaveBeenCalledTimes(1);
+			expect(pass.settled()).toBe(false);
+		} finally {
+			// The transform continues after its historian exits. Let it finish
+			// before the spy and database are torn down, even on assertion failure.
+			publish.resolve();
+			await pass.promise.catch(() => {});
+		}
+		await expect(pass.promise).rejects.toThrow("this turn was not sent");
+		const deps = run.mock.calls[0]?.[0];
+		expect(deps?.resolveHostContextLimit?.("test/model")).toBe(16_384);
+		expect(deps?.resolveHostOutputLimit?.("test/model")).toBe(2_048);
 	} finally {
+		publish.resolve();
 		await awaitInFlightHistorians(sessionId);
 		run.mockRestore();
 		clearContextHandlerSession(sessionId);
@@ -10211,20 +10252,22 @@ it("invalidates pre-publication pressure through repeated Pi turns without disca
 	const logger = await import("@magic-context/core/shared/logger");
 	const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
 	const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
-	const originalTimer = globalThis.setTimeout;
-	// Exercise the real budget rejection without spending the production 21s
-	// waiting for a fake historian that only the test can finish.
-	const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-		...args: Parameters<typeof setTimeout>
-	) => {
-		if (typeof args[1] === "number" && args[1] > 19_000 && args[1] <= 21_000)
-			args[1] = 5;
-		return originalTimer(...args);
-	}) as typeof setTimeout);
-	let finish!: () => void;
-	const slow = new Promise<void>((resolve) => {
-		finish = resolve;
-	});
+	const timers = startSqliteRetryClock();
+	let joining: (() => void) | undefined;
+	const gatedHistorian = () => {
+		const gate = Promise.withResolvers<void>();
+		const then = gate.promise.then.bind(gate.promise);
+		Object.assign(gate.promise, {
+			// biome-ignore lint/suspicious/noThenProperty: observe when the pass subscribes to the historian wait.
+			then: (...args: Parameters<typeof gate.promise.then>) => {
+				joining?.();
+				return then(...args);
+			},
+		});
+		return gate;
+	};
+	const slow = gatedHistorian();
+	const stillSlow = gatedHistorian();
 	let restoreHistorian: (() => void) | undefined;
 	try {
 		registerPiContextHandler(fake.pi as never, { db, protectedTags: 0 });
@@ -10260,6 +10303,20 @@ it("invalidates pre-publication pressure through repeated Pi turns without disca
 				return "refused";
 			}
 		};
+		const attemptThroughDeadline = async () => {
+			const waiting = Promise.withResolvers<void>();
+			joining = waiting.resolve;
+			const result = attempt();
+			if (
+				await Promise.race([
+					waiting.promise.then(() => true),
+					result.then(() => false),
+				])
+			)
+				await timers.advance(PI_CONTEXT_BUDGET.workMs);
+			joining = undefined;
+			return result;
+		};
 		await attempt();
 		clock.mockReturnValue(Date.now() + 100);
 		updateSessionMeta(db, sessionId, {
@@ -10270,9 +10327,9 @@ it("invalidates pre-publication pressure through repeated Pi turns without disca
 		});
 		restoreHistorian = contextHandlerInternals.setInFlightHistorianForTests(
 			sessionId,
-			slow,
+			slow.promise,
 		);
-		expect(await attempt()).toBe("refused");
+		expect(await attemptThroughDeadline()).toBe("refused");
 		clock.mockReturnValue(Date.now() + 100);
 		appendCompartments(db, sessionId, [
 			{
@@ -10285,15 +10342,19 @@ it("invalidates pre-publication pressure through repeated Pi turns without disca
 				content: "Earlier work was summarized.",
 			},
 		]);
-		finish();
+		slow.resolve();
 		// Keep another slow background run present, so stale pressure would
 		// enter the blocking join even after the publication has landed.
 		restoreHistorian();
 		restoreHistorian = contextHandlerInternals.setInFlightHistorianForTests(
 			sessionId,
-			new Promise(() => {}),
+			stillSlow.promise,
 		);
-		const turns = [await attempt(), await attempt(), await attempt()];
+		const turns = [
+			await attemptThroughDeadline(),
+			await attemptThroughDeadline(),
+			await attemptThroughDeadline(),
+		];
 		console.log(`Pi post-publication turns: ${turns.join(", ")}`);
 		expect(turns).toEqual(["provider", "provider", "provider"]);
 		expect(getOrCreateSessionMeta(db, sessionId).lastInputTokens).toBe(0);
@@ -10308,11 +10369,12 @@ it("invalidates pre-publication pressure through repeated Pi turns without disca
 			lastInputTokens: 97_000,
 			lastContextPercentage: 97,
 		});
-		expect(await attempt()).toBe("refused");
+		expect(await attemptThroughDeadline()).toBe("refused");
 	} finally {
-		finish();
+		slow.resolve();
+		stillSlow.resolve();
 		restoreHistorian?.();
-		timers.mockRestore();
+		timers.restore();
 		clock.mockRestore();
 		log.mockRestore();
 		clearContextHandlerSession(sessionId);

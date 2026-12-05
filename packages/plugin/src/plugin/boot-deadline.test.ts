@@ -63,16 +63,32 @@ describe("boot phase deadline", () => {
     });
 
     test("the deadline still fires once the off-thread migration has finished", async () => {
+        useBootClock();
         const endMigration = beginOffThreadMigration();
-        setTimeout(endMigration, 40);
         try {
-            const result = await runBootPhaseWithDeadline(
+            const messages: string[] = [];
+            let status: string | undefined;
+            const boot = runBootPhaseWithDeadline(
                 "hooks",
                 () => new Promise<never>(() => {}),
                 20,
-                () => {},
-            );
-            expect(result.status).toBe("timed_out");
+                (message) => messages.push(message),
+            ).then((result) => {
+                status = result.status;
+            });
+            jest.advanceTimersByTime(40);
+            await flushBoot();
+            expect(messages[0]).toContain("which does not count against the deadline");
+            expect(status).toBeUndefined();
+            endMigration();
+            await flushBoot();
+            jest.advanceTimersByTime(19);
+            await flushBoot();
+            expect(status).toBeUndefined();
+            jest.advanceTimersByTime(1);
+            await flushBoot();
+            expect(status).toBe("timed_out");
+            await boot;
         } finally {
             endMigration();
             __resetOffThreadMigrationClockForTests();
@@ -80,19 +96,25 @@ describe("boot phase deadline", () => {
     });
 
     test("plugin hook initialization resolves when the boot dependency never settles", async () => {
+        useBootClock();
         const messages: string[] = [];
 
-        const result = await runBootPhaseWithDeadline(
+        const boot = runBootPhaseWithDeadline(
             "hooks",
             () => new Promise<never>(() => {}),
             20,
             (message) => messages.push(message),
         );
 
-        expect(result.status).toBe("timed_out");
+        jest.advanceTimersByTime(19);
+        await flushBoot();
+        expect(messages).toEqual([]);
+        jest.advanceTimersByTime(1);
+        await flushBoot();
         expect(messages).toEqual([
             "[magic-context] boot phase 'hooks' exceeded its 20ms deadline; host startup will continue with Magic Context fail-closed",
         ]);
+        expect((await boot).status).toBe("timed_out");
     });
 
     test("a phase that merely runs long hands its late value to the caller", async () => {

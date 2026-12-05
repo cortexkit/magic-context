@@ -12,7 +12,8 @@
  */
 import { expect, test } from "bun:test";
 import type { StatusDetail } from "../../shared/rpc-types";
-import { statusText } from "./index";
+import type { CheckedStatusViewSource } from "../../shared/status-view";
+import { statusText, statusTextFor } from "./index";
 import { loadCompiledStatusDialog } from "./load-compiled-status-dialog.mjs";
 import { isMissingOpenTuiRuntime } from "./sidebar-mount";
 import { mountV1StatusDialog } from "./status-dialog-mount";
@@ -93,6 +94,27 @@ test("the text dialog carries the status a component dialog would have drawn", (
             "Pending reductions: 1",
             "Harness: opencode2",
         ].join("\n"),
+    );
+    expect(
+        statusTextFor({
+            state: "ready",
+            source: {
+                ...detail,
+                dreamerSkipped: [
+                    "verify-broad: project checkout is 11 commits behind its upstream branch",
+                ],
+            } as CheckedStatusViewSource,
+            versions: null,
+            ignoredFields: [],
+            extras: {
+                recompProgress: null,
+                hostBackendsModuleSide: false,
+                historianRunning: false,
+                lastTransformError: null,
+            },
+        }),
+    ).toContain(
+        "Dreamer skipped: verify-broad: project checkout is 11 commits behind its upstream branch",
     );
 });
 

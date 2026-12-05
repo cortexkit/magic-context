@@ -119,6 +119,18 @@ describe("config controls", () => {
     expect(qualifierOptions("omp", "openai/gpt-4o").known).toBe(false);
   });
 
+  it("uses fallback qualifiers for model IDs matching inherited object properties", () => {
+    for (const harness of ["opencode", "pi"] as const) {
+      const { values, known } = qualifierOptions(harness, "constructor", {});
+      expect(values).toContain("high");
+      expect(known).toBe(false);
+    }
+    expect(qualifierOptions("opencode", "constructor", { constructor: ["deep"] })).toEqual({
+      values: ["deep"],
+      known: true,
+    });
+  });
+
   it("all inherited boolean rows resolve to a default, including Auto Update", () => {
     const source = readFileSync(resolve(import.meta.dir, "ConfigEditor.tsx"), "utf8");
     const explicit = [...source.matchAll(/(?:booleanSetting|inheritedDefault)\("([^"]+)"\)/g)].map(

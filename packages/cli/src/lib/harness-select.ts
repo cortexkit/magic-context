@@ -8,7 +8,8 @@
  * Mirrors AFT's selection model — battle-tested cross-harness UX.
  */
 import { getAdapter, getInstalledAdapters } from "../adapters";
-import type { HarnessAdapter, HarnessKind } from "../adapters/types";
+import { type HarnessAdapter, type HarnessKind, isHarnessKind } from "../adapters/types";
+import { commandTokens, findOption } from "./cli-options";
 import { log, selectMany, selectOne } from "./prompts";
 
 type HarnessFlagResult =
@@ -16,14 +17,12 @@ type HarnessFlagResult =
     | { kind: "valid"; harness: HarnessKind }
     | { kind: "invalid"; value: string | null };
 
-function parseHarnessFlag(argv: string[]): HarnessFlagResult {
-    const idx = argv.indexOf("--harness");
-    if (idx === -1) return { kind: "absent" };
-    const value = argv[idx + 1];
-    if (!value || value.startsWith("--")) return { kind: "invalid", value: null };
-    if (value === "opencode" || value === "pi" || value === "omp") {
-        return { kind: "valid", harness: value };
-    }
+function parseHarnessFlag(path: "setup" | "doctor", argv: string[]): HarnessFlagResult {
+    const option = findOption(commandTokens(path, argv), "--harness");
+    if (!option) return { kind: "absent" };
+    const value = option.value;
+    if (!value) return { kind: "invalid", value: null };
+    if (isHarnessKind(value)) return { kind: "valid", harness: value };
     return { kind: "invalid", value };
 }
 
@@ -31,7 +30,7 @@ export interface ResolveOptions {
     /** Allow the user to select multiple harnesses at once. Setup defaults to single. */
     allowMulti: boolean;
     /** Verb used in prompts ("setup" / "diagnose"). */
-    verb: string;
+    verb: "setup" | "diagnose";
 }
 
 /**
@@ -49,7 +48,7 @@ export async function resolveAdaptersForCommand(
     argv: string[],
     options: ResolveOptions,
 ): Promise<HarnessAdapter[]> {
-    const flag = parseHarnessFlag(argv);
+    const flag = parseHarnessFlag(options.verb === "setup" ? "setup" : "doctor", argv);
     if (flag.kind === "valid") return [getAdapter(flag.harness)];
     if (flag.kind === "invalid") {
         throw new Error(

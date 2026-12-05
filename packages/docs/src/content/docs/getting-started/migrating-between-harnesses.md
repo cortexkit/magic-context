@@ -31,6 +31,8 @@ Project memories are **always shared** among OpenCode, Pi, and OMP sessions for 
 
 ## Run the migration
 
+Run `npx @cortexkit/magic-context@latest doctor migrate --help` for the required options and a list of what the migration writes.
+
 First, find the session ID of the OpenCode session you want to migrate. You can see session IDs in OpenCode's session picker or via the dashboard.
 
 Then run:

@@ -3,6 +3,7 @@ import { existsSync, statfsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { resolveDatabasePath } from "@magic-context/core/features/magic-context/storage-db";
+import { commandTokens } from "../lib/cli-options";
 import { probeHostProcessesUsing } from "./doctor-opencode2-cache";
 import { defaultInspectHolders } from "./doctor-repair-db";
 
@@ -218,13 +219,13 @@ export function runDoctorSingleStoreRepair(
 export function parseRepairHistoryArgs(args: string[]): RepairHistoryOptions | string {
     const sessions: string[] = [];
     const options: RepairHistoryOptions = { sessions };
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
+    for (const token of commandTokens("doctor single-store repair-history", args)) {
+        if (token.kind !== "option") return `Unknown option: ${token.raw}`;
+        const { name: arg, value } = token;
         if (arg === "--apply") options.apply = true;
         else if (arg === "--live") options.live = true;
         else if (["--from-backup", "--session", "--ck-mc", "--backup-root"].includes(arg)) {
-            const value = args[++i];
-            if (!value || value.startsWith("--")) return `Missing value for ${arg}`;
+            if (!value) return `Missing value for ${arg}`;
             if (arg === "--from-backup") options.fromBackup = value;
             else if (arg === "--session") sessions.push(value);
             else if (arg === "--ck-mc") options.ckMc = value;

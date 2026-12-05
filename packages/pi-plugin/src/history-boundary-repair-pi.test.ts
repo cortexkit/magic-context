@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { join } from "node:path";
 import {
 	acquireCompartmentLease,
@@ -39,8 +39,9 @@ import {
 function fixture(
 	historian?: PiContextHandlerOptions["historian"],
 	path?: string,
+	initialDb = createTestDb(path),
 ) {
-	let db = createTestDb(path);
+	let db = initialDb;
 	const sessionId = `tree-${crypto.randomUUID()}`;
 	const original = Array.from({ length: 8 }, (_, index) => ({
 		type: "message",
@@ -123,6 +124,175 @@ function fixture(
 		},
 	};
 }
+
+function tracedRetirementFixture() {
+	const trace: string[] = [];
+	const db = createTestDb();
+	let beforeBegin: (() => void) | undefined;
+	const exec = db.exec.bind(db);
+	const execSpy = spyOn(db, "exec").mockImplementation((sql) => {
+		if (sql === "BEGIN IMMEDIATE") beforeBegin?.();
+		trace.push(sql);
+		return exec(sql);
+	});
+	const prepare = db.prepare.bind(db);
+	const prepareSpy = spyOn(db, "prepare").mockImplementation((sql) => {
+		const statement = prepare(sql);
+		return new Proxy(statement, {
+			get(target, key) {
+				if (key === "get" || key === "all" || key === "run") {
+					return (...args: unknown[]) => {
+						if (db.inTransaction) trace.push(sql.trim().replace(/\s+/g, " "));
+						return target[key](...args);
+					};
+				}
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+	});
+	// Trace statements prepared during seeding too, since the repair uses cached statements.
+	const f = fixture(undefined, undefined, db);
+	return {
+		...f,
+		traceRepair(onBegin?: () => void) {
+			const ctx = f.ctx();
+			const { getBranch, getEntry, getLeafId } = ctx.sessionManager;
+			ctx.sessionManager.getBranch = () => {
+				trace.push("host:getBranch");
+				return getBranch();
+			};
+			ctx.sessionManager.getLeafId = () => {
+				trace.push("host:getLeafId");
+				return getLeafId();
+			};
+			ctx.sessionManager.getEntry = (id) => {
+				trace.push(`host:getEntry:${id}`);
+				return getEntry(id);
+			};
+			trace.length = 0;
+			beforeBegin = onBegin;
+			try {
+				repairPiHistoryBoundary(db, f.sessionId, ctx);
+				return [...trace];
+			} finally {
+				beforeBegin = undefined;
+			}
+		},
+		close() {
+			prepareSpy.mockRestore();
+			execSpy.mockRestore();
+			f.close();
+		},
+	};
+}
+
+it("Pi active-branch repair reads the host before taking the store write lock", () => {
+	const f = tracedRetirementFixture();
+	try {
+		f.setBranch(f.original.slice(0, 3));
+		const trace = f.traceRepair();
+		const begin = trace.indexOf("BEGIN IMMEDIATE");
+		expect(begin).toBeGreaterThan(-1);
+		expect(trace.indexOf("COMMIT")).toBeGreaterThan(begin);
+		expect(trace).toContain("host:getEntry:e4");
+		expect(
+			trace.slice(begin).filter((entry) => entry.startsWith("host:")),
+		).toEqual([]);
+	} finally {
+		f.close();
+	}
+});
+
+it("Pi active-branch repair preserves the transaction statement order", () => {
+	const f = tracedRetirementFixture();
+	try {
+		f.setBranch(f.original.slice(0, 3));
+		setPendingPiCompactionMarkerState(f.db, f.sessionId, {
+			firstKeptEntryId: "e7",
+			endMessageId: "e6",
+			ordinal: 6,
+			tokensBefore: 100,
+			summary: "old marker",
+			publishedAt: 1,
+		});
+		const sql = f.traceRepair().filter((entry) => !entry.startsWith("host:"));
+		// Recovery is queued before deleting stale summaries. Matching the whole
+		// transaction also protects the order of the other statements.
+		expect(sql).toMatchInlineSnapshot(`
+		  [
+		    "BEGIN IMMEDIATE",
+		    "SELECT 1 FROM compartment_state_lease WHERE session_id = ? AND holder_id = ? AND expires_at > ?",
+		    "SELECT id, sequence FROM compartments WHERE session_id = ? AND sequence > ? ORDER BY sequence",
+		    "SELECT id, sequence, end_message AS endOrdinal, end_message_id AS messageId FROM compartments WHERE session_id = ? AND rebase_status != 'unresolved' ORDER BY end_message DESC, sequence DESC LIMIT 1",
+		    "SELECT 1 FROM session_meta WHERE session_id = ?",
+		    "SELECT deferred_execute_state AS state FROM session_meta WHERE session_id = ?",
+		    "UPDATE session_meta SET deferred_execute_state = ? WHERE session_id = ?",
+		    "DELETE FROM compartment_chunk_embeddings WHERE compartment_id = ?",
+		    "DELETE FROM compartment_chunk_embeddings WHERE compartment_id = ?",
+		    "DELETE FROM compartments WHERE session_id = ? AND sequence > ?",
+		    "DELETE FROM compression_depth WHERE session_id = ? AND message_ordinal > ?",
+		    "UPDATE session_meta SET prior_boundary_ordinal = ? WHERE session_id = ?",
+		    "SELECT pending_pi_compaction_marker_state FROM session_meta WHERE session_id = ?",
+		    "UPDATE session_meta SET pending_pi_compaction_marker_state = NULL WHERE session_id = ? AND pending_pi_compaction_marker_state = ?",
+		    "DELETE FROM schema_migrations_meta WHERE key IN ( SELECT ? || id FROM compartments WHERE session_id = ? UNION ALL SELECT ? || id FROM compartments WHERE session_id = ? )",
+		    "INSERT INTO m0_mutation_log (session_id, mutation_type, target_id, queued_at) VALUES (?, ?, ?, ?)",
+		    "SELECT id, session_id, mutation_type, target_id, queued_at FROM m0_mutation_log WHERE id = ?",
+		    "SAVEPOINT mc_tx_sp",
+		    "SELECT 1 FROM session_meta WHERE session_id = ?",
+		    "SELECT 1 FROM sqlite_master WHERE name = 'session_render_cache'",
+		    "DELETE FROM session_render_cache WHERE session_id = ? AND cache_key = ?",
+		    "DELETE FROM session_render_cache WHERE session_id = ? AND cache_key = ?",
+		    "DELETE FROM session_render_cache WHERE session_id = ? AND cache_key = ?",
+		    "DELETE FROM session_render_cache WHERE session_id = ? AND cache_key = ?",
+		    "DELETE FROM session_render_cache WHERE session_id = ? AND cache_key = ?",
+		    "PRAGMA table_info(session_meta)",
+		    "SELECT 1 FROM sqlite_master WHERE name='session_meta_chunks'",
+		    "PRAGMA table_info(session_meta)",
+		    "SELECT 1 FROM sqlite_master WHERE name='session_meta_chunks'",
+		    "SELECT CAST(revisions.id AS TEXT) AS id, CAST(revisions.revision AS TEXT) AS revision FROM session_meta AS owner LEFT JOIN session_meta_collection_revisions AS revisions ON revisions.session_id=owner.session_id AND revisions.column_name=? WHERE owner.session_id=?",
+		    "SAVEPOINT mc_tx_sp",
+		    "SELECT CAST(revisions.id AS TEXT) AS id, CAST(revisions.revision AS TEXT) AS revision FROM session_meta AS owner LEFT JOIN session_meta_collection_revisions AS revisions ON revisions.session_id=owner.session_id AND revisions.column_name=? WHERE owner.session_id=?",
+		    "SELECT chunk, typeof(body) AS storage_type, CAST(body AS BLOB) AS bytes, CASE WHEN chunk='-1' THEN body END AS marker FROM session_meta_chunks WHERE session_id=? AND column_name=? ORDER BY chunk",
+		    "RELEASE mc_tx_sp",
+		    "UPDATE session_meta SET cached_m0_mural_hash = ?, cached_m0_project_memory_epoch = ?, cached_m0_workspace_fingerprint = ?, cached_m0_project_user_profile_version = ?, cached_m0_max_compartment_seq = ?, cached_m0_max_memory_id = ?, cached_m0_max_mutation_id = ?, cached_m0_max_memory_mutation_id = ?, cached_m0_project_docs_hash = ?, cached_m0_materialized_at = ?, cached_m0_session_facts_version = ?, cached_m0_system_hash = ?, cached_m0_tool_set_hash = ?, cached_m0_model_key = ?, cached_m0_project_identity = ?, cached_m0_last_baseline_end_message_id = ?, memory_block_count = ? WHERE session_id = ?",
+		    "RELEASE mc_tx_sp",
+		    "COMMIT",
+		  ]
+		`);
+		expect(readPiHistoryRetirement(f.db, f.sessionId)).toBe("e3");
+		expect(
+			getCompartments(f.db, f.sessionId).map((row) => row.sequence),
+		).toEqual([0]);
+		expect(getPendingPiCompactionMarkerState(f.db, f.sessionId)).toBeNull();
+	} finally {
+		f.close();
+	}
+});
+
+it("Pi active-branch repair does not queue or drop if the lease is lost after the walk", () => {
+	const f = tracedRetirementFixture();
+	try {
+		f.setBranch(f.original.slice(0, 3));
+		const before = getCompartments(f.db, f.sessionId);
+		const trace = f.traceRepair(() => {
+			const replaced = f.db
+				.prepare(
+					"UPDATE compartment_state_lease SET holder_id = ? WHERE session_id = ?",
+				)
+				.run("another-holder", f.sessionId);
+			expect(replaced.changes).toBe(1);
+		});
+		expect(trace.slice(0, trace.indexOf("BEGIN IMMEDIATE"))).toContain(
+			"host:getEntry:e4",
+		);
+		expect(readPiHistoryRetirement(f.db, f.sessionId)).toBeNull();
+		expect(getCompartments(f.db, f.sessionId)).toEqual(before);
+		expect(trace.at(-1)).toBe("ROLLBACK");
+	} finally {
+		f.close();
+	}
+});
 
 it("unchanged active branch makes no rebuild and replays byte-identical passes", async () => {
 	const f = fixture();

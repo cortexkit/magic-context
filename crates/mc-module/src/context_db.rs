@@ -21,7 +21,11 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use crate::summary::two_pass::turn_one;
 use crate::summary::validate::ValidatedCompartment;
 
-pub use crate::context_migrations::{check_rollback_context_113, rollback_context_113};
+pub use crate::context_migrations::retire_114::Fence as RetireFence;
+pub use crate::context_migrations::{
+    check_rollback_context_113, check_rollback_context_114, check_rollback_context_114_with,
+    rollback_context_113, rollback_context_114, rollback_context_114_with,
+};
 
 pub(crate) const STORAGE_SOURCE: &str =
     include_str!("../../../packages/plugin/src/features/magic-context/storage-db.ts");
@@ -497,6 +501,8 @@ impl ContextDb {
                 timing::Timing::install(&mut connection).map_err(|error| error.to_string())?;
             (connection, timing)
         };
+        #[cfg(test)]
+        crate::retire::metadata::test_guard::install(&connection);
         Ok(Self {
             path: path.to_owned(),
             connection: Mutex::new(connection),
@@ -519,7 +525,9 @@ impl ContextDb {
     /// with the module's migrations applied, as a migrated store has it.
     #[cfg(test)]
     pub(crate) fn fresh_in_memory() -> Connection {
-        Self::in_memory_connection().expect("in-memory store")
+        let connection = Self::in_memory_connection().expect("in-memory store");
+        crate::retire::metadata::test_guard::install(&connection);
+        connection
     }
 
     fn in_memory_connection() -> Result<Connection, String> {

@@ -41,7 +41,34 @@ function createArgs(model?: { providerID: string; modelID: string }) {
     };
 }
 
+function pendingCarrier(onAbort: "resolve" | "reject" | "ignore") {
+    const entered = Promise.withResolvers<void>();
+    const carrier = ({ signal }: { signal?: AbortSignal }) => {
+        const reply = new Promise<void>((resolve, reject) => {
+            if (onAbort === "resolve") signal?.addEventListener("abort", () => resolve());
+            if (onAbort === "reject")
+                signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+        entered.resolve();
+        return reply;
+    };
+    return { carrier, entered: entered.promise };
+}
+
+function freezeTime() {
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+}
+
+async function advance(ms: number) {
+    jest.advanceTimersByTime(ms);
+    // Let the attempt's rejection and the next attempt's startup settle.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 describe("promptSyncWithModelSuggestionRetry", () => {
+    afterEach(() => jest.useRealTimers());
+
     test("synchronous prompt completion retains await semantics with cancellation", async () => {
         const prompt = mock(() => undefined);
         const abort = mock(async () => ({}));
@@ -238,42 +265,44 @@ describe("promptSyncWithModelSuggestionRetry", () => {
     // session.abort — cancelling our client fetch alone leaves the child looping
     // the LLM past the timeout (uncancellable, only dies on process exit).
     test("timeout fires session.abort on the child session", async () => {
-        // A prompt that respects the AbortController by hanging until aborted,
-        // then throwing — mirrors a real in-flight request our timeout cancels.
-        const prompt = mock((opts: { signal?: AbortSignal }) => {
-            return new Promise((_resolve, reject) => {
-                opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-            });
-        });
+        freezeTime();
+        const { carrier, entered } = pendingCarrier("reject");
+        const prompt = mock(carrier);
         const abort = mock(async () => ({}));
-        const client = createClient(prompt as never, abort);
+        const client = createClient(prompt, abort);
 
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), { timeoutMs: 20 }),
-        ).rejects.toThrow(/timed out/);
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 20,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(19);
+        expect(abort).not.toHaveBeenCalled();
+        await advance(1);
         expect(abort).toHaveBeenCalledTimes(1);
         expect((abort.mock.calls[0]?.[0] as { path: { id: string } }).path.id).toBe("ses-test");
+        expect(await run).toEqual(new Error("prompt timed out after 20ms"));
     });
 
     test("timeout with a resolving transport still aborts the child", async () => {
+        freezeTime();
         const abort = mock(async () => ({}));
         const client = createClient(
             mock(async () => ({})),
             abort,
         );
-        const transport = Object.assign(
-            ({ signal }: { signal?: AbortSignal }) =>
-                new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve())),
-            { childSessionId: "child-test" },
-        );
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), {
-                timeoutMs: 10,
-                transport,
-            }),
-        ).rejects.toThrow("prompt timed out after 10ms");
+        const { carrier, entered } = pendingCarrier("resolve");
+        const transport = Object.assign(carrier, { childSessionId: "child-test" });
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 10,
+            transport,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(9);
+        expect(abort).not.toHaveBeenCalled();
+        await advance(1);
         expect(abort).toHaveBeenCalledTimes(1);
         expect((abort.mock.calls[0]?.[0] as { path: { id: string } }).path.id).toBe("child-test");
+        expect(await run).toEqual(new Error("prompt timed out after 10ms"));
     });
 
     test("external abort with a resolving transport still aborts the child", async () => {
@@ -283,57 +312,58 @@ describe("promptSyncWithModelSuggestionRetry", () => {
             mock(async () => ({})),
             abort,
         );
-        const transport = Object.assign(
-            ({ signal }: { signal?: AbortSignal }) =>
-                new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve())),
-            { childSessionId: "child-test" },
-        );
-        setTimeout(() => controller.abort(), 10);
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), {
-                signal: controller.signal,
-                transport,
-            }),
-        ).rejects.toThrow("prompt aborted by external signal");
+        const { carrier, entered } = pendingCarrier("resolve");
+        const transport = Object.assign(carrier, { childSessionId: "child-test" });
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            signal: controller.signal,
+            transport,
+        }).catch((error: unknown) => error);
+        await entered;
+        controller.abort();
+        await new Promise<void>((resolve) => setImmediate(resolve));
         expect(abort).toHaveBeenCalledTimes(1);
+        expect(await run).toEqual(new Error("prompt aborted by external signal"));
     });
 
     // External abort (e.g. dreamer lease loss) mid-flight must also stop the
     // server-side loop, not just our fetch.
     test("external abort fires session.abort on the child session", async () => {
         const controller = new AbortController();
-        const prompt = mock((opts: { signal?: AbortSignal }) => {
-            return new Promise((_resolve, reject) => {
-                opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-            });
-        });
+        const { carrier, entered } = pendingCarrier("reject");
+        const prompt = mock(carrier);
         const abort = mock(async () => ({}));
-        const client = createClient(prompt as never, abort);
+        const client = createClient(prompt, abort);
 
-        setTimeout(() => controller.abort(new Error("lease_lost: taken by holder-b")), 10);
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), { signal: controller.signal }),
-        ).rejects.toThrow("prompt aborted by external signal: lease_lost: taken by holder-b");
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            signal: controller.signal,
+        }).catch((error: unknown) => error);
+        await entered;
+        controller.abort(new Error("lease_lost: taken by holder-b"));
+        await new Promise<void>((resolve) => setImmediate(resolve));
         expect(abort).toHaveBeenCalledTimes(1);
         expect((abort.mock.calls[0]?.[0] as { path: { id: string } }).path.id).toBe("ses-test");
+        expect(await run).toEqual(
+            new Error("prompt aborted by external signal: lease_lost: taken by holder-b"),
+        );
     });
 
     // A failing session.abort must not mask the original timeout/abort error.
     test("session.abort failure does not mask the timeout error", async () => {
-        const prompt = mock((opts: { signal?: AbortSignal }) => {
-            return new Promise((_resolve, reject) => {
-                opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-            });
-        });
+        freezeTime();
+        const { carrier, entered } = pendingCarrier("reject");
+        const prompt = mock(carrier);
         const abort = mock(async () => {
             throw new Error("abort endpoint 500");
         });
-        const client = createClient(prompt as never, abort);
+        const client = createClient(prompt, abort);
 
-        await expect(
-            promptSyncWithModelSuggestionRetry(client, createArgs(), { timeoutMs: 20 }),
-        ).rejects.toThrow(/timed out/);
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 20,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(20);
         expect(abort).toHaveBeenCalledTimes(1);
+        expect(await run).toEqual(new Error("prompt timed out after 20ms"));
     });
 
     test("suggestion retry within attempt succeeds", async () => {
@@ -829,24 +859,22 @@ test("DeepSeek unsupported-model 400 preserves provider status and message rathe
 });
 
 test("timeout rejects an uncooperative carrier and aborts its child", async () => {
+    freezeTime();
     const abort = mock(async () => ({}));
-    const client = createClient(
-        mock(() => new Promise(() => {})),
-        abort,
-    );
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const { carrier, entered } = pendingCarrier("ignore");
+    const client = createClient(mock(carrier), abort);
     try {
-        await expect(
-            Promise.race([
-                promptSyncWithModelSuggestionRetry(client, createArgs(), { timeoutMs: 10 }),
-                new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error("carrier remained stuck")), 200);
-                }),
-            ]),
-        ).rejects.toThrow("prompt timed out after 10ms");
+        const run = promptSyncWithModelSuggestionRetry(client, createArgs(), {
+            timeoutMs: 10,
+        }).catch((error: unknown) => error);
+        await entered;
+        await advance(9);
+        expect(abort).not.toHaveBeenCalled();
+        await advance(1);
         expect(abort).toHaveBeenCalledTimes(1);
+        expect(await run).toEqual(new Error("prompt timed out after 10ms"));
     } finally {
-        clearTimeout(timer);
+        jest.useRealTimers();
     }
 });
 
@@ -855,17 +883,6 @@ describe("first-output deadline", () => {
     type Behaviour = "silent" | "partial" | "answer" | "unmonitored";
 
     afterEach(() => jest.useRealTimers());
-
-    function freezeTime() {
-        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
-        jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
-    }
-
-    async function advance(ms: number) {
-        jest.advanceTimersByTime(ms);
-        // Let the attempt's rejection and the next attempt's startup settle.
-        await new Promise<void>((resolve) => setImmediate(resolve));
-    }
 
     /**
      * A transport double that behaves per model. "silent" watches the child but the
@@ -923,6 +940,18 @@ describe("first-output deadline", () => {
         return { result, caught, calls, elapsedMs: Date.now() - startedAt };
     }
 
+    async function finishAtAttemptDeadline(pending: ReturnType<typeof run>, timeoutMs: number) {
+        let settled = false;
+        void pending.then(() => {
+            settled = true;
+        });
+        await advance(timeoutMs - 1);
+        expect(settled).toBe(false);
+        await advance(1);
+        expect(settled).toBe(true);
+        return pending;
+    }
+
     test("a primary that streams nothing by the deadline moves on to the fallback", async () => {
         freezeTime();
         let settled = false;
@@ -948,8 +977,9 @@ describe("first-output deadline", () => {
     });
 
     test("the unvalidated chain also moves on from a silent primary", async () => {
+        freezeTime();
         const { transport, calls } = modelTransport({ "opencode/free-model": "silent" });
-        await promptSyncWithModelSuggestionRetry(
+        const pending = promptSyncWithModelSuggestionRetry(
             createClient(mock(async () => ({}))),
             createArgs(primary),
             {
@@ -958,17 +988,22 @@ describe("first-output deadline", () => {
                 firstOutputTimeoutMs: 40,
                 fallbackModels: ["anthropic/claude-sonnet-5-5"],
             },
-        );
+        ).catch((error: unknown) => error);
+        await advance(39);
+        expect(calls.map((call) => call.model)).toEqual(["opencode/free-model"]);
+        await advance(1);
         expect(calls.map((call) => call.model)).toEqual([
             "opencode/free-model",
             "anthropic/claude-sonnet-5-5",
         ]);
+        expect(await pending).toBeUndefined();
     });
 
     test("a primary that produced output before timing out does not fall back", async () => {
-        const outcome = await run(
-            { "opencode/free-model": "partial" },
-            { timeoutMs: 120, firstOutputTimeoutMs: 20 },
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run({ "opencode/free-model": "partial" }, { timeoutMs: 120, firstOutputTimeoutMs: 20 }),
+            120,
         );
         expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
         expect(outcome.calls).toHaveLength(1);
@@ -1000,18 +1035,26 @@ describe("first-output deadline", () => {
     });
 
     test("the last model in the chain is never cut for silence", async () => {
-        const outcome = await run(
-            { "opencode/free-model": "silent" },
-            { timeoutMs: 120, firstOutputTimeoutMs: 20, fallbackModels: [] },
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run(
+                { "opencode/free-model": "silent" },
+                { timeoutMs: 120, firstOutputTimeoutMs: 20, fallbackModels: [] },
+            ),
+            120,
         );
         expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
         expect(outcome.calls).toHaveLength(1);
     });
 
     test("a transport that cannot see model output keeps the plain timeout", async () => {
-        const outcome = await run(
-            { "opencode/free-model": "unmonitored" },
-            { timeoutMs: 120, firstOutputTimeoutMs: 20 },
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run(
+                { "opencode/free-model": "unmonitored" },
+                { timeoutMs: 120, firstOutputTimeoutMs: 20 },
+            ),
+            120,
         );
         expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
         expect(outcome.calls).toHaveLength(1);
@@ -1020,7 +1063,11 @@ describe("first-output deadline", () => {
     test("a caller without a first-output deadline keeps timeouts final", async () => {
         // The historian passes no first-output deadline: a silent model still ends
         // its chain at the timeout, exactly as before.
-        const outcome = await run({ "opencode/free-model": "silent" }, { timeoutMs: 120 });
+        freezeTime();
+        const outcome = await finishAtAttemptDeadline(
+            run({ "opencode/free-model": "silent" }, { timeoutMs: 120 }),
+            120,
+        );
         expect((outcome.caught as Error).message).toBe("prompt timed out after 120ms");
         expect(outcome.calls).toHaveLength(1);
     });

@@ -100,17 +100,35 @@ describe("stableStringify", () => {
     scaleTest(
         "copies a deeply nested value once, not once per level",
         (slow) => {
-            // The slow fixture wraps 2 MB in 3,000 levels: joining at every level
-            // copied about 6 GB of text; the unit fixture retains nested-byte coverage.
-            const size = slow ? 2_000_000 : 4096;
-            let node: unknown = { body: "x".repeat(size) };
-            for (let depth = 0; depth < (slow ? 3_000 : 64); depth += 1)
-                node = { child: node, depth };
-            const started = performance.now();
-            const text = stableStringify(node);
-            expect(text.length).toBeGreaterThan(size);
-            expect(text).toContain("x".repeat(size));
-            if (slow) expect(performance.now() - started).toBeLessThan(300);
+            function joinedCodeUnits(size: number, levels: number) {
+                const body = "x".repeat(size);
+                let node: unknown = { body };
+                for (let depth = 0; depth < levels; depth += 1) node = { child: node, depth };
+                const join = Array.prototype.join;
+                let copied = 0;
+                let text: string;
+                Array.prototype.join = function (separator) {
+                    const joined = join.call(this, separator);
+                    copied += joined.length;
+                    return joined;
+                };
+                try {
+                    text = stableStringify(node);
+                } finally {
+                    Array.prototype.join = join;
+                }
+                expect(text.length).toBeGreaterThan(size);
+                expect(text).toContain(body);
+                return copied;
+            }
+
+            const small = joinedCodeUnits(4096, 64);
+            const large = joinedCodeUnits(16_384, 256);
+            // Both the nested body and wrapper count quadruple; allow one extra
+            // digit in each wrapper without allowing nested text to be rejoined.
+            expect(small).toBeGreaterThan(4096);
+            expect(large).toBeLessThanOrEqual(4 * small + 256);
+            if (slow) expect(joinedCodeUnits(2_000_000, 3_000)).toBeLessThan(2_100_000);
         },
         30_000,
     );

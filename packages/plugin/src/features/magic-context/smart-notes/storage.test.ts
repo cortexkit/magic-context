@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -416,15 +416,21 @@ describe("smart-note cancellation health policy", () => {
                     },
                 }),
             ).toEqual({ ok: true, result: { met: false } });
-            const result = await runDueCompiledSmartNoteChecks({
-                db,
-                projectIdentity: PROJECT,
-                projectRoot: tempProject(),
-                sweepBudgetMs: 5_000,
-            });
-
-            expect(result.failed).toBe(1);
-            expect(getPendingSmartNotes(db, PROJECT)[0].checkFailureCount).toBe(1);
+            // Advance guest time at interrupt checks rather than running the loop for real seconds.
+            let now = 0;
+            const clock = spyOn(performance, "now").mockImplementation(() => (now += 25));
+            try {
+                const result = await runDueCompiledSmartNoteChecks({
+                    db,
+                    projectIdentity: PROJECT,
+                    projectRoot: tempProject(),
+                    sweepBudgetMs: 5_000,
+                });
+                expect(result.failed).toBe(1);
+                expect(getPendingSmartNotes(db, PROJECT)[0].checkFailureCount).toBe(1);
+            } finally {
+                clock.mockRestore();
+            }
         } finally {
             closeQuietly(db);
         }

@@ -45,6 +45,17 @@ thread_local! {
     static CHECKPOINTS: RefCell<Vec<CheckpointSample>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Make the next commit of `phase` on this thread end as a process exit
+/// would, right after it is durable.
+pub(crate) fn exit_after_phase(phase: &'static str) {
+    CRASH_PHASE.with_borrow_mut(|wanted| *wanted = Some(phase));
+}
+
+/// Interleave another writer after this phase releases SQLite's lock.
+pub(crate) fn at_next_commit(phase: &'static str, hook: impl FnOnce() + 'static) {
+    INTERLEAVE.with_borrow_mut(|current| *current = Some((phase, Box::new(hook))));
+}
+
 pub(crate) fn checkpoint_target(default: i64) -> i64 {
     CHECKPOINT_TARGET.with_borrow(|target| target.unwrap_or(default))
 }
@@ -416,7 +427,7 @@ fn mover_keeps_its_automatic_checkpoint_policy() {
             crate::move_batches::transaction(conn,"checkpoint-policy",|tx| {
                 let actual: i64 = tx.query_row("PRAGMA wal_autocheckpoint",[],|row|row.get(0)).map_err(|e|e.to_string())?;
                 assert_eq!(actual,pages,"the mover must not transfer checkpoint work to other connections");
-                tx.execute("INSERT OR REPLACE INTO schema_migrations_meta(key,value) VALUES ('checkpoint-probe','1')",[]).map_err(|e|e.to_string())?;
+                 tx.execute("INSERT OR REPLACE INTO schema_migrations_meta(key,value) VALUES ('ck_mc_chunk_cursor:checkpoint-probe','1')",[]).map_err(|e|e.to_string())?;
                 Ok(())
             }).unwrap();
         }
@@ -570,4 +581,164 @@ fn a_move_in_queues_nothing_to_send() {
     let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
     let changed = db.with_connection(|conn| assert_changes_captured(conn, &before));
     assert!(changed.is_empty(), "{changed:?}");
+}
+
+/// A retire that started deleting the chat while this offline move ran is
+/// found inside the move's last write: the move is not committed (no
+/// fence), and the `sessions.db` state it saved is taken back.
+#[test]
+fn a_move_in_over_a_chat_a_retire_is_deleting_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = fixture(&dir.path().join("context.db"), 200, 2);
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES ('moving', 'agent-retired', 'deleting', 1)",
+            [],
+        )
+        .unwrap();
+    });
+    drop(db);
+    let request = request(200);
+    let refused = run(dir.path(), &request).unwrap_err();
+    assert!(refused.starts_with("session_retired"), "{refused}");
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    assert!(!store.has_rows(&request.session).unwrap());
+    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let fences: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE '%moving%' AND value LIKE '%\"moved\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fences, 0);
+}
+
+#[test]
+fn plugin_move_takes_back_its_saved_state_when_retire_closes_before_final_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let state = dir.path().join("sessions.db");
+    let (db, _) = fixture(&path, 12, 2);
+    drop(db);
+    let request = request(12);
+    let key = request.session.clone();
+    runner::BEFORE_FINAL_FENCE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            assert!(Store::open(&state).unwrap().has_rows(&key).unwrap());
+            assert!(crate::retire::rows::begin_delete(
+                &Connection::open(path).unwrap(),
+                &key.session,
+                "agent-retired",
+                1
+            )
+            .unwrap());
+        }));
+    });
+    let error = run(dir.path(), &request).unwrap_err();
+    assert!(error.starts_with("session_retired:"), "{error}");
+    assert!(!Store::open(&dir.path().join("sessions.db"))
+        .unwrap()
+        .has_rows(&request.session)
+        .unwrap());
+}
+
+/// The retire's bookkeeping in every plan transaction (a guard check that
+/// reads `retire_chats` per guarded chat, a counter row bumped, a key per
+/// chat while the plan is unfinished, a member in the progress record), on
+/// a 30,000-message move with 200,000 unrelated search rows: wall time,
+/// write transactions and the longest write-lock hold, with and without
+/// it, six times each in turn.
+#[test]
+#[ignore = "measure one same-name staging transaction with a large progress record"]
+fn same_name_stage_batch_with_large_progress_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    drop(ContextDb::create_for_tests(&path).unwrap());
+    let mut conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+    let chat = "large-stage-chat";
+    let plan = crate::move_batches::Plan::default();
+    plan.guard(&[chat]);
+    plan.phase("test/note");
+    plan.execute("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES (?1,'pi','prepared note',1,1)", params![chat]).unwrap();
+    let key = crate::move_renumber::record_key("pi", chat);
+    let endpoints = (1..=3_700)
+        .map(|i| {
+            (
+                i,
+                format!("source-mid-{i:06}-0123456789ab"),
+                format!("target-mid-{i:06}-0123456789ab"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let size = std::rc::Rc::new(std::cell::Cell::new(0i64));
+    let measured = size.clone();
+    let lookup = key.clone();
+    at_next_commit("stage/start", move || {
+        measured.set(
+            Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT length(CAST(value AS BLOB)) FROM schema_migrations_meta WHERE key=?1",
+                    [lookup],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+        );
+    });
+    samples();
+    plan.stage(
+        &mut conn,
+        &key,
+        serde_json::json!({"summary_endpoints":endpoints}),
+    )
+    .unwrap();
+    assert!(
+        (250_000..=270_000).contains(&size.get()),
+        "progress bytes: {}",
+        size.get()
+    );
+    let holds = samples();
+    let batches = holds
+        .iter()
+        .filter(|(phase, _)| phase == "stage/batch")
+        .collect::<Vec<_>>();
+    assert_eq!(batches.len(), 1);
+    eprintln!(
+        "same-name staging: {}-byte record, one stage/batch hold through COMMIT {:?}",
+        size.get(),
+        batches[0].1
+    );
+}
+
+#[test]
+#[ignore = "30,000-message move measured with and without the retire's bookkeeping"]
+fn retire_bookkeeping_cost_on_a_thirty_thousand_message_move() {
+    for on in [true, false].repeat(6) {
+        crate::move_batches::set_retire_bookkeeping(on);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = fixture(&dir.path().join("context.db"), 30_000, 200_000);
+        drop(db);
+        samples();
+        let started = Instant::now();
+        run(dir.path(), &request(30_000)).unwrap();
+        let wall = started.elapsed();
+        let holds = samples();
+        let longest = holds
+            .iter()
+            .map(|(_, elapsed)| *elapsed)
+            .max()
+            .unwrap_or_default();
+        let total: Duration = holds.iter().map(|(_, elapsed)| *elapsed).sum();
+        eprintln!(
+            "RETIRE_BOOKKEEPING on={on} wall={:.3}s write_transactions={} held_total={:.1}ms longest_hold={:.3}ms",
+            wall.as_secs_f64(),
+            holds.len(),
+            total.as_secs_f64() * 1000.0,
+            longest.as_secs_f64() * 1000.0
+        );
+    }
+    crate::move_batches::set_retire_bookkeeping(true);
 }

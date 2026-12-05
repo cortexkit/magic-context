@@ -53,25 +53,27 @@ test("failed plugin inventory must not open an event subscription", async () => 
 });
 
 test("failed plugin inventory fails fast with the host error and ref", async () => {
-	const started = Date.now();
+	const client = clientWith([
+		{
+			id: "broken-activation",
+			state: {
+				status: "failed",
+				error: "deliberate broken plugin fixture",
+				ref: "ref-1",
+			},
+		},
+	]);
+	// An inventory failure must win without a subscription or a retry.
+	client.event.subscribe = () => { throw new Error("unexpected event subscription"); };
+	let reads = 0;
+	const list = client.plugin.list;
+	client.plugin.list = (...args) => {
+		if (++reads !== 1) throw new Error("unexpected inventory retry");
+		return list(...args);
+	};
 	await expect(
-		awaitPluginActivation(
-			clientWith([
-				{
-					id: "broken-activation",
-					state: {
-						status: "failed",
-						error: "deliberate broken plugin fixture",
-						ref: "ref-1",
-					},
-				},
-			]),
-			"/tmp",
-			"broken-activation",
-			30_000,
-		),
+		awaitPluginActivation(client, "/tmp", "broken-activation", 30_000),
 	).rejects.toThrow("Plugin broken-activation failed: deliberate broken plugin fixture (ref: ref-1)");
-	expect(Date.now() - started).toBeLessThan(1_000);
 });
 
 test("active plugin inventory returns without waiting for events", async () => {

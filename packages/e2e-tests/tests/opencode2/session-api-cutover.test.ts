@@ -9,12 +9,12 @@ import { inspectOpenFiles, isolation, spawnOpencode2, waitForPluginActive, waitF
 const oldCLI = ensureSharedOpenCode2("2.0.21");
 const newCLI = ensureSharedOpenCode2("2.0.22");
 const clientFor = (host: Awaited<ReturnType<typeof spawnOpencode2>>) => OpenCode.make({ baseUrl: host.url, headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` } });
-async function eventually<T>(read: () => T | undefined, timeoutMs = 30000): Promise<T> {
+async function eventually<T>(host: Awaited<ReturnType<typeof spawnOpencode2>>, label: string, read: () => T | undefined, timeoutMs = 30000): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
         const result = read();
         if (result !== undefined) return result;
-        if (Date.now() >= deadline) throw new Error("cutover evidence timed out");
+        if (Date.now() >= deadline) throw new Error(`waiting for ${label}\n${host.stderr().slice(-8000)}\n${host.pluginLog().slice(-8000)}`);
         await Bun.sleep(100);
     }
 }
@@ -48,7 +48,7 @@ async function assertOldHostRefusal(compact = false): Promise<void> {
         expect(host.stderr()).not.toContain("Failed to load plugin");
         expect(host.stderr()).not.toContain("Failed to drain Session");
         const hostDb = join(host.env.XDG_DATA_HOME!, "opencode", host.env.OPENCODE_DB!);
-        await eventually(() => withDB(hostDb, (db) => (db.prepare("SELECT data FROM session_message WHERE session_id = ?").all(session.id) as Array<{data: string}>).some((row) => row.data.includes("OpenCode 2.0.22"))) ? true : undefined);
+        await eventually(host, "the stored minimum-version notice", () => withDB(hostDb, (db) => (db.prepare("SELECT data FROM session_message WHERE session_id = ?").all(session.id) as Array<{data: string}>).some((row) => row.data.includes("OpenCode 2.0.22"))) ? true : undefined);
         const versionMessages = withDB(hostDb, (db) => (db.prepare("SELECT data FROM session_message WHERE session_id = ?").all(session.id) as Array<{ data: string }>).filter((row) => row.data.includes("OpenCode 2.0.22")).map((row) => JSON.parse(row.data)));
         expect(versionMessages).toHaveLength(1);
         const open = inspectOpenFiles(host.pid!, host.root, host.env);
@@ -86,14 +86,14 @@ test("OpenCode 2.0.22 cleans active and retired legacy records on the same store
                 return range ? { text: `<compartment start="${range[1]}" end="${range[2]}" title="Rebuilt"><p1>History.</p1></compartment>`, usage: { input_tokens: 100, output_tokens: 40 } } : null;
             });
             await client.session.command({ sessionID: parent.id, name: "ctx-recomp", text: "" });
-            await eventually(() => records(path).some((row) => Object.values(JSON.parse(row.value).active ?? {}).some((child: any) => child.ever_settled === true)) ? true : undefined);
+            await eventually(old, "the settled active legacy child record", () => records(path).some((row) => Object.values(JSON.parse(row.value).active ?? {}).some((child: any) => child.ever_settled === true)) ? true : undefined);
             withDB(path, (db) => {
                 for (let index = 0; index < 3; index++) db.prepare("INSERT INTO user_memory_candidates (content, session_id, created_at) VALUES (?, ?, ?)").run(`Prefers concise answers ${index}`, parent.id, Date.now());
             });
             old.mock.addMatcher((body) => JSON.stringify(body).includes("user memories") ? { error: { status: 400, type: "invalid_request_error", message: "cutover retired-child proof" } } : null);
             old.mock.setDefault({ error: { status: 400, type: "invalid_request_error", message: "cutover retired-child proof" } });
             await client.session.command({ sessionID: parent.id, name: "ctx-dream", text: "review-user-memories" });
-            await eventually(() => records(path).some((row) => (JSON.parse(row.value).retired_children ?? []).length > 0) ? true : undefined);
+            await eventually(old, "the retired legacy child record", () => records(path).some((row) => (JSON.parse(row.value).retired_children ?? []).length > 0) ? true : undefined);
         } else {
             const active = await client.session.create({ title: "old active", location: { directory: old.cwd }, metadata: { magic_context: "hidden-run" } });
             const retired = await client.session.create({ title: "old retired", location: { directory: old.cwd }, metadata: { magic_context: "hidden-run" } });
@@ -111,10 +111,11 @@ test("OpenCode 2.0.22 cleans active and retired legacy records on the same store
     try {
         const client = clientFor(upgraded);
         await waitForPluginActive(client, upgraded.cwd);
-        await eventually(() => records(path).length === 0 ? true : undefined);
+        await eventually(upgraded, "the committed legacy hidden-child cleanup marker", () =>
+            withDB(path, (db) => db.prepare("SELECT value FROM schema_migrations_meta WHERE key = 'opencode2_hidden_children_cleanup_complete'").get()) ?? undefined);
+        expect(records(path)).toEqual([]);
         for (const id of ids) await expect(client.session.get({ sessionID: id })).rejects.toThrow();
         expect((await client.session.get({ sessionID: parentID })).id).toBe(parentID);
-        await Bun.sleep(500);
         const openDatabases = inspectOpenFiles(upgraded.pid!, upgraded.root, upgraded.env).filter((path) => /\.(db|sqlite)(-(wal|shm))?$/.test(path));
         expect(withDB(path, (db) => db.prepare("SELECT value FROM schema_migrations_meta WHERE key = 'opencode2_hidden_children_cleanup_complete'").get())).toEqual({ value: "true" });
         console.log(JSON.stringify({ upgradedCLI: newCLI, removedChildren: ids, remainingRecords: records(path), openDatabases }));

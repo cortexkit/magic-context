@@ -37,6 +37,16 @@ import {
 	piWireImages,
 } from "./pi-dispatch-image-budget";
 import {
+	type PiLeadingRowsReport,
+	type PiWireRoleKind,
+	piLeadingSessionRows,
+	piLeadingSessionStart,
+	piWireRoleDiffers,
+	piWireRoleKind,
+} from "./pi-dispatch-leading-rows";
+import {
+	type PiResponsesTextAlternatives,
+	type PiResponsesTextChoices,
 	piResponsesAssistantTexts,
 	piResponsesWireTexts,
 } from "./pi-dispatch-responses-history";
@@ -74,6 +84,13 @@ interface MessageStructure {
 	idlessResults?: boolean[];
 	/** JSON [text, phase] pairs for every assistant text block, retained in wire order. */
 	responseTexts?: string[];
+	/**
+	 * For a text block that carries a provider signature: the other exact
+	 * [text, phase] pairs the host may send in its place, keyed by the block's
+	 * position in `responseTexts`. They are chosen per item, whichever plan
+	 * orders the tool calls of the request.
+	 */
+	responseTextAlternatives?: Map<number, readonly string[]>;
 	images?: readonly PiInputImage[];
 	/**
 	 * Set on an assistant the Anthropic converter may or may not send; see
@@ -101,6 +118,8 @@ export interface PiPreparedStructure {
 	messages: readonly MessageStructure[];
 	chatMessages?: readonly MessageStructure[];
 	responsesMessages?: readonly MessageStructure[];
+	/** An unknown phase makes the prepared Responses side unreadable, not exempt from comparison. */
+	responsesPhaseUnreadable?: true;
 	responsesAlternatives?: readonly (readonly MessageStructure[])[];
 	api?: string;
 	googleFunctionIds?: boolean;
@@ -110,6 +129,11 @@ export interface PiPreparedStructure {
 	anthropicContinuePad?: boolean;
 	/** Set when some prepared assistants may be absent from the wire. */
 	anthropicOptional?: PiAnthropicOptionalPlan;
+	/**
+	 * Set when the first prepared rows reach the wire as leading developer
+	 * items; see piLeadingSessionRows. Absent means none.
+	 */
+	leadingSessionRows?: number;
 }
 
 /** The successful comparator alignment, never a second interpretation of its rules. */
@@ -982,6 +1006,10 @@ function buildPiPreparedStructure(
 		piRecordImages(imageBudget, row, source);
 	}
 	if (!valid) return undefined;
+	const leadingSessionRows = piLeadingSessionRows(
+		model?.api,
+		[...byIndex.keys()].map((index) => projectedMessages[index]),
+	);
 	// The rows before developer promotion and Continue pads, which the
 	// comparator rebuilds when an optional assistant is left out.
 	const baseRows = [...rows];
@@ -1065,31 +1093,46 @@ function buildPiPreparedStructure(
 	const fallbackMessages: MessageStructure[] = [];
 	const coldMessages: MessageStructure[] = [];
 	let unsignedAlternatives = false;
+	let responsesPhaseUnreadable = false;
+	type TextPlan = {
+		pairs: readonly string[];
+		alternatives?: PiResponsesTextChoices;
+	};
 	// Every row again, for the replay plans below: an assistant row carries the
 	// texts each plan gives it and, when OMP sends its stored output items with
 	// other calls than the rebuilt turn has, those calls.
 	const planRows: {
 		row: MessageStructure;
-		texts?: Record<"warm" | "fallback" | "cold", readonly string[]>;
+		texts?: Record<"warm" | "fallback" | "cold", TextPlan>;
 		replayed?: PiResponsesReplayedCalls;
 	}[] = [];
 	const appendResponse = (
 		output: MessageStructure[],
 		row: MessageStructure,
-		texts: readonly string[],
+		{ pairs, alternatives }: TextPlan,
 	) => {
-		if (!texts.length && !row.calls.length) return;
+		if (!pairs.length && !row.calls.length) return;
 		const previous = output.at(-1);
 		if (previous?.role === "assistant") {
 			previous.calls.push(...row.calls);
 			previous.wireCalls?.push(...(row.wireCalls ?? []));
-			previous.responseTexts?.push(...texts);
+			if (alternatives) {
+				const offset = previous.responseTexts?.length ?? 0;
+				previous.responseTextAlternatives ??= new Map();
+				const combined = previous.responseTextAlternatives;
+				for (const [index, pair] of alternatives)
+					combined.set(offset + index, pair);
+			}
+			previous.responseTexts?.push(...pairs);
 		} else
 			output.push({
 				...row,
 				calls: [...row.calls],
 				...(row.wireCalls ? { wireCalls: [...row.wireCalls] } : {}),
-				responseTexts: [...texts],
+				responseTexts: [...pairs],
+				...(alternatives
+					? { responseTextAlternatives: new Map(alternatives) }
+					: {}),
 			});
 	};
 	if (responsesMessages) {
@@ -1101,10 +1144,7 @@ function buildPiPreparedStructure(
 				planRows.push({ row });
 				continue;
 			}
-			const alternatives: {
-				fallback?: readonly string[];
-				cold?: readonly string[];
-			} = {};
+			const alternatives: PiResponsesTextAlternatives = {};
 			const texts = piResponsesAssistantTexts(
 				projectedMessages[index],
 				model,
@@ -1112,23 +1152,32 @@ function buildPiPreparedStructure(
 				alternatives,
 			);
 			if (!texts) {
-				responsesMessages = undefined;
+				responsesPhaseUnreadable = alternatives.unreadablePhase === true;
+				if (!responsesPhaseUnreadable) responsesMessages = undefined;
 				break;
 			}
 			// OpenAI Responses encodes assistant text and calls as separate input
 			// items. Its normalized role rows combine adjacent assistant messages;
 			// mirror that on prepared history without discarding any text or call ID.
 			unsignedAlternatives ||= alternatives.fallback !== undefined;
-			appendResponse(responsesMessages, row, texts);
-			appendResponse(fallbackMessages, row, alternatives.fallback ?? texts);
-			appendResponse(coldMessages, row, alternatives.cold ?? texts);
+			const textPlan = (pairs: readonly string[]): TextPlan => ({
+				pairs,
+				alternatives:
+					pairs === texts
+						? alternatives.primaryChoices
+						: alternatives.rebuiltChoices,
+			});
+			const plans = {
+				warm: textPlan(texts),
+				fallback: textPlan(alternatives.fallback ?? texts),
+				cold: textPlan(alternatives.cold ?? texts),
+			};
+			appendResponse(responsesMessages, row, plans.warm);
+			appendResponse(fallbackMessages, row, plans.fallback);
+			appendResponse(coldMessages, row, plans.cold);
 			planRows.push({
 				row,
-				texts: {
-					warm: texts,
-					fallback: alternatives.fallback ?? texts,
-					cold: alternatives.cold ?? texts,
-				},
+				texts: plans,
 				replayed:
 					host === "omp"
 						? piResponsesReplayedCalls(
@@ -1163,7 +1212,8 @@ function buildPiPreparedStructure(
 					entry.texts
 						? {
 								row: entry.row,
-								texts: entry.texts[plan],
+								texts: entry.texts[plan].pairs,
+								textAlternatives: entry.texts[plan].alternatives,
 								replayed: replayedIn(entry),
 							}
 						: { row: entry.row },
@@ -1222,10 +1272,15 @@ function buildPiPreparedStructure(
 				: {}),
 		...(chatMessages ? { chatMessages } : {}),
 		...(responsesMessages ? { responsesMessages } : {}),
+		...(responsesPhaseUnreadable ? { responsesPhaseUnreadable: true } : {}),
 		// OMP 17.1.7 openai-shared.ts:1691-1719 chooses replay per request.
-		// 18.12.x :2267-2271 additionally replays cold-safe turns (:2098-2107).
-		// Each alternative is a complete fallback or cold message list for the
-		// whole request; individual rows cannot choose different alternatives.
+		// 18.12.x :2267-2271 additionally replays, without a provider session,
+		// the turns whose stored items need none (:2098-2107).
+		// For text blocks without signatures, compare complete request plans for
+		// native replay, rebuilding, or replaying only those turns. Calls and
+		// their results are ordered across rows, so unsigned rows cannot mix plans.
+		// A text block that carries a provider signature is different: each such
+		// item may arrive in its stored or its rebuilt form on its own.
 		...(responsesMessages && (unsignedAlternatives || replays)
 			? {
 					responsesAlternatives: [
@@ -1236,6 +1291,7 @@ function buildPiPreparedStructure(
 			: {}),
 		...(model?.api ? { api: model.api } : {}),
 		...(modelsContinuePad ? { anthropicContinuePad: true as const } : {}),
+		...(leadingSessionRows ? { leadingSessionRows } : {}),
 		...(modelsContinuePad && baseRows.some((row) => row.optionalThinking)
 			? { anthropicOptional: { rows: baseRows, promotable } }
 			: {}),
@@ -1282,6 +1338,8 @@ function payloadStructure(
 	responsesItems = false,
 	imageProjection = false,
 	trackRows = false,
+	leadingSessionRows = 0,
+	leading?: PiLeadingRowsReport,
 ): MessageStructure[] | undefined {
 	const body = object(payload);
 	if (!body) return undefined;
@@ -1299,8 +1357,16 @@ function payloadStructure(
 	const messages = responses ? body.input : body.messages;
 	if (!Array.isArray(messages) || messages.length > MAX_MESSAGES)
 		return undefined;
+	// Session rows the prepared side expects at the head: the first of them
+	// is counted although no conversation row precedes it.
+	const sessionStart = piLeadingSessionStart(
+		messages,
+		responses,
+		leadingSessionRows,
+		leading,
+	);
 	const rows: MessageStructure[] = [];
-	for (const value of messages) {
+	for (const [index, value] of messages.entries()) {
 		const message = object(value);
 		if (!message) return undefined;
 		// Chat Completions and Azure Responses render context.systemPrompt before
@@ -1309,6 +1375,7 @@ function payloadStructure(
 		// for exact comparison with the first admitted request on later dispatches.
 		if (
 			rows.length === 0 &&
+			index !== sessionStart &&
 			(message.role === "system" || message.role === "developer")
 		)
 			continue;
@@ -1528,6 +1595,16 @@ function payloadStructure(
 		) {
 			const previous = rows[rows.length - 1];
 			previous.calls.push(...row.calls);
+			const before = rowDiagnostics.get(previous);
+			const added = rowDiagnostics.get(row);
+			if (before && added)
+				rowDiagnostics.set(previous, {
+					role: "assistant",
+					parts: before.parts + added.parts,
+					kinds: before.kinds | added.kinds,
+					chars: before.chars + added.chars,
+					injector: "none",
+				});
 			if (trackRows) {
 				previous.wireRows ??= [];
 				previous.wireRows.push(value);
@@ -1625,6 +1702,28 @@ function googleStructure(
 }
 
 /** Whether each prepared row names the wire row's call and result ids, as compareRow reads them on Responses. */
+function sameResponsesTexts(
+	expected: MessageStructure,
+	actual: MessageStructure,
+): boolean {
+	const prepared = expected.responseTexts;
+	const wire = actual.responseTexts;
+	return (
+		prepared?.length === wire?.length &&
+		(!prepared ||
+			prepared.every((pair, index) => {
+				const actualPair = wire?.[index];
+				return (
+					actualPair !== undefined &&
+					(pair === actualPair ||
+						expected.responseTextAlternatives
+							?.get(index)
+							?.includes(actualPair) === true)
+				);
+			}))
+	);
+}
+
 function sameResponsesIds(
 	expected: readonly MessageStructure[],
 	actual: readonly MessageStructure[],
@@ -1693,12 +1792,16 @@ function matchesUserText(
 
 type StructureComparison =
 	| "role"
+	| "call count"
+	| "result count"
 	| "call id"
 	| "result id"
 	| "name"
 	| "count"
 	| "timestamp"
 	| "content"
+	| "assistant text"
+	| "images"
 	| "alignment"
 	| "exception";
 
@@ -1977,6 +2080,7 @@ export function piPreparedStructureMismatch(
 		trimmed: number;
 	}) => void,
 	onAlignment?: (rows: readonly PiDispatchAlignedRow[]) => void,
+	onComparedRows?: ComparedRows,
 ): string | undefined {
 	const receipt = prepared && preparedSources.get(prepared);
 	const sourceByCalls =
@@ -2039,6 +2143,7 @@ export function piPreparedStructureMismatch(
 		undefined,
 		undefined,
 		aligned,
+		onComparedRows,
 	);
 	if (!mismatch) return mismatch;
 	try {
@@ -2069,6 +2174,9 @@ export function piPreparedStructureMismatch(
 						prefix,
 						prepared.api === "ollama-chat",
 						!!prepared.responsesMessages,
+						false,
+						false,
+						prepared.leadingSessionRows,
 					);
 					return !!rows && rows.length > firstUser;
 				},
@@ -2083,6 +2191,7 @@ export function piPreparedStructureMismatch(
 						undefined,
 						undefined,
 						aligned,
+						onComparedRows,
 					);
 		}
 		const messages = object(payload)?.messages;
@@ -2104,6 +2213,7 @@ export function piPreparedStructureMismatch(
 			!!prepared.imageBudget &&
 				piWireImageCount(payload) < prepared.imageBudget.count,
 			!!aligned,
+			prepared.leadingSessionRows,
 		);
 		if (!wire) return mismatch;
 		const reminders = new Set(
@@ -2141,11 +2251,17 @@ export function piPreparedStructureMismatch(
 			wire,
 			plan.firstUser,
 			aligned,
+			onComparedRows,
 		);
 	} catch {
 		return mismatch;
 	}
 }
+
+type ComparedRows = (
+	expected: readonly MessageStructure[],
+	actual: readonly MessageStructure[],
+) => void;
 
 function preparedStructureMismatch(
 	payload: unknown,
@@ -2159,6 +2275,7 @@ function preparedStructureMismatch(
 	reminderWire?: readonly MessageStructure[],
 	firstUser?: number,
 	onAlignment?: (rows: StructureAlignment) => void,
+	onComparedRows?: ComparedRows,
 ): string | undefined {
 	// Where the comparison was when something threw, plus the built-in error
 	// class. Both are fixed vocabularies, so an exception's message or a
@@ -2195,6 +2312,7 @@ function preparedStructureMismatch(
 				responses && !!prepared?.responsesMessages,
 				imageProjection,
 				!!onAlignment,
+				prepared?.leadingSessionRows,
 			);
 		const chat =
 			!!body &&
@@ -2203,6 +2321,8 @@ function preparedStructureMismatch(
 			body.input === undefined &&
 			body.inferenceConfig === undefined;
 		stage = "prepared rows";
+		if (responses && prepared?.responsesPhaseUnreadable)
+			return structureDetail(0, undefined, rows, "count");
 		expectedRows =
 			responses && prepared?.responsesMessages
 				? prepared.responsesMessages
@@ -2217,10 +2337,8 @@ function preparedStructureMismatch(
 			];
 			const sameTexts = (candidate: readonly MessageStructure[] | undefined) =>
 				candidate?.length === actual.length &&
-				candidate.every(
-					(expected, index) =>
-						JSON.stringify(expected.responseTexts) ===
-						JSON.stringify(actual[index].responseTexts),
+				candidate.every((expected, index) =>
+					sameResponsesTexts(expected, actual[index]),
 				);
 			// Plans can also differ in their calls: a turn OMP replays from its
 			// stored items may carry other calls than the rebuilt turn. Prefer the
@@ -2245,6 +2363,7 @@ function preparedStructureMismatch(
 		if (!rows || !expectedRows)
 			return structureDetail(0, expectedRows, rows, "count");
 		if (!body) return structureDetail(0, expectedRows, rows, "count");
+		onComparedRows?.(expectedRows, rows);
 		stage = "row comparison";
 		const google = !!piGoogleConversation(payload);
 		const anthropic =
@@ -2287,48 +2406,46 @@ function preparedStructureMismatch(
 				imageProjection &&
 				!piMatchesImages(actual.images ?? [], expected.images ?? [])
 			)
-				return "content";
+				return "images";
 			if (
 				expected.responseTexts !== undefined &&
-				(expected.responseTexts.length !== actual.responseTexts?.length ||
-					expected.responseTexts.some(
-						(text, index) => text !== actual.responseTexts?.[index],
-					))
+				!sameResponsesTexts(expected, actual)
 			)
-				return "content";
+				return "assistant text";
 			if (
 				expected.exactText !== undefined ||
 				expected.exactImages !== undefined
 			) {
 				if (actual.wireRole !== "user") return "role";
 				if (
-					(expected.exactText !== undefined &&
-						!matchesUserText(
+					expected.exactText !== undefined &&
+					!matchesUserText(
+						actual.wireContent,
+						expected.exactText,
+						prepared?.api,
+						responses,
+						google || body.inferenceConfig !== undefined,
+					) &&
+					!expected.exactTextAlternatives?.some((text) =>
+						matchesUserText(
 							actual.wireContent,
-							expected.exactText,
+							text,
 							prepared?.api,
 							responses,
 							google || body.inferenceConfig !== undefined,
-						) &&
-						!expected.exactTextAlternatives?.some((text) =>
-							matchesUserText(
-								actual.wireContent,
-								text,
-								prepared?.api,
-								responses,
-								google || body.inferenceConfig !== undefined,
-							),
-						)) ||
-					(expected.exactImages !== undefined &&
-						!piMatchesChatImages(actual.wireContent, expected.exactImages))
+						),
+					)
 				)
 					return "content";
+				if (
+					expected.exactImages !== undefined &&
+					!piMatchesChatImages(actual.wireContent, expected.exactImages)
+				)
+					return "images";
 			}
-			if (
-				actual.calls.length !== expected.calls.length ||
-				actual.results.length !== expected.results.length
-			)
-				return "count";
+			if (actual.calls.length !== expected.calls.length) return "call count";
+			if (actual.results.length !== expected.results.length)
+				return "result count";
 			if (
 				actual.timestamp !== undefined &&
 				actual.timestamp !== expected.timestamp
@@ -2497,6 +2614,9 @@ export function piDispatchRowCount(
 			body?.messages === undefined &&
 				Array.isArray(body?.input) &&
 				!!prepared?.responsesMessages,
+			false,
+			false,
+			prepared?.leadingSessionRows,
 		)?.length;
 	} catch {
 		return undefined;
@@ -2531,24 +2651,75 @@ export function piDispatchMismatchDiagnostic(
 	row: number;
 	expected: PiDispatchRowDiagnostic[];
 	actual: PiDispatchRowDiagnostic[];
+	assistantText?: {
+		expected: readonly string[];
+		alternates?: readonly (readonly string[])[];
+		actual: readonly string[];
+	};
 	firstInjectorRow: number;
 	firstInjectorKind: PiDispatchRowDiagnostic["injector"];
+	/**
+	 * Leading items and real wire roles, present only when the prepared side
+	 * expects leading session rows or a printed actual row's wire role differs
+	 * from the role it was compared as.
+	 */
+	leading?: PiLeadingRowsReport & {
+		sessionRows: number;
+		wireRoles: PiWireRoleKind[];
+	};
 } {
 	const row = Number(/^row=(\d+) /u.exec(mismatch)?.[1] ?? 0);
 	const summarize = (
 		rows: readonly MessageStructure[] | undefined,
 		index: number,
+		matchedTo?: MessageStructure,
 	): PiDispatchRowDiagnostic => {
 		const value = rows?.[index];
 		if (!value)
 			return piDispatchRowDiagnostic(rows ? "missing" : "unknown", undefined);
-		return (
-			rowDiagnostics.get(value) ??
-			piDispatchRowDiagnostic(value.role, value.wireContent ?? value.exactText)
+		if (value.responseTexts !== undefined) {
+			// Count modeled items and calls on both sides. A native message
+			// with multiple output_text parts still contributes one text entry.
+			return {
+				role: "assistant",
+				parts: value.responseTexts.length + value.calls.length,
+				kinds:
+					(value.responseTexts.length ? 1 : 0) | (value.calls.length ? 4 : 0),
+				chars: value.responseTexts.reduce((total, pair, slot) => {
+					const wire = matchedTo?.responseTexts?.[slot];
+					// Count the wire item's text only if it matches an exact alternative.
+					// An unmatched entry still reports the primary expected length.
+					const matched =
+						wire !== undefined &&
+						value.responseTextAlternatives?.get(slot)?.includes(wire)
+							? wire
+							: pair;
+					return total + JSON.parse(matched)[0].length;
+				}, 0),
+				injector: "none",
+			};
+		}
+		const recorded = rowDiagnostics.get(value);
+		if (recorded) return recorded;
+		return piDispatchRowDiagnostic(
+			value.role,
+			value.wireContent ?? value.exactText,
 		);
 	};
-	let expected = prepared?.messages;
-	let actual: MessageStructure[] | undefined;
+	let expected: readonly MessageStructure[] | undefined = prepared?.messages;
+	let actual: readonly MessageStructure[] | undefined;
+	let assistantText:
+		| {
+				expected: readonly string[];
+				alternates?: readonly (readonly string[])[];
+				actual: readonly string[];
+		  }
+		| undefined;
+	const sessionRows = prepared?.leadingSessionRows ?? 0;
+	const leading: PiLeadingRowsReport = {
+		instructions: 0,
+		aligned: sessionRows > 0 ? "no" : "none",
+	};
 	try {
 		const body = object(payload);
 		const responses =
@@ -2565,7 +2736,42 @@ export function piDispatchMismatchDiagnostic(
 			payload,
 			prepared?.api === "ollama-chat",
 			responses && !!prepared?.responsesMessages,
+			false,
+			false,
+			sessionRows,
+			leading,
 		);
+		if (/ comparison=assistant text(?:;|$)/u.test(mismatch)) {
+			// The comparator may select a replay alternative or remove provider
+			// reminder rows. Use the rows it actually compared, not the main plan.
+			const comparison = piPreparedStructureMismatch(
+				payload,
+				prepared,
+				undefined,
+				undefined,
+				(e, a) => {
+					expected = e;
+					actual = a;
+				},
+			);
+			if (comparison?.endsWith(" comparison=assistant text")) {
+				const prepared = expected?.[row];
+				const pairs = prepared?.responseTexts ?? [];
+				const alternatives = prepared?.responseTextAlternatives;
+				let alternateCount = 0;
+				for (const choices of alternatives?.values() ?? [])
+					alternateCount = Math.max(alternateCount, choices.length);
+				assistantText = {
+					expected: pairs,
+					alternates: Array.from({ length: alternateCount }, (_, form) =>
+						pairs.map(
+							(pair, index) => alternatives?.get(index)?.[form] ?? pair,
+						),
+					),
+					actual: actual?.[row]?.responseTexts ?? [],
+				};
+			}
+		}
 	} catch {
 		// A diagnostic must not replace the original fail-closed refusal.
 	}
@@ -2574,15 +2780,28 @@ export function piDispatchMismatchDiagnostic(
 		actual?.findIndex(
 			(_, index) => summarize(actual, index).injector !== "none",
 		) ?? -1;
+	const printed = indices.map((index) => actual?.[index]);
 	return {
 		row,
-		expected: indices.map((index) => summarize(expected, index)),
+		expected: indices.map((index) =>
+			summarize(expected, index, actual?.[index]),
+		),
 		actual: indices.map((index) => summarize(actual, index)),
+		assistantText,
 		firstInjectorRow,
 		firstInjectorKind:
 			firstInjectorRow < 0
 				? "none"
 				: summarize(actual, firstInjectorRow).injector,
+		...(sessionRows > 0 || printed.some(piWireRoleDiffers)
+			? {
+					leading: {
+						...leading,
+						sessionRows,
+						wireRoles: printed.map(piWireRoleKind),
+					},
+				}
+			: {}),
 	};
 }
 

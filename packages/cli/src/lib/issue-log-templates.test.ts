@@ -208,6 +208,17 @@ test("template slots keep individual measurements, enums, models, versions and i
     );
 });
 
+test("shared Oh My Pi refusal logs keep the Codex WebSocket remedies and version", () => {
+    const guidance =
+        "Magic Context could not safely prepare this turn because Oh My Pi 18.2.6 does not support checking ChatGPT (Codex) WebSocket follow-ups. Run `omp update` or turn off WebSockets with `omp config set providers.openaiWebsockets off`. Sending your message again works for this turn.";
+    const diagnostic =
+        "stage=provider dispatch elapsed=132ms recovery=no managed result; refused (provider request does not match this pass's managed dispatch (chained continuation: no completed managed response is recorded for this continuation); provider API=openai-codex-responses shape=input,previous_response_id)";
+    const line = new IssuePrivacy({}).logLine(
+        `[2026-09-05T10:41:07.130Z] [magic-context][pi] CONTEXT REFUSED ${guidance} ${JSON.stringify(diagnostic)}`,
+    );
+    expect(line).toContain(guidance);
+});
+
 test("raw message preserves quoted and duplicate fields without changing existing parsed values", () => {
     const message =
         'historian failure: source=validation reason="tool output with spaces" chunkRange=12-18 fallbackModel=opencode/model twoPass=true count=1 count=2';

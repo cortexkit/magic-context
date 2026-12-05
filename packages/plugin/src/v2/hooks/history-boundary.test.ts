@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
     appendCompartments,
     getCompartments,
@@ -15,7 +15,9 @@ import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import type { V2StoreReader } from "../store-reader";
 import { checkHistoryBoundary } from "./context";
+import { V2RevertMessageCleanup } from "./revert-message-state";
 
 const SESSION = "ses-v2-boundary";
 let db: Database | undefined;
@@ -62,6 +64,79 @@ function reader(rows: Record<string, number>) {
             id ? rows[id] : undefined,
     };
 }
+
+function traceTransactions(database: Database, trace: string[]) {
+    const exec = database.exec.bind(database);
+    return spyOn(database, "exec").mockImplementation((sql) => {
+        if (sql === "BEGIN IMMEDIATE" || sql === "COMMIT" || sql === "ROLLBACK") trace.push(sql);
+        return exec(sql);
+    });
+}
+
+test("OpenCode 2 store repair non-regression: host reads precede the write lock", () => {
+    const database = seed();
+    const trace: string[] = [];
+    const exec = traceTransactions(database, trace);
+    try {
+        const result = checkHistoryBoundary(
+            database,
+            {
+                earliestSequence: () => {
+                    trace.push("host:earliestSequence");
+                    return 1;
+                },
+                sequenceForId: (_sessionId, messageId) => {
+                    trace.push(`host:sequenceForId:${messageId}`);
+                    return messageId === "m-2" ? 2 : undefined;
+                },
+            },
+            SESSION,
+        );
+        expect(result?.kind).toBe("repaired");
+        expect(trace).toEqual([
+            "host:earliestSequence",
+            "host:sequenceForId:m-4",
+            "host:sequenceForId:m-2",
+            "BEGIN IMMEDIATE",
+            "COMMIT",
+        ]);
+    } finally {
+        exec.mockRestore();
+    }
+});
+
+test("OpenCode 2 committed-revert repair non-regression: host reads precede the write lock", () => {
+    const database = seed();
+    const trace: string[] = [];
+    const source = {
+        hostIdentity: () => {
+            trace.push("host:hostIdentity");
+            return "host-store";
+        },
+        revertSuffix: () => ({ predecessor: { id: "m-3", seq: 3 }, messageIDs: ["m-4"] }),
+        removedRevertMessages: () => new Set(["m-4"]),
+        sequenceForId: () => {
+            trace.push("host:sequenceForId");
+            return undefined;
+        },
+        close: () => {},
+    } satisfies Pick<
+        V2StoreReader,
+        "hostIdentity" | "revertSuffix" | "removedRevertMessages" | "sequenceForId" | "close"
+    >;
+    const reader = source as unknown as V2StoreReader;
+    const cleanup = new V2RevertMessageCleanup(() => reader);
+    cleanup.captureStageProof(SESSION, "m-4");
+    expect(cleanup.pruneOnCommit(database, SESSION, "m-4", true)).toBe(true);
+    trace.length = 0;
+    const exec = traceTransactions(database, trace);
+    try {
+        expect(cleanup.retireProvenHistory(database, SESSION, reader)?.kind).toBe("repaired");
+        expect(trace).toEqual(["host:hostIdentity", "BEGIN IMMEDIATE", "COMMIT"]);
+    } finally {
+        exec.mockRestore();
+    }
+});
 
 test("a store holding the session's rows but not the boundary proves the boundary gone", () => {
     const database = seed();

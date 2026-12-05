@@ -1,4 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as logger from "@magic-context/core/shared/logger";
+import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -152,14 +157,20 @@ const chained = (previous: string, input: unknown[]) => ({
 	previous_response_id: previous,
 });
 
-function harness() {
+function harness(api = model.api) {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
+	const notices: string[] = [];
 	let aborts = 0;
 	let prepared: unknown[] = [];
 	let started = false;
-	const ctx = { ...fakeContext(session), model, abort: () => aborts++ };
+	const ctx = {
+		...fakeContext(session),
+		model: { ...model, api },
+		abort: () => aborts++,
+		ui: { notify: (message: string) => notices.push(message) },
+	};
 	registerPiGuardedContext(
 		{
 			on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) =>
@@ -176,6 +187,7 @@ function harness() {
 	};
 	return {
 		refusals,
+		notices,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
 		},
@@ -215,8 +227,7 @@ const w1 = [userItem(HEAD), userItem("§1§ read the file")];
 const m2 = [...m1, a1.prepared, r1];
 
 /** A full first request, its tool-call response, then the pass that continues it. */
-async function toolTurn() {
-	const h = harness();
+async function toolTurn(h = harness()) {
 	await h.pass(m1);
 	h.send(full(w1));
 	h.respond(a1.host);
@@ -541,6 +552,116 @@ test("issue 686 WebSocket continuation guard: a fresh process without the record
 	expect(h.stops).toBe(1);
 	expect(h.refusals[0]).toContain(
 		"no completed managed response is recorded for this continuation",
+	);
+});
+
+const retryText =
+	"Magic Context could not safely prepare this turn; send your message again.";
+const missingResponse =
+	"no completed managed response is recorded for this continuation";
+
+async function continuationRefusalMessage(
+	version: unknown,
+	{
+		api = model.api,
+		previousResponseId = "resp_1",
+		packageName = "@oh-my-pi/pi-coding-agent",
+	} = {},
+) {
+	const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-version-"));
+	const hostEntry = join(root, "omp.js");
+	writeFileSync(hostEntry, "// Fixture for the running Oh My Pi entrypoint.");
+	writeFileSync(
+		join(root, "package.json"),
+		JSON.stringify({ name: packageName, version }),
+	);
+	const argv1 = process.argv[1];
+	process.argv[1] = hostEntry;
+	const h = (() => {
+		try {
+			return harness(api);
+		} finally {
+			process.argv[1] = argv1;
+		}
+	})();
+	const clock = spyOn(performance, "now").mockReturnValue(0);
+	const logs: unknown[] = [];
+	const log = spyOn(logger, "log").mockImplementation((label, detail) => {
+		const prefix = "[magic-context][pi] CONTEXT REFUSED";
+		if (label === prefix) logs.push(detail);
+		else if (label.startsWith(`${prefix} `))
+			logs.push(`${label.slice(prefix.length + 1)} ${detail}`);
+	});
+	try {
+		if (previousResponseId === "resp_1") await h.pass(m2);
+		else await toolTurn(h);
+		h.send(
+			chained(previousResponseId, [outputItem("call_1", "§3§ file body")]),
+		);
+		expect(h.stops).toBe(1);
+		expect(h.notices).toEqual(h.refusals);
+		expect(logs).toEqual(h.refusals);
+		return h.refusals[0];
+	} finally {
+		log.mockRestore();
+		clock.mockRestore();
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+function expectedContinuationRefusal(
+	prefix: string,
+	reason: string,
+	api = model.api,
+) {
+	return `${prefix} stage=provider dispatch elapsed=0ms recovery=no managed result; refused (provider request does not match this pass's managed dispatch (chained continuation: ${reason}); provider API=${api} shape=input,instructions,model,previous_response_id,stream,type)`;
+}
+
+test("an old Oh My Pi Codex WebSocket refusal gives the version, both remedies, and resend advice", async () => {
+	expect(await continuationRefusalMessage("18.2.6")).toBe(
+		expectedContinuationRefusal(
+			"Magic Context could not safely prepare this turn because Oh My Pi 18.2.6 does not support checking ChatGPT (Codex) WebSocket follow-ups. Run `omp update` or turn off WebSockets with `omp config set providers.openaiWebsockets off`. Sending your message again works for this turn.",
+			missingResponse,
+		),
+	);
+});
+
+test("Oh My Pi 18.4.4 and newer keep the original Codex continuation refusal", async () => {
+	for (const version of ["18.4.4", "19.4.3"])
+		expect(await continuationRefusalMessage(version)).toBe(
+			expectedContinuationRefusal(retryText, missingResponse),
+		);
+});
+
+test("an unreadable Oh My Pi version keeps the original Codex continuation refusal", async () => {
+	for (const version of [undefined, "17.1.7 private version text"])
+		expect(await continuationRefusalMessage(version)).toBe(
+			expectedContinuationRefusal(retryText, missingResponse),
+		);
+	expect(
+		await continuationRefusalMessage("18.2.6", {
+			packageName: "another-package",
+		}),
+	).toBe(expectedContinuationRefusal(retryText, missingResponse));
+});
+
+test("an old Oh My Pi with a different Codex continuation refusal keeps the original message", async () => {
+	expect(
+		await continuationRefusalMessage("18.2.6", {
+			previousResponseId: "resp_forged",
+		}),
+	).toBe(
+		expectedContinuationRefusal(
+			retryText,
+			"continuation does not follow the last managed request's response",
+		),
+	);
+});
+
+test("an old Oh My Pi with a non-Codex continuation refusal keeps the original message", async () => {
+	const api = "openai-responses";
+	expect(await continuationRefusalMessage("18.2.6", { api })).toBe(
+		expectedContinuationRefusal(retryText, missingResponse, api),
 	);
 });
 

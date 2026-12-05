@@ -27,7 +27,23 @@ const FACT_HARNESS: &str = "SELECT CASE WHEN count(DISTINCT s.harness) = 1 THEN 
       AND s.session_id = p.source_session_id AND s.stage = 'turn_one' AND s.state = 'published'";
 
 pub(super) fn facts_sql(filtered: bool) -> String {
+    facts_sql_for(filtered, false)
+}
+
+/// The page query. With `without_retired`, the project-wide page takes a
+/// fourth bind, a JSON array of the chat ids a retire holds, and leaves
+/// their facts out. The page of one chat has no such form: a held chat's
+/// page is answered empty before any query. The exclusion is a form of its
+/// own so that the common query, with nobody retired, keeps its plan.
+fn facts_sql_for(filtered: bool, without_retired: bool) -> String {
     let waiting = "f.state IN ('retryable', 'in_flight', 'decided_pending')";
+    let kept = if without_retired {
+        " AND f.publication_id NOT IN (
+                             SELECT publication_id FROM memory_publications
+                              WHERE source_session_id IN (SELECT value FROM json_each(?4)))"
+    } else {
+        ""
+    };
     if filtered {
         // Find the chat's publications first, then seek their waiting facts
         // using all four columns of the backlog index. Letting SQLite drive
@@ -51,7 +67,7 @@ pub(super) fn facts_sql(filtered: bool) -> String {
             "SELECT f.id, f.content, f.category, f.state, f.fact_attempts, f.reason,
                     p.source_session_id, ({FACT_HARNESS})
                FROM (SELECT * FROM memory_pending_facts f
-                      WHERE f.project_path = ?1 AND {waiting} AND f.id > ?2
+                      WHERE f.project_path = ?1 AND {waiting} AND f.id > ?2{kept}
                       ORDER BY f.id LIMIT ?3) f
                LEFT JOIN memory_publications p ON p.publication_id = f.publication_id
                                                AND p.project_path = f.project_path
@@ -470,6 +486,13 @@ impl Replica {
                FROM memory_observations WHERE consumed_at IS NULL",
         );
         let mut binds: Vec<Sql> = Vec::new();
+        // A chat a retire holds is left out from the moment its delete is
+        // decided: its rows are still there until the delete reaches them.
+        let retired = self.retired_sessions();
+        if !retired.is_empty() {
+            sql.push_str(" AND session_id NOT IN (SELECT value FROM json_each(?))");
+            binds.push(Sql::Text(json!(retired).to_string()));
+        }
         if let Some(after) = after {
             sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
             binds.extend([after[0].clone(), after[0].clone(), after[1].clone()]);
@@ -558,7 +581,10 @@ impl Replica {
                 .flatten()
                 .filter(|key| self.apps.served(key))
         };
-        if let Some(session) = &session {
+        // A one-chat page needs no SQL exclusion: `origin` goes through
+        // `Apps::served`, whose gate refuses held chats. The project-wide
+        // page reads the queue by project and must exclude held chats in SQL.
+        let query = if let Some(session) = &session {
             if origin(&session.harness, &session.session) != Some(session) {
                 return Ok(page.finish(&keyset, "facts"));
             }
@@ -566,11 +592,18 @@ impl Replica {
                 Sql::Text(session.session.clone()),
                 Sql::Text(session.harness.clone()),
             ]);
-        }
+            facts_sql(true)
+        } else {
+            let retired = self.retired_sessions();
+            if retired.is_empty() {
+                facts_sql(false)
+            } else {
+                binds.push(Sql::Text(json!(retired).to_string()));
+                facts_sql_for(false, true)
+            }
+        };
         let conn = self.context()?;
-        let mut statement = conn
-            .prepare(&facts_sql(session.is_some()))
-            .map_err(pages::store_error)?;
+        let mut statement = conn.prepare(&query).map_err(pages::store_error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(binds), |row| {
                 Ok((
@@ -602,6 +635,18 @@ impl Replica {
             }
         }
         Ok(page.finish(&keyset, "facts"))
+    }
+}
+
+impl Replica {
+    /// The chat ids a retire holds, as the move Gate knows them; none
+    /// without the Gate.
+    fn retired_sessions(&self) -> Vec<String> {
+        self.apps
+            .attached
+            .as_ref()
+            .map(|attached| attached.gate.retired_sessions())
+            .unwrap_or_default()
     }
 }
 

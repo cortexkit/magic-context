@@ -63,12 +63,30 @@ it(
 
         // The client shape those builds hand to plugins: plain fetch, Bun's timer on.
         const sdk = await import("@opencode-ai/sdk");
+        const promptPath = `/session/${childId}/message`;
+        const abortPath = `/session/${childId}/abort`;
+        let promptPosts = 0;
+        let hostTimeout: unknown;
+        let abortAccepted: Promise<boolean> | undefined;
         const client = sdk.createOpencodeClient({
             baseUrl: h.serverUrl,
-            fetch: (request: Request) => globalThis.fetch(request),
+            async fetch(request: Request) {
+                const path = new URL(request.url).pathname;
+                const response = globalThis.fetch(request);
+                if (request.method === "POST" && path === abortPath) {
+                    abortAccepted = response.then((reply) => reply.ok, () => false);
+                }
+                if (request.method !== "POST" || path !== promptPath) return response;
+                promptPosts += 1;
+                try {
+                    return await response;
+                } catch (error) {
+                    hostTimeout = error;
+                    throw error;
+                }
+            },
         });
 
-        const startedAt = Date.now();
         let caught: unknown;
         try {
             await promptSyncWithValidatedOutputRetry(
@@ -92,35 +110,24 @@ it(
         } catch (error) {
             caught = error;
         }
-        const elapsedMs = Date.now() - startedAt;
-
-        // Give a wrongly retried fallback time to reach the mock before counting.
-        await Bun.sleep(5_000);
-        const busy = await busySessions(h);
         const detail = getPromptFailureDetail(caught);
-        console.log(
-            JSON.stringify({
-                elapsedMs,
-                name: (caught as Error | undefined)?.name,
-                message: (caught as Error | undefined)?.message,
-                detail,
-                probePrompts,
-                busy,
-            }),
-        );
 
-        // The real Bun timer fired, well before our own slice.
+        // The chain propagated the exact transport failure, not its own slice error.
         expect((caught as Error | undefined)?.name).toBe("TimeoutError");
-        expect(elapsedMs).toBeLessThan(OWN_SLICE_MS);
+        expect(caught).toBe(hostTimeout);
         expect(detail?.failureClass).toBe("provider_timeout");
         expect(detail?.modelsTried).toHaveLength(1);
-        // No fallback was sent into the child that was still running. The host may
-        // re-send the same step when its own provider-request timer fires, so the
-        // mock can see more than one request, but each carries the one prompt.
+        // The settled chain sent only one prompt. Any repeats at the mock are
+        // host retries of that same prompt, not fallback calls from the chain.
+        expect(promptPosts).toBe(1);
         expect(probePrompts.length).toBeGreaterThanOrEqual(1);
         expect(Math.max(...probePrompts)).toBe(1);
-        // The child's loop was aborted rather than left calling the model.
-        expect(busy).not.toContain(childId);
+        expect(await abortAccepted).toBe(true);
+        const idleWatchdog = AbortSignal.timeout(60_000);
+        while ((await busySessions(h)).includes(childId)) {
+            if (idleWatchdog.aborted) throw new Error("Watchdog waiting for the aborted child to become idle");
+            await Bun.sleep(100);
+        }
     },
     RUN_WAIT_MS + 60_000,
 );

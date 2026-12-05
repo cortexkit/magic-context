@@ -3,7 +3,10 @@ import {
     __resetNotificationStateForTests,
     drainNotifications,
 } from "../../shared/rpc-notifications";
+import type { V2Context } from "./types";
 import { startUpdateChecks } from "./update-check";
+
+const succeeded = { type: "session.execution.succeeded" };
 
 // The notification queue is process-wide; other test files in the same run leave toasts in it.
 beforeEach(() => __resetNotificationStateForTests());
@@ -13,14 +16,67 @@ function oneEventContext() {
     return {
         event: {
             subscribe: async function* ({ signal }: { signal: AbortSignal }) {
-                if (!signal.aborted) yield {};
+                if (!signal.aborted) yield succeeded;
             },
         },
         storage: { get: async () => undefined, set: async () => {} },
     };
 }
 
+async function runUpdateBatch(
+    context: Pick<V2Context, "event" | "storage">,
+    check: Parameters<typeof startUpdateChecks>[1],
+) {
+    const drained = Promise.withResolvers<void>();
+    const worker = startUpdateChecks(
+        {
+            ...context,
+            event: {
+                async *subscribe(options) {
+                    try {
+                        yield* context.event.subscribe(options);
+                    } finally {
+                        drained.resolve();
+                    }
+                },
+            },
+        },
+        check,
+    );
+    await drained.promise;
+    await worker.dispose();
+}
+
 describe("OpenCode 2 update notice", () => {
+    it("waits for turn success even when the host ignores the filter", async () => {
+        let delivery = 0;
+        let requested: readonly string[] | undefined;
+        const checks: number[] = [];
+        const context: Pick<V2Context, "event" | "storage"> = {
+            event: {
+                async *subscribe({ types }) {
+                    requested = types;
+                    for (const event of [
+                        { type: "session.text.delta" },
+                        { type: "session.execution.failed" },
+                        succeeded,
+                        succeeded,
+                    ]) {
+                        delivery++;
+                        yield event;
+                    }
+                },
+            },
+            storage: { get: async () => undefined, set: async () => {} },
+        };
+        await runUpdateBatch(context, async () => {
+            checks.push(delivery);
+            return null;
+        });
+        expect(requested).toEqual(["session.execution.succeeded"]);
+        expect(checks).toEqual([3]);
+    });
+
     it("rechecks storage at expiry before starting another host's duplicate check", async () => {
         const originalNow = Date.now;
         let now = 1_800_000_000_000;
@@ -33,11 +89,11 @@ describe("OpenCode 2 update notice", () => {
             const context = {
                 event: {
                     subscribe: async function* () {
-                        yield {};
+                        yield succeeded;
                         now += 60 * 60 * 1000;
                         stored = now; // A different host has just checked the registry.
-                        yield {};
-                        yield {};
+                        yield succeeded;
+                        yield succeeded;
                     },
                 },
                 storage: {
@@ -51,10 +107,10 @@ describe("OpenCode 2 update notice", () => {
                     },
                 },
             };
-            await startUpdateChecks(context, async () => {
+            await runUpdateBatch(context, async () => {
                 checks++;
                 return null;
-            }).done;
+            });
             expect(gets).toBe(2);
             expect(sets).toBe(1);
             expect(checks).toBe(1);
@@ -70,7 +126,7 @@ describe("OpenCode 2 update notice", () => {
         const context = {
             event: {
                 subscribe: async function* () {
-                    for (let i = 0; i < 1000; i++) yield {};
+                    for (let i = 0; i < 1000; i++) yield succeeded;
                 },
             },
             storage: {
@@ -83,21 +139,17 @@ describe("OpenCode 2 update notice", () => {
                 },
             },
         };
-        await startUpdateChecks(context, async () => {
+        await runUpdateBatch(context, async () => {
             checks++;
             return null;
-        }).done;
+        });
         expect(gets).toBe(1);
         expect(sets).toBe(1);
         expect(checks).toBe(1);
     });
 
     it("points the user at OpenCode's own plugin update instead of an automatic update", async () => {
-        const checks = startUpdateChecks(
-            oneEventContext() as unknown as Parameters<typeof startUpdateChecks>[0],
-            async () => "999.0.0",
-        );
-        await checks.done;
+        await runUpdateBatch(oneEventContext(), async () => "999.0.0");
         const toasts = drainNotifications().filter((notification) => notification.type === "toast");
         expect(toasts).toHaveLength(1);
         const message = String(toasts[0]?.payload.message);
@@ -112,11 +164,7 @@ describe("OpenCode 2 update notice", () => {
     });
 
     it("stays quiet when the registry has nothing newer", async () => {
-        const checks = startUpdateChecks(
-            oneEventContext() as unknown as Parameters<typeof startUpdateChecks>[0],
-            async () => "0.0.1",
-        );
-        await checks.done;
+        await runUpdateBatch(oneEventContext(), async () => "0.0.1");
         expect(drainNotifications().filter((n) => n.type === "toast")).toHaveLength(0);
     });
 });

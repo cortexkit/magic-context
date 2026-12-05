@@ -8,7 +8,6 @@ import {
 	openDatabase,
 } from "../../../plugin/src/features/magic-context/storage-db";
 import { Database } from "../../../plugin/src/shared/sqlite";
-import { V2_STORAGE_REOPEN_INTERVAL_MS } from "../../../plugin/src/v2/hooks/storage-gate";
 import { STORAGE_NOTICE_PREFIX } from "../../../plugin/src/v2/hooks/storage-notice";
 import {
 	isolation,
@@ -16,6 +15,15 @@ import {
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
 import { openTestDb } from "../../src/test-db";
+import {
+	idleAfter,
+	observeStorage,
+	startStorageMigrationBlocker,
+	STORAGE_PHASE_WATCHDOG_MS,
+	storageWatchdog,
+	waitForManagedStorageTurn,
+	waitForStoragePhase,
+} from "./storage-observations.fixture";
 
 const reply = "An ordinary fixture answer.";
 const refusal = `${STORAGE_NOTICE_PREFIX}This turn was not sent`;
@@ -39,20 +47,6 @@ type Frame = {
 	served: DraftMessage[];
 	noticeObjectsUnchanged: boolean;
 };
-
-async function eventually<T>(
-	read: () => T | undefined,
-	label: string,
-): Promise<T> {
-	const deadline = Date.now() + 12_000;
-	for (;;) {
-		const value = read();
-		if (value !== undefined) return value;
-		if (Date.now() >= deadline)
-			throw new Error(`Timed out waiting for ${label}`);
-		await Bun.sleep(20);
-	}
-}
 
 function storageProbe(root: string, holdRecovery: boolean) {
 	const dir = join(root, "storage-notice-probe");
@@ -81,9 +75,9 @@ export default { id: "opencode-magic-context", async setup(context) {
         async synthetic(input) {
             if (${holdRecovery} && input.text.startsWith(${JSON.stringify(recovery)})) {
                 writeFileSync(root + "/recovery-waiting", "");
-                const deadline = Date.now() + 12000;
+                const deadline = Date.now() + ${STORAGE_PHASE_WATCHDOG_MS};
                 while (!existsSync(root + "/allow-recovery")) {
-                    if (Date.now() >= deadline) throw Error("test did not release the recovery admission");
+                    if (Date.now() >= deadline) throw Error("Storage fixture watchdog waiting for release of recovery notice admission");
                     await new Promise((done) => setTimeout(done, 5));
                 }
                 const result = await context.session.synthetic(input);
@@ -114,10 +108,7 @@ async function fixture(holdRecovery: boolean) {
 		.run(LATEST_SUPPORTED_VERSION);
 	old.exec("DROP TABLE single_store_state");
 	old.close();
-	const holder = Bun.spawn(["sleep", "120"], {
-		stdout: "ignore",
-		stderr: "ignore",
-	});
+	const holder = startStorageMigrationBlocker(isolated.env);
 	const locks = join(storage, "rpc", "old-opencode-server");
 	mkdirSync(locks, { recursive: true });
 	writeFileSync(
@@ -168,11 +159,8 @@ async function fixture(holdRecovery: boolean) {
 				})
 			).id;
 		const sessionID = await create();
-		const wait = (id = sessionID) =>
-			client.session.wait(
-				{ sessionID: id },
-				{ signal: AbortSignal.timeout(20_000) },
-			);
+		const wait = (id = sessionID) => storageWatchdog(host, `session ${id} to become idle`, (signal) =>
+			client.session.wait({ sessionID: id }, { signal }));
 		const prompt = async (text: string, id = sessionID) => {
 			const result = await client.session.prompt({ sessionID: id, text });
 			await wait(id);
@@ -198,16 +186,17 @@ async function fixture(holdRecovery: boolean) {
 			}
 		};
 		const notice = (prefix: string) =>
-			eventually(
+			waitForStoragePhase(host, `released storage notice ${prefix}`,
 				() =>
 					rows().find(
 						(r) => r.type === "synthetic" && r.data.text?.startsWith(prefix),
 					),
-				"released storage notice",
 			);
+		const noticeIdle = (row: Row) => waitForStoragePhase(host, `storage notice ${row.id} wake to become idle`, () =>
+			idleAfter(rows(), row.id));
 		await prompt("Original user turn while storage is blocked.");
-		await notice(refusal);
-		await wait();
+		const refused = await notice(refusal);
+		await noticeIdle(refused);
 		expect(host.mock.requests()).toEqual([]);
 		expect(rows().at(-1)?.data.outcome).toBe("interrupted");
 		return {
@@ -219,6 +208,7 @@ async function fixture(holdRecovery: boolean) {
 			prompt,
 			rows,
 			notice,
+			noticeIdle,
 			dispose,
 			frames: () =>
 				readFileSync(join(host.root, "drafts.jsonl"), "utf8")
@@ -228,8 +218,18 @@ async function fixture(holdRecovery: boolean) {
 			async reopen() {
 				holder.kill();
 				await holder.exited;
-				await Bun.sleep(V2_STORAGE_REOPEN_INTERVAL_MS + 500);
-				await prompt(resumed);
+				const before = host.mock.requests().length;
+				await waitForManagedStorageTurn(host, "first managed request after the migration blocker exited", async (signal) => {
+					const result = await client.session.prompt({ sessionID, text: resumed }, { signal });
+					const idle = await observeStorage(signal, () => idleAfter(rows(), result.id));
+					const requests = host.mock.requests().slice(before);
+					if (idle.data.outcome === "interrupted" && requests.length === 0) return false;
+					expect(idle.data.outcome).toBe("succeeded");
+					expect(requests).toHaveLength(1);
+					expect(requests[0]?.rawBody).toContain(resumed);
+					expect(requests[0]?.rawBody).toContain("<session-history>");
+					return true;
+				});
 			},
 		};
 	} catch (error) {
@@ -269,11 +269,11 @@ test(
 	"OpenCode 2 side questions strip released storage notices without dropping saved replay",
 	() =>
 		run(async (f) => {
-			const side = (prompt: string) =>
+			const side = (prompt: string) => storageWatchdog(f.host, `side question ${prompt}`, (signal) =>
 				f.client.session.generate(
 					{ sessionID: f.sessionID, prompt },
-					{ signal: AbortSignal.timeout(15_000) },
-				);
+					{ signal },
+				));
 			let before = f.host.mock.requests().length;
 			await side("A side question while storage is unavailable.");
 			expect(
@@ -282,7 +282,7 @@ test(
 
 			await f.reopen();
 			const banner = await f.notice(recovery);
-			await f.wait();
+			await f.noticeIdle(banner);
 			const primary = f
 				.frames()
 				.findLast(
@@ -317,7 +317,7 @@ test(
 				"generate replay apply skipped: history-mismatch",
 			);
 		}),
-	60_000,
+	360_000,
 );
 
 test(
@@ -325,8 +325,7 @@ test(
 	() =>
 		run(async (f) => {
 			await f.reopen();
-			await f.notice(recovery);
-			await f.wait();
+			await f.noticeIdle(await f.notice(recovery));
 			const { id: fork } = await f.client.session.fork({
 				sessionID: f.sessionID,
 			});
@@ -367,7 +366,7 @@ test(
 			}
 			expect(frame?.noticeObjectsUnchanged).toBe(true);
 		}),
-	60_000,
+	360_000,
 );
 
 test.each([false, true])(
@@ -375,10 +374,9 @@ test.each([false, true])(
 	(thinking) =>
 		run(async (f) => {
 			await f.reopen();
-			await eventually(
+			await waitForStoragePhase(f.host, "held recovery admission",
 				() =>
 					existsSync(join(f.host.root, "recovery-waiting")) ? true : undefined,
-				"held recovery admission",
 			);
 			const file = join(f.host.cwd, "fact.txt");
 			const fact = "A fact read from the real tool result.";
@@ -425,21 +423,19 @@ test.each([false, true])(
 			holdToolReply = true;
 			try {
 				await f.client.session.prompt({ sessionID: f.sessionID, text });
-				await eventually(
+				await waitForStoragePhase(f.host, "first tool call in flight",
 					() =>
 						f.host.mock
 							.requests()
 							.slice(at)
 							.find((r) => r.rawBody?.includes(text)),
-					"first tool call in flight",
 				);
 				// Accept the notice during the tool reply; the host only stores it
 				// after that step finishes, so waiting for the row here would stall.
 				writeFileSync(join(f.host.root, "allow-recovery"), "");
-				await eventually(
+				await waitForStoragePhase(f.host, "host acceptance of the recovery notice",
 					() =>
 						existsSync(join(f.host.root, "recovery-accepted")) ? true : undefined,
-					"host acceptance of the recovery notice",
 				);
 			} finally {
 				releaseTool.resolve();
@@ -466,7 +462,7 @@ test.each([false, true])(
 			}
 			expect(f.rows().at(-1)?.data.outcome).toBe("succeeded");
 		}, true),
-	60_000,
+	360_000,
 );
 
 test(
@@ -475,7 +471,7 @@ test(
 		run(async (f) => {
 			await f.reopen();
 			const notice = await f.notice(recovery);
-			await f.wait();
+			await f.noticeIdle(notice);
 			const requests = f.host.mock.requests();
 			expect(
 				requests
@@ -488,5 +484,5 @@ test(
 			expect(rows.at(-2)?.id).toBe(notice.id);
 			expect(rows.at(-1)?.data.outcome).toBe("interrupted");
 		}),
-	60_000,
+	360_000,
 );

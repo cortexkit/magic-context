@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
@@ -84,8 +84,8 @@ afterEach(async () => {
 
 type FakeOptions = {
     stall?: "connect" | "route" | "reply";
-    authDelay?: number;
-    replyDelay?: number;
+    beforeAuth?: Promise<void>;
+    beforeReply?: Promise<void>;
     error?: boolean;
     routeError?: boolean;
     raw?: boolean;
@@ -101,19 +101,16 @@ async function fakeEndpoint(reply: unknown = vectors[0].reply, options: FakeOpti
     const daemonId = Uint8Array.from({ length: 16 }, (_, index) => index + 100);
     const serverNonce = Uint8Array.from({ length: 32 }, (_, index) => 200 - index);
     const sockets = new Set<Socket>();
-    const timers = new Set<ReturnType<typeof setTimeout>>();
     const routes: unknown[] = [];
     const calls: unknown[] = [];
     const hellos: unknown[] = [];
     const failures: unknown[] = [];
-    const delay = (ms: number) =>
-        new Promise<void>((resolve) => {
-            const timer = setTimeout(() => {
-                timers.delete(timer);
-                resolve();
-            }, ms);
-            timers.add(timer);
-        });
+    const reached = {
+        connect: Promise.withResolvers<void>(),
+        route: Promise.withResolvers<void>(),
+        reply: Promise.withResolvers<void>(),
+    };
+    const attemptedReply = Promise.withResolvers<void>();
     const server = createServer((socket) => {
         sockets.add(socket);
         socket.on("error", () => {});
@@ -121,8 +118,9 @@ async function fakeEndpoint(reply: unknown = vectors[0].reply, options: FakeOpti
             const reader = new PeerReader(socket);
             const hello = await reader.auth();
             hellos.push(hello);
+            reached.connect.resolve();
             if (options.stall === "connect") return;
-            if (options.authDelay) await delay(options.authDelay);
+            if (options.beforeAuth) await options.beforeAuth;
             const clientNonce = Uint8Array.from(hello.client_nonce as number[]);
             authReply(socket, {
                 server_nonce: [...serverNonce],
@@ -134,6 +132,7 @@ async function fakeEndpoint(reply: unknown = vectors[0].reply, options: FakeOpti
             await reader.auth();
             const route = await reader.frame();
             routes.push(route.body);
+            reached.route.resolve();
             if (options.stall === "route") return;
             if (options.routeError) {
                 frameReply(socket, route.header, reply, FrameType.Error);
@@ -142,19 +141,22 @@ async function fakeEndpoint(reply: unknown = vectors[0].reply, options: FakeOpti
             frameReply(socket, route.header, { route_channel: 7, route_epoch: 77 });
             const call = await reader.frame();
             calls.push(call.body);
+            reached.reply.resolve();
             if (options.disconnect) {
                 socket.destroy();
                 return;
             }
             if (options.stall === "reply") return;
-            if (options.replyDelay) await delay(options.replyDelay);
-            frameReply(
-                socket,
-                call.header,
-                reply,
-                options.error ? FrameType.Error : FrameType.Response,
-                options.raw,
-            );
+            if (options.beforeReply) await options.beforeReply;
+            if (!socket.destroyed)
+                frameReply(
+                    socket,
+                    call.header,
+                    reply,
+                    options.error ? FrameType.Error : FrameType.Response,
+                    options.raw,
+                );
+            attemptedReply.resolve();
         })().catch((error) => {
             if (!socket.destroyed) failures.push(error);
         });
@@ -178,13 +180,12 @@ async function fakeEndpoint(reply: unknown = vectors[0].reply, options: FakeOpti
     );
     chmodSync(connectionFile, 0o600);
     cleanups.push(async () => {
-        for (const timer of timers) clearTimeout(timer);
         for (const socket of sockets) socket.destroy();
         await new Promise<void>((resolve) => server.close(() => resolve()));
         temp.cleanup();
         expect(failures).toEqual([]);
     });
-    return { connectionFile, folder, server, routes, calls, hellos, delay };
+    return { connectionFile, folder, server, routes, calls, hellos, reached, attemptedReply };
 }
 
 function mutatedRoot(fields: Record<string, unknown>): unknown {
@@ -355,36 +356,58 @@ describe("Entorhinal project resolution", () => {
         test(`the 500 ms whole-attempt deadline bounds a never-completing ${stall}`, async () => {
             const endpoint = await fakeEndpoint(vectors[0].reply, { stall });
             expect(ENTORHINAL_RESOLVE_DEADLINE_MS).toBe(500);
-            const start = performance.now();
-            expect(await resolveEntorhinalProject(endpoint.folder, endpoint)).toEqual({
-                status: "not_answering",
-                reason: "deadline",
-            });
-            expect(performance.now() - start).toBeGreaterThanOrEqual(450);
-            expect(performance.now() - start).toBeLessThan(900);
-            expect(endpoint.calls.length).toBeLessThanOrEqual(1);
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            try {
+                let finished = false;
+                const attempt = resolveEntorhinalProject(endpoint.folder, endpoint).finally(() => {
+                    finished = true;
+                });
+                await Promise.race([endpoint.reached[stall].promise, attempt]);
+                jest.advanceTimersByTime(499);
+                await Promise.resolve();
+                expect(finished).toBe(false);
+                jest.advanceTimersByTime(1);
+                expect(await attempt).toEqual({ status: "not_answering", reason: "deadline" });
+                expect(endpoint.calls.length).toBeLessThanOrEqual(1);
+            } finally {
+                jest.useRealTimers();
+            }
         });
     }
 
     test("connect and reply share a single deadline; late replies publish and write nothing", async () => {
-        const endpoint = await fakeEndpoint(vectors[0].reply, { authDelay: 300, replyDelay: 300 });
+        const auth = Promise.withResolvers<void>();
+        const reply = Promise.withResolvers<void>();
+        const endpoint = await fakeEndpoint(vectors[0].reply, {
+            beforeAuth: auth.promise,
+            beforeReply: reply.promise,
+        });
         const before = readdirSync(endpoint.folder);
         const published: string[] = [];
-        const start = performance.now();
-        const result = await resolveEntorhinalProject(endpoint.folder, endpoint).then(
-            (decision) => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            const attempt = resolveEntorhinalProject(endpoint.folder, endpoint).then((decision) => {
                 if (decision.status === "resolved") {
                     published.push(decision.projectId);
                     writeFileSync(join(endpoint.folder, "pin.json"), JSON.stringify(decision));
                 }
                 return decision;
-            },
-        );
-        expect(result).toEqual({ status: "not_answering", reason: "deadline" });
-        expect(performance.now() - start).toBeLessThan(900);
-        await endpoint.delay(250);
-        expect(published).toEqual([]);
-        expect(readdirSync(endpoint.folder)).toEqual(before);
-        expect(endpoint.calls).toHaveLength(1);
+            });
+            await Promise.race([endpoint.reached.connect.promise, attempt]);
+            jest.advanceTimersByTime(300);
+            auth.resolve();
+            await Promise.race([endpoint.reached.reply.promise, attempt]);
+            jest.advanceTimersByTime(200);
+            expect(await attempt).toEqual({ status: "not_answering", reason: "deadline" });
+            reply.resolve();
+            await endpoint.attemptedReply.promise;
+            expect(published).toEqual([]);
+            expect(readdirSync(endpoint.folder)).toEqual(before);
+            expect(endpoint.calls).toHaveLength(1);
+        } finally {
+            auth.resolve();
+            reply.resolve();
+            jest.useRealTimers();
+        }
     });
 });

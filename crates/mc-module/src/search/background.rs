@@ -18,7 +18,7 @@ const PAGE_BYTES: u64 = 64 * 1024;
 const PAGES_PER_BATCH: usize = 4;
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(60);
 
-use super::messages::{write_hold, WriteOutcome};
+use super::messages::{end_stopped, read_hold, write_hold, WriteOutcome};
 use crate::agent_data::gate::LocalMoveHold;
 
 #[derive(Debug)]
@@ -94,6 +94,7 @@ impl Activity {
         // classification and plugin cache/scheduler state remain untouched.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(hold) = write_hold(&tx, &key.harness, &key.session)? {
+            end_stopped(tx, hold)?;
             return Ok(Progress::Stopped(hold));
         }
         let inserted = tx.execute(
@@ -136,9 +137,28 @@ pub(crate) struct Background {
 enum Command {
     Work(SessionRef, u64),
     Historian(Box<crate::summary::telemetry::Finished>),
+    /// A write another part of the module hands to this thread so that
+    /// neither a session's worker nor an executor thread waits for it.
+    Run(ContextJob),
     #[cfg(test)]
     HistorianFence(tokio::sync::oneshot::Sender<Option<Result<(), String>>>),
     Stop,
+}
+
+/// A job [`ContextWriter`] runs on the background thread's own connection
+/// to `context.db`; `None` when the store can't be opened there.
+pub(crate) type ContextJob = Box<dyn FnOnce(Option<&mut rusqlite::Connection>) + Send>;
+
+/// Hands writes to the background thread's connection to `context.db`.
+#[derive(Clone, Debug)]
+pub(crate) struct ContextWriter(mpsc::Sender<Command>);
+
+impl ContextWriter {
+    /// Queue `job`; `false` when the thread has stopped and the job was
+    /// dropped without running.
+    pub(crate) fn run(&self, job: ContextJob) -> bool {
+        self.0.send(Command::Run(job)).is_ok()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +217,34 @@ impl Background {
                         #[cfg(test)]
                         Command::HistorianFence(done) => {
                             let _ = done.send(last_historian_write.take());
+                            continue;
+                        }
+                        Command::Run(job) => {
+                            let opened = db.is_some() || {
+                                match ContextDb::open_background(&path) {
+                                    Ok(opened) => {
+                                        db = Some(opened);
+                                        true
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "ck-mc: a background write could not open context.db");
+                                        false
+                                    }
+                                }
+                            };
+                            if !opened {
+                                job(None);
+                                continue;
+                            }
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                db.as_ref().unwrap().with_connection(|conn| job(Some(conn)))
+                            }));
+                            if result.is_err() {
+                                // A panic poisons the private connection lock;
+                                // the next job opens a fresh connection.
+                                db = None;
+                                tracing::warn!("ck-mc: a background write panicked");
+                            }
                             continue;
                         }
                         Command::Historian(run) => {
@@ -299,7 +347,11 @@ impl Background {
                         }
                         Ok(Progress::Stopped(hold)) => {
                             if !pending.logged_move_hold {
-                                tracing::info!(runner=%key.runner, harness=%key.harness, session=%key.session, reason=hold.code(), "ck-mc: session: background search indexing stopped for a local move");
+                                if hold == LocalMoveHold::Retired {
+                                    tracing::info!(runner=%key.runner, harness=%key.harness, session=%key.session, "ck-mc: session: background search indexing stopped for a chat a retire is deleting");
+                                } else {
+                                    tracing::info!(runner=%key.runner, harness=%key.harness, session=%key.session, reason=hold.code(), "ck-mc: session: background search indexing stopped for a local move");
+                                }
                                 pending.logged_move_hold = true;
                             }
                             // A notice can arrive while a batch owns the
@@ -380,6 +432,11 @@ impl Background {
 
     pub(crate) fn historian_writer(&self) -> HistorianWriter {
         HistorianWriter(self.tx.clone())
+    }
+
+    /// A handle that queues writes on this thread's connection.
+    pub(crate) fn context_writer(&self) -> ContextWriter {
+        ContextWriter(self.tx.clone())
     }
 
     #[cfg(test)]
@@ -469,7 +526,7 @@ async fn batch<C: RunnerClient>(
     // that first, so such a chat costs no runner read and no write lock. If
     // the mover writes its record after this read, the check inside the
     // write transaction sees it.
-    if let Some(hold) = write_hold(conn, &key.harness, &key.session).map_err(|e| e.to_string())? {
+    if let Some(hold) = read_hold(conn, &key.harness, &key.session).map_err(|e| e.to_string())? {
         return Ok(Progress::Stopped(hold));
     }
     let progress = index_batch(client, conn, index, key, mark, activity).await?;
@@ -661,6 +718,7 @@ fn truncate_chunk(
     let from = from.max(1);
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(hold) = write_hold(&tx, &key.harness, &key.session)? {
+        end_stopped(tx, hold)?;
         return Ok(Progress::Stopped(hold));
     }
     tx.execute("INSERT INTO message_history_index (session_id,last_indexed_ordinal,dirty_floor_ordinal,updated_at,harness) VALUES (?1,0,?2,0,?3) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal=MIN(last_indexed_ordinal,excluded.dirty_floor_ordinal-1), dirty_floor_ordinal=excluded.dirty_floor_ordinal", params![key.session, from as i64, key.harness])?;

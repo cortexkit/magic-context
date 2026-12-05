@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "digest": "cb336e1b031a8042bb0265aca28feee6ce42edd6ce262e05ae0d9f6f153d2563",
+      "dropped": {
+        "dangling_reference": 1,
+        "uncommitted_publication": 1
+      },
+      "endOffset": 1206171,
+      "sessionRef": "7da671be6c82090ea8f585b2fe29086f"
+    },
+    {
+      "digest": "d669d6d083d33ba3cf84849964bfbb15c54f51e703a96a993886e8e0efa73cfe",
+      "endOffset": 514,
+      "sessionRef": "36705c404b4079e6c30365f40c92ab78"
+    }
+  ]
+}

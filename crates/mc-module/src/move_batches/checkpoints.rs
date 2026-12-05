@@ -63,7 +63,7 @@ fn move_in_adaptive_limit_cannot_grow_past_4096_units() {
     writer.finish().unwrap();
 }
 
-pub(super) struct Writer<'a> {
+pub(crate) struct Writer<'a> {
     conn: &'a mut Connection,
     previous: i64,
     target: i64,
@@ -74,10 +74,12 @@ pub(super) struct Writer<'a> {
     copied: i64,
     finished: bool,
     units: usize,
+    /// How long the newest transaction held the write lock.
+    last_held: std::time::Duration,
 }
 
 impl<'a> Writer<'a> {
-    pub(super) fn new(conn: &'a mut Connection) -> Result<Self, String> {
+    pub(crate) fn new(conn: &'a mut Connection) -> Result<Self, String> {
         let previous = conn
             .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
             .map_err(|e| e.to_string())?;
@@ -99,6 +101,7 @@ impl<'a> Writer<'a> {
             copied: 0,
             finished: false,
             units: initial_units(),
+            last_held: std::time::Duration::ZERO,
         })
     }
 
@@ -110,7 +113,7 @@ impl<'a> Writer<'a> {
         self.perform(phase, write).map(|(value, _)| value)
     }
 
-    pub(super) fn limit(&self, phase: &str) -> usize {
+    pub(crate) fn limit(&self, phase: &str) -> usize {
         if phase == self.phase {
             self.units
         } else {
@@ -118,7 +121,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub(super) fn grouped(
+    pub(crate) fn grouped(
         &mut self,
         phase: &str,
         write: impl FnOnce(&Connection) -> Result<usize, String>,
@@ -150,6 +153,7 @@ impl<'a> Writer<'a> {
             self.interval = 1;
         }
         let (result, held) = super::transaction_measured(self.conn, phase, write)?;
+        self.last_held = held;
         self.batches += 1;
         if self.batches >= self.interval {
             self.checkpoint()?;
@@ -202,10 +206,16 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(&mut self) -> Result<(), String> {
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
         self.checkpoint()?;
         self.finished = true;
         Ok(())
+    }
+
+    /// How long the newest transaction held the write lock, its commit
+    /// included.
+    pub(crate) fn last_held(&self) -> std::time::Duration {
+        self.last_held
     }
 }
 

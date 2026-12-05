@@ -37,6 +37,46 @@ fn numbering() -> Numbering {
     Numbering::opencode(&transcript(), &newest()).unwrap()
 }
 
+#[test]
+fn concurrent_renumbers_of_a_progress_key_cannot_overwrite_the_winning_destination() {
+    let store = Store::new("competing-destinations");
+    seed(&store);
+    let path = store.path.clone();
+    let winner = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let captured = winner.clone();
+    let key = record_key(HARNESS, SESSION);
+    let other_key = key.clone();
+    crate::move_in::tests::at_next_commit("stage/start", move || {
+        let mut other = crate::retire::metadata::test_guard::open(path).unwrap();
+        renumber_for_move(
+            &mut other,
+            HARNESS,
+            SESSION,
+            &numbering(),
+            Some(("pi", "second-destination")),
+        )
+        .unwrap();
+        *captured.borrow_mut() = crate::move_batches::record(&other, &other_key).unwrap();
+    });
+    let mut conn = store.conn();
+    let error = renumber_for_move(
+        &mut conn,
+        HARNESS,
+        SESSION,
+        &numbering(),
+        Some(("pi", "first-destination")),
+    )
+    .unwrap_err();
+    assert!(error.starts_with("move_plan_changed:"), "{error}");
+    let completed = crate::move_batches::record(&conn, &key).unwrap().unwrap();
+    assert_eq!(Some(&completed), winner.borrow().as_ref());
+    assert_eq!(completed["state"], "done");
+    assert_eq!(
+        completed[crate::move_batches::GUARD],
+        serde_json::json!([SESSION, "second-destination"])
+    );
+}
+
 struct Store {
     _dir: std::path::PathBuf,
     path: std::path::PathBuf,
@@ -59,7 +99,7 @@ impl Store {
     }
 
     fn conn(&self) -> Connection {
-        Connection::open(&self.path).unwrap()
+        crate::retire::metadata::test_guard::open(&self.path).unwrap()
     }
 
     fn summary(&self, sequence: i64, (start, start_id): (i64, &str), (end, end_id): (i64, &str)) {

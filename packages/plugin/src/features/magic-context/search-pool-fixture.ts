@@ -140,12 +140,21 @@ function cpuReader() {
 const searchCpu = cpuReader();
 
 /** Heartbeat includes first/last slices and samples CPU at the same gap boundaries. */
-export async function measureSearchBlock<T>(
+export function measureSearchBlock<T>(operation: () => Promise<T> | T, label = "pool loader") {
+    return measureSearchBlockWithClock(operation, label, {
+        now: () => performance.now(),
+        ...searchCpu,
+    });
+}
+
+/** Use the same sampling loop with counters supplied by the caller. */
+export async function measureSearchBlockWithClock<T>(
     operation: () => Promise<T> | T,
-    label = "pool loader",
+    label: string,
+    clock: { now: () => number; read: () => NodeJS.CpuUsage; source: string },
 ) {
-    let previousCpu = searchCpu.read();
-    let previous = performance.now();
+    let previousCpu = clock.read();
+    let previous = clock.now();
     let maximum = 0;
     let cpuMsAtMaximum = 0;
     let maximumCpuMs = 0;
@@ -153,8 +162,8 @@ export async function measureSearchBlock<T>(
     let running = true;
     const heartbeat = () => {
         if (!running) return;
-        const cpu = searchCpu.read();
-        const now = performance.now();
+        const cpu = clock.read();
+        const now = clock.now();
         const wallMs = now - previous;
         const cpuMs = (cpu.user - previousCpu.user + cpu.system - previousCpu.system) / 1000;
         if (wallMs > maximum) {
@@ -167,7 +176,7 @@ export async function measureSearchBlock<T>(
                 operation: label,
                 wallMs,
                 cpuMs,
-                cpuSource: searchCpu.source,
+                cpuSource: clock.source,
                 runnerLoadAverage: loadavg(),
                 allocatedCPUs: availableParallelism(),
             });
@@ -177,12 +186,12 @@ export async function measureSearchBlock<T>(
     };
     setImmediate(heartbeat);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    const startedCpu = searchCpu.read();
-    const started = performance.now();
+    const startedCpu = clock.read();
+    const started = clock.now();
     try {
         const value = await operation();
-        const elapsed = performance.now() - started;
-        const finishedCpu = searchCpu.read();
+        const elapsed = clock.now() - started;
+        const finishedCpu = clock.read();
         const totalCpuMs =
             (finishedCpu.user - startedCpu.user + finishedCpu.system - startedCpu.system) / 1000;
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -193,7 +202,7 @@ export async function measureSearchBlock<T>(
             totalCpuMs,
             cpuMsAtMaximum,
             maximumCpuMs,
-            cpuSource: searchCpu.source,
+            cpuSource: clock.source,
             outliers,
         };
     } finally {

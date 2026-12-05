@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "trim_cut_reserved",
+    "message": "trim_cut_reserved"
+  },
+  "method": "session.discard",
+  "params": {
+    "sessionRef": "02020202020202020202020202020202"
+  }
+}

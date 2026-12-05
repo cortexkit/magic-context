@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import * as messageTime from "./message-time-backfill";
 import {
     __getDatabaseStartupStateForTests,
     __setScheduleStartupMaintenanceOnOpenForTests,
+    __waitForDatabaseStartupForTests,
     closeDatabase,
     openDatabase,
     openDatabaseAsync,
@@ -48,12 +49,17 @@ test("closing before the startup turn cancels the queued FTS writer", async () =
         ftsRowidBackfill: true,
     });
     restoreWorker = () => worker.mockRestore();
-    const db = openDatabase();
-    expect(db).not.toBeNull();
-    expect(__getDatabaseStartupStateForTests(db!).timerScheduled).toBe(true);
-    await closeDatabase();
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    expect(worker).not.toHaveBeenCalled();
+    jest.useFakeTimers();
+    try {
+        const db = openDatabase();
+        expect(db).not.toBeNull();
+        expect(__getDatabaseStartupStateForTests(db!).timerScheduled).toBe(true);
+        await closeDatabase();
+        jest.runOnlyPendingTimers();
+        expect(worker).not.toHaveBeenCalled();
+    } finally {
+        jest.useRealTimers();
+    }
 });
 
 test.each([
@@ -83,11 +89,13 @@ test.each([
     restoreTime = () => time.mockRestore();
     const original = openDatabase();
     expect(original).not.toBeNull();
+    const startup = __waitForDatabaseStartupForTests(original!);
     await workerStarted;
     let closed = false;
     const closing = closeDatabase().then(() => {
         closed = true;
     });
+    let reopenWatchdog: ReturnType<typeof setTimeout> | undefined;
     try {
         expect(aborted).toBe(true);
         expect(closed).toBe(false);
@@ -96,16 +104,27 @@ test.each([
                 ? openDatabase()
                 : await Promise.race([
                       openDatabaseAsync(),
-                      new Promise<null>((resolve) => setTimeout(() => resolve(null), 0)),
+                      new Promise<never>((_, reject) => {
+                          reopenWatchdog = setTimeout(
+                              () =>
+                                  reject(
+                                      new Error(
+                                          "async reopen did not return while the old startup writer was held",
+                                      ),
+                                  ),
+                              15_000,
+                          );
+                      }),
                   ]);
         expect(reopened).not.toBeNull();
         expect(reopened).not.toBe(original);
         expect(reopened?.query("SELECT 1 AS ready").get()).toEqual({ ready: 1 });
         expect(closed).toBe(false);
     } finally {
+        clearTimeout(reopenWatchdog);
         release();
+        await Promise.all([closing, startup]);
     }
-    await closing;
     expect(closed).toBe(true);
     expect(time).not.toHaveBeenCalled();
-});
+}, 30_000);

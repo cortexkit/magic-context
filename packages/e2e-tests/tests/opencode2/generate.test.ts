@@ -16,11 +16,13 @@ import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { closeDatabase } from "../../../plugin/src/features/magic-context/storage-db";
 import { clearCachedM0M1 } from "../../../plugin/src/features/magic-context/storage-meta-shared";
+import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import {
     assertOpenPaths,
     CLI,
     ROOT_KEYS,
     spawnOpencode2,
+    waitForOpenCode2Observation,
     waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
 
@@ -45,7 +47,24 @@ function fixture() {
         "cortexkit",
         "magic-context",
     );
+    env.MAGIC_CONTEXT_LOG_PATH = join(root, "magic-context.log");
     return { root, env, cwd };
+}
+
+async function waitForMainReplyPersisted(host: Awaited<ReturnType<typeof spawnOpencode2>>, sessionID: string) {
+    const reader = new V2StoreReader(join(host.env.XDG_DATA_HOME!, "opencode", host.env.OPENCODE_DB!));
+    const context = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), { readonly: true });
+    try {
+        const usage = context.query("SELECT last_response_time FROM session_meta WHERE session_id = ? AND harness = 'opencode2'");
+        await waitForOpenCode2Observation(host, `persisted main reply for ${sessionID}`, () => {
+            const completed = reader.latestAssistant(sessionID)?.data.time?.completed;
+            const meta = usage.get(sessionID) as { last_response_time: number | null } | null;
+            return completed && completed === meta?.last_response_time ? completed : undefined;
+        });
+    } finally {
+        reader.close();
+        context.close(true);
+    }
 }
 
 function snapshot(path: string): string {
@@ -150,7 +169,6 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                 { sessionID: session.id },
                 { signal: AbortSignal.timeout(60000) },
             );
-            await Bun.sleep(500);
         };
         host.mock.enqueue({
             openaiOutput: [
@@ -193,6 +211,9 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         // which the descriptor check before the store restore relies on.
         db.close(true);
         await prompt("SECOND-QUESTION");
+        // The host can return from session.wait before the plugin's usage event
+        // has updated context.db. Finish the main write before testing side reads.
+        await waitForMainReplyPersisted(host, session.id);
         const served = frames()
             .filter((frame) => frame.name === "context")
             .at(-1).served;
@@ -404,7 +425,6 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                             { sessionID: session.id },
                             { signal: AbortSignal.timeout(60000) },
                         );
-                        await Bun.sleep(500);
                     };
                     arm.mock.setDefault({
                         openaiOutput: [
@@ -425,6 +445,7 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                         usage: { input_tokens: 100, output_tokens: 10 },
                     });
                     await turn("PRIME-CACHE");
+                    await waitForMainReplyPersisted(arm, session.id);
                     if (side) {
                         const previous = snapshot(dbPath);
                         const result = await fetch(

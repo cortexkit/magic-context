@@ -40,6 +40,8 @@ import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path"
 import { assertOpenCodeStoreGeneration } from "@magic-context/core/shared/opencode-db-path";
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 
+import { hasHelpFlag, renderHelp } from "../lib/cli-help";
+import { commandTokens, findOption } from "../lib/cli-options";
 import {
     backupDatabaseSnapshot,
     getPersistedSchemaVersion,
@@ -481,33 +483,8 @@ function realDeps(opencodeDb: DatabaseLike, contextDb: DatabaseLike): MigrateSes
     };
 }
 
-function valueAfter(args: string[], flag: string): string | null {
-    const index = args.indexOf(flag);
-    if (index === -1) return null;
-    const next = args[index + 1];
-    if (next === undefined || next.startsWith("--")) return null;
-    return next;
-}
-
 function printMigrateSessionHelp(): void {
-    console.log("");
-    console.log("  doctor migrate-session — re-home an OpenCode session to another directory");
-    console.log("");
-    console.log("  Required:");
-    console.log("    --session <id>     OpenCode session id (ses_...)");
-    console.log("    --to <dir>         Target working directory");
-    console.log("");
-    console.log("  Optional:");
-    console.log("    --memories <a>     Non-interactive memory action:");
-    console.log("                       move-all | move-originated | copy-all |");
-    console.log("                       copy-originated | leave");
-    console.log("    --dry-run          Show the plan; write nothing");
-    console.log("    --yes              Skip the 'OpenCode stopped?' confirmation");
-    console.log("");
-    console.log("  Example:");
-    console.log("    npx @cortexkit/magic-context@latest doctor migrate-session \\");
-    console.log("        --session ses_xxx --to ~/Work/Projects/CortexKit/benchmarks --dry-run");
-    console.log("");
+    console.log(renderHelp("doctor migrate-session"));
 }
 
 async function promptMemoryAction(plan: MigrateSessionPlan): Promise<MemoryAction> {
@@ -536,15 +513,23 @@ async function promptMemoryAction(plan: MigrateSessionPlan): Promise<MemoryActio
 }
 
 export async function runMigrateSessionCli(args: string[]): Promise<number> {
-    if (args.includes("--help") || args.includes("-h")) {
+    if (hasHelpFlag(args)) {
         printMigrateSessionHelp();
         return 0;
     }
-    const sessionId = valueAfter(args, "--session");
-    const toDir = valueAfter(args, "--to");
-    const dryRun = args.includes("--dry-run");
-    const skipConfirm = args.includes("--yes");
-    const memoriesFlag = valueAfter(args, "--memories");
+    const options = commandTokens("doctor migrate-session", args);
+    for (const token of options) {
+        if (token.kind === "option" && token.takesValue && !token.value) {
+            console.error(`Missing value for ${token.name}`);
+            printMigrateSessionHelp();
+            return 1;
+        }
+    }
+    const sessionId = findOption(options, "--session")?.value;
+    const toDir = findOption(options, "--to")?.value;
+    const dryRun = Boolean(findOption(options, "--dry-run"));
+    const skipConfirm = Boolean(findOption(options, "--yes"));
+    const memoriesFlag = findOption(options, "--memories")?.value;
 
     if (!sessionId) {
         console.error("Missing required flag: --session <id>");
@@ -556,7 +541,7 @@ export async function runMigrateSessionCli(args: string[]): Promise<number> {
         printMigrateSessionHelp();
         return 1;
     }
-    if (memoriesFlag !== null && !VALID_MEMORY_ACTIONS.has(memoriesFlag)) {
+    if (memoriesFlag !== undefined && !VALID_MEMORY_ACTIONS.has(memoriesFlag)) {
         console.error(`Invalid --memories value: ${memoriesFlag}`);
         printMigrateSessionHelp();
         return 1;

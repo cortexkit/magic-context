@@ -1,0 +1,13 @@
+{
+  "error": {
+    "code": "invalid_request",
+    "detail": {
+      "field": "sessionRef"
+    },
+    "message": "parameter sessionRef is missing or malformed"
+  },
+  "method": "session.discard",
+  "params": {
+    "sessionRef": "not-a-session-ref"
+  }
+}

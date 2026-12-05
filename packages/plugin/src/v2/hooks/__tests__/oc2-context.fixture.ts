@@ -8,7 +8,8 @@ import { appendCompartments } from "../../../features/magic-context/compartment-
 import { closeDatabase } from "../../../features/magic-context/storage";
 import { sessionRenderCacheSelect } from "../../../features/magic-context/storage-session-cache";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../../hooks/magic-context/ctx-reduce-availability";
-import { resetLkgSlotsForTest } from "../../../hooks/magic-context/lkg-slot";
+import { loadPersistedLkgSlot } from "../../../hooks/magic-context/lkg-persist";
+import { getInMemorySlot, resetLkgSlotsForTest } from "../../../hooks/magic-context/lkg-slot";
 import * as transformModule from "../../../hooks/magic-context/transform";
 import { _resetDreamTimerForTests } from "../../../plugin/dream-timer";
 import { setHarness } from "../../../shared/harness";
@@ -20,6 +21,7 @@ import { cleanupTestTempDir, createTestTempDirFromPath } from "../../../shared/t
 import { resetHostMediaForTests } from "../../fold/host-media";
 import { nativeFoldCache } from "../../fold/memory-cache";
 import { NativeFoldReplay } from "../../fold/native-replay";
+import { foldDigest } from "../../fold/owner";
 import { restoreRow } from "../../fold/restore";
 import { type StoreRow, V2StoreReader } from "../../store-reader";
 import { registerContext } from "../context";
@@ -59,6 +61,22 @@ type Row = {
 export type HostVersion = "2.0.22" | "2.1.0";
 
 export type Oc2ContextFixture = Awaited<ReturnType<typeof oc2ContextFixture>>;
+
+/** Let the context pass's queued last-good saves run. This does not guarantee a write succeeded. */
+export async function drainLastGoodSaves() {
+    for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+export function durableLastGoodDigest(f: Oc2ContextFixture) {
+    const slot = loadPersistedLkgSlot(f.db, f.session);
+    return slot && foldDigest(slot.jsonPrefix);
+}
+
+export function capturedLastGoodDigest(f: Oc2ContextFixture) {
+    const slot = getInMemorySlot(f.session);
+    if (!slot) throw new Error("The context pass did not capture a last-good request");
+    return foldDigest(slot.jsonPrefix);
+}
 
 /**
  * A real OpenCode 2 context hook over an isolated store. The seeded rows are
@@ -301,8 +319,19 @@ export async function oc2ContextFixture(
     // release's module graph loaded by a test (see `useRelease`).
     let release: (context: V2Context) => ReturnType<typeof registerContext> = registerContext;
     const cleanups: (() => Promise<void> | void)[] = [];
-    const startHook = async () => {
-        await duties?.dispose();
+    const disposeHook = async () => {
+        const current = duties;
+        duties = undefined;
+        await current?.dispose();
+    };
+    const startHook = async (afterKill = false) => {
+        if (afterKill) {
+            // Drop the process's state without giving it a chance to publish. The
+            // test still owns its resources, so release them at fixture cleanup.
+            if (duties) cleanups.push(duties.dispose);
+        } else {
+            await disposeHook();
+        }
         resetCtxReduceRegisteredGloballyForTest();
         resetLkgSlotsForTest();
         hooks = new Map();
@@ -356,7 +385,9 @@ export async function oc2ContextFixture(
         hostSession: hostContext.session,
         sessionLogs: () => logs.mock.calls.map((args) => args.map(String).join(" ")),
         /** A new plugin process over the same stores (an upgrade restart). */
-        restart: startHook,
+        restart: () => startHook(),
+        restartAfterKill: () => startHook(true),
+        disposeHook,
         /** The settings this fixture wrote, before this release's schema parsed them. */
         configInput,
         /**
@@ -681,10 +712,11 @@ export async function oc2ContextFixture(
             nowClock += hours * 3600000;
         },
         /** The provider answers the last request: a new assistant row completes now. */
-        respond(repeat = 1, inputTokens?: number) {
+        respond(repeat = 1, inputTokens?: number, reasoning?: string) {
             addRow("assistant", `${seed}/reply ${rows.length}: ${prose.repeat(repeat)}`, 5000);
             if (modelId !== model) rows[rows.length - 1]!.model = modelId;
             if (inputTokens !== undefined) rows[rows.length - 1]!.inputTokens = inputTokens;
+            if (reasoning !== undefined) rows[rows.length - 1]!.reasoning = reasoning;
             persist();
         },
         /** A tool step: an assistant row with a short note and one completed tool call. */
@@ -746,7 +778,7 @@ export async function oc2ContextFixture(
             persist();
         },
         async cleanup() {
-            await duties?.dispose();
+            await disposeHook();
             for (const cleanup of cleanups.splice(0)) await cleanup();
             logs.mockRestore();
             probe?.mockRestore();

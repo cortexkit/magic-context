@@ -16,6 +16,7 @@ import { createTagger } from "../../features/magic-context/tagger";
 import { createMessagesTransformHandler } from "../../plugin/messages-transform";
 import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
+import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
 import { resetLkgSlotsForTest } from "./lkg-slot";
 import { getServedCheckCountersForTest } from "./served-check";
 import { createTransform } from "./transform";
@@ -128,8 +129,7 @@ function session(sessionId: string) {
             } finally {
                 spy.mockRestore();
             }
-            // A healthy pass saves its last-good request from a deferred callback.
-            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+            await drainLastGoodSaves();
             return lines.filter((line) => EVENT.test(line));
         },
     };

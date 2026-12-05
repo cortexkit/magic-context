@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
 import type { UnifiedSearchOptions, UnifiedSearchResult } from "./search";
 import { recordShadowMeasurement } from "./search-measurement";
 import { closeDatabase, openDatabase } from "./storage";
+import * as corpus from "./storage-embedding-measurements";
 
 class FakeShadowProvider implements EmbeddingProvider {
     readonly modelId = "synapse:v1:fake";
@@ -116,6 +117,15 @@ describe("recordShadowMeasurement", () => {
         const closedDb = new Database(":memory:");
         closedDb.close();
 
+        const attemptedWrite = Promise.withResolvers<void>();
+        const record = corpus.recordEmbeddingMeasurement;
+        const write = spyOn(corpus, "recordEmbeddingMeasurement").mockImplementation((...args) => {
+            try {
+                return record(...args);
+            } finally {
+                attemptedWrite.resolve();
+            }
+        });
         const rejections: unknown[] = [];
         const onUnhandledRejection = (reason: unknown): void => {
             rejections.push(reason);
@@ -125,9 +135,12 @@ describe("recordShadowMeasurement", () => {
             // Mirrors unifiedSearch (search.ts): the measurement is void-floated
             // after results are built, so any rejection would be unhandled.
             void recordShadowMeasurement(makeMeasurementArgs(closedDb));
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await attemptedWrite.promise;
+            // Let the host deliver any unhandled rejection from the attempted write.
+            await new Promise<void>((resolve) => setImmediate(resolve));
             expect(rejections).toHaveLength(0);
         } finally {
+            write.mockRestore();
             process.off("unhandledRejection", onUnhandledRejection);
         }
     });

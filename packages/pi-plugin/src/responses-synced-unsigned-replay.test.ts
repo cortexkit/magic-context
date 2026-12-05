@@ -20,7 +20,7 @@ import {
 	signalPiPendingMaterialization,
 } from "./context-handler";
 import {
-	type PiResponsesUnsignedAlternatives,
+	type PiResponsesTextAlternatives,
 	piResponsesAssistantTexts,
 	piResponsesWireTexts,
 } from "./pi-dispatch-responses-history";
@@ -348,7 +348,7 @@ describe("planner cases from the bug report", () => {
 				const message = turn(check.text, NATIVE, "commentary", {
 					signed: check.signed,
 				});
-				const alternatives: PiResponsesUnsignedAlternatives = {};
+				const alternatives: PiResponsesTextAlternatives = {};
 				const planned = piResponsesAssistantTexts(
 					message,
 					model,
@@ -496,7 +496,9 @@ describe("an edit is written into the replayed native item", () => {
 							entry.type === "message" && entry.role === "assistant",
 					);
 					item.content[0].text = stored;
-					expect(request.mismatch(stale)).toContain("comparison=content");
+					expect(request.mismatch(stale)).toContain(
+						"comparison=assistant text",
+					);
 				});
 });
 
@@ -671,6 +673,6 @@ describe("unsigned replies the hook cannot explain stay refused", () => {
 				const request = prepare(history(message));
 				const input = encode(host, request.messages);
 				check.wire?.(input);
-				expect(request.mismatch(input)).toContain("comparison=content");
+				expect(request.mismatch(input)).toContain("comparison=assistant text");
 			});
 });

@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,8 +22,8 @@ import {
     runLeaseGuardedWrite,
     startLeaseHeartbeat,
 } from "./lease";
+import { getDreamState } from "./storage-dream-state";
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function expireLease(db: Database, key = "dreaming_lease_expiry"): void {
     db.prepare(`UPDATE dream_state SET value = ? WHERE key = '${key}'`).run(String(Date.now() - 1));
 }
@@ -281,14 +281,23 @@ describe("dreamer lease (serialized acquisition)", () => {
 });
 
 describe("startLeaseHeartbeat", () => {
-    it("keeps the lease alive without declaring it lost", async () => {
+    beforeEach(() => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    });
+    afterEach(() => {
+        jest.useRealTimers();
+    });
+
+    it("keeps the lease alive without declaring it lost", () => {
         const db = makeDb();
         expect(acquireLease(db, "holder-a")).toBe(true);
         const hb = startLeaseHeartbeat(db, "holder-a", DREAMING_LEASE_KEY, () => {}, 20);
-        await sleep(70);
+        const expiry = Number(getDreamState(db, "dreaming_lease_expiry"));
+        jest.advanceTimersByTime(60);
         expect(hb.lost).toBe(false);
         expect(getLeaseHolder(db)).toBe("holder-a");
         expect(isLeaseActive(db)).toBe(true);
+        expect(Number(getDreamState(db, "dreaming_lease_expiry"))).toBe(expiry + 60);
         hb.stop();
         closeQuietly(db);
     });
@@ -313,7 +322,7 @@ describe("startLeaseHeartbeat", () => {
         closeQuietly(db);
     });
 
-    it("reclaims a self-inflicted expiry instead of declaring lost (transient-tolerant)", async () => {
+    it("reclaims a self-inflicted expiry instead of declaring lost (transient-tolerant)", () => {
         const db = makeDb();
         expect(acquireLease(db, "holder-a")).toBe(true);
         // Simulate a missed beat: the lease expired but nobody else took it.
@@ -328,29 +337,26 @@ describe("startLeaseHeartbeat", () => {
             },
             20,
         );
-        await sleep(50);
         // The heartbeat first tries to renew; if the lease expired but remains
         // unclaimed, it reacquires it instead of reporting loss.
         expect(lostReason).toBeNull();
         expect(hb.lost).toBe(false);
         expect(getLeaseHolder(db)).toBe("holder-a");
+        expect(isLeaseActive(db)).toBe(true);
         hb.stop();
         closeQuietly(db);
     });
 
-    it("reacquires its own expired generation even after a full TTL", async () => {
+    it("reacquires its own expired generation even after a full TTL", () => {
         // A long gap alone does not prove takeover. The generation tracks whether
         // another holder acquired and released the lease during the gap.
         const db = makeDb();
-        const realNow = Date.now();
-        const clock = { value: realNow };
-        const nowSpy = spyOn(Date, "now").mockImplementation(() => clock.value);
+        const startedAt = Date.now();
+        let hb: ReturnType<typeof startLeaseHeartbeat> | undefined;
         try {
             expect(acquireLease(db, "holder-a")).toBe(true);
             let lostReason: string | null = null;
-            // Use a short interval so a timer-driven beat runs during the test; the
-            // first beat runs synchronously and records the initial confirmation time.
-            const hb = startLeaseHeartbeat(
+            hb = startLeaseHeartbeat(
                 db,
                 "holder-a",
                 DREAMING_LEASE_KEY,
@@ -361,16 +367,16 @@ describe("startLeaseHeartbeat", () => {
             );
             expect(hb.lost).toBe(false);
 
-            // Advance past expiry while leaving holder and generation untouched.
-            clock.value = realNow + 3 * 60 * 1000;
-            await sleep(60);
+            // Move past expiry without running intervening beats, as after process suspension.
+            jest.setSystemTime(new Date(startedAt + 3 * 60_000));
+            expect(isLeaseActive(db)).toBe(false);
+            jest.advanceTimersByTime(20);
 
             expect(hb.lost).toBe(false);
             expect(lostReason).toBeNull();
             expect(isLeaseActive(db)).toBe(true);
-            hb.stop();
         } finally {
-            nowSpy.mockRestore();
+            hb?.stop();
             closeQuietly(db);
         }
     });
@@ -408,7 +414,7 @@ describe("startLeaseHeartbeat", () => {
         }
     });
 
-    it("declares lost exactly once when a different holder actively owns the lease", async () => {
+    it("declares lost exactly once when a different holder actively owns the lease", () => {
         const db = makeDb();
         expect(acquireLease(db, "holder-a")).toBe(true);
         const reasons: string[] = [];
@@ -424,7 +430,7 @@ describe("startLeaseHeartbeat", () => {
         // Simulate another holder taking the lease after it expires.
         expireLease(db);
         expect(acquireLease(db, "holder-b")).toBe(true);
-        await sleep(80);
+        jest.advanceTimersByTime(80);
         expect(hb.lost).toBe(true);
         expect(reasons).toEqual(["lease_lost: taken by holder-b"]);
         expect(getLeaseHolder(db)).toBe("holder-b");
@@ -432,7 +438,7 @@ describe("startLeaseHeartbeat", () => {
         closeQuietly(db);
     });
 
-    it("counts a busy renewal and retries on the next beat", async () => {
+    it("counts a busy renewal and retries on the next beat", () => {
         const db = makeDb();
         expect(acquireLease(db, "holder-a")).toBe(true);
         const realExec = db.exec.bind(db);
@@ -455,11 +461,13 @@ describe("startLeaseHeartbeat", () => {
             );
             expect(hb.lost).toBe(false);
             expect(hb.renewalFailures).toBe(1);
-            await sleep(65);
+            const expiry = Number(getDreamState(db, "dreaming_lease_expiry"));
+            jest.advanceTimersByTime(20);
             expect(hb.lost).toBe(false);
             expect(hb.renewalFailures).toBe(1);
             expect(reasons).toEqual([]);
             expect(isLeaseActive(db)).toBe(true);
+            expect(Number(getDreamState(db, "dreaming_lease_expiry"))).toBe(expiry + 20);
             hb.stop();
         } finally {
             execSpy.mockRestore();
@@ -507,7 +515,7 @@ describe("startLeaseHeartbeat", () => {
                 },
                 20,
             );
-            await sleep(80);
+            jest.advanceTimersByTime(80);
             expect(hb.lost).toBe(true);
             expect(controller.signal.aborted).toBe(true);
             expect((controller.signal.reason as Error).message).toBe(
@@ -522,7 +530,7 @@ describe("startLeaseHeartbeat", () => {
         }
     });
 
-    it("stops firing after stop()", async () => {
+    it("stops firing after stop()", () => {
         const db = makeDb();
         expect(acquireLease(db, "holder-a")).toBe(true);
         let beats = 0;
@@ -538,7 +546,7 @@ describe("startLeaseHeartbeat", () => {
         hb.stop();
         expireLease(db);
         expect(acquireLease(db, "holder-b")).toBe(true);
-        await sleep(60);
+        jest.advanceTimersByTime(60);
         expect(beats).toBe(0); // no callbacks after stop()
         closeQuietly(db);
     });

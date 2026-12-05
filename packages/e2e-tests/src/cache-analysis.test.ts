@@ -43,6 +43,67 @@ function turn(prefix: Array<{ role: string; content: string }>, tail: string) {
     return req([...prefix.map((m) => ({ ...m })), { role: "user", content: tail, bp: true }]);
 }
 
+describe("OMP Anthropic serialization", () => {
+    const options = { ompAnthropic: true };
+    const cache = { type: "ephemeral" };
+    const original = "§30§ resume after idle";
+    const billing = (n: number) => ({
+        type: "text",
+        text: `x-anthropic-billing-header: cch=${n}; cc_prompt_id=id-${n}; cc_prompt_index=${n}; cc_turn_index=${n}; cc_entrypoint=cli;`,
+    });
+    const block = (text: string, marker: boolean) => [{ type: "text", text, ...(marker ? { cache_control: cache } : {}) }];
+    const request = (n: number, content: unknown, tailMarker: boolean) => ({
+        body: {
+            system: [billing(n), { type: "text", text: MC_SYSTEM }],
+            messages: [
+                { role: "user", content },
+                { role: "assistant", content: block("Ready", tailMarker) },
+            ],
+        },
+    });
+
+    it("equates only host billing fields and the two user text wrappers", () => {
+        const before = request(1, block(original, true), false);
+        const after = request(2, original, true);
+        expect(analyzePasses([before, after], options)[1]?.verdict).toBe("SAME");
+        expect(findBusts([before, after])).toHaveLength(1);
+        const changedBillingField = structuredClone(after);
+        changedBillingField.body.system[0]!.text = billing(2).text.replace("entrypoint=cli", "entrypoint=other");
+        const changedInstruction = structuredClone(after);
+        changedInstruction.body.system[1]!.text += " Different instruction.";
+        const includedToolResult = request(2, [...block(original, false), { type: "tool_result", tool_use_id: "call", content: "output" }], true);
+        for (const other of [changedBillingField, changedInstruction, includedToolResult]) {
+            expect(findBusts([before, other], options)).toHaveLength(1);
+        }
+    });
+
+    it.each(["§30§ resume after Idle", "resume §30§ after idle"])("flags changed user bytes: %s", (changed) => {
+        const before = request(1, block(original, true), false);
+        const after = request(2, changed, true);
+        expect(findBusts([before, after], options)).toMatchObject([
+            { verdict: "BUST", divergeSegmentId: "message[0](user)" },
+        ]);
+    });
+
+    it("uses the previous request's raw breakpoint position to classify a content divergence", () => {
+        const beforeEarly = request(1, block(original, true), false);
+        const beforeLate = request(1, original, true);
+        const changed = request(2, original, true);
+        changed.body.messages[1]!.content = block("Not ready", true);
+        const positions = (body: typeof beforeEarly.body) => buildSegments(body, options)
+            .flatMap((segment, i) => segment.breakpoint ? [i] : []);
+        expect(positions(beforeEarly.body)).toEqual([2]);
+        expect(positions(beforeLate.body)).toEqual([3]);
+        expect(positions(changed.body)).toEqual([3]);
+        expect(analyzePasses([beforeEarly, changed], options)[1]).toMatchObject({
+            verdict: "STABLE", divergeSegmentId: "message[1](assistant)",
+        });
+        expect(analyzePasses([beforeLate, changed], options)[1]).toMatchObject({
+            verdict: "BUST", divergeSegmentId: "message[1](assistant)",
+        });
+    });
+});
+
 describe("cache-bust oracle", () => {
     describe("#given a stable growing conversation", () => {
         describe("#when each request extends the tail past the moving breakpoint", () => {

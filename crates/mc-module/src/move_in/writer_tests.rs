@@ -249,13 +249,25 @@ fn trace(event: TraceEvent<'_>) {
                 [
                     "mode3_renumber:opencode:moving",
                     "mode3_rekey:moving",
-                    "move_cap",
+                    &crate::move_in::rekey_progress_key("move-cap"),
                 ]
                 .contains(&key.as_str())
                     && normalized
                         == format!("SELECT value FROM schema_migrations_meta WHERE key='{key}'")
             });
-            if !allowed_progress_read {
+            // A plan's writes also read, by key, whether a retire closed one
+            // of its chat ids (`move_batches::guard_check`), and which plans
+            // name the ids; the commit point reads the same closed state
+            // (`move_in::refuse_retired`).
+            let allowed_retire_check = normalized
+                == "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')"
+                || normalized.starts_with(
+                    "SELECT EXISTS (SELECT 1 FROM retire_chats retire_closed WHERE retire_closed.session = ",
+                )
+                || normalized
+                    .starts_with("SELECT value FROM schema_migrations_meta WHERE key = 'retire_plan:");
+            let allowed_stage_count = statement.sql() == crate::move_batches::STAGED_BATCH_COUNT;
+            if !allowed_progress_read && !allowed_retire_check && !allowed_stage_count {
                 state.errors.push(format!(
                     "{}: read inside write transaction: {sql}",
                     tx.phase
@@ -368,27 +380,65 @@ fn every_move_write_transaction_has_bounded_work_and_releases_the_lock() {
             "stage/batch" => {
                 assert_eq!(tx.staged, 1, "clock must be checked between staged units");
                 assert_eq!(tx.statements, 1);
-                assert_eq!(tx.reads, 0);
+                assert_eq!(
+                    tx.reads, 3,
+                    "read the closed mark and the stage this batch belongs to"
+                );
             }
             "stage/start" | "stage/ready" | "finish" | "fence" => {
-                assert_eq!(tx.statements, if tx.phase == "fence" { 2 } else { 1 });
-                assert_eq!(tx.reads, 0);
+                // Each plan here names one chat id. Its start also checks the
+                // id is not closed by a retire (two key reads), reads and
+                // writes the id's record of unfinished plans and counts the
+                // write for a retire's decision; its finish takes the plan
+                // off that record and counts again.
+                let (statements, reads) = match tx.phase.as_str() {
+                    "stage/start" => (3, 3),
+                    "stage/ready" => (1, 4), // The stage checks plus its batch-key count.
+                    "finish" => (3, 1),
+                    // The commit point's two key reads of the retire's record.
+                    "fence" => (2, 2),
+                    _ => (1, 0),
+                };
+                assert_eq!(tx.statements, statements, "{}", tx.phase);
+                assert_eq!(tx.reads, reads, "{}", tx.phase);
             }
             _ => {
                 assert_eq!(tx.applied, 1, "clock must be checked between applied units");
+                // One more statement than the unit's writes and its cursor:
+                // the count of plan writes a retire's decision reads.
                 assert!(
-                    (3..=34).contains(&tx.statements),
+                    (4..=35).contains(&tx.statements),
                     "{}: {} statements",
                     tx.phase,
                     tx.statements
                 );
-                assert_eq!(tx.reads, 1, "only the primary-key progress guard may read");
+                assert_eq!(
+                    tx.reads, 3,
+                    "only the primary-key progress guard and the two key reads of the retire's closed state may read"
+                );
             }
         }
     }
     // Two plans each have start/ready/finish markers; the move writes one fence.
     // With the stop clock, every staged unit and every applied unit commits alone.
     assert_eq!(transactions.len(), 2 * staged + 7);
+    let conn = Connection::open(&path).unwrap();
+    let (low, high) =
+        crate::move_batches::batch_bounds(&crate::move_in::rekey_progress_key("moving"));
+    let plan: String = conn
+        .query_row(
+            &format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::move_batches::STAGED_BATCH_COUNT
+            ),
+            params![low, high],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("USING COVERING INDEX") && plan.contains("key>? AND key<?"),
+        "{plan}"
+    );
     for phase in ["rekey/tags", "renumber/message_history_source"] {
         let units: Vec<_> = observed
             .units
@@ -417,7 +467,7 @@ fn move_in_never_stop_clock_still_commits_at_the_unit_cap() {
         for _ in 0..4097 * 32 {
             plan.execute("UPDATE cap_probe SET value=value+1 WHERE rowid=?1", &[&1]).unwrap();
         }
-        plan.stage(conn, "move_cap", serde_json::json!({})).unwrap();
+        plan.stage(conn, &crate::move_in::rekey_progress_key("move-cap"), serde_json::json!({})).unwrap();
         assert_eq!(conn.query_row("SELECT value FROM cap_probe", [], |row| crate::store::read_unsigned::<usize>(row, 0)).unwrap(), 4097 * 32);
     });
     let observed = finish(Some(&db));

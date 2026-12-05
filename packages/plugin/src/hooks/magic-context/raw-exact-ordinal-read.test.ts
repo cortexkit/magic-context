@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, jest } from "bun:test";
 import { join } from "node:path";
 import {
     contextStore,
@@ -41,7 +41,6 @@ import {
     withRawMessageProvider,
 } from "./read-session-chunk";
 import { closeReadOnlySessionDb, withReadOnlySessionDb } from "./read-session-db";
-import { estimateTokens } from "./read-session-formatting";
 import {
     getExactOrdinalScansOnThisThreadForTest,
     readRawSessionMessageIdOrdinalsForRangeFromDb,
@@ -251,8 +250,11 @@ it("the pass cap releases a waiting read without starting another scan of the se
     const raw = hostStore(path, 40);
     try {
         await serveFromStoreFile(path);
+        // The real worker never replies; freeze its deadline so only pass counts can release it.
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         setExactOrdinalReadWorkerOptionsForTest({ entry: SILENT_WORKER });
         const waiting = readExactRawMessageIdsOffThread(SESSION, [5]);
+        expect(waiting).not.toBeNull();
         for (let pass = 1; pass < EXACT_ORDINAL_READ_DEFER_PASS_CAP; pass++)
             noteTransformPassForExactOrdinalReads(SESSION);
         noteTransformPassForExactOrdinalReads("another-session");
@@ -260,7 +262,7 @@ it("the pass cap releases a waiting read without starting another scan of the se
         void waiting?.then(() => {
             settled = true;
         });
-        await Bun.sleep(20);
+        await Promise.resolve();
         expect(settled).toBe(false);
         noteTransformPassForExactOrdinalReads(SESSION);
         expect(await waiting).toEqual({ kind: "not-ready", reason: "pass-cap" });
@@ -272,6 +274,7 @@ it("the pass cap releases a waiting read without starting another scan of the se
         });
         expect(getExactOrdinalReadsStartedForTest()).toBe(1);
     } finally {
+        jest.useRealTimers();
         raw.close();
         f.cleanup();
     }
@@ -391,15 +394,13 @@ function longSessionStore(path: string, count: number): Database {
  * serving thread: those scans read every earlier message and froze the server
  * for seconds on long sessions. The scans are counted per thread (a worker has
  * its own copy of the counting module), so a zero here means every scan the
- * validation needed ran on the worker. The wall-clock block is measured only
- * under MC_PERF_GATE=1, on a long session, because timing bounds flake under
- * CI load; the counter is the guard.
+ * validation needed ran on the worker. Count scans at two history sizes rather
+ * than sampling the event loop: even one full scan is unbounded on this thread.
  */
-it("historian boundary validation runs no exact ordinal scan on the serving thread", async () => {
-    const perfGate = process.env.MC_PERF_GATE === "1";
+async function checkHistorianExactReads(count: number): Promise<void> {
+    resetExactOrdinalReadsForTest();
     const f = fixture();
     const path = join(f.dir, "opencode.db");
-    const count = perfGate ? 120_000 : 2_000;
     const raw = longSessionStore(path, count);
     const db = contextStore(join(f.dir, "context.db"));
     try {
@@ -411,9 +412,6 @@ it("historian boundary validation runs no exact ordinal scan on the serving thre
         resetExactOrdinalScansOnThisThreadForTest();
         const snapshot = snapshotAt(offset);
         expect(getExactOrdinalScansOnThisThreadForTest()).toBeGreaterThan(0);
-        // The token counter loads its encoder on first use, once per process;
-        // a serving process has long done that, so keep it out of the measure.
-        estimateTokens("load the token encoder");
         let reachedProducer = false;
         let scansBeforeProducer = -1;
         const client = {
@@ -425,43 +423,29 @@ it("historian boundary validation runs no exact ordinal scan on the serving thre
                 },
             },
         } as unknown as HiddenCompartmentRunnerDeps["client"];
-        let maxBlockMs = 0;
-        let last = performance.now();
-        const heartbeat = perfGate
-            ? setInterval(() => {
-                  const now = performance.now();
-                  maxBlockMs = Math.max(maxBlockMs, now - last);
-                  last = now;
-              }, 1)
-            : null;
         resetExactOrdinalScansOnThisThreadForTest();
-        try {
-            await runCompartmentAgent({
-                client,
-                db,
-                sessionId: SESSION,
-                boundarySnapshot: snapshot,
-                historianChunkTokens: 2000,
-                directory: f.dir,
-                memoryEnabled: false,
-                forceDrainQuota: true,
-            });
-            maxBlockMs = Math.max(maxBlockMs, performance.now() - last);
-        } finally {
-            if (heartbeat) clearInterval(heartbeat);
-        }
+        await runCompartmentAgent({
+            client,
+            db,
+            sessionId: SESSION,
+            boundarySnapshot: snapshot,
+            historianChunkTokens: 2000,
+            directory: f.dir,
+            memoryEnabled: false,
+            forceDrainQuota: true,
+        });
         // Validation passed and the run went on to the producer, with the ids
         // it checked coming from exactly one worker read.
         expect(reachedProducer).toBe(true);
         expect(getExactOrdinalReadsStartedForTest()).toBe(1);
         expect(scansBeforeProducer).toBe(0);
-        if (perfGate) {
-            console.log(JSON.stringify({ messages: count, maxBlockMs }));
-            expect(maxBlockMs).toBeLessThan(50);
-        }
     } finally {
         db.close();
         raw.close();
         f.cleanup();
     }
+}
+
+it("historian boundary validation runs no exact ordinal scan on the serving thread", async () => {
+    for (const count of [2_000, 120_000]) await checkHistorianExactReads(count);
 }, 120_000);

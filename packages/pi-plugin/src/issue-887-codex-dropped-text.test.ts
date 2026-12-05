@@ -293,7 +293,7 @@ describe("a dropped reply whose signature Oh My Pi removed", () => {
 		for (const encoder of encoders) {
 			const sent = dispatch(messages, encoder.convert);
 			expect(sent.bytes).toContain(ORIGINAL);
-			expect(sent.mismatch).toContain("comparison=content");
+			expect(sent.mismatch).toContain("comparison=assistant text");
 		}
 	});
 
@@ -453,7 +453,7 @@ describe("a placeholder that the native item already holds", () => {
 					"commentary",
 				);
 				expect(dispatch(messages, encoder.convert).mismatch).toContain(
-					"comparison=content",
+					"comparison=assistant text",
 				);
 			});
 		}
@@ -487,7 +487,7 @@ describe("a placeholder that the native item already holds", () => {
 					encoder.convert,
 				);
 				if (admitted) expect(mismatch).toBeUndefined();
-				else expect(mismatch).toContain("comparison=content");
+				else expect(mismatch).toContain("comparison=assistant text");
 			});
 	}
 });

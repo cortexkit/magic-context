@@ -5,6 +5,7 @@ import ModelSelect from "./ModelSelect";
 import {
   addModelRow,
   editModelCell,
+  modelCellValue,
   modelValues,
   overrideModels,
   PER_MODEL_KEYS,
@@ -82,7 +83,7 @@ export default function PerModelTable(props: {
       min={COLUMNS[key].min}
       max={COLUMNS[key].max}
       step={1}
-      value={String(modelValues(props.values[key])[model] ?? "")}
+      value={String(modelCellValue(props.values[key], model) ?? "")}
       placeholder={placeholder(key, model !== "default")}
       onInput={(event) => {
         if (model !== "default") setDraftRows(rows());

@@ -3,8 +3,7 @@
 use std::{future::Future, time::Duration};
 
 use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::json;
+use cortexkit_agent_identity::{HubMoveStatusReply, Outcome, Request};
 use subc_client_rs::CallOptions;
 use subc_protocol::{BindIdentity, RouteTarget};
 
@@ -60,30 +59,23 @@ where
     decode(&reply)
 }
 
-// The request and reply shapes below are written by hand and pinned, by a
-// test, to Entorhinal's tagged `hub-move-v1.1` sample file. No shared crate
-// has a type for this read yet. `cortexkit-agent-identity` is the crate that
-// holds the typed requests and replies of Entorhinal's other reads; when it
-// publishes this one, use its type and delete these.
+/// `hub.move_status {}`: the operation takes no parameters.
 fn request() -> Vec<u8> {
-    serde_json::to_vec(&json!({"method": OP, "params": {}})).expect("the request is JSON")
+    serde_json::to_vec(&Request::new(OP, serde_json::Map::new())).expect("the request is JSON")
 }
 
-#[derive(Deserialize)]
-struct Reply {
-    result: Status,
-}
-
-#[derive(Deserialize)]
-struct Status {
-    state: String,
-    installed_hub_id: Option<String>,
-}
-
+/// The reply's status, or `None` for a refusal or anything the typed reply
+/// does not accept. The gate holds on `None`, as it does on a state it does
+/// not know.
 fn decode(bytes: &[u8]) -> Option<HubStatus> {
-    let status = serde_json::from_slice::<Reply>(bytes).ok()?.result;
+    let Ok(Outcome::Success(success)) =
+        serde_json::from_slice::<Outcome<HubMoveStatusReply>>(bytes)
+    else {
+        return None;
+    };
+    let status: HubMoveStatusReply = success.result;
     Some(HubStatus {
-        state: status.state,
+        state: status.state.into(),
         installed_hub_id: status.installed_hub_id,
     })
 }
@@ -92,7 +84,7 @@ fn decode(bytes: &[u8]) -> Option<HubStatus> {
 mod tests {
     use std::sync::Arc;
 
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
 
     use super::*;

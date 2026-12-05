@@ -205,10 +205,14 @@ pub(crate) struct Candidate {
 /// unreviewed, so its text is not needed, and a text that can't be decoded
 /// must not fail the run whose decay removes it.
 pub(crate) fn pending_candidates(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Candidate>> {
-    conn.prepare(
+    // An observation of a chat a retire closed is never shown to the model:
+    // a parked delete may have left it stored.
+    conn.prepare(&format!(
         "SELECT id, content, proposed_category, session_id FROM memory_observations
-          WHERE consumed_at IS NULL AND created_at >= ?1 ORDER BY created_at, id",
-    )?
+          WHERE consumed_at IS NULL AND created_at >= ?1 AND NOT {}
+          ORDER BY created_at, id",
+        crate::retire::rows::closed_sql("memory_observations.session_id")
+    ))?
     .query_map([decay_cutoff(now)], |row| {
         Ok(Candidate {
             id: row.get(0)?,

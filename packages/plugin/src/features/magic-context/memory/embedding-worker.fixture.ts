@@ -15,12 +15,13 @@ function blockFor(ms: number): void {
 // the client's transport and stop protocol run against the real worker logic.
 // `boundaryProbe` switches to production batching (two texts per call): each
 // call reports its texts to the parent and then blocks for 150 ms.
-// `exitDelayMs` delays the exit after the worker has posted `stopped`.
 const boundaryProbe = workerData.boundaryProbe === true;
 const cancellationProbe = workerData.cancellationProbe === true;
-const exitDelayMs = typeof workerData.exitDelayMs === "number" ? workerData.exitDelayMs : 0;
 if (parentPort) {
     const port = parentPort;
+    const inference = Promise.withResolvers<void>();
+    const exit = Promise.withResolvers<void>();
+    const blockedCall = workerData.blockedCall as Int32Array | undefined;
     const release = cancellationProbe ? Promise.withResolvers<void>() : undefined;
     let inferences = 0;
     if (release) {
@@ -30,7 +31,20 @@ if (parentPort) {
         });
     }
     serveEmbeddingWorker(
-        port,
+        {
+            on: (event, receive) =>
+                port.on(event, (message) => {
+                    if (message.fixture === "finish-inference") inference.resolve();
+                    else if (message.fixture === "exit") exit.resolve();
+                    else {
+                        if (workerData.observeRequests && message.texts?.[0]) {
+                            port.postMessage({ probe: `received:${message.texts[0]}` });
+                        }
+                        receive(message);
+                    }
+                }),
+            postMessage: (message, transfer) => port.postMessage(message, transfer),
+        },
         {
             initialize: async () => true,
             getLastFailureReason: () => null,
@@ -47,12 +61,19 @@ if (parentPort) {
                     return texts.map((text) => new Float32Array([text.length]));
                 }
                 if (texts[0] === "crash") process.exit(7);
-                if (texts[0]?.startsWith("hang")) return new Promise(() => {});
-                const start = performance.now();
-                while (performance.now() - start < 350) {
-                    // A synchronous CPU-bound batch stands in for the native inference call:
-                    // it makes accidental host-thread execution observable, and the worker
-                    // cannot read a stop request until it returns.
+                if (texts[0]?.startsWith("hang")) {
+                    port.postMessage({ probe: texts[0] });
+                    return new Promise(() => {});
+                }
+                if (texts[0] === "hold-inference") {
+                    port.postMessage({ probe: "inference-entered" });
+                    await inference.promise;
+                }
+                if (blockedCall && texts[0] === "block-inference") {
+                    // Like a native call, this cannot process messages while blocked,
+                    // including a stop request.
+                    port.postMessage({ probe: "inference-entered" });
+                    Atomics.wait(blockedCall, 0, 0);
                 }
                 return texts.map((text) =>
                     text === "pid"
@@ -69,7 +90,7 @@ if (parentPort) {
             // Otherwise one inference call per request, as the fixture always modelled it.
             batchSize: boundaryProbe ? 2 : Number.POSITIVE_INFINITY,
             exit: () => {
-                if (exitDelayMs > 0) setTimeout(() => process.exit(0), exitDelayMs);
+                if (workerData.holdExit) void exit.promise.then(() => process.exit(0));
                 else process.exit(0);
             },
         },

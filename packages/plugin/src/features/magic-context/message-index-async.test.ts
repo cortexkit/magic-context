@@ -72,26 +72,28 @@ function pagedReader(
     });
 }
 
-async function waitForCondition(condition: () => boolean, ceilingMs = 10_000): Promise<void> {
-    const start = Date.now();
-    while (!condition()) {
-        if (Date.now() - start > ceilingMs) {
-            throw new Error("waitForCondition ceiling exceeded");
-        }
-        await wait(10);
-    }
-}
+const watchdogTime = Date.now.bind(Date);
+const watchdogTimeout = setTimeout;
 
-function wait(ms = 0): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitUntil(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
+async function waitUntil(predicate: () => boolean): Promise<void> {
+    const deadline = watchdogTime() + 10_000;
     while (!predicate()) {
-        if (Date.now() >= deadline) throw new Error("timed out waiting for async message indexing");
-        await wait(10);
+        if (watchdogTime() >= deadline) throw new Error(`message index did not reach ${predicate}`);
+        await new Promise<void>((resolve) => watchdogTimeout(resolve, 10));
     }
+}
+
+const waitForCondition = waitUntil;
+const queueIsEmpty = () => getMessageIndexQueueHeapStats().queueLength === 0;
+
+/** Hold just the named timer lane; other queues still deliver their real events. */
+function holdTimeouts(delayMs: number, onSchedule: (fire: () => void) => void) {
+    const schedule = setTimeout;
+    return spyOn(globalThis, "setTimeout").mockImplementation(((fn, delay, ...args) => {
+        if (delay !== delayMs) return schedule(fn, delay, ...args);
+        onSchedule(() => fn(...args));
+        return { unref() {} };
+    }) as typeof setTimeout);
 }
 
 function countRows(db: Database, sessionId: string): number {
@@ -161,14 +163,23 @@ describe("message-index-async", () => {
 
     it("does not double-insert when incremental indexing overlaps reconciliation", async () => {
         const messages = [message("m-1", 1, "alpha overlap")];
-        scheduleReconciliation(db, "ses-overlap", () => messages);
-        scheduleIncrementalIndex(db, "ses-overlap", "m-1", () => messages[0] ?? null);
-
-        await waitForCondition(() => countMessageRows(db, "ses-overlap", "m-1") >= 1);
-        // Settle briefly so a late double-insert would still be caught before the
-        // uniqueness assertion (the defect direction is MORE rows, not fewer).
-        await wait(40);
-
+        const preparing = Promise.withResolvers<void>();
+        const prepared = Promise.withResolvers<boolean>();
+        const source = Object.assign(() => messages[0] ?? null, {
+            prepare: () => {
+                preparing.resolve();
+                return prepared.promise;
+            },
+        });
+        scheduleIncrementalIndex(db, "ses-overlap", "m-1", source);
+        await preparing.promise;
+        try {
+            scheduleReconciliation(db, "ses-overlap", () => messages);
+            await waitUntil(() => isSessionReconciled("ses-overlap"));
+        } finally {
+            prepared.resolve(true);
+        }
+        await waitUntil(queueIsEmpty);
         expect(countMessageRows(db, "ses-overlap", "m-1")).toBe(1);
     });
 
@@ -181,9 +192,13 @@ describe("message-index-async", () => {
                 "SELECT rowid FROM message_history_fts WHERE session_id = ? AND message_id = ?",
             )
             .get("ses-watermark", converted.id) as { rowid: number };
+        // Keep a higher FTS rowid occupied, so delete/reinsert cannot reuse the
+        // replayed message's rowid and look like an untouched document.
+        scheduleReconciliation(db, "ses-other", () => [message("m-other", 1, "other bytes")]);
+        await waitUntil(() => isSessionReconciled("ses-other"));
 
         scheduleIncrementalIndex(db, "ses-watermark", converted.id, () => converted);
-        await wait(140);
+        await waitUntil(queueIsEmpty);
 
         const after = db
             .prepare(
@@ -281,10 +296,6 @@ describe("message-index-async", () => {
         expect(isSessionReconciled("ses-hole")).toBe(true);
 
         scheduleIncrementalIndex(db, "ses-hole", "m-2", () => fullHistory[1] ?? null);
-        // The failed insert records its dirty floor on a later tick. Every wait in this
-        // file for something that must HAPPEN polls for it: a fixed delay loses on a
-        // loaded CI machine. Fixed delays remain only before assertions that something
-        // did NOT happen.
         await waitUntil(() => getDirtyIndexFloor(db, "ses-hole") === 2);
         expect(countMessageRows(db, "ses-hole", "m-2")).toBe(0);
         expect(getDirtyIndexFloor(db, "ses-hole")).toBe(2);
@@ -292,7 +303,7 @@ describe("message-index-async", () => {
 
         failMessageId = null;
         scheduleIncrementalIndex(db, "ses-hole", "m-3", () => fullHistory[2] ?? null);
-        await wait(140);
+        await waitUntil(queueIsEmpty);
         expect(countMessageRows(db, "ses-hole", "m-3")).toBe(0);
 
         scheduleReconciliation(db, "ses-hole", () => fullHistory);
@@ -303,30 +314,25 @@ describe("message-index-async", () => {
         expect(isSessionReconciled("ses-hole")).toBe(true);
     });
 
-    it("yields to a timer between bounded reconciliation pages", async () => {
+    it("yields a loop turn between bounded reconciliation pages", async () => {
         const messages = Array.from({ length: 201 }, (_, index) =>
             message(`m-${index + 1}`, index + 1, `message ${index + 1}`),
         );
-        // The product yields between pages with setImmediate, and a zero-delay timer
-        // armed during page 1 is not guaranteed to run before page 2 (immediates run
-        // ahead of timers whose 1ms has not elapsed). Record the page each callback
-        // observed at fire time and assert the timer ran before the LAST page: that is
-        // the yield property, and it does not depend on immediate-vs-timer ordering.
-        // An assertion inside the reader would abort reconciliation and surface as
-        // an unrelated timeout, so the check happens after the run.
-        let timerPage: number | null = null;
+        // The peer immediate queued from page one runs before the indexer resumes for page two.
+        // A zero-delay timer might not be due until after all three pages, so it cannot witness the yield.
+        let peerPage: number | null = null;
         let observedBufferBytes = 0;
         let observedBufferMessages = 0;
         let pageCount = 0;
         const reader = pagedReader(messages, () => {
             pageCount += 1;
             if (pageCount === 1) {
-                setTimeout(() => {
-                    timerPage = pageCount;
+                setImmediate(() => {
+                    peerPage = pageCount;
                     const stats = getMessageIndexQueueHeapStats();
                     observedBufferBytes = stats.activeBufferBytes;
                     observedBufferMessages = stats.activeBufferMessages;
-                }, 0);
+                });
             }
         });
 
@@ -334,8 +340,7 @@ describe("message-index-async", () => {
         await waitUntil(() => isSessionReconciled("ses-pages"));
 
         expect(pageCount).toBe(3);
-        expect(timerPage).not.toBeNull();
-        expect(timerPage as number).toBeLessThan(3);
+        expect(peerPage).toBe(1);
         expect(observedBufferBytes).toBeGreaterThan(0);
         expect(observedBufferMessages).toBeGreaterThan(0);
         expect(observedBufferMessages).toBeLessThanOrEqual(100);
@@ -442,15 +447,8 @@ describe("message-index-async", () => {
     });
 
     it("does not restart an obsolete incremental prepare retry after a rebuild", async () => {
-        const originalTimeout = globalThis.setTimeout;
-        // Shorten only the one-minute preparation retry so the fixture can
-        // exercise its queued callback while leaving other timer delays unchanged.
-        const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-            handler,
-            delay,
-            ...args
-        ) =>
-            originalTimeout(handler, delay === 60_000 ? 30 : delay, ...args)) as typeof setTimeout);
+        const scheduled = Promise.withResolvers<() => void>();
+        const retry = holdTimeouts(60_000, scheduled.resolve);
         const sessionId = "prepare-retry-branch";
         let prepares = 0;
         const old = message("abandoned", 2, "abandoned retry bytes");
@@ -459,18 +457,20 @@ describe("message-index-async", () => {
         });
         try {
             scheduleIncrementalIndex(db, sessionId, old.id, source);
-            await waitUntil(() => prepares === 1);
+            const fireRetry = await scheduled.promise;
+            expect(prepares).toBe(1);
             scheduleClearAndReindex(db, sessionId, () => [
                 message("keep", 1, "legitimate archive"),
                 message("replacement", 2, "active branch"),
             ]);
             await waitUntil(() => isSessionReconciled(sessionId));
-            await wait(200);
+            fireRetry();
+            await waitUntil(queueIsEmpty);
             expect(prepares).toBe(1);
             expect(countMessageRows(db, sessionId, "abandoned")).toBe(0);
             expect(countMessageRows(db, sessionId, "replacement")).toBe(1);
         } finally {
-            timers.mockRestore();
+            retry.mockRestore();
         }
     });
 
@@ -504,11 +504,24 @@ describe("message-index-async", () => {
             reads++;
             return surviving;
         };
-        setBootQuietPeriodForTests(Date.now() - BOOT_QUIET_MS + 20);
-
-        scheduleReconciliation(db, sessionId, readSurviving);
-        scheduleClearAndReindex(db, sessionId, readSurviving);
-        expect(isSessionReconciled(sessionId)).toBe(false);
+        let clock = Date.now();
+        const time = spyOn(Date, "now").mockImplementation(() => clock);
+        const queued: (() => void)[] = [];
+        const quiet = holdTimeouts(BOOT_QUIET_MS, (fire) => queued.push(fire));
+        try {
+            setBootQuietPeriodForTests(clock);
+            scheduleReconciliation(db, sessionId, readSurviving);
+            scheduleClearAndReindex(db, sessionId, readSurviving);
+            expect(queued).toHaveLength(2);
+            expect(reads).toBe(0);
+            expect(isSessionReconciled(sessionId)).toBe(false);
+            clock += BOOT_QUIET_MS;
+            for (const fire of queued) fire();
+            await waitUntil(queueIsEmpty);
+        } finally {
+            quiet.mockRestore();
+            time.mockRestore();
+        }
 
         // Wait for the observable outcome, not a scheduling order. Both queued
         // callbacks fire after the same boot-quiet deadline and may run in
@@ -522,12 +535,6 @@ describe("message-index-async", () => {
         // (legal) interleave timed out with a perfectly correct index. The
         // contract is the end state: the survivor row is indexed and the
         // session is re-marked reconciled.
-        await waitUntil(
-            () =>
-                isSessionReconciled(sessionId) &&
-                countMessageRows(db, sessionId, "m-survivor") === 1,
-        );
-
         expect(reads).toBeGreaterThanOrEqual(1);
         expect(reads).toBeLessThanOrEqual(2);
         expect(countMessageRows(db, sessionId, "m-survivor")).toBe(1);
@@ -535,13 +542,14 @@ describe("message-index-async", () => {
     });
 
     it("catches indexing errors without propagating", async () => {
-        expect(() =>
-            scheduleReconciliation(db, "ses-error", () => {
-                throw new Error("boom");
-            }),
-        ).not.toThrow();
-
-        await wait(20);
+        let entered = false;
+        const reader = () => {
+            entered = true;
+            throw new Error("boom");
+        };
+        expect(() => scheduleReconciliation(db, "ses-error", reader)).not.toThrow();
+        await waitUntil(queueIsEmpty);
+        expect(entered).toBe(true);
         expect(isSessionReconciled("ses-error")).toBe(false);
     });
 

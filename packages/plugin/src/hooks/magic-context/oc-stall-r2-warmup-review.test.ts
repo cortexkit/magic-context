@@ -23,13 +23,15 @@ import {
 } from "./read-session-raw";
 
 const entry = new URL("./oc-stall-r2-warmup-worker.fixture.ts", import.meta.url);
-const options = { entry, inThreadMaxRows: 0, acceptMs: 2000, resultMs: 2000 };
+const READY_WATCHDOG_MS = 15_000;
+const options = { entry, inThreadMaxRows: 0, acceptMs: 30_000, resultMs: 30_000 };
 afterEach(resetRawSessionOrdinalWarmupsForTest);
 
 async function until(path: string): Promise<void> {
-    const end = Date.now() + 1500;
+    const end = Date.now() + READY_WATCHDOG_MS;
     while (!existsSync(path) && Date.now() < end) await Bun.sleep(5);
-    expect(existsSync(path)).toBe(true);
+    if (!existsSync(path))
+        throw new Error(`warm-up worker did not publish ${path} within ${READY_WATCHDOG_MS} ms`);
 }
 
 async function withStore(

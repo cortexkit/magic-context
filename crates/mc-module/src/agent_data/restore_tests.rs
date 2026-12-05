@@ -8,6 +8,8 @@ use super::*;
 
 #[path = "r2_cross.rs"]
 mod cross_tests;
+#[path = "retire_restore_tests.rs"]
+mod retire_restore;
 use crate::agent_data::formats::{self, TestShapes};
 use crate::context_db::SCHEMA_VERSION;
 
@@ -523,20 +525,16 @@ async fn import(machine: &Machine, cut: &str) -> Result<Value, ErrorBody> {
 
 /// A snapshot read at an older store version installs into a current store
 /// only while the version's shape digest is this build's; a newer version
-/// never does. The older version here is synthetic and listed only for the
-/// test: the product table lists none.
+/// never does. The older version here is synthetic, below the product
+/// table's floor, and listed only for the test.
 #[tokio::test]
 async fn an_older_store_version_installs_only_with_the_current_shape() {
     let current = i64::from(SCHEMA_VERSION);
+    let older = formats::SHAPES[0].0 - 1;
     let (a, _) = machines(&["s1"]);
     seed(&a.conn(), "s1", PROJECT);
     let rows = a.fingerprint("s1");
-    seal_snapshot(
-        &a.shared,
-        RESTORE,
-        "s1",
-        &snapshot_at(&a, "s1", current - 1),
-    );
+    seal_snapshot(&a.shared, RESTORE, "s1", &snapshot_at(&a, "s1", older));
     seal_snapshot(
         &a.shared,
         RESTORE_AGAIN,
@@ -553,9 +551,9 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
         );
     };
 
-    // The product table lists no older version.
+    // The product table does not list a version below its floor.
     let c = Machine::new(&a.shared);
-    incompatible(import(&c, RESTORE).await.unwrap_err(), current - 1);
+    incompatible(import(&c, RESTORE).await.unwrap_err(), older);
     assert_eq!(
         code(&c.diverged(RESTORE, &["s1"]).await.unwrap_err()),
         "incompatible_version"
@@ -563,8 +561,8 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
 
     let other = Machine::new(&a.shared);
     {
-        let _shapes = TestShapes::set(vec![(current - 1, "other shape"), (current, "shape")]);
-        incompatible(import(&other, RESTORE).await.unwrap_err(), current - 1);
+        let _shapes = TestShapes::set(vec![(older, "other shape"), (current, "shape")]);
+        incompatible(import(&other, RESTORE).await.unwrap_err(), older);
     }
 
     let newer = Machine::new(&a.shared);
@@ -578,7 +576,7 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
 
     let same = Machine::new(&a.shared);
     {
-        let _shapes = TestShapes::set(vec![(current - 1, "shape"), (current, "shape")]);
+        let _shapes = TestShapes::set(vec![(older, "shape"), (current, "shape")]);
         assert_eq!(same.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
         import(&same, RESTORE).await.unwrap();
     }
@@ -591,8 +589,8 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
 
 /// Every older store version `describe` lists as readable has a recorded
 /// snapshot of that version, which installs into a current store. The
-/// product table has no older version yet, so the list is empty; the test
-/// makes an added entry without its recording fail.
+/// product table lists store 113 (recorded from the build before migration
+/// 114); the test makes an added entry without its recording fail.
 #[tokio::test]
 async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
     let current = i64::from(SCHEMA_VERSION);
@@ -789,7 +787,7 @@ async fn the_previous_build_reads_every_journal_a_restore_writes() {
     }
 }
 
-/// Every sample recorded before 0.4.2 (`mc-agent-data-samples-v3`, the wire
+/// Every sample recorded before 0.4.2 (`mc-agent-data-samples-v4`, the wire
 /// samples included) decodes with this build's contract types and encodes
 /// back to the same members: without `sourceCutId` and `formats` the wire is
 /// unchanged.
@@ -798,7 +796,7 @@ fn the_samples_before_0_4_2_read_back_unchanged() {
     use crate::agent_data::sample_files as files;
 
     let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/mc-agent-data-samples-v3");
+        .join("testdata/mc-agent-data-samples-v4");
     let mut names: Vec<String> = std::fs::read_dir(&folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -838,4 +836,175 @@ fn the_samples_before_0_4_2_read_back_unchanged() {
         }
     }
     assert_eq!(checked, names.len(), "every sample is read back");
+}
+
+/// A retire of an archived chat (closed here by the archive's release, its
+/// rows kept until a restore) still deletes it: a chat released from this
+/// computer is no longer served here, so the retire does not wait for it as
+/// for a move in progress. A restore of that chat afterwards is refused,
+/// because the retire has closed its id on this computer, and writes
+/// nothing.
+#[tokio::test]
+async fn a_retired_archived_chat_is_deleted_and_its_restore_is_refused() {
+    const AGENT: &str = "agent-retired-archive";
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.conn()
+        .execute(
+            "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
+             VALUES (?1, ?2, 's1', ?3, 'head', 1)",
+            rusqlite::params![RUNNER, HARNESS, AGENT],
+        )
+        .unwrap();
+    a.archive(ARCHIVED, &["s1"]).await;
+    assert_eq!(a.gate("s1"), Err(SESSION_MOVED));
+    let summaries = |machine: &Machine| -> i64 {
+        machine
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM compartments WHERE session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(summaries(&a) > 0, "the archive keeps the chat's rows here");
+
+    let retire = crate::retire::Retire::new(
+        crate::retire::tests::support_tests::nothing_listed(),
+        a.module.retire_host().unwrap(),
+    );
+    let named = std::collections::BTreeSet::from([AGENT.to_owned()]);
+    let done = retire.delete_chat(AGENT, "s1", &named).await.unwrap();
+    assert_eq!(done, crate::retire::Done::Deleted);
+    assert_eq!(
+        crate::retire::rows::decided(&a.conn(), "s1")
+            .unwrap()
+            .map(|(state, _)| state)
+            .as_deref(),
+        Some("deleted")
+    );
+    assert_eq!(summaries(&a), 0);
+
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    let before = dump(&a.conn());
+    let refused = a
+        .restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert!(format!("{refused:?}").contains("retired"), "{refused:?}");
+    assert_eq!(a.moving("s1"), None);
+    assert_eq!(summaries(&a), 0);
+    assert_eq!(dump(&a.conn()), before);
+}
+
+/// The bytes the archive under `cut` holds for session `session`, as its
+/// release left them on the door.
+fn archived_bytes(machine: &Machine, cut: &str, session: &str) -> Vec<u8> {
+    let stream = source::session_ref(&key(session));
+    let door = machine.shared.door.lock().unwrap();
+    let (end, _) = door.sealed[&(cut.to_owned(), stream.clone())].clone();
+    door.streams[&stream][..end].to_vec()
+}
+
+/// What a chat left in a store after an install, to compare two installs:
+/// its carried rows, its rows in the message search index, and its state in
+/// `sessions.db`.
+fn installed(machine: &Machine, session: &str) -> (snapshot::Fingerprint, Vec<String>, Value) {
+    let conn = machine.conn();
+    let mut statement = conn
+        .prepare("SELECT * FROM message_history_fts WHERE session_id = ?1")
+        .unwrap();
+    let width = statement.column_count();
+    let mut search: Vec<String> = statement
+        .query_map([session], |row| {
+            (0..width)
+                .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap()
+        .map(|row| format!("{:?}", row.unwrap()))
+        .collect();
+    search.sort();
+    let state = crate::agent_data::Host::state_rows(&machine.module, &key(session)).unwrap();
+    (machine.fingerprint(session), search, state)
+}
+
+/// Import and activate the snapshot `bytes` into a computer that never held
+/// its chat, as a restore from a file does.
+async fn install_into_new(bytes: &[u8]) -> Machine {
+    let header = snapshot::decode(bytes).unwrap().header;
+    let (a, c) = machines(&[header.session.as_str()]);
+    seal_snapshot(&a.shared, RESTORE, &header.session, bytes);
+    c.restore("import", RESTORE, None, &[header.session.as_str()])
+        .await
+        .unwrap();
+    c.restore("activate", RESTORE, None, &[header.session.as_str()])
+        .await
+        .unwrap();
+    c
+}
+
+/// An archive the build before migration 114 wrote (store 113, recorded from
+/// that build in `testdata/agent-data-snapshot-versions`) installs here and
+/// leaves its chat as an archive of the same chat written by this build
+/// does: the same rows, search text and state.
+#[tokio::test]
+async fn an_archive_written_at_store_113_installs_as_one_written_at_114() {
+    let recorded = std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/agent-data-snapshot-versions/context-db-113.snapshot"),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot::decode(&recorded).unwrap().header.schema_version,
+        113
+    );
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.archive(ARCHIVED, &["s1"]).await;
+    let written = archived_bytes(&a, ARCHIVED, "s1");
+    assert_eq!(
+        snapshot::decode(&written).unwrap().header.schema_version,
+        i64::from(SCHEMA_VERSION)
+    );
+
+    let from_113 = install_into_new(&recorded).await;
+    let from_114 = install_into_new(&written).await;
+    assert_eq!(installed(&from_113, "s1"), installed(&from_114, "s1"));
+    assert!(
+        !installed(&from_113, "s1").1.is_empty() || !installed(&from_113, "s1").2.is_null(),
+        "the compared chat holds search text or state"
+    );
+}
+
+/// After a rollback to the build before migration 114, an archive this build
+/// wrote names store 114, which that build does not list: like any build
+/// given a snapshot of a store version newer than its own, it refuses the
+/// import with `incompatible_version` before installing anything. Chats
+/// archived while 114 ran cannot be restored on 113 until the module is
+/// updated again.
+#[tokio::test]
+async fn an_archive_of_a_newer_store_version_is_refused_before_anything_is_installed() {
+    let current = i64::from(SCHEMA_VERSION);
+    let (a, c) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    seal_snapshot(
+        &a.shared,
+        RESTORE,
+        "s1",
+        &snapshot_at(&a, "s1", current + 1),
+    );
+    let before = dump(&c.conn());
+    let refused = c
+        .restore("import", RESTORE, None, &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "incompatible_version");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"found": formats::format(current + 1), "required": formats::format(current)}))
+    );
+    assert_eq!(c.moving("s1"), None);
+    assert_eq!(dump(&c.conn()), before);
 }

@@ -379,6 +379,26 @@ impl std::fmt::Display for ChangeError {
 
 impl std::error::Error for ChangeError {}
 
+/// What [`Journal::activated_imports`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Imports {
+    Read(Vec<Import>),
+    /// A change was being written: read again later.
+    Busy,
+    /// The journal can't be read.
+    Unreadable(String),
+}
+
+/// One session an activated import installed, with the ref of its move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    pub ref_kind: String,
+    pub reference: String,
+    pub runner: String,
+    pub harness: String,
+    pub session: String,
+}
+
 /// The journal and its gate.
 #[derive(Debug)]
 pub struct Journal {
@@ -507,6 +527,61 @@ impl Journal {
         self.gate.upgrade_switch(guard.token());
     }
 
+    /// Every session an activated import installed on this machine, with
+    /// the ref of its move: a read-only look under the journal lock. A
+    /// change being made holds that lock from its read to its gate update,
+    /// so this never sees one half done; while one is being made it answers
+    /// [`Imports::Busy`] instead of waiting. A cut that was aborted, or
+    /// staged and not activated, installed nothing and is not listed.
+    pub fn activated_imports(&self) -> Imports {
+        let contents = match self.contents.try_lock() {
+            Ok(contents) => contents,
+            Err(std::sync::TryLockError::WouldBlock) => return Imports::Busy,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Imports::Unreadable("the journal lock is poisoned".into())
+            }
+        };
+        let Some(contents) = contents.as_ref() else {
+            return Imports::Unreadable("the move journal cannot be read".into());
+        };
+        Imports::Read(
+            contents
+                .cuts
+                .values()
+                .filter(|cut| cut.step == Step::Activated)
+                .flat_map(|cut| cut.imported.iter())
+                .map(|one| Import {
+                    ref_kind: one.ref_kind.clone(),
+                    reference: one.reference.clone(),
+                    runner: one.runner.clone(),
+                    harness: one.harness.clone(),
+                    session: one.session.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Run `look` while holding the journal lock, so the Gate's move holds
+    /// it reads are the journal's as last made durable, and no change is
+    /// half made.
+    ///
+    /// This is one half of the order between a retire and a move that
+    /// would stage a chat (a restore's `import`, a move-in). The retire
+    /// first sets its hold on the chat id in the Gate, then looks whether a
+    /// move holds the chat through this lock
+    /// ([`crate::retire::ModuleHost`]'s `frozen`). The import's journal
+    /// edit runs under the same lock and, before it records the chat
+    /// staged, checks the retire's hold (`receiver::import`). So either the
+    /// edit ran first, and the retire's look sees the move and the retire
+    /// waits for a later round; or the hold was set first, and the edit
+    /// refuses, removes the file it staged and records nothing. Lock order:
+    /// this lock first, then the Gate's own locks; nothing takes this lock
+    /// while it holds a Gate lock.
+    pub fn under_lock<R>(&self, look: impl FnOnce() -> R) -> R {
+        let _held = self.contents.lock().expect("agent-data journal");
+        look()
+    }
+
     /// Make one change durable, then update the gate to match. The lock is
     /// held from reading the current contents until the gate is updated, so
     /// two changes never lose each other, whichever cuts they touch. If the
@@ -620,3 +695,7 @@ fn log_held(contents: &Contents, agent_data: bool) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "journal_imports_tests.rs"]
+mod imports_tests;

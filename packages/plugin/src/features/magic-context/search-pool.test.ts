@@ -10,7 +10,11 @@ import {
     warmCompartmentChunkSearchPool,
 } from "./compartment-chunk-embedding";
 import { cosineSimilarity } from "./memory/embedding";
-import { baseSearchPool, measureSearchBlock, searchPoolFixture } from "./search-pool-fixture";
+import {
+    baseSearchPool,
+    measureSearchBlockWithClock,
+    searchPoolFixture,
+} from "./search-pool-fixture";
 
 const load = (db: Database, date: { from: number; to: number } | null = null) =>
     loadCompartmentChunkEmbeddingsForSearch(db, "session", "/project", "model", date);
@@ -514,44 +518,87 @@ test("250 seeded searches equal base SQL rows, ids, ordering and exact scores af
 scaleTest(
     "cold full rebuild returns every row across cooperative slices",
     async (slow) => {
-        const count = slow ? 15000 : 128;
-        const fixture = searchPoolFixture(count, slow ? 4096 : 64);
-        try {
-            const result = await measureSearchBlock(() => load(fixture.db));
-            expect(result.value).toHaveLength(count);
-            console.log(
-                `search-pool cold: max=${result.maximum.toFixed(2)}ms cpu-at-max=${result.cpuMsAtMaximum.toFixed(2)}ms (${result.cpuSource}) total=${result.elapsed.toFixed(2)}ms`,
-            );
-            if (slow) expect(result.maximum).toBeLessThan(50);
-        } finally {
-            fixture.close();
-            _resetCompartmentChunkSearchCacheForTests();
+        for (const count of slow ? [7500, 15000] : [128, 256]) {
+            const fixture = searchPoolFixture(count, slow ? 4096 : 64);
+            const prepare = fixture.db.prepare.bind(fixture.db);
+            const observed = { probeRows: 0, vectorRows: 0, largestProbe: 0, largestRead: 0 };
+            let readsThisTurn = 0;
+            let maxReadsPerTurn = 0;
+            const observe = spyOn(fixture.db, "prepare").mockImplementation((sql: string) => {
+                const stmt = prepare(sql);
+                const probe = sql.includes("length(e.vector) AS vectorBytes");
+                if (!probe && !sql.includes("e.id IN (")) return stmt;
+                const all = stmt.all.bind(stmt);
+                stmt.all = (...args) => {
+                    const rows = all(...args);
+                    if (readsThisTurn === 0)
+                        setImmediate(() => {
+                            readsThisTurn = 0;
+                        });
+                    maxReadsPerTurn = Math.max(maxReadsPerTurn, ++readsThisTurn);
+                    if (probe) {
+                        observed.probeRows += rows.length;
+                        observed.largestProbe = Math.max(observed.largestProbe, rows.length);
+                    } else {
+                        observed.vectorRows += rows.length;
+                        observed.largestRead = Math.max(observed.largestRead, rows.length);
+                    }
+                    return rows;
+                };
+                return stmt;
+            });
+            try {
+                expect(await load(fixture.db)).toHaveLength(count);
+                expect(observed.probeRows).toBe(count);
+                expect(observed.vectorRows).toBe(count);
+                expect(observed.largestProbe).toBeLessThanOrEqual(512);
+                expect(observed.largestRead).toBeLessThanOrEqual(16);
+                expect(maxReadsPerTurn).toBe(1);
+            } finally {
+                observe.mockRestore();
+                fixture.close();
+                _resetCompartmentChunkSearchCacheForTests();
+            }
         }
     },
     30000,
 );
 
 slowOnlyTest("heartbeat CPU samples observe synchronous busy work", async () => {
-    const measured = await measureSearchBlock(() => {
-        let value = 1;
-        for (let i = 0; i < 20_000_000; i++) value = (Math.imul(value, 1664525) + 1013904223) | 0;
-        return value;
-    }, "CPU counter calibration");
-    expect(measured.value).not.toBe(0);
-    expect(measured.totalCpuMs).toBeGreaterThan(1);
-    expect(measured.maximumCpuMs).toBeGreaterThan(1);
-    console.log(
-        `heartbeat CPU calibration: source=${measured.cpuSource} total=${measured.totalCpuMs.toFixed(2)}ms max=${measured.maximumCpuMs.toFixed(2)}ms`,
+    let now = 0;
+    let cpu = { user: 0, system: 0 };
+    const measured = await measureSearchBlockWithClock(
+        () => {
+            now = 60;
+            cpu = { user: 3_000, system: 2_000 };
+            return 4;
+        },
+        "CPU counter calibration",
+        { now: () => now, read: () => cpu, source: "scripted CPU" },
     );
+    expect(measured).toMatchObject({
+        value: 4,
+        maximum: 60,
+        totalCpuMs: 5,
+        maximumCpuMs: 5,
+        cpuMsAtMaximum: 5,
+        outliers: [{ wallMs: 60, cpuMs: 5, cpuSource: "scripted CPU" }],
+    });
 });
 
 slowOnlyTest("heartbeat stops sampling when the measured operation ends", async () => {
-    const measured = await measureSearchBlock(() => 4, "short measurement");
-    const before = measured.outliers.slice();
-    const started = performance.now();
-    let value = 1;
-    while (performance.now() - started < 60) value = (Math.imul(value, 1664525) + 1013904223) | 0;
-    expect(Number.isInteger(value)).toBe(true);
+    let reads = 0;
+    const measured = await measureSearchBlockWithClock(() => 4, "short measurement", {
+        now: () => 0,
+        read: () => {
+            reads++;
+            return { user: 0, system: 0 };
+        },
+        source: "scripted CPU",
+    });
+    expect(measured.value).toBe(4);
+    const before = reads;
+    expect(before).toBeGreaterThan(0);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(measured.outliers).toEqual(before);
+    expect(reads).toBe(before);
 });

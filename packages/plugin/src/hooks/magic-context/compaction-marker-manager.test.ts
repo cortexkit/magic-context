@@ -46,7 +46,9 @@ import { createTagger } from "../../features/magic-context/tagger";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
+import { observeSqliteBusy, startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import {
     applyDeferredCompactionMarker as applyDeferredOriginal,
     checkCompactionMarkerConsistency,
@@ -911,29 +913,31 @@ describe("applyDeferredCompactionMarker — outcomes", () => {
             targetEndMessageId: "msg-old-boundary",
         };
         insertMarkerRows(opencodeDb, "ses-lock", oldState);
-        closeQuietly(opencodeDb);
 
         const db = openDatabase();
         insertCompartment(db, "ses-lock", 10, "msg-boundary");
         db.prepare("INSERT INTO session_meta (session_id) VALUES (?)").run("ses-lock");
         setPersistedCompactionMarkerState(db, "ses-lock", oldState);
 
-        const locker = new Database(join(dataHome, "opencode", "opencode.db"));
-        locker.exec("BEGIN IMMEDIATE");
+        const path = opencodeDb.filename;
+        const probe = observeSqliteBusy(
+            (sql, method, connection) =>
+                method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
+        );
+        // Candidate discovery must be ready before we test writer admission.
+        // The controlled clock stops its watchdog, so discovery can only
+        // finish with the worker's reply and never by a timeout.
+        const clock = startSqliteRetryClock();
+        let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
         const logged = spyOn(logger, "log").mockImplementation(() => {});
         try {
-            const startedAt = Date.now();
-            const outcome = await applyDeferredCompactionMarker(
-                db,
-                "ses-lock",
-                makePending(),
-                dataHome,
-            );
+            expect(await prepareCompactionMarkerCandidates("ses-lock")).toBe(true);
+            locker = await startGatedSqliteWriteLocker(path);
+            const outcome = applyDeferredOriginal(db, "ses-lock", makePending(), dataHome);
             expect(outcome.kind).toBe("retryable-failure");
             expect(outcome).toMatchObject({ cut: "definitely-no-cut" });
-            // Marker publication is retryable; a busy host must not stall the
-            // consuming pass for the old five-second native timeout.
-            expect(Date.now() - startedAt).toBeLessThan(1000);
+            expect(probe.timeouts).toEqual([250]);
+            expect(probe.errors).toEqual([expect.objectContaining({ code: "SQLITE_BUSY" })]);
             expect(
                 logged.mock.calls.some(([message]) =>
                     /sqlite writer site=compaction-marker-replace .*acquire_ms=\d+ hold_ms=0 .*outcome=not_acquired/.test(
@@ -941,32 +945,34 @@ describe("applyDeferredCompactionMarker — outcomes", () => {
                     ),
                 ),
             ).toBe(true);
+            expect(
+                opencodeDb
+                    .prepare("SELECT COUNT(*) AS n FROM message WHERE id = ?")
+                    .get(oldState.summaryMessageId),
+            ).toEqual({ n: 1 });
+            expect(
+                opencodeDb
+                    .prepare("SELECT COUNT(*) AS n FROM part WHERE id IN (?, ?)")
+                    .get(oldState.compactionPartId, oldState.summaryPartId),
+            ).toEqual({ n: 2 });
+            expect(getPersistedCompactionMarkerState(db, "ses-lock")).toEqual(oldState);
+
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            // Retry the same pending publication after the independent writer exits.
+            expect(
+                (await applyDeferredCompactionMarker(db, "ses-lock", makePending(), dataHome)).kind,
+            ).toBe("applied");
+            expect(getPersistedCompactionMarkerState(db, "ses-lock")?.boundaryOrdinal).toBe(10);
         } finally {
             logged.mockRestore();
-            locker.exec("ROLLBACK");
-            closeQuietly(locker);
+            locker?.release();
+            await locker?.exited;
+            closeQuietly(opencodeDb);
+            probe.restore();
+            clock.restore();
         }
-
-        const inspect = new Database(join(dataHome, "opencode", "opencode.db"));
-        expect(
-            inspect
-                .prepare("SELECT COUNT(*) AS n FROM message WHERE id = ?")
-                .get(oldState.summaryMessageId),
-        ).toEqual({ n: 1 });
-        expect(
-            inspect
-                .prepare("SELECT COUNT(*) AS n FROM part WHERE id IN (?, ?)")
-                .get(oldState.compactionPartId, oldState.summaryPartId),
-        ).toEqual({ n: 2 });
-        closeQuietly(inspect);
-        expect(getPersistedCompactionMarkerState(db, "ses-lock")).toEqual(oldState);
-        // Releasing the competing writer allows the unchanged request to heal
-        // on the next pass, rather than losing the marker publication.
-        expect(
-            (await applyDeferredCompactionMarker(db, "ses-lock", makePending(), dataHome)).kind,
-        ).toBe("applied");
-        expect(getPersistedCompactionMarkerState(db, "ses-lock")?.boundaryOrdinal).toBe(10);
-    }, 10_000);
+    });
 
     it("rolls direct publication replacement back when insertion fails", async () => {
         const dataHome = useTempDataHome("direct-marker-atomic-rollback-");
@@ -1606,21 +1612,47 @@ describe("recoverable two-store marker publication", () => {
 
     it("keeps a pending host commit uncertain when its recovery cannot acquire the host lock", async () => {
         const { home, sid, oc, db } = fixture();
-        failFinalization(db);
-        expect((await applyDeferredCompactionMarker(db, sid, first, home)).kind).toBe(
-            "retryable-failure",
+        const path = oc.filename;
+        const probe = observeSqliteBusy(
+            (sql, method, connection) =>
+                method === "exec" && sql === "BEGIN IMMEDIATE" && connection.filename === path,
         );
-        const before = hostRows(oc);
-        oc.exec("BEGIN IMMEDIATE");
+        const clock = startSqliteRetryClock();
+        let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
         try {
+            failFinalization(db);
             expect(await applyDeferredCompactionMarker(db, sid, first, home)).toMatchObject({
                 kind: "retryable-failure",
                 cut: "uncertain",
             });
+            const before = hostRows(oc);
+            const pending = markerJson(db, sid);
+            db.exec("DROP TRIGGER fail_finalization");
+            expect(await prepareCompactionMarkerCandidates(sid)).toBe(true);
+            probe.timeouts.length = 0;
+            locker = await startGatedSqliteWriteLocker(path);
+            expect(applyDeferredOriginal(db, sid, first, home)).toMatchObject({
+                kind: "retryable-failure",
+                cut: "uncertain",
+            });
+            expect(probe.timeouts).toEqual([250]);
+            expect(probe.errors).toEqual([expect.objectContaining({ code: "SQLITE_BUSY" })]);
+            expect(markerJson(db, sid)).toBe(pending);
+            expect(hostRows(oc)).toEqual(before);
+
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            expect((await applyDeferredCompactionMarker(db, sid, first, home)).kind).toBe(
+                "applied",
+            );
+            expect(getPersistedCompactionMarkerState(db, sid)?.boundaryOrdinal).toBe(10);
             expect(hostRows(oc)).toEqual(before);
         } finally {
-            oc.exec("ROLLBACK");
+            locker?.release();
+            await locker?.exited;
             closeQuietly(oc);
+            probe.restore();
+            clock.restore();
         }
     });
 

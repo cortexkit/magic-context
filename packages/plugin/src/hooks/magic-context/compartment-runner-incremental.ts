@@ -85,6 +85,7 @@ import {
     queuePreparedCompartmentDrops,
 } from "./compartment-runner-drop-queue";
 import {
+    configuredHistorianFallbacks,
     resolveHiddenCompletionExecutor,
     runValidatedHistorianPass,
 } from "./compartment-runner-historian";
@@ -376,6 +377,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
     // already waited for the canonical ordinal warm-up; this wait is normally
     // instant and covers a run started any other way.
     const ordinalsReady = await prepareRawSessionOrdinals(sessionId);
+    if (deps.isHistorianInstanceDisposed?.()) {
+        updateSessionMeta(db, sessionId, { compartmentInProgress: false });
+        return;
+    }
     let completedSuccessfully = false;
     // Set at COMMIT of the publish transaction. From then on the new compartments are
     // durable and already signaled, so a later throw is a failed side step, not a
@@ -668,6 +673,11 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 }
                 throw error;
             }
+            if (deps.isHistorianInstanceDisposed?.()) {
+                telemetry.status = "noop";
+                telemetry.failureReason = "hidden_instance_disposed";
+                return;
+            }
             if (checked.kind === "not-ready") {
                 deferUntilOrdinalsReady(`boundary validation ${checked.reason}`);
                 return;
@@ -795,15 +805,18 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // Size the prompt to the producer model before reserving drain budget or
         // reading the chunk: the fixed prompt parts and the output reserve come off
         // the window first, and the chunk gets what is left.
-        const producerModel = toModelEntry(deps.model)?.model ?? deps.fallbackModelId;
-        const producerWindow = resolveHistorianProducerWindow(
-            producerModel,
+        const configuredFallbacks = configuredHistorianFallbacks({
+            model: deps.model,
+            fallbackModels: deps.fallbackModels,
+        });
+        const configuredPrimary = toModelEntry(deps.model)?.model;
+        const firstModel = configuredPrimary ?? deps.fallbackModelId;
+        const firstWindow = resolveHistorianProducerWindow(
+            firstModel,
             deps.historianMaxOutputTokens,
             deps.historianContextLimit,
+            configuredFallbacks !== undefined,
         );
-        const producerContext = producerWindow.contextLimitTokens;
-        const producerLimits = { input: producerWindow.inputLimitTokens };
-        const producerReserve = producerWindow.maxOutputTokens;
         // Direct callers may not have the transform's host-resolved directory.
         const parentSessionResponse = await client?.session
             .get({ path: { id: sessionId } })
@@ -862,15 +875,24 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const anchoredFacts = turnOneLane === "enabled" && memoryEnabled;
         // Every configured attempt sends this same prompt, so size it for each
         // of their windows too, resolved as their pre-send check resolves them.
-        const fallbackWindows = [
-            ...(deps.fallbackModels ?? []).map((entry) => toModelEntry(entry)?.model),
-            ...(toModelEntry(deps.model) ? [] : [deps.fallbackModelId]),
-        ]
-            .filter((key): key is string => typeof key === "string" && key !== producerModel)
-            .map((key) => resolveHistorianProducerWindow(key, deps.historianMaxOutputTokens));
+        const fallbackKeys = configuredFallbacks
+            ? configuredFallbacks.map((entry) => entry.model)
+            : (deps.fallbackModels ?? [])
+                  .map((entry) => toModelEntry(entry)?.model)
+                  .filter((key): key is string => typeof key === "string" && key !== firstModel);
+        const fallbackWindows = fallbackKeys.map((key) =>
+            resolveHistorianProducerWindow(
+                key,
+                deps.historianMaxOutputTokens,
+                undefined,
+                configuredFallbacks !== undefined,
+            ),
+        );
         const promptFit = fitHistorianPrompt({
-            window: producerWindow,
+            window: firstWindow,
             fallbackWindows,
+            skipUnfitCandidates: configuredFallbacks !== undefined,
+            deferHintSkips: true,
             systemPrompt: historianSystem(turnOneLane === "enabled", deps.language),
             requestedChunkTokens: historianChunkTokens,
             sessionId,
@@ -914,6 +936,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             await notifyCountedFailure(failCount, buildHistorianWindowTooSmallNotice());
             return;
         }
+        const producerWindow =
+            [firstWindow, ...fallbackWindows].find((_, index) => !promptFit.skipped?.has(index)) ??
+            firstWindow;
+        const producerModel = producerWindow.modelKey;
+        const producerContext = producerWindow.contextLimitTokens;
+        const producerLimits = { input: producerWindow.inputLimitTokens };
+        const producerReserve = producerWindow.maxOutputTokens;
         const chunkTokens = promptFit.chunkTokens;
         if (promptFit.trimmed || chunkTokens < historianChunkTokens) {
             sessionLog(
@@ -1045,6 +1074,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         });
         if (
             deps.historianContextLimit !== undefined &&
+            producerWindow === firstWindow &&
             producerInputTokenLimit(producerContext, producerReserve, producerLimits.input) ===
                 undefined
         ) {
@@ -1091,12 +1121,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             return;
         }
 
-        // Past every synchronous no-op early-return and immediately before the
-        // first `await` (client.session.get below): we are now committed to a
-        // real historian pass. Signal the caller so startCompartmentAgent keeps
-        // the active-run registration; a synchronous no-op above never reaches
-        // here, so its lingering registration is cleared instead of blocking the
-        // same transform pass's pending-op drain.
+        // The chunk is ready to send. Keep the active-run registration past this
+        // point; a pass that found no chunk must not hold the pending-op drain.
         historianRunStarted = true;
         deps.onHistorianRunStarted?.();
         if (deps.recoveryTriggerReason) {
@@ -1214,6 +1240,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             model: deps.model,
             fallbackModelId: deps.fallbackModelId,
             fallbackModels: deps.fallbackModels,
+            windowDecisions: configuredFallbacks ? promptFit : undefined,
             twoPass: deps.historianTwoPass,
             language: deps.language,
             retainChild: anchoredFacts,
@@ -1252,10 +1279,9 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             return;
         }
-        // A window refusal here comes from a fallback too small to hold even a
-        // minimal prompt (every other chain model was fitted above). Treat it like
-        // any other failed pass: count it, notify, and keep
-        // the reserved drain budget spent so the next trigger does not retry at once.
+        // The check that runs right before each send can still refuse a prompt
+        // that passed the sizing above. Count that as a failed pass and keep
+        // the retry throttle, like any other failure.
         if (!validatedPass.ok) {
             if (
                 validatedPass.failureReason !== "outcome_unknown" &&

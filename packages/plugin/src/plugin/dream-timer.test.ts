@@ -26,6 +26,7 @@ import * as logger from "../shared/logger";
 import type { StatusDetail } from "../shared/rpc-types";
 import { statusSummaryFromDetail } from "../shared/status-summary";
 import { createTestTempDirFromPath } from "../shared/test-temp-dir";
+import * as bootQuiet from "./boot-quiet";
 import {
     _isDreamTimerTickInFlightForTests,
     _resetDreamTimerForTests,
@@ -36,7 +37,10 @@ import {
 async function waitForMaintenanceTick(): Promise<void> {
     const deadline = performance.now() + 5000;
     while (_isDreamTimerTickInFlightForTests() && performance.now() < deadline) await Bun.sleep(1);
-    expect(_isDreamTimerTickInFlightForTests()).toBe(false);
+    expect(
+        _isDreamTimerTickInFlightForTests(),
+        "Watchdog: waiting for the maintenance tick to finish",
+    ).toBe(false);
 }
 
 /**
@@ -877,13 +881,16 @@ describe("dreamer tick stage containment", () => {
     // SQLITE_BUSY) must not escape as an unhandled rejection, which can end the
     // host process.
     test("contains a failure in a project's startup maintenance run", async () => {
+        // The maintenance timer only borrows a handle already opened at boot.
+        const db = timerDb();
+        clearDreamerTickFailure(db);
         const timeoutCallbacks: Array<() => void> = [];
-        const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
-            callback: () => void,
-        ) => {
-            timeoutCallbacks.push(callback);
-            return { unref: () => {} };
-        }) as unknown as typeof setTimeout);
+        const startupTimer = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation(
+            (callback) => {
+                timeoutCallbacks.push(callback);
+                return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+            },
+        );
         const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(
             (() => undefined) as typeof clearTimeout,
         );
@@ -914,23 +921,26 @@ describe("dreamer tick stage containment", () => {
                     throw new Error("SQLITE_BUSY: database is locked");
                 },
             });
-            // Fire the startup tick, then the per-project startup run it schedules.
-            for (let fired = 0; fired < 10 && timeoutCallbacks.length > 0; fired += 1) {
-                const callback = timeoutCallbacks.shift();
-                callback?.();
-                for (let attempt = 0; attempt < 50; attempt += 1) await Bun.sleep(0);
-            }
-            for (let attempt = 0; attempt < 20; attempt += 1) await Bun.sleep(1);
+            // The first timer starts the startup tick. Its completion leaves
+            // the project's own maintenance callback ready to be delivered.
+            expect(timeoutCallbacks).toHaveLength(1);
+            timeoutCallbacks.shift()!();
+            await waitForMaintenanceTick();
+            expect(timeoutCallbacks).toHaveLength(1);
+            timeoutCallbacks.shift()!();
+            // Let the mock registration rejection and its handler run before
+            // checking the durable outcome and any unhandled rejection.
+            await new Promise<void>((resolve) => setImmediate(resolve));
 
             expect(unhandled).toEqual([]);
-            const failure = getDreamerTickFailure(timerDb());
+            const failure = getDreamerTickFailure(db);
             expect(failure?.stage).toBe("project git:startup-throws");
             expect(failure?.message).toContain("SQLITE_BUSY");
         } finally {
             process.off("unhandledRejection", onUnhandled);
             cleanup?.();
             restoreStages();
-            setTimeoutSpy.mockRestore();
+            startupTimer.mockRestore();
             clearTimeoutSpy.mockRestore();
             setIntervalSpy.mockRestore();
             clearIntervalSpy.mockRestore();

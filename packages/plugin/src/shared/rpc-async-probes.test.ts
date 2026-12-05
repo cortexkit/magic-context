@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import type { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import {
     inspectProcessesAsync,
 } from "./rpc-utils";
 import { Database } from "./sqlite";
+import { startGatedSqliteWriteLocker } from "./sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "./test-temp-dir";
 
 afterEach(() => {
@@ -24,37 +25,40 @@ afterEach(() => {
     __setAsyncProcessProbeForTests();
 });
 
+const heartbeat = () => new Promise<void>((resolve) => setImmediate(resolve));
+
 test("async Windows inspection bypasses slow synchronous probes and shares a bounded snapshot", async () => {
     let synchronousCalls = 0;
     const slow = (() => {
         synchronousCalls++;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
         return "";
     }) as typeof execFileSync;
     __setRpcIdentityTestHooks({
         platform: "win32",
         execFileSync: slow,
         processListExecFileSync: slow,
+        nowMs: () => 1,
     });
-    let release!: (value: string) => void;
+    const probe = Promise.withResolvers<string>();
     let calls = 0;
     __setAsyncProcessProbeForTests(async (file, _args, timeout) => {
         expect(file).toBe("powershell");
         expect(timeout).toBe(5000);
         calls++;
-        return new Promise<string>((resolve) => {
-            release = resolve;
-        });
+        return probe.promise;
     });
     const first = inspectProcessesAsync();
     const second = inspectProcessesAsync();
     expect(second).toBe(first);
-    const heartbeat = await Promise.race([
-        first.then(() => "probe"),
-        new Promise<string>((resolve) => setTimeout(() => resolve("heartbeat"), 10)),
-    ]);
-    expect(heartbeat).toBe("heartbeat");
-    release(
+    let completed = false;
+    void first.then(() => {
+        completed = true;
+    });
+    await heartbeat();
+    expect(calls).toBe(1);
+    expect(synchronousCalls).toBe(0);
+    expect(completed).toBe(false);
+    probe.resolve(
         JSON.stringify([
             {
                 ProcessId: 12345,
@@ -74,7 +78,7 @@ test("async Windows inspection bypasses slow synchronous probes and shares a bou
 });
 
 test("offline process inspection can bypass a cached snapshot", async () => {
-    __setRpcIdentityTestHooks({ platform: "win32" });
+    __setRpcIdentityTestHooks({ platform: "win32", nowMs: () => 1 });
     let calls = 0;
     __setAsyncProcessProbeForTests(async () => {
         calls++;
@@ -99,7 +103,7 @@ test("offline process inspection can bypass a cached snapshot", async () => {
 });
 
 test("async Windows inspection bounds CIM and tasklist fallback and caches failure", async () => {
-    __setRpcIdentityTestHooks({ platform: "win32" });
+    __setRpcIdentityTestHooks({ platform: "win32", nowMs: () => 1 });
     const calls: Array<[string, number]> = [];
     __setAsyncProcessProbeForTests(async (file, _args, timeout) => {
         calls.push([file, timeout]);
@@ -123,51 +127,62 @@ test("boot storage wait stays responsive with a locked v90 store and slow Window
     seeded.exec(
         "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY); INSERT INTO schema_migrations VALUES(90)",
     );
-    seeded.exec("BEGIN IMMEDIATE");
+    seeded.exec("PRAGMA busy_timeout=0");
+    const locker = await startGatedSqliteWriteLocker(dbPath);
     mkdirSync(join(root, "rpc", "blocker"), { recursive: true });
     writeFileSync(
         join(root, "rpc", "blocker", "port-12345.json"),
         JSON.stringify({
             pid: 12345,
             port: 43123,
-            started_at: Date.now(),
+            started_at: Date.parse("2026-01-02T00:00:00Z"),
             kind: "OpenCode server",
         }),
     );
     let syncCalls = 0;
     const slow = (() => {
         syncCalls++;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
         return "";
     }) as typeof execFileSync;
     __setRpcIdentityTestHooks({
         platform: "win32",
         execFileSync: slow,
         processListExecFileSync: slow,
+        nowMs: () => Date.parse("2026-01-02T00:00:00Z"),
     });
-    let release!: (value: string) => void;
-    __setAsyncProcessProbeForTests(
-        () =>
-            new Promise<string>((resolve) => {
-                release = resolve;
-            }),
-    );
+    const probe = Promise.withResolvers<string>();
+    let calls = 0;
+    __setAsyncProcessProbeForTests(() => {
+        calls++;
+        return probe.promise;
+    });
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     try {
+        // The migration guard should refuse before needing a writer. Verify a
+        // writer really is blocked throughout the asynchronous probe.
+        expect(() => seeded.exec("BEGIN IMMEDIATE")).toThrow(
+            expect.objectContaining({ code: "SQLITE_BUSY" }),
+        );
         const gate = createV2StorageGate({
             open: () => openDatabaseAsync({ dbPath, busyTimeoutMs: 0 }),
         });
-        const started = performance.now();
         const boot = probeV2StorageAtBoot(gate);
         const opening = gate.probe();
-        expect(
-            await Promise.race([
-                opening.then(() => "opened"),
-                new Promise<string>((resolve) => setTimeout(() => resolve("responsive"), 10)),
-            ]),
-        ).toBe("responsive");
-        expect(performance.now() - started).toBeLessThan(300);
+        let opened = false;
+        let bootFinished = false;
+        void opening.then(() => {
+            opened = true;
+        });
+        void boot.then(() => {
+            bootFinished = true;
+        });
+        await heartbeat();
+        expect(calls).toBe(1);
+        expect(syncCalls).toBe(0);
+        expect(opened).toBe(false);
+        expect(bootFinished).toBe(false);
         expect(gate.current()).toBeUndefined();
-        release(
+        probe.resolve(
             JSON.stringify([
                 {
                     ProcessId: 12345,
@@ -182,12 +197,17 @@ test("boot storage wait stays responsive with a locked v90 store and slow Window
         expect(gate.reason()?.kind).toBe("migration_guard");
         expect(getMigrationOnOpenRefusal()?.serverPids).toEqual([12345]);
         expect(syncCalls).toBe(0);
-        const checked = new Database(dbPath);
         expect(
-            checked.prepare("SELECT MAX(version) AS version FROM schema_migrations").get(),
+            seeded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get(),
         ).toEqual({ version: 90 });
-        checked.close();
+        locker.release();
+        expect(await locker.exited).toBe(0);
+        expect(() => seeded.exec("BEGIN IMMEDIATE; ROLLBACK")).not.toThrow();
     } finally {
+        probe.resolve("[]");
+        jest.useRealTimers();
+        locker.release();
+        await locker.exited;
         seeded.close();
         rmSync(root, { recursive: true, force: true });
     }

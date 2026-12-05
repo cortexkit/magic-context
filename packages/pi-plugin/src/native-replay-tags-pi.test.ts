@@ -242,7 +242,7 @@ test("frozen native replay does not authorize unrelated unsigned typed body chan
 				{ input: messages[0].providerPayload.items },
 				piPreparedStructure(messages, responsesModel, "omp"),
 			),
-		).toContain("comparison=content");
+		).toContain("comparison=assistant text");
 	} finally {
 		db.close();
 	}

@@ -444,6 +444,10 @@ pub struct Session {
     /// The reads this session made to its runner, for Setup's log line.
     /// Not saved.
     runner_reads: RunnerReads,
+    /// Whether this loaded session already queued its `session_agent` row
+    /// ([`crate::retire::record_setup`]), so later Setups queue nothing.
+    /// Not saved.
+    agent_recorded: bool,
 }
 
 /// A view the runner took (an `apply_view` it accepted, or a ride's answer)

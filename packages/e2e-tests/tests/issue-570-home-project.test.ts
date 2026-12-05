@@ -34,7 +34,7 @@ for (const allowHomeProject of [true, false]) {
                 mockProviderURL: baseURL,
                 existingEnv: env,
                 // The launcher normally sets HOME to the fixture root, not to its workdir.
-                extraEnv: { HOME: env.workdir, CFFIXED_USER_HOME: env.workdir },
+                extraEnv: { HOME: env.workdir, CFFIXED_USER_HOME: env.workdir, MAGIC_CONTEXT_LOG_SYNC: "1" },
                 magicContextConfig: {
                     allow_home_project: allowHomeProject,
                     execute_threshold_percentage: 40,
@@ -75,19 +75,34 @@ for (const allowHomeProject of [true, false]) {
             for (let i = 0; i < 10; i++) await prompt(`turn ${i}: ${ballast}`);
             mock.setDefault({ text: "big", usage: { input_tokens: 90_000, output_tokens: 20, cache_creation_input_tokens: 90_000 } });
             await prompt("turn 11: trigger historian with meaningful content");
-            mock.setDefault({ text: "after-trigger", usage: { input_tokens: 500, output_tokens: 10, cache_read_input_tokens: 500 } });
-            await prompt("turn 12: next transform pass");
 
             const dbPath = join(env.dataDir, "cortexkit", "magic-context", "context.db");
             const db = openTestDb(dbPath, { readonly: true });
             const count = () => (db.prepare("SELECT COUNT(*) as count FROM compartments WHERE session_id = ?").get(sessionId) as { count: number }).count;
             try {
                 if (allowHomeProject) {
+                    // The next transform needs the usage event, which can arrive after the reply.
+                    const usage = db.prepare("SELECT last_input_tokens FROM session_meta WHERE session_id = ?");
+                    const recordedPressure = () => (usage.get(sessionId) as { last_input_tokens: number } | null)?.last_input_tokens ?? 0;
+                    const pressureDeadline = Date.now() + 30_000;
+                    while (recordedPressure() < 90_000 && Date.now() < pressureDeadline) await Bun.sleep(100);
+                    if (recordedPressure() < 90_000) throw new Error("Watchdog waiting for the high-usage reply to be recorded");
+                }
+                mock.setDefault({ text: "after-trigger", usage: { input_tokens: 500, output_tokens: 10, cache_read_input_tokens: 500 } });
+                await prompt("turn 12: next transform pass");
+                if (allowHomeProject) {
                     const deadline = Date.now() + 30_000;
                     while (count() === 0 && Date.now() < deadline) await Bun.sleep(250);
                     expect(count()).toBeGreaterThan(0);
+                    // Publication can precede the end of the run and its diagnostic logs.
+                    const lease = db.prepare("SELECT 1 FROM compartment_state_lease WHERE session_id = ?");
+                    const leaseDeadline = Date.now() + 30_000;
+                    while (lease.get(sessionId) && Date.now() < leaseDeadline) await Bun.sleep(100);
+                    if (lease.get(sessionId)) throw new Error("Watchdog waiting for the home historian to release its lease");
                 } else {
-                    await Bun.sleep(1500);
+                    // Initialization already rejected the project binding and returned
+                    // without creating the transform or its historian.
+                    expect(readFileSync(logPath, "utf8")).toContain("not binding a project identity for this directory");
                     expect(count()).toBe(0);
                 }
                 console.log(`ISSUE570 compartment policy=${allowHomeProject} row=${JSON.stringify(db.prepare("SELECT session_id, sequence, title FROM compartments WHERE session_id = ? LIMIT 1").get(sessionId))}`);
@@ -109,7 +124,8 @@ for (const allowHomeProject of [true, false]) {
             expect(snapshot.error).toBeUndefined();
             expect(snapshot.sessionId).toBe(sessionId);
             console.log(`ISSUE570 sidebar policy=${allowHomeProject} snapshot=${JSON.stringify({ sessionId: snapshot.sessionId, disabled: snapshot.disabled, compartmentCount: snapshot.compartmentCount })}`);
-            await Bun.sleep(650);
+            // The sidebar returned and any historian has exited; synchronous
+            // logging puts their identity decisions in the file before this read.
             const lines = readFileSync(logPath, "utf8").split("\n");
             const errors = lines.filter((line) => line.includes("ProjectIdentityError"));
             const skips = lines.filter((line) => line.includes("home project memory disabled; skipping memory features"));

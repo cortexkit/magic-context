@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import { getOrCreateSessionMeta } from "@magic-context/core/features/magic-context/storage-meta";
 import * as decayRender from "@magic-context/core/hooks/magic-context/decay-render";
 import * as hostTokenBreakdown from "@magic-context/core/hooks/magic-context/host-token-breakdown";
@@ -114,6 +114,7 @@ for (const [host, prompt] of [
 				},
 			});
 		}) as never);
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
 		try {
 			const output = await handler(
 				{ messages: structuredClone(raw) } as never,
@@ -124,7 +125,7 @@ for (const [host, prompt] of [
 			const readsAtReturn = schemaReads;
 			cacheReads = 0;
 			extract.mockClear();
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			jest.advanceTimersByTime(0);
 			expect(JSON.stringify(output)).toBe(returnedBytes);
 			expect(cacheReads).toBe(1);
 			const prefixExtractions = extract.mock.calls.length;
@@ -168,7 +169,7 @@ for (const [host, prompt] of [
 			cacheReads = 0;
 			extract.mockClear();
 			attributionReads = 0;
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			jest.advanceTimersByTime(0);
 			expect(attributionReads).toBe(0);
 			expect(encode).not.toHaveBeenCalled();
 			expect(cacheReads).toBe(0);
@@ -222,6 +223,7 @@ for (const [host, prompt] of [
 			expect(cacheReads).toBe(1);
 			expect(extract).toHaveBeenCalledTimes(4);
 		} finally {
+			jest.useRealTimers();
 			encode.mockRestore();
 			extract.mockRestore();
 			measurement.mockRestore();

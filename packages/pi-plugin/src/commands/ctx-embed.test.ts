@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { EmbeddingConfig } from "@magic-context/core/config/schema/magic-context";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import type { EmbeddingFailure } from "@magic-context/core/features/magic-context/memory/embedding-failure";
@@ -15,7 +15,10 @@ import {
 	registerProjectEmbedding,
 } from "@magic-context/core/features/magic-context/project-embedding-registry";
 import { recordSessionProjectIdentity } from "@magic-context/core/features/magic-context/session-project-storage";
-import { autoEmbedAttemptedBySession } from "@magic-context/core/hooks/magic-context/embed-session-state";
+import {
+	autoEmbedAttemptedBySession,
+	embedRunStateBySession,
+} from "@magic-context/core/hooks/magic-context/embed-session-state";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { createTestDb } from "../test-utils.test";
 import {
@@ -125,6 +128,24 @@ function registerEmbedding(
 	);
 }
 
+async function observeBackfill(sessionId: string, schedule: () => void) {
+	const finished = Promise.withResolvers<void>();
+	const remove = embedRunStateBySession.delete.bind(embedRunStateBySession);
+	const deleteRun = spyOn(embedRunStateBySession, "delete").mockImplementation(
+		(id) => {
+			const deleted = remove(id);
+			if (id === sessionId && deleted) finished.resolve();
+			return deleted;
+		},
+	);
+	try {
+		schedule();
+		if (embedRunStateBySession.has(sessionId)) await finished.promise;
+	} finally {
+		deleteRun.mockRestore();
+	}
+}
+
 describe("Pi /ctx-embed progress", () => {
 	afterEach(() => {
 		autoEmbedAttemptedBySession.clear();
@@ -188,50 +209,34 @@ describe("Pi /ctx-embed progress", () => {
 		const db = createTestDb();
 		const project = "pi-auto-embed-project";
 		const sessionId = "pi-auto-embed-session";
-		const waitUntil = async (predicate: () => boolean): Promise<void> => {
-			const deadline = Date.now() + 3_000;
-			while (!predicate() && Date.now() < deadline) {
-				await new Promise((resolve) => setTimeout(resolve, 10));
-			}
-			expect(predicate()).toBe(true);
-		};
-		try {
-			registerEmbedding(db, project);
-			recordSessionProjectIdentity(db, sessionId, project);
-
+		const schedule = () =>
 			maybeAutoEmbedPiSession(
 				{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
 				sessionId,
 				"/tmp/pi-embed",
 				project,
 			);
-			await waitUntil(() => autoEmbedAttemptedBySession.has(sessionId));
+		try {
+			registerEmbedding(db, project);
+			recordSessionProjectIdentity(db, sessionId, project);
+
+			await observeBackfill(sessionId, schedule);
+			expect(autoEmbedAttemptedBySession.has(sessionId)).toBe(true);
 
 			seedCompartments(db, sessionId, 1);
 			expect(getEmbeddingCoverageStatus(db, project, sessionId)).toMatchObject({
 				enabled: true,
 				session: { total: 1, embedded: 0 },
 			});
-			maybeAutoEmbedPiSession(
-				{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
-				sessionId,
-				"/tmp/pi-embed",
-				project,
-			);
-			await waitUntil(
-				() =>
-					autoEmbedAttemptedBySession.has(sessionId) &&
-					getEmbeddingCoverageStatus(db, project, sessionId).session
-						.embedded === 1,
-			);
-
-			maybeAutoEmbedPiSession(
-				{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
-				sessionId,
-				"/tmp/pi-embed",
-				project,
-			);
-			await new Promise((resolve) => setTimeout(resolve, 20));
+			await observeBackfill(sessionId, schedule);
+			expect(autoEmbedAttemptedBySession.has(sessionId)).toBe(true);
+			expect(
+				getEmbeddingCoverageStatus(db, project, sessionId).session.embedded,
+			).toBe(1);
+			schedule();
+			// A scan that is admitted records its run state before it first yields,
+			// so no run state here means this second schedule() started no scan.
+			expect(embedRunStateBySession.has(sessionId)).toBe(false);
 		} finally {
 			clearPiEmbedSessionState(sessionId);
 			closeQuietly(db);
@@ -265,20 +270,14 @@ describe("Pi /ctx-embed progress", () => {
 			// The automatic entry point takes no status callback: silence is part
 			// of its signature, unlike the manual command's runEmbedDrain onStatus.
 			expect(maybeAutoEmbedPiSession.length).toBe(4);
-			maybeAutoEmbedPiSession(
-				{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
-				sessionId,
-				"/tmp/pi-embed",
-				project,
+			await observeBackfill(sessionId, () =>
+				maybeAutoEmbedPiSession(
+					{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
+					sessionId,
+					"/tmp/pi-embed",
+					project,
+				),
 			);
-			const deadline = Date.now() + 3_000;
-			while (
-				getEmbeddingCoverageStatus(db, project, sessionId).session.embedded <
-					2 &&
-				Date.now() < deadline
-			) {
-				await new Promise((resolve) => setTimeout(resolve, 10));
-			}
 
 			expect(getEmbeddingCoverageStatus(db, project, sessionId)).toMatchObject({
 				enabled: true,
@@ -287,7 +286,9 @@ describe("Pi /ctx-embed progress", () => {
 			});
 			expect(
 				db.prepare("SELECT COUNT(*) AS count FROM memory_embeddings").get(),
-			).toEqual({ count: 0 });
+			).toEqual({
+				count: 0,
+			});
 		} finally {
 			clearPiEmbedSessionState(sessionId);
 			closeQuietly(db);
@@ -314,13 +315,14 @@ describe("Pi /ctx-embed progress", () => {
 			recordSessionProjectIdentity(db, sessionId, project);
 			seedCompartments(db, sessionId, 2);
 
-			maybeAutoEmbedPiSession(
-				{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
-				sessionId,
-				"/tmp/pi-embed",
-				project,
+			await observeBackfill(sessionId, () =>
+				maybeAutoEmbedPiSession(
+					{ db, projectDir: "/tmp/pi-embed", projectIdentity: project },
+					sessionId,
+					"/tmp/pi-embed",
+					project,
+				),
 			);
-			await new Promise((resolve) => setTimeout(resolve, 50));
 
 			expect(providerCreated).toBe(false);
 			expect(getEmbeddingCoverageStatus(db, project, sessionId).enabled).toBe(

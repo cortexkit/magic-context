@@ -1,8 +1,9 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as embedding from "../../features/magic-context/memory/embedding";
+import { hostTurn } from "../../features/magic-context/memory/embedding-worker-observer.fixture";
 import { insertMemory } from "../../features/magic-context/memory/storage-memory";
 import { loadAllEmbeddings } from "../../features/magic-context/memory/storage-memory-embeddings";
 import { runMigrations } from "../../features/magic-context/migrations";
@@ -14,8 +15,9 @@ import {
 } from "../../features/magic-context/storage-meta-session";
 import { sessionMetaCollectionSelect } from "../../features/magic-context/storage-session-collections";
 import { Database } from "../../shared/sqlite";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { getWorkerShutdownStats } from "../../shared/worker-shutdown";
+import * as workerShutdown from "../../shared/worker-shutdown";
 import { clearAutoSearchForSession, runAutoSearchHint } from "./auto-search-runner";
 import { autoSearchTestSnapshot } from "./auto-search-snapshot.fixture";
 import { persistAutoSearchDecision, queueAutoSearchBackfill } from "./auto-search-worker-client";
@@ -34,6 +36,38 @@ function fixture() {
 afterEach(() => {
     for (const db of dbs.splice(0)) db.close();
 });
+
+function observeBackfillClose() {
+    const create = workerShutdown.createWorkerShutdown;
+    const messages: unknown[] = [];
+    const restore: Array<() => void> = [];
+    let closed: Promise<void> | undefined;
+    const observe = spyOn(workerShutdown, "createWorkerShutdown").mockImplementation(
+        (worker, site, deadline) => {
+            const shutdown = create(worker, site, deadline);
+            if (site !== "auto-search") return shutdown;
+            const send = worker.postMessage.bind(worker);
+            const spy = spyOn(worker, "postMessage").mockImplementation((message, transfer) => {
+                messages.push(message);
+                send(message, transfer);
+            });
+            restore.push(() => spy.mockRestore());
+            return { close: () => (closed = shutdown.close()) };
+        },
+    );
+    return {
+        messages,
+        async join() {
+            if (!closed)
+                throw new Error("Session cleanup did not request auto-search worker close");
+            await closed;
+        },
+        restore() {
+            observe.mockRestore();
+            for (const undo of restore) undo();
+        },
+    };
+}
 
 for (const mismatch of ["provider", "dimensions"] as const) {
     test(`passage RPC rejects mismatched ${mismatch} before storing a vector`, async () => {
@@ -214,18 +248,28 @@ test("cleanup discards an active backfill's late passage result after session re
             });
         },
     );
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    const worker = observeBackfillClose();
     try {
         const pending = queueAutoSearchBackfill(db, "active-cleanup", project, "question");
+        jest.advanceTimersByTime(0);
         await reached;
         clearSession(db, "active-cleanup");
         getOrCreateSessionMeta(db, "active-cleanup");
         await pending;
         expect(signal?.aborted).toBe(true);
+        const messagesBeforeLateReply = [...worker.messages];
         release({ vectors: [new Float32Array([1, 0])], modelId: initial.modelId, generation: 1 });
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        // The provider promise's continuation has run by the next event-loop turn.
+        // It must not send anything else to the closing worker.
+        await hostTurn();
+        expect(worker.messages).toEqual(messagesBeforeLateReply);
+        await worker.join();
         expect(loadAllEmbeddings(db, project, initial.modelId).has(memory.id)).toBe(false);
         expect(getAutoSearchHintDecisions(db, "active-cleanup")).toEqual([]);
     } finally {
+        worker.restore();
+        jest.useRealTimers();
         snapshot.mockRestore();
         query.mockRestore();
         batch.mockRestore();
@@ -255,24 +299,27 @@ test("cleanup closes an active backfill's worker before clearing the session", a
         reached.resolve();
         return new Promise(() => {});
     });
-    const before = getWorkerShutdownStats().get("auto-search") ?? { graceful: 0, forced: 0 };
+    const before = workerShutdown.getWorkerShutdownStats().get("auto-search") ?? {
+        graceful: 0,
+        forced: 0,
+    };
+    jest.useFakeTimers();
+    const worker = observeBackfillClose();
     try {
         const pending = queueAutoSearchBackfill(db, "active-close", project, "question");
+        jest.advanceTimersByTime(0);
         await reached.promise;
         expect(() => clearSession(db, "active-close")).not.toThrow();
         await pending;
-        const deadline = Date.now() + 5_000;
-        while (
-            (getWorkerShutdownStats().get("auto-search")?.graceful ?? 0) === before.graceful &&
-            Date.now() < deadline
-        )
-            await new Promise((resolve) => setTimeout(resolve, 5));
-        // The worker closed its connection and exited by itself; it was not terminated.
-        expect(getWorkerShutdownStats().get("auto-search")).toEqual({
+        // Join the real worker's exit with the forced-termination timer still frozen.
+        await worker.join();
+        expect(workerShutdown.getWorkerShutdownStats().get("auto-search")).toEqual({
             graceful: before.graceful + 1,
             forced: before.forced,
         });
     } finally {
+        worker.restore();
+        jest.useRealTimers();
         snapshot.mockRestore();
         query.mockRestore();
         batch.mockRestore();
@@ -339,8 +386,7 @@ test("golden hybrid hint matches master's search for the same stored-vector snap
     }
 });
 
-test("background backfill keeps a 250ms writer lease without touching hint decisions", async () => {
-    const { Worker } = await import("node:worker_threads");
+test("busy background backfill leaves vectors and hint decisions untouched", async () => {
     const { db, path } = fixture();
     const project = "git:bounded-backfill";
     const initial = autoSearchTestSnapshot(project);
@@ -349,17 +395,7 @@ test("background backfill keeps a 250ms writer lease without touching hint decis
         category: "ARCHITECTURE_DECISIONS",
         content: "historian cache wiring details",
     });
-    const lock = new Worker(new URL("./auto-search-long-lock-review.fixture.ts", import.meta.url), {
-        workerData: { path },
-    });
-    const unlocked = new Promise<void>((resolve, reject) => {
-        lock.once("exit", () => resolve());
-        lock.once("error", reject);
-    });
-    await new Promise<void>((resolve, reject) => {
-        lock.once("message", () => resolve());
-        lock.once("error", reject);
-    });
+    const lock = await startGatedSqliteWriteLocker(path);
     const snapshot = spyOn(embedding, "getProjectEmbeddingSnapshot").mockReturnValue(initial);
     const query = spyOn(embedding, "embedTextForProject").mockResolvedValue({
         vector: new Float32Array([1, 0]),
@@ -367,21 +403,36 @@ test("background backfill keeps a 250ms writer lease without touching hint decis
         chunkModelId: initial.chunkModelId,
         generation: 1,
     });
-    const batch = spyOn(embedding, "embedBatchForProject").mockImplementation(async () => {
-        lock.postMessage("release");
-        return { vectors: [new Float32Array([1, 0])], modelId: initial.modelId, generation: 1 };
+    const batch = spyOn(embedding, "embedBatchForProject").mockResolvedValue({
+        vectors: [new Float32Array([1, 0])],
+        modelId: initial.modelId,
+        generation: 1,
     });
+    jest.useFakeTimers();
+    const worker = observeBackfillClose();
     try {
-        await queueAutoSearchBackfill(db, "bounded-backfill", project, "historian cache wiring");
+        const job = queueAutoSearchBackfill(
+            db,
+            "bounded-backfill",
+            project,
+            "historian cache wiring",
+        );
+        jest.advanceTimersByTime(0);
+        // SQLite refuses the worker while the writer stays held. The caller's
+        // backfill deadline cannot stand in for the worker's actual result.
+        await job;
+        await worker.join();
         expect(batch).toHaveBeenCalledTimes(1);
-        await unlocked;
         expect(loadAllEmbeddings(db, project, initial.modelId).has(memory.id)).toBe(false);
         expect(getAutoSearchHintDecisions(db, "bounded-backfill")).toEqual([]);
         expect(
             db.prepare("SELECT 1 FROM session_meta WHERE session_id='bounded-backfill'").get(),
         ).toBeFalsy();
     } finally {
-        await lock.terminate();
+        worker.restore();
+        jest.useRealTimers();
+        lock.release();
+        expect(await lock.exited).toBe(0);
         snapshot.mockRestore();
         query.mockRestore();
         batch.mockRestore();

@@ -67,7 +67,7 @@ async function resolveOnNextPass(
 		],
 		assertCurrentPass: nextPass.assert,
 	});
-	await new Promise((resolve) => setTimeout(resolve, 10));
+	await decisions.waitForWrites(sessionId);
 	return written;
 }
 

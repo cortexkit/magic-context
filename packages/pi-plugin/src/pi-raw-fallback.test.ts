@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { protectedToolTokenCount } from "@magic-context/core/features/magic-context/reclaim-protection";
 import type { TagEntry } from "@magic-context/core/features/magic-context/types";
 import { resolveDecisionCalibration } from "@magic-context/core/hooks/magic-context/decision-calibration";
@@ -13,6 +13,7 @@ import {
 	estimatePiOutgoingInputTokens,
 	piFallbackRefusal,
 } from "./pi-raw-fallback";
+import * as piTokenizer from "./tokenize-pi-messages";
 import { tokenizePiMessages } from "./tokenize-pi-messages";
 
 it("fallback busy refusals require SQLite contention even through a wrapped cause", () => {
@@ -218,24 +219,31 @@ it("Pi healthy refusal settles huge and small byte bounds without BPE", () => {
 		systemTokens: 100,
 		toolDefinitionTokens: 0,
 	};
-	const startedAt = performance.now();
-	const huge = estimatePiOutgoingInputTokens(
-		[{ role: "toolResult", content: "x".repeat(12 * 1024 * 1024) }],
-		envelope,
-		undefined,
-		16000,
+	const emptyCounts = tokenizePiMessages([]);
+	const tokenize = spyOn(piTokenizer, "tokenizePiMessages").mockReturnValue(
+		emptyCounts,
 	);
-	expect(huge.refusalBasis).toBe("byte-bound");
-	expect(huge.refusalGrade).toBe(true);
-	expect(performance.now() - startedAt).toBeLessThan(1000);
-	const small = estimatePiOutgoingInputTokens(
-		[{ role: "user", content: "x".repeat(4000) }],
-		envelope,
-		undefined,
-		16000,
-	);
-	expect(small.refusalBasis).toBe("byte-bound");
-	expect(small.refusalGrade).toBe(false);
+	try {
+		const huge = estimatePiOutgoingInputTokens(
+			[{ role: "toolResult", content: "x".repeat(12 * 1024 * 1024) }],
+			envelope,
+			undefined,
+			16000,
+		);
+		const small = estimatePiOutgoingInputTokens(
+			[{ role: "user", content: "x".repeat(4000) }],
+			envelope,
+			undefined,
+			16000,
+		);
+		expect(tokenize).not.toHaveBeenCalled();
+		expect(huge.refusalBasis).toBe("byte-bound");
+		expect(huge.refusalGrade).toBe(true);
+		expect(small.refusalBasis).toBe("byte-bound");
+		expect(small.refusalGrade).toBe(false);
+	} finally {
+		tokenize.mockRestore();
+	}
 });
 
 it("re-review: Pi must not refuse a fitting uncalibrated request on the unknown-model upper envelope", () => {

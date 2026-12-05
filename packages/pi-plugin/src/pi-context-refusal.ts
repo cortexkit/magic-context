@@ -40,6 +40,7 @@ import {
 } from "./pi-context-budget";
 import { piCheckPreparedDispatch } from "./pi-dispatch-acceptance";
 import {
+	PI_CHAIN_NO_COMPLETED_RESPONSE,
 	type PiChainState,
 	type PiPreparedHistory,
 	piChainCapableApi,
@@ -71,7 +72,7 @@ import {
 	type PiPreparedStructure,
 	preparePiDispatch,
 } from "./pi-dispatch-structure";
-import { resolvePiHarnessKind } from "./pi-harness-kind";
+import { resolveOmpHostVersion, resolvePiHarnessKind } from "./pi-harness-kind";
 import { PiDegradedPassError } from "./pi-raw-fallback";
 import { legacyTui } from "./pi-tui-compat";
 
@@ -523,6 +524,13 @@ export function registerPiGuardedContext(
 		return counts;
 	};
 	const fenceEnabled = resolvePiHarnessKind() === "omp";
+	const ompVersion = fenceEnabled ? resolveOmpHostVersion() : undefined;
+	const [ompMajor, ompMinor, ompPatch] =
+		ompVersion?.split(".").map(Number) ?? [];
+	// Oh My Pi 18.4.4 first emits the completed assistant event needed to check a follow-up.
+	const beforeAssistantMessage =
+		ompMajor < 18 ||
+		(ompMajor === 18 && (ompMinor < 4 || (ompMinor === 4 && ompPatch < 4)));
 	// When this hook throws, OMP retains its original message array rather than
 	// a newer pass's prepared messages. Mark that unprepared array so it cannot
 	// use the newer pass's completion record. Each session retains its newest
@@ -552,6 +560,7 @@ export function registerPiGuardedContext(
 		reason: unknown,
 		isCurrent: () => boolean,
 		abort = true,
+		missingCodexResponse = false,
 	): string => {
 		if (!isCurrent()) {
 			log(
@@ -566,6 +575,10 @@ export function registerPiGuardedContext(
 				? "no managed result; refused"
 				: budget.recovery;
 		const identityConflict = findPiTagIdentityConflict(reason);
+		const retryMessage =
+			missingCodexResponse && ompVersion && beforeAssistantMessage
+				? `Magic Context could not safely prepare this turn because Oh My Pi ${ompVersion} does not support checking ChatGPT (Codex) WebSocket follow-ups. Run \`omp update\` or turn off WebSockets with \`omp config set providers.openaiWebsockets off\`. Sending your message again works for this turn.`
+				: RETRY_MESSAGE;
 		const message = identityConflict
 			? `${identityConflict.message}. ${budget.diagnostic()}`
 			: reason instanceof PiDegradedPassError
@@ -573,8 +586,14 @@ export function registerPiGuardedContext(
 				: reason instanceof PiContextDeadlineError &&
 						budget.recovery === PI_LATE_LKG_RECOVERY
 					? `${RETRY_MESSAGE} ${budget.diagnostic()}`
-					: `${RETRY_MESSAGE} ${budget.diagnostic()} (${reason instanceof Error ? reason.message : String(reason)})`;
-		log("[magic-context][pi] CONTEXT REFUSED", message);
+					: `${retryMessage} ${budget.diagnostic()} (${reason instanceof Error ? reason.message : String(reason)})`;
+		// Keep the guidance outside the quoted diagnostic so `doctor --issue` preserves it.
+		if (retryMessage !== RETRY_MESSAGE)
+			log(
+				`[magic-context][pi] CONTEXT REFUSED ${retryMessage}`,
+				message.slice(retryMessage.length + 1),
+			);
+		else log("[magic-context][pi] CONTEXT REFUSED", message);
 		try {
 			ctx.ui?.notify(message, "error");
 		} catch (error) {
@@ -785,6 +804,7 @@ export function registerPiGuardedContext(
 			if (active.refused && active.pass === budget) {
 				return piRefusedPayload(active.refusalMessage ?? RETRY_MESSAGE);
 			}
+			let missingCodexResponse = false;
 			let refusalOrigin: "agent_end" | undefined;
 			try {
 				if (!active.pass)
@@ -838,10 +858,14 @@ export function registerPiGuardedContext(
 							resend: active.chainDispatchFields !== undefined,
 						},
 					);
-					if ("refusal" in expanded)
+					if ("refusal" in expanded) {
+						missingCodexResponse =
+							expanded.refusal === PI_CHAIN_NO_COMPLETED_RESPONSE &&
+							ctx.model?.api === "openai-codex-responses";
 						throw new Error(
 							`provider request does not match this pass's managed dispatch (chained continuation: ${expanded.refusal})`,
 						);
+					}
 					checked = expanded.payload;
 					chainInput = expanded.input;
 				}
@@ -1007,7 +1031,14 @@ export function registerPiGuardedContext(
 				const reason = new Error(
 					`${error instanceof Error ? error.message : String(error)}; ${piDispatchShape(payload, ctx.model?.api)}`,
 				);
-				active.refusalMessage = refuse(ctx, budget, reason, isCurrent, false);
+				active.refusalMessage = refuse(
+					ctx,
+					budget,
+					reason,
+					isCurrent,
+					false,
+					missingCodexResponse,
+				);
 				return piRefusedPayload(active.refusalMessage);
 			}
 		});

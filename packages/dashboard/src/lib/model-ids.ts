@@ -1,3 +1,5 @@
+import { ownRecordValue } from "./own-record-value";
+
 /**
  * Shared config stores OpenCode's canonical provider IDs, while Pi discovers
  * two providers under harness-specific names.
@@ -27,7 +29,7 @@ function remapProviderPrefix(modelId: string, providerMap: Record<string, string
   if (slash <= 0) return modelId;
 
   const provider = modelId.slice(0, slash);
-  const mappedProvider = providerMap[provider];
+  const mappedProvider = ownRecordValue(providerMap, provider);
   return mappedProvider ? `${mappedProvider}${modelId.slice(slash)}` : modelId;
 }
 

@@ -250,7 +250,9 @@ export default function(pi) {
 				usage: { input_tokens: 500, output_tokens: 20 },
 			});
 			await h.sendPrompt(session, "Allow the automatic historian to run.");
-			await h.waitForMockQuiescence({ quietMs: 1500 });
+			// This snapshot is diagnostic. The assertions use the summaries stored
+			// before it (the automatic one and the wrap-up) and the completed
+			// provider turns on each branch.
 			const historianRuns = h
 				.contextDb()
 				.prepare(
