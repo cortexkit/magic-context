@@ -1840,9 +1840,9 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(super::setups_queued() - before_queued, 1);
 
-    // 6. Per indexed message when `FENCE_MAY_STAND == false` vs `true`.
+    // 6. Per indexed message when `RETIRE_SEEN == false` vs `true`.
     {
-        crate::retire::fence::fence_may_stand(false);
+        crate::retire::fence::retire_seen(false);
         round_selects.store(0, Ordering::SeqCst);
         round_writes.store(0, Ordering::SeqCst);
         let conn = host.conn.lock().unwrap();
@@ -1853,7 +1853,7 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
                 round_writes.load(Ordering::SeqCst)
             ),
             (0, 0),
-            "0 SQL statements in message_text_fenced when FENCE_MAY_STAND is false"
+            "0 SQL statements in message_text_fenced when RETIRE_SEEN is false"
         );
         crate::context_migrations::retire_114::create_fence(&conn).unwrap();
         round_selects.store(0, Ordering::SeqCst);

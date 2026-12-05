@@ -280,7 +280,7 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
     // the fence is complete, closing another chat needs no schema changes or
     // table-metadata reads beyond checking that the triggers are still there.
     if missing.is_empty() {
-        crate::retire::fence::fence_may_stand(true);
+        crate::retire::fence::retire_seen(true);
         return Ok(());
     }
     let absent = missing.len() == triggers().len();
@@ -295,7 +295,7 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute_batch(&sql)?;
         }
     }
-    crate::retire::fence::fence_may_stand(true);
+    crate::retire::fence::retire_seen(true);
     if absent {
         tracing::info!(
             "ck-mc: retire: the fence that keeps writes off chats being deleted is raised; until the next module start a bulk message index runs about ten times slower"
@@ -369,10 +369,10 @@ pub(crate) fn drop_fence_unless_deleting(conn: &Connection) -> rusqlite::Result<
     for name in triggers() {
         conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
     }
-    // Tests run many stores in one process side by side: one store's park
-    // must not clear the flag another store's fence relies on.
-    #[cfg(not(test))]
-    crate::retire::fence::fence_may_stand(false);
+    // The process keeps knowing that a retire closed a chat: an index call
+    // that was already running for the parked chat must still find it
+    // closed ([`crate::retire::fence::message_text_fenced`]), and it asks
+    // the chat's retire row, not these triggers.
     tracing::info!(
         "ck-mc: retire: a delete was parked and none is left unfinished; the fence is removed"
     );
@@ -437,9 +437,9 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         Fence::Kept
     } else {
         // Tests run many stores in one process, side by side: one store's
-        // start must not clear the flag another store's fence relies on.
+        // start must not clear the flag another store's closed chats rely on.
         #[cfg(not(test))]
-        crate::retire::fence::fence_may_stand(false);
+        crate::retire::fence::retire_seen(false);
         // Normally no trigger of the fence exists: one read finds which do,
         // instead of a check and a drop per trigger at every start.
         let standing: Vec<String> = tx

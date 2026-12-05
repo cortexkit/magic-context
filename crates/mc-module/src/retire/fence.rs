@@ -14,36 +14,39 @@ use std::sync::Mutex;
 
 use rusqlite::Connection;
 
-/// Whether this process may be running with the fence standing: set when a
-/// delete raises it or a start keeps it, cleared by a start that drops it.
+/// Whether a retire has closed a chat in this process since it started:
+/// set when a delete raises the fence or a start keeps it for an unfinished
+/// delete, cleared only by a start with no delete unfinished. A parked
+/// delete takes the fence down but leaves this set, because an index call
+/// that was already running for the parked chat must still find it closed.
 /// While it is clear the message indexer makes no retire statement at all,
 /// so indexing costs nothing extra when nobody is retired.
-static FENCE_MAY_STAND: AtomicBool = AtomicBool::new(false);
+static RETIRE_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// Record whether the fence may stand in this process.
-pub(crate) fn fence_may_stand(standing: bool) {
-    FENCE_MAY_STAND.store(standing, Ordering::SeqCst);
+/// Record whether a retire has closed a chat in this process since start.
+pub(crate) fn retire_seen(seen: bool) {
+    RETIRE_SEEN.store(seen, Ordering::SeqCst);
 }
 
+/// The store's record of which chats a retire closed. A store of an older
+/// schema (tests open many) has none and closes nothing.
+const HAS_RETIRE_CHATS: &str = "SELECT EXISTS (SELECT 1 FROM sqlite_schema
+                             WHERE type = 'table' AND name = 'retire_chats')";
+
 /// Whether the message text of chat id `session` must not be indexed now:
-/// a retire is deleting the chat, deleted it or parked its delete while the
-/// fence still stands (until the next start drops it), since a job that
-/// started before the delete may write after it. A fenced write is counted
-/// on the chat's row, as the triggers count theirs.
+/// a retire is deleting the chat, deleted it or parked its delete. The
+/// answer is the chat's retire row, not the fence's triggers: a park takes
+/// the triggers down while the chat stays closed, and a job that started
+/// before the delete may write after it. A refused write is counted on the
+/// chat's row, as the triggers count theirs.
 pub(crate) fn message_text_fenced(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
-    if !FENCE_MAY_STAND.load(Ordering::SeqCst) {
+    if !RETIRE_SEEN.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    // Another store of this process (tests open many) may have the fence
-    // while this one does not.
-    let standing: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
-                             WHERE type = 'trigger'
-                               AND name = 'retire_fence_message_fts_rowid_map')",
-        )?
+    let known: bool = conn
+        .prepare_cached(HAS_RETIRE_CHATS)?
         .query_row([], |row| row.get(0))?;
-    if !standing {
+    if !known {
         return Ok(false);
     }
     let fenced = conn
@@ -59,17 +62,13 @@ pub(crate) fn message_text_fenced(conn: &Connection, session: &str) -> rusqlite:
 /// [`message_text_fenced`]'s answer without counting anything, for a look
 /// before a write transaction starts.
 pub(crate) fn chat_closed_while_fenced(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
-    if !FENCE_MAY_STAND.load(Ordering::SeqCst) {
+    if !RETIRE_SEEN.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    let standing: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
-                             WHERE type = 'trigger'
-                               AND name = 'retire_fence_message_fts_rowid_map')",
-        )?
+    let known: bool = conn
+        .prepare_cached(HAS_RETIRE_CHATS)?
         .query_row([], |row| row.get(0))?;
-    if !standing {
+    if !known {
         return Ok(false);
     }
     conn.prepare_cached(&format!(

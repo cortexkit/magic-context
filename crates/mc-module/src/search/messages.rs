@@ -131,6 +131,10 @@ mod text_budget_tests;
 mod retire_hold_tests;
 
 #[cfg(test)]
+#[path = "retire_park_tests.rs"]
+mod retire_park_tests;
+
+#[cfg(test)]
 mod attribution_tests {
     use super::*;
     use cortexkit_role_compaction::part::{Part, ToolPart, ToolStatus};
@@ -706,6 +710,16 @@ pub(super) enum WriteOutcome {
 #[cfg(test)]
 thread_local! {
     static LEGACY_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_BATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` on this thread once, right after the indexer's next write
+/// transaction commits and before it opens the following one, so a test can
+/// put another writer between the two.
+#[cfg(test)]
+pub(crate) fn after_next_index_commit(hook: Box<dyn FnOnce()>) {
+    AFTER_BATCH.with_borrow_mut(|slot| *slot = Some(hook));
 }
 
 /// Let cleanup tests simulate the search rows an older indexer could leave
@@ -735,12 +749,11 @@ pub(crate) fn reconcile_for_move_test(
 
 /// Whether nothing may be written for the chat now, asked once at the start
 /// of each of the indexer's write transactions, before its first write: a
-/// retire is deleting the chat (or deleted or parked it while the retire's
-/// store fence still stands), or a local move holds its name or took it
-/// away. Either answer makes the caller write nothing and drop the chat's
-/// queued work. The full-text table is virtual and cannot carry the retire
-/// fence's trigger, so this question is what keeps a deleted chat's text
-/// out of it.
+/// retire is deleting the chat, deleted it or parked its delete, or a local
+/// move holds its name or took it away. Either answer makes the caller
+/// write nothing and drop the chat's queued work. The full-text table is
+/// virtual and cannot carry the retire fence's trigger, so this question is
+/// what keeps a deleted chat's text out of it.
 pub(super) fn write_hold(
     tx: &Connection,
     harness: &str,
@@ -902,6 +915,10 @@ fn index_batches(
         #[cfg(any(test, feature = "context-db-timing"))]
         if let Some(clock) = clock {
             clock.stop().save("search/append", rows, text_bytes);
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_BATCH.with_borrow_mut(Option::take) {
+            hook();
         }
         if stopped {
             break;

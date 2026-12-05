@@ -179,7 +179,7 @@ fn indexer_write_transaction_cost_with_and_without_a_retire() {
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         let session = match mode {
             "no retire since start" => {
-                crate::retire::fence::fence_may_stand(false);
+                crate::retire::fence::retire_seen(false);
                 LIVE
             }
             "fence standing, other chat" => {
