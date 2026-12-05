@@ -150,7 +150,7 @@ impl Session {
 
     /// Why commands can't act on the session now, one variant per condition
     /// of [`Session::command_unmanaged`], in the same order.
-    fn switch_unmanaged(&self) -> Option<SwitchWrapupRefusal> {
+    pub(super) fn switch_unmanaged(&self) -> Option<SwitchWrapupRefusal> {
         Some(if !self.compacting() {
             SwitchWrapupRefusal::NotCompacting
         } else if self.suspended {

@@ -1,3 +1,4 @@
+use super::wrapup_cold::{ends_by_itself, NOT_READY};
 use super::*;
 use cortexkit_role_user_commands::{
     ErrorBody, Fact, FactValue, Figure, ModuleRunRequest, Preview, RunReply,
@@ -91,7 +92,11 @@ impl Session {
     /// session is a different run. Reusing an id here with a different request
     /// (other args, preview version, or caller details the app relayed) is a
     /// conflict, detected by the digest of the whole request.
-    fn command_replay(&mut self, request: &ModuleRunRequest, digest: &str) -> Option<RunReply> {
+    pub(super) fn command_replay(
+        &mut self,
+        request: &ModuleRunRequest,
+        digest: &str,
+    ) -> Option<RunReply> {
         self.command_answers = self.command_answers_for_save();
         self.command_answers
             .iter()
@@ -326,7 +331,13 @@ impl Session {
         }
         if let Some(reason) = self.command_unmanaged() {
             return Ok(RunReply::new(if request.preview_version == "unmanaged" {
-                reason
+                // A chat whose transcript or applied view is not read yet
+                // ends that state by itself: the person tries again.
+                if reason == "not_managed" && self.switch_unmanaged().is_some_and(ends_by_itself) {
+                    NOT_READY
+                } else {
+                    reason
+                }
             } else {
                 "preview_stale"
             }));

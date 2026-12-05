@@ -2189,3 +2189,37 @@ async fn owner_commands_record_v7_samples() {
         .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v7"));
     check_sample_dir(&dir, &samples);
 }
+
+/// The tagged sample set `mc-user-commands-samples-v8`: every v7 sample,
+/// byte for byte, and the `not_ready` run reply. A `wrapup` run answers it
+/// when the chat's transcript or applied view is not read yet (a read failed
+/// or is still pending): nothing started, try again. Regenerate with
+/// `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set `MC_USER_COMMAND_SAMPLES_V8_DIR`
+/// to a writable folder).
+#[tokio::test]
+async fn owner_commands_record_v8_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v7"));
+    // A chat in memory whose transcript read has not succeeded yet, run
+    // against the preview it showed then.
+    let (mut session, client, settings) = super::wrapup::ready();
+    session.index_ready = false;
+    let preview = super::wrapup::preview_keep(&mut session, &client, &settings, None).await;
+    assert_eq!(preview.reason.as_deref(), Some("not_managed"));
+    let run = cortexkit_role_user_commands::ModuleRunRequest::new(
+        super::wrapup::request(&session, None),
+        preview.version,
+        "not-ready",
+    );
+    let reply = session.command_run(&client, &settings, &run).await.unwrap();
+    let body = serde_json::to_value(reply).unwrap();
+    assert_eq!(body["outcome"], "not_ready");
+    samples.insert(
+        "wrapup-run-not-ready.json".into(),
+        format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+    );
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V8_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v8"));
+    check_sample_dir(&dir, &samples);
+}

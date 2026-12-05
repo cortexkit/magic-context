@@ -7,6 +7,9 @@ use cortexkit_role_user_commands::{
 };
 use sha2::{Digest, Sha256};
 
+/// What a `wrapup` run does, as its preview says it.
+pub(super) const EFFECT: &str = "Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.";
+
 /// The exclusive boundary is anchored to a message id so a revert cannot
 /// silently redirect a pending wrapup to different history at the same ordinal.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -104,7 +107,7 @@ impl Session {
         let mut preview = Preview::new(version, reason.is_none());
         preview.reason = reason.map(str::to_owned);
         if reason.is_none() {
-            preview.effect = Some("Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.".into());
+            preview.effect = Some(EFFECT.into());
             let state = if running {
                 "building"
             } else if waiting || backoff {

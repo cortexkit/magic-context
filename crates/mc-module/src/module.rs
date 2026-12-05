@@ -2157,6 +2157,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let Some(key) = request.key() else {
             return self.owner_command(request).await;
         };
+        // "Summarize history" previewed for a chat that is not in memory:
+        // answered from its saved state, with no worker and no runner read,
+        // because a preview is a local, bounded read.
+        if let commands::Request::Preview(preview) = &request {
+            if preview.id == "wrapup" {
+                if let Some(answer) = self.cold_wrapup_preview(&key, preview) {
+                    return answer;
+                }
+            }
+        }
         // A Run restores, from its saved state, a session no worker holds;
         // other commands answer such a session as one ck-mc doesn't hold.
         // A session a move holds is never restored: its worker would only
@@ -2204,6 +2214,59 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .await;
         }
         answer.await.map_err(|_| commands::invalid("subject"))?
+    }
+
+    /// The `wrapup` preview of `key` when no worker holds it and the store
+    /// has its saved state: one keyed read of that row and one indexed read
+    /// of how many summaries it has and its newest one. `None` (the ordinary
+    /// preview answers) for a chat with a worker or without saved state, or
+    /// when the summaries could not be read.
+    fn cold_wrapup_preview(
+        &self,
+        key: &SessionRef,
+        request: &cortexkit_role_user_commands::ModulePreviewRequest,
+    ) -> Option<Result<Value, subc_protocol::ErrorBody>> {
+        if self
+            .inner
+            .workers
+            .lock()
+            .expect("worker map")
+            .contains_key(key)
+        {
+            return None;
+        }
+        let keep = match crate::user_commands::messages_to_keep(&request.args) {
+            Ok(keep) => keep,
+            Err(error) => return Some(Err(error)),
+        };
+        #[cfg(test)]
+        COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let saved = self.inner.store.as_ref()?.load(key)?;
+        // A chat a move holds answers as it does when it is in memory.
+        if self.admit(key).is_err() {
+            return Some(Err(session_moving_command()));
+        }
+        #[cfg(test)]
+        COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let summaries = match self
+            .inner
+            .db
+            .as_ref()?
+            .newest_compartment(&key.harness, &key.session)
+        {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                tracing::warn!(
+                    session = %key.session,
+                    %error,
+                    "ck-mc: session: reading the summary count for a cold wrap-up preview failed"
+                );
+                return None;
+            }
+        };
+        Some(crate::user_commands::preview_value(
+            crate::session::wrapup_cold::cold_wrapup_preview(&saved, summaries, keep),
+        ))
     }
 
     /// The module's dreamer, for tests that show it a project.
@@ -2735,6 +2798,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let _ = reply.send(answer);
                     }
                     Job::Command { request, reply } => {
+                        // The saved state a chat no worker held was restored
+                        // from in this job, for a `wrapup` run against a
+                        // preview made while it was not in memory.
+                        let mut restored_from = None;
                         if session.is_none() {
                             if let Some(durable) =
                                 inner.store.as_ref().and_then(|store| store.load(&held_key))
@@ -2748,6 +2815,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 let mut restored = Session::tools_only(&route, inner.db.clone());
                                 restored.set_store(inner.store.clone());
                                 restored.load_summaries();
+                                restored_from = Some(durable.clone());
                                 restored.restore(durable);
                                 session = Some(restored);
                             }
@@ -2764,13 +2832,35 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                             _ => false,
                         };
-                        let result = crate::user_commands::execute(
-                            session.as_mut(),
-                            inner.client.as_ref(),
-                            settings,
-                            request,
-                        )
-                        .await;
+                        let cold_run = match (&request, &restored_from, session.as_mut()) {
+                            (
+                                crate::user_commands::Request::Run(run),
+                                Some(saved),
+                                Some(session),
+                            ) if run.id == "wrapup" => {
+                                session
+                                    .cold_wrapup_command_run(
+                                        inner.client.as_ref(),
+                                        settings,
+                                        run,
+                                        saved,
+                                    )
+                                    .await
+                            }
+                            _ => None,
+                        };
+                        let result = match cold_run {
+                            Some(reply) => crate::user_commands::run_reply_value(reply),
+                            None => {
+                                crate::user_commands::execute(
+                                    session.as_mut(),
+                                    inner.client.as_ref(),
+                                    settings,
+                                    request,
+                                )
+                                .await
+                            }
+                        };
                         let starts_wrapup = starts_wrapup
                             && result.as_ref().is_ok_and(|r| {
                                 r.get("outcome").and_then(Value::as_str) == Some("scheduled")
@@ -3285,6 +3375,12 @@ type WorkerSaveGate = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);
 pub(crate) static BEFORE_WORKER_SAVE: std::sync::Mutex<Option<WorkerSaveGate>> =
     std::sync::Mutex::new(None);
 
+/// The store reads a cold `wrapup` preview made: its saved row, then the
+/// count and newest of its summaries.
+#[cfg(test)]
+pub(crate) static COLD_PREVIEW_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Retry a failed end-of-job write before releasing the live session.
 fn retry_checkpoint(
     store: Option<&Store>,
@@ -3530,7 +3626,7 @@ fn hold(
 }
 
 /// The answer to a session command while a move holds the session.
-fn session_moving_command() -> subc_protocol::ErrorBody {
+pub(crate) fn session_moving_command() -> subc_protocol::ErrorBody {
     subc_protocol::ErrorBody::new("unknown_subject", "Session is moving or unavailable.")
 }
 

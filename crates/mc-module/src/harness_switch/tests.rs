@@ -24,6 +24,8 @@ use crate::client::{Child, ClientError};
 
 #[path = "broca_tests.rs"]
 mod broca_tests;
+#[path = "cold_wrapup_command_tests.rs"]
+mod cold_wrapup_command_tests;
 #[path = "holds_and_cleanup_tests.rs"]
 mod holds_and_cleanup_tests;
 #[path = "setup_tests.rs"]

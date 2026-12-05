@@ -1366,6 +1366,7 @@ const TEMPLATE_DATA = [
 "[magic-context] recursiveCharacterSplit failed; using char-budget fallback:",
 "ck-mc: entorhinal changes: marker watch moved to the replacement connection",
 "ck-mc: replica: still cannot connect to the hub; changes wait in the outbox",
+"ck-mc: session: reading the summary count for a cold wrap-up preview failed",
 "historian publication recorded after session clear; status callback skipped",
 "Pi publication commit_failed reason=capture_failed; serving managed context",
 "transform refused degraded pass site=reasoning-removal-persistence-failure:",
