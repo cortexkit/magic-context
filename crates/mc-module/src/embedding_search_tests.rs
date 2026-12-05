@@ -6,7 +6,10 @@ use std::time::Duration;
 #[tokio::test(start_paused = true)]
 async fn ctx_search_returns_keyword_results_within_the_query_embedding_budget() {
     let mut server = Endpoint::hanging().await;
-    let provider = crate::embedding::Provider::for_test(&server.url, "test-model");
+    // The embedding circuit breaker keeps failure state by URL after the
+    // listener closes. Use a distinct path even if the kernel reuses the port.
+    let url = format!("{}/query-embedding-budget", server.url);
+    let provider = crate::embedding::Provider::for_test(&url, "test-model");
     let (mut session, client, _, _, mut settings) = fixture();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
