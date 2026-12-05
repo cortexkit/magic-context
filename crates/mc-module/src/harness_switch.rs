@@ -392,42 +392,31 @@ impl Switch {
         Self::find(&works, op, switch_id, digest)
     }
 
-    /// Remember an answer `op` gave at once, without work in flight, so the
-    /// identical request gets it again and a different one is refused.
-    fn remember(&self, op: Op, switch_id: &str, digest: [u8; 32], answer: &Value) {
-        let mut works = self.works.lock().expect("harness switch works");
-        let id = self.ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (_, outcome) = watch::channel(Some(Ok(answer.clone())));
-        works.insert(
-            (switch_id.to_owned(), op),
-            Work {
-                id,
-                digest,
-                list_sha256: String::new(),
-                outcome,
-                finished_at: Some(tokio::time::Instant::now()),
-            },
-        );
-        Self::prune(&mut works);
-    }
-
     /// Record the work `op` starts, unless an identical call recorded it
     /// first. Only the call that must run it gets its id and sender.
-    fn start(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Started, Refusal> {
+    /// `list_sha256` is the list a move operation names (empty for
+    /// `wrapup.start`, which names none).
+    fn start(
+        &self,
+        op: Op,
+        switch_id: &str,
+        list_sha256: &str,
+        digest: [u8; 32],
+    ) -> Result<Started, Refusal> {
         let mut works = self.works.lock().expect("harness switch works");
         Self::prune(&mut works);
-        match Self::find(&works, op, &params.switch_id, digest)? {
+        match Self::find(&works, op, switch_id, digest)? {
             Begin::Start => {}
             found => return Ok((None, found)),
         }
         let id = self.ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (sender, outcome) = watch::channel(None);
         works.insert(
-            (params.switch_id.clone(), op),
+            (switch_id.to_owned(), op),
             Work {
                 id,
                 digest,
-                list_sha256: params.list.sha256.clone(),
+                list_sha256: list_sha256.to_owned(),
                 outcome: outcome.clone(),
                 finished_at: None,
             },
@@ -560,7 +549,7 @@ where
                     Some(json!({"retry_after_ms": RETRY_AFTER_MS})),
                 ));
             };
-            match switch.start(op, &params, digest)? {
+            match switch.start(op, &params.switch_id, &params.list.sha256, digest)? {
                 (Some((id, sender)), Begin::Attach(outcome)) => {
                     let module = module.clone();
                     let key = (params.switch_id.clone(), op);

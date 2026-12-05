@@ -108,3 +108,60 @@ async fn wrapup_start_answers_an_agent_data_hold_as_a_check_does() {
         assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
     }
 }
+
+/// From the moment the first `wrapup.start` is accepted until it has
+/// answered, a different request under the same switch id is refused
+/// `request_conflict` without running, and the identical request attaches
+/// to the same work: one bring-up, one answer for both.
+#[tokio::test(start_paused = true)]
+async fn different_wrapup_requests_conflict_while_the_first_is_running() {
+    let _serial = SERIAL.lock().await;
+    let fixture = super::wrapup_service_tests::cold_chat().await;
+    fixture.lists.reads_open.send_replace(false);
+    let module = fixture.module.clone();
+    let body = wire::encode(WRAPUP_START, &wrapup_params("same-switch"));
+    let first = tokio::spawn(async move { crate::harness_switch::handle(&module, &body).await });
+    // Busy until the first request's transcript read has started, so the
+    // paused clock does not move meanwhile.
+    while fixture.lists.reads.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let mut different = wrapup_params("same-switch");
+    different["chat"]["session"] = "oc-other".into();
+    let refusal = fixture.call(WRAPUP_START, &different).await.unwrap_err();
+    assert_eq!(refusal.code, REQUEST_CONFLICT, "{refusal:?}");
+    // The refused request started nothing: only the first one's read.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fixture.lists.reads.load(Ordering::SeqCst), 1);
+    fixture.lists.reads_open.send_replace(true);
+    let first = first.await.unwrap();
+    let answer = match first {
+        Ok(answer) => answer,
+        // The first call stopped waiting after five seconds of the paused
+        // clock; the work goes on and the identical call finds its answer.
+        Err(refusal) if refusal.code == "not_ready" => loop {
+            match fixture.call(WRAPUP_START, &wrapup_params("same-switch")).await {
+                Err(refusal) if refusal.code == "not_ready" => continue,
+                answer => break answer.unwrap(),
+            }
+        },
+        Err(refusal) => panic!("{refusal:?}"),
+    };
+    assert_eq!(answer["outcome"], "scheduled", "{answer}");
+    let reads = fixture.lists.reads.load(Ordering::SeqCst);
+    assert_eq!(
+        fixture.call(WRAPUP_START, &wrapup_params("same-switch")).await,
+        Ok(answer)
+    );
+    assert_eq!(
+        fixture.lists.reads.load(Ordering::SeqCst),
+        reads,
+        "the repeat read nothing"
+    );
+    // Once the first has answered, the different request is still another
+    // request under the same switch id.
+    let refusal = fixture.call(WRAPUP_START, &different).await.unwrap_err();
+    assert_eq!(refusal.code, REQUEST_CONFLICT);
+}

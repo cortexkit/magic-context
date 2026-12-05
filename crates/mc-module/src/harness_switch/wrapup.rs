@@ -155,6 +155,14 @@ pub(crate) fn wrapup_answer(answer: SwitchWrapupAnswer) -> Result<Value, Refusal
 /// move in flight) is refused `chat_held`, exactly where `move.check` would
 /// refuse it; a chat whose own move is recorded gets the gate's word
 /// (`session_moving`, `session_moved`).
+///
+/// Once accepted, the request is recorded as work in flight under
+/// `(switch_id, wrapup.start)` exactly as a move operation's is
+/// ([`Switch::start`]), from that moment until the chat's worker answers:
+/// the identical request attaches to it and gets the same answer, and a
+/// different one is refused `request_conflict`. The worker's answer is
+/// awaited on a task of its own, so a call that stops waiting after
+/// [`WAIT`] leaves the work running for the next call to find.
 pub(super) async fn serve_wrapup<C>(
     module: &Module<C>,
     params: WrapupParams,
@@ -166,46 +174,75 @@ where
         Sha256::digest(serde_json::to_vec(&(WRAPUP_START, &params)).expect("requests serialize"))
             .into();
     let switch = module.harness_switch();
-    if let Begin::Answer(answer) = switch.begin(Op::Wrapup, &params.switch_id, digest)? {
-        return Ok(answer);
-    }
-    let key = params.chat.session_ref();
-    let journal = module.journal();
-    super::refuse_retired(module, &[(key.harness.clone(), key.session.clone())]).await?;
-    if journal.held_against_switch(&[(key.harness.clone(), key.session.clone())]) {
-        return Err(Refusal::new(
-            CHAT_HELD,
-            "Another move holds this chat; retry after it ends.",
+    let outcome = match switch.begin(Op::Wrapup, &params.switch_id, digest)? {
+        Begin::Answer(answer) => return Ok(answer),
+        Begin::Attach(outcome) => outcome,
+        Begin::Start => {
+            let key = params.chat.session_ref();
+            let journal = module.journal();
+            super::refuse_retired(module, &[(key.harness.clone(), key.session.clone())])
+                .await?;
+            if journal.held_against_switch(&[(key.harness.clone(), key.session.clone())]) {
+                return Err(Refusal::new(
+                    CHAT_HELD,
+                    "Another move holds this chat; retry after it ends.",
+                    None,
+                ));
+            }
+            journal
+                .gate()
+                .check(&key)
+                .map_err(|gated| gated.refusal())?;
+            match switch.start(Op::Wrapup, &params.switch_id, "", digest)? {
+                (Some((id, sender)), Begin::Attach(outcome)) => {
+                    let module = module.clone();
+                    let work = (params.switch_id.clone(), Op::Wrapup);
+                    tokio::spawn(async move {
+                        let outcome = match module.switch_wrapup(&key).await {
+                            Err(_) => Err(Refusal::new(
+                                "internal",
+                                "The chat's worker stopped before it answered; send the same request again.",
+                                None,
+                            )),
+                            Ok(answer) => wrapup_answer(answer),
+                        };
+                        if let Ok(answer) = &outcome {
+                            tracing::info!(
+                                switch_id = %work.0,
+                                outcome = answer["outcome"].as_str().unwrap_or_default(),
+                                "ck-mc: harness switch: wrapup.start answered"
+                            );
+                        }
+                        let answered = outcome.is_ok();
+                        let _ = sender.send(Some(outcome));
+                        module.harness_switch().settle(&work, id, answered);
+                    });
+                    outcome
+                }
+                (_, Begin::Answer(answer)) => return Ok(answer),
+                (_, Begin::Attach(outcome)) => outcome,
+                (_, Begin::Start) => unreachable!("start never answers start"),
+            }
+        }
+    };
+    let mut outcome = outcome;
+    let waited = tokio::time::timeout(WAIT, outcome.wait_for(Option::is_some))
+        .await
+        .map(|finished| finished.map(|finished| finished.clone()));
+    match waited {
+        Ok(Ok(finished)) => finished.expect("waited for an outcome"),
+        Ok(Err(_)) => Err(Refusal::new(
+            "internal",
+            "The chat's worker stopped before it answered; send the same request again.",
             None,
-        ));
-    }
-    journal
-        .gate()
-        .check(&key)
-        .map_err(|gated| gated.refusal())?;
-    let answer = match tokio::time::timeout(WAIT, module.switch_wrapup(&key)).await {
+        )),
         // The bring-up goes on in the chat's worker; the next call finds it.
-        Err(_) => return Err(not_ready(
+        Err(_) => Err(not_ready(
             "The chat's history is being brought up to date; send the same request again shortly.",
             true,
             None,
         )),
-        Ok(Err(_)) => {
-            return Err(Refusal::new(
-                "internal",
-                "The chat's worker stopped before it answered; send the same request again.",
-                None,
-            ))
-        }
-        Ok(Ok(answer)) => wrapup_answer(answer)?,
-    };
-    switch.remember(Op::Wrapup, &params.switch_id, digest, &answer);
-    tracing::info!(
-        switch_id = %params.switch_id,
-        outcome = answer["outcome"].as_str().unwrap_or_default(),
-        "ck-mc: harness switch: wrapup.start answered"
-    );
-    Ok(answer)
+    }
 }
 
 /// The app read's params naming `chat`.
