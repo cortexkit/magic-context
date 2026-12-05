@@ -9680,6 +9680,46 @@ describe("final message representation", () => {
         expect(JSON.stringify(findMessage(messages, "assistant-current").parts)).toBe(current);
     });
 
+    it("protects a retained block in an earlier assistant of the current turn", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "merged-reasoning-current-turn";
+        const text = (id: string, role: "user" | "assistant" = "assistant"): MessageLike => ({
+            info: { id, role },
+            parts: [{ type: "text", text: id }],
+        });
+        const thinking = (id: string): MessageLike => ({
+            info: { id, role: "assistant" },
+            parts: [
+                { type: "thinking", thinking: id, signature: `${id}-signature` },
+                { type: "text", text: `${id} answer` },
+            ],
+        });
+        const active = thinking("assistant-active");
+        const messages = [
+            text("old-turn", "user"),
+            text("old-first"),
+            thinking("old-merged"),
+            text("current-turn", "user"),
+            text("current-first"),
+            active,
+            text("current-latest"),
+        ];
+        const activeBytes = JSON.stringify(active.parts);
+        await runPostTransformPhase(
+            basePostTransformArgs(db, sessionId, messages, {
+                schedulerDecision: "execute",
+                pendingMaterializationSessions: new Set([sessionId]),
+                resolvedProviderID: "anthropic",
+                resolvedModelID: "claude-opus-4-6",
+                signedThinkingHold: "on",
+                activeThinkingTurn: true,
+            }),
+        );
+        expect(findMessage(messages, "old-merged").parts[0]).toEqual({ type: "text", text: "" });
+        expect(JSON.stringify(findMessage(messages, "assistant-active").parts)).toBe(activeBytes);
+    });
+
     it("freezes first merged-strip application onto a bust and replays it across fresh rebuilds", async () => {
         db = new Database(":memory:");
         initializeDatabase(db);
@@ -12670,6 +12710,12 @@ describe("postprocess defer instrumentation and scaling", () => {
                 visitsPerMessage.push(visits / count);
             }
             expect(visitsPerMessage[1] / visitsPerMessage[0]).toBeLessThan(3);
+            // Count blank/shape preparation and replay, stale reduce calls, image strips,
+            // marker reconciliation, note and todo synthesis, committed drops, merged
+            // reasoning and reasoning status, and tail equality, shape and user counts.
+            // Debug also rechecks replay equality, tool identities, tag attribution,
+            // output extraction and indexing, and measured parts. On this fixture that
+            // is 24 walks plus five boundary reads, with six extra walks in assertions.
             expect(visitsPerMessage[1]).toBeLessThanOrEqual(32);
         } finally {
             if (previousEnv === undefined) delete process.env.NODE_ENV;

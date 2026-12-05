@@ -2645,8 +2645,10 @@ export async function runPostTransformPhase(
           })
         : new Set<unknown>();
     let activeThinkingTurn = retainedThinking.size > 0;
+    const hasRetainedThinking = (message: MessageLike) =>
+        message.parts.some((part) => retainedThinking.has(part));
     const protectedThinkingMessages = new Set(
-        args.messages.filter((message) => message.parts.some((part) => retainedThinking.has(part))),
+        retainedThinking.size > 0 ? args.messages.filter(hasRetainedThinking) : [],
     );
     const companionEnabled = args.thinkingBindingRecoveryEnabledForModel === true && !compactionOff;
     const companionIds = new Set<string>();
@@ -2660,7 +2662,7 @@ export async function runPostTransformPhase(
     );
     // Existing binding omissions never need another companion decision. Keep
     // their session-wide scan outside every lane's write transaction.
-    const companionCandidates = args.messages.filter(
+    const companionCandidates = (companionEnabled ? args.messages : []).filter(
         (message) =>
             message.info.role === "assistant" &&
             (!message.info.id || !savedBindings.has(message.info.id)),
@@ -2708,7 +2710,7 @@ export async function runPostTransformPhase(
         );
     };
     const persistCompanion = (): void => {
-        if (args.thinkingBindingRecoveryEnabledForModel !== true || compactionOff) return;
+        if (!companionEnabled) return;
         const alreadyFrozen = new Set(
             [...getMergedReasoningStrippedIds(args.db, args.sessionId)]
                 .filter((id) => id.startsWith(THINKING_BINDING_RECOVERY_FROZEN_PREFIX))
@@ -2728,11 +2730,9 @@ export async function runPostTransformPhase(
             );
         for (const id of outcome.strip?.messageIds ?? []) companionIds.add(id);
     };
-    // Edit admission. On prefix-bound models a signed thinking block is valid only while
-    // every byte before it is unchanged, so an edit before the last current-turn thinking
-    // block still sent is held: not applied and not persisted. The frame uses the same
-    // messages and `info.id` values as the strips; it is rebuilt only after all signatures
-    // have been omitted for a prefix rewrite, when no signed boundary remains to protect.
+    // On prefix-bound models, hold edits before the last retained signed block off
+    // the wire and out of storage. The frame uses the same IDs as the strips and
+    // is rebuilt only after the remaining signatures are omitted for a rewrite.
     const makeEditAdmission = () =>
         createEditAdmission({
             messages: holdEnabled ? args.messages : [],
@@ -2756,17 +2756,17 @@ export async function runPostTransformPhase(
         projection: "messages",
         model: { provider: args.resolvedProviderID, id: args.resolvedModelID },
     };
-    const prefixSourceIds = new Set(
-        (
-            args.prefixTrimSourceOrder?.messageIds ??
-            args.messages.map((message) => message.info.id)
-        ).filter((id): id is string => !!id),
-    );
-    const recordTurn = prefixTurn(args.messages, (message) => message.info.id);
     const prefixRecordEnabled =
         signedThinkingPolicy.strict &&
         m0M1EnabledForFold &&
         args.thinkingBindingRecoveryEnabledForModel === true;
+    const prefixRecordMessages = prefixRecordEnabled ? args.messages : [];
+    const prefixSourceIds = new Set<string>();
+    if (prefixRecordEnabled)
+        for (const id of args.prefixTrimSourceOrder?.messageIds ??
+            prefixRecordMessages.map((m) => m.info.id))
+            if (id) prefixSourceIds.add(id);
+    const recordTurn = prefixTurn(prefixRecordMessages, (message) => message.info.id);
     let prefixRecord: ServedPrefix<MessageLike> | null = null;
     if (prefixRecordEnabled) {
         try {
