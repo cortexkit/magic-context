@@ -1001,21 +1001,47 @@ export function formatLiveProcessMigrationRefusal(
 }
 
 /**
- * Whether opening a store at `persistedVersion` must first check for live hosts
- * that may still run an older build.
+ * Whether a store holds no tables: no table at all, or no table other than a
+ * migration ledger that has no row. SQLite's own `sqlite_` tables are ignored.
  *
- * The guard exists to protect a store that an older build has used: migrating
- * it while that build is still running would leave the build on a schema it
- * does not understand. Version 0 means no build has ever committed a migration
- * to this store (every build since 0.6.0 commits one on its first open), so it
- * has nothing to protect. Its first open therefore skips the guard. Running it
- * would do harm: the process probe cannot tell whether a live Pi or OpenCode
- * process uses this store or even loaded Magic Context, so every unrelated
- * session on the machine would refuse a first install, and two sessions
- * starting together on a new store would refuse each other.
+ * This is what makes a store new for the live-process migration guard. The
+ * guard protects an older build's open connection from meeting a schema it
+ * does not know; a store with no table has no schema an older build could be
+ * using, so there is nothing to protect. The upstream migration version alone
+ * cannot tell: it also reads 0 for used stores, such as one written before the
+ * migration ledger existed, one whose ledger holds only a fork's rows (10,000
+ * and above), or one whose ledger an outside tool emptied or dropped. Every one
+ * of those holds tables, so it stays guarded.
+ *
+ * Read on the connection the opener is about to migrate, before anything of
+ * ours creates a table. The Pi and OpenCode doctors use the same function.
  */
-function migrationGuardApplies(persistedVersion: number, latestSupportedVersion: number): boolean {
-    return persistedVersion > 0 && persistedVersion < latestSupportedVersion;
+export function storeHoldsNoTables(db: Database): boolean {
+    const otherTable = db
+        .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name <> 'schema_migrations' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' LIMIT 1",
+        )
+        .get();
+    if (otherTable) return false;
+    const hasLedger = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
+        .get();
+    if (!hasLedger) return true;
+    return db.prepare("SELECT 1 FROM schema_migrations LIMIT 1").get() == null;
+}
+
+/**
+ * Whether opening this store must first check for live hosts that may still
+ * run an older build: the store is below this build's version and holds tables.
+ *
+ * A store that holds no tables skips the guard. Running it there would do harm
+ * and protect nothing: the process probe cannot tell whether a live Pi or
+ * OpenCode process uses this store or even loaded Magic Context, so every
+ * unrelated session on the machine would refuse a first install, and two
+ * sessions starting together on a new store would refuse each other.
+ */
+function migrationGuardApplies(db: Database, latestSupportedVersion: number): boolean {
+    return getPersistedSchemaVersion(db) < latestSupportedVersion && !storeHoldsNoTables(db);
 }
 
 function enforceMigrationOnOpenGuard(
@@ -1030,10 +1056,10 @@ function enforceMigrationOnOpenGuard(
         lastMigrationOnOpenRefusal = null;
         return true;
     }
-    if (!migrationGuardApplies(persistedVersion, latestSupportedVersion)) {
+    if (storeHoldsNoTables(db)) {
         lastMigrationOnOpenRefusal = null;
         log(
-            `[magic-context] storage: ${dbPath} is a new store; creating it at upstream migration v${latestSupportedVersion} without the live-process migration guard`,
+            `[magic-context] storage: ${dbPath} holds no tables; creating it at upstream migration v${latestSupportedVersion} without the live-process migration guard`,
         );
         return true;
     }
@@ -2960,12 +2986,9 @@ export async function openDatabaseAsync(
                 closeQuietly(db);
                 return null;
             }
-            // Probe processes only when the guard will use them; a new store
-            // skips the guard (see migrationGuardApplies).
-            const processes = migrationGuardApplies(
-                getPersistedSchemaVersion(db),
-                latestSupportedVersion,
-            )
+            // Probe processes only when the guard will use them; a store that
+            // holds no tables skips the guard (see migrationGuardApplies).
+            const processes = migrationGuardApplies(db, latestSupportedVersion)
                 ? await inspectProcessesAsync()
                 : undefined;
             if (

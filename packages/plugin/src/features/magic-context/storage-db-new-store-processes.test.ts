@@ -1,11 +1,14 @@
 /// <reference types="bun-types" />
 
-// Two-process checks of a brand-new store's first open, forced in order through
-// the onBootBusyTimeout hook and stdin bytes (see
+// Two-process checks of the first open of a store that holds no tables, forced
+// in order through the onBootBusyTimeout hook and stdin bytes (see
 // __tests__/new-store-open.fixture.ts), never through elapsed time. Every child
 // runs this checkout's build, so no older build exists anywhere: a refusal here
 // would only ever be the live-process migration guard counting an unrelated or
-// same-build process, which a store at version 0 must not do.
+// same-build process, which a store that holds no tables must not do. Both
+// holders pass the guard before either writes; a process that arrives while
+// another is creating the store is a stated limit, pinned in
+// storage-db-creation-window.test.ts.
 
 import { afterEach, describe, expect, it } from "bun:test";
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
@@ -133,9 +136,9 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")(
-    "a new store's first open beside other processes",
+    "the first open of a store that holds no tables, beside other processes",
     () => {
-        it("#given a same-build Pi host alive on its own store #when another process creates a different new store #then it opens", async () => {
+        it("#given a same-build Pi host alive on its own store #when another process creates a different store that holds no tables #then it opens", async () => {
             const root = makeRoot();
             const host = start(root, "host", join(root, "host-store"), "hold");
             expect((await host.next()).event).toBe("handle-open-before-guard");
@@ -151,7 +154,7 @@ describe.skipIf(process.platform === "win32")(
             expect(await host.closed).toEqual([0, null]);
         }, 60_000);
 
-        it("#given two Pi hosts with handles open on one new store #when they are released one after the other #then both open and the store equals one a single process created", async () => {
+        it("#given two Pi hosts with handles open on one store that holds no tables, both before the guard #when they are released one after the other #then both open and the store equals one a single process created", async () => {
             const root = makeRoot();
             const shared = join(root, "shared-store");
             const first = start(root, "first", shared, "hold");

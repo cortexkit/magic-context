@@ -17,6 +17,7 @@ import {
     getLiveMigrationBlockingProcesses,
     getPersistedSchemaVersion,
     LATEST_SUPPORTED_VERSION,
+    storeHoldsNoTables,
 } from "@magic-context/core/features/magic-context/storage-db";
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 
@@ -41,10 +42,11 @@ export const STALE_BUILD_RESTART_INSTRUCTION =
  * long-running server and is therefore an alarm.
  *
  * `blockingProcesses` may be a function so the process probe runs only when its
- * answer matters. A store at version 0 has never been upgraded by any build, so
- * the runtime creates it without the live-process migration guard (see
- * `migrationGuardApplies` in storage-db.ts); doctor follows the same rule and
- * neither reads processes nor reports a blocked upgrade for it.
+ * answer matters. `storeHoldsNoTables` is the runtime's classification of the
+ * store (`storeHoldsNoTables` in storage-db.ts): a store that holds no tables is
+ * created without the live-process migration guard, so doctor neither reads
+ * processes nor reports a blocked upgrade for it. Any other store below this
+ * build's version, version 0 included, gets the guard and the alarm.
  */
 export function checkStorageVersionFence(
     versions: StorageVersions,
@@ -52,6 +54,7 @@ export function checkStorageVersionFence(
         blockingProcesses?:
             | readonly FailClosedBlockingProcess[]
             | (() => readonly FailClosedBlockingProcess[]);
+        storeHoldsNoTables?: boolean;
     } = {},
 ): StorageVersionFenceCheck {
     const {
@@ -66,10 +69,10 @@ export function checkStorageVersionFence(
                 `${STALE_BUILD_RESTART_INSTRUCTION}.`,
         };
     }
-    if (databaseVersion === 0) {
+    if (options.storeHoldsNoTables === true) {
         return {
             alarm: false,
-            message: `New store: context.db has no upstream migrations yet; this build creates it at v${supportedVersion} on first start.`,
+            message: `New store: context.db holds no tables yet; this build creates it at v${supportedVersion} on first start.`,
         };
     }
     if (databaseVersion < supportedVersion) {
@@ -100,16 +103,18 @@ export function checkStorageVersionFence(
 }
 
 /**
- * The doctor's fence check for a store in `storageDir`, with the live processes
- * that would block an upgrade read only when the store's version calls for the
- * migration guard. The Pi and OpenCode doctors both use it.
+ * The doctor's fence check for the store open on `db` in `storageDir`, with the
+ * live processes that would block an upgrade read only when the runtime would
+ * run the migration guard on this store. The Pi and OpenCode doctors both use it.
  */
 export function checkLiveStorageVersionFence(
+    db: DatabaseType,
     versions: StorageVersions,
     storageDir: string,
 ): StorageVersionFenceCheck {
     return checkStorageVersionFence(versions, {
         blockingProcesses: () => getLiveMigrationBlockingProcesses(storageDir),
+        storeHoldsNoTables: storeHoldsNoTables(db),
     });
 }
 

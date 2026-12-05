@@ -2177,6 +2177,7 @@ export async function runDoctor(
                 }
 
                 const fenceCheck = checkLiveStorageVersionFence(
+                    db,
                     storageVersions,
                     getMagicContextStorageDir(),
                 );
