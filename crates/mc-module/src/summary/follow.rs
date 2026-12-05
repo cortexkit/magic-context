@@ -763,4 +763,4 @@ fn stopped(error: CallError) -> Option<SummaryError> {
 
 #[cfg(test)]
 #[path = "follow_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -437,7 +437,6 @@ async fn a_followed_wrapup_run_that_publishes_counts_as_the_wrapups_run() {
                     Some(crate::app_read::summarizer::Wrapup::new(NOW, 1, total));
                 keep_dispatched_as(&session, wrapup, None);
                 let _follow = session.restart_follow(&settings).expect("followed");
-                assert_eq!(session.wrapup_attempt, wrapup);
                 let client =
                     Client::new(Answer::RefuseSend).with_entries(session.index.entries().to_vec());
                 let result = published(&session, 1, 5);
@@ -522,14 +521,26 @@ async fn a_followed_run_that_publishes_keeps_its_floor_lift_spent() {
 }
 
 /// The send record says the run was a wrap-up attempt, but the chat's saved
-/// state holds no wrap-up: the run is followed as an ordinary run.
+/// state holds no wrap-up: the run ends as an ordinary run.
 #[tokio::test]
 async fn a_followed_wrapup_run_without_a_saved_wrapup_ends_as_an_ordinary_run() {
+    let client = Client::new(Answer::RefuseSend);
     let dir = tempfile::tempdir().unwrap();
     let (mut session, settings) = session(dir.path());
     keep_dispatched_as(&session, true, None);
     let log = crate::test_log::capture();
     let _follow = session.restart_follow(&settings).expect("followed");
+    // A stop ends the followed run as a run of this chat.
+    session
+        .summary_finished(
+            &client,
+            &settings,
+            Err(run::SummaryError::SessionStopped(Box::new(
+                run::SummaryError::Failed("stopped".into()),
+            ))),
+            NOW,
+        )
+        .await;
     assert!(!session.wrapup_attempt);
     assert!(log
         .text()
@@ -633,4 +644,286 @@ async fn six_charged_timer_runs_with_a_restart_among_them_allow_no_seventh() {
             })
             .await;
     }
+}
+
+/// The names of every field of the chat's in-memory state ([`Session`]) that
+/// differs between `before` and `after`. The pattern names every field
+/// without `..`, so a field added to [`Session`] does not compile here until
+/// it is listed, and from then on it is compared like the others. Shared
+/// handles (the stores, the move gate) are compared by identity; every other
+/// field by its whole value, except three that have no `Debug` and are not
+/// summary state: the view builder's validation cache, the history head's
+/// newer-summary cache, and the apps' incremental read model. All three are
+/// rebuilt from the transcript and the views, and no summary run's end
+/// writes them.
+fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
+    fn handle<T: ?Sized>(handle: &Option<std::sync::Arc<T>>) -> Option<*const T> {
+        handle.as_ref().map(std::sync::Arc::as_ptr)
+    }
+    let mut changed = Vec::new();
+    macro_rules! compare {
+        (
+            by_value: [$($value:ident),* $(,)?],
+            by_handle: [$($handle:ident),* $(,)?],
+            not_compared: [$($skipped:ident),* $(,)?] $(,)?
+        ) => {{
+            let Session { $($value,)* $($handle,)* $($skipped: _,)* } = before;
+            $(
+                if format!("{:?}", $value) != format!("{:?}", after.$value) {
+                    changed.push(stringify!($value));
+                }
+            )*
+            $(
+                if handle($handle) != handle(&after.$handle) {
+                    changed.push(stringify!($handle));
+                }
+            )*
+        }};
+    }
+    compare!(
+        by_value: [
+            build_move_hold, command_answers, wrapup_target, wrapup_retry, wrapup_timer_ready,
+            wrapup_charged_retry, summarizer_status, wrapup_attempt, app,
+            app_decisions, app_decisions_revision, app_decisions_unsaved, app_cause, key,
+            features, preset, reminder_counter, render_failed, conditions, limits,
+            window_over_budget, child_harness, view_anchor, warned_no_prompt, threshold,
+            surface_tokens, notes, index, search_dirty_from,
+            search_reconcile_from, scan_counts, due_window, legacy_summary_scan, index_ready,
+            transcript_behind, suspended, latest, version, newest_applied, reading_stale,
+            ignored_reading, prompt_views_untrusted, spent_reading, queued, reclaim_bookmark,
+            notice_keep, notice_reclaim_bookmark, next_reclaim_bookmark,
+            next_notice_reclaim_bookmark, emergency_latched, next_latch, next_rearm,
+            summary_unshown, latest_unknown, adoption_retry, summaries_missing, next_keep,
+            failed_parts, keep_requested, pending_keep, pending_keep_after, handled_keep_call,
+            seq, summaries, summaries_unread, baseline, summarizing,
+            following_restart, stretch_check_pending, pending_publication, account_wait,
+            routing_not_ready_streak, run_start, last_served_ms, fold_due, project, workdir,
+            agent_id, next_baseline, next_flush, caveman, next_caveman, next_covered,
+            refused_once, transcript_retry, head_stale, marker_possible, lost_view_due,
+            lost_view_offers, lost_view_offer, nudges, reduce_reminder_plan, clock_note, cut,
+            pruned_turns, tools_only, no_progress, floor_lifted_for, floor_pending_for, drain,
+            reservation, image_outputs, memory_context, app_memory_packs, setup_pack_state,
+            workspace_write_pending, authority, memory_categories, head_classes, unconfirmed,
+            mural_image, move_floor, move_floor_unplaced_logged, move_floor_held,
+            numbers_refused, numbers_floor_held, numbers_covered, numbers_views_held,
+            numbers_running_logged, numbers_unknown_tags, reoffer_pending, signed_floor,
+            disproved_floor, statement_seq, statement_epoch, statement_late, late_statements,
+            runner_reads,
+        ],
+        by_handle: [live_move_gate, db, store],
+        not_compared: [view_validation, head_summaries, app_projection],
+    );
+    changed
+}
+
+/// The fields a give-up changes by design: the floor lift the followed run
+/// spent (the earlier process let the run read past the protected tail's
+/// floor once) is given back, so the next ordinary pass can ask the same
+/// question. Two other differences from a restart without a follow are not
+/// in-memory state that changes, and are not compared here: the share of the
+/// summary budget (the drain) the run used stays spent, as it was saved,
+/// and the run's telemetry row is marked recovered in the store.
+const GIVE_UP_CHANGES: [&str; 2] = ["floor_lifted_for", "floor_pending_for"];
+
+/// A followed run given up changes nothing in the chat's in-memory state but
+/// the floor lift it gives back, whatever ended it, with and without a
+/// wrap-up, and whatever the chat held when the follow began: an account
+/// wait, the wrap-up's armed retry, a routing-readiness streak, failure
+/// marks.
+#[tokio::test(start_paused = true)]
+async fn a_give_up_changes_nothing_in_the_chats_state_whatever_ended_it() {
+    let client = Client::new(Answer::RefuseSend);
+    for wrapup in [false, true] {
+        // Each end followed on a store of its own: what it hands the session.
+        let ends = crate::summary::follow::tests::given_up_results().await;
+        assert_eq!(ends.len(), 11);
+        for (end, result) in ends {
+            assert!(matches!(result, Ok(None)), "{end}: {result:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, settings) = session(dir.path());
+            if wrapup {
+                with_wrapup(&mut session);
+            }
+            session.app.failures = 2;
+            session.drain.spent = 600;
+            session.routing_not_ready_streak = 3;
+            session.account_wait = Some(crate::summary::account_wait::Waiting::new(
+                wait_until(run::now_ms() + 60_000),
+                None,
+            ));
+            session.floor_lifted_for = Some("m1".into());
+            keep_dispatched_as(
+                &session,
+                wrapup,
+                Some(turn_one::FloorLift {
+                    mark: Some((1, "m1".into())),
+                    lifted_before: Some("previous-prompt".into()),
+                }),
+            );
+            let before = session.clone();
+            let _follow = session.restart_follow(&settings).expect("followed");
+            session
+                .summary_finished(&client, &settings, result, NOW)
+                .await;
+            assert_eq!(
+                changed_fields(&before, &session),
+                GIVE_UP_CHANGES,
+                "{end}, wrapup {wrapup}"
+            );
+            assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
+            assert_eq!(session.floor_lifted_for.as_deref(), Some("previous-prompt"));
+        }
+    }
+}
+
+/// A routing-readiness streak the chat built up before the follow stays as
+/// it was when the follow gives its run up, as it would without a follow.
+#[tokio::test(start_paused = true)]
+async fn cut_down_give_up_restores_the_routing_readiness_streak() {
+    let client = Client::new(Answer::RefuseSend);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    session.routing_not_ready_streak = 3;
+    keep_dispatched(&session);
+    let _follow = session.restart_follow(&settings).expect("followed");
+    session
+        .summary_finished(&client, &settings, Ok(None), NOW)
+        .await;
+    assert_eq!(
+        session.routing_not_ready_streak, 3,
+        "the follow's give-up changed retry state that a restart without it leaves alone"
+    );
+}
+
+/// While a followed run is in flight the apps read a running summarizer with
+/// no wait, and the wrap-up's timer is not armed, whatever the chat waited
+/// for before: a person, an account, the wrap-up's own retry time. A
+/// give-up then shows the chat exactly as before, with its wait and its
+/// deadline.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_in_flight_shows_no_wait_and_arms_no_timer() {
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            for (account, person, deadline) in [
+                (false, true, false),
+                (false, false, true),
+                (false, true, true),
+                (true, false, true),
+            ] {
+                let case = format!("account {account}, person {person}, deadline {deadline}");
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, settings) = session(dir.path());
+                with_wrapup(&mut session);
+                if !deadline {
+                    session.wrapup_retry.as_mut().unwrap().stop();
+                }
+                if account || person {
+                    let mut wait = wait_until(NOW + 60_000);
+                    if person {
+                        wait.cause = crate::summary::account_wait::Cause::SignIn;
+                        wait.person_ending = Some("sign in again".into());
+                    }
+                    session.account_wait =
+                        Some(crate::summary::account_wait::Waiting::new(wait, None));
+                }
+                keep_dispatched(&session);
+                let before = session.clone();
+                let before_row = before.summarizer_projection().row(NOW);
+                assert_eq!(
+                    before_row["summarizer"]["state"],
+                    if account || person {
+                        "waiting"
+                    } else {
+                        "paused"
+                    },
+                    "{case}: {before_row}"
+                );
+                assert_eq!(before.wrapup_retry_deadline().is_some(), deadline, "{case}");
+
+                let _follow = session.restart_follow(&settings).expect("followed");
+                let projection = session.summarizer_projection();
+                assert_eq!(projection.wait, None, "{case}");
+                let row = projection.row(NOW);
+                assert_eq!(row["summarizer"]["state"], "running", "{case}: {row}");
+                assert!(
+                    row["summarizer"].get("on").is_none()
+                        && row["summarizer"].get("until_ms").is_none(),
+                    "{case}: {row}"
+                );
+                assert!(session.wrapup_retry_deadline().is_none(), "{case}");
+
+                session
+                    .summary_finished(&client, &settings, Ok(None), NOW)
+                    .await;
+                assert!(changed_fields(&before, &session).is_empty(), "{case}");
+                assert_eq!(
+                    session.summarizer_projection().row(NOW),
+                    before_row,
+                    "{case}"
+                );
+                assert_eq!(
+                    session.wrapup_retry_deadline(),
+                    before.wrapup_retry_deadline(),
+                    "{case}"
+                );
+            }
+        })
+        .await;
+}
+
+/// A "Summarize history" accepted while a followed wrap-up run is in flight
+/// is a new wrap-up, which that run did not start for: the run's publication
+/// does not count as the new wrap-up's run, as for a sent run in flight.
+#[tokio::test(start_paused = true)]
+async fn a_wrapup_accepted_during_a_followed_wrapup_run_is_not_counted_for_it() {
+    use cortexkit_role_user_commands as wire;
+
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, settings) = session(dir.path());
+            with_wrapup(&mut session);
+            keep_dispatched_as(&session, true, None);
+            let _follow = session.restart_follow(&settings).expect("followed");
+
+            let preview = session.wrapup_preview(&settings, 0);
+            assert!(preview.available, "{preview:?}");
+            let mut request = wire::ModulePreviewRequest::new(
+                "wrapup",
+                wire::Subject::session(wire::SessionRef::new(
+                    &session.key.runner,
+                    &session.key.harness,
+                    &session.key.session,
+                )),
+                Default::default(),
+                wire::Caller::new("desktop", "operator_app"),
+            );
+            request
+                .args
+                .insert("messages_to_keep".into(), serde_json::json!(0));
+            let run = wire::ModuleRunRequest::new(request, preview.version, "during-the-follow");
+            assert_eq!(
+                session
+                    .wrapup_command_run(&settings, &run, "digest".into())
+                    .unwrap()
+                    .outcome,
+                "scheduled"
+            );
+
+            let client =
+                Client::new(Answer::RefuseSend).with_entries(session.index.entries().to_vec());
+            let result = published(&session, 1, 5);
+            session
+                .summary_finished(&client, &settings, Ok(Some(result)), NOW)
+                .await;
+            assert_eq!(session.summarized_through(), Some(4), "published");
+            let runs_done = session
+                .summarizer_status
+                .as_ref()
+                .and_then(|status| status.wrapup.as_ref())
+                .map(|wrapup| wrapup.runs_done);
+            assert_eq!(runs_done, Some(0), "not the new wrap-up's run");
+        })
+        .await;
 }

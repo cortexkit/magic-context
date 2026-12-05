@@ -433,6 +433,26 @@ impl Session {
         emergency: bool,
         force_keep_last_compartment: bool,
     ) -> run::Request {
+        self.summary_started();
+        self.run_in_flight(
+            settings,
+            from,
+            until,
+            emergency,
+            force_keep_last_compartment,
+        )
+    }
+
+    /// Mark the session's summary run as in flight, so no other run starts
+    /// beside it, and build its request.
+    fn run_in_flight(
+        &mut self,
+        settings: &Settings,
+        from: u64,
+        until: u64,
+        emergency: bool,
+        force_keep_last_compartment: bool,
+    ) -> run::Request {
         let requested: u64 = self
             .index
             .entries()
@@ -441,14 +461,6 @@ impl Session {
             .map(entry_removed_tokens)
             .sum();
         self.summarizing = true;
-        if let Some(wait) = &mut self.account_wait {
-            wait.retried = true;
-        }
-        self.wrapup_attempt = false;
-        self.wrapup_charged_retry = false;
-        if let Some(retry) = &mut self.wrapup_retry {
-            retry.started(false);
-        }
         tracing::info!(
             session = %self.key.session,
             first_ordinal = %from,
@@ -463,6 +475,42 @@ impl Session {
             emergency,
             force_keep_last_compartment,
         )
+    }
+
+    /// What starting a summary run changes in the chat's summary state: the
+    /// run is the retry of any account wait the chat met, and it is not a
+    /// wrap-up's run unless its caller says so; the wrap-up's next retry
+    /// waits for its end. A followed run makes these changes when it ends
+    /// with its answer or a stop, not when it starts
+    /// ([`Self::summary_finished`]).
+    fn summary_started(&mut self) {
+        if let Some(wait) = &mut self.account_wait {
+            wait.retried = true;
+        }
+        self.wrapup_attempt = false;
+        self.wrapup_charged_retry = false;
+        if let Some(retry) = &mut self.wrapup_retry {
+            retry.started(false);
+        }
+    }
+
+    /// A followed run ended with its answer or a stop: the changes starting
+    /// a run makes are made now ([`Self::summary_started`]). The followed
+    /// run is the run the earlier process sent: when that was a "Summarize
+    /// history" attempt, a publication from it counts as that wrap-up's
+    /// run, and a stop of it keeps the wrap-up's timer off.
+    fn followed_run_started(&mut self, start: FollowStart) {
+        self.summary_started();
+        if start.wrapup {
+            if self.wrapup_target.is_some() {
+                self.wrapup_attempt = true;
+            } else {
+                tracing::info!(
+                    session = %self.key.session,
+                    "ck-mc: historian: a followed wrap-up run has no wrap-up saved to count for; it ends as an ordinary run"
+                );
+            }
+        }
     }
 
     fn summary_request(
@@ -532,40 +580,27 @@ impl Session {
         };
         let (first, last) = follow.chunk();
         let emergency = follow.emergency();
-        // Starting the run changes the wrap-up's retry state and marks an
-        // account wait as retried; a follow that gives its run up puts both
-        // back ([`Self::summary_finished`]).
-        let start = FollowStart {
-            wrapup_retry: self.wrapup_retry.clone(),
-            wait_retried: self.account_wait.as_ref().map(|wait| wait.retried),
-        };
-        let mut request = self.begin_summary(
+        // The run is in flight and nothing else changes yet: what starting a
+        // run changes in the chat's account wait and wrap-up retry is changed
+        // when the follow ends with its answer or a stop, and a follow that
+        // gives its run up leaves the chat as the restart left it
+        // ([`Self::summary_finished`]).
+        let mut request = self.run_in_flight(
             settings,
             first,
             last + 1,
             emergency,
             follow.force_keep_last_compartment(),
         );
-        self.following_restart = Some(start);
+        self.following_restart = Some(FollowStart {
+            wrapup: follow.wrapup(),
+        });
         // A floor lift the earlier process spent for this run is spent here
         // too: a run given up gives it back, a published one keeps it spent.
         self.run_start = Some(RunStart {
             lift: follow.floor_lift().cloned().map(SpentLift::from),
             emergency,
         });
-        // The followed run is the run the earlier process sent: when that
-        // was a "Summarize history" attempt, a publication from it counts as
-        // that wrap-up's run, and a stop of it keeps the wrap-up's timer off.
-        if follow.wrapup() {
-            if self.wrapup_target.is_some() {
-                self.wrapup_attempt = true;
-            } else {
-                tracing::info!(
-                    session = %self.key.session,
-                    "ck-mc: historian: a followed wrap-up run has no wrap-up saved to count for; it ends as an ordinary run"
-                );
-            }
-        }
         request.follow = Some(follow);
         Some(request)
     }
@@ -848,6 +883,21 @@ impl Session {
     ) -> Option<run::Continuation> {
         use super::wrapup_retry::Cause;
 
+        // A followed run comes first, before anything here writes to the
+        // chat. One that gave its run up changes nothing in the chat but
+        // what the run itself held: it is no longer in flight, and the floor
+        // lift it spent is given back. One that ends with its answer or a
+        // stop now makes the changes starting a run makes, and ends as a
+        // sent run ends.
+        if let Some(start) = self.following_restart.take() {
+            if matches!(result, Ok(None)) {
+                self.summarizing = false;
+                let lift = self.run_start.take().and_then(|start| start.lift);
+                self.restore_floor_lift(lift);
+                return None;
+            }
+            self.followed_run_started(start);
+        }
         let session_stopped = result.as_ref().is_err_and(run::SummaryError::is_stopped);
         if session_stopped && self.wrapup_attempt {
             self.stop_wrapup_retry();
@@ -869,7 +919,6 @@ impl Session {
             _ => self.routing_not_ready_streak = 0,
         }
         self.summarizing = false;
-        let following_restart = std::mem::take(&mut self.following_restart);
         let reservation = self.reservation.take();
         let RunStart { lift, emergency } = self.run_start.take().unwrap_or(RunStart {
             lift: None,
@@ -889,20 +938,6 @@ impl Session {
                     self.drain.release(reservation);
                 }
                 self.restore_floor_lift(lift);
-                // A run that followed an earlier process's first turn and
-                // gave it up leaves the chat as the restart left it, the
-                // floor lift that run spent given back: the next ordinary
-                // pass decides what to send.
-                if let Some(start) = following_restart {
-                    self.wrapup_retry = start.wrapup_retry;
-                    if let (Some(wait), Some(retried)) =
-                        (&mut self.account_wait, start.wait_retried)
-                    {
-                        wait.retried = retried;
-                    }
-                    self.wrapup_attempt = false;
-                    return None;
-                }
                 self.record_no_progress(settings);
                 self.wrapup_without_publication(now_ms, Cause::Empty);
                 return None;

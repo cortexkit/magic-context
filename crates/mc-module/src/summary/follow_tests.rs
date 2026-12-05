@@ -1343,25 +1343,46 @@ async fn a_followed_success_or_stop_is_reported_as_the_process_that_sent_it_repo
     }
 }
 
+/// Every end of a followed run but a usable answer or a stop.
+const GIVE_UP_ENDS: [Case; 11] = [
+    Case::Ends(End::Invalid),
+    Case::Ends(End::CutOff),
+    Case::Ends(End::Failed),
+    Case::Ends(End::HostRefused),
+    Case::Ends(End::AccountWait),
+    Case::Free(End::AccountWait),
+    Case::Ends(End::RetryLater),
+    Case::Free(End::RetryLater),
+    Case::Ends(End::RetryNow),
+    Case::FailedThenFallbackWait,
+    Case::Deadline,
+];
+
+/// What each end in [`GIVE_UP_ENDS`] hands the session, each followed on a
+/// store of its own, named by its end.
+pub(crate) async fn given_up_results() -> Vec<(String, Result<Option<Summarized>, SummaryError>)> {
+    let mut results = Vec::new();
+    for case in GIVE_UP_ENDS {
+        let job = job();
+        let (_dir, db) = store();
+        let db = Arc::new(db);
+        let runner = Arc::new(Runner::new(End::Completed));
+        send_and_stop(&runner, &db, &job).await;
+        let request = following(&db, &job).unwrap();
+        results.push((
+            format!("{case:?}"),
+            run_to(&runner, &db, request, case).await,
+        ));
+    }
+    results
+}
+
 /// Every end of a followed run but a usable answer gives the run up: the
 /// record is superseded, nothing is reported to routing, the session gets
 /// nothing to handle, and its next ordinary pass sends the chunk once.
 #[tokio::test(start_paused = true)]
 async fn every_end_but_a_usable_answer_is_given_up_unreported_and_sent_again_once() {
-    let table = [
-        Case::Ends(End::Invalid),
-        Case::Ends(End::CutOff),
-        Case::Ends(End::Failed),
-        Case::Ends(End::HostRefused),
-        Case::Ends(End::AccountWait),
-        Case::Free(End::AccountWait),
-        Case::Ends(End::RetryLater),
-        Case::Free(End::RetryLater),
-        Case::Ends(End::RetryNow),
-        Case::FailedThenFallbackWait,
-        Case::Deadline,
-    ];
-    for case in table {
+    for case in GIVE_UP_ENDS {
         let job = job();
         let (_dir, db) = store();
         let db = Arc::new(db);

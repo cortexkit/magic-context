@@ -235,9 +235,9 @@ pub struct Session {
     /// A summarizer run is in progress.
     summarizing: bool,
     /// The run in progress sends nothing: it follows a first turn an earlier
-    /// module process sent ([`Session::restart_follow`]). It holds what the
-    /// follow changed when it began, so a follow that gives its run up leaves
-    /// the chat as the restart left it.
+    /// module process sent ([`Session::restart_follow`]). Until it ends, the
+    /// chat's state is as the restart left it, so a follow that gives its
+    /// run up leaves the chat so.
     following_restart: Option<FollowStart>,
     /// Set by a full history fold or summary publication, then consumed by
     /// the session worker to queue a stretch check outside the request pass.
@@ -612,7 +612,7 @@ struct LostViewOffer {
 /// log what it read ([`Session::setup`]) without any work of its own.
 /// Atomic only because some reads go through a shared borrow of the
 /// session; a session's jobs still run one at a time.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RunnerReads {
     /// Transcript reads ck-mc started, failed ones included. A read of
     /// messages by id that the `reads` helpers split into several requests
@@ -715,7 +715,7 @@ enum SummaryCheck {
 }
 
 /// What a summary run changed when it started ([`Session::summary_due`]).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct RunStart {
     /// The floor lift the run spent, if it spent one.
     lift: Option<SpentLift>,
@@ -723,17 +723,18 @@ struct RunStart {
     emergency: bool,
 }
 
-/// The chat's wrap-up retry state as it was when a follow began, which
-/// starting the follow's run changed.
-#[derive(Clone)]
+/// A followed run in flight ([`Session::restart_follow`]): only what the run
+/// itself carries, never a copy of the chat's state, since the follow
+/// changes nothing in the chat until it ends with its answer or a stop.
+#[derive(Clone, Debug)]
 struct FollowStart {
-    wrapup_retry: Option<wrapup_retry::Retry>,
-    /// Whether the account wait, if any, was already marked retried.
-    wait_retried: Option<bool>,
+    /// The run was sent as a "Summarize history" attempt, and no new
+    /// wrap-up was asked for since it began.
+    wrapup: bool,
 }
 
 /// A floor lift a summary run spent when it started.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct SpentLift {
     /// The floor mark the run took.
     mark: Option<(u64, String)>,

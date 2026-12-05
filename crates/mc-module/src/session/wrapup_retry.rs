@@ -175,6 +175,10 @@ pub(crate) fn paused(failure_hold: bool, retry: Option<&Retry>, now: i64) -> boo
 impl Session {
     pub(crate) fn wrapup_retry_deadline(&self) -> Option<Deadline> {
         self.wrapup_timer_ready.then_some(())?;
+        // No timer while a run is in flight. A sent run clears the deadline
+        // when it starts; a followed run leaves it as the restart left it
+        // until it ends, so it is not offered while one runs.
+        self.following_restart.is_none().then_some(())?;
         self.wrapup_retry.as_ref()?.next()
     }
 
