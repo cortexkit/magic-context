@@ -165,7 +165,11 @@ async fn closed_name_wins_over_local_move_in_setup_and_app_read() {
     let app = || module.app_request("session_data.read", json!({"session":old.session}));
     let moved = app().await.unwrap_err();
     assert_eq!(moved.code, "session_moved");
-    assert_eq!(moved.detail, Some(json!({"moved_to":new.session})));
+    // The app gate names the session it refused in every refusal.
+    assert_eq!(
+        moved.detail,
+        Some(json!({"moved_to":new.session, "session":old.session}))
+    );
 
     assert_eq!(module.hold_closed_chats().unwrap(), 1);
     let refused = module.setup(old.clone(), request("head")).unwrap_err();

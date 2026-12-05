@@ -224,7 +224,15 @@ fn indexer_write_transaction_cost_with_and_without_a_retire() {
         let wal_before = std::fs::metadata(dir.path().join("context.db-wal"))
             .map(|meta| meta.len())
             .unwrap_or(0);
+        let recorder = crate::search_write_timing::record();
         index(&mut conn, "mock", session, &entries).unwrap();
+        let mut timed: Vec<_> = recorder
+            .take()
+            .into_iter()
+            .map(|sample| sample.held)
+            .collect();
+        drop(recorder);
+        timed.sort();
         let wal_after = std::fs::metadata(dir.path().join("context.db-wal"))
             .map(|meta| meta.len())
             .unwrap_or(0);
@@ -246,8 +254,10 @@ fn indexer_write_transaction_cost_with_and_without_a_retire() {
         });
         let median = holds.get(holds.len() / 2).copied().unwrap_or_default();
         let longest = holds.last().copied().unwrap_or_default();
+        let clock_median = timed.get(timed.len() / 2).copied().unwrap_or_default();
+        let clock_max = timed.last().copied().unwrap_or_default();
         eprintln!(
-            "INDEXER-RETIRE-COST mode={mode:?} transactions={} statements_first_tx={statements} retire_statements_per_tx={retire} move_reads_per_tx={moves} hold_median={median:?} hold_max={longest:?} wal_bytes_written={}",
+            "INDEXER-RETIRE-COST mode={mode:?} transactions={} statements_first_tx={statements} retire_statements_per_tx={retire} move_reads_per_tx={moves} begin_to_commit_median={median:?} begin_to_commit_max={longest:?} indexer_clock_median={clock_median:?} indexer_clock_max={clock_max:?} wal_bytes_written={}",
             transactions.len(),
             wal_after.saturating_sub(wal_before),
         );

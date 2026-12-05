@@ -234,10 +234,11 @@ fn chunk_scope_cache_revisions_are_known_and_kept_when_a_chat_is_deleted() {
 }
 
 /// The same three store-wide rows of the 0.49 plugin on a store that also
-/// holds a retired agent's chat: the doctor's family count names none of
-/// them, a whole retire round (two list reads a minute apart, the
-/// decision, the delete) leaves each byte for byte, and nothing of the
-/// deleted chat is left in any session table.
+/// holds a retired agent's chat: `ck doctor`'s count of unknown metadata
+/// key families ([`super::unknown`]) names none of them, a whole retire
+/// round (two list reads a minute apart, the decision, the delete) leaves
+/// each byte for byte, and nothing of the deleted chat is left in any table
+/// whose rows of a chat all go.
 #[tokio::test(start_paused = true)]
 async fn chunk_scope_cache_revisions_stay_byte_identical_through_a_retire_round() {
     use crate::retire::tests::fixture_tests::{seed_session, session_tables, AGENT, GONE};

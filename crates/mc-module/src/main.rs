@@ -327,7 +327,8 @@ fn rollback_context_113(path: PathBuf, check: bool) -> Result<String, String> {
     }
 }
 
-/// `rollback-context-114` takes the 113 command's options and one more:
+/// `rollback-context-114` takes the options of `rollback-context-113`
+/// (`--db PATH`, `--check`) and one more:
 /// `--give-up-deleted-record`, at most once, anywhere among them.
 fn rollback_114_args(
     args: impl IntoIterator<Item = OsString>,
