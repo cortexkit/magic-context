@@ -115,8 +115,9 @@ describe("storeIsNewUnderWriteLock", () => {
             const db = new Database(path);
             try {
                 db.exec("PRAGMA busy_timeout=0");
-                // The openers read the schema (the fence) before this reading;
-                // the first read of a WAL store creates its -wal and -shm files.
+                // The openers read the schema (their schema-version check) before
+                // this reading; the first read of a WAL store creates its -wal
+                // and -shm files.
                 db.prepare("SELECT 1 FROM main.sqlite_master LIMIT 1").all();
                 const before = snapshot(dir);
                 expect(storeIsNewUnderWriteLock(db, path)).toBe(true);

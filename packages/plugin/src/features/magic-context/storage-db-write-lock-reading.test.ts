@@ -10,7 +10,8 @@
 //   and is refused while that writer lives, and the writer keeps working on its
 //   own schema. Both openers, WAL and rollback-journal mode.
 // - When the write lock cannot be had in the opener's own lock wait (at boot,
-//   or inside a transform pass, where the wait is shorter), the store is
+//   or inside a transform pass, the per-turn message transform where the SQLite
+//   wrapper gives a write lock a shorter wait), the store is
 //   treated as used: the guarded path decides, with exactly the refusal any
 //   used store at version 0 gets, and no lock error escapes the opener.
 // - A busy reading is not remembered: once the writer is gone the next open
