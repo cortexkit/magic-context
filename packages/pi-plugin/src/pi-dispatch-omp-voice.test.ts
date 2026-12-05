@@ -206,6 +206,41 @@ describe("the voice rows Oh My Pi adds from 19.3.0", () => {
 		).toEqual(["live-delegation", "user"]);
 	});
 
+	test("agent-attributed prompts keep the scope; only a strict true marks a prompt as written in the call", () => {
+		const v = "19.4.3";
+		// isUserTurnInitiator needs user attribution (transcript/messages.ts
+		// 19.4.3 :340-345), so agent skill and collaboration prompts are not
+		// written prompts and close nothing.
+		for (const customType of ["skill-prompt", "collab-prompt"]) {
+			const agent = {
+				role: "custom",
+				customType,
+				content: "A",
+				attribution: "agent",
+				timestamp: 7,
+			};
+			expect(types(piOmpVoiceRows([delegation(), agent], v))).toEqual([
+				"live-delegation",
+				customType,
+			]);
+		}
+		// The host tests details.duringLiveCall === true (messages.ts :1396), so
+		// a truthy value that is not true closes the scope.
+		const skill = {
+			role: "custom",
+			customType: "skill-prompt",
+			content: "S",
+			attribution: "user",
+			details: { duringLiveCall: 1 },
+			timestamp: 7,
+		};
+		expect(types(piOmpVoiceRows([delegation(), skill], v))).toEqual([
+			"live-delegation",
+			"live-ended",
+			"skill-prompt",
+		]);
+	});
+
 	test("a saved ended notice is sent only when it closes an open scope", () => {
 		expect(
 			types(piOmpVoiceRows([user("a"), ended(), user("b")], "19.4.3")),
@@ -336,5 +371,19 @@ describe("the request check expects the voice rows", () => {
 		expect(
 			delta([user("first"), delegation(), assistant, user("typed")], "18.18.6"),
 		).toEqual([wireUser("typed")]);
+		// A notice row before the continued assistant shifts every later row by
+		// one, so the tail must start after that assistant, wherever it now is.
+		expect(
+			delta(
+				[
+					user("first"),
+					delegation(),
+					user("typed after the call"),
+					assistant,
+					user("next"),
+				],
+				"19.4.3",
+			),
+		).toEqual([wireUser("next")]);
 	});
 });

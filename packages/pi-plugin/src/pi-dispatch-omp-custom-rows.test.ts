@@ -170,6 +170,32 @@ describe("a custom message marked excludeFromContext", () => {
 			).toEqual([]);
 	});
 
+	test("an agent-attributed collaboration prompt is not wrapped by the host, so its flag applies", () => {
+		// Only a user-attributed collab-prompt is a steering message
+		// (isSteeringUserMessage, session/messages.ts 19.4.3 :744-749).
+		const agentCollab = custom("collab-prompt", "CHECK_AGENT_COLLAB", {
+			excludeFromContext: true,
+		});
+		expect(tail(agentCollab, "19.4.3")).toEqual([]);
+		const plan = prepare([prompt, agentCollab], "19.4.3");
+		expect(
+			piPreparedStructureMismatch({ input: [userRow("CHECK_USER")] }, plan),
+		).toBeUndefined();
+	});
+
+	test("a flag that is truthy but not true keeps the row (a stated limit: the turn stops)", () => {
+		// The host drops the row for any truthy flag; the plugin plans it only
+		// for true, so such a row is expected and the request is stopped, never
+		// accepted with a row the plugin did not prepare.
+		const odd = { ...excluded, excludeFromContext: 1 };
+		expect(tail(odd, "19.4.3")).toEqual([
+			{
+				role: "developer",
+				content: [{ type: "input_text", text: "CHECK_EXCLUDED" }],
+			},
+		]);
+	});
+
 	test("hookMessage keeps its row: the host has no flag test there", () => {
 		const hook = { ...excluded, role: "hookMessage" };
 		expect(tail(hook, "19.4.3")).toEqual([
@@ -276,6 +302,16 @@ describe("a collaboration guest's prompt, in a chain tail", () => {
 		expect(
 			tail(collab([{ type: "text", text: "CHECK" }, image]), "19.4.3"),
 		).toBeUndefined();
+	});
+
+	test("its notice follows the host's template engine", () => {
+		// Below 19.4.0 the host formats the text (trailing spaces and the blank
+		// run go); from 19.4.0 it sends the text as it is.
+		const text = "first  \n\n\nsecond";
+		expect(tail(collab(text), "18.18.6")).toEqual([
+			userRow(`${HEAD}first\nsecond`),
+		]);
+		expect(tail(collab(text), "19.4.3")).toEqual([userRow(`${HEAD}${text}`)]);
 	});
 });
 
