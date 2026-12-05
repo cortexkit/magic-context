@@ -520,7 +520,17 @@ export function rewriteNativeAssistantTexts(
 	message: unknown,
 	previous: unknown,
 	sessionId?: string,
-	options: { unsignedEdits?: boolean } = {},
+	options: {
+		unsignedEdits?: boolean;
+		/**
+		 * Collects, for every stored message item this call replaces, the key
+		 * of the item as it was before (id, phase and text, as the lifted
+		 * snapshot keys it), so the end of the pass knows which items it
+		 * rewrote even after a later lane replaces the item object again (see
+		 * `stripEmptiedLiftedSpans`).
+		 */
+		rewritten?: Set<string>;
+	} = {},
 ): void {
 	const envelope = getNativeEnvelope(message);
 	if (
@@ -569,6 +579,8 @@ export function rewriteNativeAssistantTexts(
 				const item = envelope.items[slot.itemIndex] as Record<string, unknown>;
 				const first = (item.content as Record<string, unknown>[])[0];
 				const outputs = [{ ...first, text: part.text.replace(TAG_LABEL, "") }];
+				const replacedKey = storedItemKey(item);
+				if (replacedKey !== undefined) options.rewritten?.add(replacedKey);
 				replaceNativeItem(envelope, slot.itemIndex, {
 					...item,
 					content: outputs,
@@ -632,6 +644,8 @@ export function rewriteNativeAssistantTexts(
 		const nextContent =
 			multipartText === undefined ? (nativeContent as unknown[]).slice() : [];
 		nextContent[outputIndex] = { ...output, text: part.text };
+		const replacedKey = storedItemKey(match.item);
+		if (replacedKey !== undefined) options.rewritten?.add(replacedKey);
 		replaceNativeItem(envelope, match.itemIndex, {
 			...match.item,
 			content: nextContent,
@@ -657,6 +671,15 @@ interface LiftedItemRecord {
 	 * empty, once nothing of its text is left.
 	 */
 	readonly acrossItems?: true;
+	/**
+	 * Blocks of this item whose span runs over an item border, each with the
+	 * keys (as `liftedItemKey`) of the other stored items that hold a piece of
+	 * the same span.
+	 */
+	readonly crossings?: readonly {
+		readonly ordinal: number;
+		readonly others: readonly string[];
+	}[];
 }
 
 /**
@@ -665,6 +688,14 @@ interface LiftedItemRecord {
  * at the end of the pass.
  */
 export type PiLiftedSnapshot = ReadonlyMap<string, LiftedItemRecord | null>;
+
+/** The lifted snapshot's key of a stored message item as it is now, if its text can be read. */
+function storedItemKey(item: Record<string, unknown>): string | undefined {
+	const text = Array.isArray(item.content)
+		? concatenateOutputText(item.content)
+		: undefined;
+	return text === undefined ? undefined : liftedItemKey(item, text);
+}
 
 function liftedItemKey(item: Record<string, unknown>, text: string): string {
 	return JSON.stringify([item.id, item.phase ?? null, text]);
@@ -743,6 +774,23 @@ export function snapshotLiftedNativeItems(
 				payload.items[match.itemIndex] as Record<string, unknown>,
 				match.itemText,
 			);
+			const crossings = across?.crossings.flatMap((pieces) =>
+				pieces
+					.filter((piece) => piece.itemIndex === match.itemIndex)
+					.map((piece) => ({
+						ordinal: piece.ordinal,
+						others: pieces
+							.filter((other) => other.itemIndex !== match.itemIndex)
+							.map((other) =>
+								liftedItemKey(
+									storedItems[other.itemIndex] as Record<string, unknown>,
+									across.matches.find(
+										(entry) => entry.itemIndex === other.itemIndex,
+									)?.itemText ?? "",
+								),
+							),
+					})),
+			);
 			snapshot ??= new Map();
 			snapshot.set(
 				key,
@@ -752,7 +800,12 @@ export function snapshotLiftedNativeItems(
 							thinking,
 							spans: match.spans,
 							withoutText: !matches && !across,
-							...(across ? { acrossItems: true as const } : {}),
+							...(across
+								? {
+										acrossItems: true as const,
+										...(crossings?.length ? { crossings } : {}),
+									}
+								: {}),
 						},
 			);
 		}
@@ -786,13 +839,29 @@ export interface PiLiftedStripOutcome {
  * shape is left untouched and counted in `skipped`. A pass that empties
  * nothing leaves every item byte for byte as it is, and replaying the same
  * decisions on a later pass gives the same bytes.
+ *
+ * `rewrittenItems` holds the keys (as the snapshot keys an item) of the
+ * stored items `rewriteNativeAssistantTexts` replaced on this pass, as they
+ * were before. A span read by `matchLiftedSpanAcrossItems` that runs over item
+ * borders leaves every item it still stands in when one of its other items is
+ * among them. The record is kept by key, not by object, because the native
+ * tag replay (`applyNativeResponseTagReplayPi`), the only other writer of a
+ * stored message item's text between the entry snapshot and this strip, may
+ * replace a rewritten item again to drop a leading label; it never touches an
+ * item that still holds a piece of such a span (only an item whose whole text
+ * is one signed text block), so it cannot start a removal by itself.
  */
 export function stripEmptiedLiftedSpans(
 	messages: readonly unknown[],
 	snapshot: PiLiftedSnapshot | undefined,
+	rewrittenItems?: ReadonlySet<string>,
 ): PiLiftedStripOutcome {
 	const outcome: PiLiftedStripOutcome = { items: 0, spans: 0, skipped: 0 };
 	if (!snapshot?.size) return outcome;
+	// A key that two messages share is ambiguous (null in the snapshot) and
+	// never counts as rewritten.
+	const wasRewritten = (key: string) =>
+		rewrittenItems?.has(key) === true && Boolean(snapshot.get(key));
 	for (const message of messages) {
 		const envelope = getNativeEnvelope(message);
 		if (
@@ -840,6 +909,17 @@ export function stripEmptiedLiftedSpans(
 				outcome.skipped++;
 				continue;
 			}
+			// A span that runs over item borders is one unit. When this pass
+			// rewrote another item that holds a piece of it (a drop placeholder or
+			// compressed text written over that item's whole text, which takes the
+			// piece in that item with it), the pieces in this item leave too, so no
+			// part of the span is sent as if it were still the reply's.
+			for (const crossing of record.crossings ?? [])
+				if (
+					!emptied.includes(crossing.ordinal) &&
+					crossing.others.some(wasRewritten)
+				)
+					emptied.push(crossing.ordinal);
 			if (emptied.length === 0) continue;
 			const spans = emptied
 				.flatMap((ordinal) => record.spans.get(ordinal) ?? [])

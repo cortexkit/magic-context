@@ -28,6 +28,7 @@ import {
 } from "./lifted-reasoning-pi";
 import {
 	removeNativeToolCall,
+	rewriteNativeAssistantTexts,
 	snapshotLiftedNativeItems,
 	stripEmptiedLiftedSpans,
 } from "./native-replay-pi";
@@ -312,11 +313,15 @@ function clear(assistant: any): any {
 }
 
 /** The pass's end: an edit (optionally), then the strip, against the entry snapshot. */
-function pass(original: any, edit: (assistant: any) => void = () => {}) {
+function pass(
+	original: any,
+	edit: (assistant: any) => void = () => {},
+	rewritten?: Set<string>,
+) {
 	const snapshot = snapshotLiftedNativeItems([original]);
 	const prepared = structuredClone(original);
 	edit(prepared);
-	const outcome = stripEmptiedLiftedSpans([prepared], snapshot);
+	const outcome = stripEmptiedLiftedSpans([prepared], snapshot, rewritten);
 	return { prepared, outcome, snapshot };
 }
 
@@ -854,6 +859,9 @@ describe("clearing empties every thinking block of a message at once", () => {
 });
 
 describe("drops", () => {
+	const PLACEHOLDER = "[dropped §5§]";
+	const COMPRESSED = "Visible reply.";
+
 	/** Remove every call as the transcript commit does: the part and its stored item. */
 	const removeCalls = (assistant: any) => {
 		for (const block of assistant.content.filter(
@@ -900,4 +908,158 @@ describe("drops", () => {
 			expect(after.warm.mismatch).toBeUndefined();
 			expect(after.cold.mismatch).toBeUndefined();
 		});
+
+	/**
+	 * Rewrite the visible text block `index` to `text` as the transcript commit
+	 * does, then run the strip; returns the prepared message.
+	 */
+	const rewriteVisible = (
+		message: any,
+		index: number,
+		text: string,
+		edit: (assistant: any) => void = () => {},
+	) => {
+		const rewritten = new Set<string>();
+		const result = pass(
+			message,
+			(assistant) => {
+				const previous = structuredClone(assistant);
+				assistant.content.filter((b: any) => b.type === "text")[index].text =
+					text;
+				edit(assistant);
+				rewriteNativeAssistantTexts(assistant, previous, undefined, {
+					unsignedEdits: true,
+					rewritten,
+				});
+			},
+			rewritten,
+		);
+		return result;
+	};
+
+	const cases = [
+		{ shape: "closed-in-b-visible", index: 0, where: "the last item" },
+		{ shape: "visible-first", index: 0, where: "the first item" },
+		{ shape: "middle-visible", index: 0, where: "the middle item" },
+	];
+	for (const form of FORMS)
+		for (const { shape, index, where } of cases)
+			for (const [kind, text] of [
+				["a drop placeholder", PLACEHOLDER],
+				["compressed text", COMPRESSED],
+			] as const)
+				test(`${form}, ${shape}: ${kind} written over ${where} takes every piece of the span out`, async () => {
+					const message = await build(summaryHost, shapeNamed(shape), form);
+					const pieces = reasoningPieces(message);
+					const { prepared, outcome } = rewriteVisible(message, index, text);
+					expect(outcome.skipped).toBe(0);
+					const { warm, cold, switched } = allRequests(
+						summaryHost,
+						history(prepared),
+					);
+					expect(warm.mismatch).toBeUndefined();
+					expect(cold.mismatch).toBeUndefined();
+					expect(switched.mismatch).toBeUndefined();
+					// Only the rewritten text goes out; nothing of the span, nothing of
+					// the replaced text.
+					expect(warm.wire).toEqual([text]);
+					for (const piece of pieces)
+						expect(warm.wire.join("")).not.toContain(piece);
+					expect(warm.wire.join("")).not.toContain(V);
+					// The reasoning item stays.
+					expect(
+						itemsOf(prepared).filter((item) => item.type === "reasoning"),
+					).toHaveLength(1);
+					// A later clear finds nothing left to take out.
+					const later = rewriteVisible(message, index, text, clear);
+					expect(itemsOf(later.prepared)).toEqual(itemsOf(prepared));
+					// A request that still carries any removed item is refused.
+					for (const original of messageItemsOf(message)) {
+						if (
+							itemsOf(prepared).some(
+								(item) => JSON.stringify(item) === JSON.stringify(original),
+							)
+						)
+							continue;
+						const stale = structuredClone(prepared);
+						const items = itemsOf(stale);
+						items.splice(
+							items.findIndex((item) => item.type === "function_call"),
+							0,
+							structuredClone(original),
+						);
+						const sent = check(
+							summaryHost,
+							history(prepared),
+							modelA,
+							true,
+							preparePiDispatch(history(stale), modelA, true, "/work").messages,
+						);
+						expect(sent.mismatch).toBeDefined();
+					}
+				});
+
+	test("without the record of the rewrite the span stays and the request is refused", async () => {
+		const message = await build(
+			summaryHost,
+			shapeNamed("closed-in-b-visible"),
+			"disk",
+		);
+		const { prepared } = pass(message, (assistant) => {
+			const previous = structuredClone(assistant);
+			assistant.content.find((b: any) => b.type === "text").text = PLACEHOLDER;
+			rewriteNativeAssistantTexts(assistant, previous, undefined, {
+				unsignedEdits: true,
+			});
+		});
+		expect(storedTexts(prepared)).toEqual([`<thinking>${A}`, PLACEHOLDER]);
+		expect(warmRefused(summaryHost, prepared)).toBe(true);
+	});
+
+	test("the label replay never touches an item that holds a piece of a span", async () => {
+		const { applyNativeResponseTagReplayPi } = await import(
+			"./native-replay-tags-pi"
+		);
+		const { createTestDb } = await import("./test-utils.test");
+		for (const name of ["closed-in-b-visible", "visible-first", "fence"]) {
+			const message = await build(summaryHost, shapeNamed(name), "live");
+			const reading = read(message);
+			expect(reading).toBeDefined();
+			const pieceItems = new Set(
+				reading!.matches
+					.filter((match) => match.spans.size > 0)
+					.map((match) => match.itemIndex),
+			);
+			// Every message item and every text block carries a leading label, so
+			// discovery is tried on each item.
+			const labelled = structuredClone(message);
+			for (const item of messageItemsOf(labelled))
+				setText(item, `§3§ ${item.content[0].text}`);
+			for (const block of labelled.content)
+				if (block.type === "text") block.text = `§3§ ${block.text}`;
+			const db = createTestDb();
+			const messages = [structuredClone(labelled)];
+			try {
+				applyNativeResponseTagReplayPi({
+					db,
+					sessionId: `labels-${name}`,
+					messages,
+					canApply: true,
+				});
+			} finally {
+				db.close();
+			}
+			itemsOf(messages[0]).forEach((item, itemIndex) => {
+				if (pieceItems.has(itemIndex))
+					expect(item).toEqual(itemsOf(labelled)[itemIndex]);
+			});
+			if (name === "fence") {
+				// The item after a fence is all visible text: its label goes, and
+				// nothing else in the reply changes.
+				const [first, second] = messageItemsOf(messages[0]);
+				expect(first).toEqual(messageItemsOf(labelled)[0]);
+				expect(second.content[0].text).toBe(B);
+			}
+		}
+	});
 });

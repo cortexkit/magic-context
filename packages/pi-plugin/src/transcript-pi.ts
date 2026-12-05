@@ -236,6 +236,12 @@ export function createPiTranscript(
 	 */
 	getKeptRealArgumentCalls(): ReadonlySet<string>;
 	/**
+	 * Keys of the stored native items `commit()` replaced while mirroring
+	 * edited assistant text (`rewriteNativeAssistantTexts`), as they were
+	 * before, for the lifted-span strip at the end of the pass.
+	 */
+	getRewrittenNativeItems(): ReadonlySet<string>;
+	/**
 	 * Total size, in UTF-8 bytes of their JSON, of the arguments those calls
 	 * carry. The handler runs the outgoing fit check when it grows (see
 	 * kept-call-fit-pi.ts).
@@ -248,6 +254,8 @@ export function createPiTranscript(
 } {
 	const working = source.slice() as unknown as PiAgentMessage[];
 	const dirtyMessages = new Set<number>();
+	// Stored items the commit's text rewrite replaced on this pass.
+	const rewrittenNativeItems = new Set<string>();
 	const removals = new Map<number, Set<number>>();
 	toolRemovals.set(working, removals);
 	if (options.authorizeToolRemoval)
@@ -325,6 +333,7 @@ export function createPiTranscript(
 				// with a replayed native item, and only its dispatch check pairs them.
 				rewriteNativeAssistantTexts(working[index], source[index], sessionId, {
 					unsignedEdits: harness === "omp",
+					rewritten: rewrittenNativeItems,
 				});
 			}
 			for (const [index, parts] of removals) {
@@ -390,6 +399,9 @@ export function createPiTranscript(
 		},
 		getToolInputChanges(): ReadonlyMap<number, ReadonlySet<string>> {
 			return toolInputChanges;
+		},
+		getRewrittenNativeItems(): ReadonlySet<string> {
+			return rewrittenNativeItems;
 		},
 		getKeptRealArgumentCalls(): ReadonlySet<string> {
 			return keptRealArgumentCalls;

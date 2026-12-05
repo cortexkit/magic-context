@@ -7810,6 +7810,7 @@ export function registerPiContextHandler(
 			const liftedStrip = stripEmptiedLiftedSpans(
 				outputMessages,
 				liftedReasoning,
+				result.rewrittenNativeItems,
 			);
 			if (liftedStrip.items > 0 || liftedStrip.skipped > 0)
 				sessionLog(
@@ -9822,6 +9823,11 @@ interface PiChannelBaselineSnapshot {
 
 interface RunPipelineResult {
 	recoveryNormalized?: boolean;
+	/**
+	 * Keys of the stored native items this pass's transcript commit replaced
+	 * while mirroring edited assistant text; read by the lifted-span strip.
+	 */
+	rewrittenNativeItems?: ReadonlySet<string>;
 	lkgFrozenReleaseReason?: string;
 	/** Shared permission for first applications in the pipeline and host-side lanes. */
 	prefixBustPermitted: boolean;
@@ -13680,6 +13686,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		);
 	return {
 		messages: outputMessages,
+		rewrittenNativeItems: transcript.getRewrittenNativeItems(),
 		recoveryNormalized,
 		lkgFrozenReleaseReason:
 			args.recoveryRebuildReason ??
