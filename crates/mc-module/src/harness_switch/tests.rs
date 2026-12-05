@@ -30,6 +30,8 @@ mod holds_and_cleanup_tests;
 mod setup_tests;
 #[path = "thalamus_tests.rs"]
 mod thalamus_tests;
+#[path = "wrapup_start_tests.rs"]
+mod wrapup_start_tests;
 use setup_tests::setup_request;
 
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
@@ -52,6 +54,9 @@ struct Lists {
     /// as applied (none unless a test sets it).
     offered: Mutex<Vec<cortexkit_role_compaction::view::View>>,
     applied: Mutex<Option<cortexkit_role_compaction::view::View>>,
+    /// Transcript reads of a chat's worker, and whether they answer now.
+    reads: AtomicUsize,
+    reads_open: watch::Sender<bool>,
 }
 
 impl Default for Lists {
@@ -62,6 +67,8 @@ impl Default for Lists {
             open: watch::channel(true).0,
             offered: Mutex::default(),
             applied: Mutex::default(),
+            reads: AtomicUsize::new(0),
+            reads_open: watch::channel(true).0,
         }
     }
 }
@@ -109,6 +116,9 @@ impl RunnerClient for Runner {
     // A chat's own runner calls, for a worker of the chats: an empty
     // transcript, every view taken.
     async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+        self.0.reads.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.0.reads_open.subscribe();
+        let _ = open.wait_for(|open| *open).await;
         Ok(ReadPage::new(
             vec![],
             cortexkit_role_compaction::read::Head::new(),

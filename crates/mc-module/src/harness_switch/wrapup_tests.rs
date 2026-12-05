@@ -1,0 +1,30 @@
+//! The wire words of `wrapup.start`'s refusals: one table over every reason
+//! the code gives.
+
+use super::*;
+
+/// Every reason maps to a design word; `not_ready` says whether a repeat
+/// can help (`retry: true` only for states that end by themselves), and its
+/// one `retry: false` form names its cause.
+#[test]
+fn every_reason_has_its_wire_word() {
+    use SwitchWrapupRefusal as Why;
+    for why in Why::ALL {
+        let refusal = wrapup_refusal(why);
+        let expected = match why {
+            Why::NotCompacting | Why::Suspended | Why::SummarizerDisabled => (SUMMARIZER_OFF, None),
+            Why::NoSafeBoundary => (NO_SAFE_BOUNDARY, None),
+            Why::TranscriptBehind => (
+                NOT_READY,
+                Some(json!({"retry": false, "cause": "transcript_behind"})),
+            ),
+            Why::IndexNotReady
+            | Why::ViewUnknown
+            | Why::ViewPending
+            | Why::ShortOfMoveFloor
+            | Why::ShortOfNumbersFloor
+            | Why::SaveFailed => (NOT_READY, Some(json!({"retry": true}))),
+        };
+        assert_eq!((refusal.code.as_str(), refusal.detail), expected, "{why:?}");
+    }
+}

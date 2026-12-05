@@ -75,7 +75,8 @@ fn not_ready(message: &str, retry: bool, cause: Option<&str>) -> Refusal {
 /// ends.
 pub(crate) fn wrapup_refusal(why: SwitchWrapupRefusal) -> Refusal {
     use SwitchWrapupRefusal as Why;
-    let soon = "The chat's history is being brought up to date; send the same request again shortly.";
+    let soon =
+        "The chat's history is being brought up to date; send the same request again shortly.";
     match why {
         Why::NotCompacting => Refusal::new(
             SUMMARIZER_OFF,
@@ -137,14 +138,16 @@ pub(crate) fn wrapup_answer(answer: SwitchWrapupAnswer) -> Result<Value, Refusal
 
 /// `wrapup.start`. It takes no hold of its own: a chat the gate holds is
 /// refused with the gate's word, and a check running beside it is allowed.
-pub(super) async fn serve_wrapup<C>(module: &Module<C>, params: WrapupParams) -> Result<Value, Refusal>
+pub(super) async fn serve_wrapup<C>(
+    module: &Module<C>,
+    params: WrapupParams,
+) -> Result<Value, Refusal>
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
-    let digest: [u8; 32] = Sha256::digest(
-        serde_json::to_vec(&(WRAPUP_START, &params)).expect("requests serialize"),
-    )
-    .into();
+    let digest: [u8; 32] =
+        Sha256::digest(serde_json::to_vec(&(WRAPUP_START, &params)).expect("requests serialize"))
+            .into();
     let switch = module.harness_switch();
     if let Begin::Answer(answer) = switch.begin(Op::Wrapup, &params.switch_id, digest)? {
         return Ok(answer);
@@ -161,13 +164,11 @@ where
     gate.check(&key).map_err(|gated| gated.refusal())?;
     let answer = match tokio::time::timeout(WAIT, module.switch_wrapup(&key)).await {
         // The bring-up goes on in the chat's worker; the next call finds it.
-        Err(_) => {
-            return Err(not_ready(
-                "The chat's history is being brought up to date; send the same request again shortly.",
-                true,
-                None,
-            ))
-        }
+        Err(_) => return Err(not_ready(
+            "The chat's history is being brought up to date; send the same request again shortly.",
+            true,
+            None,
+        )),
         Ok(Err(_)) => {
             return Err(Refusal::new(
                 "internal",
@@ -283,3 +284,7 @@ where
         )
         .await
 }
+
+#[cfg(test)]
+#[path = "wrapup_tests.rs"]
+mod tests;
