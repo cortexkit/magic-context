@@ -1,0 +1,28 @@
+{
+  "name": "watch-summarizer-change",
+  "request": {
+    "method": "context.watch",
+    "params": {
+      "sessions": [
+        {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s"
+        }
+      ]
+    }
+  },
+  "response": {
+    "cursor": "sample:1",
+    "kind": "changes",
+    "op": "context.watch",
+    "schema": 1,
+    "sessions": [
+      {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    ]
+  }
+}

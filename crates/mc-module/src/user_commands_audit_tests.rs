@@ -7,7 +7,7 @@ async fn user_commands_preview_audits_relayed_caller_without_changing_the_reply(
         module_id: "occipital".into(),
     };
     let (session, _, _) = ready();
-    let mut request = serde_json::to_value(preview_request(&session, "status")).unwrap();
+    let mut request = serde_json::to_value(preview_request(&session, "flush")).unwrap();
     let mut replies = Vec::new();
     for caller in [
         json!({"app":"phone", "admission":"phone", "device":"0123456789abcdef"}),
@@ -27,7 +27,7 @@ async fn user_commands_preview_audits_relayed_caller_without_changing_the_reply(
             "INFO",
             "ck-mc: user command",
             "op=\"commands.preview\"",
-            "command_id=\"status\"",
+            "command_id=\"flush\"",
             "session=\"s1\"",
             "outcome=\"not_managed\"",
         ] {

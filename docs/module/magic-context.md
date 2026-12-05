@@ -51,7 +51,7 @@ Magic Context starts with CortexKit and needs no setup. Every session a runner h
 - `/ctx-flush` applies everything that is waiting (drops, routine cleanup, new summaries) at the next request, in one rebuild.
 - `/ctx-wrapup` summarizes older history now and keeps the newest messages as they are: the newest 20, or the number you give.
 
-The apps offer the same three on a session.
+The apps offer Flush context and Summarize history on a session. For status, open the session's context pane.
 
 **What agents do with it.** Agents get these tools and use them without being asked:
 
@@ -67,11 +67,17 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 
 **In the apps.** The Magic Context place shows, for each project:
 
-- A session's context: what the next request contains, what was dropped or summarized, and why the cache was last rewritten.
+- A session's context: what the next request contains, what was dropped or summarized, why the cache was last rewritten, and whether the summarizer is working or waiting.
 - Memories at every level. You can edit a memory, archive it (agents no longer see it), restore it, delete it for good, and undo one change from its history.
 - Observations about how you work, which you can save as a memory or dismiss.
 - Notes, which you can edit, dismiss or delete.
 - The dreamer: each task's schedule, its last runs and what each run did to each memory. You can run a task now, undo everything one run changed, and set a proposed document update aside.
+
+Apps read one chat's status with `session_data.read`, section `summarizer`, and can reread it when `context.watch` names the chat. The status is `idle`, `running`, `waiting`, or `paused`. When waiting, `on: "account"` means a model account hit its limit, `on: "person"` means a person must sign in, and `on: "capacity"` means no model can take the run right now and no one needs to act. Account and capacity waits show `until_ms` when known. A person wait has no end time: it stays until the person signs in, also after the time of the next scheduled retry has passed. When paused, `until_ms` is the next scheduled wrap-up retry. A pause without `until_ms` goes on with the chat's next message. Raw message and token counts are absent when a live chat's transcript index is not ready; a chat that is not live may show the saved counts as of the module's last successful look. The read also shows the progress of “Summarize history” and keeps its result until both the next user turn and ten minutes after it ended. It reports `stopped` if the target history changes or the chat loses its summarizer. After a module restart, Setup reconciles committed summaries with the saved progress, though the recorded run count can be one short.
+
+On a quiet chat, “Summarize history” can retry a failed or empty run, or retry storing a held result without another model run. The timer can start at most six paid runs between publications. Any publication resets that count. Runs refused before a model is called back off too, and all timer retries stop 24 hours after acceptance or the latest publication, whichever is later. Apps do not receive past retry times; a retry may fire late after a computer sleep. A stop during a move is kept in memory and applied if the chat stays, but a module restart before the move ends loses that stop along with the other held jobs.
+
+When routing ends a run in a wait and no model really failed (an account limit, a needed sign-in, or no capacity), and the run reported token counts, the summarizer keeps that wait and charges the attempt. It keeps its reservation spent and starts the short failure hold, even for an ordinary summary started by chat activity. While the chat's context is not yet near full, the spent reservation can keep its next ordinary summary from starting until the 10-minute budget window ends. Every other routing result is unchanged; unreported steps alone do not count as usage. When routing returns a real failure instead of a fallback's wait, the app shows the failure, not that the fallback needs sign-in or an account. The first model can then try again after the short failure pause. Free retries are spaced out and the timer still gives up 24 hours after acceptance or the latest publication. Stopping a wrap-up disables its retries without hiding a wait the summarizer has reported.
 
 **Common tasks.**
 
@@ -487,7 +493,7 @@ Default: not set. Set by: you.
 
 ### `/dreamer`
 
-**Background maintenance.** The dreamer's scheduled background tasks.
+**Background maintenance.** The dreamer's scheduled background tasks. Tasks that can pick up from saved progress usually go on a few minutes after a restart, with the tokens counted before the restart still charged to the same budget. The dreamer sends the model work that was in flight again instead of waiting for the old answer.
 
 ### `/dreamer/enabled`
 
@@ -641,7 +647,7 @@ Default: `"0 4 * * 0"`. Set by: you.
 
 Magic Context adds no `ck` commands of its own. Its commands are run in a chat or from the apps.
 
-**On a session** (in the chat as `/ctx-…`, or in the apps):
+**On a session** (in the chat as `/ctx-…`; the apps offer Flush context and Summarize history):
 
 | Command | What it does |
 | --- | --- |

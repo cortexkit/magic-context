@@ -330,8 +330,10 @@ if ! staged_templates=$(read_templates "$staged"); then
     echo "templates: staged build cannot list its templates" >&2
     die "staged binary must report its templates"
 fi
-if deployed_main=$(git show "$deployed_sha:crates/mc-module/src/main.rs" 2>/dev/null) &&
-    grep -Fqx "        .any(|arg| arg == \"$template_flag\")" <<<"$deployed_main"; then
+if { deployed_main=$(git show "$deployed_sha:crates/mc-module/src/main.rs" 2>/dev/null) &&
+    grep -Fqx "        .any(|arg| arg == \"$template_flag\")" <<<"$deployed_main"; } ||
+    { deployed_commands=$(git show "$deployed_sha:crates/mc-module/src/cli/commands.rs" 2>/dev/null) &&
+    grep -Fqx "const PRINT_TEMPLATES: &str = \"$template_flag\";" <<<"$deployed_commands"; }; then
     if ! deployed_templates=$(read_templates "$deployed"); then
         echo "templates: deployed build failed to list its templates" >&2
         die "cannot compare the deployed and staged templates"

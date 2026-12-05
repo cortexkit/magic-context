@@ -141,16 +141,22 @@ impl Drain {
         if self.in_failure_backoff(usage.now) {
             return None;
         }
+        Some(self.reserve_wrapup_retry(usage, requested))
+    }
+
+    /// The retry timer paid for waiting on a quiet chat whose transcript
+    /// clock cannot advance. The reservation accounting and cap still apply.
+    pub(crate) fn reserve_wrapup_retry(&mut self, usage: &Usage, requested: u64) -> Reservation {
         if !self.window_open(usage.now) {
             self.window_started_at = usage.now;
             self.spent = 0;
         }
         let tokens = requested.min(usage.per_run_cap);
         self.spent = self.spent.saturating_add(tokens);
-        Some(Reservation {
+        Reservation {
             tokens,
             window_started_at: self.window_started_at,
-        })
+        }
     }
 
     /// A run that ended without summarizing anything for a reason other than
@@ -166,6 +172,12 @@ impl Drain {
     /// past a spent window for a minute.
     pub fn record_failure(&mut self, now: i64) {
         self.failure_at = now;
+    }
+
+    pub(crate) fn clear_live_failure(&mut self, now: i64) {
+        if self.in_failure_backoff(now) {
+            self.failure_at = 0;
+        }
     }
 }
 

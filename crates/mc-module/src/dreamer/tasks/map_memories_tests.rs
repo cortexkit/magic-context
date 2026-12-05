@@ -826,6 +826,32 @@ fn apply_store() -> (Store, MapBatch) {
 }
 
 #[test]
+fn restart_mapping_skips_the_committed_batch() {
+    let db = store(&[row(1), row(2)]);
+    let batches = db.batches();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].read()[0].0, 1);
+    crate::dreamer::restart::tests::cut_after_apply(
+        &db.db,
+        PROJECT,
+        "swe:map-memories",
+        KIND,
+        |run| {
+            let answer = manifest(&[(1, "files=\"src/head.rs\"")]);
+            assert_eq!(db.apply(&batches[0], &answer, run).applied, 1);
+        },
+    );
+    assert_eq!(
+        db.batches()
+            .iter()
+            .flat_map(MapBatch::read)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+}
+
+#[test]
 fn applying_writes_each_mapping_in_one_journal_entry_naming_the_run() {
     let (store, batch) = apply_store();
     // 5 had a mapping the run replaces; its old rows go in the journal.

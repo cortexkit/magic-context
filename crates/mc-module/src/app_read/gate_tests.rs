@@ -79,6 +79,20 @@ async fn app_gate_names_top_level_session() {
 }
 
 #[tokio::test]
+async fn summarizer_read_refuses_a_moved_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = module(dir.path(), moved_journal());
+    let refusal = module
+        .app_request(
+            "session_data.read",
+            json!({"session":named(), "section":"summarizer"}),
+        )
+        .await
+        .unwrap_err();
+    assert_moved(refusal, named());
+}
+
+#[tokio::test]
 async fn app_gate_names_scoped_session() {
     let dir = tempfile::tempdir().unwrap();
     let module = module(dir.path(), moved_journal());

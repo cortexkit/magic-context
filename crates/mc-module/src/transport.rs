@@ -33,8 +33,8 @@ use subc_client_rs::{
     RequestCtx, RouteBindRequest, SubcConsumer,
 };
 use subc_protocol::manifest::{
-    CapabilityDeclarations, Concurrency, ExecutionMode, IdentityScope, ModuleManifest,
-    ProviderRole, Tool,
+    CapabilityDeclarations, Concurrency, ExecutionMode, IdentityScope, LaunchNonceSource,
+    ModuleManifest, ProviderRole, Tool,
 };
 use subc_protocol::scope::ScopeSelector;
 use subc_protocol::tool_call::ToolCallRequest;
@@ -146,6 +146,19 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
 /// claim, and the daemon opens a route only to a service the module
 /// declares, so a participant needs both. With it off, neither is there.
 pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
+    build_manifest(module_id, agent_data, subc_client_rs::launch_nonce_source)
+}
+
+/// Declare the same roles as registration without reading a launch nonce.
+pub fn offline_manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
+    build_manifest(module_id, agent_data, || None)
+}
+
+fn build_manifest(
+    module_id: &str,
+    agent_data: bool,
+    nonce_source: impl FnOnce() -> Option<LaunchNonceSource>,
+) -> ModuleManifest {
     let mut provides = vec![
         ProviderRole::ToolProvider {
             tools: vec![Tool {
@@ -346,9 +359,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
         .provenance(
             match subc_protocol::manifest::build_provenance(option_env!("MC_BUILD_SHA"), None, None)
             {
-                Ok(provenance) => {
-                    Some(provenance.with_launch_nonce_source(subc_client_rs::launch_nonce_source()))
-                }
+                Ok(provenance) => Some(provenance.with_launch_nonce_source(nonce_source())),
                 Err(error) => {
                     tracing::warn!(%error, "ck-mc: MC_BUILD_SHA rejected, build not declared");
                     None

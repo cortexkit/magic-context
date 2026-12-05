@@ -412,7 +412,15 @@ impl Replica {
                 return Err(error("cursor_invalid", "Invalid watch cursor."));
             }
         }
-        self.watches.subscribe(caller, sessions, owners, cursor)
+        let subscription = self
+            .watches
+            .subscribe(caller, sessions.clone(), owners, cursor)?;
+        for key in &sessions {
+            if self.identity(key).is_ok() {
+                self.seed_summarizer(key, false);
+            }
+        }
+        Ok(subscription)
     }
 }
 
