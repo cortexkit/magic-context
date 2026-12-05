@@ -63,6 +63,13 @@ fn tag_floor_reports_the_scoped_maximum_and_count() {
     let root = tempfile::tempdir().unwrap();
     fixture(root.path());
     let output = run(root.path(), "opencode", "s1");
+    let json = command(root.path())
+        .args(["--json", "--harness", "opencode", "--session", "s1"])
+        .output()
+        .unwrap();
+    assert!(json.status.success(), "{json:?}");
+    assert_eq!(json.stdout, output.stdout);
+    assert_eq!(json.stderr, output.stderr);
     println!(
         "fixture stdout: {}",
         String::from_utf8_lossy(&output.stdout)
@@ -171,44 +178,68 @@ fn tag_floor_refuses_a_missing_database_without_creating_files() {
 }
 
 #[test]
-fn tag_floor_bad_arguments_exit_two_with_usage() {
+fn tag_floor_bad_arguments_exit_two_and_name_the_problem() {
     let root = tempfile::tempdir().unwrap();
-    for args in [
-        vec![],
-        vec!["--harness", "opencode"],
-        vec!["--session", "s1"],
-        vec!["--harness", "opencode", "--session"],
-        vec!["--harness", "--session", "s1"],
-        vec!["--harness", "", "--session", "s1"],
-        vec!["--harness", "opencode", "--session", ""],
-        vec!["--harness", "opencode", "--session", "s1", "--unknown"],
-        vec!["--harness", "opencode", "--session", "s1", "--version"],
-        vec!["--harness", "opencode", "--session", "s1", "--print-fences"],
-        vec!["--harness", "opencode", "--session", "s1", "extra"],
-        vec![
+    for (args, problem) in [
+        (vec![], "--harness"),
+        (vec!["--harness", "opencode"], "--session"),
+        (vec!["--session", "s1"], "--harness"),
+        (vec!["--harness", "opencode", "--session"], "--session"),
+        (vec!["--harness", "--session", "s1"], "--harness"),
+        (vec!["--harness", "", "--session", "s1"], "--harness"),
+        (vec!["--harness", "opencode", "--session", ""], "--session"),
+        (
+            vec!["--harness", "opencode", "--session", "s1", "--unknown"],
+            "--unknown",
+        ),
+        (
+            vec!["--harness", "opencode", "--session", "s1", "--version"],
+            "--version",
+        ),
+        (
+            vec!["--harness", "opencode", "--session", "s1", "--print-fences"],
+            "--print-fences",
+        ),
+        (
+            vec!["--harness", "opencode", "--session", "s1", "extra"],
+            "extra",
+        ),
+        (
+            vec![
+                "--harness",
+                "opencode",
+                "--harness",
+                "pi",
+                "--session",
+                "s1",
+            ],
             "--harness",
-            "opencode",
-            "--harness",
-            "pi",
+        ),
+        (
+            vec![
+                "--harness",
+                "opencode",
+                "--session",
+                "s1",
+                "--session",
+                "s2",
+            ],
             "--session",
-            "s1",
-        ],
-        vec![
-            "--harness",
-            "opencode",
-            "--session",
-            "s1",
-            "--session",
-            "s2",
-        ],
+        ),
     ] {
         let output = command(root.path()).args(&args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains(USAGE),
-            "{args:?}: {output:?}"
+            stderr.lines().next().unwrap().contains(problem),
+            "{args:?}: {stderr}"
         );
+        assert!(
+            stderr.contains("Try `ck-mc tag-floor --help`."),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("Usage:"), "{args:?}: {stderr}");
     }
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
@@ -219,10 +250,7 @@ fn tag_floor_help_needs_no_database() {
     for help in ["--help", "-h"] {
         let output = command(root.path()).arg(help).output().unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!("{USAGE}\n")
-        );
+        assert!(String::from_utf8(output.stdout).unwrap().starts_with(USAGE));
         assert!(output.stderr.is_empty());
     }
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);

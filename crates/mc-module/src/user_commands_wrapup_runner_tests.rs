@@ -2,6 +2,9 @@ use super::*;
 use crate::client::{Child, ClientError};
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
 
+#[path = "wrapup_timer_tests.rs"]
+mod retry;
+
 #[derive(Default)]
 struct Trace {
     runner: Client,
@@ -10,6 +13,7 @@ struct Trace {
     session_sends: Mutex<usize>,
     complete: bool,
     telemetry: Option<TelemetryCase>,
+    retry: Option<Arc<retry::Script>>,
 }
 
 struct SummaryClient(Arc<Trace>);
@@ -32,7 +36,26 @@ impl RunnerClient for SummaryClient {
         session: &SessionRef,
         request: ReadRequest,
     ) -> Result<ReadPage, ClientError> {
-        if self.0.telemetry == Some(TelemetryCase::Empty) && request.detail == Detail::Full {
+        if request.detail == Detail::Full
+            && self
+                .0
+                .retry
+                .as_ref()
+                .is_some_and(|script| script.hold_publication_read())
+        {
+            return Err(ClientError::unanswered("fixture transcript unavailable"));
+        }
+        let empty_retry = self
+            .0
+            .retry
+            .as_ref()
+            .filter(|script| script.mode() == retry::Mode::Empty);
+        if (self.0.telemetry == Some(TelemetryCase::Empty) || empty_retry.is_some())
+            && request.detail == Detail::Full
+        {
+            if let Some(script) = empty_retry {
+                script.record_empty();
+            }
             return self.0.runner.read(session, request).await.map(|mut page| {
                 for entry in &mut page.entries {
                     entry.parts.clear();
@@ -65,6 +88,9 @@ impl RunnerClient for SummaryClient {
         child: &Child,
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
+        if let Some(script) = &self.0.retry {
+            script.record_send();
+        }
         self.0.children.lock().unwrap().push((
             child.session.clone(),
             serde_json::to_string(&request).unwrap(),
@@ -93,6 +119,11 @@ impl RunnerClient for SummaryClient {
         let (from, through) = (&captures[1], &captures[2]);
         let next = through.parse::<u64>().unwrap() + 1;
         if self.0.telemetry == Some(TelemetryCase::Failed)
+            || self
+                .0
+                .retry
+                .as_ref()
+                .is_some_and(|script| script.mode() == retry::Mode::Failed)
             || (self.0.telemetry == Some(TelemetryCase::Fallback)
                 && child.session.session.contains("summary-decision-1:"))
         {
@@ -103,6 +134,9 @@ impl RunnerClient for SummaryClient {
                     "provider_error",
                 ),
             ));
+        }
+        if let Some(script) = &self.0.retry {
+            script.finish_child().await;
         }
         let mut result = RunResult::new("summary-run", "completed");
         let p1 = if self.0.telemetry.is_some() {
@@ -132,6 +166,14 @@ impl crate::routing::Router for SummaryClient {
         &self,
         request: SelectRequest,
     ) -> Result<SelectAnswer, crate::routing::RouteError> {
+        if let Some(script) = self
+            .0
+            .retry
+            .as_ref()
+            .filter(|script| script.mode() == retry::Mode::Account)
+        {
+            return Err(script.refuse_account());
+        }
         let mut selects = self.0.selects.lock().unwrap();
         let number = selects.len() + 1;
         let route = if number == 1 || self.0.telemetry.is_none() {
@@ -169,7 +211,7 @@ impl crate::routing::Router for SummaryClient {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wrapup_worker_starts_one_child_and_status_reports_routings_wait() {
+async fn wrapup_worker_starts_one_child_and_reports_the_routing_wait_to_apps() {
     let (session, _, settings) = wrapup::ready();
     let (_, _, route, mut setup, _) = fixture();
     setup.preset = "head".into();
@@ -224,16 +266,18 @@ async fn wrapup_worker_starts_one_child_and_status_reports_routings_wait() {
             "wrapup tells the agent nothing"
         );
     }
-    let body = serde_json::to_vec(
-        &json!({"method":"commands.preview", "params":preview_request(&session, "status")}),
-    )
-    .unwrap();
-    let status = module.command_request(&caller, &body).await.unwrap();
-    let status = status.to_string();
-    assert!(status.contains("Wrapup target"));
-    assert!(status.contains("Wrapup through"));
-    assert!(status.contains("paused"));
-    assert!(status.contains("Summaries wait for a model route"));
+    let status = module
+        .app_request(
+            "session_data.read",
+            json!({"session":session.key,"section":"summarizer"}),
+        )
+        .await
+        .unwrap();
+    let status = &status["row"]["summarizer"];
+    assert_eq!(status["state"], "waiting");
+    assert_eq!(status["on"], "account");
+    assert_eq!(status["wrapup"]["total_messages"], 22);
+    assert_eq!(status["wrapup"]["done_messages"], 0);
 }
 
 #[tokio::test]
@@ -309,16 +353,16 @@ async fn wrapup_worker_drains_successive_runs_until_target_is_covered() {
             .map(|(child, _)| &child.session)
             .collect::<Vec<_>>()
     );
-    let body = serde_json::to_vec(
-        &json!({"method":"commands.preview", "params":preview_request(&session, "status")}),
-    )
-    .unwrap();
-    assert!(!module
-        .command_request(&caller, &body)
+    let status = module
+        .app_request(
+            "session_data.read",
+            json!({"session":session.key,"section":"summarizer"}),
+        )
         .await
-        .unwrap()
-        .to_string()
-        .contains("Wrapup target"));
+        .unwrap();
+    let wrapup = &status["row"]["summarizer"]["wrapup"];
+    assert_eq!(wrapup["ended"], "finished");
+    assert_eq!(wrapup["done_messages"], 600);
 }
 
 /// History the runner serves without part numbers holds every view until a

@@ -16,12 +16,6 @@ fn head_catalog() -> Vec<u8> {
     body(json!({"preset":"head","params":{"compacting":true}}))
 }
 
-fn assert_busy(answer: Result<Vec<u8>, Refusal>) {
-    let refusal = answer.expect_err("catalog must not answer from unknown project settings");
-    // The caller, Prefrontal, keeps the previous tools and retries this exact code.
-    assert_eq!(refusal.code, "provider_unavailable");
-}
-
 fn assert_memory_tool(answer: Result<Vec<u8>, Refusal>, expected: bool) {
     let answer: Value = serde_json::from_slice(&answer.unwrap()).unwrap();
     assert_eq!(
@@ -42,6 +36,15 @@ fn assert_elapsed(start: TestInstant, seconds: u64) {
         (expected..=expected + Duration::from_millis(1)).contains(&elapsed),
         "catalog took {elapsed:?}, expected {expected:?}"
     );
+}
+
+fn assert_catalog_waits(call: impl Future<Output = Result<Vec<u8>, Refusal>>) {
+    if let Some(answer) = call.now_or_never() {
+        panic!(
+            "catalog finished with settings unread: {:?}",
+            answer.map(|_| ())
+        );
+    }
 }
 
 async fn next(wire: &mut TcpStream) -> Frame {
@@ -99,6 +102,13 @@ impl Drop for CatalogFixture {
 }
 
 async fn catalog_fixture(advertise_projects: bool) -> CatalogFixture {
+    catalog_fixture_with_user_settings(advertise_projects, json!({})).await
+}
+
+async fn catalog_fixture_with_user_settings(
+    advertise_projects: bool,
+    user_settings: Value,
+) -> CatalogFixture {
     let dir = tempfile::tempdir().unwrap();
     let connection = dir.path().join("connection.json");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -185,7 +195,7 @@ async fn catalog_fixture(advertise_projects: bool) -> CatalogFixture {
     );
     let view = ConfigView::new(
         1,
-        json!({}),
+        user_settings,
         Default::default(),
         vec![],
         ConfigStatus::Active,
@@ -388,8 +398,8 @@ async fn transient_project_errors_do_not_end_the_catalog_wait() {
             .await;
         assert!(waiting.as_mut().now_or_never().is_none());
     }
-    assert_busy(waiting.await);
-    assert_elapsed(start, 2);
+    assert_memory_tool(waiting.await, true);
+    assert_elapsed(start, 5);
     assert_eq!(capture.count(IGNORED), 0, "{}", capture.text());
 }
 
@@ -551,47 +561,76 @@ async fn cold_scoped_catalog_waits_for_project_settings_without_setup() {
 }
 
 #[tokio::test]
-async fn three_overlapping_catalogs_refuse_within_two_seconds() {
+async fn overlapping_catalogs_use_project_settings_when_they_arrive() {
     let fixture = catalog_fixture(true).await;
     let request = head_catalog();
     time::pause();
-    let start = TestInstant::now();
-    let call = |channel| {
-        let answer = fixture.request(channel, &request);
-        async move {
-            let answer = answer.await;
-            assert_elapsed(start, 2);
-            assert_busy(answer);
-        }
-    };
-    tokio::join!(call(1), call(2), call(1));
+    let mut first = Box::pin(fixture.request(1, &request));
+    assert_catalog_waits(first.as_mut());
+    time::advance(Duration::from_secs(2)).await;
+    let mut second = Box::pin(fixture.request(2, &request));
+    assert_catalog_waits(second.as_mut());
+    time::advance(Duration::from_secs(1)).await;
+    assert_catalog_waits(first.as_mut());
+    assert_catalog_waits(second.as_mut());
+    fixture
+        .handler
+        .config_apply(fixture.project_view(Some(json!({"memory":{"enabled":false}}))))
+        .await
+        .unwrap();
+    assert_memory_tool(
+        first.now_or_never().expect("first catalog should wake"),
+        false,
+    );
+    assert_memory_tool(
+        second.now_or_never().expect("second catalog should wake"),
+        false,
+    );
 }
 
 #[tokio::test]
-async fn catalog_retries_share_one_fallback_deadline_per_project() {
-    let fixture = catalog_fixture(true).await;
-    fixture.bind(3, RouteRole::Tools, "pj-other");
+async fn catalogs_for_one_project_share_fallback_deadline() {
+    const USER_DESCRIPTION: &str = "Description from user settings";
+    let fixture = catalog_fixture_with_user_settings(
+        true,
+        json!({"prompt_surface":{"tool_descriptions":{"ctx_memory":USER_DESCRIPTION}}}),
+    )
+    .await;
     let request = head_catalog();
     time::pause();
     let start = TestInstant::now();
-    assert_busy(fixture.request(1, &request).await);
-    assert_elapsed(start, 2);
-    assert_busy(fixture.request(2, &request).await);
+    let mut calls = Vec::new();
+    let mut elapsed = Duration::ZERO;
+    for (channel, arrival_ms) in [(1, 0), (2, 500), (1, 3000), (2, 4900)] {
+        let arrival = Duration::from_millis(arrival_ms);
+        time::advance(arrival - elapsed).await;
+        elapsed = arrival;
+        let mut call = Box::pin(fixture.request(channel, &request));
+        assert_catalog_waits(call.as_mut());
+        calls.push(call);
+    }
 
-    let other_start = TestInstant::now();
-    let third = async {
-        let answer = fixture.request(1, &request).await;
+    let assert_user_catalog = |answer: Result<Vec<u8>, Refusal>| {
+        let answer: Value = serde_json::from_slice(&answer.unwrap()).unwrap();
+        let memory = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "ctx_memory")
+            .expect("user settings enable memory");
+        assert_eq!(memory["description"], USER_DESCRIPTION);
+    };
+    let check_fallback = |call| async move {
+        let answer = time::timeout_at(start + Duration::from_secs(6), call)
+            .await
+            .expect("catalog missed the project fallback deadline");
         assert_elapsed(start, 5);
-        assert_memory_tool(answer, true);
-        let fourth = fixture.request(2, &request).now_or_never();
-        assert_memory_tool(fourth.expect("fallback must not wait again"), true);
+        assert_user_catalog(answer);
     };
-    let other = async {
-        let answer = fixture.request(3, &request).await;
-        assert_elapsed(other_start, 2);
-        assert_busy(answer);
-    };
-    tokio::join!(third, other);
+    futures_util::future::join_all(calls.into_iter().map(check_fallback)).await;
+
+    let after_fallback = fixture.request(2, &request).now_or_never();
+    assert_user_catalog(after_fallback.expect("fallback must not wait again"));
 
     // A late view supersedes the user-only fallback.
     fixture
@@ -604,21 +643,39 @@ async fn catalog_retries_share_one_fallback_deadline_per_project() {
 }
 
 #[tokio::test]
-async fn catalog_uses_settings_that_arrive_during_the_wait() {
+async fn another_projects_catalog_answers_while_first_waits() {
+    const OTHER_PROJECT: &str = "pj-other";
+    let fixture = catalog_fixture(true).await;
+    fixture.bind(3, RouteRole::Tools, OTHER_PROJECT);
+    let request = head_catalog();
+    time::pause();
+    let mut first = Box::pin(fixture.request(1, &request));
+    assert_catalog_waits(first.as_mut());
+    let mut other = Box::pin(fixture.request(3, &request));
+    assert_catalog_waits(other.as_mut());
+
+    let mut view = fixture.project_view(Some(json!({"memory":{"enabled":false}})));
+    view.project_id = Some(OTHER_PROJECT.into());
+    fixture.handler.config_apply(view).await.unwrap();
+    assert_memory_tool(other.now_or_never().expect("other project is ready"), false);
+    assert_catalog_waits(first.as_mut());
+    assert_memory_tool(first.await, true);
+}
+
+async fn catalog_uses_settings_delivered_after(delay: Duration) {
     let fixture = catalog_fixture(true).await;
     let request = head_catalog();
     time::pause();
-    let start = TestInstant::now();
     let mut call = Box::pin(fixture.request(1, &request));
-    assert!(call.as_mut().now_or_never().is_none());
-    time::advance(Duration::from_secs(1)).await;
+    assert_catalog_waits(call.as_mut());
+    time::advance(delay).await;
+    assert_catalog_waits(call.as_mut());
     fixture
         .handler
         .config_apply(fixture.project_view(Some(json!({"memory":{"enabled":false}}))))
         .await
         .unwrap();
-    assert_memory_tool(call.as_mut().now_or_never().expect("view arrived"), false);
-    assert_elapsed(start, 1);
+    assert_memory_tool(call.now_or_never().expect("view arrived"), false);
     assert_memory_tool(
         fixture
             .request(2, &request)
@@ -626,6 +683,21 @@ async fn catalog_uses_settings_that_arrive_during_the_wait() {
             .expect("view is cached"),
         false,
     );
+}
+
+#[tokio::test]
+async fn catalog_uses_settings_delivered_at_500_ms() {
+    catalog_uses_settings_delivered_after(Duration::from_millis(500)).await;
+}
+
+#[tokio::test]
+async fn catalog_uses_settings_delivered_at_2500_ms() {
+    catalog_uses_settings_delivered_after(Duration::from_millis(2500)).await;
+}
+
+#[tokio::test]
+async fn catalog_uses_settings_delivered_at_4900_ms() {
+    catalog_uses_settings_delivered_after(Duration::from_millis(4900)).await;
 }
 
 #[tokio::test]

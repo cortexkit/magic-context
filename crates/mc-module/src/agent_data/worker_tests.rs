@@ -182,7 +182,10 @@ async fn local_move_startup_load_refuses_without_setup() {
         .await
         .unwrap_err();
     assert_eq!(refusal.code, SESSION_MOVED);
-    assert_eq!(refusal.detail, Some(json!({"moved_to": new.session})));
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"moved_to": new.session, "session": old.session}))
+    );
     assert_no_local_setup(&module, &old.session);
 }
 
@@ -578,7 +581,10 @@ async fn every_surface_refuses_a_held_session_at_admission_and_serves_others() {
             .await
             .unwrap_err();
         assert_eq!(refused.code, SESSION_MOVING);
-        assert_eq!(refused.detail, Some(json!({"cut": "cut-1"})));
+        assert_eq!(
+            refused.detail,
+            Some(json!({"cut": "cut-1", "session": f.key}))
+        );
         let refused = f
             .module
             .app_request(
@@ -648,7 +654,10 @@ async fn every_surface_refuses_a_held_session_at_admission_and_serves_others() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, SESSION_MOVED);
-    assert_eq!(refused.detail, Some(json!({"holder": BOX})));
+    assert_eq!(
+        refused.detail,
+        Some(json!({"holder": BOX, "session": f.key}))
+    );
     assert!(!refused.message.contains("mac-b"), "{}", refused.message);
 }
 

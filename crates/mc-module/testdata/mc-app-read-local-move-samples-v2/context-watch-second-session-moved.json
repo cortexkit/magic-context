@@ -1,0 +1,35 @@
+{
+  "refusal": {
+    "code": "session_moved",
+    "detail": {
+      "moved_to": {
+        "harness": "claude-code",
+        "runner": "mock-runner",
+        "session": "app-target"
+      },
+      "session": {
+        "harness": "mock",
+        "runner": "unseen-runner",
+        "session": "app-source"
+      }
+    },
+    "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
+  },
+  "request": {
+    "method": "context.watch",
+    "params": {
+      "sessions": [
+        {
+          "harness": "claude-code",
+          "runner": "mock-runner",
+          "session": "app-target"
+        },
+        {
+          "harness": "mock",
+          "runner": "unseen-runner",
+          "session": "app-source"
+        }
+      ]
+    }
+  }
+}

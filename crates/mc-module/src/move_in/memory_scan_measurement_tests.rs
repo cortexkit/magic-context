@@ -431,10 +431,14 @@ fn seed_transcript(tx: &Connection) {
 }
 
 fn seed_summaries(tx: &Connection, count: i64) {
-    seed_summaries_through(tx, count, MESSAGES);
+    seed_summaries_at_size(tx, MESSAGES, count);
 }
 
 fn seed_summaries_through(tx: &Connection, count: i64, messages: i64) {
+    seed_summaries_at_size(tx, messages, count);
+}
+
+pub(super) fn seed_summaries_at_size(tx: &Connection, messages: i64, count: i64) {
     for sequence in 1..=count {
         let last = sequence * messages / count;
         let first = (sequence - 1) * messages / count + 1;
@@ -447,10 +451,25 @@ fn seed_summaries_through(tx: &Connection, count: i64, messages: i64) {
 }
 
 fn seed_messages(tx: &Connection) {
-    seed_search_rows(tx, MESSAGES, true);
+    seed_messages_at_size(tx, MESSAGES, false);
 }
 
 fn seed_search_rows(tx: &Connection, messages: i64, with_source: bool) {
+    seed_search_rows_with(tx, messages, false, with_source);
+}
+
+pub(super) fn seed_messages_at_size(tx: &Connection, messages: i64, oversized: bool) -> Vec<usize> {
+    seed_search_rows_with(tx, messages, oversized, true)
+}
+
+/// `with_source` false leaves out the harness-scoped source rows, so a
+/// same-name move reads only the harnessless search copy.
+fn seed_search_rows_with(
+    tx: &Connection,
+    messages: i64,
+    oversized: bool,
+    with_source: bool,
+) -> Vec<usize> {
     let mut source = tx.prepare("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
         VALUES ('moving-chat','opencode2',?1,?2,'digest','hash','user',1)").unwrap();
     let mut fts = tx
@@ -463,16 +482,27 @@ fn seed_search_rows(tx: &Connection, messages: i64, with_source: bool) {
         VALUES ('moving-chat',?1,?2,1)").unwrap();
     let normal = "ordinary words in a realistic chat message about code and tests ".repeat(8);
     let large = "a large tool output line with paths and numbers 12345 ".repeat(900);
+    let mut oversized_text = "a large tool output line with words and numbers ".repeat(5_000);
+    oversized_text.truncate(200_000);
+    let mut bytes = Vec::new();
     for n in 1..=messages {
         let mid = format!("s{n}");
         if with_source {
             source.execute(params![mid, n]).unwrap();
         }
-        fts.execute(params![mid, n, if n % 500 == 0 { &large } else { &normal }])
-            .unwrap();
+        let text = if oversized && n <= 32 {
+            &oversized_text
+        } else if n % 500 == 0 {
+            &large
+        } else {
+            &normal
+        };
+        fts.execute(params![mid, n, text]).unwrap();
         map.execute(params![n, tx.last_insert_rowid()]).unwrap();
+        bytes.push(text.len());
     }
     tx.execute_batch("INSERT OR REPLACE INTO message_fts_rowid_map_backfill_state(id,watermark_rowid,completed) VALUES (1,0,1)").unwrap();
+    bytes
 }
 
 fn seed_other_search(tx: &Connection, count: i64) {
@@ -483,6 +513,10 @@ fn seed_other_search_after(tx: &Connection, count: i64, after: i64) {
     if count == 0 {
         return;
     }
+    seed_other_search_chunk(tx, count, after, 0);
+}
+
+pub(super) fn seed_other_search_chunk(tx: &Connection, count: i64, messages: i64, offset: i64) {
     // Keep the text short and spread the map over thousands of unrelated
     // sessions, as opposed to a single anomalously large second chat.
     for sql in [
@@ -491,7 +525,7 @@ fn seed_other_search_after(tx: &Connection, count: i64, after: i64) {
         "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
          SELECT 'other-index-'||((i-1)/70),(i-1)%70+1,?2+i,1 FROM n",
     ] {
-        tx.execute(&format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) {sql}"),params![count,after]).unwrap();
+        tx.execute(&format!("WITH RECURSIVE n(i) AS (SELECT ?3+1 UNION ALL SELECT i+1 FROM n WHERE i<?1) {sql}"),params![offset + count,messages,offset]).unwrap();
     }
 }
 
@@ -520,7 +554,7 @@ fn seed_scores(tx: &Connection, count: i64) {
     ).unwrap();
 }
 
-fn seed_memory(tx: &Connection, scale: i64) {
+pub(super) fn seed_memory(tx: &Connection, scale: i64) {
     if scale == 0 {
         return;
     }

@@ -20,6 +20,10 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn invoke(dir: &Path, list: &str) -> std::process::Output {
+    invoke_with_flags(dir, list, &[])
+}
+
+fn invoke_with_flags(dir: &Path, list: &str, flags: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ck-mc"));
     let mut child = command
         .env("HOME", dir)
@@ -27,6 +31,7 @@ fn invoke(dir: &Path, list: &str) -> std::process::Output {
         .env("MAGIC_CONTEXT_DB", dir.join("context.db"))
         .env("MAGIC_CONTEXT_SESSIONS_STORE", dir.join("sessions.db"))
         .arg("move-in")
+        .args(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -58,6 +63,11 @@ fn completed_name_change_repeats_identical_stdout_and_leaves_files_untouched() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
+    let equivalent = fixture();
+    let json = invoke_with_flags(equivalent.path(), list, &["--json"]);
+    assert!(json.status.success(), "{json:?}");
+    assert_eq!(json.stdout, first.stdout);
+    assert_eq!(json.stderr, first.stderr);
     let before = images(dir.path());
     let second = invoke(dir.path(), list);
     assert!(

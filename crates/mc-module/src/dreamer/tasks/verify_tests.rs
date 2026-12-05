@@ -1550,3 +1550,52 @@ fn a_memory_decided_without_a_confirmation_waits_before_it_is_sent_again() {
         .unwrap();
     assert_eq!(sent(&fixture), [1, 2, 3]);
 }
+
+#[test]
+fn restart_focused_verify_skips_the_committed_verdict() {
+    let fixture = Fixture::new(&[
+        ("src/a.rs", "fn alpha() {}\n"),
+        ("src/b.rs", "fn beta() {}\n"),
+    ]);
+    fixture.insert(&[
+        Row {
+            files: vec!["src/a.rs"],
+            ..row(1, "`alpha` in src/a.rs retries twice.")
+        },
+        Row {
+            files: vec!["src/b.rs"],
+            ..row(2, "`beta` in src/b.rs calls alpha.")
+        },
+    ]);
+    let batches = fixture.batches(false);
+    assert_eq!(batches.len(), 2);
+    let first = batches
+        .iter()
+        .find(|batch| batch.memory_ids() == [1])
+        .unwrap();
+    crate::dreamer::restart::tests::cut_after_apply(
+        &fixture.db,
+        PROJECT,
+        "swe:verify",
+        VERIFY,
+        |_| {
+            assert_eq!(
+                fixture
+                    .apply(
+                        first,
+                        r#"<verify><skip id="1" reason="unsure: no retry found"/></verify>"#
+                    )
+                    .applied,
+                1
+            );
+        },
+    );
+    assert_eq!(
+        fixture
+            .batches(false)
+            .iter()
+            .flat_map(Batch::memory_ids)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+}

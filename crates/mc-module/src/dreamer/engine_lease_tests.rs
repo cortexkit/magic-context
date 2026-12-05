@@ -633,6 +633,86 @@ async fn a_late_notice_grants_less_time() {
     assert!(client.sends.lock().unwrap().is_empty());
 }
 
+#[cfg(all(unix, feature = "memory-replica"))]
+#[tokio::test(start_paused = true)]
+async fn restart_waits_out_the_dead_roles_lease_and_a_later_lease_loss_is_not_a_cut() {
+    let (_dir, db) = store();
+    let leases = SampleLeases::new();
+    let mut held = notices("lapsed.json", "dreamer.workspace_02").remove(0);
+    let old_leases = SampleLeases::new();
+    old_leases.script(ROLE, vec![Step::Notice(held.clone())]);
+    let (now, clock) = clock(held.issued_at_ms);
+    let old = Lease::open(&*old_leases, ROLE, &clock).await.unwrap();
+    assert!(matches!(
+        old.standing(&clock).await,
+        Standing::Acting { .. }
+    ));
+
+    let expire = {
+        let now = now.clone();
+        Arc::new(move |_| {
+            now.fetch_add(45_000, Ordering::SeqCst);
+        })
+    };
+    let engine = classify(&db, 2, expire, &leases, clock.clone());
+    let holder = "ck-mc:2147483647";
+    let owner = OwnerKey::project(PROJECT);
+    let start = now_ms();
+    let first = db
+        .with_connection(|conn| {
+            let due = store::due(conn, start)?.remove(0);
+            assert!(store::lock(
+                conn,
+                &owner,
+                holder,
+                &due.task,
+                start,
+                start + LOCK_MS
+            )?);
+            restart::start_run(
+                conn,
+                &due,
+                "classify-memories",
+                "swe",
+                start,
+                holder,
+                i32::MAX as u32,
+            )
+        })
+        .unwrap();
+    db.with_connection(|conn| {
+        store::journal_leases(conn, first, &[(ROLE.to_owned(), held.gen as i64)])
+    })
+    .unwrap()
+    .unwrap();
+
+    engine.start(&db, start);
+    let retry = start + restart::DELAY_MS;
+    let client = replies(2);
+    engine.tick(&db, &client, &Settings::default(), retry - 1);
+    assert!(leases.log().opened.is_empty());
+    assert_eq!(runs(&db), 1);
+
+    now.fetch_add(restart::DELAY_MS as u64, Ordering::SeqCst);
+    assert!(matches!(old.standing(&clock).await, Standing::Lost(_)));
+    held.issued_at_ms = now.load(Ordering::SeqCst);
+    held.gen += 1;
+    leases.script(ROLE, vec![Step::Notice(held.clone())]);
+    engine.tick(&db, &client, &Settings::default(), retry);
+    settled(&engine).await;
+    assert_eq!(leases.log().opened, [ROLE]);
+    assert_eq!(client.children().len(), 1);
+    let (outcome, _, journaled) = last_run(&db);
+    assert_eq!(outcome.as_deref(), Some("lease_lost"));
+    assert_eq!(journaled, Some(json!({ROLE: held.gen})));
+    let after_loss = schedule(&db);
+    assert_eq!(after_loss.0.as_deref(), Some("failed"));
+    Engine::new("after-loss", vec![]).start(&db, retry + 1);
+    assert_eq!(schedule(&db), after_loss);
+    assert_eq!(runs(&db), 2);
+    assert_eq!(last_run(&db).0.as_deref(), Some("lease_lost"));
+}
+
 /// Another computer asks for the role while a batch is in flight
 /// (`handback.json`): the batch finishes and is applied, the run yields the
 /// role at that safe point, and the hand-over (`yield-transferred.json`)

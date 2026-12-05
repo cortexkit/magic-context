@@ -27,9 +27,8 @@ pub(crate) fn describe() -> wire::DescribeReply {
     .clone()
 }
 
-/// The session commands alone: what the 0.1.0 description declared, which
-/// the first sample set (`mc-user-commands-samples-v1`) records.
-pub(crate) fn session_commands() -> Vec<Command> {
+/// Commands the apps offer on a session.
+fn session_commands() -> Vec<Command> {
     let flush = Command::new(
         "flush",
         "Flush context",
@@ -38,15 +37,6 @@ pub(crate) fn session_commands() -> Vec<Command> {
         vec![],
         vec!["reversible".into(), "context_change".into()],
         Some(wire::Run::new()),
-    );
-    let status = Command::new(
-        "status",
-        "Context status",
-        "Shows context usage, queued drops and summary progress.",
-        wire::SubjectKind::Session,
-        vec![],
-        vec!["read".into()],
-        None,
     );
     let mut keep = wire::Arg::new(
         "messages_to_keep",
@@ -63,7 +53,7 @@ pub(crate) fn session_commands() -> Vec<Command> {
         vec!["reversible".into(), "context_change".into()],
         Some(wire::Run::new()),
     );
-    vec![flush, status, wrapup]
+    vec![flush, wrapup]
 }
 
 pub(crate) fn messages_to_keep(args: &serde_json::Map<String, Value>) -> Result<u64, ErrorBody> {

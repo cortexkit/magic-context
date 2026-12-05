@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,21 +22,14 @@ use mc_module::context_db::ContextDb;
 use mc_module::module::{build_dreamer_runtime, Module};
 use mc_module::storage_paths::{context_db_path, store_path};
 use mc_module::store::Store;
-use mc_module::transport::{manifest_for, Handler, SubcRunnerClient};
+use mc_module::transport::{manifest_for, offline_manifest_for, Handler, SubcRunnerClient};
+
+#[path = "cli/commands.rs"]
+mod commands;
+use commands::{Command, Kind};
 
 const DEFAULT_MODULE_ID: &str = mc_module::MODULE_ID;
-const ROLLBACK_USAGE: &str = "Usage: ck-mc rollback-context-113 --db PATH [--check]\n\
-                              Downgrade context.db from schema 113 to 112, dropping stretch texts that a 113 build will write again.\n\
-                              An older build can still replay a history block containing super summaries until that session's next full rebuild; the apps cannot name those texts until then.\n\
-                              --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
-                              Stop every program using the store before running this command.";
-const ROLLBACK_114_USAGE: &str = "Usage: ck-mc rollback-context-114 --db PATH [--check] [--give-up-deleted-record]\n\
-                              Downgrade context.db from schema 114 to 113, dropping the record of which agent each session belongs to; a 114 build records it again.\n\
-                              Run it before rollback-context-113 when going back further.\n\
-                              It refuses while a retired agent's chat is being deleted: start this build first so it finishes.\n\
-                              It refuses when chats of retired agents were deleted, unless --give-up-deleted-record says that record may go; a deleted chat id could then be started again here.\n\
-                              --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
-                              Stop every program using the store before running this command.";
+type CliResult = Result<ExitCode, Box<dyn Error + Send + Sync>>;
 
 /// An error that names a store path a person may need to copy from stderr.
 struct CliPathRefusal(String);
@@ -75,7 +68,7 @@ impl fmt::Display for IncompleteMove {
 
 impl Error for IncompleteMove {}
 
-fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
+fn main() -> CliResult {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Before any command starts a thread or a runtime (see
     // `mc_module::thread_protection`). Commands that only print run after it
@@ -85,61 +78,238 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         return Ok(ExitCode::FAILURE);
     }
     let started = tokio::time::Instant::now();
-    let mut args = std::env::args_os().skip(1).peekable();
-    let command = args.next();
-    if command.as_deref() == Some(std::ffi::OsStr::new("lab"))
-        && args.peek().is_some_and(|arg| arg == "history")
-    {
-        return Ok(mc_module::summary::history_lab::run(args.skip(1)));
-    }
-    if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-114")) {
-        return Ok(match rollback_context_114(args) {
-            Ok(message) => {
-                println!("{message}");
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("ck-mc rollback-context-114: {message}");
-                ExitCode::FAILURE
-            }
-        });
-    }
-    if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-113")) {
-        return Ok(match rollback_context_113(args) {
-            Ok(message) => {
-                println!("{message}");
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("ck-mc rollback-context-113: {message}");
-                ExitCode::FAILURE
-            }
-        });
-    }
-    if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
-        return Ok(mc_module::doctor::run(&args.collect::<Vec<_>>()));
-    }
-    match run_module_cli(started) {
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(error) => match error.downcast_ref::<IncompleteMove>() {
-            Some(incomplete) => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"code":"move_incomplete", "message":incomplete.0, "detail":{"rerun":true}})
-                );
-                Ok(ExitCode::FAILURE)
-            }
-            None => Err(error),
-        },
-    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    run_cli(&args, started)
 }
 
-fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
-    use mc_module::context_db;
+fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
+    let original_args = args;
+    let mut command = Command::Root;
+    while let Some((id, _)) = command.children().find(|(_, spec)| {
+        matches!(spec.kind, Kind::Level | Kind::Delegate)
+            && args.first().is_some_and(|arg| arg == spec.name)
+    }) {
+        command = id;
+        args = &args[1..];
+    }
 
-    let Some((path, check)) = rollback_args(args, ROLLBACK_USAGE)? else {
-        return Ok(ROLLBACK_USAGE.into());
-    };
+    if command.spec().kind != Kind::Delegate {
+        if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            print!("{}", command.usage());
+            return Ok(ExitCode::SUCCESS);
+        }
+        // The daemon can append launch arguments. Don't validate them, but
+        // still run a probe if one is present, in the table's precedence order.
+        let serving =
+            command == Command::Root && args.iter().any(|arg| arg == Command::Serve.spec().name);
+        if !serving && !command.spec().always_json && args.iter().any(|arg| arg == "--json") {
+            eprintln!("--json is not supported by `{}`", command.path());
+            eprintln!("Try `{} --help`.", command.path());
+            return Ok(ExitCode::from(2));
+        }
+        if command == Command::Root {
+            let probes = || {
+                Command::Root
+                    .children()
+                    .filter(|(_, s)| s.kind == Kind::Probe)
+            };
+            if !serving {
+                if let Some(unknown) = args
+                    .iter()
+                    .find(|arg| !probes().any(|(_, s)| *arg == s.name))
+                {
+                    return Ok(usage_error(command, unknown_argument(unknown)));
+                }
+            }
+            command = probes()
+                .find(|(id, spec)| {
+                    // This probe is for linting, not a trailing launch argument.
+                    (!serving || *id != Command::Manifest)
+                        && args.iter().any(|arg| arg == spec.name)
+                })
+                .map_or(Command::Serve, |(id, _)| id);
+        }
+    }
+
+    match command {
+        Command::Root => unreachable!("root arguments resolve to a probe or serving mode"),
+        Command::Lab => {
+            return Ok(usage_error(
+                command,
+                args.first().map_or_else(
+                    || "expected a lab command".into(),
+                    |arg| unknown_argument(arg),
+                ),
+            ))
+        }
+        Command::LabRun | Command::LabSummary => {
+            let spec = match lab_spec(args) {
+                Ok(spec) => spec,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            let id = if command == Command::LabRun {
+                "dreamer_lab_run"
+            } else {
+                "summary_lab_run"
+            };
+            match lab_run(id, &spec) {
+                Ok(folder) => println!("{folder}"),
+                Err(error) => {
+                    eprintln!("ck-mc lab run: {error}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+        Command::LabHistory => {
+            return Ok(mc_module::summary::history_lab::run(args.iter().cloned()))
+        }
+        Command::Rollback => {
+            let (path, check) = match rollback_args(args.iter().cloned()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            match rollback_context_113(path, check) {
+                Ok(message) => {
+                    println!("{message}");
+                }
+                Err(message) => {
+                    eprintln!("ck-mc rollback-context-113: {message}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+        Command::Rollback114 => {
+            let (path, check, give_up_deleted) = match rollback_114_args(args.iter().cloned()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            match rollback_context_114(path, check, give_up_deleted) {
+                Ok(message) => {
+                    println!("{message}");
+                }
+                Err(message) => {
+                    eprintln!("ck-mc rollback-context-114: {message}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+        Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
+            return Ok(mc_module::doctor::run(&original_args[1..]))
+        }
+        Command::TagFloor => {
+            let (harness, session) = match tag_floor_args(args) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            tag_floor(harness, session)?;
+        }
+        Command::PrintTemplates => {
+            for line in mc_module::nudges::template_report() {
+                println!("{line}");
+            }
+        }
+        Command::Version => println!("{}", mc_module::version_line()),
+        Command::PrintFences => println!(
+            "context.db={} sessions.db={}",
+            mc_module::context_db::SCHEMA_VERSION,
+            mc_module::store::SCHEMA_VERSION
+        ),
+        Command::PrintToolPins => {
+            for line in mc_module::catalog::pin_report() {
+                println!("{line}");
+            }
+        }
+        Command::Manifest => {
+            let manifest = offline_manifest_for(
+                &module_id_from_environment(),
+                mc_module::agent_data::switch_from_environment(),
+            );
+            println!("{}", serde_json::to_string(&manifest)?);
+        }
+        Command::Rekey => {
+            let args = match args
+                .iter()
+                .map(|arg| {
+                    arg.to_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| unknown_argument(arg))
+                })
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(args) => args,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            let request = match mc_module::rekey::Request::parse(args) {
+                Ok(request) => request,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            set_private_umask();
+            rekey_runner(request)?;
+        }
+        Command::MoveIn => {
+            if let Some(arg) = args.iter().find(|arg| *arg != "--json") {
+                return Ok(usage_error(command, unknown_argument(arg)));
+            }
+            return run_logged(|| {
+                if let Err(error) = move_in() {
+                    if let Some(incomplete) = error.downcast_ref::<IncompleteMove>() {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"code":"move_incomplete", "message":incomplete.0, "detail":{"rerun":true}})
+                        );
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    return Err(error);
+                }
+                Ok(ExitCode::SUCCESS)
+            });
+        }
+        Command::Serve => {
+            return run_logged(|| {
+                run_module(started)?;
+                Ok(ExitCode::SUCCESS)
+            });
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn usage_error(command: Command, message: impl fmt::Display) -> ExitCode {
+    let path = command.path();
+    eprintln!("{path}: {message}");
+    eprintln!("Try `{path} --help`.");
+    ExitCode::from(command.spec().usage_exit)
+}
+
+fn unknown_argument(arg: &OsStr) -> String {
+    format!("unknown argument {:?}", arg.to_string_lossy())
+}
+
+fn rollback_args(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, bool), String> {
+    let mut args = args.into_iter();
+    let mut path = None;
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--db") if path.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
+                    })
+                    .ok_or("--db needs a path")?;
+                path = Some(PathBuf::from(value));
+            }
+            Some("--check") if !check => check = true,
+            Some("--db" | "--check") => return Err(format!("repeated {}", arg.to_string_lossy())),
+            _ => return Err(unknown_argument(&arg)),
+        }
+    }
+    Ok((path.ok_or("missing --db")?, check))
+}
+
+fn rollback_context_113(path: PathBuf, check: bool) -> Result<String, String> {
+    use mc_module::context_db;
     if check {
         context_db::check_rollback_context_113(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -157,21 +327,34 @@ fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<Stri
     }
 }
 
-fn rollback_context_114(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+/// `rollback-context-114` takes the 113 command's options and one more:
+/// `--give-up-deleted-record`, at most once, anywhere among them.
+fn rollback_114_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<(PathBuf, bool, bool), String> {
+    let mut give_up_deleted = false;
+    let mut rest = Vec::new();
+    for arg in args {
+        if arg == "--give-up-deleted-record" {
+            if give_up_deleted {
+                return Err(format!("repeated {}", arg.to_string_lossy()));
+            }
+            give_up_deleted = true;
+        } else {
+            rest.push(arg);
+        }
+    }
+    let (path, check) = rollback_args(rest)?;
+    Ok((path, check, give_up_deleted))
+}
+
+fn rollback_context_114(
+    path: PathBuf,
+    check: bool,
+    give_up_deleted: bool,
+) -> Result<String, String> {
     use mc_module::context_db;
 
-    let mut give_up_deleted = false;
-    let args: Vec<OsString> = args
-        .into_iter()
-        .filter(|arg| {
-            let flag = arg == "--give-up-deleted-record";
-            give_up_deleted |= flag;
-            !flag
-        })
-        .collect();
-    let Some((path, check)) = rollback_args(args, ROLLBACK_114_USAGE)? else {
-        return Ok(ROLLBACK_114_USAGE.into());
-    };
     if check {
         context_db::check_rollback_context_114_with(&path, give_up_deleted)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -193,85 +376,13 @@ fn rollback_context_114(args: impl IntoIterator<Item = OsString>) -> Result<Stri
     }
 }
 
-/// A rollback command's `--db PATH` and `--check`; `None` when it asked
-/// for help.
-fn rollback_args(
-    args: impl IntoIterator<Item = OsString>,
-    usage: &str,
-) -> Result<Option<(PathBuf, bool)>, String> {
-    let mut args = args.into_iter();
-    let mut path = None;
-    let mut check = false;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(None),
-            Some("--db") if path.is_none() => {
-                let value = args
-                    .next()
-                    .filter(|value| {
-                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
-                    })
-                    .ok_or(usage)?;
-                path = Some(PathBuf::from(value));
-            }
-            Some("--check") if !check => check = true,
-            _ => return Err(usage.into()),
-        }
-    }
-    Ok(Some((path.ok_or(usage)?, check)))
-}
-
-fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Development tool: run an experiment in the already running module,
-    // without starting a second module or opening a context store here.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("lab")) {
-        match lab_run() {
-            Ok(folder) => println!("{folder}"),
-            Err(error) => {
-                eprintln!("ck-mc lab run: {error}");
-                std::process::exit(1);
-            }
-        }
-        return Ok(());
-    }
-    if std::env::args().nth(1).as_deref() == Some("tag-floor") {
-        return tag_floor();
-    }
-    if std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--print-templates")
-    {
-        for line in mc_module::nudges::template_report() {
-            println!("{line}");
-        }
-        return Ok(());
-    }
-    if std::env::args().skip(1).any(|arg| arg == "--version") {
-        println!("{}", mc_module::version_line());
-        return Ok(());
-    }
-    if std::env::args().skip(1).any(|arg| arg == "--print-fences") {
-        println!(
-            "context.db={} sessions.db={}",
-            mc_module::context_db::SCHEMA_VERSION,
-            mc_module::store::SCHEMA_VERSION
-        );
-        return Ok(());
-    }
-    if std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--print-tool-pins")
-    {
-        for line in mc_module::catalog::pin_report() {
-            println!("{line}");
-        }
-        return Ok(());
-    }
+fn set_private_umask() {
     #[cfg(unix)]
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-    if std::env::args().nth(1).as_deref() == Some("rekey-runner") {
-        return rekey_runner();
-    }
+}
+
+fn run_logged(run: impl FnOnce() -> CliResult) -> CliResult {
+    set_private_umask();
     // Read and close the inherited pipe carrying the daemon's launch nonce before
     // initialization can spawn helpers that would inherit the pipe too.
     let _ = subc_client_rs::launch_nonce();
@@ -291,9 +402,10 @@ fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + S
         failures = log_permissions.failures,
         "mc-module: log permission tightening"
     );
-    if std::env::args().nth(1).as_deref() == Some("move-in") {
-        return move_in();
-    }
+    run()
+}
+
+fn run_module(started: tokio::time::Instant) -> Result<(), Box<dyn Error + Send + Sync>> {
     let module = tokio::runtime::Builder::new_multi_thread()
         .on_thread_start(mc_module::thread_protection::runtime_thread_start)
         .enable_all()
@@ -306,33 +418,29 @@ fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + S
     result
 }
 
-fn lab_args(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(&'static str, PathBuf), String> {
-    let verb = args.next();
-    let command = match verb.as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("run") => "dreamer_lab_run",
-        Some("summary") => "summary_lab_run",
-        _ => return Err("expected run or summary followed by an absolute spec path".into()),
-    };
-    let spec = args.next().map(PathBuf::from);
-    if spec.is_none() || args.next().is_some() {
-        return Err("expected run or summary followed by an absolute spec path".into());
+fn lab_spec(args: &[OsString]) -> Result<PathBuf, String> {
+    if let Some(flag) = args
+        .iter()
+        .find(|arg| arg.as_encoded_bytes().starts_with(b"-"))
+    {
+        return Err(unknown_argument(flag));
     }
-    let spec = spec.expect("checked spec argument");
+    let [spec] = args else {
+        return Err("expected one absolute spec path".into());
+    };
+    let spec = PathBuf::from(spec);
     if !spec.is_absolute() {
         return Err("spec path must be absolute".into());
     }
-    Ok((command, spec))
+    Ok(spec)
 }
 
-fn lab_run() -> Result<String, String> {
+fn lab_run(command: &str, spec: &std::path::Path) -> Result<String, String> {
     use mc_module::transport::EstablishedRefusal;
     use serde_json::json;
     use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
     use subc_protocol::{BindIdentity, RouteTarget};
 
-    let (command, spec) = lab_args(std::env::args_os().skip(2))?;
     let spec = spec.to_str().ok_or("spec path must be UTF-8")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .on_thread_start(mc_module::thread_protection::runtime_thread_start)
@@ -387,15 +495,19 @@ fn lab_run() -> Result<String, String> {
     })
 }
 
+fn module_id_from_environment() -> String {
+    std::env::var(subc_protocol::SUBC_MODULE_ID_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_MODULE_ID.to_owned())
+}
+
 async fn serve(
     dreamer: &tokio::runtime::Handle,
     started: tokio::time::Instant,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let connection_file = subc_arg().ok_or("missing --subc <connection-file>")?;
-    let module_id = std::env::var(subc_protocol::SUBC_MODULE_ID_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODULE_ID.to_owned());
+    let module_id = module_id_from_environment();
     let context_path = context_db_path().map_err(CliPathRefusal)?;
     let sessions_path = store_path(&context_path).map_err(CliPathRefusal)?;
     // One process serves these stores: taken before either is opened, held
@@ -586,13 +698,7 @@ fn data_dir(context_path: &std::path::Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
 }
 
-fn rekey_runner() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{}", mc_module::rekey::HELP);
-        return Ok(());
-    }
-    let request = mc_module::rekey::Request::parse(args)?;
+fn rekey_runner(request: mc_module::rekey::Request) -> Result<(), Box<dyn Error + Send + Sync>> {
     let context = context_db_path()?;
     mc_module::agent_data::refuse_offline(
         &context,
@@ -607,35 +713,32 @@ fn rekey_runner() -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
-fn tag_floor() -> Result<(), Box<dyn Error + Send + Sync>> {
-    const HELP: &str = "Usage: ck-mc tag-floor --harness <harness> --session <session id>";
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{HELP}");
-        return Ok(());
-    }
-    let usage = || -> ! {
-        eprintln!("{HELP}");
-        std::process::exit(2);
-    };
+fn tag_floor_args(args: &[OsString]) -> Result<(&str, &str), String> {
     let (mut harness, mut session) = (None, None);
-    let mut args = args.into_iter();
+    let mut args = args.iter();
     while let Some(arg) = args.next() {
-        let slot = match arg.as_str() {
-            "--harness" => &mut harness,
-            "--session" => &mut session,
-            _ => usage(),
+        let slot = match arg.to_str() {
+            Some("--harness") => &mut harness,
+            Some("--session") => &mut session,
+            Some("--json") => continue,
+            _ => return Err(unknown_argument(arg)),
         };
         let value = args
             .next()
+            .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty() && !value.starts_with('-'))
-            .unwrap_or_else(|| usage());
+            .ok_or_else(|| format!("{} needs a value", arg.to_string_lossy()))?;
         if slot.replace(value).is_some() {
-            usage();
+            return Err(format!("repeated {}", arg.to_string_lossy()));
         }
     }
-    let harness = harness.unwrap_or_else(|| usage());
-    let session = session.unwrap_or_else(|| usage());
+    Ok((
+        harness.ok_or("missing --harness")?,
+        session.ok_or("missing --session")?,
+    ))
+}
+
+fn tag_floor(harness: &str, session: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     let path = context_db_path()?;
     if !path.try_exists()? {
         return Err(MISSING_STORE.into());
@@ -645,7 +748,7 @@ fn tag_floor() -> Result<(), Box<dyn Error + Send + Sync>> {
     let conn =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let (tag_floor, tags) = mc_module::move_in::tag_floor(&conn, &harness, &session)?;
+    let (tag_floor, tags) = mc_module::move_in::tag_floor(&conn, harness, session)?;
     println!(
         "{}",
         serde_json::json!({"harness": harness, "session": session, "tag_floor": tag_floor, "tags": tags})
@@ -669,7 +772,7 @@ fn open_context_db(path: &std::path::Path) -> Result<ContextDb, String> {
 fn subc_arg() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--subc" {
+        if arg == Command::Serve.spec().name {
             return args.next().map(PathBuf::from);
         }
     }
@@ -680,9 +783,19 @@ fn subc_arg() -> Option<PathBuf> {
 mod rollback_tests {
     use super::*;
 
+    fn rollback(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+        let (path, check) = rollback_args(args)?;
+        rollback_context_113(path, check)
+    }
+
+    fn rollback_114(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+        let (path, check, give_up_deleted) = rollback_114_args(args)?;
+        rollback_context_114(path, check, give_up_deleted)
+    }
+
     #[test]
     fn rollback_help_explains_frozen_history_and_app_attribution() {
-        let output = rollback_context_113(["--help".into()]).unwrap();
+        let output = Command::Rollback.usage();
         assert!(output.contains("older build can still replay"), "{output}");
         assert!(output.contains("next full rebuild"), "{output}");
         assert!(output.contains("apps cannot name"), "{output}");
@@ -696,36 +809,36 @@ mod rollback_tests {
         let before = std::fs::read(&path).unwrap();
         let db = || ["--db".into(), path.clone().into_os_string()];
 
-        let output = rollback_context_114(db().into_iter().chain(["--check".into()])).unwrap();
+        let output = rollback_114(db().into_iter().chain(["--check".into()])).unwrap();
         assert!(
             output.contains("would downgrade schema 114 to 113"),
             "{output}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        let error = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap_err();
+        let error = rollback(db().into_iter().chain(["--check".into()])).unwrap_err();
         assert!(error.contains("found 114"), "{error}");
 
-        let output = rollback_context_114(db()).unwrap();
+        let output = rollback_114(db()).unwrap();
         assert!(
             output.contains("downgraded schema 114 to 113; dropped 0 session_agent rows"),
             "{output}"
         );
-        let error = rollback_context_114(db().into_iter().chain(["--check".into()])).unwrap_err();
+        let error = rollback_114(db().into_iter().chain(["--check".into()])).unwrap_err();
         assert!(error.contains("found 113"), "{error}");
         let before = std::fs::read(&path).unwrap();
-        let output = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap();
+        let output = rollback(db().into_iter().chain(["--check".into()])).unwrap();
         assert!(
             output.contains("would downgrade schema 113 to 112"),
             "{output}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
-        let output = rollback_context_113(db()).unwrap();
+        let output = rollback(db()).unwrap();
         assert!(
             output.contains("downgraded schema 113 to 112; dropped 0 history_stretches rows"),
             "{output}"
         );
-        let error = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap_err();
+        let error = rollback(db().into_iter().chain(["--check".into()])).unwrap_err();
         assert!(error.contains("found 112"), "{error}");
     }
 
@@ -733,7 +846,7 @@ mod rollback_tests {
     fn rollback_check_refuses_a_missing_file_without_creating_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing.db");
-        let error = rollback_context_113([
+        let error = rollback([
             "--db".into(),
             path.clone().into_os_string(),
             "--check".into(),
@@ -744,59 +857,87 @@ mod rollback_tests {
     }
 
     #[test]
-    fn rollback_without_db_refuses_with_usage() {
-        let error = rollback_context_114([]).unwrap_err();
-        assert!(
-            error.contains("Usage: ck-mc rollback-context-114 --db PATH"),
-            "{error}"
+    fn rollback_without_db_names_the_missing_option() {
+        assert_eq!(rollback([]).unwrap_err(), "missing --db");
+    }
+
+    #[test]
+    fn rollback_114_without_db_names_the_missing_option_and_its_help_orders_it_first() {
+        assert_eq!(rollback_114([]).unwrap_err(), "missing --db");
+        assert_eq!(
+            rollback_114([
+                "--give-up-deleted-record".into(),
+                "--give-up-deleted-record".into()
+            ])
+            .unwrap_err(),
+            "repeated --give-up-deleted-record"
         );
-        let output = rollback_context_114(["--help".into()]).unwrap();
-        assert!(output.contains("before rollback-context-113"), "{output}");
-        let error = rollback_context_113([]).unwrap_err();
+        let usage = Command::Rollback114.usage();
         assert!(
-            error.contains("Usage: ck-mc rollback-context-113 --db PATH"),
-            "{error}"
+            usage.contains("Usage: ck-mc rollback-context-114 --db PATH"),
+            "{usage}"
         );
+        assert!(usage.contains("before rollback-context-113"), "{usage}");
+        assert!(usage.contains("  --give-up-deleted-record  "), "{usage}");
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn review_1201_cli_missing_spec_names_both_lab_verbs() {
-        for verb in ["run", "summary"] {
-            let error = super::lab_args(std::iter::once(verb.into())).unwrap_err();
-            assert_eq!(
-                error,
-                "expected run or summary followed by an absolute spec path"
-            );
-        }
+    fn lab_requires_a_spec_and_lists_both_daemon_backed_verbs() {
+        assert_eq!(
+            super::lab_spec(&[]).unwrap_err(),
+            "expected one absolute spec path"
+        );
+        let usage = super::Command::Lab.usage();
+        assert!(usage.lines().any(|line| line.starts_with("  run  ")));
+        assert!(usage.lines().any(|line| line.starts_with("  summary  ")));
     }
     use super::CliPathRefusal;
     use super::{ContextDb, Module, SubcRunnerClient};
 
     /// Every way into `ck-mc` that does not serve is named here; anything
     /// else reaches `serve`, which takes the serving lock before it opens
-    /// either store. A new entry point fails this test until it is named as
-    /// not serving, or serves through `serve`; nothing but `serve` takes the
-    /// lock.
+    /// either store. Every way in is a row of the command table, and the
+    /// table's dispatch is an exhaustive match, so a new row fails this test
+    /// until it is named as not serving, or serves through `serve`; nothing
+    /// but `serve` takes the lock.
     #[test]
     fn only_serve_takes_the_serving_lock_and_it_does_so_before_opening_the_stores() {
         const NOT_SERVING: &[&str] = &[
             "lab",
-            // `lab history`
+            // `lab run`, `lab summary` and `lab history`
+            "run",
+            "summary",
             "history",
             "rollback-context-114",
             "rollback-context-113",
             "doctor",
+            // `doctor manifest`, `doctor check` and `doctor fix`
+            "manifest",
+            "check",
+            "fix",
             "tag-floor",
             "--print-templates",
             "--version",
             "--print-fences",
             "--print-tool-pins",
+            "--manifest",
             "rekey-runner",
             "move-in",
         ];
+        let found: std::collections::BTreeSet<String> = super::commands::COMMANDS
+            .iter()
+            .filter(|(id, _)| !matches!(id, super::Command::Root | super::Command::Serve))
+            .map(|(_, spec)| spec.name.to_owned())
+            .collect();
+        let named: std::collections::BTreeSet<String> =
+            NOT_SERVING.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            found, named,
+            "a new entry point must be named as not serving, or serve through serve()"
+        );
         // Read with LF line ends whatever the checkout wrote (Git for
         // Windows checks text files out with CRLF): the scan looks for "\n}\n".
         let source = include_str!("main.rs").replace("\r\n", "\n");
@@ -810,26 +951,21 @@ mod tests {
                 .map_or(source.len(), |end| start + end);
             &source[start..end]
         };
-        // The literal arguments main and run_module_cli dispatch on.
-        let mut found = std::collections::BTreeSet::new();
-        for function in ["main", "run_module_cli"] {
-            let text = body(function);
-            for marker in ["OsStr::new(\"", "Some(\"", "arg == \""] {
-                let mut rest = text;
-                while let Some(at) = rest.find(marker) {
-                    rest = &rest[at + marker.len()..];
-                    let end = rest.find('"').unwrap();
-                    found.insert(rest[..end].to_owned());
-                    rest = &rest[end..];
-                }
-            }
-        }
-        let named: std::collections::BTreeSet<String> =
-            NOT_SERVING.iter().map(|name| (*name).to_owned()).collect();
-        assert_eq!(
-            found, named,
-            "a new entry point must be named as not serving, or serve through serve()"
-        );
+        // Only the table's serving row reaches serve: the dispatch calls
+        // run_module once, in that row's arm, and only run_module calls serve.
+        let dispatch = body("run_cli");
+        let run_module = concat!("run_module", "(");
+        assert_eq!(dispatch.matches(run_module).count(), 1);
+        let arm = dispatch
+            .find("Command::Serve =>")
+            .expect("the dispatch has a serving arm");
+        let call = dispatch.find(run_module).unwrap();
+        assert!(arm < call && !dispatch[arm + 1..call].contains("Command::"));
+        // The definition and the one call above.
+        assert_eq!(source.matches(run_module).count(), 2);
+        let serve_call = concat!("serve", "(dreamer");
+        assert_eq!(source.matches(serve_call).count(), 1);
+        assert!(body("run_module").contains(serve_call));
         // serve takes the lock before it opens either store.
         let serve = body("serve");
         let lock = serve

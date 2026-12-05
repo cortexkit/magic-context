@@ -29,6 +29,12 @@ mod excerpt;
 /// Messages indexed in one transaction, so a long first catch-up never holds
 /// the write lock long.
 const INDEX_BATCH: usize = 200;
+/// On a real store, one transaction of 200 large messages held the writer
+/// for up to 205 ms; at 256 KiB of indexed text per transaction it held for
+/// at most 32 ms. An oversized message cannot be split. The mover cuts saved
+/// units using the text it sees when planning; a replay transaction can
+/// exceed this cap by what one unit's rows grew before the move took hold.
+pub(crate) const INDEX_TEXT_BYTES: usize = 256 * 1024;
 const RECONCILE_MAX_ROWS: usize = 100;
 const RECONCILE_TARGET: Duration = Duration::from_millis(25);
 // Leave time for SQLite to commit the work done so far.
@@ -115,6 +121,14 @@ mod reconcile_tests;
 #[cfg(test)]
 #[path = "messages_statement_tests.rs"]
 mod statement_tests;
+
+#[cfg(test)]
+#[path = "text_budget_tests.rs"]
+mod text_budget_tests;
+
+#[cfg(test)]
+#[path = "retire_hold_tests.rs"]
+mod retire_hold_tests;
 
 #[cfg(test)]
 mod attribution_tests {
@@ -468,7 +482,36 @@ pub(super) fn reconcile(
     harness: &str,
     session: &str,
     entries: &[Entry],
+) -> rusqlite::Result<WriteOutcome> {
+    reconcile_batches(
+        conn,
+        generation,
+        harness,
+        session,
+        entries,
+        INDEX_TEXT_BYTES,
+    )
+}
+
+/// Run Setup's reconcile writer directly on a closed store copy.
+#[cfg(feature = "context-db-timing")]
+pub fn reconcile_for_timing(
+    conn: &mut Connection,
+    harness: &str,
+    session: &str,
+    entries: &[Entry],
 ) -> rusqlite::Result<()> {
+    reconcile(conn, &IndexGeneration::default(), harness, session, entries).map(|_| ())
+}
+
+fn reconcile_batches(
+    conn: &mut Connection,
+    generation: &IndexGeneration,
+    harness: &str,
+    session: &str,
+    entries: &[Entry],
+    byte_limit: usize,
+) -> rusqlite::Result<WriteOutcome> {
     let mark = watermark(conn, session)?.max(0) as u64;
     let mut changed = Vec::new();
     {
@@ -495,38 +538,30 @@ pub(super) fn reconcile(
     // Each commit replaces source, FTS and mapping together. On retry the
     // source versions identify which entries already committed, independently
     // of the watermark (which still describes how much is indexed).
-    let mut changed = changed.into_iter();
+    let mut changed = changed.into_iter().map(PreparedEntry::new).peekable();
     let mut prepared = VecDeque::new();
     let mut limit = RECONCILE_MAX_ROWS;
     loop {
-        prepared.extend(
-            changed
-                .by_ref()
-                .take(limit.saturating_sub(prepared.len()))
-                .map(|entry| (entry, content_of(entry))),
-        );
-        if prepared.is_empty() {
+        let count = fill_batch(&mut prepared, &mut changed, limit, byte_limit);
+        if count == 0 {
             break;
         }
         #[cfg(test)]
         let wrapper_started = Instant::now();
-        let (
-            (rows, advance_generation),
-            crate::write_lock_timing::Timing {
-                held,
-                commit: _commit,
-            },
-        ) = crate::write_lock_timing::immediate(conn, |tx| {
+        let (reconcile, timing) = crate::write_lock_timing::immediate(conn, |tx| {
+            if let Some(hold) = write_hold(tx, harness, session)? {
+                return Ok(Err(hold));
+            }
             let started = Instant::now();
             let mut index_changed = false;
             let mut rows = 0;
-            while rows < limit {
-                let Some((entry, content)) = prepared.pop_front() else {
-                    break;
-                };
+            let mut text_bytes = 0;
+            while rows < count {
+                let PreparedEntry { entry, content } = prepared.pop_front().unwrap();
                 index_changed |= replace_reconciled(tx, harness, session, entry, &content)?;
                 rows += 1;
-                if started.elapsed() >= RECONCILE_WRITE_WINDOW {
+                text_bytes += content.len();
+                if reconcile_budget_used(started) {
                     break;
                 }
             }
@@ -535,22 +570,38 @@ pub(super) fn reconcile(
             let advance_generation = index_changed.then(|| generation.lock());
             #[cfg(test)]
             reconcile_tests::wrote(started);
-            Ok((rows, advance_generation))
+            Ok(Ok((rows, text_bytes, advance_generation)))
         })?;
+        let (rows, _text_bytes, advance_generation) = match reconcile {
+            Ok(written) => written,
+            Err(hold) => return Ok(WriteOutcome::Stopped(hold)),
+        };
         if let Some(mut generation) = advance_generation {
             *generation += 1;
         }
         #[cfg(test)]
-        reconcile_tests::timing(held, _commit, wrapper_started.elapsed());
+        reconcile_tests::timing(timing.held, timing.commit, wrapper_started.elapsed());
+        #[cfg(any(test, feature = "context-db-timing"))]
+        if let Some(sample) = timing.search_sample {
+            sample.save("search/reconcile", rows, _text_bytes);
+        }
 
-        limit = reconcile_batch_size(rows, held);
-        if !prepared.is_empty() || changed.len() > 0 {
+        limit = reconcile_batch_size(rows, timing.held);
+        if !prepared.is_empty() || changed.peek().is_some() {
             // Give waiting writers a chance to acquire the lock before this
             // dedicated thread starts another immediate transaction.
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    Ok(())
+    Ok(WriteOutcome::Written)
+}
+
+fn reconcile_budget_used(started: Instant) -> bool {
+    #[cfg(test)]
+    if text_budget_tests::ignore_reconcile_clock() {
+        return false;
+    }
+    started.elapsed() >= RECONCILE_WRITE_WINDOW
 }
 
 fn reconcile_batch_size(rows: usize, held: Duration) -> usize {
@@ -606,11 +657,6 @@ fn insert(
     if content.is_empty() {
         return Ok(false);
     }
-    // A chat being deleted gets no new searchable text: the full-text table
-    // is virtual and cannot carry the store's fence trigger.
-    if crate::retire::fence::message_text_fenced(conn, session)? {
-        return Ok(false);
-    }
     let fts_timing = crate::notice_cost_timing::span("search.fts_insert");
     conn.prepare_cached(
         "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
@@ -648,7 +694,116 @@ pub fn index(
     session: &str,
     entries: &[Entry],
 ) -> rusqlite::Result<()> {
-    index_with_generation(conn, &IndexGeneration::default(), harness, session, entries)
+    index_with_generation(conn, &IndexGeneration::default(), harness, session, entries).map(|_| ())
+}
+
+#[derive(Debug)]
+pub(super) enum WriteOutcome {
+    Written,
+    Stopped(crate::agent_data::gate::LocalMoveHold),
+}
+
+#[cfg(test)]
+thread_local! {
+    static LEGACY_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Let cleanup tests simulate the search rows an older indexer could leave
+/// under the original name while the mover holds the chat.
+#[cfg(test)]
+pub(crate) fn as_pre_fence_indexer<T>(index: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEGACY_WRITER.set(false);
+        }
+    }
+    assert!(!LEGACY_WRITER.replace(true));
+    let _reset = Reset;
+    index()
+}
+
+#[cfg(test)]
+pub(crate) fn reconcile_for_move_test(
+    conn: &mut Connection,
+    harness: &str,
+    session: &str,
+    entries: &[Entry],
+) -> rusqlite::Result<()> {
+    reconcile(conn, &IndexGeneration::default(), harness, session, entries).map(|_| ())
+}
+
+/// Whether nothing may be written for the chat now, asked once at the start
+/// of each of the indexer's write transactions, before its first write: a
+/// retire is deleting the chat (or deleted or parked it while the retire's
+/// store fence still stands), or a local move holds its name or took it
+/// away. Either answer makes the caller write nothing and drop the chat's
+/// queued work. The full-text table is virtual and cannot carry the retire
+/// fence's trigger, so this question is what keeps a deleted chat's text
+/// out of it.
+pub(super) fn write_hold(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
+    // Runs no statement unless a retire's fence may stand in this process;
+    // a refused write is then counted on the chat's retire row, as the
+    // fence's triggers count theirs.
+    if crate::retire::fence::message_text_fenced(tx, session)? {
+        return Ok(Some(crate::agent_data::gate::LocalMoveHold::Retired));
+    }
+    move_hold(tx, harness, session)
+}
+
+/// End a write transaction that [`write_hold`] stopped. On a retire's
+/// answer `write_hold` counted the refused write on the chat's retire row,
+/// and only that count is committed; a move's answer wrote nothing, and the
+/// transaction ends without a write.
+pub(super) fn end_stopped(
+    tx: rusqlite::Transaction<'_>,
+    hold: crate::agent_data::gate::LocalMoveHold,
+) -> rusqlite::Result<()> {
+    if hold == crate::agent_data::gate::LocalMoveHold::Retired {
+        tx.commit()
+    } else {
+        drop(tx);
+        Ok(())
+    }
+}
+
+/// [`write_hold`]'s question asked before any write transaction, so a held
+/// chat costs no runner read and no write lock. It writes nothing: the
+/// write transaction asks again and counts.
+pub(super) fn read_hold(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
+    if crate::retire::fence::chat_closed_while_fenced(conn, session)? {
+        return Ok(Some(crate::agent_data::gate::LocalMoveHold::Retired));
+    }
+    move_hold(conn, harness, session)
+}
+
+fn move_hold(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
+    use crate::agent_data::gate::SetupMoves;
+    #[cfg(test)]
+    if LEGACY_WRITER.get() {
+        return Ok(None);
+    }
+    let key = cortexkit_role_compaction::read::SessionRef::new("", harness, session);
+    SetupMoves::read_in(tx, &key)
+        .map(|moves| moves.local_hold())
+        .map_err(|detail| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(detail),
+            )
+        })
 }
 
 pub(super) fn index_with_generation(
@@ -657,17 +812,48 @@ pub(super) fn index_with_generation(
     harness: &str,
     session: &str,
     entries: &[Entry],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<WriteOutcome> {
+    index_batches(
+        conn,
+        generation,
+        harness,
+        session,
+        entries,
+        INDEX_TEXT_BYTES,
+    )
+}
+
+fn index_batches(
+    conn: &mut Connection,
+    generation: &IndexGeneration,
+    harness: &str,
+    session: &str,
+    entries: &[Entry],
+    byte_limit: usize,
+) -> rusqlite::Result<WriteOutcome> {
     let _timing = crate::notice_cost_timing::span("search.index");
     let mark = watermark(conn, session)?;
     let start = entries.partition_point(|entry| (entry.ordinal as i64) < mark);
-    let pending = &entries[start..];
+    let mut pending = entries[start..].iter().map(PreparedEntry::new).peekable();
+    let mut prepared = VecDeque::new();
     let mut stopped = false;
-    for batch in pending.chunks(INDEX_BATCH) {
+    loop {
+        let count = fill_batch(&mut prepared, &mut pending, INDEX_BATCH, byte_limit);
+        if count == 0 {
+            break;
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        #[cfg(any(test, feature = "context-db-timing"))]
+        let clock = crate::search_write_timing::Clock::start();
+        if let Some(hold) = write_hold(&tx, harness, session)? {
+            end_stopped(tx, hold)?;
+            return Ok(WriteOutcome::Stopped(hold));
+        }
         let mut index_changed = false;
+        #[cfg(any(test, feature = "context-db-timing"))]
+        let (mut rows, mut text_bytes) = (0, 0);
         let mut mark = watermark(&tx, session)?;
-        for entry in batch {
+        for PreparedEntry { entry, content } in prepared.drain(..count) {
             let number = entry.ordinal as i64;
             if number < mark {
                 continue;
@@ -684,7 +870,6 @@ pub(super) fn index_with_generation(
                 stopped = true;
                 break;
             }
-            let content = content_of(entry);
             if number == mark {
                 let lookup_timing = crate::notice_cost_timing::span("search.boundary_lookup");
                 let stored: Option<(String, String, String)> = tx
@@ -704,16 +889,66 @@ pub(super) fn index_with_generation(
                 index_changed |= delete_from(&tx, session, number)?;
             }
             index_changed |= insert(&tx, harness, session, entry, &content)?;
+            #[cfg(any(test, feature = "context-db-timing"))]
+            {
+                rows += 1;
+                text_bytes += content.len();
+            }
             mark = number;
         }
         set_watermark(&tx, harness, session, mark)?;
         let _timing = crate::notice_cost_timing::span("search.commit");
         generation.commit(tx, index_changed)?;
+        #[cfg(any(test, feature = "context-db-timing"))]
+        if let Some(clock) = clock {
+            clock.stop().save("search/append", rows, text_bytes);
+        }
         if stopped {
             break;
         }
     }
-    Ok(())
+    Ok(WriteOutcome::Written)
+}
+
+struct PreparedEntry<'a> {
+    entry: &'a Entry,
+    content: String,
+}
+
+impl<'a> PreparedEntry<'a> {
+    fn new(entry: &'a Entry) -> Self {
+        Self {
+            entry,
+            content: content_of(entry),
+        }
+    }
+}
+
+/// Prepare a single prefix, keeping any entries left over from a time-limited
+/// reconcile transaction in order. Even an oversized first entry makes progress.
+fn fill_batch<'a>(
+    prepared: &mut VecDeque<PreparedEntry<'a>>,
+    pending: &mut std::iter::Peekable<impl Iterator<Item = PreparedEntry<'a>>>,
+    row_limit: usize,
+    byte_limit: usize,
+) -> usize {
+    let mut bytes = 0usize;
+    let mut count = 0;
+    while count < row_limit {
+        let Some(next) = prepared.get(count).or_else(|| pending.peek()) else {
+            break;
+        };
+        let next_bytes = bytes.saturating_add(next.content.len());
+        if count > 0 && next_bytes > byte_limit {
+            break;
+        }
+        if count == prepared.len() {
+            prepared.push_back(pending.next().unwrap());
+        }
+        bytes = next_bytes;
+        count += 1;
+    }
+    count
 }
 
 /// The transcript changed from `from_ordinal` on (a revert or a branch
@@ -726,6 +961,9 @@ pub fn forget_from(
 ) -> rusqlite::Result<()> {
     let from_number = from_ordinal as i64;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(hold) = write_hold(&tx, harness, session)? {
+        return end_stopped(tx, hold);
+    }
     if watermark(&tx, session)? >= from_number {
         delete_from(&tx, session, from_number)?;
         set_watermark(&tx, harness, session, from_number - 1)?;
@@ -734,9 +972,9 @@ pub fn forget_from(
 }
 
 /// One generation for a single ck-mc process's index writers and readers.
-/// The schema fence keeps older plugin hosts from writing the store. Live
-/// session moves leave the index alone; the separate offline session mover
-/// can rewrite it and must not run while the module is serving the store.
+/// The schema fence keeps older plugin hosts from writing the store. A local
+/// move can rewrite the index independently of the in-process generation.
+/// The indexer's transaction checks the local move fence before writing.
 /// A paired FTS/map append cannot change which FTS rows lack a mapping.
 /// Pair commits that can change that set with the reader's first SQLite
 /// read, so a WAL snapshot cannot cache coverage for a different generation.

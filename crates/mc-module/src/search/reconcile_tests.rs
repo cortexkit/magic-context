@@ -80,7 +80,7 @@ fn single_transaction(conn: &mut Connection, entries: &[Entry]) {
     tx.commit().unwrap();
 }
 
-fn stored_index(conn: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+pub(super) fn stored_index(conn: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
     [
         // The source write's wall-clock timestamp is expected to differ.
         "SELECT session_id, message_id, message_ordinal, source_version, normalized_content_hash, role, harness FROM message_history_source ORDER BY session_id, message_ordinal",

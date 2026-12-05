@@ -267,7 +267,10 @@ async fn archive_release_is_durable_and_repeats_only_the_same_target() {
         .await
         .unwrap_err();
     assert_eq!(app.code, gated.code);
-    assert_eq!(app.detail, gated.detail);
+    assert_eq!(
+        app.detail,
+        Some(json!({"archive": ARCHIVE, "session": key("s1")}))
+    );
 
     assert_eq!(release(archive).await.unwrap(), first);
     for params in [

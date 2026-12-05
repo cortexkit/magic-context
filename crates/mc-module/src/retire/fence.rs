@@ -56,6 +56,29 @@ pub(crate) fn message_text_fenced(conn: &Connection, session: &str) -> rusqlite:
     Ok(fenced > 0)
 }
 
+/// [`message_text_fenced`]'s answer without counting anything, for a look
+/// before a write transaction starts.
+pub(crate) fn chat_closed_while_fenced(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    if !FENCE_MAY_STAND.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let standing: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
+                             WHERE type = 'trigger'
+                               AND name = 'retire_fence_message_fts_rowid_map')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    if !standing {
+        return Ok(false);
+    }
+    conn.prepare_cached(&format!(
+        "SELECT EXISTS (SELECT 1 FROM retire_chats WHERE session = ?1 AND state IN {})",
+        super::rows::CLOSED_STATES
+    ))?
+    .query_row([session], |row| row.get(0))
+}
+
 /// What each nightly run saw of the retire when it started, by run id. A
 /// run's ids only grow, so the oldest are dropped past a bound.
 static RUN_MARKS: Mutex<BTreeMap<i64, Mark>> = Mutex::new(BTreeMap::new());

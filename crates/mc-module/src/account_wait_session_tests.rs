@@ -67,6 +67,7 @@ fn refusal(send: SendKind) -> AccountWait {
         at_ms: now_ms(),
         send,
         refusal: None,
+        cause: crate::summary::account_wait::Cause::AccountLimit,
         person_ending: None,
     }
 }

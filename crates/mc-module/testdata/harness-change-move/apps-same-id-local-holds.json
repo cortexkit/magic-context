@@ -178,6 +178,11 @@
               "harness": "claude-code",
               "runner": "mock-runner",
               "session": "app-target"
+            },
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
             }
           },
           "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
@@ -189,6 +194,11 @@
               "harness": "claude-code",
               "runner": "mock-runner",
               "session": "app-target"
+            },
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
             }
           },
           "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
@@ -200,6 +210,11 @@
               "harness": "claude-code",
               "runner": "mock-runner",
               "session": "app-target"
+            },
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
             }
           },
           "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
@@ -213,6 +228,11 @@
           "harness": "claude-code",
           "runner": "mock-runner",
           "session": "app-target"
+        },
+        "session": {
+          "harness": "mock",
+          "runner": "mock-runner",
+          "session": "app-source"
         }
       },
       "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
@@ -612,6 +632,11 @@
               "harness": "opencode2",
               "runner": "mock-runner",
               "session": "app-return"
+            },
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
             }
           },
           "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
@@ -623,6 +648,11 @@
               "harness": "opencode2",
               "runner": "mock-runner",
               "session": "app-return"
+            },
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
             }
           },
           "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
@@ -634,6 +664,11 @@
               "harness": "opencode2",
               "runner": "mock-runner",
               "session": "app-return"
+            },
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
             }
           },
           "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
@@ -720,6 +755,11 @@
               "harness": "opencode2",
               "runner": "mock-runner",
               "session": "app-return"
+            },
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
             }
           },
           "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
@@ -731,6 +771,11 @@
               "harness": "opencode2",
               "runner": "mock-runner",
               "session": "app-return"
+            },
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
             }
           },
           "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
@@ -742,6 +787,11 @@
               "harness": "opencode2",
               "runner": "mock-runner",
               "session": "app-return"
+            },
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
             }
           },
           "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
@@ -755,6 +805,11 @@
           "harness": "opencode2",
           "runner": "mock-runner",
           "session": "app-return"
+        },
+        "session": {
+          "harness": "mock",
+          "runner": "mock-runner",
+          "session": "app-source"
         }
       },
       "message": "Chat mock/app-source moved to opencode2/app-return on this computer."

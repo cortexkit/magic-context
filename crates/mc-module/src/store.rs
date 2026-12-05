@@ -44,6 +44,10 @@ pub struct Durable {
     /// Anchored manual summary boundary, retained until summaries cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_target: Option<crate::session::wrapup::Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_retry: Option<crate::session::wrapup_retry::Retry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarizer_status: Option<crate::app_read::summarizer::Saved>,
     #[serde(default)]
     pub app: crate::app_read::SessionState,
     /// Compaction features and conditions, for a tool arriving before Setup
@@ -189,6 +193,7 @@ pub struct Store {
     /// often writes identical state. Keep one successful value, not an unbounded
     /// per-session cache, so the second call need not encode or write it again.
     last_saved: Mutex<Option<(SessionRef, Durable)>>,
+    app_read: Option<crate::app_read::AppRead>,
     text_cache: Mutex<crate::store_text::Cache>,
     #[cfg(test)]
     legacy_v3: bool,
@@ -730,6 +735,7 @@ impl Store {
     fn from_connection(path: &Path, connection: Connection, lease: std::fs::File) -> Self {
         Self {
             last_saved: Mutex::new(None),
+            app_read: None,
             text_cache: Mutex::new(Default::default()),
             #[cfg(test)]
             legacy_v3: false,
@@ -748,6 +754,10 @@ impl Store {
             _lease: lease,
             path: path.to_owned(),
         }
+    }
+
+    pub(crate) fn notify_saves(&mut self, app_read: crate::app_read::AppRead) {
+        self.app_read = Some(app_read);
     }
 
     /// Detect occupied destination keys without decoding state. Malformed
@@ -947,8 +957,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn has_saved_wrapup_target(&self, key: &SessionRef) -> bool {
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3
+                   AND json_type(state, '$.wrapup_target') = 'object')",
+                params![key.runner, key.harness, key.session],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
-        self.save_state(key, state, None).map(|_| ())
+        self.save_state(key, state, None, false).map(|_| ())
+    }
+
+    pub(crate) fn save_cold_stop(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.save_state(key, state, None, true).map(|_| ())
     }
 
     /// False means the stored row no longer carries this move's receipt.
@@ -958,7 +983,7 @@ impl Store {
             .move_reply
             .as_ref()
             .expect("name-changing moves save a receipt");
-        self.save_state(key, state, Some(&receipt.checksum))
+        self.save_state(key, state, Some(&receipt.checksum), false)
     }
 
     fn save_state(
@@ -966,6 +991,7 @@ impl Store {
         key: &SessionRef,
         state: &Durable,
         move_checksum: Option<&str>,
+        cold_stop: bool,
     ) -> Result<bool, String> {
         let _timing = crate::notice_cost_timing::span("store.save");
         let mut saved = self.last_saved.lock().expect("last saved session state");
@@ -1076,6 +1102,20 @@ impl Store {
         if result.is_ok() {
             *saved = Some((key.clone(), state.clone()));
             *cached = next_cache;
+            if let Some(app) = &self.app_read {
+                if cold_stop {
+                    app.cold_summarizer_stopped(
+                        key,
+                        crate::app_read::summarizer::Projection {
+                            saved: state.summarizer_status.clone().unwrap_or_default(),
+                            retry: state.wrapup_retry.clone(),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    app.summarizer_saved(key);
+                }
+            }
         }
         result.map(|_| true)
     }

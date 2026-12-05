@@ -233,6 +233,92 @@ fn chunk_scope_cache_revisions_are_known_and_kept_when_a_chat_is_deleted() {
     }
 }
 
+/// The same three store-wide rows of the 0.49 plugin on a store that also
+/// holds a retired agent's chat: the doctor's family count names none of
+/// them, a whole retire round (two list reads a minute apart, the
+/// decision, the delete) leaves each byte for byte, and nothing of the
+/// deleted chat is left in any session table.
+#[tokio::test(start_paused = true)]
+async fn chunk_scope_cache_revisions_stay_byte_identical_through_a_retire_round() {
+    use crate::retire::tests::fixture_tests::{seed_session, session_tables, AGENT, GONE};
+    use crate::retire::tests::support_tests::{complete, opened, Listed, TestHost};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    // Random hex as the plugin writes it, one value stored as a blob.
+    let rows = [
+        (
+            "chunk_scope_repair_revision",
+            "5334366e1d7ec677f762c15f93e77fd4",
+        ),
+        (
+            "chunk_scope_repair_binding_revision",
+            "9f0c2b71aa04e3d8c6b5",
+        ),
+        ("chunk_scope_repair_row_revision", "e2a81d0c"),
+    ];
+    for (key, value) in &rows[..2] {
+        save(&conn, key, value);
+    }
+    conn.execute(
+        "INSERT INTO schema_migrations_meta VALUES (?1, ?2)",
+        params![rows[2].0, rows[2].1.as_bytes()],
+    )
+    .unwrap();
+    assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
+    let stored = |conn: &Connection| -> Vec<(String, Vec<u8>, String)> {
+        conn.prepare(
+            "SELECT key, CAST(value AS BLOB), typeof(value) FROM schema_migrations_meta
+              WHERE key IN (?1, ?2, ?3) ORDER BY key",
+        )
+        .unwrap()
+        .query_map(params![rows[0].0, rows[1].0, rows[2].0], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let before = stored(&conn);
+    assert_eq!(before.len(), 3);
+    assert!(super::unknown(&conn).unwrap().is_empty());
+
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let listing = || complete(vec![opened(AGENT, AGENT, HARNESS, GONE)], true);
+    let retire =
+        crate::retire::Retire::new(Listed::with([listing(), listing()]), Arc::clone(&host));
+    retire.check().await;
+    tokio::time::advance(crate::retire::REPEAT_AFTER).await;
+    retire.check().await;
+
+    let conn = host.conn.lock().unwrap();
+    assert_eq!(
+        crate::retire::rows::decided(&conn, GONE)
+            .unwrap()
+            .map(|(state, _)| state)
+            .as_deref(),
+        Some("deleted")
+    );
+    assert_eq!(stored(&conn), before);
+    assert!(super::unknown(&conn).unwrap().is_empty());
+    for (table, _) in session_tables(&conn) {
+        // Tables where a deleted chat's rows may stay by design (smart
+        // notes, for one) are not part of this check.
+        if !crate::retire::tables::all_rows_go("context", &table) {
+            continue;
+        }
+        let left: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM \"{table}\" WHERE session_id = ?1"),
+                [GONE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
 #[test]
 fn shared_context_openers_reject_an_unclassified_key_at_the_write() {
     use crate::context_db::ContextDb;

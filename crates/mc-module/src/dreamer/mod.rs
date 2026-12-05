@@ -18,6 +18,7 @@ pub mod lease;
 #[cfg(test)]
 pub(crate) mod lease_double;
 pub mod plan;
+mod restart;
 pub mod run;
 pub(crate) mod runtime;
 pub mod store;

@@ -13,7 +13,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 mod checkpoints;
 mod fts;
@@ -42,9 +42,40 @@ pub(crate) fn write_window() -> std::time::Duration {
     checkpoints::WRITE_WINDOW
 }
 pub(crate) use fts::ordinal_update;
+pub(crate) use fts::{
+    body_bytes as fts_body_bytes, DELETE as FTS_DELETE, PHASE as FTS_PHASE,
+    PUBLIC_UPDATE as FTS_PUBLIC_ORDINAL_UPDATE, REKEY as FTS_REKEY,
+    REKEY_CONTENT as FTS_REKEY_CONTENT,
+};
 
 const BATCH_WRITES: usize = 32;
 const DISCOVERY_ROWS: usize = 512;
+
+#[cfg(test)]
+thread_local! {
+    static UNCAPPED_TEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn as_uncapped_text_mover<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNCAPPED_TEXT.set(false);
+        }
+    }
+    assert!(!UNCAPPED_TEXT.replace(true));
+    let _reset = Reset;
+    run()
+}
+
+fn text_limit() -> usize {
+    #[cfg(test)]
+    if UNCAPPED_TEXT.get() {
+        return usize::MAX;
+    }
+    crate::search::messages::INDEX_TEXT_BYTES
+}
 
 // Tests can fix the write-loop clock; production always reads the real clock.
 #[cfg(not(test))]
@@ -163,6 +194,7 @@ fn discover_message_rows(
                     // mapped discovery still requires text from the writer.
                     mid: row.get_ref(1)?.as_str().unwrap_or_default().to_owned(),
                     ordinal: row.get::<_, Option<_>>(2)?.unwrap_or_default(),
+                    body_bytes: 0,
                 }),
                 Ok(_) => (),
                 Err(_) if owner == rusqlite::types::ValueRef::Null => (),
@@ -181,6 +213,7 @@ pub(crate) struct SearchRow {
     pub(crate) id: i64,
     pub(crate) mid: String,
     pub(crate) ordinal: i64,
+    pub(crate) body_bytes: usize,
 }
 
 impl SearchRow {
@@ -189,6 +222,7 @@ impl SearchRow {
             id: row.get(0)?,
             mid: row.get::<_, Option<_>>(1)?.unwrap_or_default(),
             ordinal: row.get::<_, Option<_>>(2)?.unwrap_or_default(),
+            body_bytes: 0,
         })
     }
 }
@@ -202,6 +236,22 @@ pub(crate) fn all_message_rows(
         "SELECT rowid, message_id, message_ordinal FROM message_history_fts WHERE session_id=?1 ORDER BY rowid",
     )?
     .query_map([session], SearchRow::read)?
+    .collect()
+}
+
+pub(crate) fn all_message_rows_for_rewrite(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<Vec<SearchRow>> {
+    conn.prepare(
+        "SELECT rowid, message_id, message_ordinal, COALESCE(length(CAST(content AS BLOB)),0)
+        FROM message_history_fts WHERE session_id=?1 ORDER BY rowid",
+    )?
+    .query_map([session], |row| {
+        let mut found = SearchRow::read(row)?;
+        found.body_bytes = crate::store::read_unsigned(row, 3)?;
+        Ok(found)
+    })?
     .collect()
 }
 
@@ -299,6 +349,7 @@ struct Batch {
 pub(crate) struct Plan {
     phase: RefCell<String>,
     batches: RefCell<Vec<Batch>>,
+    last_batch_text: Cell<usize>,
     moved_times: RefCell<std::collections::BTreeMap<i64, u64>>,
     stretch_coordinates: RefCell<std::collections::BTreeMap<i64, StretchCoordinates>>,
     /// The chat ids the plan moves rows out of or into.
@@ -444,6 +495,24 @@ impl Plan {
     /// Record bound values rather than interpolating data into SQL. Plans use
     /// only text, integer and null values; blobs never need to be copied.
     pub(crate) fn execute(&self, sql: &str, args: &[&dyn ToSql]) -> rusqlite::Result<usize> {
+        self.push(sql, args, None)
+    }
+
+    pub(crate) fn execute_search(
+        &self,
+        sql: &str,
+        args: &[&dyn ToSql],
+        body_bytes: usize,
+    ) -> rusqlite::Result<usize> {
+        self.push(sql, args, Some(body_bytes))
+    }
+
+    fn push(
+        &self,
+        sql: &str,
+        args: &[&dyn ToSql],
+        body_bytes: Option<usize>,
+    ) -> rusqlite::Result<usize> {
         let args = args
             .iter()
             .map(|arg| {
@@ -463,14 +532,22 @@ impl Plan {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let phase = self.phase.borrow();
         let mut batches = self.batches.borrow_mut();
-        if batches
-            .last()
-            .is_none_or(|batch| batch.phase != *phase || batch.writes.len() == BATCH_WRITES)
-        {
+        if batches.last().is_none_or(|batch| {
+            batch.phase != *phase
+                || batch.writes.len() == BATCH_WRITES
+                || body_bytes.is_some_and(|bytes| {
+                    self.last_batch_text.get().saturating_add(bytes) > text_limit()
+                })
+        }) {
             batches.push(Batch {
                 phase: phase.clone(),
                 writes: Vec::new(),
             });
+            self.last_batch_text.set(0);
+        }
+        if let Some(bytes) = body_bytes {
+            self.last_batch_text
+                .set(self.last_batch_text.get().saturating_add(bytes));
         }
         batches.last_mut().unwrap().writes.push(Write {
             sql: sql.into(),
@@ -588,6 +665,8 @@ impl Plan {
                     .map_err(|e| e.to_string())?;
                     count += 1;
                 }
+                #[cfg(test)]
+                crate::move_in::tests::replay_work::stage(count);
                 Ok(count)
             });
             match result {
@@ -969,6 +1048,27 @@ pub(crate) fn erase_orphan_batches(
     restore_overwriting(conn, before, removed)
 }
 
+#[cfg(test)]
+pub(crate) fn saved_unit_count(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
+    let first = batch_key(key, 0);
+    let prefix = &first[..first.len() - 8];
+    conn.query_row(
+        "SELECT count(*) FROM schema_migrations_meta WHERE substr(key,1,length(?1))=?1",
+        [prefix],
+        |row| row.get(0),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn saved_unit_json(conn: &Connection, key: &str, index: usize) -> Value {
+    record(conn, &batch_key(key, index)).unwrap().unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn replace_saved_unit_json(conn: &Connection, key: &str, index: usize, unit: &Value) {
+    save(conn, &batch_key(key, index), unit).unwrap();
+}
+
 pub(crate) fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {
     raw_record(conn, key)?
         .map(|text| parse_record(key, &text))
@@ -1073,18 +1173,44 @@ fn replay(
     let ordinal_update = fts::ordinal_update(conn).map_err(|e| e.to_string())?;
     let guarded = guarded_of(&progress);
     let mut writer = checkpoints::Writer::new(conn)?;
-    let mut pending = std::collections::VecDeque::<(usize, Batch)>::new();
+    let mut pending = std::collections::VecDeque::<ReplayBatch>::new();
     let mut loaded = next;
+    let mut unsized_units = 0;
     while next < total {
         if pending.is_empty() {
-            pending.push_back((loaded, read_batch(&writer, key, loaded)?));
+            pending.push_back(ReplayBatch::read(&writer, key, loaded, ordinal_update)?);
             loaded += 1;
         }
-        let phase = pending.front().unwrap().1.phase.clone();
-        let limit = writer.limit(&phase);
-        while loaded < total && pending.len() < limit && pending.back().unwrap().1.phase == phase {
-            pending.push_back((loaded, read_batch(&writer, key, loaded)?));
-            loaded += 1;
+        let phase = pending.front().unwrap().batch.phase.clone();
+        if phase != FTS_PHASE {
+            log_unsized_search_units(std::mem::take(&mut unsized_units));
+        }
+        let unsized_first = pending.front().unwrap().unsized_fts;
+        let adaptive_limit = writer.limit(&phase);
+        let mut limit = 0;
+        let mut body_bytes = 0usize;
+        while limit < adaptive_limit {
+            if pending.len() == limit && loaded < total {
+                pending.push_back(ReplayBatch::read(&writer, key, loaded, ordinal_update)?);
+                loaded += 1;
+            }
+            let Some(unit) = pending.get(limit).filter(|unit| unit.batch.phase == phase) else {
+                break;
+            };
+            let proposed = body_bytes.saturating_add(unit.body_bytes);
+            if limit != 0 && (unit.unsized_fts || proposed > text_limit()) {
+                break;
+            }
+            // A unit is already durable: replay cannot split it even when
+            // its text has grown or it was cut by a build without a byte cap.
+            limit += 1;
+            body_bytes = proposed;
+            // Older SQL may have no known byte cost. Keep that saved unit
+            // atomic, without a cap inside it, just as before byte sizing.
+            // It gets its own transaction even beside a unit with zero bytes.
+            if unit.unsized_fts {
+                break;
+            }
         }
         let expected = progress.clone();
         let completed = writer.grouped(&phase, |tx| {
@@ -1096,14 +1222,22 @@ fn replay(
             }
             let started = std::time::Instant::now();
             let mut count = 0;
-            while count < limit
-                && pending
-                    .front()
-                    .is_some_and(|(_, batch)| batch.phase == phase)
-                && (count == 0 || write_window_open(started))
-            {
-                let (index, batch) = pending.pop_front().unwrap();
+            while count < limit && (count == 0 || write_window_open(started)) {
+                let unit = pending.pop_front().unwrap();
+                #[cfg(any(test, feature = "context-db-timing"))]
+                let mut sizes = unit.write_sizes.into_iter();
+                let ReplayBatch { index, batch, .. } = unit;
+                #[cfg(test)]
+                crate::move_in::tests::replay_work::apply(
+                    &phase,
+                    batch
+                        .writes
+                        .iter()
+                        .map(|write| (write.sql.as_str(), write.args.as_slice())),
+                );
                 for mut write in batch.writes {
+                    #[cfg(any(test, feature = "context-db-timing"))]
+                    let measured_bytes = sizes.next();
                     if write.sql == REKEY_SCORES {
                         let late = scores::rekey(tx, &write.args)?;
                         if late > 0 {
@@ -1124,6 +1258,10 @@ fn replay(
                         .prepare_cached(&write.sql)
                         .and_then(|mut s| s.execute(params_from_iter(args)))
                         .map_err(|e| e.to_string())?;
+                    #[cfg(any(test, feature = "context-db-timing"))]
+                    if let Some(bytes) = measured_bytes.filter(|_| matched != 0) {
+                        crate::search_write_timing::replay_write(matched, bytes);
+                    }
                     if matched == 0 && search_phase(&phase) {
                         // Keep the observation with the replay cursor, so a
                         // retry cannot lose it after committing this batch.
@@ -1141,8 +1279,10 @@ fn replay(
             save(tx, key, &progress)?;
             Ok(count)
         })?;
+        unsized_units += usize::from(unsized_first);
         next += completed;
     }
+    log_unsized_search_units(unsized_units);
     progress["state"] = "done".into();
     writer.transaction("finish", |tx| {
         if check_retire_during_replay && retire_bookkeeping() {
@@ -1153,6 +1293,64 @@ fn replay(
     })?;
     writer.finish()?;
     Ok(true)
+}
+
+fn log_unsized_search_units(unsized_unit_count: usize) {
+    // Earlier runs may have committed and removed units before interruption.
+    // Count only units replayed by this invocation, not the whole move.
+    if unsized_unit_count > 0 {
+        tracing::info!(
+            unsized_unit_count,
+            "ck-mc move-in: this run replayed older search units without a text-size estimate"
+        );
+    }
+}
+
+struct ReplayBatch {
+    index: usize,
+    batch: Batch,
+    body_bytes: usize,
+    unsized_fts: bool,
+    #[cfg(any(test, feature = "context-db-timing"))]
+    write_sizes: Vec<usize>,
+}
+
+impl ReplayBatch {
+    fn read(
+        conn: &Connection,
+        key: &str,
+        index: usize,
+        ordinal_update: &'static str,
+    ) -> Result<Self, String> {
+        let batch = read_batch(conn, key, index)?;
+        let mut body_bytes = 0usize;
+        let mut unsized_fts = false;
+        #[cfg(any(test, feature = "context-db-timing"))]
+        let mut write_sizes = Vec::new();
+        if batch.phase == FTS_PHASE {
+            for write in &batch.writes {
+                let bytes = fts::replay_body_bytes(conn, &write.sql, &write.args, ordinal_update)?;
+                unsized_fts |= bytes.is_none();
+                // Unknown sizes are not estimates of actual text worked.
+                let bytes = bytes.unwrap_or(0);
+                body_bytes = body_bytes.saturating_add(bytes);
+                #[cfg(any(test, feature = "context-db-timing"))]
+                write_sizes.push(bytes);
+            }
+        }
+        Ok(Self {
+            index,
+            batch,
+            body_bytes: if unsized_fts {
+                text_limit()
+            } else {
+                body_bytes
+            },
+            unsized_fts,
+            #[cfg(any(test, feature = "context-db-timing"))]
+            write_sizes,
+        })
+    }
 }
 
 fn search_phase(phase: &str) -> bool {
@@ -1197,7 +1395,7 @@ pub(crate) fn transaction<T>(
     transaction_measured(conn, phase, write).map(|(value, _)| value)
 }
 
-fn transaction_measured<T>(
+pub(crate) fn transaction_measured<T>(
     conn: &mut Connection,
     phase: &str,
     write: impl FnOnce(&Connection) -> Result<T, String>,
@@ -1206,6 +1404,12 @@ fn transaction_measured<T>(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
+    #[cfg(any(test, feature = "context-db-timing"))]
+    let search_clock = if phase == FTS_PHASE {
+        crate::search_write_timing::Clock::start()
+    } else {
+        None
+    };
     #[cfg(feature = "context-db-timing")]
     let changes = tx.total_changes();
     #[cfg(test)]
@@ -1218,8 +1422,14 @@ fn transaction_measured<T>(
         }
     };
     let held = started.elapsed();
+    #[cfg(any(test, feature = "context-db-timing"))]
+    if let Some(clock) = search_clock.filter(|_| result.is_ok()) {
+        clock.stop().save_replay(FTS_PHASE);
+    }
     #[cfg(test)]
     drop(measure);
+    #[cfg(test)]
+    crate::move_in::tests::transaction_sample(conn, phase, held, result.is_ok());
     #[cfg(feature = "context-db-timing")]
     crate::context_db::timing::transaction(phase, conn.total_changes() - changes, held);
     let result = result?;

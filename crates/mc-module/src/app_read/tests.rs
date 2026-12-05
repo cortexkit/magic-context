@@ -86,6 +86,7 @@ pub(super) fn replica(context: Option<Connection>) -> Replica {
         message_index: None,
         message_coverage: Default::default(),
         watches: watch::Hub::new(),
+        summarizers: Default::default(),
         heads: HashMap::new(),
         idle_heads: Default::default(),
         head_warnings: Default::default(),
@@ -1527,7 +1528,7 @@ fn dreamer_status_sample_included_unscheduled_matches_live_output() {
     );
 }
 
-fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()
         .lines()
@@ -1538,7 +1539,7 @@ fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn check_tagged_samples(
+pub(super) fn check_tagged_samples(
     testdata: &std::path::Path,
     version: &str,
     samples: BTreeMap<String, Vec<u8>>,

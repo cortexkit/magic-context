@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 #[path = "guarded_tests.rs"]
 mod guarded_tests;
+
 #[path = "indirect_guard_tests.rs"]
 mod indirect_guard_tests;
 #[path = "resume_race_tests.rs"]
@@ -17,6 +18,8 @@ mod row_identity_tests;
 mod search_progress_tests;
 #[path = "stretch_rekey_tests.rs"]
 mod stretch_rekey_tests;
+#[path = "text_budget_tests.rs"]
+mod text_budget_tests;
 
 #[path = "thalamus_fixture_tests.rs"]
 mod thalamus_fixture;
@@ -35,6 +38,39 @@ const RUNNER: &str = "thalamus-harness";
 
 fn request(text: &str) -> MoveRequest {
     serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn final_move_warning_reports_the_hold_and_actual_search_deletes_once() {
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
+    assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
+    let conn = fixture.context();
+    conn.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content) VALUES
+      (1,'oc-synthetic','oc-1',1,'user','late indexed text'),
+      (2,'oc-synthetic','oc-2',2,'user','more late text');
+      INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES
+      ('oc-synthetic',1,1),('oc-synthetic',2,2);").unwrap();
+
+    let (reply, logs) = crate::test_log::logged(|| fixture.run(&req));
+    let reply = reply.unwrap();
+    assert!(!reply.source_advanced && reply.late_source_rows.is_empty());
+    let warning = "the old worker left rows while the chat was moving";
+    let warnings = logs
+        .lines()
+        .filter(|line| line.contains(warning))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{logs}");
+    assert!(
+        warnings[0].contains("removed_search_row_count=2") && warnings[0].contains("hold_ms="),
+        "{}",
+        warnings[0]
+    );
+
+    let (retry, logs) = crate::test_log::logged(|| fixture.run(&req));
+    assert!(!retry.unwrap().source_advanced);
+    assert!(!logs.contains(warning), "{logs}");
 }
 
 struct Fixture(tempfile::TempDir);

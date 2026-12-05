@@ -139,6 +139,8 @@ pub mod routing;
 pub mod run_ends;
 pub mod runner_capabilities;
 pub mod search;
+#[cfg(any(test, feature = "context-db-timing"))]
+pub mod search_write_timing;
 /// One module process serves a store pair at a time.
 pub mod serving_lock;
 pub mod session;

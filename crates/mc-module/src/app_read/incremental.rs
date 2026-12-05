@@ -95,6 +95,76 @@ struct Replacement {
     tokens: u64,
 }
 
+/// Preview counts describe the raw source, not the parts a view still sends.
+/// Follow the app index's change cursor without recounting an unchanged tail.
+#[derive(Clone, Default)]
+struct SummarizerCounts {
+    raw: BTreeMap<u64, u64>,
+    tokens: u64,
+    from: Option<u64>,
+}
+
+impl SummarizerCounts {
+    fn update(
+        &mut self,
+        index: &crate::index::Index,
+        from: u64,
+        reset: bool,
+        reverted: Option<u64>,
+        changed: &[u64],
+    ) {
+        if reset {
+            *self = Self::default();
+        }
+        let from = from.max(index.base());
+        while self
+            .raw
+            .first_key_value()
+            .is_some_and(|(ordinal, _)| *ordinal < from)
+        {
+            self.tokens -= self.raw.pop_first().expect("raw prefix").1;
+        }
+        if let Some(reverted) = reverted {
+            while self
+                .raw
+                .last_key_value()
+                .is_some_and(|(ordinal, _)| *ordinal >= reverted)
+            {
+                self.tokens -= self.raw.pop_last().expect("reverted tail").1;
+            }
+        }
+        let old_from = self.from.replace(from).unwrap_or(u64::MAX);
+        if from < old_from {
+            let entries = index.entries();
+            let start = entries.partition_point(|entry| entry.ordinal < from);
+            for entry in entries[start..]
+                .iter()
+                .take_while(|entry| entry.ordinal < old_from)
+            {
+                self.insert(entry);
+            }
+        }
+        for &ordinal in changed
+            .iter()
+            .filter(|&&ordinal| ordinal >= from.max(old_from))
+        {
+            if let Some(entry) = index.at(ordinal) {
+                self.insert(entry);
+            }
+        }
+    }
+
+    fn insert(&mut self, entry: &cortexkit_role_compaction::read::Entry) {
+        let tokens = entry_tokens(entry);
+        self.tokens += tokens;
+        self.tokens -= self.raw.insert(entry.ordinal, tokens).unwrap_or_default();
+    }
+
+    fn totals(&self) -> (u64, u64) {
+        (self.raw.len() as u64, self.tokens)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Projection {
     pub(crate) head_read: crate::app_read::head::ReadState,
@@ -103,6 +173,7 @@ pub(crate) struct Projection {
     live: BTreeMap<u64, Cached>,
     positions: HashMap<String, u64>,
     usages: BTreeMap<u64, Usage>,
+    summarizer_counts: SummarizerCounts,
     stamped: BTreeMap<u64, usize>,
     raw: u64,
     /// Person text, then notice text, accounted separately from other raw content.
@@ -177,6 +248,7 @@ impl Default for Projection {
             live: BTreeMap::new(),
             positions: HashMap::new(),
             usages: BTreeMap::new(),
+            summarizer_counts: Default::default(),
             stamped: BTreeMap::new(),
             raw: 0,
             user_text: [0; 2],
@@ -383,6 +455,9 @@ impl Session {
                 p.remove(ordinal);
             }
         }
+        let from = self.summarized_through().map_or(1, |ordinal| ordinal + 1);
+        p.summarizer_counts
+            .update(&self.index, from, reset, reverted, &changed);
         let through = p
             .revert_from
             .map(|from| from.saturating_sub(1))
@@ -900,6 +975,9 @@ impl Session {
         let old_base = self.app_projection.base;
         let initialized = self.app_projection.initialized;
         let update = self.app_update();
+        // Checkpoint the counts at the worker's publication boundary, not
+        // when merely constructing a projection from an existing view.
+        self.app_refresh_summarizer_checkpoint();
         let checkpoint = checkpoint
             || (initialized && old_base != self.index.base())
             || update.reverted
@@ -913,7 +991,14 @@ impl Session {
         if checkpoint {
             self.app_save_snapshot();
         }
-        app.update(update);
+        app.update_with_summarizer(update, self.summarizer_projection());
+    }
+
+    pub(crate) fn app_refresh_summarizer_checkpoint(&mut self) {
+        let counts = self
+            .index_ready
+            .then(|| self.app_projection.summarizer_counts.totals());
+        self.refresh_summarizer_status(counts);
     }
 
     pub(crate) fn app_save_snapshot(&mut self) {

@@ -8,6 +8,9 @@ use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "move_stop_tests.rs"]
+mod move_stop_tests;
+
 type ReadRange = (Option<u64>, Option<u64>);
 
 #[derive(Clone, Default)]
@@ -63,6 +66,15 @@ impl Fake {
     }
 }
 
+impl<T> Progress<T> {
+    fn indexed(self) -> T {
+        match self {
+            Progress::Indexed(value) => value,
+            Progress::Stopped(hold) => panic!("expected the chat to be indexed, got {hold:?}"),
+        }
+    }
+}
+
 pub(crate) async fn index_moved_window(
     conn: &mut Connection,
     key: &SessionRef,
@@ -94,7 +106,130 @@ pub(crate) async fn index_moved_window(
         &mut Activity::default(),
     )
     .await;
-    (result, client.reads.load(Ordering::SeqCst))
+    (
+        result.map(Progress::indexed),
+        client.reads.load(Ordering::SeqCst),
+    )
+}
+
+#[derive(Clone)]
+pub(super) struct WorkObserver {
+    pub(super) log: crate::test_log::ThreadLog,
+    pub(super) started: Arc<AtomicUsize>,
+}
+
+thread_local! {
+    static OBSERVE_NEXT_WORKER: std::cell::RefCell<Option<WorkObserver>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn take_work_observer() -> Option<WorkObserver> {
+    OBSERVE_NEXT_WORKER.with_borrow_mut(Option::take)
+}
+
+pub(crate) async fn exercise_move_marks(
+    path: &std::path::Path,
+    key: &SessionRef,
+    entries: Vec<Entry>,
+    park: impl FnOnce(),
+    finish: impl FnOnce(),
+) {
+    let observer = WorkObserver {
+        log: crate::test_log::ThreadLog::new(),
+        started: Arc::default(),
+    };
+    OBSERVE_NEXT_WORKER.with_borrow_mut(|next| {
+        assert!(next.replace(observer.clone()).is_none());
+    });
+    let client = Arc::new(Fake {
+        entries: Arc::new(Mutex::new(entries)),
+        ..Fake::default()
+    });
+    let worker = Background::new(
+        client.clone(),
+        path.to_owned(),
+        Arc::new(Default::default()),
+    );
+    struct PausedRead<'a>(&'a Fake, Arc<tokio::sync::Semaphore>);
+    impl Drop for PausedRead<'_> {
+        fn drop(&mut self) {
+            *self.0.pause.lock().unwrap() = None;
+            self.1.add_permits(1);
+        }
+    }
+    let pause = PausedRead(client.as_ref(), Arc::new(tokio::sync::Semaphore::new(0)));
+    *client.pause.lock().unwrap() = Some(pause.1.clone());
+    worker.mark(key, client.mark(None));
+    client.started.notified().await;
+    park();
+    worker.mark(key, client.mark(None));
+    let queued_while_running = {
+        let state = worker.shared.state.lock().unwrap();
+        let pending = &state.sessions[key];
+        pending.mark.is_some() && pending.running
+    };
+    assert!(queued_while_running);
+    drop(pause);
+    worker.idle(key).await.unwrap();
+    assert_eq!(
+        observer.started.load(Ordering::Relaxed),
+        1,
+        "the mid-batch notice ran again"
+    );
+    for _ in 0..2 {
+        worker.mark(key, client.mark(None));
+        worker.idle(key).await.unwrap();
+    }
+    finish();
+    worker.mark(key, client.mark(None));
+    worker.idle(key).await.unwrap();
+    let idle = {
+        let state = worker.shared.state.lock().unwrap();
+        let pending = &state.sessions[key];
+        pending.mark.is_none() && !pending.queued && !pending.running
+    };
+    assert!(idle);
+    assert_eq!(observer.started.load(Ordering::Relaxed), 4);
+    let logs = observer.log.text();
+    assert_eq!(
+        logs.matches("background search indexing stopped for a local move")
+            .count(),
+        1,
+        "expected one stop log: {logs}"
+    );
+    assert!(logs.contains("session_moving"), "{logs}");
+    assert!(
+        !logs.contains("updating the background search index failed"),
+        "{logs}"
+    );
+}
+
+pub(crate) fn replace_move_test_suffix(
+    conn: &mut Connection,
+    key: &SessionRef,
+    entries: Vec<Entry>,
+) {
+    let entries = Arc::new(entries);
+    let client = Fake {
+        entries: Arc::new(Mutex::new(entries.as_ref().clone())),
+        ..Fake::default()
+    };
+    let mut mark = client.mark(Some(entries[0].ordinal));
+    mark.entries = entries;
+    let more = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(batch(
+            &client,
+            conn,
+            &Default::default(),
+            key,
+            &mut mark,
+            &mut Activity::default(),
+        ))
+        .unwrap()
+        .indexed();
+    assert!(!more);
 }
 
 impl RunnerClient for Fake {
@@ -515,7 +650,8 @@ async fn runner_activity_uses_the_newest_entry_actually_indexed_in_the_batch() {
         &mut activity
     )
     .await
-    .unwrap());
+    .unwrap()
+    .indexed());
     assert_eq!(last_active(&conn, &f.key), Some(800));
     assert_eq!(
         super::super::messages::watermark(&conn, &f.key.session).unwrap(),
@@ -1008,7 +1144,8 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &mut activity
     )
     .await
-    .unwrap());
+    .unwrap()
+    .indexed());
     assert_eq!(mark.reconcile, None);
     f.assert_rows(251);
     assert_eq!(f.client.reads.load(Ordering::SeqCst), 0);

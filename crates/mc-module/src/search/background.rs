@@ -18,6 +18,15 @@ const PAGE_BYTES: u64 = 64 * 1024;
 const PAGES_PER_BATCH: usize = 4;
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(60);
 
+use super::messages::{end_stopped, read_hold, write_hold, WriteOutcome};
+use crate::agent_data::gate::LocalMoveHold;
+
+#[derive(Debug)]
+enum Progress<T> {
+    Indexed(T),
+    Stopped(LocalMoveHold),
+}
+
 #[derive(Clone)]
 pub(crate) struct Mark {
     pub limits: crate::reads::Limits,
@@ -38,6 +47,7 @@ struct Pending {
     running: bool,
     error: Option<String>,
     warned_non_wal: bool,
+    logged_move_hold: bool,
     activity: Activity,
 }
 
@@ -59,15 +69,15 @@ impl Activity {
         key: &SessionRef,
         is_subagent: bool,
         now: Instant,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Progress<()>> {
         let Some(at) = self.newest else {
-            return Ok(());
+            return Ok(Progress::Indexed(()));
         };
         if self
             .last_write
             .is_some_and(|last| now.saturating_duration_since(last) < ACTIVITY_INTERVAL)
         {
-            return Ok(());
+            return Ok(Progress::Indexed(()));
         }
         let stored: Option<Option<i64>> = conn
             .query_row(
@@ -78,11 +88,15 @@ impl Activity {
             .optional()?;
         if stored.flatten().is_some_and(|stored| stored >= at) {
             self.newest = None;
-            return Ok(());
+            return Ok(Progress::Indexed(()));
         }
         // Presets without a summarizer classify new rows as subagents. Existing
         // classification and plugin cache/scheduler state remain untouched.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(hold) = write_hold(&tx, &key.harness, &key.session)? {
+            end_stopped(tx, hold)?;
+            return Ok(Progress::Stopped(hold));
+        }
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO session_meta (harness, session_id, last_response_time, is_subagent) VALUES (?1, ?2, ?3, ?4)",
             params![key.harness, key.session, at, is_subagent],
@@ -96,7 +110,7 @@ impl Activity {
             self.last_write = Some(Instant::now());
         }
         self.newest = None;
-        Ok(())
+        Ok(Progress::Indexed(()))
     }
 }
 
@@ -183,9 +197,13 @@ impl Background {
         let shared = Arc::new(Shared::default());
         let own = shared.clone();
         let next = tx.clone();
+        #[cfg(test)]
+        let observer = tests::take_work_observer();
         let thread = std::thread::Builder::new()
             .name("mc-message-index".into())
             .spawn(move || {
+                #[cfg(test)]
+                let _log = observer.as_ref().map(|observer| observer.log.enter());
                 // No caller waits on this thread's start, so it has no way to
                 // report a failure.
                 crate::thread_protection::protect_or_abort("message index");
@@ -269,6 +287,10 @@ impl Background {
                             std::mem::take(&mut pending.activity),
                         )
                     };
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Open independently: a slow reader or SQLite commit must not
                     // own the foreground ContextDb mutex or a Tokio executor thread.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -312,7 +334,7 @@ impl Background {
                     pending.running = false;
                     pending.activity = activity;
                     match result {
-                        Ok(more) => {
+                        Ok(Progress::Indexed(more)) => {
                             pending.error = None;
                             pending.warned_non_wal = false;
                             if more && pending.mark.is_none() {
@@ -322,6 +344,21 @@ impl Background {
                                 pending.mark = Some(mark);
                                 merge(&mut pending.mark, newer);
                             }
+                        }
+                        Ok(Progress::Stopped(hold)) => {
+                            if !pending.logged_move_hold {
+                                if hold == LocalMoveHold::Retired {
+                                    tracing::info!(runner=%key.runner, harness=%key.harness, session=%key.session, "ck-mc: session: background search indexing stopped for a chat a retire is deleting");
+                                } else {
+                                    tracing::info!(runner=%key.runner, harness=%key.harness, session=%key.session, reason=hold.code(), "ck-mc: session: background search indexing stopped for a local move");
+                                }
+                                pending.logged_move_hold = true;
+                            }
+                            // A notice can arrive while a batch owns the
+                            // indexer. Its work belongs to the held name too.
+                            pending.mark = None;
+                            pending.error = None;
+                            pending.activity = Activity::default();
                         }
                         Err(error) => {
                             let non_wal = error.contains("context_wal_required:");
@@ -483,12 +520,26 @@ async fn batch<C: RunnerClient>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
-) -> Result<bool, String> {
-    let more = index_batch(client, conn, index, key, mark, activity).await?;
-    activity
+) -> Result<Progress<bool>, String> {
+    // A chat that is being moved to another name, or has moved away, has a
+    // move record in the store, and nothing may be indexed for it. Check
+    // that first, so such a chat costs no runner read and no write lock. If
+    // the mover writes its record after this read, the check inside the
+    // write transaction sees it.
+    if let Some(hold) = read_hold(conn, &key.harness, &key.session).map_err(|e| e.to_string())? {
+        return Ok(Progress::Stopped(hold));
+    }
+    let progress = index_batch(client, conn, index, key, mark, activity).await?;
+    if matches!(progress, Progress::Stopped(_)) {
+        return Ok(progress);
+    }
+    if let Progress::Stopped(hold) = activity
         .publish(conn, key, mark.is_subagent, Instant::now())
-        .map_err(|e| e.to_string())?;
-    Ok(more)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Progress::Stopped(hold));
+    }
+    Ok(progress)
 }
 
 async fn index_batch<C: RunnerClient>(
@@ -498,7 +549,7 @@ async fn index_batch<C: RunnerClient>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
-) -> Result<bool, String> {
+) -> Result<Progress<bool>, String> {
     let _timing = crate::notice_cost_timing::span("search.background_batch");
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
@@ -524,8 +575,10 @@ async fn index_batch<C: RunnerClient>(
         .min()
     {
         for _ in 0..PAGES_PER_BATCH {
-            if truncate_chunk(conn, index, key, from).map_err(|e| e.to_string())? {
-                break;
+            match truncate_chunk(conn, index, key, from).map_err(|e| e.to_string())? {
+                Progress::Indexed(true) => break,
+                Progress::Indexed(false) => (),
+                Progress::Stopped(hold) => return Ok(Progress::Stopped(hold)),
             }
         }
         let remaining: i64 = conn
@@ -536,7 +589,7 @@ async fn index_batch<C: RunnerClient>(
             )
             .map_err(|e| e.to_string())?;
         if remaining > 0 {
-            return Ok(true);
+            return Ok(Progress::Indexed(true));
         }
         mark.from = None;
     }
@@ -546,17 +599,20 @@ async fn index_batch<C: RunnerClient>(
         .max(0) as u64;
     if watermark > newest {
         mark.from = Some(mark.base.min(newest + 1));
-        return Ok(true);
+        return Ok(Progress::Indexed(true));
     }
     // Setup and notices already supplied these compact entries. Compare only
     // their changed range; no runner read is needed to reconcile this window.
     if let Some(from) = mark.reconcile.take() {
         let start = mark.entries.partition_point(|entry| entry.ordinal < from);
-        if let Err(error) =
-            super::messages::reconcile(conn, index, &key.harness, session, &mark.entries[start..])
+        match super::messages::reconcile(conn, index, &key.harness, session, &mark.entries[start..])
         {
-            mark.reconcile = Some(from);
-            return Err(error.to_string());
+            Ok(WriteOutcome::Written) => (),
+            Ok(WriteOutcome::Stopped(hold)) => return Ok(Progress::Stopped(hold)),
+            Err(error) => {
+                mark.reconcile = Some(from);
+                return Err(error.to_string());
+            }
         }
     }
     // The supplied tip may already be indexed, including a streamed reply
@@ -566,7 +622,7 @@ async fn index_batch<C: RunnerClient>(
     }
     for _ in 0..PAGES_PER_BATCH {
         if watermark >= newest {
-            return Ok(false);
+            return Ok(Progress::Indexed(false));
         }
         let next = watermark + 1;
         let start = mark.entries.partition_point(|entry| entry.ordinal < next);
@@ -600,7 +656,7 @@ async fn index_batch<C: RunnerClient>(
             if actual_newest < newest {
                 mark.newest = page.head.newest;
                 mark.from = Some(mark.base.min(actual_newest + 1));
-                return Ok(true);
+                return Ok(Progress::Indexed(true));
             }
             let entries: Vec<_> = page
                 .entries
@@ -617,12 +673,16 @@ async fn index_batch<C: RunnerClient>(
             }
             index_page(conn, index, key, &entries, activity)?
         };
+        let updated = match updated {
+            Progress::Indexed(updated) => updated,
+            Progress::Stopped(hold) => return Ok(Progress::Stopped(hold)),
+        };
         if updated <= watermark {
             return Err("search index made no progress".into());
         }
         watermark = updated;
     }
-    Ok(watermark < newest)
+    Ok(Progress::Indexed(watermark < newest))
 }
 
 fn index_page(
@@ -631,16 +691,20 @@ fn index_page(
     key: &SessionRef,
     entries: &[Entry],
     activity: &mut Activity,
-) -> Result<u64, String> {
-    super::messages::index_with_generation(conn, index, &key.harness, &key.session, entries)
-        .map_err(|e| e.to_string())?;
+) -> Result<Progress<u64>, String> {
+    if let WriteOutcome::Stopped(hold) =
+        super::messages::index_with_generation(conn, index, &key.harness, &key.session, entries)
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(Progress::Stopped(hold));
+    }
     let watermark = super::messages::watermark(conn, &key.session)
         .map_err(|e| e.to_string())?
         .max(0) as u64;
     if let Some(entry) = entries.iter().rev().find(|e| e.ordinal <= watermark) {
         activity.indexed(entry);
     }
-    Ok(watermark)
+    Ok(Progress::Indexed(watermark))
 }
 
 /// Invalidation itself is bounded, not just subsequent inserts. The durable
@@ -650,9 +714,13 @@ fn truncate_chunk(
     index: &super::messages::IndexGeneration,
     key: &SessionRef,
     from: u64,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Progress<bool>> {
     let from = from.max(1);
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(hold) = write_hold(&tx, &key.harness, &key.session)? {
+        end_stopped(tx, hold)?;
+        return Ok(Progress::Stopped(hold));
+    }
     tx.execute("INSERT INTO message_history_index (session_id,last_indexed_ordinal,dirty_floor_ordinal,updated_at,harness) VALUES (?1,0,?2,0,?3) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal=MIN(last_indexed_ordinal,excluded.dirty_floor_ordinal-1), dirty_floor_ordinal=excluded.dirty_floor_ordinal", params![key.session, from as i64, key.harness])?;
     let end: Option<i64> = tx.query_row("SELECT MAX(message_ordinal) FROM (SELECT message_ordinal FROM message_history_source WHERE session_id=?1 AND message_ordinal>=?2 ORDER BY message_ordinal LIMIT ?3)", params![key.session,from as i64,crate::store::bind_unsigned(PAGE_ENTRIES)?], |r| r.get(0))?;
     let (legacy_remains, mut index_changed) = super::messages::delete_fts_range(
@@ -674,7 +742,7 @@ fn truncate_chunk(
         )?;
     }
     index.commit(tx, index_changed)?;
-    Ok(!remains && !legacy_remains)
+    Ok(Progress::Indexed(!remains && !legacy_remains))
 }
 
 #[cfg(test)]
@@ -682,4 +750,4 @@ fn truncate_chunk(
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::index_moved_window;
+pub(crate) use tests::{exercise_move_marks, index_moved_window, replace_move_test_suffix};

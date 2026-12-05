@@ -361,7 +361,7 @@ fn a_second_account_wait_keeps_earlier_spend_but_the_next_cron_slot_does_not() {
     wait(first, local(11, 6), local(11, 7), None, 12_000_000, 0);
     let second = start(local(11, 7));
     assert_eq!(
-        resumed_budget(&conn, &due_at_now(), second).unwrap(),
+        resumed_budget(&conn, &due_at_now(), second).unwrap().carry,
         Some((first, 12_000_000))
     );
     wait(
@@ -374,7 +374,7 @@ fn a_second_account_wait_keeps_earlier_spend_but_the_next_cron_slot_does_not() {
     );
     let third = start(local(11, 8));
     assert_eq!(
-        resumed_budget(&conn, &due_at_now(), third).unwrap(),
+        resumed_budget(&conn, &due_at_now(), third).unwrap().carry,
         Some((second, 16_000_000))
     );
 
@@ -389,7 +389,10 @@ fn a_second_account_wait_keeps_earlier_spend_but_the_next_cron_slot_does_not() {
     let next_due = due_at_now();
     assert_eq!(next_due.next_due_at, local(12, 6));
     let next_slot = start(next_due.next_due_at);
-    assert_eq!(resumed_budget(&conn, &next_due, next_slot).unwrap(), None);
+    assert_eq!(
+        resumed_budget(&conn, &next_due, next_slot).unwrap().carry,
+        None
+    );
 }
 
 /// Each lock row, in the order the rows were written: level, owner and

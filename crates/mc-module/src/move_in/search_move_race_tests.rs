@@ -1,4 +1,5 @@
 use super::*;
+use crate::search::messages::as_pre_fence_indexer;
 use cortexkit_role_compaction::{
     part::{Part, PartBody},
     read::{Entry, Role},
@@ -34,6 +35,296 @@ fn run_to_start(fixture: &Fixture, req: &MoveRequest) {
     assert!(fixture.run(req).unwrap_err().starts_with(MOVE_INCOMPLETE));
 }
 
+#[derive(Clone, Copy, Debug)]
+enum IndexWrite {
+    Append,
+    Reconcile,
+    ReplaceNewest,
+}
+
+impl IndexWrite {
+    fn run(self, conn: &mut Connection) {
+        match self {
+            Self::Append => index(conn, SOURCE, 7, "not-in-list", "new searchable tail"),
+            Self::Reconcile => crate::search::messages::reconcile_for_move_test(
+                conn,
+                "opencode2",
+                SOURCE,
+                &[message(3, "not-in-list", "reconciled text")],
+            )
+            .unwrap(),
+            Self::ReplaceNewest => index(conn, SOURCE, 6, "not-in-list", "replacement reply"),
+        }
+    }
+}
+
+fn begin_indexed_move() -> (Fixture, MoveRequest) {
+    let fixture = Fixture::new();
+    let original = (1..=6)
+        .map(|i| message(i, &format!("oc-{i}"), "original searchable words"))
+        .collect::<Vec<_>>();
+    crate::search::messages::index(&mut fixture.context(), "opencode2", SOURCE, &original).unwrap();
+    (fixture, request(FORWARD))
+}
+
+#[test]
+fn move_can_carry_two_grown_rows_after_a_pre_activation_rewind() {
+    let (fixture, _) = begin_indexed_move();
+    fixture.context().execute(
+        "INSERT INTO session_meta(harness,session_id,last_response_time) VALUES ('opencode2',?1,3)",
+        [SOURCE],
+    ).unwrap();
+    let req = same_id();
+    let source = SessionRef::new(RUNNER, "opencode2", SOURCE);
+    let path = fixture.path("context.db");
+    let penultimate = "updated penultimate words ".repeat(5_600);
+    let newest = "updated newest words ".repeat(7_000);
+    assert!(penultimate.len() < 262_144 && newest.len() < 262_144);
+    assert!(penultimate.len() + newest.len() > 262_144);
+    let entries = vec![
+        message(5, "oc-5", &penultimate),
+        message(6, "oc-6", &newest),
+    ];
+    let identities = |conn: &Connection| {
+        rows(conn, "SELECT rowid,message_id,message_ordinal FROM message_history_fts WHERE session_id=?1 AND message_ordinal >= 5 ORDER BY rowid", &[&SOURCE])
+    };
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let mut conn = Connection::open(path).unwrap();
+            let before = identities(&conn);
+            assert_eq!(before.len(), 2);
+            crate::search::background::replace_move_test_suffix(&mut conn, &source, entries);
+            assert_eq!(
+                identities(&conn),
+                before,
+                "the rewind and catch-up reused both FTS identities"
+            );
+        }));
+    });
+    let recorder = crate::search_write_timing::record();
+    let moved = fixture.run(&req).unwrap();
+    assert!(!moved.source_advanced);
+    let conn = fixture.context();
+    let actual = conn.prepare("SELECT content FROM message_history_fts WHERE session_id=?1 AND message_ordinal >= 5 ORDER BY message_ordinal").unwrap()
+        .query_map([&req.session.session], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(actual, [penultimate.trim_end(), newest.trim_end()]);
+    let replay = recorder
+        .take()
+        .into_iter()
+        .filter(|sample| sample.phase == crate::move_batches::FTS_PHASE)
+        .map(|sample| (sample.rows, sample.text_bytes))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replay,
+        [(
+            6,
+            actual[0].len() + actual[1].len() + 4 * "original searchable words".len()
+        )]
+    );
+    eprintln!(
+        "carried indexed bodies after the rewind: {} + {} bytes",
+        actual[0].len(),
+        actual[1].len()
+    );
+}
+
+fn old_index(conn: &Connection) -> [Vec<String>; 4] {
+    [
+        "message_history_fts",
+        "message_fts_rowid_map",
+        "message_history_source",
+        "message_history_index",
+    ]
+    .map(|table| {
+        rows(
+            conn,
+            &format!("SELECT rowid, * FROM {table} WHERE session_id=?1 ORDER BY rowid"),
+            &[&SOURCE],
+        )
+    })
+}
+
+#[test]
+fn local_move_serializes_append_reconcile_and_newest_replacement() {
+    for action in [
+        IndexWrite::Append,
+        IndexWrite::Reconcile,
+        IndexWrite::ReplaceNewest,
+    ] {
+        let (fixture, req) = begin_indexed_move();
+        let path = fixture.path("context.db");
+        crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                let mut conn = Connection::open(path).unwrap();
+                action.run(&mut conn);
+                assert_eq!(conn.query_row("SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_id='not-in-list'", [SOURCE], |row| row.get::<_, i64>(0)).unwrap(), 1, "{action:?} must commit before activation");
+            }));
+        });
+        let reply = fixture.run(&req).unwrap();
+        assert!(
+            reply.source_advanced,
+            "{action:?} was written after the plan read"
+        );
+        assert!(old_index(&fixture.context()).iter().all(Vec::is_empty));
+
+        let (fixture, req) = begin_indexed_move();
+        run_to_start(&fixture, &req);
+        let mut conn = fixture.context();
+        let before = old_index(&conn);
+        action.run(&mut conn);
+        assert_eq!(
+            old_index(&conn),
+            before,
+            "{action:?} started after activation"
+        );
+        let reply = fixture.run(&req).unwrap();
+        assert!(
+            !reply.source_advanced,
+            "refused {action:?} changed a source row"
+        );
+    }
+}
+
+struct OpenIndexTransaction {
+    release: std::sync::mpsc::Sender<()>,
+    committed: std::sync::mpsc::Receiver<bool>,
+}
+
+thread_local! {
+    static OPEN_INDEX_TRANSACTION: RefCell<Option<OpenIndexTransaction>> = const { RefCell::new(None) };
+}
+
+fn wait_for_index_commit(_: i32) -> bool {
+    OPEN_INDEX_TRANSACTION
+        .with_borrow_mut(Option::take)
+        .is_some_and(|open| {
+            // SQLite only retries the mover's BEGIN after the indexer has committed.
+            open.release.send(()).is_ok() && open.committed.recv() == Ok(true)
+        })
+}
+
+#[test]
+fn local_move_activation_waits_for_an_open_index_append() {
+    use std::{rc::Rc, sync::mpsc::channel};
+
+    let (fixture, req) = begin_indexed_move();
+    let path = fixture.path("context.db");
+    let db = ContextDb::open_for_move(&path).unwrap();
+    db.with_connection(|conn| conn.busy_handler(Some(wait_for_index_commit)))
+        .unwrap();
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    let writer = Rc::new(RefCell::new(None));
+    let writer_slot = Rc::clone(&writer);
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let (opened, begin_ready) = channel();
+            let (release, can_commit) = channel();
+            let (committed, wait_commit) = channel();
+            *writer_slot.borrow_mut() = Some(std::thread::spawn(move || {
+                let mut conn = Connection::open(path).unwrap();
+                conn.commit_hook(Some(move || {
+                    opened.send(()).is_err() || can_commit.recv().is_err()
+                }))
+                .unwrap();
+                let result = crate::search::messages::index(
+                    &mut conn,
+                    "opencode2",
+                    SOURCE,
+                    &[message(
+                        7,
+                        "open-at-activation",
+                        "late text held in an open transaction",
+                    )],
+                );
+                let _ = committed.send(result.is_ok());
+                result
+            }));
+            begin_ready
+                .recv()
+                .expect("index writer reached its commit hook");
+            OPEN_INDEX_TRANSACTION.with_borrow_mut(|open| {
+                assert!(open
+                    .replace(OpenIndexTransaction {
+                        release,
+                        committed: wait_commit
+                    })
+                    .is_none());
+            });
+        }));
+    });
+    let result = move_in(db, &store, &crate::pass::Settings::default().into(), &req);
+    let sqlite_waited = OPEN_INDEX_TRANSACTION.with_borrow_mut(|open| open.take().is_none());
+    let indexed = writer
+        .borrow_mut()
+        .take()
+        .expect("the mover reached activation")
+        .join()
+        .unwrap();
+    assert!(
+        sqlite_waited,
+        "activation did not encounter the already-open index write"
+    );
+    indexed.unwrap();
+    let moved = result.unwrap();
+    assert!(
+        moved.source_advanced,
+        "the committed late row was not seen at finalization"
+    );
+    assert!(old_index(&fixture.context()).iter().all(Vec::is_empty));
+}
+
+#[test]
+fn parked_local_move_blocks_late_search_rows() {
+    let (fixture, req) = begin_indexed_move();
+    run_to_start(&fixture, &req);
+    let mut conn = fixture.context();
+    let orig = old_index(&conn);
+    let late = (7..=10)
+        .map(|i| {
+            message(
+                i,
+                &format!("unlisted-{i}"),
+                "searchable background catch-up",
+            )
+        })
+        .collect::<Vec<_>>();
+    crate::search::messages::index(&mut conn, "opencode2", SOURCE, &late).unwrap();
+    let late_rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_ordinal>6",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(late_rows, 0, "the parked move accumulated FTS rows");
+    assert_eq!(old_index(&conn), orig);
+    assert!(!fixture.run(&req).unwrap().source_advanced);
+}
+
+#[tokio::test]
+async fn local_move_drops_a_mid_batch_mark_and_logs_one_stop() {
+    let (fixture, req) = begin_indexed_move();
+    let orig = old_index(&fixture.context());
+    let key = SessionRef::new(RUNNER, "opencode2", SOURCE);
+    let entries = (1..=10)
+        .map(|i| message(i, &format!("oc-{i}"), "searchable background catch-up"))
+        .collect::<Vec<_>>();
+    crate::search::background::exercise_move_marks(
+        &fixture.path("context.db"),
+        &key,
+        entries,
+        || run_to_start(&fixture, &req),
+        || {
+            assert_eq!(old_index(&fixture.context()), orig);
+            let reply = fixture.run(&req).unwrap();
+            assert!(!reply.source_advanced && reply.late_source_rows.is_empty());
+        },
+    )
+    .await;
+    assert!(old_index(&fixture.context()).iter().all(Vec::is_empty));
+}
+
 #[test]
 fn review3_rowid_reuse_reaches_another_chat() {
     assert_reused_row_is_not_written(5, "oc-5", false);
@@ -61,7 +352,7 @@ fn assert_reused_row_is_not_written(ordinal: u64, mid: &str, survivor: bool) {
         .unwrap();
     let req = request(FORWARD);
     run_to_start(&fixture, &req);
-    index(&mut conn, SOURCE, ordinal, mid, "");
+    as_pre_fence_indexer(|| index(&mut conn, SOURCE, ordinal, mid, ""));
     // The vanished row was the highest FTS rowid, so the first entry of
     // the other chat takes that rowid and the second advances past it.
     index(&mut conn, "another-chat", 1, "z-1", "zebra one");
@@ -107,7 +398,7 @@ fn finalization_cleans_a_late_indexed_message_but_leaves_unmapped_text() {
     run_to_start(&fixture, &req);
     let mut conn = fixture.context();
     watermark(&conn, 6);
-    index(&mut conn, SOURCE, 7, "unlisted", "late indexed message");
+    as_pre_fence_indexer(|| index(&mut conn, SOURCE, 7, "unlisted", "late indexed message"));
     conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES (?1,'orphan',8,'user','unmapped words')",[SOURCE]).unwrap();
     let reply = fixture.run(&req).unwrap();
     assert!(reply.source_advanced);

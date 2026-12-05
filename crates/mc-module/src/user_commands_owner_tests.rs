@@ -285,7 +285,7 @@ async fn describe_declares_every_owner_command_with_its_subject_kind_and_effect(
         .iter()
         .map(|command| command.id.as_str())
         .collect();
-    let mut expected = vec!["flush", "status", "wrapup"];
+    let mut expected = vec!["flush", "wrapup"];
     let per_level: Vec<String> = ["global", "workspace", "project", "agent"]
         .iter()
         .flat_map(|level| {
@@ -316,7 +316,7 @@ async fn describe_declares_every_owner_command_with_its_subject_kind_and_effect(
             command.effects
         );
         let kind = match command.id.split('_').next().unwrap() {
-            "flush" | "status" | "wrapup" => wire::SubjectKind::Session,
+            "flush" | "wrapup" => wire::SubjectKind::Session,
             "global" | "observation" => wire::SubjectKind::Computer,
             "workspace" => wire::SubjectKind::Workspace,
             "agent" => wire::SubjectKind::Agent,
@@ -1306,6 +1306,69 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
     assert_eq!(stale["outcome"], "preview_stale");
 }
 
+#[tokio::test(start_paused = true)]
+async fn restart_retry_run_now_preview_and_reply_explain_the_remaining_budget() {
+    let owner = Owner::new();
+    dreamer_sees_the_project(&owner);
+    let conn = owner.conn();
+    let (schedule, due): (String, i64) = conn
+        .query_row(
+            "SELECT schedule, next_due_at FROM dream_schedules
+         WHERE owner_id = ?1 AND task = 'swe:classify-memories'",
+            [PROJECT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let journal = json!([{"scheduled_run": {
+        "schedule": schedule, "due_at": due - 120_000, "predecessor": null,
+        "holder": "older-writer", "resume_at": due, "disposition": "retry_scheduled",
+    }}])
+    .to_string();
+    conn.execute(
+        "INSERT INTO dream_task_runs(task, kind, level, owner_id, profile, started_at,
+                                    ended_at, outcome, input_tokens, batches_json)
+         VALUES ('swe:classify-memories', 'classify-memories', 'project', ?1, 'swe', 1,
+                 2, 'interrupted', 20, ?2)",
+        params![PROJECT, journal],
+    )
+    .unwrap();
+    let prior = conn.last_insert_rowid();
+    let args = json!({"task": "classify-memories"});
+    let preview = owner
+        .preview("dreamer_run_now", project(), args.clone())
+        .await
+        .unwrap();
+    let wording = "Continues the interrupted task using its remaining budget.";
+    assert_eq!(preview["effect"], wording);
+
+    // The fingerprint must cover the retry marker, not only the run ID and slot.
+    conn.execute("UPDATE dream_task_runs SET batches_json = json_remove(batches_json, '$[0].scheduled_run.resume_at') WHERE id = ?1", [prior]).unwrap();
+    let stale = owner
+        .run(
+            "dreamer_run_now",
+            project(),
+            args.clone(),
+            preview["version"].as_str().unwrap(),
+            "changed-retry",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale["outcome"], "preview_stale");
+    conn.execute(
+        "UPDATE dream_task_runs SET batches_json = ?2 WHERE id = ?1",
+        params![prior, journal],
+    )
+    .unwrap();
+    let (preview, answer) = owner
+        .apply("dreamer_run_now", project(), args, "retry-now")
+        .await;
+    assert_eq!(preview["effect"], wording);
+    assert_eq!(answer["outcome"], "started");
+    assert_eq!(answer["facts"][1]["label"], wording);
+    let run = answer["facts"][0]["value"].as_f64().unwrap() as i64;
+    assert_eq!(run_ended(&conn, run).await, "nothing_to_do");
+}
+
 /// The wire bodies apps can build against, from these handlers on a
 /// synthetic store, as the bytes a sample file holds: every sample of
 /// `mc-user-commands-samples-v4`, recorded from the current code. The
@@ -2072,9 +2135,9 @@ async fn owner_commands_record_v5_samples() {
     check_sample_dir(&dir, &samples);
 }
 
-/// The tagged sample set `mc-user-commands-samples-v6`, the newest: every
-/// sample, recorded from the current code. It holds the same files as v5;
-/// v5 keeps the bytes it was tagged with. Regenerate with
+/// The tagged sample set `mc-user-commands-samples-v6`: the v6 declaration
+/// and the current owner-command replies. It holds the same files as v5;
+/// both keep the bytes they were tagged with. Regenerate with
 /// `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set `MC_USER_COMMAND_SAMPLES_V6_DIR`
 /// to a writable folder).
 #[tokio::test]
@@ -2084,6 +2147,10 @@ async fn owner_commands_record_v6_samples() {
     for (name, bytes) in archive_left_alone_samples().await {
         assert!(samples.insert(name.clone(), bytes).is_none(), "{name}");
     }
+    samples.insert(
+        "describe.json".into(),
+        include_str!("../testdata/mc-user-commands-samples-v6/describe.json").to_owned(),
+    );
     let v5 = recorded_samples(&testdata.join("mc-user-commands-samples-v5"));
     assert_eq!(
         samples.keys().collect::<Vec<_>>(),
@@ -2093,5 +2160,32 @@ async fn owner_commands_record_v6_samples() {
     let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V6_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v6"));
+    check_sample_dir(&dir, &samples);
+}
+
+#[tokio::test]
+async fn owner_commands_record_v7_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v6"));
+    let owner = Owner::new();
+    let described = owner.call("commands.describe", json!({})).await.unwrap();
+    let refusal = super::status_refusal().await;
+    for (name, body) in [
+        ("describe.json", described),
+        ("status-unknown-command.json", refusal),
+    ] {
+        samples.insert(
+            name.into(),
+            format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+        );
+    }
+    for (name, preview) in super::wrapup::preview_state_samples().await {
+        let body = serde_json::to_value(preview).unwrap();
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
+        assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
+    }
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V7_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v7"));
     check_sample_dir(&dir, &samples);
 }

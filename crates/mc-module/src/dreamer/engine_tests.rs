@@ -10,6 +10,10 @@ use crate::dreamer::run::tests::{Client, Ends};
 use crate::dreamer::task::{Applied, Batch, Task, TaskContext};
 use crate::summary::fit::Window;
 
+#[cfg(unix)]
+#[path = "engine_restart_tests.rs"]
+mod restart_tests;
+
 const PROJECT: &str = "pj-test";
 /// A folder that exists, for a project whose tasks read none of its files:
 /// a run starts only in a folder that exists.
@@ -965,7 +969,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
             failures: 0,
             watermark: None,
         };
-        let run_id = begin_run(&db, &due, kind, &profile).unwrap();
+        let run_id = begin_run(&db, &due, kind, &profile, None).unwrap();
         let (ends, reason) = if state == states::PAUSED {
             (
                 vec![Ends::restart(vec![Ends::NoResult])],
@@ -979,7 +983,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
         status.reason = reason;
         client.status = Some(status);
         let start = tokio::time::Instant::now();
-        engine
+        let end = engine
             .run_task(
                 &db,
                 &client,
@@ -997,6 +1001,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
                 &[],
             )
             .await;
+        engine.finish_due(&db, &due, Some(run_id), &end);
         let (outcome, class, error): (String, String, String) = db
             .with_connection(|conn| {
                 conn.query_row(
@@ -1165,7 +1170,8 @@ async fn a_project_whose_folder_is_gone_skips_every_task_and_sends_nothing() {
             &client,
             &Settings::default(),
             PROJECT,
-            "classify-memories"
+            "classify-memories",
+            None,
         ),
         Err(RunNowRefused::Evidence(reason)) if reason.contains(root)
     ));
@@ -1314,7 +1320,7 @@ async fn a_code_reading_run_reads_with_the_tool_provider_that_reads_code_whateve
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
     let (task, _) = engine
-        .run_now(&db, &client, &Settings::default(), PROJECT, "verify")
+        .run_now(&db, &client, &Settings::default(), PROJECT, "verify", None)
         .unwrap();
     assert_eq!(task, "swe:verify");
     settled(&engine).await;
@@ -1343,7 +1349,14 @@ async fn a_started_run_without_a_reader_ends_as_skipped_not_failed() {
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
     engine
-        .run_now(&db, &client, &Settings::default(), PROJECT, "map-memories")
+        .run_now(
+            &db,
+            &client,
+            &Settings::default(),
+            PROJECT,
+            "map-memories",
+            None,
+        )
         .unwrap();
     settled(&engine).await;
     let run: (String, Option<String>, Option<String>, Option<String>) = db

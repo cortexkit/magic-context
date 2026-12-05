@@ -104,8 +104,13 @@ pub(crate) fn task_title(kind: &str) -> String {
         .unwrap_or_default()
 }
 
+const RECOVERING: &str = "Nightly maintenance is still recovering. Try again shortly.";
+const RESTART_RETRY: &str = "Continues the interrupted task using its remaining budget.";
+
 fn refused_reason(refused: &RunNowRefused) -> Option<&'static str> {
     Some(match refused {
+        RunNowRefused::Recovering => RECOVERING,
+        RunNowRefused::SlotChanged => "preview_stale",
         RunNowRefused::NotSeen => "project_not_seen",
         RunNowRefused::NotDeclared => "task_not_declared",
         RunNowRefused::Disabled => "task_disabled",
@@ -135,6 +140,15 @@ where
         .to_owned();
     let now = crate::memory_writes::now_ms();
     let owner = OwnerKey::project(&project);
+    // Recovery can move the due time, which is part of the preview version.
+    if context.dreamer_settings.is_some()
+        && context.dreamer.is_some_and(|engine| !engine.start(db, now))
+    {
+        return Ok(Plan::unavailable(
+            stamp(json!({"reason": RECOVERING})),
+            RECOVERING,
+        ));
+    }
     // The version covers what decides whether and how the task starts: the
     // project's lock, its newest run and its schedules.
     let state = read(db, |conn| {
@@ -180,29 +194,46 @@ where
             super::owner::unavailable_error()
         })?),
     };
-    let version = stamp(json!({"state": state, "reason": reason}));
-    let due = match checked {
-        Ok(due) => due,
-        Err(_) => return Ok(Plan::unavailable(version, reason.unwrap_or("locked"))),
+    let mut stamp_state = json!({"state": state, "reason": reason});
+    let slot = match checked {
+        Ok(slot) => slot,
+        Err(_) => {
+            return Ok(Plan::unavailable(
+                stamp(stamp_state),
+                reason.unwrap_or("locked"),
+            ))
+        }
     };
-    let mut preview = Preview::new(version, true);
-    preview.effect = Some(format!(
-        "Runs the task \"{}\" for this project now; it counts as the task's scheduled run.",
-        task_title(&kind)
-    ));
+    let continuing = slot.retry.is_some();
+    if let Some(retry) = slot.retry {
+        stamp_state["restart_retry"] = json!(retry);
+    }
+    let mut preview = Preview::new(stamp(stamp_state), true);
+    preview.effect = Some(if continuing {
+        RESTART_RETRY.to_owned()
+    } else {
+        format!(
+            "Runs the task \"{}\" for this project now; it counts as the task's scheduled run.",
+            task_title(&kind)
+        )
+    });
     preview.facts = Some(vec![count(
         "Failures in a row",
-        due.failures.max(0) as usize,
+        slot.due.failures.max(0) as usize,
         None,
     )]);
     let client = context.client;
     Ok(Plan::available(
         preview,
-        Box::new(
-            move || match engine.run_now(db, client, &settings, &project, &kind) {
+        Box::new(move || {
+            match engine.run_now(db, client, &settings, &project, &kind, Some(&slot)) {
                 Ok((_, run)) => {
                     let mut reply = RunReply::new("started");
-                    reply.facts = Some(vec![Fact::new("Dreamer run", plain(run))]);
+                    let mut facts = vec![Fact::new("Dreamer run", plain(run))];
+                    if continuing {
+                        facts.push(Fact::new(RESTART_RETRY, FactValue::state("building")));
+                    }
+                    reply.facts = Some(facts);
                     Ok(reply)
                 }
                 Err(refused) => match refused_reason(&refused) {
@@ -212,8 +243,8 @@ where
                         &format!("{refused:?}"),
                     )),
                 },
-            },
-        ),
+            }
+        }),
     ))
 }
 

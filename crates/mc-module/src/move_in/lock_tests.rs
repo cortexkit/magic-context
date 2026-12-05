@@ -19,20 +19,27 @@ mod translated_tests;
 #[path = "compat_tests.rs"]
 mod compat_tests;
 
+#[path = "runner_only_index_tests.rs"]
+mod runner_only_index_tests;
+
 #[path = "review_probe_tests.rs"]
 mod review_probe_tests;
 
 #[path = "memory_scan_measurement_tests.rs"]
 mod memory_scan_measurement;
 
+#[path = "search_lock_measurement_tests.rs"]
+mod search_lock_measurement;
+pub(crate) use search_lock_measurement::{replay_work, transaction_sample};
+
 pub(crate) type CheckpointSample = (Duration, i64, i64, i64, i64);
-type CommitHook = (&'static str, Box<dyn FnOnce()>);
+type AfterCommit = (&'static str, Box<dyn FnOnce()>);
 
 thread_local! {
     static SAMPLES: RefCell<Vec<(String, Duration)>> = const { RefCell::new(Vec::new()) };
     static CRASH_AFTER: RefCell<Option<usize>> = const { RefCell::new(None) };
     static CRASH_PHASE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
-    static COMMIT_HOOK: RefCell<Option<CommitHook>> = const { RefCell::new(None) };
+    static INTERLEAVE: RefCell<Option<AfterCommit>> = const { RefCell::new(None) };
     static VERBOSE: RefCell<Option<(String,Instant)>> = const { RefCell::new(None) };
     static CHECKPOINT_TARGET: RefCell<Option<i64>> = const { RefCell::new(None) };
     static CHECKPOINTS: RefCell<Vec<CheckpointSample>> = const { RefCell::new(Vec::new()) };
@@ -46,7 +53,7 @@ pub(crate) fn exit_after_phase(phase: &'static str) {
 
 /// Interleave another writer after this phase releases SQLite's lock.
 pub(crate) fn at_next_commit(phase: &'static str, hook: impl FnOnce() + 'static) {
-    COMMIT_HOOK.with_borrow_mut(|current| *current = Some((phase, Box::new(hook))));
+    INTERLEAVE.with_borrow_mut(|current| *current = Some((phase, Box::new(hook))));
 }
 
 pub(crate) fn checkpoint_target(default: i64) -> i64 {
@@ -93,14 +100,14 @@ fn checkpoint_report(mapped: bool, target: i64, phase: &str) {
 
 pub(crate) fn after_commit(phase: &str) -> Result<(), String> {
     writer::after_commit(phase)?;
-    let hook = COMMIT_HOOK.with_borrow_mut(|hook| {
+    let interleave = INTERLEAVE.with_borrow_mut(|hook| {
         if hook.as_ref().is_some_and(|(wanted, _)| *wanted == phase) {
-            hook.take().map(|(_, run)| run)
+            hook.take()
         } else {
             None
         }
     });
-    if let Some(run) = hook {
+    if let Some((_, run)) = interleave {
         run();
     }
     if CRASH_PHASE.with_borrow_mut(|wanted| {

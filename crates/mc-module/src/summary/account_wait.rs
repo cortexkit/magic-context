@@ -100,7 +100,36 @@ impl SendKind {
     }
 }
 
-/// A send the runner held back until an account has room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Party {
+    Account,
+    Person,
+    Capacity,
+}
+
+/// What put the send on hold, independent of how the scheduler retries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    AccountLimit,
+    SignIn,
+    RunnerCapacity,
+    RoutingNotReady,
+    NoRoute,
+    RetryFloor,
+}
+
+impl Cause {
+    fn runner_wait(code: &str) -> Self {
+        if errors::is_account_wait(code) {
+            Self::AccountLimit
+        } else {
+            Self::RunnerCapacity
+        }
+    }
+}
+
+/// A send held back until the account, routing, runner or person is ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountWait {
     /// The contract code that named the wait.
@@ -113,6 +142,7 @@ pub struct AccountWait {
     /// run: the accounts had room again by then.
     pub at_ms: i64,
     pub send: SendKind,
+    pub(crate) cause: Cause,
     /// Present only when a runner refused an account, not when routing or a person is waiting.
     pub(crate) refusal: Option<RunnerAccountRefusal>,
     /// An error ending that needs a person, with the runner's message.
@@ -144,6 +174,16 @@ fn awaits_person(run: &RunResult) -> bool {
 }
 
 impl AccountWait {
+    pub(crate) fn party(&self) -> Party {
+        match self.cause {
+            Cause::AccountLimit => Party::Account,
+            Cause::SignIn => Party::Person,
+            Cause::RunnerCapacity | Cause::RoutingNotReady | Cause::NoRoute | Cause::RetryFloor => {
+                Party::Capacity
+            }
+        }
+    }
+
     /// Routing has not chosen a route, so the caller can retry without
     /// counting a failure for the send that was never made.
     pub(crate) fn of_routing_not_ready(
@@ -168,6 +208,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            cause: Cause::RoutingNotReady,
             person_ending: None,
         })
     }
@@ -212,6 +253,10 @@ impl AccountWait {
         {
             return None;
         }
+        let cause = match reason.as_ref() {
+            Some(NoRouteReason::QuotaOrCooldown) => Cause::AccountLimit,
+            _ => Cause::NoRoute,
+        };
         let code = match reason {
             Some(reason) => format!("{}:{}", error.code, reason.as_str()),
             None => error.code.clone(),
@@ -222,6 +267,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            cause,
             person_ending: None,
         })
     }
@@ -248,6 +294,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: runner_refusal(code, detail.get("credential_id").and_then(Value::as_str)),
+            cause: Cause::runner_wait(code),
             person_ending: None,
         })
     }
@@ -268,6 +315,7 @@ impl AccountWait {
             // A run error may name an account_ref, but routing's answer
             // names a credential_id. They are not comparable identifiers.
             refusal: runner_refusal(&error.provider_code, None),
+            cause: Cause::runner_wait(&error.provider_code),
             person_ending: None,
         })
     }
@@ -284,6 +332,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            cause: Cause::SignIn,
             person_ending: (run.state == states::ERROR).then(|| {
                 run.error
                     .as_ref()
@@ -301,6 +350,7 @@ impl AccountWait {
             at_ms: now_ms,
             send,
             refusal: None,
+            cause: Cause::RetryFloor,
             person_ending: None,
         }
     }
@@ -352,6 +402,7 @@ impl AccountWait {
             until_ms,
             send,
             refusal: runner_refusal(code, None),
+            cause: Cause::runner_wait(code),
             person_ending: None,
         })
     }
@@ -537,6 +588,9 @@ pub fn until(now_ms: i64, retry_after_secs: Option<f64>, resets_at_ms: Option<u6
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub refusal: AccountWait,
+    /// An admitted run supersedes the sign-in indication. The scheduler may
+    /// still need the old refusal to bound further emergency attempts.
+    pub(crate) retried: bool,
     /// A run skipped because of this wait has been logged.
     pub skip_logged: bool,
     /// The newest message when a run last started inside this wait at
@@ -549,6 +603,7 @@ impl Waiting {
     pub fn new(refusal: AccountWait, emergency_at: Option<String>) -> Self {
         Self {
             refusal,
+            retried: false,
             skip_logged: false,
             emergency_at,
         }
@@ -562,6 +617,7 @@ impl Waiting {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_NOW_MS: i64;
+    pub(crate) static TEST_CLOCK: (i64, tokio::time::Instant);
 }
 
 /// The wall clock in milliseconds since the Unix epoch, the clock the
@@ -569,6 +625,12 @@ tokio::task_local! {
 pub fn now_ms() -> i64 {
     #[cfg(test)]
     if let Ok(now) = TEST_NOW_MS.try_with(|now| *now) {
+        return now;
+    }
+    #[cfg(test)]
+    if let Ok(now) =
+        TEST_CLOCK.try_with(|(epoch, start)| epoch + start.elapsed().as_millis() as i64)
+    {
         return now;
     }
     std::time::SystemTime::now()

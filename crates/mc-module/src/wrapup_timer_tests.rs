@@ -1,0 +1,985 @@
+use super::*;
+use crate::summary::account_wait::TEST_CLOCK;
+use std::time::Duration;
+use tokio::time::Instant;
+
+const EPOCH: i64 = 1_800_000_000_000;
+const MS_PER_MINUTE: i64 = 60_000;
+
+// A retired chat's wrap-up retry, on this file's fixture.
+#[path = "wrapup_retire_tests.rs"]
+mod retire_tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Failed,
+    Empty,
+    Account,
+    Publish,
+    BlockedResult,
+    HoldPublication,
+}
+
+pub(super) struct Script {
+    mode: Mutex<Mode>,
+    at: Instant,
+    sends: Mutex<Vec<i64>>,
+    empty_reads: Mutex<Vec<i64>>,
+    waits: Mutex<Vec<i64>>,
+    result_entered: tokio::sync::Notify,
+    result_release: tokio::sync::Semaphore,
+    publication_reads: Mutex<Vec<i64>>,
+    held_publication: std::sync::atomic::AtomicBool,
+}
+
+impl Script {
+    pub(super) fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
+    }
+
+    pub(super) fn at_ms(&self) -> i64 {
+        self.at.elapsed().as_millis() as i64
+    }
+
+    pub(super) fn record_send(&self) {
+        self.sends.lock().unwrap().push(self.at_ms());
+    }
+
+    pub(super) fn record_empty(&self) {
+        self.empty_reads.lock().unwrap().push(self.at_ms());
+    }
+
+    pub(super) async fn finish_child(&self) {
+        match self.mode() {
+            Mode::BlockedResult => {
+                self.result_entered.notify_one();
+                self.result_release.acquire().await.unwrap().forget();
+            }
+            Mode::HoldPublication => self
+                .held_publication
+                .store(true, std::sync::atomic::Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    pub(super) fn hold_publication_read(&self) -> bool {
+        if self.mode() != Mode::HoldPublication
+            || !self
+                .held_publication
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        self.publication_reads.lock().unwrap().push(self.at_ms());
+        true
+    }
+
+    pub(super) fn refuse_account(&self) -> crate::routing::RouteError {
+        self.waits.lock().unwrap().push(self.at_ms());
+        crate::routing::RouteError {
+            code: "no_route".into(),
+            message: "fixture wait".into(),
+            detail: Some(
+                json!({"reason":"quota_or_cooldown", "reset_at_ms":EPOCH + 12 * MS_PER_MINUTE}),
+            ),
+        }
+    }
+}
+
+struct Fixture {
+    original: Session,
+    route: crate::route::Route,
+    setup: cortexkit_role_compaction::setup::SetupRequest,
+    settings: Settings,
+    script: Arc<Script>,
+    trace: Arc<Trace>,
+    store: crate::store::Store,
+    db: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+    _clock: std::sync::mpsc::Sender<()>,
+}
+
+impl Fixture {
+    async fn new(mode: Mode) -> Self {
+        // Tokio otherwise jumps to its next timer when the app read or
+        // search index is answering on another thread. This parked blocking
+        // task keeps time paused; it does no work until the fixture drops.
+        let (clock, release) = std::sync::mpsc::channel();
+        let (ready, entered) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = ready.send(());
+            let _ = release.recv();
+        });
+        entered.await.unwrap();
+        let (original, _, settings) = wrapup::ready();
+        let (_, _, route, mut setup, _) = fixture();
+        setup.preset = "head".into();
+        setup.newest = original.index.entries().last().map(cursor);
+        let script = Arc::new(Script {
+            mode: Mutex::new(mode),
+            at: Instant::now(),
+            sends: Mutex::default(),
+            empty_reads: Mutex::default(),
+            waits: Mutex::default(),
+            result_entered: Default::default(),
+            result_release: tokio::sync::Semaphore::new(0),
+            publication_reads: Mutex::default(),
+            held_publication: Default::default(),
+        });
+        let trace = Arc::new(Trace {
+            complete: true,
+            retry: Some(script.clone()),
+            ..Default::default()
+        });
+        *trace.runner.entries.lock().unwrap() = original.index.entries().to_vec();
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        let db = dir.path().join("context.db");
+        ContextDb::create_for_tests(&db).unwrap();
+        Self {
+            original,
+            route,
+            setup,
+            settings,
+            script,
+            trace,
+            store,
+            db,
+            _dir: dir,
+            _clock: clock,
+        }
+    }
+
+    async fn start(&self) -> crate::module::Module<SummaryClient> {
+        let module = self.new_module();
+        TEST_CLOCK
+            .scope((EPOCH, self.script.at), async {
+                module
+                    .setup(self.route.clone(), self.setup.clone())
+                    .unwrap();
+            })
+            .await;
+        self.idle(&module).await;
+        module.search_idle(self.key()).await.unwrap();
+        module
+    }
+
+    fn new_module(&self) -> crate::module::Module<SummaryClient> {
+        crate::module::Module::new(
+            SummaryClient(self.trace.clone()),
+            self.settings.clone(),
+            Some(ContextDb::open(&self.db).unwrap()),
+            Some(crate::store::Store::open(&self.store.path).unwrap()),
+        )
+    }
+
+    fn key(&self) -> &SessionRef {
+        &self.original.key
+    }
+
+    async fn command(&self, module: &crate::module::Module<SummaryClient>) {
+        self.command_named(module, "quiet-wrapup").await;
+        self.idle(module).await;
+    }
+
+    async fn command_named(&self, module: &crate::module::Module<SummaryClient>, id: &str) {
+        let caller = subc_protocol::Principal::Reserved {
+            module_id: "occipital".into(),
+        };
+        let p = wrapup::request(&self.original, Some(2));
+        let body = serde_json::to_vec(&json!({"method":"commands.preview", "params":p})).unwrap();
+        let p: wire::Preview =
+            serde_json::from_value(module.command_request(&caller, &body).await.unwrap()).unwrap();
+        assert!(p.available, "{p:?}");
+        let r =
+            wire::ModuleRunRequest::new(wrapup::request(&self.original, Some(2)), p.version, id);
+        let body = serde_json::to_vec(&json!({"method":"commands.run", "params":r})).unwrap();
+        assert_eq!(
+            module.command_request(&caller, &body).await.unwrap()["outcome"],
+            "scheduled"
+        );
+    }
+
+    fn mode(&self, mode: Mode) {
+        *self.script.mode.lock().unwrap() = mode;
+    }
+
+    async fn status(&self, module: &crate::module::Module<SummaryClient>) -> Value {
+        module
+            .app_request(
+                "session_data.read",
+                json!({"session":self.key(),"section":"summarizer"}),
+            )
+            .await
+            .unwrap()["row"]["summarizer"]
+            .clone()
+    }
+
+    fn saved(&self) -> crate::store::Durable {
+        self.store.load(self.key()).unwrap()
+    }
+
+    async fn at(&self, module: &crate::module::Module<SummaryClient>, ms: i64) {
+        let delay = u64::try_from(ms - self.script.at_ms()).expect("move the clock forward");
+        tokio::time::advance(Duration::from_millis(delay)).await;
+        self.idle(module).await;
+    }
+
+    async fn idle(&self, module: &crate::module::Module<SummaryClient>) {
+        // Each barrier lets the worker and zero-latency fake runner exchange
+        // jobs without advancing any of the clock under test.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+            if !module.retry_test_barrier(self.key()).await {
+                tokio::task::yield_now().await;
+                if !module.retry_test_barrier(self.key()).await {
+                    return;
+                }
+            }
+        }
+        panic!("the fake runner still has a summary job");
+    }
+
+    fn sends(&self) -> Vec<i64> {
+        self.script.sends.lock().unwrap().clone()
+    }
+
+    async fn stop(&self, module: &crate::module::Module<SummaryClient>) {
+        let key = self.key();
+        let key = cortexkit_role_tool_provider::stop_session::SessionKey::new(
+            &key.runner,
+            &key.harness,
+            &key.session,
+        );
+        module.stop_session(key, "stop-wrapup".into()).await;
+    }
+}
+
+async fn retry_hold(mode: Mode, delay: i64) {
+    let f = Fixture::new(mode).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let before = f.sends();
+    match mode {
+        Mode::Failed => assert!(!before.is_empty()),
+        Mode::Empty => assert_eq!(*f.script.empty_reads.lock().unwrap(), [0]),
+        Mode::Account => assert_eq!(*f.script.waits.lock().unwrap(), [0]),
+        Mode::Publish | Mode::BlockedResult | Mode::HoldPublication => unreachable!(),
+    }
+    assert!(before.iter().all(|at| *at == 0));
+    let deadline = f.saved().wrapup_retry.unwrap().next().unwrap();
+    assert_eq!(deadline.at_ms, EPOCH + delay);
+    f.mode(Mode::Publish);
+    f.at(&module, delay - 1).await;
+    assert_eq!(f.sends(), before, "did not start before the deadline");
+    f.at(&module, delay).await;
+    assert_eq!(&f.sends()[before.len()..], &[delay]);
+    let status = f.status(&module).await;
+    assert_eq!(status["wrapup"]["ended"], "finished");
+    assert_eq!(status["wrapup"]["runs_done"], 1);
+    assert!(f.saved().wrapup_retry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_retries_failed_run_by_wall_time() {
+    retry_hold(Mode::Failed, MS_PER_MINUTE).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_preview_and_status_recover_after_a_timer_publication() {
+    let f = Fixture::new(Mode::Failed).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let caller = subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    };
+    // The completed wrap-up leaves two messages raw, so a fresh preview
+    // with keep=0 still has a Summarizer fact to compare with the app's status.
+    let params = wrapup::request(&f.original, Some(0));
+    let body = serde_json::to_vec(&json!({"method":"commands.preview", "params":params})).unwrap();
+    let preview_state = || async {
+        let preview: wire::Preview =
+            serde_json::from_value(module.command_request(&caller, &body).await.unwrap()).unwrap();
+        preview
+            .facts
+            .expect("raw history remains")
+            .into_iter()
+            .find(|fact| fact.label == "Summarizer")
+            .unwrap()
+            .data
+            .state
+            .unwrap()
+    };
+    assert_eq!(preview_state().await, "paused");
+    let status = f.status(&module).await;
+    assert_eq!(status["state"], "paused");
+    assert_eq!(status["until_ms"], EPOCH + MS_PER_MINUTE);
+    f.mode(Mode::Publish);
+    f.at(&module, MS_PER_MINUTE).await;
+    let status = f.status(&module).await;
+    assert_eq!(status["wrapup"]["ended"], "finished");
+    let preview = preview_state().await;
+    assert!(
+        matches!(preview.as_str(), "building" | "ready"),
+        "preview {preview}, status {status}"
+    );
+    assert_eq!(
+        status["state"],
+        if preview == "building" {
+            "running"
+        } else {
+            "idle"
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_retries_empty_result_without_new_history() {
+    retry_hold(Mode::Empty, MS_PER_MINUTE).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_retries_account_wait_at_reset_without_being_freed() {
+    retry_hold(Mode::Account, 12 * MS_PER_MINUTE).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_replacement_keeps_a_timer_after_the_old_run_publishes() {
+    let mut f = Fixture::new(Mode::Failed).await;
+    f.setup.context_window = 1000;
+    f.setup.output_reserve = 0;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.mode(Mode::BlockedResult);
+    tokio::time::advance(Duration::from_millis(MS_PER_MINUTE as u64)).await;
+    f.script.result_entered.notified().await;
+    f.command_named(&module, "replace-while-running").await;
+    f.mode(Mode::Publish);
+    f.script.result_release.add_permits(1);
+    f.idle(&module).await;
+
+    let progress = f.status(&module).await["wrapup"].clone();
+    assert!(progress["done_messages"].as_u64().unwrap() > 0);
+    assert_eq!(progress["runs_done"], 0);
+    assert!(progress.get("ended").is_none());
+    assert_eq!(
+        f.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+        EPOCH + 2 * MS_PER_MINUTE
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_retries_a_held_publication_without_another_model_run() {
+    let f = Fixture::new(Mode::HoldPublication).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    assert_eq!(f.sends(), [0]);
+    assert_eq!(*f.script.publication_reads.lock().unwrap(), [0]);
+    assert_eq!(
+        f.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+        EPOCH + MS_PER_MINUTE
+    );
+    f.at(&module, MS_PER_MINUTE).await;
+    assert_eq!(
+        *f.script.publication_reads.lock().unwrap(),
+        [0, MS_PER_MINUTE]
+    );
+    assert_eq!(
+        f.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+        EPOCH + 6 * MS_PER_MINUTE
+    );
+    f.mode(Mode::Publish);
+    f.at(&module, 6 * MS_PER_MINUTE).await;
+    assert_eq!(f.sends(), [0]);
+    let row = f.status(&module).await;
+    assert_eq!(row["wrapup"]["ended"], "finished");
+    assert_eq!(row["wrapup"]["runs_done"], 1);
+    assert!(f.saved().wrapup_retry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_timer_allows_stretch_rest_and_only_the_result_wakes_it() {
+    let f = Fixture::new(Mode::Account).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.mode(Mode::BlockedResult);
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        if module.stretches_quiet_for_test() {
+            break;
+        }
+    }
+    assert!(
+        module.stretches_quiet_for_test(),
+        "the armed deadline keeps only the session live"
+    );
+    tokio::time::advance(Duration::from_secs(2 * 60)).await;
+    f.script.result_entered.notified().await;
+    assert!(
+        module.stretches_quiet_for_test(),
+        "dispatch is not chat activity"
+    );
+    f.mode(Mode::Publish);
+    f.script.result_release.add_permits(1);
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        if !module.stretches_quiet_for_test() {
+            break;
+        }
+    }
+    assert!(
+        !module.stretches_quiet_for_test(),
+        "a finished run still wakes the writer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_spends_six_tries_then_waits_for_a_notice() {
+    let capture = crate::test_log::capture();
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let times = [1, 6, 21, 51, 111, 171].map(|minutes| minutes * MS_PER_MINUTE);
+    let first = f.status(&module).await;
+    assert_eq!(first["state"], "paused");
+    assert_eq!(first["until_ms"], EPOCH + times[0]);
+    assert_eq!(first["wrapup"]["done_messages"], 0);
+    assert!(first["wrapup"].get("ended").is_none());
+    for (i, time) in times.into_iter().enumerate() {
+        f.at(&module, time - 1).await;
+        assert_eq!(f.script.empty_reads.lock().unwrap().len(), i + 1);
+        f.at(&module, time).await;
+        assert_eq!(&f.script.empty_reads.lock().unwrap()[1..], &times[..=i]);
+    }
+    let status = f.status(&module).await;
+    assert_eq!(status["state"], "paused");
+    assert!(status.get("until_ms").is_none());
+    assert_eq!(status["wrapup"]["runs_done"], 0);
+    assert!(status["wrapup"].get("ended").is_none());
+    assert!(f.saved().wrapup_retry.unwrap().next().is_none());
+    assert_eq!(capture.count("ck-mc: wrap-up retry started"), 6);
+    assert_eq!(capture.count("ck-mc: wrap-up retry tries spent"), 1);
+    assert!(capture
+        .text()
+        .lines()
+        .any(|line| line.contains("wrap-up retry tries spent")
+            && line.contains("try_number=6")
+            && line.contains("empty")));
+    f.mode(Mode::Publish);
+    f.at(&module, 180 * MS_PER_MINUTE).await;
+    assert!(f.sends().is_empty(), "no seventh timer retry");
+    let mut entry = text(25, "new history");
+    entry.written_at = 120_000;
+    f.trace.runner.entries.lock().unwrap().push(entry.clone());
+    let mut wake = notice(&f.original, 1, Some(cursor(&entry)));
+    wake.entries.push(entry);
+    module.notice(f.key(), wake).unwrap();
+    f.idle(&module).await;
+    assert_eq!(f.sends().len(), 1, "an eligible notice still starts a run");
+    assert_eq!(f.status(&module).await["wrapup"]["ended"], "finished");
+}
+
+async fn publish_after_checkpoint(f: &Fixture) -> crate::store::Durable {
+    let module = f.start().await;
+    f.command(&module).await;
+    let mut checkpoint = f.saved();
+    // The timer saves its charged try and consumes the deadline before the
+    // model starts. The only omitted write is the one after publication.
+    let mut retry = serde_json::to_value(checkpoint.wrapup_retry).unwrap();
+    retry["tries"] = json!(1);
+    retry["next"] = Value::Null;
+    checkpoint.wrapup_retry = serde_json::from_value(retry).unwrap();
+    f.mode(Mode::Publish);
+    f.at(&module, MS_PER_MINUTE).await;
+    let row = f.status(&module).await;
+    assert_eq!(row["wrapup"]["runs_done"], 1);
+    assert_eq!(row["wrapup"]["through_message_id"], "m22");
+    checkpoint
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_next_setup_reconciles_committed_coverage_and_hints() {
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let checkpoint = publish_after_checkpoint(&f).await;
+    // Keep the committed context.db summaries but restore the sessions.db
+    // checkpoint from before the publication.
+    f.store.save(f.key(), &checkpoint).unwrap();
+    let module = f.new_module();
+    let mut watch = module
+        .app_watch("desktop".into(), json!({"sessions":[f.key()]}))
+        .await
+        .unwrap();
+    assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    let before = f.status(&module).await;
+    assert_eq!(before["wrapup"]["done_messages"], 0);
+    assert!(before["wrapup"].get("ended").is_none());
+
+    TEST_CLOCK
+        .scope((EPOCH, f.script.at), async {
+            module.setup(f.route.clone(), f.setup.clone()).unwrap();
+        })
+        .await;
+    f.idle(&module).await;
+    let after = f.status(&module).await;
+    assert_eq!(
+        after["wrapup"]["started_ms"],
+        before["wrapup"]["started_ms"]
+    );
+    assert_eq!(after["wrapup"]["total_messages"], 22);
+    assert_eq!(after["wrapup"]["done_messages"], 22);
+    assert_eq!(after["wrapup"]["runs_done"], 0);
+    assert_eq!(after["wrapup"]["ended"], "finished");
+    assert_eq!(after["wrapup"]["through_message_id"], "m22");
+    assert!(f.saved().wrapup_target.is_none());
+    let hint = watch
+        .recv()
+        .now_or_never()
+        .expect("Setup change hint")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint["sessions"], json!([f.key()]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_setup_recovers_a_legacy_target_from_remaining_work() {
+    for (until, last_mid, remaining) in [(25, "m24", 2), (23, "m22", 0)] {
+        let f = Fixture::new(Mode::Empty).await;
+        let mut checkpoint = publish_after_checkpoint(&f).await;
+        checkpoint.summarizer_status = None;
+        checkpoint.wrapup_retry = None;
+        checkpoint.wrapup_target = Some(crate::session::wrapup::Target {
+            until,
+            last_mid: last_mid.into(),
+        });
+        f.store.save(f.key(), &checkpoint).unwrap();
+
+        let module = f.start().await;
+        let row = f.status(&module).await;
+        let wrapup = &row["wrapup"];
+        assert_eq!(wrapup["started_ms"], EPOCH + MS_PER_MINUTE);
+        assert_eq!(wrapup["total_messages"], remaining);
+        assert_eq!(wrapup["done_messages"], 0);
+        assert_eq!(wrapup["runs_done"], 0);
+        let saved = f.saved();
+        if remaining == 0 {
+            assert_eq!(wrapup["ended"], "finished");
+            assert_eq!(wrapup["through_message_id"], "m22");
+            assert!(saved.wrapup_target.is_none());
+            assert!(saved.wrapup_retry.is_none());
+        } else {
+            assert!(wrapup.get("ended").is_none());
+            assert_eq!(row["state"], "paused");
+            assert!(row.get("until_ms").is_none());
+            assert!(saved.wrapup_retry.as_ref().unwrap().stopped());
+            assert_eq!(saved.summarizer_status.unwrap().wrapup.unwrap().from, 23);
+            f.at(&module, 2 * MS_PER_MINUTE).await;
+            assert_eq!(
+                f.sends().len(),
+                1,
+                "legacy Setup does not start another run"
+            );
+            let mut entry = text(25, "new history");
+            entry.written_at = 120_000;
+            f.trace.runner.entries.lock().unwrap().push(entry.clone());
+            let mut wake = notice(&f.original, 1, Some(cursor(&entry)));
+            wake.entries.push(entry);
+            module.notice(f.key(), wake).unwrap();
+            f.idle(&module).await;
+            let finished = f.status(&module).await;
+            assert_eq!(finished["wrapup"]["done_messages"], 2);
+            assert_eq!(finished["wrapup"]["runs_done"], 1);
+            assert_eq!(finished["wrapup"]["through_message_id"], "m24");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_legacy_checkpoint_without_retry_state_waits_for_chat_activity() {
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.stop(&module).await;
+    let mut legacy = f.saved();
+    assert!(legacy.wrapup_retry.as_ref().unwrap().stopped());
+    legacy.wrapup_retry = None;
+    let next = Fixture::new(Mode::Publish).await;
+    next.store.save(next.key(), &legacy).unwrap();
+    let restarted = next.start().await;
+    next.at(&restarted, MS_PER_MINUTE).await;
+    assert!(next.sends().is_empty());
+    let saved = next.saved().wrapup_retry.unwrap();
+    assert!(saved.stopped());
+    assert!(saved.next().is_none());
+    assert_eq!(next.status(&restarted).await["state"], "paused");
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_cold_read_omits_a_retry_time_until_setup() {
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let saved = f.saved();
+    f.stop(&module).await;
+    let next = Fixture::new(Mode::Publish).await;
+    next.store.save(next.key(), &saved).unwrap();
+    let restarted = next.new_module();
+    let row = next.status(&restarted).await;
+    assert_eq!(row["state"], "paused");
+    assert!(
+        row.get("until_ms").is_none(),
+        "the worker has no timer before Setup"
+    );
+    TEST_CLOCK
+        .scope((EPOCH, next.script.at), async {
+            restarted
+                .setup(next.route.clone(), next.setup.clone())
+                .unwrap();
+        })
+        .await;
+    next.idle(&restarted).await;
+    assert_eq!(
+        next.status(&restarted).await["until_ms"],
+        EPOCH + MS_PER_MINUTE
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_stop_answers_before_a_parked_worker_can_checkpoint() {
+    use crate::agent_data::journal::{Cut, Moving, MovingState};
+    use crate::agent_data::{Host, Park};
+    use cortexkit_role_agent_data::step::Step;
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let key = f.key();
+    let Park::Parked(parked) = module.park(key, Duration::from_secs(30)).await else {
+        panic!("the move must have parked the live worker");
+    };
+    module
+        .journal()
+        .change(|contents| {
+            contents.cuts.insert(
+                "parked".into(),
+                Cut {
+                    step: Step::Prepared,
+                    ..Cut::default()
+                },
+            );
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = Some(Moving {
+                cut: "parked".into(),
+                state: MovingState::Frozen,
+            });
+        })
+        .unwrap();
+    let mut stop = std::pin::pin!(f.stop(&module));
+    let mut answered = false;
+    for _ in 0..32 {
+        if stop.as_mut().now_or_never().is_some() {
+            answered = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        answered,
+        "the worker has not checkpointed or exited its move park"
+    );
+    assert!(!f.saved().wrapup_retry.unwrap().stopped());
+    module
+        .journal()
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = None;
+        })
+        .unwrap();
+    drop(parked);
+    f.idle(&module).await;
+    assert!(f.saved().wrapup_retry.unwrap().stopped());
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_cold_stop_keeps_a_saved_person_wait_without_a_hint() {
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let mut saved = f.saved();
+    f.stop(&module).await;
+    let mut retry = serde_json::to_value(saved.wrapup_retry).unwrap();
+    retry["wait"] = json!(["person", EPOCH + MS_PER_MINUTE]);
+    saved.wrapup_retry = serde_json::from_value(retry).unwrap();
+
+    let cold = Fixture::new(Mode::Publish).await;
+    cold.store.save(cold.key(), &saved).unwrap();
+    let module = cold.new_module();
+    let mut watch = module
+        .app_watch("desktop".into(), json!({"sessions":[cold.key()]}))
+        .await
+        .unwrap();
+    assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    let before = cold.status(&module).await;
+    assert_eq!(before["on"], "person");
+    cold.stop(&module).await;
+    assert_eq!(cold.status(&module).await, before);
+    assert!(cold.saved().wrapup_retry.unwrap().stopped());
+    assert!(watch.recv().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_cold_stop_checks_only_the_saved_target() {
+    use crate::agent_data::Host;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let saved = f.saved();
+    f.stop(&module).await;
+
+    let cold = Fixture::new(Mode::Publish).await;
+    cold.store.save(cold.key(), &saved).unwrap();
+    // Unknown or unreadable data elsewhere in a checkpoint must not make the
+    // dispatcher decode it just to decide whether to enqueue a stop.
+    let conn = rusqlite::Connection::open(&cold.store.path).unwrap();
+    conn.execute(
+        "UPDATE sessions SET state=json_set(state,'$.version',json('[]'))",
+        [],
+    )
+    .unwrap();
+    assert!(cold.store.load(cold.key()).is_none());
+    let module = cold.new_module();
+    assert!(!module.active(cold.key()));
+    cold.stop(&module).await;
+    assert!(
+        module.active(cold.key()),
+        "the dispatcher sees the saved target without decoding the rest"
+    );
+    assert!(
+        cold.store.load(cold.key()).is_none(),
+        "the worker does not overwrite undecodable state"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_stop_for_a_cold_moving_chat_answers_and_applies_on_abort() {
+    use crate::agent_data::journal::{Cut, Moving, MovingState};
+    use cortexkit_role_agent_data::step::Step;
+    use futures_util::FutureExt;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let saved = f.saved();
+    f.stop(&module).await;
+    let next = Fixture::new(Mode::Publish).await;
+    next.store.save(next.key(), &saved).unwrap();
+    let cold = next.new_module();
+    let key = next.key();
+    cold.journal()
+        .change(|contents| {
+            contents.cuts.insert(
+                "quiet-retry".into(),
+                Cut {
+                    step: Step::Prepared,
+                    ..Cut::default()
+                },
+            );
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = Some(Moving {
+                cut: "quiet-retry".into(),
+                state: MovingState::Frozen,
+            });
+        })
+        .unwrap();
+    let mut stop = std::pin::pin!(next.stop(&cold));
+    let mut answered = false;
+    for _ in 0..32 {
+        if stop.as_mut().now_or_never().is_some() {
+            answered = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        answered,
+        "the answer must not wait for the move or a clock deadline"
+    );
+    assert!(
+        !next.saved().wrapup_retry.unwrap().stopped(),
+        "no state writes under the hold"
+    );
+    cold.journal()
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = None;
+        })
+        .unwrap();
+    cold.resume(key);
+    next.idle(&cold).await;
+    assert!(next.saved().wrapup_retry.unwrap().stopped());
+}
+
+#[tokio::test(start_paused = true)]
+async fn summarizer_setup_stops_wrapup_when_the_preset_has_no_summarizer() {
+    let mut f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    assert!(f.saved().wrapup_retry.unwrap().next().is_some());
+    f.setup.preset = "worker".into();
+    TEST_CLOCK
+        .scope((EPOCH, f.script.at), async {
+            module.setup(f.route.clone(), f.setup.clone()).unwrap();
+        })
+        .await;
+    f.idle(&module).await;
+    let row = f.status(&module).await;
+    assert_eq!(row["state"], "idle");
+    assert_eq!(row["wrapup"]["ended"], "stopped");
+    assert_eq!(row["wrapup"]["reason"], "summarizer_off");
+    assert_eq!(row["wrapup"]["ended_ms"], EPOCH);
+    assert!(row["wrapup"].get("through_message_id").is_none());
+    let saved = f.saved();
+    assert!(saved.wrapup_target.is_none());
+    assert!(saved.wrapup_retry.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_stop_disarms_and_survives_setup() {
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    assert!(f.saved().wrapup_retry.unwrap().next().is_some());
+    f.stop(&module).await;
+    let stopped = f.saved();
+    assert!(stopped.wrapup_retry.as_ref().unwrap().next().is_none());
+    assert!(stopped.wrapup_target.is_some());
+    let status = f.status(&module).await;
+    assert_eq!(status["state"], "paused");
+    assert!(status.get("until_ms").is_none());
+    f.mode(Mode::Publish);
+    let restarted = f.start().await;
+    f.at(&restarted, 10 * MS_PER_MINUTE).await;
+    assert!(f.sends().is_empty());
+    assert_eq!(f.saved().wrapup_retry, stopped.wrapup_retry);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_stop_before_setup_disarms_the_saved_target() {
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let saved = f.saved();
+    f.stop(&module).await;
+    let restarted = Fixture::new(Mode::Publish).await;
+    restarted.store.save(restarted.key(), &saved).unwrap();
+    let module = restarted.new_module();
+    restarted.stop(&module).await;
+    assert!(restarted.saved().wrapup_retry.unwrap().next().is_none());
+    TEST_CLOCK
+        .scope((EPOCH, restarted.script.at), async {
+            module
+                .setup(restarted.route.clone(), restarted.setup.clone())
+                .unwrap();
+        })
+        .await;
+    restarted.at(&module, 10 * MS_PER_MINUTE).await;
+    assert!(restarted.sends().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_restart_keeps_saved_try_and_fires_past_deadline_once() {
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.at(&module, MS_PER_MINUTE).await;
+    let saved = f.saved();
+    assert_eq!(
+        saved.wrapup_retry.as_ref().unwrap().next().unwrap().at_ms,
+        EPOCH + 6 * MS_PER_MINUTE
+    );
+    // Take the checkpoint as a crashed process left it, then shut down the
+    // original schedule without writing into the restarted process's store.
+    f.stop(&module).await;
+    for pause in [0, 7 * MS_PER_MINUTE] {
+        let next = Fixture::new(Mode::Empty).await;
+        next.store.save(next.key(), &saved).unwrap();
+        tokio::time::advance(Duration::from_millis(pause as u64)).await;
+        let restarted = next.start().await;
+        if pause == 0 {
+            next.at(&restarted, 6 * MS_PER_MINUTE - 1).await;
+            assert!(next.script.empty_reads.lock().unwrap().is_empty());
+            next.at(&restarted, 6 * MS_PER_MINUTE).await;
+        } else {
+            tokio::task::yield_now().await;
+            next.idle(&restarted).await;
+        }
+        assert_eq!(
+            *next.script.empty_reads.lock().unwrap(),
+            [pause.max(6 * MS_PER_MINUTE)]
+        );
+        assert_eq!(
+            next.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+            EPOCH + pause.max(6 * MS_PER_MINUTE) + 15 * MS_PER_MINUTE
+        );
+        next.stop(&restarted).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_move_holds_the_due_job_until_the_gate_opens() {
+    use crate::agent_data::journal::{Cut, Moving, MovingState};
+    use cortexkit_role_agent_data::step::Step;
+
+    let f = Fixture::new(Mode::Empty).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.mode(Mode::Publish);
+    let key = f.key();
+    module
+        .journal()
+        .change(|contents| {
+            contents.cuts.insert(
+                "quiet-retry".into(),
+                Cut {
+                    step: Step::Prepared,
+                    ..Cut::default()
+                },
+            );
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = Some(Moving {
+                cut: "quiet-retry".into(),
+                state: MovingState::Frozen,
+            });
+        })
+        .unwrap();
+    f.at(&module, 2 * MS_PER_MINUTE).await;
+    assert!(f.sends().is_empty());
+    assert_eq!(
+        f.saved().wrapup_retry.unwrap().next().unwrap().at_ms,
+        EPOCH + MS_PER_MINUTE
+    );
+    module
+        .journal()
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = None;
+        })
+        .unwrap();
+    module.resume(key);
+    tokio::task::yield_now().await;
+    f.idle(&module).await;
+    assert_eq!(f.sends(), [2 * MS_PER_MINUTE]);
+    assert_eq!(f.status(&module).await["wrapup"]["ended"], "finished");
+}

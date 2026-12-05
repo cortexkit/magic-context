@@ -1,5 +1,7 @@
 use super::user_commands::{number, outcome_unknown, wall_now, MAX_ANSWERS};
 use super::*;
+use crate::app_read::summarizer::{Ending, Projection, Wrapup};
+use crate::summary::account_wait::Party;
 use cortexkit_role_user_commands::{
     ErrorBody, Fact, FactValue, ModuleRunRequest, Preview, RunReply,
 };
@@ -78,18 +80,21 @@ impl Session {
         } else {
             None
         };
-        let now = wall_now();
-        let waiting = self
-            .account_wait
-            .as_ref()
-            .is_some_and(|wait| wait.holds(now));
-        let backoff = self.drain.in_failure_backoff(self.clock());
+        let now = crate::summary::account_wait::now_ms();
+        let wait = self.summarizer_wait();
+        let waiting = wait.is_some_and(|(party, until)| party == Party::Person || now < until);
+        let backoff = wrapup_retry::paused(
+            self.drain.in_failure_backoff(self.clock()),
+            self.wrapup_retry.as_ref(),
+            now,
+        );
+        let running = self.summarizing || self.has_pending_publication();
         // Confirm the person's keep policy, not a moving transcript snapshot.
         // The run resolves its boundary and reports current counts when accepted.
         let stamp = serde_json::json!({
             "keep": keep, "from": from,
             "summaries": self.summaries.revision(), "reason": reason,
-            "running": self.summarizing, "target": self.wrapup_target,
+            "running": running, "target": self.wrapup_target,
             "wait": waiting, "backoff": backoff,
         });
         let version = format!(
@@ -100,7 +105,7 @@ impl Session {
         preview.reason = reason.map(str::to_owned);
         if reason.is_none() {
             preview.effect = Some("Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.".into());
-            let state = if self.summarizing {
+            let state = if running {
                 "building"
             } else if waiting || backoff {
                 "paused"
@@ -131,14 +136,14 @@ impl Session {
                 ),
                 Fact::new("Summarizer", FactValue::state(state)),
             ]);
-            if let Some(wait) = &self.account_wait {
+            if let Some((Party::Account, until)) = wait {
                 preview
                     .facts
                     .as_mut()
                     .expect("available facts")
                     .push(number(
                         "Waits for",
-                        wait.refusal.until_ms.saturating_sub(now).max(0) as u64,
+                        until.saturating_sub(now).max(0) as u64,
                         "duration",
                         None,
                         false,
@@ -183,6 +188,24 @@ impl Session {
             until,
             last_mid: last.mid.clone(),
         });
+        let started_ms = crate::summary::account_wait::now_ms();
+        self.wrapup_retry = Some(wrapup_retry::Retry::new(started_ms));
+        let from = self.summarized_through().map_or(1, |n| n + 1);
+        let entries = self.index.entries();
+        let first = entries.partition_point(|entry| entry.ordinal < from);
+        let end = entries.partition_point(|entry| entry.ordinal < until);
+        self.summarizer_status.get_or_insert_default().wrapup = Some(Wrapup::new(
+            started_ms,
+            entries[first].ordinal,
+            (end - first) as u64,
+        ));
+        // A run already under way did not start for this new target.
+        self.wrapup_attempt = false;
+        let raw = &entries[first..];
+        self.refresh_summarizer_status(Some((
+            raw.len() as u64,
+            raw.iter().map(entry_tokens).sum(),
+        )));
         self.no_progress = None;
         let mut reply = RunReply::new("scheduled");
         reply.facts = preview.facts;
@@ -199,38 +222,63 @@ impl Session {
             self.install_command_snapshot(before);
             return Err(outcome_unknown());
         }
+        self.wrapup_timer_ready = true;
+        self.wrapup_charged_retry = false;
         Ok(reply)
     }
 
     pub(crate) fn pending_wrapup_summary(&mut self, settings: &Settings) -> Option<run::Request> {
-        if !self.command_managed() || self.wrapup_target.is_none() {
+        if !self.command_managed()
+            || self.wrapup_target.is_none()
+            || self
+                .wrapup_retry
+                .as_ref()
+                .is_some_and(wrapup_retry::Retry::stopped)
+        {
             return None;
         }
         self.summary_due(settings)
     }
 
     pub(super) fn wrapup_summary_due(&mut self, settings: &Settings) -> Option<run::Request> {
+        self.wrapup_summary_due_at(settings, None)
+    }
+
+    pub(super) fn wrapup_summary_due_at(
+        &mut self,
+        settings: &Settings,
+        retry_at: Option<i64>,
+    ) -> Option<run::Request> {
         if self.summarizing || self.has_pending_publication() || !self.features.summarizer {
             return None;
         }
         let target = self.wrapup_target.as_ref()?;
         let from = self.summarized_through().map_or(1, |n| n + 1);
         if from >= target.until
-            || !self
+            || self
                 .index
-                .entries()
-                .iter()
-                .any(|e| e.ordinal + 1 == target.until && e.mid == target.last_mid)
+                .at(target.until.saturating_sub(1))
+                .is_none_or(|entry| entry.mid != target.last_mid)
         {
-            self.wrapup_target = None;
+            let ending = if from >= target.until {
+                Ending::Finished {
+                    through_message_id: target.last_mid.clone(),
+                }
+            } else {
+                Ending::HistoryChanged
+            };
+            self.end_wrapup(ending, crate::summary::account_wait::now_ms());
             return None;
         }
         let target_until = target.until;
-        if self.waits_for_new_history(false) {
+        if retry_at.is_none() && self.waits_for_new_history(false) {
             return None;
         }
         let usage = pass::usage(&self.pressure()).unwrap_or(0.0) * 100.0;
-        let admitted = self.account_wait_admits(usage)?;
+        let admitted = match retry_at {
+            Some(now) => self.account_wait_admits_at(usage, now),
+            None => self.account_wait_admits(usage),
+        }?;
         let window = pass::usable_window(&self.conditions);
         let cap = trigger::per_run_cap(window, settings.execute_threshold_percentage, usage);
         let until = trigger::cap_run(
@@ -255,14 +303,161 @@ impl Session {
             usable: window,
             per_run_cap: cap,
         };
-        self.reservation = Some(self.drain.reserve_wrapup(&quota, requested)?);
+        self.reservation = Some(if retry_at.is_some() {
+            self.drain.reserve_wrapup_retry(&quota, requested)
+        } else {
+            self.drain.reserve_wrapup(&quota, requested)?
+        });
         self.note_account_run(admitted, usage);
         self.run_start = Some(RunStart {
             lift: None,
             emergency: usage >= 95.0,
         });
         let mut request = self.begin_summary(settings, from, until, false, until == target_until);
+        self.wrapup_attempt = true;
+        if let Some(retry) = &mut self.wrapup_retry {
+            retry.started(retry_at.is_none());
+        }
         request.trigger = Some("wrapup");
         Some(request)
+    }
+
+    fn end_wrapup(&mut self, ending: Ending, now: i64) {
+        self.wrapup_target = None;
+        self.wrapup_retry = None;
+        self.wrapup_attempt = false;
+        if let Some(wrapup) = self
+            .summarizer_status
+            .as_mut()
+            .and_then(|status| status.wrapup.as_mut())
+        {
+            if matches!(ending, Ending::Finished { .. }) {
+                wrapup.done_messages = wrapup.total_messages;
+            }
+            wrapup.end(ending, now);
+        }
+    }
+
+    pub(super) fn advance_wrapup(&mut self, published: bool, now: i64) {
+        // Consume attribution only after storage succeeds, including when a
+        // child was reattached rather than started by this process.
+        let for_current_wrapup = published && std::mem::take(&mut self.wrapup_attempt);
+        let Some(target) = &self.wrapup_target else {
+            return;
+        };
+        if for_current_wrapup {
+            // The failure hold ends when the drain clock advances, and that
+            // clock follows new messages. A timer run can publish without a
+            // new message, so clear the hold here: the wrap-up succeeded.
+            self.drain.clear_live_failure(self.clock());
+        }
+        if published {
+            if let Some(retry) = &mut self.wrapup_retry {
+                retry.published(now);
+            }
+        }
+        let from = self.summarized_through().map_or(1, |n| n + 1);
+        if let Some(wrapup) = self
+            .summarizer_status
+            .as_mut()
+            .and_then(|status| status.wrapup.as_mut())
+        {
+            wrapup.done_messages = wrapup
+                .done_messages
+                .max(from.saturating_sub(wrapup.from).min(wrapup.total_messages));
+            if for_current_wrapup {
+                wrapup.runs_done = wrapup.runs_done.saturating_add(1);
+            }
+        }
+        if from >= target.until {
+            let ending = Ending::Finished {
+                through_message_id: target.last_mid.clone(),
+            };
+            self.end_wrapup(ending, now);
+        }
+    }
+
+    pub(crate) fn refresh_summarizer_status(&mut self, counts: Option<(u64, u64)>) {
+        let paused = self.drain.in_failure_backoff(self.clock());
+        let saved = self.summarizer_status.get_or_insert_default();
+        if let Some((messages, tokens)) = counts {
+            saved.unsummarized_messages = Some(messages);
+            saved.unsummarized_tokens = Some(tokens);
+        }
+        saved.paused = paused;
+        saved.legacy_pause = None;
+    }
+
+    pub(super) fn restore_wrapup_progress(&mut self, now: i64) {
+        let Some(target) = &self.wrapup_target else {
+            return;
+        };
+        let from = self.summarized_through().map_or(1, |n| n + 1);
+        // An older writer saved the endpoint but not the original start.
+        // Only the work still uncovered when Setup sees it can count here.
+        self.summarizer_status
+            .get_or_insert_default()
+            .wrapup
+            .get_or_insert_with(|| Wrapup::new(now, from, target.until.saturating_sub(from)));
+    }
+
+    pub(crate) fn settle_wrapup_status(&mut self) {
+        if self
+            .summarizer_status
+            .as_ref()
+            .and_then(|status| status.wrapup.as_ref())
+            .is_none()
+        {
+            return;
+        }
+        let now = crate::summary::account_wait::now_ms();
+        if self.wrapup_target.is_some() && !self.features.summarizer {
+            self.end_wrapup(Ending::SummarizerOff, now);
+            return;
+        }
+        self.advance_wrapup(false, now);
+        if self.index_ready
+            && self.wrapup_target.as_ref().is_some_and(|target| {
+                self.index
+                    .at(target.until.saturating_sub(1))
+                    .is_none_or(|entry| entry.mid != target.last_mid)
+            })
+        {
+            self.end_wrapup(Ending::HistoryChanged, now);
+        }
+    }
+
+    pub(crate) fn record_summarizer_pre_user(&mut self, now: i64) -> bool {
+        self.summarizer_status
+            .as_mut()
+            .and_then(|status| status.wrapup.as_mut())
+            .is_some_and(|wrapup| wrapup.pre_user(now))
+    }
+
+    pub(crate) fn summarizer_projection(&self) -> Projection {
+        Projection {
+            saved: self.summarizer_status.clone().unwrap_or_default(),
+            // A failed refresh doesn't erase the last successful checkpoint,
+            // but its counts no longer describe the live transcript.
+            hide_counts: !self.index_ready,
+            running: self.summarizing || self.has_pending_publication(),
+            wait: self.summarizer_wait(),
+            retry: self.wrapup_retry.clone(),
+            timer_live: self.wrapup_timer_ready,
+        }
+    }
+
+    pub(super) fn summarizer_wait(&self) -> Option<(Party, i64)> {
+        self.account_wait
+            .as_ref()
+            .and_then(|wait| {
+                let party = wait.refusal.party();
+                (!wait.retried || party != Party::Person).then_some((party, wait.refusal.until_ms))
+            })
+            .or_else(|| {
+                self.wrapup_retry
+                    .as_ref()
+                    .and_then(wrapup_retry::Retry::waiting)
+            })
     }
 }

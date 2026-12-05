@@ -122,6 +122,12 @@ fn rekey_cli_dry_run_and_write_need_no_context_database() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if dry {
+            let json = run(root.path(), &["--dry-run", "--json"]);
+            assert!(json.status.success(), "{json:?}");
+            assert_eq!(json.stdout, output.stdout);
+            assert_eq!(json.stderr, output.stderr);
+        }
         let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(summary["sessions_rekeyed"], 1);
         assert_eq!(summary["rows_per_table"]["sessions"], 1);

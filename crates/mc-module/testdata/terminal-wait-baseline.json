@@ -1,0 +1,159 @@
+{
+  "fallback_completed": {
+    "invocations": [
+      {
+        "cache_read_tokens": 50,
+        "cache_write_tokens": 5,
+        "ended_at": 1800000000000,
+        "error": "provider_error",
+        "harness": "pi",
+        "id": 1,
+        "input_tokens": 100,
+        "model_id": "model-1",
+        "output_tokens": 20,
+        "parent_invocation_id": null,
+        "provider_id": "test",
+        "session_id": "head",
+        "started_at": 1800000000000,
+        "status": "failed",
+        "subagent": "historian",
+        "task": "turn_one"
+      },
+      {
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "ended_at": 1800000000000,
+        "error": null,
+        "harness": "pi",
+        "id": 2,
+        "input_tokens": 0,
+        "model_id": "model-2",
+        "output_tokens": 0,
+        "parent_invocation_id": null,
+        "provider_id": "test",
+        "session_id": "head",
+        "started_at": 1800000000000,
+        "status": "completed",
+        "subagent": "historian",
+        "task": "turn_one"
+      }
+    ],
+    "observation_counts": [
+      2,
+      null,
+      null
+    ],
+    "result": "summarized",
+    "routing_reports": [
+      "{\"decision_id\":\"decision-1\",\"outcome\":\"cancelled\",\"usage\":{\"run_id\":\"head:mc-summary:1-4:decision-1:turn-one:turn1\",\"input_tokens\":100,\"cached_input_tokens\":50,\"cache_write_tokens\":5,\"output_tokens\":20}}",
+      "{\"decision_id\":\"decision-2\",\"outcome\":\"completed\"}"
+    ]
+  },
+  "fallback_never_ran": {
+    "invocations": [
+      {
+        "cache_read_tokens": 50,
+        "cache_write_tokens": 5,
+        "ended_at": 1800000000000,
+        "error": "provider_error",
+        "harness": "pi",
+        "id": 1,
+        "input_tokens": 100,
+        "model_id": "model-1",
+        "output_tokens": 20,
+        "parent_invocation_id": null,
+        "provider_id": "test",
+        "session_id": "head",
+        "started_at": 1800000000000,
+        "status": "failed",
+        "subagent": "historian",
+        "task": "turn_one"
+      }
+    ],
+    "observation_counts": [
+      1,
+      1,
+      null
+    ],
+    "result": "never_ran",
+    "routing_reports": [
+      "{\"decision_id\":\"decision-1\",\"outcome\":\"cancelled\",\"usage\":{\"run_id\":\"head:mc-summary:1-4:decision-1:turn-one:turn1\",\"input_tokens\":100,\"cached_input_tokens\":50,\"cache_write_tokens\":5,\"output_tokens\":20}}",
+      "{\"decision_id\":\"decision-2\",\"outcome\":\"cancelled\"}"
+    ]
+  },
+  "fallback_waiting": {
+    "invocations": [
+      {
+        "cache_read_tokens": 50,
+        "cache_write_tokens": 5,
+        "ended_at": 1800000000000,
+        "error": "provider_error",
+        "harness": "pi",
+        "id": 1,
+        "input_tokens": 100,
+        "model_id": "model-1",
+        "output_tokens": 20,
+        "parent_invocation_id": null,
+        "provider_id": "test",
+        "session_id": "head",
+        "started_at": 1800000000000,
+        "status": "failed",
+        "subagent": "historian",
+        "task": "turn_one"
+      }
+    ],
+    "observation_counts": [
+      1,
+      1,
+      null
+    ],
+    "result": "account_wait",
+    "routing_reports": [
+      "{\"decision_id\":\"decision-1\",\"outcome\":\"cancelled\",\"usage\":{\"run_id\":\"head:mc-summary:1-4:decision-1:turn-one:turn1\",\"input_tokens\":100,\"cached_input_tokens\":50,\"cache_write_tokens\":5,\"output_tokens\":20}}",
+      "{\"decision_id\":\"decision-2\",\"outcome\":\"cancelled\"}"
+    ]
+  },
+  "person_free": {
+    "invocations": [],
+    "observation_counts": [
+      0,
+      1,
+      null
+    ],
+    "result": "account_wait",
+    "routing_reports": [
+      "{\"decision_id\":\"decision-1\",\"outcome\":\"cancelled\"}"
+    ]
+  },
+  "person_paid": {
+    "invocations": [
+      {
+        "cache_read_tokens": 50,
+        "cache_write_tokens": 5,
+        "ended_at": 1800000000000,
+        "error": "account_wait",
+        "harness": "pi",
+        "id": 1,
+        "input_tokens": 100,
+        "model_id": "model-1",
+        "output_tokens": 20,
+        "parent_invocation_id": null,
+        "provider_id": "test",
+        "session_id": "head",
+        "started_at": 1800000000000,
+        "status": "failed",
+        "subagent": "historian",
+        "task": "turn_one"
+      }
+    ],
+    "observation_counts": [
+      1,
+      null,
+      null
+    ],
+    "result": "account_wait",
+    "routing_reports": [
+      "{\"decision_id\":\"decision-1\",\"outcome\":\"cancelled\",\"usage\":{\"run_id\":\"head:mc-summary:1-4:decision-1:turn-one:turn1\",\"input_tokens\":100,\"cached_input_tokens\":50,\"cache_write_tokens\":5,\"output_tokens\":20}}"
+    ]
+  }
+}

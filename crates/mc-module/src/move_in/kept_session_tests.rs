@@ -1,5 +1,58 @@
 use super::*;
 
+#[test]
+fn kept_session_id_move_only_lets_the_destination_harness_index() {
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::{Entry, Role},
+    };
+    let fixture = Fixture::new();
+    let req = kept_session(same_id());
+    fixture.run(&req).unwrap();
+    let mut conn = fixture.context();
+    let entry = |mid, text: &str| {
+        Entry::new(
+            1,
+            mid,
+            Role::User,
+            1,
+            vec![Part::new("text", PartBody::Text { text: text.into() })],
+        )
+    };
+    let index = crate::search::messages::index;
+    index(
+        &mut conn,
+        "opencode2",
+        SOURCE,
+        &[entry("old", "old worker text")],
+    )
+    .unwrap();
+    assert_eq!(
+        crate::search::messages::watermark(&conn, SOURCE).unwrap(),
+        0
+    );
+    index(
+        &mut conn,
+        &req.session.harness,
+        SOURCE,
+        &[entry("oc-1", "destination worker text")],
+    )
+    .unwrap();
+    assert_eq!(
+        crate::search::messages::watermark(&conn, SOURCE).unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT harness FROM message_history_source WHERE session_id=?1",
+            [SOURCE],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        req.session.harness
+    );
+}
+
 fn kept_session(mut req: MoveRequest) -> MoveRequest {
     req.session.session = SOURCE.into();
     req
@@ -177,12 +230,14 @@ fn harness_only_keeps_search_and_map_rowids_including_a_late_replacement() {
         if late {
             CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("renumber/compartments"));
             assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
-            crate::search::messages::index(
-                &mut conn,
-                "opencode2",
-                SOURCE,
-                &[entry("late indexed answer")],
-            )
+            crate::search::messages::as_pre_fence_indexer(|| {
+                crate::search::messages::index(
+                    &mut conn,
+                    "opencode2",
+                    SOURCE,
+                    &[entry("late indexed answer")],
+                )
+            })
             .unwrap();
         }
         let image = |conn: &Connection| {

@@ -1,14 +1,18 @@
 use super::*;
-use cortexkit_role_compaction::read::Role;
+use cortexkit_role_compaction::{
+    part::{Part, PartBody},
+    read::{Entry, Role},
+};
 use mc_module::move_in::{move_in, MoveRequest, Moved};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
 const PROJECT: &str = "git:synthetic-move";
 
 #[tokio::test]
-async fn review2_old_name_used_in_the_window() {
+async fn translated_move_cleans_late_search_rows_from_an_unfenced_writer() {
     let dir = scratch("local-move-fence-window");
     let old_config = app_config("app-source", "mock");
     let old_key = old_config.session.clone();
@@ -61,7 +65,7 @@ async fn review2_old_name_used_in_the_window() {
             "{result:?}"
         );
     }
-    // The old worker had already queued index work before it was held.
+    // A writer that ignores the hold can still leave rows after replay.
     conn.execute_batch(
         "DROP TRIGGER reject_test_final_fence;
         INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
@@ -86,40 +90,15 @@ async fn review2_old_name_used_in_the_window() {
 }
 
 #[tokio::test]
-async fn translated_move_repair_indexes_a_replaced_tail_on_the_first_destination_setup() {
-    use cortexkit_role_compaction::{
-        part::{Part, PartBody},
-        read::Entry,
-    };
-    let dir = scratch("local-move-search-repair");
-    let old_config = app_config("app-source", "mock");
-    let old = old_config.session.clone();
+async fn translated_move_stops_old_index_work_and_indexes_on_first_destination_setup() {
+    let dir = scratch("local-move-search-hold");
+    let mut source = indexed_move_source(&dir).await;
+    let old = source.provider().route.session.clone();
     let target = app_config("app-target", "claude-code");
     let new = target.session.clone();
-    let mut source = start_full(old_config, Settings::default(), Some(dir.clone())).await;
-    source
-        .play(&[
-            user("Start the chat."),
-            answer(),
-            user("Continue the chat."),
-            answer(),
-        ])
-        .await;
-    assert_clean(&source);
-    source.provider().module().idle(&old).await.unwrap();
-    seed_app_rows(&dir);
     let req = app_request(&old, &target, app_rows(4, true, true), 5);
     let mut conn = Connection::open(dir.join("context.db")).unwrap();
-    let original: i64 = conn
-        .query_row(
-            "SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=4",
-            [&old.session],
-            |row| row.get(0),
-        )
-        .unwrap();
-    // Keep an unrelated higher FTS row occupied so the replacement cannot
-    // be given the same rowid as the planned tail.
-    conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES ('other','other',1,'user','unrelated')",[]).unwrap();
+    let original = indexed_row(&conn, &old.session, 4).unwrap().unwrap();
     conn.execute_batch(
         "CREATE TRIGGER reject_test_batch BEFORE UPDATE OF start_message ON compartments
         BEGIN SELECT RAISE(FAIL,'pause after the move starts'); END;",
@@ -134,7 +113,146 @@ async fn translated_move_repair_indexes_a_replaced_tail_on_the_first_destination
     assert!(first.unwrap_err().starts_with("move_incomplete:"));
     conn.execute_batch("DROP TRIGGER reject_test_batch")
         .unwrap();
-    let changed = Entry::new(
+    mc_module::search::messages::index(&mut conn, &old.harness, &old.session, &[changed_tail()])
+        .unwrap();
+    assert_eq!(
+        indexed_row(&conn, &old.session, 4).unwrap().as_ref(),
+        Some(&original)
+    );
+
+    // The still-running source can send a notice before its foreground
+    // worker has learned the hold. That notice must not advance search.
+    *source.provider().client.notice_log.lock().unwrap() = Some(Vec::new());
+    source
+        .play(&[user("Do not index this message under the old name.")])
+        .await;
+    assert_clean(&source);
+    assert_eq!(
+        source
+            .provider()
+            .client
+            .notice_log
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(source.host().entries().last().unwrap().ordinal, 5);
+    assert_eq!(indexed_through(&conn, &old.session), 4);
+    assert_eq!(
+        indexed_row(&conn, &old.session, 4).unwrap().as_ref(),
+        Some(&original)
+    );
+    assert!(indexed_row(&conn, &old.session, 5).unwrap().is_none());
+
+    let moved = run(&dir, &req);
+    assert!(!moved.source_advanced);
+    assert_search_moved_without_dangling_pointers(&conn, &old, &new);
+    assert_eq!(indexed_row(&conn, &new.session, 5).unwrap(), Some(original));
+    assert_first_destination_setup_indexes_tail(source.provider(), target, moved).await;
+    assert_search_moved_without_dangling_pointers(&conn, &old, &new);
+}
+
+#[tokio::test]
+async fn translated_move_repairs_a_tail_replaced_before_activation_on_first_setup() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    let dir = scratch("local-move-preactivation-search-repair");
+    let source = indexed_move_source(&dir).await;
+    let old = source.provider().route.session.clone();
+    let target = app_config("app-target", "claude-code");
+    let new = target.session.clone();
+    let req = app_request(&old, &target, app_rows(4, true, true), 5);
+    let path = dir.join("context.db");
+    let conn = Connection::open(&path).unwrap();
+    let original = indexed_row(&conn, &old.session, 4).unwrap().unwrap().0;
+    // Keep a higher rowid occupied so replacing the tail cannot reuse its id.
+    conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES ('other','other',1,'user','unrelated')", []).unwrap();
+
+    let db = ContextDb::open_for_move(&path).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let old_key = old.clone();
+    let new_session = new.session.clone();
+    let mut attempted = false;
+    db.with_connection(|conn| conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_PROFILE,
+        Some(move |event: TraceEvent<'_>| {
+            // Staging has already planned the source by its fourth rowid.
+            // After the first staging commit, another connection can write
+            // before the activation commits the moving fences.
+            if !attempted && matches!(event, TraceEvent::Profile(stmt, _) if stmt.sql().trim() == "COMMIT") {
+                attempted = true;
+                let _ = send.send(replace_tail_during_staging(&path, &old_key, &new_session));
+            }
+        }),
+    )).unwrap();
+    let result = move_in(
+        db,
+        &Store::open_for_move(&dir.join("sessions.db")).unwrap(),
+        &Settings::default().into(),
+        &req,
+    );
+    let replacement = receive
+        .try_recv()
+        .expect("observed the staging commit")
+        .unwrap();
+    assert_ne!(replacement.0, original);
+    assert_eq!(replacement.1, "replacement words on the old runner");
+
+    let moved = result.unwrap();
+    assert!(moved.source_advanced, "the planned rowid no longer matches");
+    assert_search_moved_without_dangling_pointers(&conn, &old, &new);
+    assert!(indexed_row(&conn, &new.session, 5).unwrap().is_none());
+    let source_rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM message_history_source WHERE session_id=?1 AND message_ordinal=5",
+            [&new.session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        source_rows, 0,
+        "do not carry the digest of text that did not move"
+    );
+    assert_eq!(indexed_through(&conn, &new.session), 5);
+    assert_first_destination_setup_indexes_tail(source.provider(), target, moved).await;
+}
+
+fn replace_tail_during_staging(
+    path: &std::path::Path,
+    old: &SessionRef,
+    new_session: &str,
+) -> Result<(i64, String), String> {
+    let error = |e: rusqlite::Error| e.to_string();
+    let mut conn = Connection::open(path).map_err(error)?;
+    let staged: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE CASE WHEN json_valid(value)
+         THEN json_extract(value,'$.state')='staging' AND json_extract(value,'$.target.session')=?1 END)",
+        [new_session], |row| row.get(0),
+    ).map_err(error)?;
+    let held: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key=?1)",
+            [mc_module::move_in::fence_key(&old.harness, &old.session)],
+            |row| row.get(0),
+        )
+        .map_err(error)?;
+    if !staged || held {
+        return Err(format!(
+            "expected a staged plan without a source fence (staged={staged}, held={held})"
+        ));
+    }
+    mc_module::search::messages::index(&mut conn, &old.harness, &old.session, &[changed_tail()])
+        .map_err(error)?;
+    indexed_row(&conn, &old.session, 4)
+        .map_err(error)?
+        .ok_or_else(|| "the indexed tail is missing".into())
+}
+
+fn changed_tail() -> Entry {
+    Entry::new(
         4,
         "msg00004",
         Role::Assistant,
@@ -145,18 +263,56 @@ async fn translated_move_repair_indexes_a_replaced_tail_on_the_first_destination
                 text: "replacement words on the old runner".into(),
             },
         )],
-    );
-    mc_module::search::messages::index(&mut conn, &old.harness, &old.session, &[changed]).unwrap();
-    let replacement: i64 = conn
-        .query_row(
-            "SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=4",
-            [&old.session],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_ne!(replacement, original);
+    )
+}
 
-    let moved = run(&dir, &req);
+fn indexed_row(
+    conn: &Connection,
+    session: &str,
+    ordinal: i64,
+) -> rusqlite::Result<Option<(i64, String)>> {
+    conn.query_row(
+        "SELECT f.rowid, f.content FROM message_fts_rowid_map m
+             JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id
+             WHERE m.session_id=?1 AND m.message_ordinal=?2",
+        rusqlite::params![session, ordinal],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+fn indexed_through(conn: &Connection, session: &str) -> i64 {
+    conn.query_row(
+        "SELECT last_indexed_ordinal FROM message_history_index WHERE session_id=?1",
+        [session],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+async fn indexed_move_source(dir: &std::path::Path) -> Runner<InProcess> {
+    let old_config = app_config("app-source", "mock");
+    let old = old_config.session.clone();
+    let mut source = start_full(old_config, Settings::default(), Some(dir.to_owned())).await;
+    source
+        .play(&[
+            user("Start the chat."),
+            answer(),
+            user("Continue the chat."),
+            answer(),
+        ])
+        .await;
+    assert_clean(&source);
+    source.provider().module().idle(&old).await.unwrap();
+    seed_app_rows(dir);
+    source
+}
+
+fn assert_search_moved_without_dangling_pointers(
+    conn: &Connection,
+    old: &SessionRef,
+    new: &SessionRef,
+) {
     let count = |sql: &str, key: &str| {
         conn.query_row(sql, [key], |row| row.get::<_, i64>(0))
             .unwrap()
@@ -169,31 +325,20 @@ async fn translated_move_repair_indexes_a_replaced_tail_on_the_first_destination
         0
     );
     assert_eq!(count("SELECT count(*) FROM message_fts_rowid_map m LEFT JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1 AND f.rowid IS NULL",&new.session),0);
-    assert_eq!(
-        count(
-            "SELECT count(*) FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=5",
-            &new.session
-        ),
-        0
-    );
+}
 
-    assert_eq!(
-        count(
-            "SELECT count(*) FROM message_history_source WHERE session_id=?1 AND message_ordinal=5",
-            &new.session
-        ),
-        0
-    );
-    let runner = start_destination(source.provider(), target, moved, 5).await;
+async fn assert_first_destination_setup_indexes_tail(
+    source: &InProcess,
+    target: SessionConfig,
+    moved: Moved,
+) {
+    let new = target.session.clone();
+    let runner = start_destination(source, target, moved, 5).await;
     runner.provider().module().idle(&new).await.unwrap();
-    assert_eq!(count("SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_id='msg00005' AND message_history_fts MATCH 'Imported'",&new.session),1);
-    assert_eq!(
-        count(
-            "SELECT count(*) FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=5",
-            &new.session
-        ),
-        1
-    );
+    let conn = Connection::open(source.stores.as_ref().unwrap().join("context.db")).unwrap();
+    assert_eq!(conn.query_row("SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_id='msg00005' AND message_history_fts MATCH 'Imported'", [&new.session], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    let indexed = indexed_row(&conn, &new.session, 5).unwrap().unwrap();
+    assert_eq!(indexed.1, "Imported app message 5.");
 }
 
 fn run(dir: &std::path::Path, request: &MoveRequest) -> Moved {
@@ -411,6 +556,61 @@ fn remember_sample(mut value: Value, path: &str) {
     }
 }
 
+const LOCAL_MOVE_V2: &str = "mc-app-read-local-move-samples-v2";
+
+fn remember_local_move_samples(samples: [(&str, Value); 3]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join(LOCAL_MOVE_V2);
+    let mut names: Vec<_> = samples.iter().map(|(name, _)| *name).collect();
+    for (name, value) in samples {
+        remember_sample(value, &format!("{LOCAL_MOVE_V2}/{name}"));
+    }
+    names.push("README.md");
+    names.sort_unstable();
+    let sums: String = names
+        .into_iter()
+        .map(|name| {
+            format!(
+                "{:x}  {name}\n",
+                Sha256::digest(std::fs::read(root.join(name)).unwrap())
+            )
+        })
+        .collect();
+    let path = root.join("SHA256SUMS");
+    if std::env::var_os("MC_WRITE_MOVE_APP_SAMPLES").is_some() {
+        std::fs::write(&path, &sums).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), sums);
+}
+
+#[test]
+fn published_local_move_v1_sample_files_are_unchanged() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/mc-app-read-local-move-samples-v1");
+    for (name, sha) in [
+        (
+            "README.md",
+            "4ef362feced58a8320d5024769fed1d7185cff597ef1f8c873a8d61fcdb913d2",
+        ),
+        (
+            "SHA256SUMS",
+            "c8c16913cfb225ca1d3b6b4fa27caa482acaaec3b7c4d6bfab80a157273034c4",
+        ),
+        (
+            "context-states-session-moved.json",
+            "c4184b8b468ac24d0d5c435d5d0e1282edc7a9dd0e9ca20aa0bf2c1bcdc984e5",
+        ),
+    ] {
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            sha,
+            "changed v1 file {name}"
+        );
+    }
+}
+
 async fn start_destination(
     source: &InProcess,
     mut config: SessionConfig,
@@ -552,6 +752,7 @@ async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
             let refusal = &after_setup["source"][op];
             assert_eq!(refusal["code"], "session_moved");
             assert_eq!(refusal["detail"]["moved_to"], json!(target_key));
+            assert_eq!(refusal["detail"]["session"], json!(source_key), "{op}");
         }
         assert_eq!(
             after_setup["sessions.page"]["sessions"]
@@ -573,10 +774,42 @@ async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
         };
         assert_eq!(watch_refusal, after_setup["source"]["context.states"]);
         if translated {
-            remember_sample(
-                watch_refusal,
-                "mc-app-read-local-move-samples-v1/context-states-session-moved.json",
+            let watch_params = json!({"sessions":[target_key, alias]});
+            let multi_refusal = serving_target
+                .app_watch("late-multi-app".into(), watch_params.clone())
+                .await
+                .err()
+                .expect("a new watch was accepted with a moved second chat");
+            assert_eq!(multi_refusal.code, "session_moved");
+            assert_eq!(
+                multi_refusal.detail,
+                Some(json!({"moved_to":target_key, "session":alias}))
             );
+
+            let read_params = json!({"session":source_key, "section":"meta"});
+            let session_data_refusal =
+                app_read(&serving_target, "session_data.read", read_params.clone()).await;
+            assert_eq!(session_data_refusal, watch_refusal);
+            remember_local_move_samples([
+                (
+                    "context-states-session-moved.json",
+                    after_setup["source"]["context.states"].clone(),
+                ),
+                (
+                    "context-watch-second-session-moved.json",
+                    json!({
+                        "request":{"method":"context.watch", "params":watch_params},
+                        "refusal":multi_refusal,
+                    }),
+                ),
+                (
+                    "session-data-read-session-moved.json",
+                    json!({
+                        "request":{"method":"session_data.read", "params":read_params},
+                        "refusal":session_data_refusal,
+                    }),
+                ),
+            ]);
         }
         let mut reverse_watch = serving_target
             .app_watch("synthetic-app".into(), json!({"sessions":[target_key]}))
