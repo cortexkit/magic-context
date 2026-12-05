@@ -1162,8 +1162,10 @@ def main():
         newest = max(by_attempt)
         if len(by_attempt[newest]) != 1:
             raise RuntimeError(f"{args.producer}: ambiguous artifact {prefix}{newest}")
-        # An earlier attempt built this same commit. The required CI summary
-        # still fails the run if the current attempt's producer fails.
+        # Without the job list the producer's state is unknown. An earlier
+        # attempt's artifact is still the build of this same commit, so using
+        # it is safe: the workflow's final job, the one branch rules require,
+        # fails the run by itself if this attempt's producer fails.
         log(f"{args.producer}: could not read the job list; using artifact from attempt {newest}")
         return by_attempt[newest][0]["id"]
 
