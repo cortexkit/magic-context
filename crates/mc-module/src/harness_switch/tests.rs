@@ -32,6 +32,8 @@ mod holds_and_cleanup_tests;
 mod retire_tests;
 #[path = "watch_gate_tests.rs"]
 mod watch_gate_tests;
+#[path = "wrapup_guard_tests.rs"]
+mod wrapup_guard_tests;
 #[path = "setup_tests.rs"]
 mod setup_tests;
 #[path = "thalamus_tests.rs"]
@@ -81,6 +83,8 @@ struct Lists {
     applied_reads: AtomicUsize,
     /// How many sends (a turn or a summary run) were asked for.
     sends: AtomicUsize,
+    /// How many summary models were asked for: one per summary run started.
+    selects: AtomicUsize,
 }
 
 impl Default for Lists {
@@ -99,6 +103,7 @@ impl Default for Lists {
             applied_refusal: Mutex::default(),
             applied_reads: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
+            selects: AtomicUsize::new(0),
         }
     }
 }
@@ -209,6 +214,7 @@ impl Router for Runner {
         _: cortexkit_role_routing::select::SelectRequest,
     ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
         // No summary model: a summary run a wrap-up starts ends at once.
+        self.0.selects.fetch_add(1, Ordering::SeqCst);
         Err(crate::routing::RouteError {
             code: "routing_unavailable".into(),
             message: "the test runner routes nothing".into(),

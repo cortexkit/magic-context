@@ -666,3 +666,33 @@ async fn quiet_a_pre_user_answered_while_freed_resumes_the_session_at_once() {
         "resuming reads nothing from the runner"
     );
 }
+
+/// A harness switch's `wrapup.start` waits for a quiet session's summaries
+/// like every job that works on them: when the resume cannot read them, the
+/// call is answered `SummariesUnread` (the service's `not_ready`, retry),
+/// and no wrap-up runs on a session missing its summaries.
+#[tokio::test(start_paused = true)]
+async fn quiet_a_switch_wrapup_on_unreadable_summaries_is_answered_unread() {
+    let f = Fixture::new("worker", false).await;
+    f.wait_for_quiet().await;
+    assert!(f.quiet(), "the session went quiet");
+    let hide = |hidden: bool| {
+        let sql = if hidden {
+            "ALTER TABLE compartments RENAME TO compartments_hidden"
+        } else {
+            "ALTER TABLE compartments_hidden RENAME TO compartments"
+        };
+        let db = f.module.inner.db.as_ref().unwrap();
+        db.with_connection(|conn| conn.execute_batch(sql)).unwrap();
+    };
+    hide(true);
+    let answer = f.module.switch_wrapup(f.key()).await.unwrap();
+    hide(false);
+    assert!(
+        matches!(
+            answer,
+            crate::session::wrapup_switch::SwitchWrapupAnswer::SummariesUnread
+        ),
+        "{answer:?}"
+    );
+}
