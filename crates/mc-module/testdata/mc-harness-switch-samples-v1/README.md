@@ -18,10 +18,13 @@ module the daemon attests as `reserved:prefrontal` can open a route to it;
 any other caller is refused when the route is opened
 (`refusal-caller-forbidden.json`).
 
-A request is `{"method", "params"}`. An answer comes as `{"result": …}`; a
-refusal comes as an error frame with `code`, `message` and sometimes
-`detail`. In each file, `request` is the request body, `reply` is the answer
-as it travels, and `refusal` is the error frame's body.
+A request is `{"method", "params"}`. An answer comes as `{"result": …}`, as
+the module's other internal services answer; a refusal comes as an error
+frame with `code`, `message` and sometimes `detail`. In each file,
+`request` is the request body, `reply` is the answer as it travels, and
+`refusal` is the error frame's body. (The list pages the module reads from
+a runner follow the `compaction-runner` route's own rule, W1.1 of
+`cortexkit-role-compaction`: the page is the reply body, bare.)
 
 ## Operations
 
@@ -46,29 +49,60 @@ SHA-256 before it parses anything.
 
 ## Refusals
 
+Every code below, with every `detail.cause` it can carry:
+
 - `refusal-list-gone.json`, `refusal-list-mismatch.json`,
-  `refusal-list-unreadable.json`: the list is no longer there, differs from
-  the request (length, checksum, or other chats), or is not a move list.
+  `refusal-list-unreadable.json`: the list is no longer there (the runner
+  answered `harness_move_list_gone`), differs from the request (length,
+  checksum, or other chats), or is not a move list.
 - `refusal-list-forbidden.json`: the runner does not let this module read
-  the list (`detail.cause` is the runner's own code, such as
-  `caller_forbidden` or `compaction_not_permitted`).
-- `refusal-list-name-kept.json`: the list keeps the chat's name; this
-  service moves a chat only to a new name.
+  the list; `detail.cause` is the runner's code, `compaction_not_permitted`
+  (`caller_forbidden` from Thalamus's older recording).
+- `list_unreadable` causes, each closed (repeating the same request cannot
+  help): `refusal-list-served-by-destination.json`
+  (`harness_move_served_by_destination`: the list was asked of the old
+  chat's runner, but the new chat's runner serves it; `served_by` names the
+  wrong runner), `refusal-list-unknown-method.json` (`unknown_method`: the
+  runner holds no move lists), `refusal-list-envelope.json`
+  (`invalid_reply`: the runner's reply was not a bare page), and from the
+  runner `invalid_params`; `deadline` (the whole read took over 120 s) and
+  `page_ceiling` (over 4,096 pages) come from the reader itself.
+- `refusal-list-name-kept.json`: `list_unreadable` with cause `name_kept`:
+  the list keeps the chat's name; this service moves a chat only to a new
+  name.
 - `refusal-busy.json`: two operations are already running in this module;
   retry after `retry_after_ms`. Nothing was read.
 - `refusal-session-unknown.json`: the module holds no saved state of the
   chat (and no move of it is recorded).
-- `refusal-chat-held.json`: another check or move of the same chat runs on
-  this computer (another switch, or an agent-data move). With
-  `detail.cause: "session_busy"` a job of the chat did not finish within
-  30 seconds; with `"started_outside_service"` the operator's `ck-mc
-  move-in` started a move of these chats, and only it finishes that move.
-- `refusal-another-list.json`: the store holds a started or finished move
-  of these chats for another list (any field differs, not only the
-  messages); refused whatever the `switch_id`, also after a restart.
+- `chat_held`, nothing written in each case:
+  - `refusal-chat-held.json` (no cause): another check or move of the same
+    chat runs on this computer (another switch, or an agent-data move).
+  - `refusal-chat-held-session-busy.json` (`session_busy`): a job of one of
+    the chats did not finish within 30 seconds, or jobs kept starting.
+  - `refusal-chat-held-started-outside.json` (`started_outside_service`):
+    the operator's `ck-mc move-in` started a move of these chats, and only
+    it finishes that move.
+  - `refusal-chat-held-records-unread.json` (`move_records_unread`, with
+    `rerun: true`): an earlier move of one of these chats could not have its
+    records read afterwards, and they still cannot be read. Both chats stay
+    closed; send the same request again.
+- `refusal-another-list.json`: `request_conflict` with cause
+  `another_list`: the store holds a started or finished move of these chats
+  for another list (any field differs, not only the messages); refused
+  whatever the `switch_id`, also after a restart.
+- `refusal-session-already-moved.json`: the old chat already moved, and
+  this service cannot answer that move with its saved reply. Here: the
+  identical `move.run` repeated after the new chat had run (its first save
+  drops the saved reply, whose view would be stale). `detail.moved_to`
+  names the chat it moved to (`{runner, harness, session}`): the caller's
+  own destination means the move is complete and no view is installed
+  again; another chat means stop and alert. The same code and detail come
+  for a move the operator's command finished.
 - `refusal-not-checked.json`: `move.run` without a successful `move.check`
   of the same list in this module process, and no move of these chats in
-  the store. A module restart between check and run also answers this.
+  the store. A module restart between check and run also answers this, and
+  so does a check older than ten minutes or pushed out by eight later
+  answers: check again.
 - `refusal-request-conflict.json`: a different request under a
   `switch_id` and operation whose first request is still running or was
   answered (a refused request is not remembered, so any request may follow
@@ -83,12 +117,18 @@ SHA-256 before it parses anything.
   `session_id_kept`, `invalid_messages`, …) and both stores are untouched.
 - `refusal-move-incomplete.json`: the move started and did not finish
   (`detail.rerun: true`). The identical `move.run` finishes it. The message
-  here names the test's simulated stop. The same code also answers a move
-  whose task stopped, or whose records could not be read afterwards: the
-  chats stay closed until the identical call reads them.
-- A SQLite lock met before the mover's first write ("database is locked")
-  is `move_failed`: nothing was written, and a person should look; it is not
-  retried by repeating.
+  here names the test's simulated stop.
+  `refusal-move-incomplete-records-unread.json`: the same code when the
+  move's records could not be read after the mover returned; the chats stay
+  closed until an operation on them reads the records.
+- `refusal-internal.json`: the move's task stopped before the mover wrote
+  anything; fixed words, nothing written, the chats are free. Send the same
+  request again.
+- `move_failed` (no sample): a mover error that names none of the mover's
+  own codes, for example a SQLite lock met before the mover's first write
+  ("database is locked"): nothing was written, and a person should look; it
+  is not retried by repeating. `store_unavailable` (no sample): the module
+  runs without its stores.
 - `refusal-invalid-params.json`, `refusal-unknown-method.json`: the request
   itself is wrong.
 

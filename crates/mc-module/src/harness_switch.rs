@@ -7,8 +7,11 @@
 //!
 //! The route is admitted at bind only to prefrontal's module, by the
 //! principal the daemon attests (see the transport's admission). Requests
-//! are `{method, params}`; answers travel as `{"result": …}` and refusals
-//! as error frames with a code.
+//! are `{method, params}`; this service's answers travel as `{"result": …}`,
+//! as the module's other internal services answer (app reads), and refusals
+//! as error frames with a code. The list pages it reads from a runner
+//! follow the `compaction-runner` route's rule instead (W1.1 of
+//! `cortexkit-role-compaction`): the page is the reply body, bare.
 //!
 //! Repeating a call is safe. Each operation remembers its work for
 //! `(switch_id, operation)` together with a digest of the request: the
@@ -651,8 +654,13 @@ impl Standing {
             {
                 Self::Ours
             }
-            Some(_) => Self::OtherList,
-            None => Self::Outside {
+            Some(ours) if ours.to == params.destination => Self::OtherList,
+            // A service record naming another chat than the one the mover's
+            // record names (or none) is a stale claim: a process that died
+            // before the mover's first write left it, and nothing moved
+            // under it. The move the store holds was made outside the
+            // service.
+            _ => Self::Outside {
                 finished: mover["state"] == "moved",
             },
         })
@@ -677,7 +685,7 @@ impl Standing {
             Self::Outside { finished: true } => Some(Refusal::new(
                 "session_already_moved",
                 format!("The move of {chats} was made outside this service."),
-                None,
+                Some(json!({"moved_to": params.destination})),
             )),
             Self::Outside { finished: false } => Some(Refusal::new(
                 CHAT_HELD,
@@ -710,8 +718,10 @@ where
     list::parse(&bytes, &params.source, &params.destination)
 }
 
-/// Hold both chat names for this operation, or refuse `chat_held`.
-fn hold<C>(
+/// Hold both chat names for this operation, or refuse `chat_held`. A
+/// sticky hold on either name (a move whose records could not be read) is
+/// settled first ([`settle_sticky`]).
+async fn hold<C>(
     module: &Module<C>,
     params: &MoveParams,
     kind: SwitchKind,
@@ -719,6 +729,7 @@ fn hold<C>(
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
+    settle_sticky(module, &params.names()).await?;
     module
         .journal()
         .hold_for_switch(&params.names(), kind, &params.destination.session_ref())
@@ -731,6 +742,131 @@ where
         })
 }
 
+/// End every sticky hold on `names` the only way one may end: read the
+/// mover's records of that move and learn them, as a Setup learns them, so
+/// the gate holds what they say (moving, moved, or free). If a read fails
+/// again, the hold stays sticky and the operation is refused as held, to
+/// be repeated.
+async fn settle_sticky<C>(module: &Module<C>, names: &[(String, String)]) -> Result<(), Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let gate = module.journal().gate();
+    for (token, to) in gate.sticky_moves(names) {
+        let (context_db, _) = module.store_paths().ok_or_else(store_unavailable)?;
+        let moves = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if FAIL_RECORD_READ.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the test failed the read".to_owned());
+            }
+            let mut conn = rusqlite::Connection::open_with_flags(
+                &context_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|error| error.to_string())?;
+            crate::agent_data::gate::SetupMoves::read(&mut conn, &to)
+        })
+        .await
+        .unwrap_or_else(|_| Err("the read of the move records stopped".into()));
+        match moves {
+            Ok(moves) => {
+                module.learn_local_moves(moves);
+                gate.unstick(token);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "ck-mc: harness switch: could not read the move records of a chat it holds closed"
+                );
+                return Err(Refusal::new(
+                    CHAT_HELD,
+                    "A move of one of these chats may have started and its records could not be read; send the same request again.",
+                    Some(json!({"cause": "move_records_unread", "rerun": true})),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Puts the service's record back as it was when dropped, unless the
+/// mover's record shows the move started: a record means something only
+/// together with a mover record. Dropped on every end of the store task
+/// that is not a finished move, an unwinding panic included.
+struct RecordPutBack {
+    context_db: std::path::PathBuf,
+    key: String,
+    /// The value before this run wrote its own, if any.
+    prior: Option<String>,
+    source: Chat,
+    destination: Chat,
+}
+
+impl Drop for RecordPutBack {
+    fn drop(&mut self) {
+        let restored =
+            crate::context_db::ContextDb::open_for_move(&self.context_db).and_then(|db| {
+                db.with_connection(|conn| {
+                    if move_record(conn, &self.source, &self.destination)
+                        .map_err(|refusal| refusal.message)?
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                    match &self.prior {
+                        Some(value) => conn.execute(
+                            "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+                            rusqlite::params![self.key, value],
+                        ),
+                        None => conn.execute(
+                            "DELETE FROM schema_migrations_meta WHERE key = ?1",
+                            [&self.key],
+                        ),
+                    }
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+                })
+            });
+        if let Err(error) = restored {
+            tracing::warn!(
+                %error,
+                "ck-mc: harness switch: could not take back its record after the mover refused"
+            );
+        }
+    }
+}
+
+/// A mover's `session_already_moved` names the chat the old chat moved to
+/// (`moved_to`), read from the old chat's move record, so a caller can tell
+/// a move to its own destination (complete) from a move elsewhere.
+fn with_moved_to(context_db: &std::path::Path, source: &Chat, mut refusal: Refusal) -> Refusal {
+    if refusal.code != "session_already_moved" || refusal.detail.is_some() {
+        return refusal;
+    }
+    let record = read_only(context_db).ok().and_then(|conn| {
+        crate::move_batches::record(
+            &conn,
+            &crate::move_in::fence_key(&source.harness, &source.session),
+        )
+        .ok()
+        .flatten()
+    });
+    if let Some(record) = record.filter(|record| {
+        matches!(record["state"].as_str(), Some("moving" | "moved"))
+            && record["runner"].is_string()
+            && record["harness"].is_string()
+            && record["session"].is_string()
+    }) {
+        refusal.detail = Some(json!({"moved_to": {
+            "runner": record["runner"],
+            "harness": record["harness"],
+            "session": record["session"],
+        }}));
+    }
+    refusal
+}
+
 /// `move.check`: hold both names against other movers, read the list, and
 /// report every obstacle the mover would meet, writing nothing.
 async fn check<C>(module: &Module<C>, params: MoveParams) -> Outcome
@@ -738,7 +874,7 @@ where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let started = Instant::now();
-    let _hold = hold(module, &params, SwitchKind::Check)?;
+    let _hold = hold(module, &params, SwitchKind::Check).await?;
     let request = read_list(module, &params).await?;
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let switch_id = params.switch_id.clone();
@@ -879,7 +1015,7 @@ where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let started = Instant::now();
-    let hold = hold(module, &params, SwitchKind::Check)?;
+    let hold = hold(module, &params, SwitchKind::Check).await?;
     let request = read_list(module, &params).await?;
     #[cfg(test)]
     if let Some(quiescing) = QUIESCING.lock().unwrap().take() {
@@ -964,42 +1100,24 @@ where
             .map_err(|error| Refusal::new(MOVE_FAILED, error.to_string(), None))?;
             Ok(Some(prior))
         })?;
+        // Until the mover's answer says the move is done, the record is put
+        // back on every end of this task that leaves no started move, a
+        // refusal or an unwinding panic alike.
+        let mut put_back = prior.map(|prior| RecordPutBack {
+            context_db: context_db.clone(),
+            key: record_key.clone(),
+            prior,
+            source: work.source.clone(),
+            destination: work.destination.clone(),
+        });
         #[cfg(test)]
         before_store_work();
         let moved = crate::move_in::move_in(db, &store, &config, &request).map_err(mover_refusal);
-        // Refused before its first write: put the service's record back as it
-        // was, so a refusal leaves both stores as they were.
-        if let (Err(_), Some(prior)) = (&moved, prior) {
-            let restored = crate::context_db::ContextDb::open_for_move(&context_db).and_then(|db| {
-                db.with_connection(|conn| {
-                    if move_record(conn, &work.source, &work.destination)
-                        .map_err(|refusal| refusal.message)?
-                        .is_some()
-                    {
-                        return Ok(());
-                    }
-                    match &prior {
-                        Some(value) => conn.execute(
-                            "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
-                            rusqlite::params![record_key, value],
-                        ),
-                        None => conn.execute(
-                            "DELETE FROM schema_migrations_meta WHERE key = ?1",
-                            [&record_key],
-                        ),
-                    }
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-                })
-            });
-            if let Err(error) = restored {
-                tracing::warn!(
-                    %error,
-                    "ck-mc: harness switch: could not take back its record after the mover refused"
-                );
-            }
+        if moved.is_ok() {
+            put_back = None;
         }
-        moved
+        drop(put_back);
+        moved.map_err(|refusal| with_moved_to(&context_db, &work.source, refusal))
     })
     .await;
     let (context_db, _) = module.store_paths().ok_or_else(store_unavailable)?;

@@ -88,11 +88,13 @@ impl RunnerClient for Arc<Replay> {
     ) -> Result<Vec<u8>, ClientError> {
         let frame = serde_json::from_slice(&wire::encode(list::LIST_PAGE, &request)).unwrap();
         self.calls.lock().unwrap().push((chat.clone(), frame));
+        // What the real client does with a reply body.
         self.replies
             .lock()
             .unwrap()
             .pop_front()
             .expect("extra page request")
+            .and_then(|reply| crate::transport::decode_list_page(&reply))
     }
 
     async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
@@ -584,5 +586,16 @@ async fn service_checks_and_moves_the_recorded_pages_like_the_direct_mover() {
         let recorded: Value = serde_json::from_slice(expected).unwrap();
         assert_eq!(route, &destination().session_ref());
         assert_eq!(frame["params"]["offset"], recorded["params"]["offset"]);
+    }
+}
+
+/// Model Runner's recorded page replies (wire-level, bare, as the
+/// compaction-runner route answers: W1.1) pass the real client's decoder
+/// unchanged.
+#[test]
+fn closing_1205_model_runner_recorded_pages_through_the_real_decoder() {
+    for (name, body) in ["first", "middle", "last"].into_iter().zip(PAGE_REPLIES) {
+        let decoded = crate::transport::decode_list_page(body);
+        assert_eq!(decoded.as_deref().ok(), Some(body), "{name}: {decoded:?}");
     }
 }

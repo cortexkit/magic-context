@@ -376,3 +376,138 @@ fn a_list_that_keeps_the_chats_name_is_refused() {
     assert_eq!(refusal.code, LIST_UNREADABLE, "{refusal:?}");
     assert_eq!(refusal.detail, Some(json!({"cause": "name_kept"})));
 }
+
+/// A runner that answers each page with the next raw reply body, passed
+/// through the real client's decoder, as the transport does.
+struct Bodies(Mutex<std::collections::VecDeque<Vec<u8>>>);
+
+impl RunnerClient for Bodies {
+    async fn harness_move_list_page(
+        &self,
+        _: &SessionRef,
+        _: Value,
+    ) -> Result<Vec<u8>, ClientError> {
+        let body = self.0.lock().unwrap().pop_front().expect("extra page");
+        crate::transport::decode_list_page(&body)
+    }
+    async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+        unreachable!()
+    }
+    async fn apply_view(
+        &self,
+        _: &SessionRef,
+        _: ApplyViewRequest,
+    ) -> Result<ApplyViewAnswer, ClientError> {
+        unreachable!()
+    }
+    async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+        unreachable!()
+    }
+    async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
+        unreachable!()
+    }
+    async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+        unreachable!()
+    }
+    async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
+        unreachable!()
+    }
+}
+
+fn bodies(body: Vec<u8>) -> Bodies {
+    Bodies(Mutex::new([body].into()))
+}
+
+/// Malformed reply bodies are refused, never read as an empty list. The
+/// page travels bare on this route (W1.1), so a page wrapped in
+/// `{"result": …}`, like any envelope, is not a page.
+#[test]
+fn malformed_reply_bodies_are_unreadable_not_empty() {
+    let list = LIST.as_bytes();
+    let full = json!({
+        "list_id": "list-1", "offset": 0,
+        "data_base64": base64::engine::general_purpose::STANDARD.encode(list),
+        "next_offset": null,
+    });
+    let mut extra = full.clone();
+    extra["extra"] = 1.into();
+    let empty = json!({"list_id": "list-1", "offset": 0, "data_base64": "", "next_offset": null});
+    let invalid_reply = Some(json!({"cause": "invalid_reply"}));
+    let cases: Vec<(&str, Vec<u8>, &str, Option<Value>)> = vec![
+        ("empty object", b"{}".to_vec(), LIST_UNREADABLE, None),
+        (
+            "array",
+            b"[]".to_vec(),
+            LIST_UNREADABLE,
+            invalid_reply.clone(),
+        ),
+        (
+            "not JSON",
+            b"result".to_vec(),
+            LIST_UNREADABLE,
+            invalid_reply.clone(),
+        ),
+        (
+            "error envelope",
+            br#"{"error":{"code":"harness_move_list_gone","message":"x"}}"#.to_vec(),
+            LIST_UNREADABLE,
+            invalid_reply.clone(),
+        ),
+        (
+            "page in a result envelope",
+            serde_json::to_vec(&json!({"result": full})).unwrap(),
+            LIST_UNREADABLE,
+            invalid_reply.clone(),
+        ),
+        (
+            "result null",
+            br#"{"result":null}"#.to_vec(),
+            LIST_UNREADABLE,
+            invalid_reply,
+        ),
+        (
+            "page with an extra member",
+            serde_json::to_vec(&extra).unwrap(),
+            LIST_UNREADABLE,
+            None,
+        ),
+        (
+            "empty page for a non-empty list",
+            serde_json::to_vec(&empty).unwrap(),
+            LIST_MISMATCH,
+            None,
+        ),
+    ];
+    for (name, body, code, detail) in cases {
+        let refusal = block_on(read(&bodies(body), &chat(), &reference(list))).unwrap_err();
+        assert_eq!(refusal.code, code, "{name}: {refusal:?}");
+        assert_eq!(refusal.detail, detail, "{name}");
+    }
+    // The bare page itself is read.
+    let page = serde_json::to_vec(&full).unwrap();
+    assert_eq!(
+        block_on(read(&bodies(page), &chat(), &reference(list))).unwrap(),
+        list
+    );
+}
+
+/// A page whose base64 text is longer than a page asked for can have is
+/// refused before it is decoded: here it is not even valid base64, and the
+/// refusal is the size cap's, not a decoding error.
+#[test]
+fn an_encoded_page_over_the_cap_is_refused_before_decoding() {
+    let list = LIST.as_bytes();
+    let page = json!({
+        "list_id": "list-1", "offset": 0,
+        "data_base64": "!".repeat(MAX_ENCODED_PAGE + 1),
+        "next_offset": null,
+    });
+    let refusal = block_on(read(
+        &bodies(serde_json::to_vec(&page).unwrap()),
+        &chat(),
+        &reference(list),
+    ))
+    .unwrap_err();
+    assert_eq!(refusal.code, LIST_UNREADABLE, "{refusal:?}");
+    assert!(refusal.message.contains("holds more than"), "{refusal:?}");
+}

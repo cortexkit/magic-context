@@ -42,20 +42,30 @@ use subc_protocol::Principal;
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::OnceCell;
 
-/// A `harness_move.list_page` reply as it travels: exactly `{"result":
-/// <page>}`, the envelope the runners put every successful
-/// session-management reply in. Answers the page's own bytes, which the list
-/// reader checks field by field; a reply in any other shape is refused here.
+/// A `harness_move.list_page` reply as it travels on the chat's
+/// `compaction-runner` route: the page itself, bare. The compaction
+/// contract's wire rule (W1.1 of `cortexkit-role-compaction`) makes a
+/// successful answer's body the op's answer object, as `session.entries`
+/// is read; refusals come as transport error frames (W1.3). Answers the
+/// page's bytes, which the list reader checks field by field. A body that
+/// is not a JSON object, or that wraps the page in `{"result": …}` (another
+/// route's rule), is refused here as `invalid_reply`.
 pub(crate) fn decode_list_page(reply: &[u8]) -> Result<Vec<u8>, ClientError> {
-    let page: Value =
-        cortexkit_role_llm_runner::wire::read_reply(reply).map_err(|error| ClientError {
-            code: Some("invalid_reply".to_owned()),
-            ..ClientError::new(format!(
-                "{}: the reply is not in the result envelope: {error:?}",
-                crate::harness_switch::list::LIST_PAGE
-            ))
-        })?;
-    Ok(serde_json::to_vec(&page).expect("a JSON value serializes"))
+    let invalid = |why: &str| ClientError {
+        code: Some("invalid_reply".to_owned()),
+        ..ClientError::new(format!("{}: {why}", crate::harness_switch::list::LIST_PAGE))
+    };
+    let page: Value = serde_json::from_slice(reply)
+        .map_err(|error| invalid(&format!("the reply is not JSON: {error}")))?;
+    let Some(fields) = page.as_object() else {
+        return Err(invalid("the reply is not a page object"));
+    };
+    if fields.contains_key("result") || fields.contains_key("error") {
+        return Err(invalid(
+            "the reply wraps the page in an envelope; this route answers it bare",
+        ));
+    }
+    Ok(reply.to_vec())
 }
 
 pub(crate) fn decode_session_entries(session: &str, reply: &[u8]) -> Result<ReadPage, ClientError> {
@@ -1089,9 +1099,8 @@ impl RunnerClient for SubcRunnerClient {
     /// On the chat's own `compaction-runner` route, exactly as
     /// `session.entries`: the runner admits the call for the Magic Context
     /// module its plan names for that chat. Each page has the runner call
-    /// timeout (30 s). The reply comes in the standard `{"result": …}`
-    /// envelope of the runners' session-management replies; the page inside
-    /// it is what the list reader gets.
+    /// timeout (30 s). The reply body is the page itself, bare, by the
+    /// route's wire rule (W1.1 of `cortexkit-role-compaction`).
     async fn harness_move_list_page(
         &self,
         session: &SessionRef,

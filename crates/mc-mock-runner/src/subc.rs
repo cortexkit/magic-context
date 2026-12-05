@@ -580,14 +580,13 @@ impl Handler {
             return Err(Refusal::invalid_params("offset", "past the list's end"));
         }
         let end = list.len().min(offset.saturating_add(limit));
-        // In the `{"result": …}` envelope, as the runners answer every
-        // session-management call.
-        Ok(json!({"result": {
+        // Bare, as every answer on the compaction-runner route (W1.1).
+        Ok(json!({
             "list_id": id,
             "offset": offset,
             "data_base64": base64(&list[offset..end]),
             "next_offset": (end < list.len()).then_some(end),
-        }}))
+        }))
     }
 
     /// Send one `tool-provider/v1` op to the provider and report its reply

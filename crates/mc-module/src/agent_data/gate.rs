@@ -204,8 +204,8 @@ struct SwitchHold {
     /// Where the chat is moving to, named in the refusal.
     to: SessionRef,
     /// Kept after its operation ended, because the mover's records could
-    /// not be read: the chat stays closed until a later operation on it reads
-    /// them (and takes this hold over) or the module restarts.
+    /// not be read: the chat stays closed until a later switch operation on
+    /// it reads them successfully, or the module restarts.
     sticky: bool,
 }
 
@@ -614,9 +614,9 @@ impl Gate {
     }
 
     /// Hold every name in `names` for one switch operation, or none of them
-    /// when a switch already holds any. A hold that its own operation left
-    /// behind as sticky is taken over: the new operation reads the store
-    /// again before it lets go. Called by
+    /// when a switch already holds any, a sticky hold included: a sticky
+    /// hold ends only through a successful read of the mover's records
+    /// ([`Gate::sticky_moves`], [`Gate::unstick`]). Called by
     /// [`super::Journal::hold_for_switch`] under the journal lock, after it
     /// checked that no agent-data move holds them.
     pub(super) fn hold_switch(
@@ -627,12 +627,10 @@ impl Gate {
         token: u64,
     ) -> bool {
         let mut index = self.index.write().expect("agent-data gate");
-        if names.iter().any(|(harness, session)| {
-            index
-                .switch
-                .get(&fence_key(harness, session))
-                .is_some_and(|hold| !hold.sticky)
-        }) {
+        if names
+            .iter()
+            .any(|(harness, session)| index.switch.contains_key(&fence_key(harness, session)))
+        {
             return false;
         }
         for (harness, session) in names {
@@ -648,6 +646,39 @@ impl Gate {
         }
         self.any.store(true, Ordering::Release);
         true
+    }
+
+    /// The sticky holds on any of `names`: for each, the operation's token
+    /// and the chat it was moving to, whose fence names the whole move.
+    pub(crate) fn sticky_moves(&self, names: &[(String, String)]) -> Vec<(u64, SessionRef)> {
+        if !self.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let index = self.index.read().expect("agent-data gate");
+        let mut moves: Vec<(u64, SessionRef)> = Vec::new();
+        for (harness, session) in names {
+            if let Some(hold) = index
+                .switch
+                .get(&fence_key(harness, session))
+                .filter(|hold| hold.sticky)
+            {
+                if !moves.iter().any(|(token, _)| *token == hold.token) {
+                    moves.push((hold.token, hold.to.clone()));
+                }
+            }
+        }
+        moves
+    }
+
+    /// End the sticky holds of the switch operation `token`. Only after the
+    /// mover's records were read and learned, so the gate already holds what
+    /// they say.
+    pub(crate) fn unstick(&self, token: u64) {
+        let mut index = self.index.write().expect("agent-data gate");
+        index
+            .switch
+            .retain(|_, hold| !(hold.token == token && hold.sticky));
+        self.any.store(index.any(), Ordering::Release);
     }
 
     /// Turn the holds of the switch operation `token` into run holds, which

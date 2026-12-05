@@ -622,17 +622,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// Before a harness switch's mover starts on chats it already holds:
-    /// wait until no worker of either name (harness and session id, any
-    /// runner) has a job in execution, then discard those workers, their
-    /// in-memory sessions and Setup data, without a save. The wait is a
-    /// park, as an agent-data freeze uses: a worker answers it only once it
-    /// takes it off its queue, so the job before it has finished, its save
-    /// included. Once every worker is there, `parked` runs (the caller turns
-    /// its hold into one that stops serving the chats), and only then are the
-    /// workers discarded and let go, so a job queued behind the park meets
-    /// that hold. False when a worker did not get there within `budget`;
-    /// then `parked` does not run, nothing is discarded and the parked
-    /// workers go on.
+    /// wait until every worker of either name (harness and session id, any
+    /// runner) is parked, then, at an instant when none is unparked, run
+    /// `parked` (the caller turns its hold into the run hold that stops
+    /// serving the chats) and discard every worker of either name, its
+    /// in-memory session and Setup data, without a save. The wait is a park,
+    /// as an agent-data freeze uses: a worker answers it only once it takes
+    /// it off its queue, so the job before it has finished, its save
+    /// included. The chats are still served while the move waits, so a
+    /// worker can start meanwhile: after the parked workers report, the
+    /// workers are collected again under the worker map lock, and newcomers
+    /// are parked and waited for in the same `budget`. The parked workers
+    /// are let go only after the discard is queued, so their next job is the
+    /// discard. False when the budget ends first; then `parked` does not
+    /// run, nothing is discarded and the parked workers go on.
     pub(crate) async fn quiesce_chats(
         &self,
         names: &[(String, String)],
@@ -644,47 +647,87 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .iter()
                 .any(|(harness, session)| &key.harness == harness && &key.session == session)
         };
-        let (keys, running): (Vec<SessionRef>, Vec<mpsc::UnboundedSender<Job>>) = {
-            let workers = self.inner.workers.lock().expect("worker map");
-            let keys = workers.keys().filter(|key| named(key)).cloned().collect();
-            let running = workers
-                .iter()
-                .filter_map(|(key, slot)| match slot {
-                    Slot::Running(jobs) if named(key) => Some(jobs.clone()),
-                    _ => None,
-                })
-                .collect();
-            (keys, running)
-        };
-        let mut releases = Vec::new();
-        let mut reached = Vec::new();
-        for jobs in running {
-            let (at, here) = oneshot::channel();
-            let (release, until) = oneshot::channel();
-            if jobs.send(Job::Park { at, until }).is_ok() {
-                reached.push(here);
-                releases.push(release);
+        let deadline = tokio::time::Instant::now() + budget;
+        // The workers parked so far, by key, with the sender that names the
+        // worker (a key's slot may be a newer worker than the one parked).
+        let mut held: Vec<(SessionRef, mpsc::UnboundedSender<Job>, oneshot::Sender<()>)> =
+            Vec::new();
+        let mut parked = Some(parked);
+        loop {
+            // Checked here too: parks that answer at once must not keep the
+            // loop going past the budget.
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            let mut reached = Vec::new();
+            {
+                let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+                let mut workers = self.inner.workers.lock().expect("worker map");
+                let newcomers: Vec<(SessionRef, mpsc::UnboundedSender<Job>)> = workers
+                    .iter()
+                    .filter_map(|(key, slot)| match slot {
+                        Slot::Running(jobs)
+                            if named(key)
+                                && !held.iter().any(|(_, parked, _)| parked.same_channel(jobs)) =>
+                        {
+                            Some((key.clone(), jobs.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if newcomers.is_empty() {
+                    // Every worker of either name is parked (or quiet):
+                    // take the run hold and discard them, all under the
+                    // worker map lock, so no worker starts in between.
+                    (parked.take().expect("runs once"))();
+                    let keys: Vec<SessionRef> =
+                        workers.keys().filter(|key| named(key)).cloned().collect();
+                    for key in &keys {
+                        self.drop_session_in(
+                            &mut set_up,
+                            &mut workers,
+                            key,
+                            SessionDrop::LocalMove,
+                        );
+                    }
+                    drop(workers);
+                    drop(set_up);
+                    drop(held);
+                    return true;
+                }
+                for (key, jobs) in newcomers {
+                    let (at, here) = oneshot::channel();
+                    let (release, until) = oneshot::channel();
+                    // A worker that ended meanwhile drops its answer: it runs
+                    // nothing.
+                    if jobs.send(Job::Park { at, until }).is_ok() {
+                        reached.push(here);
+                    }
+                    held.push((key, jobs, release));
+                }
+            }
+            #[cfg(test)]
+            {
+                let pause = WHILE_QUIESCING
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|hook| hook());
+                if let Some(pause) = pause {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            let all = tokio::time::timeout_at(deadline, async {
+                for here in reached {
+                    let _ = here.await;
+                }
+            })
+            .await;
+            if all.is_err() {
+                // Dropping `held` lets the parked workers go on.
+                return false;
             }
         }
-        // A worker that ended meanwhile drops its answer: it runs nothing.
-        let reached_all = tokio::time::timeout(budget, async {
-            for here in reached {
-                let _ = here.await;
-            }
-        })
-        .await
-        .is_ok();
-        if reached_all {
-            parked();
-            let mut set_up = self.inner.set_up.lock().expect("setup sessions");
-            for key in &keys {
-                self.drop_session_locked(&mut set_up, key, SessionDrop::LocalMove);
-            }
-        }
-        // Released after the discard is queued, so a parked worker's next job
-        // is the discard.
-        drop(releases);
-        reached_all
     }
 
     /// An app read, refused for a session a move holds before the
@@ -822,6 +865,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         cause: SessionDrop<'_>,
     ) {
         let mut workers = self.inner.workers.lock().expect("worker map");
+        self.drop_session_in(set_up, &mut workers, session, cause);
+    }
+
+    /// [`Module::drop_session_locked`] for a caller that already holds the
+    /// worker map lock (taken after the Setup lock, as everywhere).
+    fn drop_session_in(
+        &self,
+        set_up: &mut HashMap<SessionRef, Option<String>>,
+        workers: &mut HashMap<SessionRef, Slot>,
+        session: &SessionRef,
+        cause: SessionDrop<'_>,
+    ) {
         // The app projection was built from the rows and views the move
         // took away or replaced. Do not let a later read reuse it.
         use crate::app_read::ForgetScope;
@@ -2902,6 +2957,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         });
     }
 }
+
+/// A test's hook, run each time a move has parked the workers it found and
+/// before it waits for them: it may start workers of the chats, and the
+/// pause it answers stands for the time their jobs take (paused clock).
+#[cfg(test)]
+type QuiesceHook = Box<dyn FnMut() -> Option<Duration> + Send>;
+
+#[cfg(test)]
+pub(crate) static WHILE_QUIESCING: std::sync::Mutex<Option<QuiesceHook>> =
+    std::sync::Mutex::new(None);
 
 /// A test's gate in one chat's worker, right before its end-of-job save:
 /// the worker says it got there and waits to be let go.

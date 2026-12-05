@@ -2,7 +2,7 @@
   "refusal": {
     "code": "list_forbidden",
     "detail": {
-      "cause": "caller_forbidden"
+      "cause": "compaction_not_permitted"
     },
     "message": "The runner thalamus does not let this module read list list-forbidden."
   },

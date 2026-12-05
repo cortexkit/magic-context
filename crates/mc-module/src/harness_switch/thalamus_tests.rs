@@ -57,11 +57,24 @@ fn list_ref() -> ListRef {
 }
 
 // The replies as the runner sent them, at the wire. The fake runner client
-// below passes each through the real client's envelope decoder, so these
-// recordings reach the reader exactly as they would from Thalamus.
+// below passes each through the real client's decoder, so these recordings
+// reach the reader as they would from Thalamus.
 fn inner(body: &[u8]) -> Vec<u8> {
     let page: Value = read_reply(body).unwrap();
     serde_json::to_vec(&page).unwrap()
+}
+
+// Thalamus's pinned v1 list-page replies predate the ruling of 5 December
+// that the compaction-runner route answers bare (W1.1 of
+// `cortexkit-role-compaction`) and still carry `{"result": …}`. Thalamus
+// re-records them bare. Until those files are pinned, this test helper takes
+// the page out of the pinned envelope; the unwrap is the test's, and goes
+// (one line in `Replay`) when the new files arrive.
+fn unwrap_pinned(body: &[u8]) -> Vec<u8> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(fields)) if fields.contains_key("result") => inner(body),
+        _ => body.to_vec(),
+    }
 }
 
 #[derive(Default)]
@@ -92,13 +105,13 @@ impl RunnerClient for Arc<Replay> {
         assert_eq!(chat, &source().session_ref());
         let frame = serde_json::from_slice(&wire::encode(list::LIST_PAGE, &request)).unwrap();
         self.calls.lock().unwrap().push(frame);
-        // What the real client does with a reply: take the page out of its
-        // `{"result": …}` envelope.
+        // What the real client does with a reply body.
         self.replies
             .lock()
             .unwrap()
             .pop_front()
             .expect("extra page request")
+            .map(|reply| unwrap_pinned(&reply))
             .and_then(|reply| crate::transport::decode_list_page(&reply))
     }
 
@@ -142,25 +155,23 @@ async fn read_list(replay: &Arc<Replay>) -> Result<Vec<u8>, Refusal> {
     list::read(replay, &source().session_ref(), &list_ref()).await
 }
 
-/// Both recorded page replies, unchanged, in their `{"result": …}` envelope,
-/// join to the list; a bare page at the wire is refused before the reader
-/// looks at it.
+/// Both recorded pages, through the real decoder, join to the list.
 #[tokio::test]
-async fn reader_takes_both_recorded_dispatcher_envelopes() {
+async fn reader_takes_both_recorded_pages() {
     let replay = Replay::new([Ok(FIRST.to_vec()), Ok(LAST.to_vec())]);
     let bytes = read_list(&replay).await.unwrap();
     assert_eq!(bytes.len() as u64, list_ref().bytes);
     assert!(replay.replies.lock().unwrap().is_empty());
+}
 
-    let replay = Replay::new([Ok(inner(FIRST)), Ok(LAST.to_vec())]);
-    let refusal = read_list(&replay).await.unwrap_err();
-    assert_eq!(refusal.code, "list_unreadable", "{refusal:?}");
-    assert_eq!(refusal.detail, Some(json!({"cause": "invalid_reply"})));
-    assert_eq!(
-        replay.replies.lock().unwrap().len(),
-        1,
-        "the refusal stopped the read"
-    );
+/// The page in a `{"result": …}` envelope is refused at the decoder: on
+/// the compaction-runner route a successful answer's body is the op's
+/// answer object itself (W1.1), so an envelope is not a page.
+#[test]
+fn a_page_in_a_result_envelope_is_refused_by_the_decoder() {
+    let error = crate::transport::decode_list_page(FIRST).unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("invalid_reply"));
+    assert!(crate::transport::decode_list_page(&inner(FIRST)).is_ok());
 }
 
 #[tokio::test]
@@ -382,7 +393,7 @@ fn assert_shape(recorded: &Value, actual: &Value) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn recorded_envelopes_reach_the_real_mover_through_the_service() {
+async fn recorded_pages_reach_the_real_mover_through_the_service() {
     let _serial = SERIAL.lock().await;
     let bytes = read_list(&Replay::payloads(1)).await.unwrap();
     let request = list::parse(&bytes, &source(), &destination()).unwrap();
@@ -447,4 +458,101 @@ async fn recorded_envelopes_reach_the_real_mover_through_the_service() {
     );
     assert_eq!(snapshot(path), kept);
     assert_eq!(pages.calls.lock().unwrap().len(), 4);
+}
+
+/// Thalamus's refusal of a list Model Runner serves, as recorded: the
+/// operation ends as a closed refusal (`list_unreadable`, the runner's code
+/// as the cause; the list was asked of the wrong runner, it is not gone),
+/// nothing is written to either store, and no hold stays.
+#[tokio::test(start_paused = true)]
+async fn a_list_served_by_the_destination_is_refused_by_thalamus_and_nothing_stays() {
+    let _serial = SERIAL.lock().await;
+    let body: &[u8] =
+        include_bytes!("../../testdata/thalamus-harness-switch-ops-v2/broca-list-page.reply.json");
+    let refused = || {
+        Err(crate::transport::runner_refusal_from_wire_for_test(
+            list::LIST_PAGE,
+            body,
+        ))
+    };
+    let refusal = read_list(&Replay::new([refused()])).await.unwrap_err();
+    assert_eq!(refusal.code, list::LIST_UNREADABLE, "{refusal:?}");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"cause": "harness_move_served_by_destination"}))
+    );
+
+    let bytes = read_list(&Replay::payloads(1)).await.unwrap();
+    let request = list::parse(&bytes, &source(), &destination()).unwrap();
+    let dir = fixture(&request);
+    let path = dir.path();
+    let module = service(path, Replay::new([refused()]));
+    let before = snapshot(path);
+    let refusal = settle(&module, MOVE_CHECK).await.unwrap_err();
+    assert_eq!(refusal.code, list::LIST_UNREADABLE, "{refusal:?}");
+    assert_eq!(snapshot(path), before);
+    let gate = module.journal().gate();
+    for chat in [source(), destination()] {
+        assert!(!gate.switch_held(&chat.harness, &chat.session), "{chat:?}");
+        assert_eq!(gate.check(&chat.session_ref()), Ok(()));
+    }
+}
+
+/// Every refusal the compaction contract names for `harness_move.list_page`
+/// (W5.8), fed to the service as the runner's error frame: each ends as one
+/// closed outcome with the runner's code kept, nothing is written to either
+/// store, and no hold stays.
+#[tokio::test(start_paused = true)]
+async fn each_list_page_refusal_of_the_contract_maps_to_one_outcome() {
+    let _serial = SERIAL.lock().await;
+    let bytes = read_list(&Replay::payloads(1)).await.unwrap();
+    let request = list::parse(&bytes, &source(), &destination()).unwrap();
+    for (code, outcome, cause) in [
+        (
+            "invalid_params",
+            list::LIST_UNREADABLE,
+            Some("invalid_params"),
+        ),
+        ("harness_move_list_gone", list::LIST_GONE, None),
+        (
+            "harness_move_served_by_destination",
+            list::LIST_UNREADABLE,
+            Some("harness_move_served_by_destination"),
+        ),
+        (
+            "compaction_not_permitted",
+            list::LIST_FORBIDDEN,
+            Some("compaction_not_permitted"),
+        ),
+        (
+            "unknown_method",
+            list::LIST_UNREADABLE,
+            Some("unknown_method"),
+        ),
+        // Still sent by Thalamus's pinned v1 recording.
+        (
+            "caller_forbidden",
+            list::LIST_FORBIDDEN,
+            Some("caller_forbidden"),
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({"code": code, "message": "refused"})).unwrap();
+        let error = crate::transport::runner_refusal_from_wire_for_test(list::LIST_PAGE, &body);
+        let dir = fixture(&request);
+        let path = dir.path();
+        let module = service(path, Replay::new([Err(error)]));
+        let before = snapshot(path);
+        let refusal = settle(&module, MOVE_CHECK).await.unwrap_err();
+        assert_eq!(refusal.code, outcome, "{code}: {refusal:?}");
+        assert_eq!(
+            refusal.detail,
+            cause.map(|cause| json!({"cause": cause})),
+            "{code}"
+        );
+        assert_eq!(snapshot(path), before, "{code}");
+        let gate = module.journal().gate();
+        for chat in [source(), destination()] {
+            assert!(!gate.switch_held(&chat.harness, &chat.session), "{code}");
+        }
+    }
 }

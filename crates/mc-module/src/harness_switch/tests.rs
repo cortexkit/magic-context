@@ -17,7 +17,7 @@ use cortexkit_role_compaction::read::{ReadPage, ReadRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::*;
 use crate::client::{Child, ClientError};
@@ -70,20 +70,31 @@ impl RunnerClient for Runner {
         let _ = open.wait_for(|open| *open).await;
         self.0.pages.fetch_add(1, Ordering::SeqCst);
         let id = request["list_id"].as_str().unwrap();
-        if id == "list-forbidden" {
-            return Err(ClientError::refused("caller_forbidden", "not this caller"));
+        let refused = |code: &str| Err(ClientError::refused(code, "refused"));
+        match id {
+            "list-forbidden" => return refused("compaction_not_permitted"),
+            "list-served-by-destination" => return refused("harness_move_served_by_destination"),
+            "list-unknown-method" => return refused("unknown_method"),
+            _ => {}
         }
         let Some(list) = self.0.lists.lock().unwrap().get(id).cloned() else {
             return Err(ClientError::refused(list::RUNNER_LIST_GONE, "no such list"));
         };
         let offset = request["offset"].as_u64().unwrap() as usize;
-        Ok(serde_json::to_vec(&json!({
+        let page = json!({
             "list_id": id,
             "offset": offset,
             "data_base64": base64::engine::general_purpose::STANDARD.encode(&list[offset..]),
             "next_offset": null,
-        }))
-        .unwrap())
+        });
+        // Each reply body goes through the real client's decoder, as on the
+        // wire; `list-enveloped` wraps its page as another route would.
+        let body = if id == "list-enveloped" {
+            json!({ "result": page })
+        } else {
+            page
+        };
+        crate::transport::decode_list_page(&serde_json::to_vec(&body).unwrap())
     }
 
     // A chat's own runner calls, for a worker of the chats: an empty
@@ -1082,6 +1093,128 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         }),
     ));
 
+    // A job of the chats does not finish within the 30 seconds.
+    let fixture = Fixture::new();
+    let slow = forward("switch-10");
+    assert_eq!(settle(&fixture, MOVE_CHECK, &slow).await, Ok(ok_check()));
+    let (reached, release) = stop_worker_save(destination());
+    fixture
+        .module
+        .setup(route(destination()), setup_request())
+        .unwrap();
+    reached.await.unwrap();
+    let refusal = settle(&fixture, MOVE_RUN, &slow).await.unwrap_err();
+    assert_eq!(refusal.detail, Some(json!({"cause": "session_busy"})));
+    samples.push((
+        "refusal-chat-held-session-busy.json",
+        refused(MOVE_RUN, &slow, &refusal),
+    ));
+    release.send(()).unwrap();
+
+    // The records of a move could not be read; a later operation could not
+    // read them either.
+    let fixture = Fixture::new();
+    let unread = forward("switch-11");
+    assert_eq!(settle(&fixture, MOVE_CHECK, &unread).await, Ok(ok_check()));
+    FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = settle(&fixture, MOVE_RUN, &unread).await.unwrap_err();
+    let again = forward("switch-12");
+    let refusal = settle(&fixture, MOVE_CHECK, &again).await.unwrap_err();
+    FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(first.code, MOVE_INCOMPLETE);
+    samples.push((
+        "refusal-move-incomplete-records-unread.json",
+        refused(MOVE_RUN, &unread, &first),
+    ));
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"cause": "move_records_unread", "rerun": true}))
+    );
+    samples.push((
+        "refusal-chat-held-records-unread.json",
+        refused(MOVE_CHECK, &again, &refusal),
+    ));
+    // A repeat after the new chat ran: the saved reply went with the new
+    // chat's first save, so the move answers where the chat went.
+    assert_eq!(
+        settle(&fixture, MOVE_RUN, &unread).await.unwrap()["state"],
+        "done"
+    );
+    fixture
+        .module
+        .setup(route(destination()), setup_request())
+        .unwrap();
+    fixture.module.idle(&destination()).await.unwrap();
+    let mut fixture = fixture;
+    fixture.restart();
+    let refusal = settle(&fixture, MOVE_RUN, &unread).await.unwrap_err();
+    assert_eq!(refusal.code, "session_already_moved");
+    samples.push((
+        "refusal-session-already-moved.json",
+        refused(MOVE_RUN, &unread, &refusal),
+    ));
+
+    // A move the operator's command started (and one it finished).
+    let fixture = Fixture::new();
+    let outside = forward("switch-13");
+    assert_eq!(settle(&fixture, MOVE_CHECK, &outside).await, Ok(ok_check()));
+    let moved_by_hand: crate::move_in::MoveRequest = serde_json::from_str(FORWARD).unwrap();
+    crate::move_in::tests::crash_after_phase("runner/state_save");
+    let _ = crate::move_in::move_in(
+        crate::context_db::ContextDb::open_for_move(&fixture.path("context.db")).unwrap(),
+        &crate::store::Store::open_for_move(&fixture.path("sessions.db")).unwrap(),
+        &crate::pass::Settings::default().into(),
+        &moved_by_hand,
+    )
+    .unwrap_err();
+    let refusal = settle(&fixture, MOVE_RUN, &outside).await.unwrap_err();
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"cause": "started_outside_service"}))
+    );
+    samples.push((
+        "refusal-chat-held-started-outside.json",
+        refused(MOVE_RUN, &outside, &refusal),
+    ));
+
+    // The task stopped before the mover wrote anything.
+    let fixture = Fixture::new();
+    let stopped_run = forward("switch-14");
+    assert_eq!(
+        settle(&fixture, MOVE_CHECK, &stopped_run).await,
+        Ok(ok_check())
+    );
+    *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| panic!("sample: stopped")));
+    let refusal = settle(&fixture, MOVE_RUN, &stopped_run).await.unwrap_err();
+    assert_eq!(refusal.code, "internal");
+    samples.push((
+        "refusal-internal.json",
+        refused(MOVE_RUN, &stopped_run, &refusal),
+    ));
+
+    // The runner refuses the page: the list is served by the other runner,
+    // or the runner holds no move lists.
+    let fixture = Fixture::new();
+    fixture
+        .lists
+        .lists
+        .lock()
+        .unwrap()
+        .insert("list-enveloped".into(), FORWARD.as_bytes().to_vec());
+    for (name, list_id) in [
+        (
+            "refusal-list-served-by-destination.json",
+            "list-served-by-destination",
+        ),
+        ("refusal-list-unknown-method.json", "list-unknown-method"),
+        ("refusal-list-envelope.json", "list-enveloped"),
+    ] {
+        let params = params("switch-15", list_id, FORWARD.as_bytes());
+        let refusal = settle(&fixture, MOVE_CHECK, &params).await.unwrap_err();
+        assert_eq!(refusal.code, list::LIST_UNREADABLE, "{name}");
+        samples.push((name, refused(MOVE_CHECK, &params, &refusal)));
+    }
+
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata")
         .join(SAMPLES);
@@ -1732,4 +1865,441 @@ async fn the_work_map_is_bounded() {
     );
     assert_eq!(fixture.pages(), pages + 2);
     assert_eq!(fixture.module.harness_switch().remembered(), 1);
+}
+
+// ---- Sticky holds, the service record's put-back, workers that start
+// while a move waits, and what a repeat answers once the new chat ran ----
+
+fn service_record(fixture: &Fixture) -> Option<String> {
+    Connection::open(fixture.path("context.db"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key = ?1",
+            [record_key("opencode2", "oc-synthetic")],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn write_service_record(fixture: &Fixture, to: Value, list_sha256: &str) {
+    Connection::open(fixture.path("context.db"))
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                record_key("opencode2", "oc-synthetic"),
+                json!({"version": 1, "to": to, "list_sha256": list_sha256}).to_string(),
+            ],
+        )
+        .unwrap();
+}
+
+/// Leave both names held sticky: the move finishes, and the read of its
+/// records afterwards fails.
+async fn sticky_after_a_finished_move(fixture: &Fixture) {
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await;
+    FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(refusal.unwrap_err().code, MOVE_INCOMPLETE);
+    for chat in [source(), destination()] {
+        assert!(fixture.gate().switch_held(&chat.harness, &chat.session));
+    }
+}
+
+/// Regression test: a check that meets a sticky hold reads the mover's
+/// records first. The move had finished, so afterwards the old name is
+/// refused as moved and its saves are fenced; the new chat is free.
+#[tokio::test]
+async fn closing_1205_a_check_takes_over_a_sticky_hold_and_frees_a_moved_chat() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    sticky_after_a_finished_move(&fixture).await;
+    let other = fixture.call(MOVE_CHECK, &forward("s2")).await;
+    assert_eq!(other.unwrap()["state"], "done");
+    let after = [source(), destination()].map(|chat| fixture.gate().check(&chat));
+    assert_eq!(
+        after[0].as_ref().unwrap_err().code,
+        crate::agent_data::SESSION_MOVED
+    );
+    assert_eq!(after[1], Ok(()));
+    let old_save = fixture
+        .module
+        .serving_store()
+        .unwrap()
+        .save(&source(), &crate::store::Durable::default());
+    assert!(
+        old_save.is_err(),
+        "a save of the moved-away name went through"
+    );
+    for chat in [source(), destination()] {
+        assert!(!fixture.gate().switch_held(&chat.harness, &chat.session));
+    }
+}
+
+/// A check that names only one of the sticky names (the old chat, toward
+/// another chat) also reads the records first; the old name then stays
+/// refused as moved, whatever the check itself answers.
+#[tokio::test]
+async fn a_check_naming_one_sticky_name_reads_the_records_first() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    sticky_after_a_finished_move(&fixture).await;
+    let mut elsewhere = forward("s3");
+    elsewhere["destination"]["session"] = "cc-elsewhere".into();
+    let answer = fixture.call(MOVE_CHECK, &elsewhere).await;
+    assert_eq!(answer.unwrap_err().code, list::LIST_MISMATCH);
+    assert_eq!(
+        fixture.gate().check(&source()).unwrap_err().code,
+        crate::agent_data::SESSION_MOVED
+    );
+    assert!(fixture
+        .module
+        .serving_store()
+        .unwrap()
+        .save(&source(), &crate::store::Durable::default())
+        .is_err());
+    // The sticky hold of the other name ended with the same read.
+    assert!(!fixture.gate().switch_held("claude-code", "cc-synthetic"));
+}
+
+/// When the records still cannot be read, the operation is refused as held
+/// with `rerun: true` and the names stay closed; a repeat that reads them
+/// finishes.
+#[tokio::test]
+async fn a_sticky_hold_stays_when_the_second_read_fails_too() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    sticky_after_a_finished_move(&fixture).await;
+    FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refusal = fixture.call(MOVE_CHECK, &forward("s2")).await;
+    FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
+    let refusal = refusal.unwrap_err();
+    assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"cause": "move_records_unread", "rerun": true}))
+    );
+    for chat in [source(), destination()] {
+        assert!(fixture.gate().switch_held(&chat.harness, &chat.session));
+        assert_eq!(
+            fixture.gate().check(&chat).unwrap_err().code,
+            crate::agent_data::SESSION_MOVING
+        );
+    }
+    assert_eq!(
+        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        "done"
+    );
+    assert_eq!(
+        fixture.gate().check(&source()).unwrap_err().code,
+        crate::agent_data::SESSION_MOVED
+    );
+}
+
+/// Regression test: a worker of the new chat's name that starts while the
+/// move waits for the old chat's job is parked and discarded too.
+#[tokio::test]
+async fn closing_1205_a_worker_started_while_the_move_waits_outlives_the_move() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    let (reached, release) = stop_worker_save(source());
+    let busy = fixture.module.clone();
+    let _busy = tokio::spawn(async move {
+        busy.tool_at(
+            &route(source()),
+            "ctx_reduce",
+            json!({"drop": "1"}),
+            false,
+            std::time::Instant::now(),
+        )
+        .await
+        .is_ok()
+    });
+    reached.await.unwrap();
+    let (quiescing, waiting) = tokio::sync::oneshot::channel();
+    *QUIESCING.lock().unwrap() = Some(quiescing);
+    let module = fixture.module.clone();
+    let run =
+        tokio::spawn(async move { handle(&module, &wire::encode(MOVE_RUN, &forward("s1"))).await });
+    waiting.await.unwrap();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!run.is_finished());
+    let other = SessionRef::new("broca", "claude-code", "cc-synthetic");
+    let _ = fixture
+        .module
+        .tool_at(
+            &route(other),
+            "ctx_reduce",
+            json!({"drop": "1"}),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+    assert!(fixture.module.has_worker("claude-code", "cc-synthetic"));
+    release.send(()).unwrap();
+    assert_eq!(run.await.unwrap().unwrap()["state"], "done");
+    assert!(
+        !fixture.module.has_worker("claude-code", "cc-synthetic"),
+        "a worker of the new chat's name started during the wait outlived the move"
+    );
+}
+
+/// Workers of the chats that keep starting while the move waits keep it
+/// from taking the run hold; when the budget ends first the move is refused
+/// `chat_held` with cause `session_busy`, and the mover wrote nothing.
+#[tokio::test(start_paused = true)]
+async fn a_move_refuses_when_workers_keep_starting_until_the_budget_ends() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    assert_eq!(
+        settle(&fixture, MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    let module = fixture.module.clone();
+    // One worker of the new chat's name before the move, so the move has
+    // one to park; each round then sees another start.
+    module
+        .setup(
+            route(SessionRef::new("runner-0", "claude-code", "cc-synthetic")),
+            setup_request(),
+        )
+        .unwrap();
+    let mut started = 0u32;
+    *crate::module::WHILE_QUIESCING.lock().unwrap() = Some(Box::new(move || {
+        started += 1;
+        let newcomer = SessionRef::new(format!("runner-{started}"), "claude-code", "cc-synthetic");
+        module.setup(route(newcomer), setup_request()).unwrap();
+        Some(std::time::Duration::from_secs(1))
+    }));
+    let before = dump(&fixture.path("context.db"));
+    let started_at = tokio::time::Instant::now();
+    let refusal = settle(&fixture, MOVE_RUN, &forward("s1")).await;
+    *crate::module::WHILE_QUIESCING.lock().unwrap() = None;
+    let refusal = refusal.unwrap_err();
+    assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
+    assert_eq!(refusal.detail, Some(json!({"cause": "session_busy"})));
+    assert!(started_at.elapsed() >= QUIESCE_BUDGET);
+    assert_eq!(dump(&fixture.path("context.db")), before);
+    for chat in [source(), destination()] {
+        assert!(!fixture.gate().switch_held(&chat.harness, &chat.session));
+        assert_eq!(fixture.gate().check(&chat), Ok(()));
+    }
+}
+
+/// The worker's own stop: a worker whose end-of-job save is fenced (a move
+/// took its chat while the job ran) ends itself and leaves no slot.
+#[tokio::test]
+async fn a_worker_whose_save_is_fenced_stops_and_leaves_no_slot() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    let (reached, release) = stop_worker_save(source());
+    let busy = fixture.module.clone();
+    let job = tokio::spawn(async move {
+        busy.tool_at(
+            &route(source()),
+            "ctx_reduce",
+            json!({"drop": "1"}),
+            false,
+            std::time::Instant::now(),
+        )
+        .await
+        .is_ok()
+    });
+    reached.await.unwrap();
+    let hold = fixture
+        .module
+        .journal()
+        .hold_for_switch(
+            &[("opencode2".into(), "oc-synthetic".into())],
+            SwitchKind::Check,
+            &destination(),
+        )
+        .unwrap();
+    fixture.module.journal().upgrade_switch(&hold);
+    release.send(()).unwrap();
+    let _ = job.await;
+    for _ in 0..100 {
+        if !fixture.module.has_worker("opencode2", "oc-synthetic") {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
+    drop(hold);
+}
+
+/// Regression test: a panic before the mover's first write puts the
+/// service's record back, so a move the operator's command then makes with
+/// the same list is not answered as this service's.
+#[tokio::test]
+async fn closing_1205_a_move_the_operator_made_is_answered_after_a_pre_write_panic() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    assert_eq!(service_record(&fixture), None);
+    *BEFORE_STORE_WORK.lock().unwrap() =
+        Some(Box::new(|| panic!("closing probe panic before any write")));
+    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    assert_eq!(refusal.code, "internal", "{refusal:?}");
+    assert_eq!(
+        service_record(&fixture),
+        None,
+        "a pre-write panic left the service record behind"
+    );
+    let request: crate::move_in::MoveRequest = serde_json::from_str(FORWARD).unwrap();
+    crate::move_in::move_in(
+        crate::context_db::ContextDb::open_for_move(&fixture.path("context.db")).unwrap(),
+        &crate::store::Store::open_for_move(&fixture.path("sessions.db")).unwrap(),
+        &crate::pass::Settings::default().into(),
+        &request,
+    )
+    .unwrap();
+    let refusal = fixture.call(MOVE_RUN, &forward("s2")).await.unwrap_err();
+    assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
+    assert_eq!(
+        refusal.detail,
+        Some(
+            json!({"moved_to": {"runner": "thalamus-harness", "harness": "claude-code", "session": "cc-synthetic"}})
+        )
+    );
+}
+
+/// A service record with no mover record is a stale claim: one naming
+/// another chat, or one naming this very move, is replaced and the move
+/// runs.
+#[tokio::test]
+async fn a_stale_service_record_does_not_refuse_the_real_move() {
+    let _serial = SERIAL.lock().await;
+    for stale in [
+        json!({"harness": "claude-code", "session": "cc-elsewhere", "runner": "thalamus-harness"}),
+        serde_json::to_value(destination_chat()).unwrap(),
+    ] {
+        let fixture = Fixture::new();
+        let sha = forward("s1")["list"]["sha256"].as_str().unwrap().to_owned();
+        let other = format!("{:x}", Sha256::digest(b"another list"));
+        let list = if stale["session"] == "cc-elsewhere" {
+            other
+        } else {
+            sha.clone()
+        };
+        write_service_record(&fixture, stale.clone(), &list);
+        assert_eq!(
+            fixture.call(MOVE_CHECK, &forward("s1")).await,
+            Ok(ok_check())
+        );
+        let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+        assert_eq!(moved["state"], "done", "{stale}: {moved}");
+        let record: Value = serde_json::from_str(&service_record(&fixture).unwrap()).unwrap();
+        assert_eq!(
+            record["to"],
+            serde_json::to_value(destination_chat()).unwrap()
+        );
+        assert_eq!(record["list_sha256"], sha.as_str());
+    }
+}
+
+/// The one accepted limit of the service record: the process died between
+/// writing the record and the mover's first write, the operator then moved
+/// the chat by hand with the byte-identical list, and the caller repeats.
+/// The service answers that move as done. The answer is true (the same
+/// list was moved, and the saved reply is the mover's own); closing this
+/// would need the mover to write the service's record itself.
+#[tokio::test]
+async fn limit_a_hand_move_of_the_same_list_after_a_crash_is_answered_as_done() {
+    let _serial = SERIAL.lock().await;
+    let mut fixture = Fixture::new();
+    let sha = forward("s1")["list"]["sha256"].as_str().unwrap().to_owned();
+    write_service_record(
+        &fixture,
+        serde_json::to_value(destination_chat()).unwrap(),
+        &sha,
+    );
+    let request: crate::move_in::MoveRequest = serde_json::from_str(FORWARD).unwrap();
+    let by_hand = crate::move_in::move_in(
+        crate::context_db::ContextDb::open_for_move(&fixture.path("context.db")).unwrap(),
+        &crate::store::Store::open_for_move(&fixture.path("sessions.db")).unwrap(),
+        &crate::pass::Settings::default().into(),
+        &request,
+    )
+    .unwrap();
+    fixture.restart();
+    let answer = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    assert_eq!(answer["state"], "done");
+    assert_eq!(answer["view"], serde_json::to_value(&by_hand.view).unwrap());
+}
+
+/// A repeat of a finished move after the new chat ran: the saved reply was
+/// dropped with the new chat's first save (its view is stale by then), so
+/// the identical call answers `session_already_moved`, naming the chat the
+/// old one moved to.
+#[tokio::test]
+async fn a_repeat_after_the_new_chat_ran_names_where_the_chat_moved() {
+    let _serial = SERIAL.lock().await;
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    assert_eq!(
+        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        "done"
+    );
+    fixture
+        .module
+        .setup(route(destination()), setup_request())
+        .unwrap();
+    fixture.module.idle(&destination()).await.unwrap();
+    fixture.restart();
+    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
+    assert_eq!(
+        refusal.detail,
+        Some(
+            json!({"moved_to": {"runner": "thalamus-harness", "harness": "claude-code", "session": "cc-synthetic"}})
+        )
+    );
+}
+
+/// The request's new chat, as the service names chats.
+fn destination_chat() -> Chat {
+    serde_json::from_value(forward("x")["destination"].clone()).unwrap()
+}
+
+/// A stale service record naming another chat, beside a move the
+/// operator's command finished to this request's destination: the record
+/// guards nothing (no move to the chat it names), so the store's move is
+/// one made outside the service, not a move of another list.
+#[tokio::test]
+async fn a_stale_record_beside_a_hand_move_is_not_this_services() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    write_service_record(
+        &fixture,
+        json!({"harness": "claude-code", "session": "cc-elsewhere", "runner": "thalamus-harness"}),
+        &format!("{:x}", Sha256::digest(b"another list")),
+    );
+    let request: crate::move_in::MoveRequest = serde_json::from_str(FORWARD).unwrap();
+    crate::move_in::move_in(
+        crate::context_db::ContextDb::open_for_move(&fixture.path("context.db")).unwrap(),
+        &crate::store::Store::open_for_move(&fixture.path("sessions.db")).unwrap(),
+        &crate::pass::Settings::default().into(),
+        &request,
+    )
+    .unwrap();
+    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
 }

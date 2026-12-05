@@ -46,6 +46,7 @@ pub const LIST_UNREADABLE: &str = "list_unreadable";
 
 /// One page as the runner answers it.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Page {
     list_id: String,
     offset: u64,
@@ -182,7 +183,8 @@ async fn read_pages<C: RunnerClient>(
     ))
 }
 
-/// A runner's refusal of a page as this service's refusal: a list it no
+/// A runner's refusal of a page as this service's refusal (the codes of
+/// `harness_move.list_page` in the compaction contract, W5.8): a list it no
 /// longer has is gone; a refusal of this caller is forbidden; anything else
 /// means the list could not be read. The runner's code is kept as the cause.
 fn runner_refusal(chat: &SessionRef, list: &ListRef, offset: u64, code: Option<&str>) -> Refusal {
@@ -192,10 +194,23 @@ fn runner_refusal(chat: &SessionRef, list: &ListRef, offset: u64, code: Option<&
             format!("The runner {} no longer has list {}.", chat.runner, list.id),
             None,
         ),
-        Some(code @ ("caller_forbidden" | "compaction_not_permitted")) => Refusal::new(
+        // `caller_forbidden` is what Thalamus's pinned v1 recording
+        // (`list-forbidden.reply.json`) still sends; the contract's code is
+        // `compaction_not_permitted`. Drop the first once that recording is
+        // replaced.
+        Some(code @ ("compaction_not_permitted" | "caller_forbidden")) => Refusal::new(
             LIST_FORBIDDEN,
             format!(
                 "The runner {} does not let this module read list {}.",
+                chat.runner, list.id
+            ),
+            Some(json!({"cause": code})),
+        ),
+        // Closed: the list was asked of a runner that does not serve it;
+        // repeating the same request cannot help.
+        Some(code @ ("harness_move_served_by_destination" | "unknown_method")) => unreadable(
+            format!(
+                "The runner {} does not serve list {}; the request names the wrong runner for it, and repeating it will not help.",
                 chat.runner, list.id
             ),
             Some(json!({"cause": code})),
