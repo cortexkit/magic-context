@@ -160,6 +160,10 @@ struct Inner<C> {
     /// worker does not spin.
     #[cfg(test)]
     worker_passes: AtomicUsize,
+    /// The chats whose wrap-up retry job a worker took and ran, so a test
+    /// can show a held or moved chat's deadline never ran.
+    #[cfg(test)]
+    wrapup_retries_run: Mutex<Vec<SessionRef>>,
     #[cfg(test)]
     worker_stretches_quiet: std::sync::atomic::AtomicBool,
 }
@@ -513,6 +517,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 #[cfg(test)]
                 worker_passes: AtomicUsize::new(0),
                 #[cfg(test)]
+                wrapup_retries_run: Mutex::new(Vec::new()),
+                #[cfg(test)]
                 worker_stretches_quiet: std::sync::atomic::AtomicBool::new(false),
             }),
             stretch_lifetime: Some(Arc::new(stretch_lifetime)),
@@ -634,6 +640,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     #[cfg(test)]
     pub(crate) fn serving_store(&self) -> Option<Arc<Store>> {
         self.inner.store.clone()
+    }
+
+    /// The chats whose wrap-up retry job a worker took and ran.
+    #[cfg(test)]
+    pub(crate) fn wrapup_retries_run(&self) -> Vec<SessionRef> {
+        self.inner
+            .wrapup_retries_run
+            .lock()
+            .expect("wrap-up retries")
+            .clone()
     }
 
     /// Whether any worker (running or quiet) is kept for this chat name.
@@ -2671,6 +2687,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                     Job::WrapupRetry(deadline) => {
+                        #[cfg(test)]
+                        inner
+                            .wrapup_retries_run
+                            .lock()
+                            .expect("wrap-up retries")
+                            .push(held_key.clone());
                         if let Some(session) = &mut session {
                             if let Some(work) = inner.stop_sessions.register_wrapup_retry(&held_key)
                             {

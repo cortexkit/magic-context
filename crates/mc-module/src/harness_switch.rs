@@ -721,7 +721,7 @@ where
 /// Hold both chat names for this operation, or refuse `chat_held`. A
 /// sticky hold on either name (a move whose records could not be read) is
 /// settled first ([`settle_sticky`]).
-async fn hold<C>(
+pub(crate) async fn hold<C>(
     module: &Module<C>,
     params: &MoveParams,
     kind: SwitchKind,
@@ -1005,6 +1005,75 @@ fn read_records(context_db: &std::path::Path, params: &MoveParams) -> Result<Rec
     Ok(Records { moves, started })
 }
 
+/// `move.run`'s step before the mover may start, on the hold it took: wait
+/// for the chats' workers under the hold that still lets them serve, so a
+/// job in flight finishes and saves; then, at an instant when every worker
+/// is parked, turn the hold into the run hold that stops all serving and
+/// discard the workers. `chat_held` (`session_busy`) when that did not
+/// happen within [`QUIESCE_BUDGET`]; nothing was written then.
+pub(crate) async fn quiesce_for_move<C>(
+    module: &Module<C>,
+    params: &MoveParams,
+    hold: &crate::agent_data::gate::SwitchHoldGuard,
+) -> Result<(), Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let parked = module
+        .quiesce_chats(&params.names(), QUIESCE_BUDGET, || {
+            module.journal().upgrade_switch(hold)
+        })
+        .await;
+    if parked {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        CHAT_HELD,
+        format!(
+            "A job of one of these chats did not finish within {} seconds; nothing was moved.",
+            QUIESCE_BUDGET.as_secs()
+        ),
+        Some(json!({"cause": "session_busy"})),
+    ))
+}
+
+/// `move.run`'s step once the mover's task ended, however it ended: read
+/// the mover's records and learn them as a Setup learns them, then let the
+/// hold go. If the records can't be read, whether the move started is
+/// unknown: the hold stays, sticky, so nothing serves these chats beside it
+/// until a later read succeeds or the module restarts, and the caller is
+/// told to repeat.
+pub(crate) async fn after_mover<C>(
+    module: &Module<C>,
+    params: &MoveParams,
+    hold: crate::agent_data::gate::SwitchHoldGuard,
+) -> Result<bool, Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let (context_db, _) = module.store_paths().ok_or_else(store_unavailable)?;
+    let read = params.clone();
+    let records = tokio::task::spawn_blocking(move || read_records(&context_db, &read))
+        .await
+        .unwrap_or_else(|_| Err("the read of the move records stopped".into()));
+    match records {
+        Ok(Records { moves, started }) => {
+            module.learn_local_moves(moves);
+            drop(hold);
+            Ok(started)
+        }
+        Err(error) => {
+            tracing::warn!(
+                switch_id = %params.switch_id,
+                %error,
+                "ck-mc: harness switch: could not read the move records after the mover returned"
+            );
+            hold.stick();
+            Err(incomplete())
+        }
+    }
+}
+
 /// `move.run`: hold both names, read the list again, turn the hold into a
 /// run hold, wait for and discard both chats' workers, tie the move to its
 /// list in the store, and run the mover on exactly those bytes. However the
@@ -1021,24 +1090,7 @@ where
     if let Some(quiescing) = QUIESCING.lock().unwrap().take() {
         let _ = quiescing.send(());
     }
-    // Wait for the chats' workers under the hold that still lets them serve,
-    // so a job in flight finishes and saves; then, before they are
-    // discarded, turn the hold into the run hold that stops all serving.
-    let parked = module
-        .quiesce_chats(&params.names(), QUIESCE_BUDGET, || {
-            module.journal().upgrade_switch(&hold)
-        })
-        .await;
-    if !parked {
-        return Err(Refusal::new(
-            CHAT_HELD,
-            format!(
-                "A job of one of these chats did not finish within {} seconds; nothing was moved.",
-                QUIESCE_BUDGET.as_secs()
-            ),
-            Some(json!({"cause": "session_busy"})),
-        ));
-    }
+    quiesce_for_move(module, &params, &hold).await?;
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let config = module.settings();
     let work = params.clone();
@@ -1120,32 +1172,11 @@ where
         moved.map_err(|refusal| with_moved_to(&context_db, &work.source, refusal))
     })
     .await;
-    let (context_db, _) = module.store_paths().ok_or_else(store_unavailable)?;
-    let read = params.clone();
-    let records = tokio::task::spawn_blocking(move || read_records(&context_db, &read))
-        .await
-        .unwrap_or_else(|_| Err("the read of the move records stopped".into()));
-    let records = match records {
-        Ok(records) => records,
-        Err(error) => {
-            tracing::warn!(
-                switch_id = %params.switch_id,
-                %error,
-                "ck-mc: harness switch: could not read the move records after the mover returned"
-            );
-            // Whether the move started is unknown: nothing may serve these
-            // chats beside it until a later read succeeds or the module
-            // restarts.
-            hold.stick();
-            return Err(incomplete());
-        }
-    };
-    module.learn_local_moves(records.moves);
-    drop(hold);
+    let move_started = after_mover(module, &params, hold).await?;
     let moved = match joined {
         Ok(moved) => moved?,
         // The task stopped (it panicked) after the move started.
-        Err(_) if records.started => return Err(incomplete()),
+        Err(_) if move_started => return Err(incomplete()),
         Err(error) => return Err(stopped(error)),
     };
     tracing::info!(
