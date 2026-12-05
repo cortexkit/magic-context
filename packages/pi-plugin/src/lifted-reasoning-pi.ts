@@ -25,7 +25,10 @@
 
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
-import { concatenateOutputText } from "./pi-responses-output-text";
+import {
+	concatenateOutputText,
+	isPiDropPlaceholder,
+} from "./pi-responses-output-text";
 import { ompHookCleanedText } from "./strip-tag-prefix";
 
 /**
@@ -234,12 +237,13 @@ const MAX_PIECE_TRIALS = 4096;
 /**
  * Read `itemText` as `entries` when some text entries carry the hook's
  * cleanup (`clean`). Such an entry takes the piece of the item text from where
- * the reading stands to some end, and the piece must be either exactly the
- * block's text or text that the hook's cleanup turns into exactly the block's
- * text: the model's own echoed tag notation and the white space the hook trims
- * are the only characters of the piece not compared one by one, because the
- * hook removed them from the block. Every other entry is read as
- * `matchLiftedItem` describes.
+ * the reading stands to some end, and the hook's cleanup of the piece must be
+ * exactly the block's text: the model's own echoed tag notation and the white
+ * space the hook trims are the only characters of the piece not compared one
+ * by one, because the hook removed them from the block. A piece that still
+ * holds notation or such white space while its block holds the same is
+ * refused, since the hook would have removed them. Every other entry is read
+ * as `matchLiftedItem` describes.
  *
  * A piece may end where the item text continues with a listed opening tag, at
  * the end of the item text, or right after the block's own text. Several ends
@@ -290,7 +294,7 @@ function readWithCleanedText(
 		for (const end of [...ends].sort((a, b) => a - b)) {
 			if (++trials > MAX_PIECE_TRIALS) return;
 			const piece = itemText.slice(position, end);
-			if (piece !== entry.text && entry.clean(piece) !== entry.text) continue;
+			if (entry.clean(piece) !== entry.text) continue;
 			pieces.set(index, [position, end]);
 			visit(index + 1, end, true);
 			pieces.delete(index);
@@ -415,7 +419,13 @@ export function matchLiftedMessage(
 				entry: {
 					kind: "text",
 					text: block.text.replace(TAG_LABEL, ""),
-					clean: (piece) => ompHookCleanedText(piece, provider),
+					// A drop placeholder is text Magic Context itself wrote into
+					// the stored item (`rewriteNativeAssistantTexts`); the hook never
+					// saw it, so it must equal its block as it stands.
+					clean: (piece) =>
+						isPiDropPlaceholder(piece)
+							? piece
+							: ompHookCleanedText(piece, provider),
 				},
 				contentIndex: index,
 			});

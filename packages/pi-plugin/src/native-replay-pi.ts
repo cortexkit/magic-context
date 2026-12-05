@@ -13,22 +13,19 @@ import {
 } from "./lifted-reasoning-pi";
 import {
 	concatenateOutputText,
+	isPiDropPlaceholder,
 	isPiResponsesTextPhase,
 } from "./pi-responses-output-text";
 import { isPiSystemEntry } from "./system-entry-pi";
 
-const DROP_PLACEHOLDER = /^\[dropped §\d+§\]$/u;
+export { isPiDropPlaceholder };
+
 const TAG_LABEL = /^§\d+§ /u;
 const RESPONSES_APIS = new Set([
 	"openai-responses",
 	"azure-openai-responses",
 	"openai-codex-responses",
 ]);
-
-/** The exact text a dropped part is sent as: `[dropped §N§]` and nothing else. */
-export function isPiDropPlaceholder(text: string): boolean {
-	return DROP_PLACEHOLDER.test(text);
-}
 
 /**
  * Whether Oh My Pi's replay of a native output text stands for a prepared

@@ -408,7 +408,12 @@ export function piResponsesAssistantTexts(
 					typeof message.provider === "string" ? message.provider : undefined,
 				);
 			const match = lifted?.find((entry) => entry.itemIndex === itemIndex);
-			if (match) {
+			// One unsigned block that holds no lifted span is left to the
+			// single-block relation below (`hookCleanedTextMatchesBlock`), as before.
+			if (
+				match &&
+				(identityMatches || match.textBlocks.length > 1 || match.spans.size > 0)
+			) {
 				signed = true;
 				blockCount = match.textBlocks.length;
 				if (match.pieces) unsigned = true;

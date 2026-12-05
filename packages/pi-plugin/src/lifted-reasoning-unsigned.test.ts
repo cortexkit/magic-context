@@ -542,6 +542,22 @@ describe("still refused", () => {
 		).toBeUndefined();
 	});
 
+	test("an unsigned block that still holds the notation its piece holds", () => {
+		// The hook would have removed the notation, so such a block is not its
+		// output, even though block and piece are equal.
+		const blocks = [
+			{ type: "thinking", thinking: "Plan." },
+			{ type: "text", text: "One §9§ more." },
+			{ type: "thinking", thinking: "Check." },
+			{ type: "text", text: "Two." },
+		];
+		const stored =
+			"<thinking>Plan.</thinking>One §9§ more.<thinking>Check.</thinking>Two.";
+		expect(
+			matchLiftedMessage(blocks, storedItems(stored), PROVIDER),
+		).toBeUndefined();
+	});
+
 	test("a stray </think> the host deleted from an unsigned piece", () => {
 		const segments: Segment[] = [
 			{ thinking: "Plan." },
