@@ -22,12 +22,16 @@ fn session(dir: &std::path::Path) -> (Session, Settings) {
 /// Keep a first turn over messages 1 to 4 whose run the runner named, as an
 /// earlier module process leaves it.
 fn keep_dispatched(session: &Session) {
-    keep_dispatched_as(session, false, false);
+    keep_dispatched_as(session, false, None);
 }
 
 /// [`keep_dispatched`], for a run that was (`wrapup`) a "Summarize history"
-/// attempt and whose timer firing charged a try (`charged_retry`).
-fn keep_dispatched_as(session: &Session, wrapup: bool, charged_retry: bool) {
+/// attempt and that spent `floor_lift` to start.
+pub(in crate::session) fn keep_dispatched_as(
+    session: &Session,
+    wrapup: bool,
+    floor_lift: Option<turn_one::FloorLift>,
+) {
     let pack =
         crate::summary::prompts::SummaryPrompts::for_context(session.memory_context.as_ref())
             .unwrap()
@@ -44,7 +48,7 @@ fn keep_dispatched_as(session: &Session, wrapup: bool, charged_retry: bool) {
         memory_pack: pack,
         source_digest: "digest".into(),
         wrapup,
-        charged_retry,
+        floor_lift,
         ..turn_one::Shape::default()
     };
     session
@@ -157,8 +161,8 @@ async fn a_chat_set_up_twice_in_one_process_looks_its_record_up_once() {
     let first = session
         .restart_follow(&settings)
         .expect("followed at the first Setup");
-    // The follow ended with the run's outcome still unknown: the record
-    // stays open for a later process.
+    // The follow gave its run up: the record is superseded, and nothing is
+    // left for this process to look up.
     session
         .summary_finished(&client, &settings, Ok(None), 1)
         .await;
@@ -293,11 +297,7 @@ async fn end_sent_and_followed(
             // Setup reads the index and arms the wrap-up's timer.
             new.index_ready = old.index_ready;
             new.wrapup_timer_ready = true;
-            keep_dispatched_as(
-                &new,
-                request.trigger == Some("wrapup"),
-                request.charged_retry,
-            );
+            keep_dispatched_as(&new, request.trigger == Some("wrapup"), None);
             let _follow = new.restart_follow(&settings).expect("the run is followed");
             new.summary_finished(&client, &settings, result(), NOW)
                 .await;
@@ -326,33 +326,6 @@ async fn a_followed_wrapup_run_that_is_stopped_leaves_the_saved_mark() {
     assert_eq!(sent, followed);
 }
 
-/// A followed run whose timer firing charged a try and that meets a wait
-/// without using the model gives the try back once, as the sent run does.
-#[tokio::test(start_paused = true)]
-async fn a_followed_timer_run_that_met_a_free_wait_gives_its_try_back_once() {
-    let (sent, followed) = end_sent_and_followed(Started::ByTimer, || {
-        Err(run::SummaryError::AccountWait(wait_until(NOW + 60_000)))
-    })
-    .await;
-    assert_eq!(tries(&followed), 0, "{followed}");
-    assert_eq!(sent, followed);
-}
-
-/// A followed timer run that used the model and then met a wait keeps the
-/// one try its firing charged: it counts once toward the six.
-#[tokio::test(start_paused = true)]
-async fn a_followed_timer_run_that_met_a_paid_wait_counts_once_toward_six() {
-    let (sent, followed) = end_sent_and_followed(Started::ByTimer, || {
-        Err(run::SummaryError::PaidThenWait {
-            error: "paid".into(),
-            wait: wait_until(NOW + 60_000),
-        })
-    })
-    .await;
-    assert_eq!(tries(&followed), 1, "{followed}");
-    assert_eq!(sent, followed);
-}
-
 /// A followed ordinary run sets no mark on a stop and touches no wrap-up
 /// counter.
 #[tokio::test(start_paused = true)]
@@ -368,33 +341,184 @@ async fn a_followed_ordinary_run_that_is_stopped_sets_no_wrapup_mark() {
     assert_eq!(sent, followed);
 }
 
-/// A followed run that found nothing usable still wakes the wrap-up it kept
-/// from starting, as any run in flight that did not publish, and records no
-/// lack of progress against the history.
+/// A followed run that gives its run up leaves the chat's saved state as
+/// the restart left it, byte for byte: the wrap-up's retry state, the
+/// failure marks, the drain and the account wait. The wrap-up's timer is
+/// then armed as after a restart without a follow, and the ordinary planner
+/// starts one run.
 #[tokio::test(start_paused = true)]
-async fn a_followed_run_given_up_still_wakes_the_wrapup_and_records_no_lack_of_progress() {
+async fn a_followed_run_given_up_leaves_the_chat_as_the_restart_left_it() {
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            for wrapup in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, settings) = session(dir.path());
+                if wrapup {
+                    with_wrapup(&mut session);
+                }
+                // What the earlier process saved, and a wait this process met.
+                session.app.failures = 2;
+                session.app.failures_since_success = 1;
+                session.drain.spent = 600;
+                session.account_wait = Some(crate::summary::account_wait::Waiting::new(
+                    wait_until(NOW + 60_000),
+                    None,
+                ));
+                keep_dispatched_as(&session, wrapup, None);
+                let saved = serde_json::to_value(session.durable()).unwrap();
+                let waiting = session.account_wait.clone();
+                let _follow = session.restart_follow(&settings).unwrap();
+                assert!(
+                    session.wrapup_retry_deadline().is_none(),
+                    "a run is in flight"
+                );
+                session
+                    .summary_finished(&client, &settings, Ok(None), NOW)
+                    .await;
+                assert_eq!(
+                    serde_json::to_value(session.durable()).unwrap(),
+                    saved,
+                    "wrapup {wrapup}"
+                );
+                assert_eq!(session.account_wait, waiting, "wrapup {wrapup}");
+                assert!(session.no_progress.is_none());
+                assert!(!session.wrapup_attempt);
+                if wrapup {
+                    // The session worker restores the schedule after each
+                    // job, as after the Setup of a restart without a follow.
+                    session.account_wait = None;
+                    session.restore_wrapup_retry_schedule(NOW);
+                    assert!(
+                        session.wrapup_retry_deadline().is_some(),
+                        "the wrap-up's timer is armed again"
+                    );
+                    let next = session
+                        .summary_due(&settings)
+                        .expect("the ordinary path starts a run");
+                    assert_eq!(next.from, 1);
+                    assert!(next.follow.is_none(), "a sent run");
+                    assert!(session.summary_due(&settings).is_none(), "one run");
+                }
+            }
+        })
+        .await;
+}
+
+/// The drain's spend is saved when a run starts and is not given back when
+/// a later process gives the run up: that share of the summary budget stays
+/// spent, a kept limit.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_given_up_leaves_the_drain_spent() {
     let client = Client::new(Answer::RefuseSend);
     let dir = tempfile::tempdir().unwrap();
     let (mut session, settings) = session(dir.path());
+    session.drain.spent = 600;
+    keep_dispatched(&session);
+    let _follow = session.restart_follow(&settings).unwrap();
+    session
+        .summary_finished(&client, &settings, Ok(None), NOW)
+        .await;
+    assert_eq!(session.drain.spent, 600);
+}
+
+/// A followed "Summarize history" run that publishes counts as that
+/// wrap-up's run; a followed ordinary run that publishes does not.
+#[tokio::test(start_paused = true)]
+async fn a_followed_wrapup_run_that_publishes_counts_as_the_wrapups_run() {
     crate::summary::account_wait::TEST_NOW_MS
         .scope(NOW, async {
-            with_wrapup(&mut session);
-            keep_dispatched(&session);
-            let _follow = session.restart_follow(&settings).unwrap();
-            assert!(
-                session.wrapup_retry_deadline().is_none(),
-                "a run is in flight"
-            );
-            session
-                .summary_finished(&client, &settings, Ok(None), NOW)
-                .await;
-            assert!(session.no_progress.is_none());
-            assert!(
-                session.wrapup_retry_deadline().is_some(),
-                "the wrap-up gets its wake-up"
-            );
+            for wrapup in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, settings) = session(dir.path());
+                with_wrapup(&mut session);
+                let total = session.index.entries().len() as u64;
+                session.summarizer_status.get_or_insert_default().wrapup =
+                    Some(crate::app_read::summarizer::Wrapup::new(NOW, 1, total));
+                keep_dispatched_as(&session, wrapup, None);
+                let _follow = session.restart_follow(&settings).expect("followed");
+                assert_eq!(session.wrapup_attempt, wrapup);
+                let client =
+                    Client::new(Answer::RefuseSend).with_entries(session.index.entries().to_vec());
+                let result = published(&session, 1, 5);
+                session
+                    .summary_finished(&client, &settings, Ok(Some(result)), NOW)
+                    .await;
+                assert_eq!(session.summarized_through(), Some(4), "published");
+                let runs_done = session
+                    .summarizer_status
+                    .as_ref()
+                    .and_then(|status| status.wrapup.as_ref())
+                    .map(|wrapup| wrapup.runs_done);
+                assert_eq!(runs_done, Some(u64::from(wrapup)), "wrapup {wrapup}");
+            }
         })
         .await;
+}
+
+/// The answer a follow validated over messages `from..until`, for the send
+/// record the session's follow names.
+fn published(session: &Session, from: u64, until: u64) -> run::Summarized {
+    let compartment = serde_json::from_value(serde_json::json!({
+        "sequence": session.summaries.len(), "start_message": from, "end_message": until - 1,
+        "start_message_id": format!("m{from}"), "end_message_id": format!("m{}", until - 1),
+        "title": "Earlier work", "content": "A summary of the earlier work.", "p1": "Earlier work."
+    }))
+    .unwrap();
+    let send = session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| -> rusqlite::Result<turn_one::Send> {
+            let stage: String = conn.query_row(
+                "SELECT stage_key FROM memory_stage_attempts WHERE stage = 'turn_one'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(turn_one::inherited(conn, &stage)?.expect("open").send)
+        })
+        .unwrap();
+    run::Summarized {
+        telemetry: None,
+        validated: crate::summary::validate::ValidatedChunk {
+            compartments: vec![compartment],
+            ..Default::default()
+        },
+        source: run::PublicationSource::new(from, until, session.index.entries()),
+        publication: Some(turn_one::Publication {
+            send,
+            project: session.writable_memory_level().unwrap().into(),
+            session: session.key.session.clone(),
+            blocks: Vec::new(),
+            candidates: Vec::new(),
+        }),
+        continuation: None,
+    }
+}
+
+/// A followed run that publishes keeps the lift its earlier process spent.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_that_publishes_keeps_its_floor_lift_spent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    session.floor_lifted_for = Some("m1".into());
+    keep_dispatched_as(
+        &session,
+        false,
+        Some(turn_one::FloorLift {
+            mark: Some((1, "m1".into())),
+            lifted_before: Some("previous-prompt".into()),
+        }),
+    );
+    let _follow = session.restart_follow(&settings).expect("followed");
+    let client = Client::new(Answer::RefuseSend).with_entries(session.index.entries().to_vec());
+    let result = published(&session, 1, 5);
+    session
+        .summary_finished(&client, &settings, Ok(Some(result)), NOW)
+        .await;
+    assert_eq!(session.summarized_through(), Some(4), "published");
+    assert!(session.floor_pending_for.is_none());
+    assert_eq!(session.floor_lifted_for.as_deref(), Some("m1"));
 }
 
 /// The send record says the run was a wrap-up attempt, but the chat's saved
@@ -403,11 +527,10 @@ async fn a_followed_run_given_up_still_wakes_the_wrapup_and_records_no_lack_of_p
 async fn a_followed_wrapup_run_without_a_saved_wrapup_ends_as_an_ordinary_run() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, settings) = session(dir.path());
-    keep_dispatched_as(&session, true, true);
+    keep_dispatched_as(&session, true, None);
     let log = crate::test_log::capture();
     let _follow = session.restart_follow(&settings).expect("followed");
     assert!(!session.wrapup_attempt);
-    assert!(!session.wrapup_charged_retry);
     assert!(log
         .text()
         .contains("a followed wrap-up run has no wrap-up saved to count for"));
@@ -441,12 +564,14 @@ async fn a_followed_run_reads_as_running_and_a_cold_chat_before_setup_shows_no_r
 }
 
 /// Three fixed sequences of six charged timer runs that each use the model
-/// and then meet a wait, with a restart during the first, third or sixth:
-/// the run in flight is followed, and the wrap-up allows six such runs in
-/// all, not one more. (No generated-sequence test of the six-run bound is
-/// available to insert restarts into.)
+/// and then meet a wait, with a restart during the first, third or sixth.
+/// The run in flight is followed and gives its run up (the follow only takes
+/// a finished answer); the try its timer firing charged before the restart
+/// stays charged, and the wrap-up allows six charged runs in all, not one
+/// more. (No generated-sequence test of the six-run bound is available to
+/// insert restarts into.)
 #[tokio::test(start_paused = true)]
-async fn six_paid_timer_runs_with_a_restart_among_them_allow_no_seventh() {
+async fn six_charged_timer_runs_with_a_restart_among_them_allow_no_seventh() {
     let client = Client::new(Answer::RefuseSend);
     for restart_at in [1, 3, 6] {
         crate::summary::account_wait::TEST_NOW_MS
@@ -484,19 +609,25 @@ async fn six_paid_timer_runs_with_a_restart_among_them_allow_no_seventh() {
                         chat.wrapup_charged_retry = false;
                         chat.reservation = None;
                         chat.run_start = None;
-                        keep_dispatched_as(
-                            &chat,
-                            request.trigger == Some("wrapup"),
-                            request.charged_retry,
-                        );
+                        keep_dispatched_as(&chat, request.trigger == Some("wrapup"), None);
                         let _follow = chat.restart_follow(&settings).expect("followed");
-                    }
-                    chat.summary_finished(&client, &settings, paid(deadline.at_ms), deadline.at_ms)
+                        chat.summary_finished(&client, &settings, Ok(None), deadline.at_ms)
+                            .await;
+                        // As the session worker does after each job.
+                        chat.restore_wrapup_retry_schedule(deadline.at_ms);
+                    } else {
+                        chat.summary_finished(
+                            &client,
+                            &settings,
+                            paid(deadline.at_ms),
+                            deadline.at_ms,
+                        )
                         .await;
+                    }
                 }
                 assert!(
                     chat.wrapup_retry_deadline().is_none(),
-                    "a seventh paid run is not allowed (restart at {restart_at})"
+                    "a seventh charged run is not allowed (restart at {restart_at})"
                 );
                 assert!(chat.wrapup_target.is_some());
             })

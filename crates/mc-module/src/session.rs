@@ -235,9 +235,10 @@ pub struct Session {
     /// A summarizer run is in progress.
     summarizing: bool,
     /// The run in progress sends nothing: it follows a first turn an earlier
-    /// module process sent ([`Session::restart_follow`]). When it ends with
-    /// nothing to publish, the next pass sends at once.
-    following_restart: bool,
+    /// module process sent ([`Session::restart_follow`]). It holds what the
+    /// follow changed when it began, so a follow that gives its run up leaves
+    /// the chat as the restart left it.
+    following_restart: Option<FollowStart>,
     /// Set by a full history fold or summary publication, then consumed by
     /// the session worker to queue a stretch check outside the request pass.
     stretch_check_pending: bool,
@@ -722,6 +723,15 @@ struct RunStart {
     emergency: bool,
 }
 
+/// The chat's wrap-up retry state as it was when a follow began, which
+/// starting the follow's run changed.
+#[derive(Clone)]
+struct FollowStart {
+    wrapup_retry: Option<wrapup_retry::Retry>,
+    /// Whether the account wait, if any, was already marked retried.
+    wait_retried: Option<bool>,
+}
+
 /// A floor lift a summary run spent when it started.
 #[derive(Clone)]
 struct SpentLift {
@@ -729,6 +739,26 @@ struct SpentLift {
     mark: Option<(u64, String)>,
     /// The prompt the floor was lifted for before the run.
     lifted_before: Option<String>,
+}
+
+// The same lift as a first turn's send record keeps it, so a later module
+// process can give it back.
+impl From<crate::summary::two_pass::turn_one::FloorLift> for SpentLift {
+    fn from(lift: crate::summary::two_pass::turn_one::FloorLift) -> Self {
+        Self {
+            mark: lift.mark,
+            lifted_before: lift.lifted_before,
+        }
+    }
+}
+
+impl From<SpentLift> for crate::summary::two_pass::turn_one::FloorLift {
+    fn from(lift: SpentLift) -> Self {
+        Self {
+            mark: lift.mark,
+            lifted_before: lift.lifted_before,
+        }
+    }
 }
 
 /// How the account wait lets a summary run start

@@ -142,6 +142,11 @@ impl Session {
             self.floor_lifted_for = prompt.map(|(_, mid)| mid);
         }
         let mut request = self.begin_summary(settings, from, until, force, false);
+        request.floor_lift = self
+            .run_start
+            .as_ref()
+            .and_then(|start| start.lift.clone())
+            .map(Into::into);
         request.trigger = Some(match reason {
             trigger::Reason::Proactive => "proactive",
             trigger::Reason::CommitClusters => "commit_clusters",
@@ -491,7 +496,7 @@ impl Session {
             keep_subagents: settings.keep_subagents,
             agent_id: self.agent_id.clone(),
             follow: None,
-            charged_retry: false,
+            floor_lift: None,
         }
     }
 
@@ -512,15 +517,28 @@ impl Session {
         let prompts =
             crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
                 .ok()?;
-        let follow = crate::summary::follow::inherited(
+        let follow = match crate::summary::follow::inherited(
             &db,
             &self.key,
             from,
             self.cut_ordinal(),
             prompts.categories.pack(),
-        )?;
+        )? {
+            crate::summary::follow::Inherited::Follow(follow) => follow,
+            crate::summary::follow::Inherited::GivenUp(lift) => {
+                self.restore_floor_lift(lift.map(SpentLift::from));
+                return None;
+            }
+        };
         let (first, last) = follow.chunk();
         let emergency = follow.emergency();
+        // Starting the run changes the wrap-up's retry state and marks an
+        // account wait as retried; a follow that gives its run up puts both
+        // back ([`Self::summary_finished`]).
+        let start = FollowStart {
+            wrapup_retry: self.wrapup_retry.clone(),
+            wait_retried: self.account_wait.as_ref().map(|wait| wait.retried),
+        };
         let mut request = self.begin_summary(
             settings,
             first,
@@ -528,19 +546,19 @@ impl Session {
             emergency,
             follow.force_keep_last_compartment(),
         );
-        self.following_restart = true;
+        self.following_restart = Some(start);
+        // A floor lift the earlier process spent for this run is spent here
+        // too: a run given up gives it back, a published one keeps it spent.
         self.run_start = Some(RunStart {
-            lift: None,
+            lift: follow.floor_lift().cloned().map(SpentLift::from),
             emergency,
         });
         // The followed run is the run the earlier process sent: when that
-        // was a "Summarize history" attempt, its end counts for the wrap-up,
-        // a stop of it keeps the wrap-up's timer off, and a try its timer
-        // charged is given back on a free wait, as for the sent run.
+        // was a "Summarize history" attempt, a publication from it counts as
+        // that wrap-up's run, and a stop of it keeps the wrap-up's timer off.
         if follow.wrapup() {
             if self.wrapup_target.is_some() {
                 self.wrapup_attempt = true;
-                self.wrapup_charged_retry = follow.charged_retry();
             } else {
                 tracing::info!(
                     session = %self.key.session,
@@ -872,13 +890,20 @@ impl Session {
                 }
                 self.restore_floor_lift(lift);
                 // A run that followed an earlier process's first turn and
-                // found nothing usable says nothing about the history: the
-                // next pass sends it again.
-                if !following_restart {
-                    self.record_no_progress(settings);
+                // gave it up leaves the chat as the restart left it, the
+                // floor lift that run spent given back: the next ordinary
+                // pass decides what to send.
+                if let Some(start) = following_restart {
+                    self.wrapup_retry = start.wrapup_retry;
+                    if let (Some(wait), Some(retried)) =
+                        (&mut self.account_wait, start.wait_retried)
+                    {
+                        wait.retried = retried;
+                    }
+                    self.wrapup_attempt = false;
+                    return None;
                 }
-                // A wrap-up the run kept from starting still needs its wake-up,
-                // as after any run in flight that did not publish.
+                self.record_no_progress(settings);
                 self.wrapup_without_publication(now_ms, Cause::Empty);
                 return None;
             }
@@ -1303,4 +1328,4 @@ mod refused_memory_tests;
 
 #[cfg(test)]
 #[path = "restart_follow_tests.rs"]
-mod restart_follow_tests;
+pub(super) mod restart_follow_tests;

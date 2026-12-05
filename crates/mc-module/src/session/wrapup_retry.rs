@@ -308,14 +308,11 @@ impl Session {
             return None;
         }
         let try_number = retry.tries;
-        let mut request = self
+        let request = self
             .command_managed()
             .then(|| self.wrapup_summary_due_at(settings, Some(now)))
             .flatten()?;
         self.wrapup_charged_retry = true;
-        // Kept with the run's send record, so a module process that follows
-        // the run after a restart gives the try back as this one would.
-        request.charged_retry = true;
         tracing::info!(
             try_number,
             cause = deadline.cause.name(),

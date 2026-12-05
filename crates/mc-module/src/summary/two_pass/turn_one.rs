@@ -92,12 +92,43 @@ pub struct Shape {
     /// messages were read up to it and the prompt was fitted with it, so a
     /// later process rebuilds the same prompt from the same range.
     pub until: u64,
-    /// The run was started by "Summarize history" (the wrap-up), and
-    /// whether the wrap-up's retry timer firing charged one of its tries:
-    /// the end of the run counts and gives back as for the run that was
-    /// sent.
+    /// The run was started by "Summarize history" (the wrap-up): a
+    /// publication from it counts as that wrap-up's run, as for the run that
+    /// was sent.
     pub wrapup: bool,
-    pub charged_retry: bool,
+    /// The floor lift the run spent when it started, if it spent one: a run
+    /// a later process gives up gives it back.
+    pub floor_lift: Option<FloorLift>,
+}
+
+/// A floor lift a run spent: the mark it took (an ordinal and a message
+/// id), and the id of the prompt the floor was lifted for before the run.
+/// Ids only, no text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FloorLift {
+    pub mark: Option<(u64, String)>,
+    pub lifted_before: Option<String>,
+}
+
+impl FloorLift {
+    fn value(&self) -> Value {
+        json!({"mark": self.mark, "liftedBefore": self.lifted_before})
+    }
+
+    fn read(value: &Value) -> Option<Self> {
+        let mark = match &value["mark"] {
+            Value::Null => None,
+            mark => Some((mark[0].as_u64()?, mark[1].as_str()?.to_owned())),
+        };
+        let lifted_before = match &value["liftedBefore"] {
+            Value::Null => None,
+            before => Some(before.as_str()?.to_owned()),
+        };
+        Some(Self {
+            mark,
+            lifted_before,
+        })
+    }
 }
 
 impl Shape {
@@ -120,7 +151,7 @@ impl Shape {
             "sourceDigest": self.source_digest,
             "until": self.until,
             "wrapup": self.wrapup,
-            "chargedRetry": self.charged_retry,
+            "floorLift": self.floor_lift.as_ref().map(FloorLift::value),
             "moduleRun": module_run(),
         });
         if let (Some(request), Value::Object(fields)) = (request.as_object_mut(), fields) {
@@ -150,7 +181,12 @@ impl Shape {
             source_digest: text("sourceDigest")?,
             until: number("until")?,
             wrapup: flag("wrapup")?,
-            charged_retry: flag("chargedRetry")?,
+            // Present in every record this build writes: `null` when the run
+            // spent no lift.
+            floor_lift: match request.get("floorLift")? {
+                Value::Null => None,
+                lift => Some(FloorLift::read(lift)?),
+            },
         })
     }
 }

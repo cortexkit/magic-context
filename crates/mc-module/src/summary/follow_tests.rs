@@ -93,6 +93,14 @@ struct Runner {
     temperature_reads: Mutex<usize>,
     /// Answer the first send `not_delivered`, so the module resends it.
     not_delivered_first: Mutex<bool>,
+    /// How many transcript reads the runner answered.
+    transcript_reads: Mutex<usize>,
+    /// Refuse transcript reads.
+    transcript_fails: Mutex<bool>,
+    /// Hold the next transcript read for good, after signalling
+    /// `transcript_started`.
+    transcript_pause: Mutex<bool>,
+    transcript_started: tokio::sync::Notify,
     selects: Mutex<usize>,
     /// Every report body received, in order.
     received: Mutex<Vec<Value>>,
@@ -126,6 +134,10 @@ impl Runner {
             temperature: Mutex::new(false),
             temperature_reads: Mutex::new(0),
             not_delivered_first: Mutex::new(false),
+            transcript_reads: Mutex::new(0),
+            transcript_fails: Mutex::new(false),
+            transcript_pause: Mutex::new(false),
+            transcript_started: tokio::sync::Notify::new(),
             selects: Mutex::new(0),
             received: Mutex::default(),
             routed: Mutex::default(),
@@ -215,6 +227,14 @@ fn entries(topic: &str) -> Vec<Entry> {
 
 impl RunnerClient for Runner {
     async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+        *self.transcript_reads.lock().unwrap() += 1;
+        if std::mem::take(&mut *self.transcript_pause.lock().unwrap()) {
+            self.transcript_started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if *self.transcript_fails.lock().unwrap() {
+            return Err(ClientError::new("session.read unavailable"));
+        }
         let Select::After { after_ordinal, .. } = request.select else {
             panic!("expected a transcript range read");
         };
@@ -504,9 +524,24 @@ fn states_of(db: &ContextDb) -> Vec<String> {
     records(db).into_iter().map(|(state, ..)| state).collect()
 }
 
+/// The record a new process follows for the session at Setup, if any: a
+/// record given up at Setup gives none.
+fn follow_of(
+    db: &ContextDb,
+    job: &Request,
+    from: u64,
+    cut: Option<u64>,
+    pack: Option<&str>,
+) -> Option<Follow> {
+    match inherited(db, &job.session, from, cut, pack)? {
+        Inherited::Follow(follow) => Some(follow),
+        Inherited::GivenUp(_) => None,
+    }
+}
+
 /// The run that follows the record a new process finds for the session.
 fn following(db: &ContextDb, job: &Request) -> Option<Request> {
-    let follow = inherited(db, &job.session, job.from, None, pack().as_deref())?;
+    let follow = follow_of(db, job, job.from, None, pack().as_deref())?;
     let mut request = job.clone();
     let (_, last) = follow.chunk();
     request.until = last + 1;
@@ -635,20 +670,21 @@ async fn a_run_still_active_is_waited_for_then_published() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_run_is_given_up_counted_once_and_sent_again_by_the_next_pass() {
+async fn a_failed_run_is_given_up_unreported_and_sent_again_by_the_next_pass() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Failed);
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let request = following(&db, &job).unwrap();
-    let error = run::run(&runner, Some(&db), &request).await.unwrap_err();
-    assert!(
-        matches!(&error, SummaryError::Failed(error) if error.contains("ended without completing")),
-        "{error:?}"
-    );
+    let log = crate::test_log::capture();
+    // Nothing for the session to handle: the ordinary path decides.
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(log.text().contains("reason=run_not_completed"));
     assert_eq!(runner.sends(), 1);
-    assert_eq!(runner.reports().len(), 1);
-    assert_eq!(runner.reports()[0].0, Outcome::Failed);
+    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
     assert_eq!(states_of(&db), ["superseded"]);
     assert!(following(&db, &job).is_none());
     *runner.end.lock().unwrap() = End::Completed;
@@ -713,20 +749,20 @@ async fn a_chunk_whose_messages_changed_is_given_up() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_invalid_reply_is_given_up_and_charged_to_its_route_only() {
+async fn an_invalid_reply_is_given_up_unreported() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Invalid);
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let request = following(&db, &job).unwrap();
-    // The failure of the run, as for the process that sent it.
-    assert!(matches!(
-        run::run(&runner, Some(&db), &request).await,
-        Err(SummaryError::Failed(_))
-    ));
+    let log = crate::test_log::capture();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(log.text().contains("reason=reply_invalid"));
     assert_eq!(states_of(&db), ["superseded"]);
-    assert_eq!(runner.reports().len(), 1);
-    assert_eq!(runner.reports()[0].0, Outcome::Failed);
+    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
 }
 
 #[tokio::test(start_paused = true)]
@@ -736,6 +772,7 @@ async fn a_record_of_another_memory_pack_is_left_as_it_is() {
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     assert!(inherited(&db, &job.session, job.from, None, Some("another:pack")).is_none());
+    // Not given up either: the record is left as it is.
     let (state, _, request) = &records(&db)[0];
     assert_eq!(state, "dispatched");
     assert!(request.get("recoveryVisits").is_none(), "no visit counted");
@@ -853,7 +890,7 @@ async fn a_chunk_the_session_summarized_or_cut_since_is_given_up() {
         let runner = Runner::new(End::Completed);
         let job = job();
         send_and_stop(&runner, &db, &job).await;
-        assert!(inherited(&db, &job.session, from, cut, pack().as_deref()).is_none());
+        assert!(follow_of(&db, &job, from, cut, pack().as_deref()).is_none());
         assert_eq!(states_of(&db), ["superseded"], "{from} {cut:?}");
     }
 }
@@ -879,19 +916,20 @@ async fn a_memory_setting_changed_since_is_given_up() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reply_cut_off_at_its_limit_is_given_up() {
+async fn a_reply_cut_off_at_its_limit_is_given_up_unreported() {
     let (_dir, db) = store();
     let runner = Runner::new(End::CutOff);
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let request = following(&db, &job).unwrap();
-    assert!(matches!(
-        run::run(&runner, Some(&db), &request).await,
-        Err(SummaryError::Failed(_))
-    ));
+    let log = crate::test_log::capture();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(log.text().contains("reason=reply_cut_off"));
     assert_eq!(states_of(&db), ["superseded"]);
-    assert_eq!(runner.reports().len(), 1);
-    assert_eq!(runner.reports()[0].0, Outcome::Failed);
+    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
 }
 
 #[tokio::test(start_paused = true)]
@@ -912,7 +950,7 @@ async fn a_run_the_runner_reports_unknown_is_given_up_unread() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_run_still_active_at_the_deadline_stays_recorded_for_a_later_visit() {
+async fn a_run_still_active_at_the_deadline_is_given_up_unreported() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Completed);
     let job = job();
@@ -923,8 +961,8 @@ async fn a_run_still_active_at_the_deadline_stays_recorded_for_a_later_visit() {
         .await
         .unwrap()
         .is_none());
-    assert_eq!(states_of(&db), ["dispatched"]);
-    assert!(runner.reports().is_empty());
+    assert_eq!(states_of(&db), ["superseded"]);
+    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
 }
 
 #[test]
@@ -957,7 +995,10 @@ fn a_shape_reads_back_as_written() {
         source_digest: "abc".into(),
         until: 12,
         wrapup: true,
-        charged_retry: true,
+        floor_lift: Some(FloorLift {
+            mark: Some((4, "m4".into())),
+            lifted_before: None,
+        }),
     };
     let mut request = json!({"lane": "enabled"});
     shape.write(&mut request);
@@ -1087,10 +1128,11 @@ async fn a_success_reported_before_its_publication_is_counted_once_when_followed
     assert_eq!(states_of(&db), ["published"]);
 }
 
-/// A failed run whose give-up could not be stored stays open; the next
-/// process follows it again and sends the same report, counted once.
+/// A give-up whose write failed leaves the record open and is not logged as
+/// given up; the next process follows the run again and gives it up, and
+/// neither process reports it.
 #[tokio::test(start_paused = true)]
-async fn a_failed_run_whose_give_up_was_not_stored_is_counted_once_when_followed_again() {
+async fn a_give_up_that_could_not_be_stored_is_tried_again_by_the_next_process() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Failed);
     let job = job();
@@ -1105,14 +1147,16 @@ async fn a_failed_run_whose_give_up_was_not_stored_is_counted_once_when_followed
     .unwrap();
     let log = crate::test_log::capture();
     let first = following(&db, &job).unwrap();
-    assert!(run::run(&runner, Some(&db), &first).await.is_err());
-    assert_eq!(runner.reports().len(), 1);
+    assert!(run::run(&runner, Some(&db), &first)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(states_of(&db), ["dispatched"]);
     let text = log.text();
     assert!(
         text.contains("send record could not be updated")
             && text.contains("error_class=constraint")
-            && text.contains("reason=run_failed")
+            && text.contains("reason=run_not_completed")
             && !text.contains("outcome=given_up"),
         "a give-up that was not stored is not logged as given up: {text}"
     );
@@ -1122,19 +1166,13 @@ async fn a_failed_run_whose_give_up_was_not_stored_is_counted_once_when_followed
 
     read_at_start(&db); // the next process
     let second = following(&db, &job).expect("the failed write left the record open");
-    assert!(run::run(&runner, Some(&db), &second).await.is_err());
-    let bodies = runner.bodies("decision-1");
-    assert_eq!(bodies.len(), 2);
-    assert_same_report(&bodies[0], &bodies[1], "report");
-    assert_eq!(
-        runner.reports().len(),
-        1,
-        "routing counts the failed run once: {:?}",
-        runner.reports()
-    );
+    assert!(run::run(&runner, Some(&db), &second)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
     assert_eq!(states_of(&db), ["superseded"]);
 }
-
 /// A process lost while it follows a run leaves the record open and its
 /// claim released; the next process reads and publishes the same run.
 #[tokio::test(start_paused = true)]
@@ -1199,7 +1237,7 @@ async fn a_stop_before_the_follow_reads_its_run_is_a_stop() {
     );
 }
 
-/// How a run ends in [`a_followed_run_is_reported_as_the_process_that_sent_it_reports_it`].
+/// How a run ends in the tables below.
 #[derive(Clone, Copy, Debug)]
 enum Case {
     Ends(End),
@@ -1208,24 +1246,13 @@ enum Case {
     /// The first model's run fails; the fallback route's run meets an
     /// account wait.
     FailedThenFallbackWait,
+    /// Still active when the follow's deadline passes.
+    Deadline,
     /// Stopped while the module waits for it; the runner accepts or
     /// refuses the cancel.
     Stopped {
         cancelled: bool,
     },
-}
-
-/// How a run ended for its session, as the end of the run classifies it.
-fn end_kind(result: &Result<Option<Summarized>, SummaryError>) -> &'static str {
-    match result {
-        Ok(Some(_)) => "summarized",
-        Ok(None) => "nothing",
-        Err(SummaryError::PaidThenWait { .. }) => "paid_wait",
-        Err(SummaryError::AccountWait(_)) => "free_wait",
-        Err(SummaryError::NeverRan(_)) => "never_ran",
-        Err(SummaryError::SessionStopped(_)) => "stopped",
-        Err(_) => "failed",
-    }
 }
 
 /// Run `request` to the end `case` names on `runner`.
@@ -1256,6 +1283,10 @@ async fn run_to(
             *runner.later_end.lock().unwrap() = Some(End::AccountWait);
             run::run(runner.as_ref(), Some(db.as_ref()), &request).await
         }
+        Case::Deadline => {
+            *runner.active_reads.lock().unwrap() = None;
+            run::run(runner.as_ref(), Some(db.as_ref()), &request).await
+        }
         Case::Stopped { cancelled } => {
             *runner.active_reads.lock().unwrap() = None;
             *runner.cancel_accepted.lock().unwrap() = cancelled;
@@ -1264,46 +1295,17 @@ async fn run_to(
     }
 }
 
-/// For each way a first turn's run ends, a follower reports what the
-/// process that sent the run reports for the same end, body for body, and
-/// the end of the run classifies the followed run's end as the sent one's.
-/// Where the sending process went on to another route after the run
-/// (`FailedThenFallbackWait`), the follower's run is the first route's run
-/// alone: its report equals the sender's report of that run, and its end is
-/// that run's failure.
+/// A followed run that completed with a usable answer, and one the chat's
+/// stop ended, are reported as the process that sent the run reports the
+/// same end, body for body.
 #[tokio::test(start_paused = true)]
-async fn a_followed_run_is_reported_as_the_process_that_sent_it_reports_it() {
+async fn a_followed_success_or_stop_is_reported_as_the_process_that_sent_it_reports_it() {
     let table = [
-        (Case::Ends(End::Completed), Outcome::Completed, "summarized"),
-        (Case::Ends(End::Invalid), Outcome::Failed, "failed"),
-        (Case::Ends(End::CutOff), Outcome::Failed, "failed"),
-        (Case::Ends(End::Failed), Outcome::Failed, "failed"),
-        (Case::Ends(End::HostRefused), Outcome::Cancelled, "failed"),
-        (
-            Case::Ends(End::AccountWait),
-            Outcome::Cancelled,
-            "paid_wait",
-        ),
-        (
-            Case::Free(End::AccountWait),
-            Outcome::Cancelled,
-            "free_wait",
-        ),
-        (Case::Ends(End::RetryLater), Outcome::Failed, "paid_wait"),
-        (Case::Free(End::RetryLater), Outcome::Cancelled, "free_wait"),
-        (Case::FailedThenFallbackWait, Outcome::Failed, "failed"),
-        (
-            Case::Stopped { cancelled: true },
-            Outcome::Cancelled,
-            "stopped",
-        ),
-        (
-            Case::Stopped { cancelled: false },
-            Outcome::Cancelled,
-            "stopped",
-        ),
+        (Case::Ends(End::Completed), Outcome::Completed),
+        (Case::Stopped { cancelled: true }, Outcome::Cancelled),
+        (Case::Stopped { cancelled: false }, Outcome::Cancelled),
     ];
-    for (case, outcome, follower_end) in table {
+    for (case, outcome) in table {
         let job = job();
         // The process that sent the run, to the run's end.
         let (_sent_dir, sent_db) = store();
@@ -1326,66 +1328,120 @@ async fn a_followed_run_is_reported_as_the_process_that_sent_it_reports_it() {
             "{case:?}"
         );
         assert_same_report(&by_sender[0], &by_follower[0], &format!("{case:?}"));
-        assert_eq!(end_kind(&followed), follower_end, "{case:?}: {followed:?}");
-        if matches!(case, Case::FailedThenFallbackWait) {
-            // The sender went on to the fallback route, which the follower
-            // cannot see: only the first route's report is compared.
-            assert!(sent.sends() >= 2, "the fallback route ran");
-        } else {
-            assert_eq!(
-                end_kind(&sent_result),
-                end_kind(&followed),
-                "{case:?}: sent {sent_result:?}, followed {followed:?}"
+        assert_eq!(
+            sent_result.is_ok(),
+            followed.is_ok(),
+            "{case:?}: sent {sent_result:?}, followed {followed:?}"
+        );
+        if matches!(case, Case::Stopped { .. }) {
+            assert!(
+                matches!(followed, Err(SummaryError::SessionStopped(_))),
+                "{case:?}: {followed:?}"
             );
+            assert_eq!(states_of(&db), ["dispatched"], "{case:?}");
         }
     }
 }
 
-/// A followed run that used the model and then met an account wait is a
-/// paid wait for the session, classified by the end of the run exactly as
-/// the sent run; the record is given up and the next pass sends.
+/// Every end of a followed run but a usable answer gives the run up: the
+/// record is superseded, nothing is reported to routing, the session gets
+/// nothing to handle, and its next ordinary pass sends the chunk once.
 #[tokio::test(start_paused = true)]
-async fn a_followed_run_that_used_the_model_and_met_a_wait_is_a_paid_wait() {
-    let (_dir, db) = store();
-    let runner = Runner::new(End::AccountWait);
+async fn every_end_but_a_usable_answer_is_given_up_unreported_and_sent_again_once() {
+    let table = [
+        Case::Ends(End::Invalid),
+        Case::Ends(End::CutOff),
+        Case::Ends(End::Failed),
+        Case::Ends(End::HostRefused),
+        Case::Ends(End::AccountWait),
+        Case::Free(End::AccountWait),
+        Case::Ends(End::RetryLater),
+        Case::Free(End::RetryLater),
+        Case::Ends(End::RetryNow),
+        Case::FailedThenFallbackWait,
+        Case::Deadline,
+    ];
+    for case in table {
+        let job = job();
+        let (_dir, db) = store();
+        let db = Arc::new(db);
+        let runner = Arc::new(Runner::new(End::Completed));
+        send_and_stop(&runner, &db, &job).await;
+        let request = following(&db, &job).unwrap();
+        let followed = run_to(&runner, &db, request, case).await;
+        assert!(
+            matches!(followed, Ok(None)),
+            "{case:?}: nothing for the session to handle: {followed:?}"
+        );
+        assert_eq!(states_of(&db), ["superseded"], "{case:?}");
+        assert!(runner.bodies("decision-1").is_empty(), "{case:?}");
+        assert_eq!(runner.sends(), 1, "{case:?}: the follow sent nothing");
+        // The ordinary pass, on a runner that answers.
+        *runner.end.lock().unwrap() = End::Completed;
+        *runner.later_end.lock().unwrap() = None;
+        *runner.active_reads.lock().unwrap() = Some(0);
+        runner.usage_by_run.lock().unwrap().clear();
+        assert!(
+            run::run(runner.as_ref(), Some(db.as_ref()), &job)
+                .await
+                .unwrap()
+                .is_some(),
+            "{case:?}"
+        );
+        assert_eq!(runner.sends(), 2, "{case:?}: the next pass sends once");
+    }
+}
+
+/// The sending process's first run ended in a transient error the sender
+/// would retry, and the process stopped before it sent the retry: the
+/// record still names the first run. The sender, had it lived, would have
+/// retried and reported both runs completed. The follower reports nothing;
+/// the ordinary path sends once and reports its own run.
+#[tokio::test(start_paused = true)]
+async fn a_first_run_the_sender_would_retry_is_given_up_unreported() {
     let job = job();
-    send_and_stop(&runner, &db, &job).await;
-    let request = following(&db, &job).unwrap();
-    let error = run::run(&runner, Some(&db), &request).await.unwrap_err();
+    // The uninterrupted sender: two sends, both runs reported completed.
+    let (_sent_dir, sent_db) = store();
+    let sent = Runner::new(End::RetryNow);
+    assert!(run::run(&sent, Some(&sent_db), &job)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(sent.sends(), 2);
+    let by_sender = sent.bodies("decision-1");
+    assert_eq!(by_sender.len(), 2, "{by_sender:?}");
     assert!(
-        matches!(error, SummaryError::PaidThenWait { .. }),
-        "{error:?}"
+        by_sender
+            .iter()
+            .all(|body| body["outcome"] == serde_json::to_value(Outcome::Completed).unwrap()),
+        "{by_sender:?}"
+    );
+
+    // Lost after the first run ended and before its retry was sent.
+    let (_dir, db) = store();
+    let runner = Runner::new(End::RetryNow);
+    send_and_stop(&runner, &db, &job).await;
+    assert!(!records(&db)[0].1.as_deref().unwrap().contains(":retry"));
+    let request = following(&db, &job).unwrap();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        runner.bodies("decision-1").is_empty(),
+        "the follower reports nothing for the run"
     );
     assert_eq!(states_of(&db), ["superseded"]);
-    let child = runner.sends.lock().unwrap()[0].0.clone();
-    assert_eq!(
-        runner.reports(),
-        [(Outcome::Cancelled, Some(format!("{child}:turn1")))]
-    );
+    assert_eq!(runner.sends(), 1);
     *runner.end.lock().unwrap() = End::Completed;
     assert!(run::run(&runner, Some(&db), &job).await.unwrap().is_some());
-    assert_eq!(runner.sends(), 2, "the next pass sends the chunk again");
+    assert_eq!(runner.sends(), 2, "the ordinary path sends once");
+    assert_eq!(
+        runner.reports().len(),
+        1,
+        "routing counts only the ordinary pass's run"
+    );
 }
-
-/// A followed run that met an account wait without using the model stays
-/// a free wait.
-#[tokio::test(start_paused = true)]
-async fn a_followed_run_that_met_a_wait_without_using_the_model_stays_free() {
-    let (_dir, db) = store();
-    let runner = Runner::new(End::AccountWait);
-    runner
-        .usage_by_run
-        .lock()
-        .unwrap()
-        .insert("run-1".into(), None);
-    let job = job();
-    send_and_stop(&runner, &db, &job).await;
-    let request = following(&db, &job).unwrap();
-    let error = run::run(&runner, Some(&db), &request).await.unwrap_err();
-    assert!(matches!(error, SummaryError::AccountWait(_)), "{error:?}");
-    assert_eq!(states_of(&db), ["superseded"]);
-}
-
 /// A followed first turn's second turn runs in the same child to its end.
 #[tokio::test(start_paused = true)]
 async fn a_followed_first_turn_runs_its_second_turn_to_its_end() {
@@ -2062,7 +2118,7 @@ async fn a_record_without_the_identity_of_its_send_is_given_up_unread() {
         "sentTemperature",
         "toolsRemoved",
         "wrapup",
-        "chargedRetry",
+        "floorLift",
     ] {
         let (_dir, db) = store();
         let runner = Runner::new(End::Completed);
@@ -2142,20 +2198,127 @@ async fn a_stop_during_a_follow_reads_no_capability_and_ends_within_its_budget()
     assert_eq!(*runner.temperature_reads.lock().unwrap(), 0);
 }
 
-/// A first turn sent by the wrap-up's retry timer says so in its send
-/// record, so a later process that follows it counts and gives back as the
-/// process that sent it would.
+/// A first turn sent by "Summarize history" says so in its send record, and
+/// every first turn keeps the floor lift it spent (ids only), so a later
+/// process that follows it counts a publication for the wrap-up and gives a
+/// given-up run's lift back.
 #[tokio::test(start_paused = true)]
-async fn a_wrapup_timer_runs_send_record_says_so() {
-    for (wrapup, charged) in [(true, true), (true, false), (false, false)] {
+async fn a_runs_send_record_keeps_its_wrapup_and_floor_lift() {
+    let lift = FloorLift {
+        mark: Some((4, "m4".into())),
+        lifted_before: Some("m1".into()),
+    };
+    for (wrapup, floor_lift) in [(true, None), (false, Some(lift.clone())), (false, None)] {
         let (_dir, db) = store();
         let runner = Runner::new(End::Completed);
         let mut job = job();
         job.trigger = wrapup.then_some("wrapup");
-        job.charged_retry = charged;
+        job.floor_lift.clone_from(&floor_lift);
         send_and_stop(&runner, &db, &job).await;
         let (_, _, request) = &records(&db)[0];
         assert_eq!(request["wrapup"], wrapup, "{request}");
-        assert_eq!(request["chargedRetry"], charged, "{request}");
+        assert!(request.get("floorLift").is_some(), "{request}");
+        let follow = following(&db, &job).expect("followed").follow.unwrap();
+        assert_eq!(follow.floor_lift(), floor_lift.as_ref(), "{request}");
     }
+}
+
+/// A follow's runner calls are the recorded run's status and result and the
+/// transcript reads its rebuild needs: one page for this chunk. It reads no
+/// capability, picks no route and sends nothing.
+#[tokio::test(start_paused = true)]
+async fn a_follow_reads_the_transcript_it_rebuilds_from_and_nothing_else() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.transcript_reads.lock().unwrap() = 0;
+    *runner.temperature_reads.lock().unwrap() = 0;
+    let request = following(&db, &job).unwrap();
+    let followed = run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .expect("the answer is usable");
+    assert!(!followed.validated.compartments.is_empty());
+    assert_eq!(*runner.transcript_reads.lock().unwrap(), 1, "one page");
+    assert_eq!(
+        *runner.temperature_reads.lock().unwrap(),
+        0,
+        "no capability"
+    );
+    assert_eq!(*runner.selects.lock().unwrap(), 1, "no route is picked");
+    assert_eq!(runner.sends(), 1, "nothing is sent");
+}
+
+/// A transcript read that fails gives the run up, unreported.
+#[tokio::test(start_paused = true)]
+async fn a_transcript_read_that_fails_gives_the_run_up() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.transcript_fails.lock().unwrap() = true;
+    let request = following(&db, &job).unwrap();
+    let log = crate::test_log::capture();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(log.text().contains("reason=unread"), "{}", log.text());
+    assert_eq!(states_of(&db), ["superseded"]);
+    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
+    assert_eq!(runner.sends(), 1);
+}
+
+/// A stop while the follow's transcript read is held, and never let go,
+/// ends the follow within the stop's five-second budget on the paused clock.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_transcript_read_does_not_wait_for_it() {
+    use crate::stop_session::{Kind, Sessions};
+
+    let (_dir, db) = store();
+    let db = Arc::new(db);
+    let runner = Arc::new(Runner::new(End::Completed));
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.active_reads.lock().unwrap() = None;
+    *runner.cancel_accepted.lock().unwrap() = true;
+    *runner.status_state.lock().unwrap() = Some(states::ACTIVE);
+    *runner.transcript_pause.lock().unwrap() = true;
+    let request = following(&db, &job).unwrap();
+    let sessions = Arc::new(Sessions::default());
+    let owner = request.session.clone();
+    let mut work = tokio::spawn({
+        let (sessions, runner, db, owner) =
+            (sessions.clone(), runner.clone(), db.clone(), owner.clone());
+        async move {
+            sessions
+                .track(
+                    &owner,
+                    Kind::Summary,
+                    None,
+                    run::run(runner.as_ref(), Some(db.as_ref()), &request),
+                )
+                .await
+        }
+    });
+    tokio::select! {
+        biased;
+        () = runner.transcript_started.notified() => {}
+        result = &mut work => panic!("the follow ended before the transcript read: {result:?}"),
+    }
+    let started = tokio::time::Instant::now();
+    let stop = tokio::spawn({
+        let (sessions, owner) = (sessions.clone(), owner.clone());
+        async move { sessions.stop(owner, "stop".into()).await }
+    });
+    let result = work.await.unwrap();
+    stop.await.unwrap();
+    assert!(
+        matches!(result, Err(SummaryError::SessionStopped(_))),
+        "{result:?}"
+    );
+    assert!(started.elapsed() <= std::time::Duration::from_secs(5));
+    assert_eq!(runner.sends(), 1);
+    assert_eq!(states_of(&db), ["dispatched"]);
 }
