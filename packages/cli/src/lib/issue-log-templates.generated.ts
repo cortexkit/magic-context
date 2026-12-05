@@ -3841,6 +3841,7 @@ const SOURCE_FILE_DATA = [
 "r:logger.ts",
 "r:model-suggestion-retry.ts",
 "w:s-dev-cache.ts",
+"r:npm-registry.ts",
 "r:opencode-db-path.ts",
 "r:prompt-async-transport.ts",
 "y:surface-runtime.ts",
