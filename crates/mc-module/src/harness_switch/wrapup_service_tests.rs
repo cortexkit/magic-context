@@ -438,16 +438,16 @@ async fn summarizer_read_is_the_apps_section_and_a_held_chat_gets_the_gates_refu
     let read = fixture.call(SUMMARIZER_READ, &chat_params()).await;
     assert!(read.is_ok(), "{read:?}");
     // Once the accepted wrap-up's first run has ended (the test runner gives
-    // it no model), nothing changes the object between two reads; both run
-    // on one frozen clock, so the envelope's time is compared too.
+    // it no model), nothing changes the object between two reads. The app
+    // reader's clock is frozen for both, so the envelope's time is compared
+    // too.
     fixture.module.idle(&source()).await.unwrap();
-    crate::summary::account_wait::TEST_NOW_MS
-        .scope(1_800_000_000_000, async {
-            let read = fixture.call(SUMMARIZER_READ, &chat_params()).await;
-            assert!(read.is_ok(), "{read:?}");
-            assert_eq!(read, apps(&fixture).await);
-        })
-        .await;
+    let app_read = fixture.module.app_read();
+    app_read.freeze_clock(Some(crate::app_read::now_ms())).await;
+    let read = fixture.call(SUMMARIZER_READ, &chat_params()).await;
+    assert!(read.is_ok(), "{read:?}");
+    assert_eq!(read, apps(&fixture).await);
+    app_read.freeze_clock(None).await;
 
     let _hold = fixture
         .module
