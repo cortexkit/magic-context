@@ -188,6 +188,18 @@ impl Machine {
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
              VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
         ).unwrap();
+        // The module's saved state of the old chat, which makes it known.
+        mc_module::store::Store::open(&context_db.with_file_name("sessions.db"))
+            .unwrap()
+            .save(
+                &cortexkit_role_compaction::read::SessionRef::new(
+                    RUNNER,
+                    "opencode2",
+                    "oc-synthetic",
+                ),
+                &mc_module::store::Durable::default(),
+            )
+            .unwrap();
         // The list the old chat's runner sealed.
         std::fs::write(dir.join("lists/list-forward.json"), LIST).unwrap();
 

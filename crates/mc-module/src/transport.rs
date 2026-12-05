@@ -47,13 +47,14 @@ use tokio::sync::OnceCell;
 /// session-management reply in. Answers the page's own bytes, which the list
 /// reader checks field by field; a reply in any other shape is refused here.
 pub(crate) fn decode_list_page(reply: &[u8]) -> Result<Vec<u8>, ClientError> {
-    let page: Value = cortexkit_role_llm_runner::wire::read_reply(reply).map_err(|error| ClientError {
-        code: Some("invalid_reply".to_owned()),
-        ..ClientError::new(format!(
-            "{}: the reply is not in the result envelope: {error:?}",
-            crate::harness_switch::list::LIST_PAGE
-        ))
-    })?;
+    let page: Value =
+        cortexkit_role_llm_runner::wire::read_reply(reply).map_err(|error| ClientError {
+            code: Some("invalid_reply".to_owned()),
+            ..ClientError::new(format!(
+                "{}: the reply is not in the result envelope: {error:?}",
+                crate::harness_switch::list::LIST_PAGE
+            ))
+        })?;
     Ok(serde_json::to_vec(&page).expect("a JSON value serializes"))
 }
 

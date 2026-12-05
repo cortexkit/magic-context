@@ -228,6 +228,10 @@ impl Op {
 /// A finished operation's answer or refusal.
 type Outcome = Result<Value, Refusal>;
 
+/// What [`Switch::start`] leaves a call: the work's id and the sender of
+/// its outcome when this call must run it, and what to do next.
+type Started = (Option<(u64, watch::Sender<Option<Outcome>>)>, Begin);
+
 /// At most this many service operations that read a list run at once; a
 /// further one answers `busy` and reads nothing.
 pub const MAX_READING: usize = 2;
@@ -363,12 +367,7 @@ impl Switch {
 
     /// Record the work `op` starts, unless an identical call recorded it
     /// first. Only the call that must run it gets its id and sender.
-    fn start(
-        &self,
-        op: Op,
-        params: &MoveParams,
-        digest: [u8; 32],
-    ) -> Result<(Option<(u64, watch::Sender<Option<Outcome>>)>, Begin), Refusal> {
+    fn start(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Started, Refusal> {
         let mut works = self.works.lock().expect("harness switch works");
         Self::prune(&mut works);
         match Self::find(&works, op, params, digest)? {
@@ -865,10 +864,8 @@ fn read_records(context_db: &std::path::Path, params: &MoveParams) -> Result<Rec
     let started = move_record(&conn, &params.source, &params.destination)
         .map_err(|refusal| refusal.message)?
         .is_some();
-    let moves = crate::agent_data::gate::SetupMoves::read(
-        &mut conn,
-        &params.destination.session_ref(),
-    )?;
+    let moves =
+        crate::agent_data::gate::SetupMoves::read(&mut conn, &params.destination.session_ref())?;
     Ok(Records { moves, started })
 }
 
@@ -1029,10 +1026,8 @@ where
     drop(hold);
     let moved = match joined {
         Ok(moved) => moved?,
-        Err(error) if records.started => {
-            drop(error);
-            return Err(incomplete());
-        }
+        // The task stopped (it panicked) after the move started.
+        Err(_) if records.started => return Err(incomplete()),
         Err(error) => return Err(stopped(error)),
     };
     tracing::info!(

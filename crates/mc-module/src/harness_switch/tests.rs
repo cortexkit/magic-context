@@ -24,8 +24,11 @@ use crate::client::{Child, ClientError};
 
 #[path = "broca_tests.rs"]
 mod broca_tests;
+#[path = "setup_tests.rs"]
+mod setup_tests;
 #[path = "thalamus_tests.rs"]
 mod thalamus_tests;
+use setup_tests::setup_request;
 
 const FORWARD: &str = include_str!("../../testdata/harness-change-move/forward.json");
 /// The same chats, with a message the store does not know: the mover
@@ -903,7 +906,8 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     // Refusals on a fresh pair of stores.
     let fixture = Fixture::new();
     let mut kept: Value = serde_json::from_str(FORWARD).unwrap();
-    kept["session"] = json!({"runner": "thalamus", "harness": "opencode2", "session": "oc-synthetic"});
+    kept["session"] =
+        json!({"runner": "thalamus", "harness": "opencode2", "session": "oc-synthetic"});
     let kept = serde_json::to_vec(&kept).unwrap();
     fixture.lists.lists.lock().unwrap().extend([
         ("list-bad".to_owned(), b"not a move list".to_vec()),
@@ -1053,7 +1057,10 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     };
     fixture.lists.open.send_replace(false);
     for name in ["switch-9a", "switch-9b"] {
-        assert_eq!(fixture.call(MOVE_CHECK, &other(name)).await.unwrap(), running);
+        assert_eq!(
+            fixture.call(MOVE_CHECK, &other(name)).await.unwrap(),
+            running
+        );
     }
     let busy_request = other("switch-9c");
     let refusal = fixture.call(MOVE_CHECK, &busy_request).await.unwrap_err();
@@ -1133,19 +1140,6 @@ fn route(session: SessionRef) -> crate::route::Route {
     }
 }
 
-fn setup_request() -> cortexkit_role_compaction::setup::SetupRequest {
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    cortexkit_role_compaction::setup::SetupRequest::new(
-        "head",
-        cortexkit_role_compaction::setup::ModelRef::new("test", "model"),
-        100_000,
-        1000,
-        ProviderRules::new(SignedParts::None, EditCost::Suffix),
-        vec![],
-        1,
-    )
-}
-
 fn running() -> Value {
     json!({"state": "running", "retry_after_ms": RETRY_AFTER_MS})
 }
@@ -1155,7 +1149,10 @@ fn running() -> Value {
 async fn settle(fixture: &Fixture, method: &str, params: &Value) -> Result<Value, Refusal> {
     loop {
         let answer = fixture.call(method, params).await;
-        if answer.as_ref().is_ok_and(|answer| answer["state"] == "running") {
+        if answer
+            .as_ref()
+            .is_ok_and(|answer| answer["state"] == "running")
+        {
             continue;
         }
         return answer;
@@ -1183,7 +1180,10 @@ fn stop_worker_save(
 async fn review_1204_a_destination_save_cannot_erase_the_move_receipt() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     let serving = fixture.module.serving_store().unwrap();
     let late_save = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&late_save);
@@ -1218,7 +1218,10 @@ async fn review_1204_a_destination_save_cannot_erase_the_move_receipt() {
 async fn a_move_waits_for_a_running_destination_job_and_then_refuses_the_occupied_chat() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     let (reached, release) = stop_worker_save(destination());
     fixture
         .module
@@ -1228,9 +1231,8 @@ async fn a_move_waits_for_a_running_destination_job_and_then_refuses_the_occupie
     let (quiescing, waiting) = tokio::sync::oneshot::channel();
     *QUIESCING.lock().unwrap() = Some(quiescing);
     let module = fixture.module.clone();
-    let run = tokio::spawn(async move {
-        handle(&module, &wire::encode(MOVE_RUN, &forward("s1"))).await
-    });
+    let run =
+        tokio::spawn(async move { handle(&module, &wire::encode(MOVE_RUN, &forward("s1"))).await });
     waiting.await.unwrap();
     tokio::task::yield_now().await;
     assert!(!run.is_finished(), "the move did not wait for the job");
@@ -1255,7 +1257,10 @@ async fn a_move_waits_for_a_running_destination_job_and_then_refuses_the_occupie
 async fn a_move_discards_an_idle_destination_worker_and_its_saved_state_is_the_movers() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     // A worker of the new chat's name under another runner: its saved
     // state does not occupy the mover's destination row, and the move still
     // discards it, because a move rewrites every runner's rows of a name.
@@ -1293,7 +1298,10 @@ async fn a_move_discards_an_idle_destination_worker_and_its_saved_state_is_the_m
 async fn a_move_refuses_when_a_job_does_not_finish_in_time() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    assert_eq!(settle(&fixture, MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        settle(&fixture, MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     let (reached, release) = stop_worker_save(destination());
     fixture
         .module
@@ -1302,7 +1310,9 @@ async fn a_move_refuses_when_a_job_does_not_finish_in_time() {
     reached.await.unwrap();
     let before = dump(&fixture.path("context.db"));
     let started = tokio::time::Instant::now();
-    let refusal = settle(&fixture, MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = settle(&fixture, MOVE_RUN, &forward("s1"))
+        .await
+        .unwrap_err();
     assert!(started.elapsed() >= QUIESCE_BUDGET);
     assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
     assert_eq!(refusal.detail, Some(json!({"cause": "session_busy"})));
@@ -1347,7 +1357,10 @@ async fn a_worker_save_is_refused_while_a_move_holds_the_chat() {
 async fn review_1204_a_panic_after_a_write_keeps_both_names_gated() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| {
         crate::move_in::tests::interleave_after(
             "runner/state_save",
@@ -1378,7 +1391,10 @@ async fn review_1204_a_panic_after_a_write_keeps_both_names_gated() {
 async fn a_panic_before_any_write_frees_the_chats_in_fixed_words() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     *BEFORE_STORE_WORK.lock().unwrap() =
         Some(Box::new(|| panic!("review panic without chat content")));
     let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
@@ -1401,7 +1417,10 @@ async fn a_panic_before_any_write_frees_the_chats_in_fixed_words() {
 async fn a_failed_read_of_the_move_records_keeps_both_names_closed_until_a_repeat() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
     let refusal = fixture.call(MOVE_RUN, &forward("s1")).await;
     FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1440,7 +1459,10 @@ async fn review_1204_a_running_run_reserves_chats_before_reading_the_list() {
     );
     for (method, switch_id) in [(MOVE_CHECK, "again"), (MOVE_RUN, "checked")] {
         fixture.lists.open.send_replace(false);
-        assert_eq!(fixture.call(method, &forward(switch_id)).await, Ok(running()));
+        assert_eq!(
+            fixture.call(method, &forward(switch_id)).await,
+            Ok(running())
+        );
         let second_comer = crate::agent_data::source::switch_refusal(
             fixture.gate(),
             &cortexkit_role_agent_data::refs::Ref::new("broca-session", "second"),
@@ -1484,7 +1506,10 @@ fn interrupt_next_move() {
 async fn review_1204_a_finished_move_rejects_a_different_list_after_restart() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
     let first = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(first["tag_checkpoint"], 42);
     let changed = changed_list("tag_floor");
@@ -1515,7 +1540,10 @@ async fn a_move_in_the_store_is_tied_to_its_whole_list() {
         for interrupted in [false, true] {
             let case = format!("{field}, interrupted: {interrupted}");
             let mut fixture = Fixture::new();
-            assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+            assert_eq!(
+                fixture.call(MOVE_CHECK, &forward("s1")).await,
+                Ok(ok_check())
+            );
             if interrupted {
                 interrupt_next_move();
                 let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
@@ -1566,7 +1594,10 @@ async fn a_move_started_outside_the_service_is_not_answered_for() {
     let request: crate::move_in::MoveRequest = serde_json::from_str(FORWARD).unwrap();
     for interrupted in [false, true] {
         let fixture = Fixture::new();
-        assert_eq!(fixture.call(MOVE_CHECK, &forward("s1")).await, Ok(ok_check()));
+        assert_eq!(
+            fixture.call(MOVE_CHECK, &forward("s1")).await,
+            Ok(ok_check())
+        );
         if interrupted {
             crate::move_in::tests::crash_after_phase("runner/state_save");
         }
@@ -1630,7 +1661,10 @@ async fn a_third_operation_at_once_is_busy() {
     };
     fixture.lists.open.send_replace(false);
     for name in ["a", "b"] {
-        assert_eq!(fixture.call(MOVE_CHECK, &request(name)).await, Ok(running()));
+        assert_eq!(
+            fixture.call(MOVE_CHECK, &request(name)).await,
+            Ok(running())
+        );
     }
     let refusal = fixture.call(MOVE_CHECK, &request("c")).await.unwrap_err();
     assert_eq!(refusal.code, BUSY, "{refusal:?}");
@@ -1639,14 +1673,20 @@ async fn a_third_operation_at_once_is_busy() {
     for name in ["a", "b"] {
         // The forward list names other chats: what matters is that both ran.
         assert_eq!(
-            settle(&fixture, MOVE_CHECK, &request(name)).await.unwrap_err().code,
+            settle(&fixture, MOVE_CHECK, &request(name))
+                .await
+                .unwrap_err()
+                .code,
             list::LIST_MISMATCH
         );
     }
     // Once they ended, a third runs and reads its list.
     let pages = fixture.pages();
     assert_eq!(
-        settle(&fixture, MOVE_CHECK, &request("c")).await.unwrap_err().code,
+        settle(&fixture, MOVE_CHECK, &request("c"))
+            .await
+            .unwrap_err()
+            .code,
         list::LIST_MISMATCH
     );
     assert!(fixture.pages() > pages);
@@ -1672,15 +1712,24 @@ async fn the_work_map_is_bounded() {
     assert_eq!(fixture.module.harness_switch().remembered(), MAX_FINISHED);
     // The newest is still answered without reading the list again.
     let pages = fixture.pages();
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s9")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s9")).await,
+        Ok(ok_check())
+    );
     assert_eq!(fixture.pages(), pages);
     // The oldest was let go: it runs again.
-    assert_eq!(fixture.call(MOVE_CHECK, &forward("s0")).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s0")).await,
+        Ok(ok_check())
+    );
     assert_eq!(fixture.pages(), pages + 1);
     // Ten minutes later on the paused clock, nothing is kept.
     tokio::time::pause();
     tokio::time::advance(FINISHED_FOR).await;
-    assert_eq!(settle(&fixture, MOVE_CHECK, &forward("s9")).await, Ok(ok_check()));
+    assert_eq!(
+        settle(&fixture, MOVE_CHECK, &forward("s9")).await,
+        Ok(ok_check())
+    );
     assert_eq!(fixture.pages(), pages + 2);
     assert_eq!(fixture.module.harness_switch().remembered(), 1);
 }

@@ -366,7 +366,8 @@ fn a_runner_refusal_of_this_caller_is_forbidden() {
 #[test]
 fn a_list_that_keeps_the_chats_name_is_refused() {
     let mut kept: Value = serde_json::from_str(LIST).unwrap();
-    kept["session"] = json!({"runner": "thalamus-harness", "harness": "opencode2", "session": "oc-synthetic"});
+    kept["session"] =
+        json!({"runner": "thalamus-harness", "harness": "opencode2", "session": "oc-synthetic"});
     let same = Chat {
         runner: "thalamus-harness".into(),
         ..source()

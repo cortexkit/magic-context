@@ -2889,7 +2889,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     // Leave no dead worker behind for the chat's next job.
                     let mut workers = inner.workers.lock().expect("worker map");
                     let mine = own.upgrade();
-                    if let (Some(Slot::Running(sender)), Some(mine)) = (workers.get(&held_key), mine) {
+                    if let (Some(Slot::Running(sender)), Some(mine)) =
+                        (workers.get(&held_key), mine)
+                    {
                         if sender.same_channel(&mine) {
                             workers.remove(&held_key);
                         }

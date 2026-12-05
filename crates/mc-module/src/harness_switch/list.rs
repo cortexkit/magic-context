@@ -141,7 +141,9 @@ async fn read_pages<C: RunnerClient>(
         // this long.
         if page.data_base64.len() > MAX_ENCODED_PAGE {
             return Err(unreadable(
-                format!("The page at byte {offset} holds more than the {PAGE_LIMIT} bytes asked for."),
+                format!(
+                    "The page at byte {offset} holds more than the {PAGE_LIMIT} bytes asked for."
+                ),
                 None,
             ));
         }
@@ -175,10 +177,7 @@ async fn read_pages<C: RunnerClient>(
         }
     }
     Err(unreadable(
-        format!(
-            "List {} did not end within {PAGE_CEILING} pages.",
-            list.id
-        ),
+        format!("List {} did not end within {PAGE_CEILING} pages.", list.id),
         Some(json!({"cause": "page_ceiling"})),
     ))
 }
