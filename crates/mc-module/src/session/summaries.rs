@@ -500,6 +500,7 @@ impl Session {
             SummaryCheck::ReadFailed { .. } => return false,
         };
         self.release_transcript_hold();
+        self.note_check_answered();
         self.settle_stated(applied, &[]);
         self.load_move_floor(client).await;
         self.judge_acceptance_afresh();
@@ -585,25 +586,14 @@ impl Session {
     }
 
     /// Take `view`'s cut as the applied one, and forget the index before it.
-    /// A cut message the index does not hold (a view adopted after a restart)
-    /// leaves the known cut as it is.
+    /// A cut message the index does not hold, as an entry or by its anchor
+    /// (a view adopted after a restart), leaves the known cut as it is.
     pub(super) fn apply_cut(&mut self, view: &View) {
         let through = view.edits.iter().find_map(|edit| match &edit.op {
             EditOp::Cut { through } => Some(through),
             _ => None,
         });
-        let Some(ordinal) = through.and_then(|through| {
-            // The anchor names the cut message the index holds without its
-            // content.
-            if let Some(anchor) = self.index.cut_anchor().filter(|a| &a.mid == through) {
-                return Some(anchor.ordinal);
-            }
-            self.index
-                .entries()
-                .iter()
-                .find(|entry| &entry.mid == through)
-                .map(|entry| entry.ordinal)
-        }) else {
+        let Some(ordinal) = through.and_then(|through| self.index.cut_ordinal_of(through)) else {
             return;
         };
         // A cut ends where a summary ends. A runner's cut past the summaries

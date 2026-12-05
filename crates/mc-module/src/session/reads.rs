@@ -134,6 +134,9 @@ impl Session {
             if crate::reads::check_page(&self.key, after, &page).is_err() {
                 return false;
             }
+            // Another message where the cut message is, or a transcript that
+            // ends before it, ends the stand-in for it.
+            self.note_cut_evidence(&page.entries, page.head.newest.as_ref());
             if self.cut.is_some_and(|cut| runner_newest < cut) {
                 if rebuilt {
                     tracing::info!(

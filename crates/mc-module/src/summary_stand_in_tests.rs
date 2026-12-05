@@ -966,3 +966,895 @@ async fn a_summary_without_its_end_id_gets_no_stand_in() {
     assert!(session.index.cut_anchor().is_none());
     assert!(!session.index_ready);
 }
+
+// ---- Contradicted anchors, cut positions, witness coordinates, retry waits
+// and the cost of a healthy ride ----
+
+use cortexkit_role_compaction::view::{Edit, InsertAt, InsertedMessage};
+
+#[tokio::test(start_paused = true)]
+async fn review_contradicted_anchor_with_refused_check_builds_no_view() {
+    let dir = scratch_dir("review-contradicted-anchor-refused-check");
+    let (mut session, client, settings, setup) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    // The ordinal read answers with another cut message. The subsequent read
+    // of the summary's old end id is refused, so no real check answers.
+    let mut head = Head::new();
+    head.newest = setup.newest.clone();
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![text(2, "b2")], head)));
+    refuse_next_read(&client, "internal_error");
+    tokio::time::advance(std::time::Duration::from_secs(10 * 60)).await;
+    session
+        .read_cut_message_again(&client, setup.newest.as_ref())
+        .await;
+
+    assert!(session.owed.check_unanswered);
+    let (view, _) = session.build(&settings, None, false, None);
+    assert!(
+        view.is_none(),
+        "a view used the old summaries after the runner contradicted their cut message: {view:?}"
+    );
+    assert!(!session.index_ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_anchored_cut_is_placed_against_an_earlier_move_floor() {
+    let dir = scratch_dir("review-anchor-move-floor");
+    let (mut session, _client, settings, _) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    let (view, _) = session.build(&settings, None, false, None);
+    let view = view.expect("the anchored index builds a view before a move floor is set");
+    assert!(view.edits.iter().any(|edit| edit.op
+        == EditOp::Cut {
+            through: "b".into()
+        }));
+    session.move_floor = Some(MoveFloor {
+        ordinal: 1,
+        mid: "a".into(),
+    });
+    assert_eq!(
+        session.move_floor_breach(&view),
+        None,
+        "the cut at ordinal 2 is past the move floor at ordinal 1"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_placing_the_anchor_for_a_move_floor_needs_no_runner_read() {
+    let dir = scratch_dir("review-anchor-place-without-read");
+    let (session, client, _, _) = stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    let before = client.reads.lock().unwrap().len();
+    refuse_next_read(&client, "internal_error");
+    assert!(matches!(
+        session.place(&client, "b").await,
+        move_floor::Placed::At(2)
+    ));
+    assert_eq!(client.reads.lock().unwrap().len(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_witness_cut_ordinal_is_checked_independently() {
+    let dir = scratch_dir("review-witness-cut-ordinal-independent");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((1, "b", 3, "c")), abcd());
+    refuse_next_read(&client, "internal_error");
+    let mut head = Head::new();
+    head.newest = setup.newest.clone();
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![text(3, "c")], head)));
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(!session.index_ready);
+    assert!(session.index.cut_anchor().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_witness_cut_id_is_checked_independently() {
+    let dir = scratch_dir("review-witness-cut-id-independent");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "not-b", 3, "c")), abcd());
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(!session.index_ready);
+    assert!(session.index.cut_anchor().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_stand_in_requires_the_witness_id_at_its_ordinal() {
+    let dir = scratch_dir("review-stand-in-entry-ordinal-independent");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "b", 3, "c")), abcd());
+    refuse_next_read(&client, "internal_error");
+    let mut head = Head::new();
+    head.newest = setup.newest.clone();
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![text(4, "c")], head)));
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(!session.index_ready);
+    assert!(session.index.cut_anchor().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_a_refuted_witness_is_not_read_again() {
+    let dir = scratch_dir("review-refuted-witness-not-retried");
+    let (mut session, client, _, _, _) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "b", 3, "c")), abcd());
+    let mut head = Head::new();
+    head.newest = Some(cursor(&text(4, "d")));
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![text(3, "c2")], head)));
+    let error = refusal("internal_error", None);
+    assert!(!session.stand_in(&client, &error).await);
+    let before = selects(&client).len();
+    assert!(!session.stand_in(&client, &error).await);
+    assert_eq!(selects(&client).len(), before);
+}
+
+#[test]
+fn review_anchor_construction_keeps_a_real_cut_index() {
+    let dir = scratch_dir("review-anchor-keeps-real-cut");
+    let mut session = ready_at_cut(dir.path());
+    let before = session.index.entries().to_vec();
+    session.anchor_cut_message();
+    assert!(session.index.cut_anchor().is_none());
+    assert_eq!(session.index.entries(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_anchor_recheck_rejects_its_id_at_another_ordinal() {
+    let dir = scratch_dir("review-anchor-recheck-entry-ordinal");
+    let (mut session, client, _, setup) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    let mut head = Head::new();
+    head.newest = setup.newest.clone();
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![text(3, "b")], head)));
+    let before = selects(&client).len();
+    tokio::time::advance(std::time::Duration::from_secs(10 * 60)).await;
+    session
+        .read_cut_message_again(&client, setup.newest.as_ref())
+        .await;
+    assert!(
+        selects(&client)[before..].iter().any(by_id("b")),
+        "the wrong-ordinal answer must lead to the check by id"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_a_witness_with_a_noncontiguous_next_ordinal_is_rejected() {
+    let dir = scratch_dir("review-witness-next-ordinal");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "b", 4, "d")), abcd());
+    refuse_next_read(&client, "internal_error");
+    // Even a bad runner page that skips to the witness's noncontiguous
+    // ordinal must not make that witness usable.
+    let mut head = Head::new();
+    head.newest = setup.newest.clone();
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![text(4, "d")], head)));
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(!session.index_ready);
+    assert!(session.index.cut_anchor().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_owed_check_uses_the_runners_shorter_retry_time() {
+    let dir = scratch_dir("review-owed-runner-retry");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "b", 3, "c")), abcd());
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Err(refusal("transient", Some(60_000))));
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(session.index.cut_anchor().is_some());
+    let before = selects(&client).len();
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    session
+        .read_cut_message_again(&client, setup.newest.as_ref())
+        .await;
+    assert_eq!(selects(&client).len(), before);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    session
+        .read_cut_message_again(&client, setup.newest.as_ref())
+        .await;
+    assert!(selects(&client)[before..].iter().any(after(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_owed_check_caps_the_runners_retry_time_at_ten_minutes() {
+    let dir = scratch_dir("review-owed-retry-cap");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "b", 3, "c")), abcd());
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Err(refusal("transient", Some(20 * 60_000))));
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(session.index.cut_anchor().is_some());
+    let before = selects(&client).len();
+    tokio::time::advance(std::time::Duration::from_secs(10 * 60)).await;
+    session
+        .read_cut_message_again(&client, setup.newest.as_ref())
+        .await;
+    assert!(selects(&client)[before..].iter().any(after(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_anchor_does_not_run_the_owed_by_id_check_before_its_wait() {
+    let dir = scratch_dir("review-no-early-owed-by-id");
+    let (mut session, client, _, _) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    let before = selects(&client).len();
+    session.settle_owed_check(&client, None).await;
+    assert_eq!(selects(&client).len(), before);
+    assert!(session.owed.check_unanswered);
+}
+
+#[test]
+fn review_pruning_to_an_anchor_keeps_it_and_pruning_past_it_marks_changes() {
+    let mut index = Index::anchored(2, "b".into());
+    assert_eq!(index.extend(vec![text(3, "c")]), Extend::Continued);
+    let _ = index.app_changes();
+    let _ = index.summary_changes();
+    assert_eq!(index.prune_before(2), Vec::new());
+    assert!(index.cut_anchor().is_some());
+    assert_eq!((index.start(), index.base()), (2, 3));
+
+    let _ = index.prune_before(3);
+    assert!(index.cut_anchor().is_none());
+    assert_eq!(index.base(), 3);
+    let (_, _, truncated, pruned) = index.app_changes();
+    assert_eq!(truncated, None);
+    assert_eq!(pruned, Some(3));
+    assert_eq!(index.summary_changes().1, Some(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_before_ride_retries_the_anchor_after_its_wait() {
+    let dir = scratch_dir("review-before-ride-anchor-retry");
+    let (mut session, client, _, _) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    let ride = RideRequest::new(Vec::new(), 1_000, session.conditions.clone());
+    let before = selects(&client).len();
+    tokio::time::advance(std::time::Duration::from_secs(10 * 60 - 1)).await;
+    session.before_ride(&client, &ride).await;
+    assert_eq!(selects(&client).len(), before);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    session.before_ride(&client, &ride).await;
+    assert!(selects(&client)[before..].iter().any(after(1)));
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.owed.check_unanswered);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_a_second_refusal_on_a_ride_waits_and_then_answers() {
+    let dir = scratch_dir("review-before-ride-second-refusal");
+    let (mut session, client, _, _) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    let ride = RideRequest::new(Vec::new(), 1_000, session.conditions.clone());
+    tokio::time::advance(std::time::Duration::from_secs(10 * 60)).await;
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Err(refusal("transient", Some(60_000))));
+    session.before_ride(&client, &ride).await;
+    assert!(session.index.cut_anchor().is_some());
+    assert!(session.owed.check_unanswered);
+    let before = selects(&client).len();
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    session.before_ride(&client, &ride).await;
+    assert_eq!(selects(&client).len(), before);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    session.before_ride(&client, &ride).await;
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.owed.check_unanswered);
+}
+
+#[test]
+fn review_an_empty_anchor_never_ends_at_an_empty_transcript() {
+    let index = Index::anchored(2, "b".into());
+    assert!(!index.ends_at(None));
+}
+
+#[test]
+fn review_a_carried_cut_through_an_anchor_survives_the_next_view() {
+    let anchor = crate::index::CutAnchor {
+        ordinal: 2,
+        mid: "b".into(),
+    };
+    let previous = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: "b".into(),
+            },
+        )],
+    );
+    let insert = EditOp::Insert {
+        at: InsertAt::Start,
+        message: InsertedMessage::new("history", Role::User, vec!["kept history".into()]),
+    };
+    let rules = ProviderRules::new(SignedParts::None, EditCost::Suffix);
+    let next = crate::view_builder::next_view_cached(
+        Some(&previous),
+        &[text(3, "c")],
+        vec![insert],
+        crate::view_builder::ViewPolicy {
+            rules: &rules,
+            version: 2,
+            built_through: None,
+            new_signed: None,
+            signed_floor: None,
+            cut_anchor: Some(&anchor),
+            force: false,
+        },
+        |_| false,
+        &mut crate::view_builder::ValidationCache::default(),
+    )
+    .unwrap()
+    .expect("the insert makes a new view");
+    assert!(next.edits.iter().any(|edit| edit.op
+        == EditOp::Cut {
+            through: "b".into()
+        }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_refused_revert_walk_moves_the_cut_back_to_the_summaries_left() {
+    let dir = scratch_dir("review-refused-revert-cut");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(1, "a"), (2, "b")], None, abcd());
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(session.index_ready);
+    refuse_next_read(&client, "internal_error");
+    let mut request = notice(&session, 1, setup.newest.clone());
+    request
+        .events
+        .push(Event::TranscriptChanged { from_ordinal: 2 });
+    session.notice(&client, &settings, request).await;
+    assert_eq!(session.summaries.len(), 1);
+    assert_eq!(session.cut, Some(1));
+    assert_eq!(session.index.start(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_healthy_published_summary_and_cut_moving_ride_save_once() {
+    let dir = scratch_dir("review-healthy-publish-ride-cost");
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, created_at, harness) VALUES ('s1', 1, 1, 2, 'a', 'b', 't', 'c', 'c', 1, 'mock')", [])
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    session.db = Some(Arc::new(db));
+    session.features.summarizer = true;
+    session.load_summaries();
+    session.cut = Some(2);
+    session.index = Index::starting_at(2);
+    let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
+    session.set_store(Some(store.clone()));
+    let entries = vec![text(1, "a"), text(2, "b"), text(3, "c"), text(4, "d")];
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+    let features = session.features;
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+
+    fn end_job(
+        session: &mut Session,
+        store: &crate::store::Store,
+        saved: &mut Option<crate::store::Durable>,
+        saves: &mut u64,
+    ) {
+        session.refresh_witness();
+        let durable = session.durable();
+        if saved.as_ref() != Some(&durable) {
+            store.save(session.key(), &durable).unwrap();
+            *saves += 1;
+            *saved = Some(durable);
+        }
+    }
+
+    let (mut saved, mut saves) = (None, 0);
+    end_job(&mut session, &store, &mut saved, &mut saves);
+    for (seq, ordinal) in (5..15).enumerate() {
+        let entry = text(ordinal, &format!("n{ordinal}"));
+        client.entries.lock().unwrap().push(entry.clone());
+        let mut request = notice(&session, seq as u64 + 1, Some(cursor(&entry)));
+        request.entries = vec![entry];
+        session.notice(&client, &settings, request).await;
+        end_job(&mut session, &store, &mut saved, &mut saves);
+    }
+
+    session.begin_summary(&settings, 3, 8, false, false);
+    let compartment = serde_json::from_value(serde_json::json!({
+        "sequence": 2, "start_message": 3, "end_message": 8,
+        "start_message_id": "c", "end_message_id": "n8",
+        "title": "Work", "content": "Work done", "p1": "Work done"
+    }))
+    .unwrap();
+    let result = crate::summary::run::Summarized {
+        telemetry: None,
+        validated: crate::summary::validate::ValidatedChunk {
+            compartments: vec![compartment],
+            ..Default::default()
+        },
+        source: crate::summary::run::PublicationSource::new(3, 8, session.index.entries()),
+        publication: None,
+        continuation: None,
+    };
+    let _ = session
+        .summary_finished(&client, &settings, Ok(Some(result)), 100)
+        .await;
+    end_job(&mut session, &store, &mut saved, &mut saves);
+    assert_eq!(session.summaries.len(), 2, "the second summary published");
+    assert_eq!(
+        session.cut,
+        Some(2),
+        "publication alone does not move the cut"
+    );
+
+    let ride = RideRequest::new(
+        vec![RideCause::OverLimit],
+        1_000,
+        session.conditions.clone(),
+    );
+    session.before_ride(&client, &ride).await;
+    let view = session.ride(&settings, &ride);
+    assert!(view.is_some(), "the over-limit ride offers a view");
+    assert_eq!(session.cut, Some(8), "the offered view moves the cut");
+
+    // The worker's ride save, then its common end-of-job refresh and save,
+    // in the worker's order. Count only changed durable states.
+    let before_ride_saves = saves;
+    let durable = session.durable_with_witness();
+    if saved.as_ref() != Some(&durable) {
+        store.save(session.key(), &durable).unwrap();
+        saves += 1;
+        saved = Some(durable);
+    }
+    end_job(&mut session, &store, &mut saved, &mut saves);
+    let context_changes = session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| conn.total_changes());
+    println!(
+        "REVIEW_HEALTHY_COUNTS reads={} applied_view_reads={} views_offered={} sends={} total_saves={} ride_saves={} context_db_row_changes={} summaries={} cut={:?}",
+        client.reads.lock().unwrap().len(),
+        *client.applied_view_reads.lock().unwrap(),
+        client.offered.lock().unwrap().len(),
+        client.sent.lock().unwrap().len(),
+        saves,
+        saves - before_ride_saves,
+        context_changes,
+        session.summaries.len(),
+        session.cut,
+    );
+    assert_eq!(
+        saves - before_ride_saves,
+        1,
+        "a cut-moving ride should save its final cut and witness together once"
+    );
+}
+
+// ---- Evidence against the cut message, cut positions and guards ----
+
+/// Queue the runner's answer to the next read: `entries`, with `newest` as
+/// its newest entry.
+fn push_answer(client: &Client, entries: Vec<Entry>, newest: Option<Cursor>) {
+    let mut head = Head::new();
+    head.newest = newest;
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(entries, head)));
+}
+
+/// The stand-in's reads (one entry after the cut message, at 2 in these
+/// tests) since read `from`.
+fn inside_reads(client: &Client, from: usize) -> usize {
+    selects(client)[from..]
+        .iter()
+        .filter(|select| {
+            matches!(
+                select,
+                Select::After {
+                    after_ordinal: Some(2),
+                    limit: Some(1)
+                }
+            )
+        })
+        .count()
+}
+
+fn cut_view(through: &str) -> View {
+    View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: through.into(),
+            },
+        )],
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notice_with_another_cut_message_ends_the_anchor_and_a_refused_rebuild_builds_no_view() {
+    let dir = scratch_dir("notice-contradicts-anchor");
+    let (mut session, client, settings, setup) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    // The runner's notice carries another message at the cut message's
+    // ordinal; reading the index again from the cut is refused.
+    let mut request = notice(&session, 1, setup.newest.clone());
+    request.entries = vec![text(2, "b2")];
+    refuse_next_read(&client, "internal_error");
+    let before = selects(&client).len();
+    session.notice(&client, &settings, request).await;
+
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.index_ready);
+    assert!(session.owed.check_unanswered);
+    assert_eq!(inside_reads(&client, before), 0, "{:?}", selects(&client));
+    let (view, _) = session.build(&settings, None, false, None);
+    assert!(
+        view.is_none(),
+        "a view used the old summaries after a notice contradicted their cut message: {view:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_the_anchor_is_contradicted_an_answered_whole_check_and_a_refused_cut_read_build_no_view(
+) {
+    let dir = scratch_dir("contradicted-anchor-whole-check");
+    let (mut session, client, route, setup, settings) = restarted(
+        dir.path(),
+        &[(2, "b"), (3, "c")],
+        Some((2, "b", 3, "c")),
+        abcd(),
+    );
+    session.cut = Some(2);
+    session.index = Index::starting_at(2);
+    // The check reads "c" inside the window and answers; the index read from
+    // the cut message is refused, and the stand-in passes.
+    push_answer(&client, vec![text(3, "c")], setup.newest.clone());
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(session.index.cut_anchor().is_some());
+    assert!(session.index_ready);
+
+    // After the wait the cut message reads as another one. The check by id
+    // answers whole; reading the index again from the cut is refused.
+    push_answer(&client, vec![text(2, "b2")], setup.newest.clone());
+    push_answer(&client, vec![text(3, "c")], setup.newest.clone());
+    refuse_next_read(&client, "internal_error");
+    let before = selects(&client).len();
+    tokio::time::advance(std::time::Duration::from_secs(10 * 60)).await;
+    session
+        .read_cut_message_again(&client, setup.newest.as_ref())
+        .await;
+
+    let reads = selects(&client)[before..].to_vec();
+    assert!(after(1)(&reads[0]), "{reads:?}");
+    assert!(by_id("c")(&reads[1]), "the check by id ran: {reads:?}");
+    assert!(
+        reads.iter().skip(2).any(after(1)),
+        "the index was not read again from the cut after the check answered: {reads:?}"
+    );
+    assert!(!session.owed.check_unanswered, "the check answered");
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.index_ready);
+    assert_eq!(inside_reads(&client, before), 0, "{reads:?}");
+    let (view, _) = session.build(&settings, None, false, None);
+    assert!(view.is_none(), "{view:?}");
+}
+
+/// The session after a restart whose runner showed another message at the
+/// cut message's ordinal while no anchor stood: Setup's check and the
+/// stand-in's read were refused, then a notice read the index from the cut
+/// (another message there) and the check by id that followed was refused.
+async fn contradicted_without_anchor(
+    dir: &std::path::Path,
+) -> (Session, Client, Route, SetupRequest, Settings) {
+    let transcript = vec![text(1, "a"), text(2, "b2"), text(3, "c"), text(4, "d")];
+    let (mut session, client, route, setup, settings) =
+        restarted(dir, &[(2, "b")], Some((2, "b", 3, "c")), transcript.clone());
+    // After a restart ck-mc reads the runner's view back before building.
+    session.latest_unknown = true;
+    refuse_next_read(&client, "internal_error");
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(!session.index_ready);
+    assert!(session.index.cut_anchor().is_none());
+
+    push_answer(&client, transcript[1..].to_vec(), setup.newest.clone());
+    refuse_next_read(&client, "internal_error");
+    let request = notice(&session, 1, setup.newest.clone());
+    session.notice(&client, &settings, request).await;
+    assert!(
+        selects(&client).iter().any(by_id("b")),
+        "{:?}",
+        selects(&client)
+    );
+    assert!(!session.index_ready);
+    (session, client, route, setup, settings)
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_cut_message_shown_without_an_anchor_ends_the_stand_in() {
+    let dir = scratch_dir("contradiction-without-anchor");
+    let (mut session, client, _, setup, settings) = contradicted_without_anchor(dir.path()).await;
+    // A later notice: the read from the cut is refused. Nothing stands in.
+    let before = selects(&client).len();
+    refuse_next_read(&client, "internal_error");
+    let request = notice(&session, 2, setup.newest.clone());
+    session.notice(&client, &settings, request).await;
+    assert_eq!(inside_reads(&client, before), 0, "{:?}", selects(&client));
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.index_ready);
+    let (view, _) = session.build(&settings, None, false, None);
+    assert!(view.is_none(), "{view:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_another_cut_message_was_shown_a_restart_finds_no_witness_to_stand_in() {
+    let dir = scratch_dir("contradiction-restart");
+    let (session, client, route, mut setup, settings) =
+        contradicted_without_anchor(dir.path()).await;
+    let durable = session.durable();
+    assert_eq!(durable.summary_witness, None, "the saved witness stayed");
+
+    // A restart on that saved state, while the runner again refuses the
+    // check's read of the cut message: no read inside the window.
+    let (mut restored, _, _, _, _) = fixture();
+    restored.db = session.db.clone();
+    restored.features.summarizer = true;
+    restored.load_summaries();
+    restored.restore(durable);
+    *client.entries.lock().unwrap() = abcd();
+    setup.newest = Some(cursor(&text(4, "d")));
+    refuse_next_read(&client, "internal_error");
+    let before = selects(&client).len();
+    set_up(&mut restored, &client, &route, &setup, &settings).await;
+    assert_eq!(inside_reads(&client, before), 0, "{:?}", selects(&client));
+    assert!(restored.index.cut_anchor().is_none());
+    assert!(!restored.index_ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notice_whose_transcript_ends_before_the_cut_message_ends_the_stand_in() {
+    let dir = scratch_dir("notice-ends-before-cut");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "b", 3, "c")), abcd());
+    refuse_next_read(&client, "internal_error");
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(!session.index_ready);
+    // The runner's notice says its transcript ends at "a", before the cut
+    // message; the read from the cut is refused.
+    refuse_next_read(&client, "internal_error");
+    let before = selects(&client).len();
+    let request = notice(&session, 1, Some(cursor(&text(1, "a"))));
+    session.notice(&client, &settings, request).await;
+    assert_eq!(inside_reads(&client, before), 0, "{:?}", selects(&client));
+    assert!(session.index.cut_anchor().is_none());
+    assert_eq!(session.durable().summary_witness, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contradicted_older_cut_message_leaves_the_stand_in_for_a_newer_one() {
+    let dir = scratch_dir("contradiction-newer-cut");
+    let transcript = vec![
+        text(1, "a"),
+        text(2, "b"),
+        text(3, "c"),
+        text(4, "d"),
+        text(5, "e"),
+        text(6, "f"),
+    ];
+    let (mut session, client, route, setup, settings) = restarted(
+        dir.path(),
+        &[(2, "b"), (4, "d")],
+        Some((4, "d", 5, "e")),
+        transcript,
+    );
+    // Earlier in this process the runner showed another message where "b",
+    // then the cut message, was. The cut has since moved to "d", whose
+    // witness was written from a ready index.
+    session.owed.ended = Some(crate::session::stand_in::Ended {
+        cut_ordinal: 2,
+        cut_mid: "b".into(),
+        checked: false,
+    });
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert_eq!(
+        session.index.cut_anchor(),
+        Some(&crate::index::CutAnchor {
+            ordinal: 4,
+            mid: "d".into()
+        })
+    );
+    assert!(session.index_ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_view_cutting_at_the_anchor_is_offered_again_without_a_runner_read() {
+    let dir = scratch_dir("reoffer-anchor-cut");
+    let (mut session, client, _, _) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    session.move_floor = Some(MoveFloor {
+        ordinal: 1,
+        mid: "a".into(),
+    });
+    let view = cut_view("b");
+    session.accept(view.clone());
+    let before = selects(&client).len();
+    session
+        .offer_unconfirmed_again(&client, StatedView::Older)
+        .await;
+    assert_eq!(selects(&client).len(), before, "{:?}", selects(&client));
+    assert_eq!(client.offered.lock().unwrap().clone(), vec![view]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runner_refusing_ck_mc_as_its_provider_starts_no_stand_in_read() {
+    let dir = scratch_dir("stand-in-not-permitted");
+    let (mut session, client, route, setup, settings) = restarted(
+        dir.path(),
+        &[(2, "b"), (3, "c")],
+        Some((2, "b", 3, "c")),
+        abcd(),
+    );
+    session.cut = Some(2);
+    session.index = Index::starting_at(2);
+    push_answer(&client, vec![text(3, "c")], setup.newest.clone());
+    refuse_next_read(
+        &client,
+        cortexkit_role_compaction::wire::codes::COMPACTION_NOT_PERMITTED,
+    );
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(session.suspended);
+    assert_eq!(inside_reads(&client, 0), 0, "{:?}", selects(&client));
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.index_ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_goes_no_further_when_the_owed_check_after_its_read_is_refused() {
+    let dir = scratch_dir("setup-owed-check-refused");
+    let transcript = vec![text(1, "a"), text(2, "b2"), text(3, "c"), text(4, "d")];
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "b")], Some((2, "b", 3, "c")), transcript);
+    session.latest_unknown = true;
+    // The check's read of "b" is refused and the stand-in passes; the first
+    // index page after the cut message ends short of the runner's newest
+    // entry, so the index is read again from the cut, with another message
+    // there; the check by id that follows is refused.
+    refuse_next_read(&client, "internal_error");
+    push_answer(&client, vec![text(3, "c")], setup.newest.clone());
+    push_answer(&client, vec![text(3, "c")], setup.newest.clone());
+    push_answer(
+        &client,
+        vec![text(2, "b2"), text(3, "c"), text(4, "d")],
+        setup.newest.clone(),
+    );
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert_eq!(
+        selects(&client).iter().filter(|s| by_id("b")(s)).count(),
+        2,
+        "{:?}",
+        selects(&client)
+    );
+    assert!(!session.index_ready);
+    assert_eq!(
+        *client.applied_view_reads.lock().unwrap(),
+        0,
+        "Setup went on to read the runner's view while the check is owed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notice_whose_cut_read_holds_the_chat_takes_nothing_else() {
+    let dir = scratch_dir("notice-held-by-cut-read");
+    let transcript = vec![
+        text(1, "a"),
+        text(2, "b"),
+        text(3, "c"),
+        text(4, "d"),
+        text(5, "e"),
+        text(6, "f"),
+    ];
+    let (mut session, client, settings, setup) = stood_in(
+        dir.path(),
+        &[(1, "a"), (2, "b"), (3, "c"), (4, "d")],
+        (4, "d", 5, "e"),
+        transcript,
+    )
+    .await;
+    *client.entries.lock().unwrap() = vec![
+        text(1, "a2"),
+        text(2, "b2"),
+        text(3, "c2"),
+        text(4, "d2"),
+        text(5, "e"),
+        text(6, "f"),
+    ];
+    let seq = session.seq;
+    tokio::time::advance(std::time::Duration::from_secs(10 * 60)).await;
+    let request = notice(&session, seq + 1, setup.newest.clone());
+    session.notice(&client, &settings, request).await;
+    assert!(session.transcript_behind.is_some());
+    assert_eq!(session.seq, seq, "the held session took the notice");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notice_goes_no_further_when_the_owed_check_after_its_read_is_refused() {
+    let dir = scratch_dir("notice-owed-check-refused");
+    let (session, client, _, _, _) = contradicted_without_anchor(dir.path()).await;
+    assert!(!session.index_ready);
+    assert_eq!(
+        *client.applied_view_reads.lock().unwrap(),
+        0,
+        "the notice went on to read the runner's view while the check is owed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn adopting_a_runner_view_that_cuts_at_the_anchor_reads_nothing() {
+    let dir = scratch_dir("adopt-anchor-cut");
+    let (mut session, client, _, _) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    let before = selects(&client).len();
+    let view = cut_view("b");
+    let mut answer = AppliedViewAnswer::new();
+    answer.view = Some(view.clone());
+    session.install_applied_view(&client, answer).await;
+    assert_eq!(selects(&client).len(), before, "{:?}", selects(&client));
+    assert!(session.index.cut_anchor().is_some());
+    assert!(session.index_ready);
+    assert_eq!(session.cut, Some(2));
+    assert_eq!(session.latest.as_ref(), Some(&view));
+}
+
+#[tokio::test(start_paused = true)]
+async fn applying_a_cut_held_only_by_its_anchor_places_it_at_the_anchor() {
+    let dir = scratch_dir("apply-anchor-cut");
+    let (mut session, _client, _, _) =
+        stood_in(dir.path(), &[(2, "b")], (2, "b", 3, "c"), abcd()).await;
+    // The known cut does not name the anchored message (as when an
+    // unconfirmed view is rewound to a move floor past it), and the view
+    // the runner applies cuts through it.
+    session.cut = None;
+    session.apply_cut(&cut_view("b"));
+    assert_eq!(session.cut, Some(2));
+    assert!(session.index.cut_anchor().is_some());
+}

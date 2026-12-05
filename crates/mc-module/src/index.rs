@@ -258,6 +258,17 @@ impl Index {
         self.positions.get(mid).copied()
     }
 
+    /// Where a view's cut through `mid` sits: the ordinal of the held entry
+    /// `mid`, or of the cut message when only its anchor holds it. For the
+    /// readers that place a cut (applying it, checking it against a floor,
+    /// adopting a runner's view), never for content: the anchor has none.
+    pub fn cut_ordinal_of(&self, mid: &str) -> Option<u64> {
+        match &self.anchor {
+            Some(anchor) if anchor.mid == mid => Some(anchor.ordinal),
+            _ => self.ordinal_of(mid),
+        }
+    }
+
     /// Share the held window with asynchronous readers without copying its
     /// entries. Later mutations copy only if a reader still holds a snapshot.
     pub(crate) fn snapshot(&self) -> Arc<Vec<Entry>> {

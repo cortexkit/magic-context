@@ -95,7 +95,7 @@ impl Session {
         let floor = self.move_floor.as_ref()?;
         breach(
             floor,
-            cut_of(view).map(|through| (through, self.index.ordinal_of(through))),
+            cut_of(view).map(|through| (through, self.index.cut_ordinal_of(through))),
         )
     }
 
@@ -179,8 +179,8 @@ impl Session {
         }
     }
 
-    /// The ordinal of entry `mid`: from the index when it holds it,
-    /// otherwise from the runner.
+    /// The ordinal of entry `mid`: from the index when it holds it (or holds
+    /// it as the anchored cut message), otherwise from the runner.
     pub(super) async fn place<C: RunnerClient>(&self, client: &C, mid: &str) -> Placed {
         self.place_entry(client, mid, true).await
     }
@@ -191,7 +191,7 @@ impl Session {
         mid: &str,
         log_failures: bool,
     ) -> Placed {
-        if let Some(ordinal) = self.index.ordinal_of(mid) {
+        if let Some(ordinal) = self.index.cut_ordinal_of(mid) {
             return Placed::At(ordinal);
         }
         let reader = self.read_wait.reader(client);

@@ -12,12 +12,16 @@
 //! first message after it, as the index held them when the summaries agreed
 //! with the transcript. When a read of the cut message is refused, the
 //! module reads the one message at the witness's ordinal, inside the window.
-//! The same id there stands in for the check: history only changes by
-//! removing a suffix and appending, so the message after the cut being the
-//! same one means the cut message and everything before it are too. The
-//! index then holds the cut message by its anchor
-//! ([`crate::index::CutAnchor`]) and is read from the message after it. The
-//! real read is owed and tried again later.
+//! The same id there stands in for the check. A runner that removes a
+//! suffix of the history removes or replaces that message too, so the
+//! message after the cut being the same one rules out every such change
+//! that reaches the cut message. It is weaker than the real check by one
+//! position: a runner that rewrote only the cut message in place, keeping
+//! the message after it, passes it. So the index then holds the cut message
+//! by its anchor ([`crate::index::CutAnchor`]) and is read from the message
+//! after it, and the real read is owed and tried again later. Once the
+//! runner shows anything else where the cut message is, no stand-in speaks
+//! for that cut message again in the process ([`Session::end_stand_in`]).
 
 use super::*;
 use crate::reads::EntryReader;
@@ -59,6 +63,23 @@ pub(super) struct Owed {
     /// A witness the runner's transcript already contradicted, so its read is
     /// not repeated.
     pub(super) refuted: Option<SummaryWitness>,
+    /// The cut message the runner contradicted in this process. While the
+    /// summaries still end there, no stand-in runs for it and no witness is
+    /// written for it.
+    pub(super) ended: Option<Ended>,
+}
+
+/// A cut message (the end of a summary, by ordinal and id) the runner showed
+/// to be something else: another id at its ordinal, or a transcript that
+/// ends before it. It stops counting when that summary is forgotten, or
+/// once a check the runner answered after it is followed by an index read
+/// from the cut that holds the cut message itself again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Ended {
+    pub(super) cut_ordinal: u64,
+    pub(super) cut_mid: String,
+    /// The runner answered a summary check since the contradiction.
+    pub(super) checked: bool,
 }
 
 /// How long to wait before reading the cut message again after `refusal`:
@@ -99,15 +120,36 @@ impl Session {
         })
     }
 
+    /// Whether the runner contradicted, in this process, the cut message the
+    /// summaries name now. A contradiction of a summary since forgotten no
+    /// longer counts and is dropped.
+    fn cut_message_contradicted(&mut self) -> bool {
+        let Some(ended) = &self.owed.ended else {
+            return false;
+        };
+        let held = self.summaries.iter().any(|summary| {
+            summary.end_message as u64 == ended.cut_ordinal
+                && summary.end_message_id == ended.cut_mid
+        });
+        if !held {
+            self.owed.ended = None;
+            return false;
+        }
+        self.cut_message()
+            .is_some_and(|(cut, mid)| cut == ended.cut_ordinal && mid == ended.cut_mid)
+    }
+
     /// Bring the saved witness up to date from the index. It is written only
     /// from a ready index of a session that is not held, holding the real cut
     /// message with the summary's id and the message after it; it is cleared
     /// when such an index holds no message after the cut message. Otherwise
     /// it stays as it was, so it only ever describes a transcript the
     /// summaries agreed with. The anchor is not an entry, so an index whose
-    /// cut message only the anchor holds writes nothing.
+    /// cut message only the anchor holds writes nothing; nor does a cut
+    /// message the runner contradicted in this process.
     pub(crate) fn refresh_witness(&mut self) {
-        if !self.index_ready || self.transcript_behind.is_some() {
+        if !self.index_ready || self.transcript_behind.is_some() || self.cut_message_contradicted()
+        {
             return;
         }
         let Some((cut, mid)) = self.cut_message() else {
@@ -133,11 +175,16 @@ impl Session {
     /// message at the witness's ordinal, inside the window, and say whether
     /// it is the one saved. No witness, a read refused or answered without
     /// an entry there, or another message there: false, and nothing changes.
+    /// Nor does it run for a cut message the runner contradicted in this
+    /// process: a refusal never brings back what an answer showed wrong.
     pub(super) async fn stand_in<C: RunnerClient>(
         &mut self,
         client: &C,
         refusal: &crate::client::ClientError,
     ) -> bool {
+        if self.cut_message_contradicted() {
+            return false;
+        }
         let Some(witness) = self.usable_witness().cloned() else {
             return false;
         };
@@ -222,11 +269,119 @@ impl Session {
         self.index.cut_anchor().is_some()
     }
 
+    /// Take what the runner showed (`entries`, and `newest`, its newest
+    /// entry) as evidence against the cut message: another id at its
+    /// ordinal, or a transcript that ends before it, ends the stand-in for it
+    /// ([`Session::end_stand_in`]).
+    pub(super) fn note_cut_evidence(
+        &mut self,
+        entries: &[cortexkit_role_compaction::read::Entry],
+        newest: Option<&Cursor>,
+    ) {
+        let Some((cut, mid)) = self.cut_message() else {
+            return;
+        };
+        let contradicted = newest.is_none_or(|newest| newest.ordinal < cut)
+            || entries
+                .iter()
+                .any(|entry| entry.ordinal == cut && entry.mid != mid);
+        if contradicted {
+            self.end_stand_in();
+        }
+    }
+
+    /// The runner showed something other than the cut message where it was.
+    /// A stand-in speaks for the cut message only while the runner has never
+    /// shown anything else there, so for as long as the summaries end at it
+    /// in this process no stand-in runs for it, its witness is refuted and
+    /// the saved one is cleared with the next save. An anchor holding it goes
+    /// now, before any check runs: the index is empty from the cut and not
+    /// ready, and the check is owed, so no view is built until the runner
+    /// answers the check and the index is read again from the cut it leaves.
+    pub(super) fn end_stand_in(&mut self) {
+        let Some((cut, mid)) = self
+            .cut_message()
+            .map(|(cut, mid)| (cut, mid.to_owned()))
+            .or_else(|| {
+                self.index
+                    .cut_anchor()
+                    .map(|anchor| (anchor.ordinal, anchor.mid.clone()))
+            })
+        else {
+            return;
+        };
+        if let Some(witness) = self.usable_witness().cloned() {
+            self.owed.refuted = Some(witness);
+        }
+        if self
+            .witness
+            .as_ref()
+            .is_some_and(|witness| witness.cut_ordinal == cut && witness.cut_mid == mid)
+        {
+            self.witness = None;
+        }
+        let first = self
+            .owed
+            .ended
+            .as_ref()
+            .is_none_or(|ended| ended.cut_ordinal != cut || ended.cut_mid != mid);
+        self.owed.ended = Some(Ended {
+            cut_ordinal: cut,
+            cut_mid: mid.clone(),
+            checked: false,
+        });
+        let anchored = self.index.cut_anchor().is_some();
+        if anchored {
+            self.owed.check_unanswered = true;
+            self.owed.retry_at = None;
+            // What the apps show after the cut message may belong to another
+            // history, as after any divergence there.
+            self.app_projection.revert(cut);
+            self.index = Index::starting_at(cut);
+            self.index_ready = false;
+        }
+        if first {
+            tracing::warn!(
+                session = %self.key.session,
+                cut_ordinal = cut,
+                cut_mid = %mid,
+                anchored,
+                "ck-mc: session: summary check not stood in again: the runner shows another message, or none, where the cut message is; only a check the runner answers decides it"
+            );
+        }
+    }
+
+    /// A summary check the runner answered: a contradiction of the cut
+    /// message stops counting once an index read from the cut holds the cut
+    /// message itself again ([`Session::clear_cut_contradiction`]).
+    pub(super) fn note_check_answered(&mut self) {
+        if let Some(ended) = &mut self.owed.ended {
+            ended.checked = true;
+        }
+    }
+
+    /// After a read made the index ready: a cut message the runner
+    /// contradicted, then answered a check for, and now shows again as the
+    /// first entry of an index read from the cut, is no longer contradicted.
+    pub(super) fn clear_cut_contradiction(&mut self) {
+        let Some(ended) = &self.owed.ended else {
+            return;
+        };
+        if ended.checked
+            && self.index_ready
+            && self.index.entries().first().is_some_and(|first| {
+                first.ordinal == ended.cut_ordinal && first.mid == ended.cut_mid
+            })
+        {
+            self.owed.ended = None;
+        }
+    }
+
     /// While the cut message is held by its anchor, a notice or ride after
     /// the wait reads it again. The same message takes the anchor's place,
     /// which also answers an owed check whose summary ends there. Another
-    /// message there, or none, runs the check by id as at Setup. A refusal
-    /// waits again.
+    /// message there, or none, ends the stand-in and runs the check by id as
+    /// at Setup. A refusal waits again.
     pub(super) async fn read_cut_message_again<C: RunnerClient>(
         &mut self,
         client: &C,
@@ -269,7 +424,10 @@ impl Session {
                     self.log_check_answered();
                 }
             }
-            _ => self.run_owed_check(client, newest).await,
+            _ => {
+                self.end_stand_in();
+                self.run_owed_check(client, newest).await;
+            }
         }
     }
 
@@ -320,8 +478,9 @@ impl Session {
 
     /// The check by id, as at Setup, for a session that owes it: behind
     /// holds the session; whole forgets what it says and reads the index
-    /// again from the cut; a refused read leaves it owed, and an index whose
-    /// cut message no anchor holds is not ready meanwhile.
+    /// again from the cut (also when the runner contradicted the cut
+    /// message: the index read before the check may hold that other
+    /// history); a refused read leaves it owed and the index not ready.
     async fn run_owed_check<C: RunnerClient>(&mut self, client: &C, newest: Option<&Cursor>) {
         match self.check_summaries(client).await {
             SummaryCheck::Behind { failed } => {
@@ -333,16 +492,17 @@ impl Session {
                 if let Some(ordinal) = forget_from {
                     self.invalidate_transcript_from(ordinal);
                 }
-                if forget_from.is_some() || self.index.cut_anchor().is_some() {
+                if forget_from.is_some()
+                    || self.index.cut_anchor().is_some()
+                    || self.cut_message_contradicted()
+                {
                     self.index = Index::starting_at(self.cut.unwrap_or(1));
                     self.index_ready = self.read_until(client, newest, true).await;
                 }
             }
             SummaryCheck::ReadFailed { .. } => {
                 self.owed.check_unanswered = true;
-                if self.index.cut_anchor().is_none() {
-                    self.index_ready = false;
-                }
+                self.index_ready = false;
             }
         }
     }
@@ -351,6 +511,7 @@ impl Session {
     /// cut message is no longer held by its anchor.
     fn check_answered(&mut self) {
         self.owed.check_unanswered = false;
+        self.note_check_answered();
         if self.index.cut_anchor().is_none() {
             self.log_check_answered();
         }

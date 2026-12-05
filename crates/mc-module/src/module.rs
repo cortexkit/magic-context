@@ -2838,9 +2838,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // view: the runner may hold it from here on.
                         let mut save_failed = false;
                         if let (Some(store), Some(session), Some(_)) =
-                            (&inner.store, session.as_ref(), view.as_ref())
+                            (&inner.store, session.as_mut(), view.as_ref())
                         {
-                            let durable = session.durable();
+                            let durable = session.durable_with_witness();
                             match store.save(session.key(), &durable) {
                                 Ok(()) => saved = Some(durable),
                                 Err(error) => {

@@ -202,6 +202,7 @@ const TEMPLATE_DATA = [
 "transform: recovery chain stops: \x01ms of the \x01ms inline join budget is left, under the \x01ms a chained run needs; the request is still about \x01 tokens, over the 95% line \x01",
 "ck-mc: prepare for an agent-data cut was refused and the journal could not unfreeze sessions; they stay frozen until prepare is sent again or the move is aborted",
 "ck-mc: session: installed by an agent-data cut; its sessions.db rows are cleared and waiting facts are retryable; it is served once the cut is recorded activated",
+"ck-mc: session: summary check not stood in again: the runner shows another message, or none, where the cut message is; only a check the runner answers decides it",
 "compaction-marker drain: marker unchanged (reason=busy-writer); serving rebuilt history and keeping the pending marker for the next pass with rewrite permission:",
 "compartment injection degraded: boundary \x01 not visible for \x01 passes and no compartment boundary is visible; requesting fresh materialization to re-cut the baseline\x021s",
 "transform: unknown provider usage; using saved provider reading for priced pass inputTokens=\x01 percentage=\x01 countPercentage=\x01 sizedPlan=clears_reasoning+covered_rows",

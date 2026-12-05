@@ -368,6 +368,14 @@ impl Session {
         self.project.as_ref().map(|project| project.id.as_str())
     }
 
+    /// What must survive a restart, with the summary witness brought up to
+    /// date first. A save that follows a moved cut then holds the new cut
+    /// and its witness together, and the end-of-job save finds nothing new.
+    pub(crate) fn durable_with_witness(&mut self) -> crate::store::Durable {
+        self.refresh_witness();
+        self.durable()
+    }
+
     /// What must survive a restart.
     pub fn durable(&self) -> crate::store::Durable {
         let _timing = crate::notice_cost_timing::span("session.durable");
@@ -764,6 +772,7 @@ impl Session {
             }
             SummaryCheck::Whole { forget_from } => {
                 self.owed.check_unanswered = false;
+                self.note_check_answered();
                 self.release_transcript_hold();
                 Some(forget_from)
             }
@@ -805,6 +814,7 @@ impl Session {
         if !self.index_ready {
             return;
         }
+        self.clear_cut_contradiction();
         self.debug_assert_cut_held();
         // The floor names an entry, so it is taken once the read holds it.
         self.take_signed_floor();

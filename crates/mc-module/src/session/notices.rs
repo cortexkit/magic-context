@@ -238,6 +238,9 @@ impl Session {
             self.search_reconcile_from =
                 Some(self.search_reconcile_from.map_or(from, |old| old.min(from)));
         }
+        // The runner shows another message, or none, where the cut message
+        // is: the stand-in ends before anything else is read.
+        self.note_cut_evidence(&notice.entries, notice.newest.as_ref());
         // The events above may be reported only once. Take them even while
         // an unresolved view is waiting for its next transcript read.
         if self.waiting_for_adoption() {
@@ -294,6 +297,7 @@ impl Session {
             self.log_render_location(&notice.events);
             return None;
         }
+        self.clear_cut_contradiction();
         self.debug_assert_cut_held();
         self.log_window_budget();
         self.take_signed_floor();
