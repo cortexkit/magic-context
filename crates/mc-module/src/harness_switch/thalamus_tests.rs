@@ -56,13 +56,8 @@ fn list_ref() -> ListRef {
     serde_json::from_value(list).unwrap()
 }
 
-// The replies as the runner sent them, at the wire. The fake runner client
-// below passes each through the real client's decoder, so these recordings
-// reach the reader as they would from Thalamus.
-fn inner(body: &[u8]) -> Vec<u8> {
-    let page: Value = read_reply(body).unwrap();
-    serde_json::to_vec(&page).unwrap()
-}
+// The replies as the runner sent them, at the wire, go through the real
+// client's decoder in the fake runner client below.
 
 #[derive(Default)]
 struct Replay {
@@ -210,7 +205,9 @@ async fn recorded_refusals_map_to_gone_forbidden_or_unreadable() {
     let gone = "no longer has list";
     let wrong_runner = "the request names the wrong runner for it, and repeating it will not help";
     let not_served = "did not serve the page of list";
-    let cases: [(&str, &[u8], &str, Option<&str>, &str); 7] = [
+    // (name, recorded body, outcome, cause, words in the message)
+    type Case<'a> = (&'a str, &'a [u8], &'a str, Option<&'a str>, &'a str);
+    let cases: [Case; 7] = [
         (
             "gone",
             recording!("list-gone.reply.json"),
