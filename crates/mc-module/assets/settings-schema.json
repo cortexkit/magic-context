@@ -35,6 +35,7 @@
       },
       "title": "Execute threshold",
       "description": "How full the context window gets, in percent, before Magic Context shrinks the prompt.",
+      "x-ck-key-kind": "model_ref",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -65,6 +66,7 @@
       "default": {},
       "title": "Execute threshold in tokens",
       "description": "Execute thresholds in tokens for the models a key names; one that applies wins over every percentage.",
+      "x-ck-key-kind": "model_ref",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -97,6 +99,7 @@
       },
       "title": "Kept reasoning tokens",
       "description": "Reasoning tokens the newest assistant messages keep: `default`, provider/* and model keys.",
+      "x-ck-key-kind": "model_ref",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -597,6 +600,7 @@
           "default": {},
           "title": "Model prompt presets",
           "description": "The wording for the models a provider/model or model key names.",
+          "x-ck-key-kind": "model_ref",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
