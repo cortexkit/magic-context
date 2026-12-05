@@ -31,7 +31,9 @@ async fn a_bring_up_still_reading_answers_not_ready_and_the_next_call_finds_it()
         assert_eq!(refusal.code, "not_ready", "{refusal:?}");
         assert_eq!(refusal.detail, Some(json!({"retry": true})));
     }
-    assert_eq!(fixture.lists.reads.load(Ordering::SeqCst), 1);
+    // The worker's read may not have started yet (its restore can wait on a
+    // blocking thread while the paused clock runs on); either way only one
+    // read happens, counted once the runner answers.
     fixture.lists.reads_open.send_replace(true);
     let answer = loop {
         let answer = fixture.call(WRAPUP_START, &wrapup_params("w1")).await;
