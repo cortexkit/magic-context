@@ -699,7 +699,7 @@ describe.if(richHost)(`Oh My Pi ${hostVersion} rich-text user rows`, () => {
 			expect(JSON.stringify(imageRow)).toContain("input_image");
 		});
 
-		test("dropped rich rows send only the placeholder", async () => {
+		test("dropped rich rows are sent as the same rows without rich text, images included", async () => {
 			const messages = [
 				plainRich(1),
 				reply(2),
@@ -707,25 +707,32 @@ describe.if(richHost)(`Oh My Pi ${hostVersion} rich-text user rows`, () => {
 				reply(4),
 				plainRich(5),
 			];
-			const f = fixture("e2e-rich-drop", messages, codex, {}, true);
-			await f.pass();
 			const { getTagsBySession, queuePendingOp } = await import(
 				"../../plugin/src/features/magic-context/storage"
 			);
-			for (const tag of getTagsBySession(f.db, "e2e-rich-drop").filter(
-				(row: { messageId: string }) => /^entry-(1|3):/.test(row.messageId),
-			))
-				queuePendingOp(f.db, "e2e-rich-drop", tag.tagNumber, "drop");
-			await f.flush();
-			const out = await f.pass(90);
-			const texts = hostRows(out, "openai-codex-responses", undefined).map(
-				rowText,
-			);
+			const dropped = async (session: string, input: typeof messages) => {
+				const f = fixture(session, input, codex, {}, true);
+				await f.pass();
+				for (const tag of getTagsBySession(f.db, session).filter(
+					(row: { messageId: string }) => /^entry-(1|3):/.test(row.messageId),
+				))
+					queuePendingOp(f.db, session, tag.tagNumber, "drop");
+				await f.flush();
+				return hostRows(await f.pass(90), "openai-codex-responses", undefined);
+			};
+			const rows = await dropped("e2e-rich-drop", messages);
+			const control = await dropped("e2e-rich-drop-control", strip(messages));
+			// Every row, every part, as the host builds them for the same messages
+			// without rich text.
+			expect(rows).toEqual(control);
+			const texts = rows.map(rowText);
 			expect(
 				texts.filter((text) => /^\[dropped §\d+§\]$/.test(text)).length,
 			).toBe(2);
 			expect(texts.join("|")).not.toContain("ASK1");
 			expect(texts.join("|")).not.toContain("LOOK3");
+			// A drop names the text only; the image part stays, as without rich text.
+			expect(JSON.stringify(rows).split('"input_image"').length - 1).toBe(1);
 		});
 	});
 });
