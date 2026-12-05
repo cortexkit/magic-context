@@ -17,18 +17,18 @@
 //! reply that validates, to the question this build would ask, is published
 //! and reported to routing as the process that sent it would have reported
 //! it. Every other end gives the record up: a run that failed, met an
-//! account wait or a retry-at, was cut off at its output limit, or answered
-//! with a reply that does not validate; a result, status or transcript that
-//! cannot be read; a changed question. Giving up supersedes the record and
-//! nothing else: no routing report, and the session's wrap-up, failure,
-//! wait and budget state stay as the restart left them, with the floor
-//! lift the run spent given back. The session's next ordinary pass then
-//! sends the chunk again and meets any wait itself, as it did before runs
-//! were followed. The cost: a run that failed is not reported to routing,
-//! and its share of the summary budget stays spent. A record still in
-//! `sending` (the process stopped before the runner named the run) is never
-//! followed. A stop of the chat during a follow is a stop, as for a sent
-//! run.
+//! account wait or a runner-scheduled retry time, was cut off at its
+//! output limit, or answered with a reply that does not validate; a
+//! result, status or transcript that cannot be read; a changed question.
+//! Giving up supersedes the record and nothing else: no routing report, and
+//! the session's wrap-up, failure, wait and budget state stay as the restart
+//! left them, with the floor lift the run spent given back. The session's
+//! next ordinary pass then sends the chunk again and meets any wait itself,
+//! as it did before runs were followed. The cost: a run that failed is not
+//! reported to routing, and its share of the summary budget stays spent. A
+//! record still in `sending` (the process stopped before the runner named
+//! the run) is never followed. A stop of the chat during a follow is a
+//! stop, as for a sent run.
 //!
 //! The answer is used only for the question this build would ask now. The
 //! send record keeps the identity of what was sent ([`run::send_identity`]:
