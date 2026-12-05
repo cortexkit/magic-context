@@ -27,7 +27,13 @@ async fn serving_lock_holder_child() {
     let _ = parent.read_exact(&mut [0]);
 }
 
-struct Holder(Child);
+pub(crate) struct Holder(Child);
+
+impl Holder {
+    pub(crate) fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
 
 impl Drop for Holder {
     fn drop(&mut self) {
@@ -36,7 +42,9 @@ impl Drop for Holder {
     }
 }
 
-async fn holder(db: &std::path::Path) -> (Holder, TcpStream) {
+/// Start a real lock holder and wait for its acquisition. Keep the returned
+/// connection open until the contender has tried the lock.
+pub(crate) async fn start_holder(db: &std::path::Path) -> (Holder, TcpStream) {
     let ready = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -69,8 +77,8 @@ async fn holder(db: &std::path::Path) -> (Holder, TcpStream) {
 async fn a_second_serving_process_on_the_same_stores_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (child, _connection) = holder(&db).await;
-    let pid = child.0.id();
+    let (child, _connection) = start_holder(&db).await;
+    let pid = child.pid();
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     let bound = super::RETRY * 3;
@@ -104,7 +112,7 @@ async fn a_second_serving_process_on_the_same_stores_is_refused() {
 async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (mut child, connection) = holder(&db).await;
+    let (mut child, connection) = start_holder(&db).await;
     tokio::time::pause();
     let acquisition = super::acquire(&db, super::WAIT_BOUND);
     tokio::pin!(acquisition);
@@ -132,7 +140,7 @@ async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
 async fn a_killed_holder_leaves_no_stale_lock() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (mut child, _connection) = holder(&db).await;
+    let (mut child, _connection) = start_holder(&db).await;
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
     let lock = super::acquire(&db, Duration::ZERO).await;

@@ -7,8 +7,6 @@
 //! scans, statement/call counts, migration 114 shapes, and earlier claims.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -410,45 +408,28 @@ async fn review5_defect_3_serving_lock_blocks_second_process_when_first_started_
 
     let first_lock_path = crate::serving_lock::path(&link_db).unwrap();
 
-    // Process 1 acquires ServingLock via `link_db` before `real_db` exists.
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "serving_lock::tests::serving_lock_holder_child",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("MC_SERVING_LOCK_TEST_DB", &link_db)
-        .env("MC_SERVING_LOCK_TEST_HOLD_MS", "30000")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-    while let Some(Ok(line)) = lines.next() {
-        if line.contains("held ") {
-            break;
-        }
-    }
-    std::thread::spawn(move || for _ in lines {});
+    // The child acquires via `link_db` while it is still dangling.
+    let (child, _connection) = crate::serving_lock::tests::start_holder(&link_db).await;
+    tokio::time::pause();
+    let second_lock = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::serving_lock::acquire(&real_db, Duration::from_millis(400)),
+    )
+    .await
+    .expect("the contender must finish even while the child holds the lock");
 
-    // Process 2 starts on `real_db` (or `link_db` after creation), creates the
-    // store, and both Process 1 (`ContextDb::create(&link_db)`) and Process 2
-    // open the same underlying `real_db` inode!
-    let second_lock = crate::serving_lock::acquire(&real_db, Duration::from_millis(400)).await;
+    // Both paths can now open the same store. Only the serving lock prevents
+    // the two processes from serving it together.
     drop(ContextDb::create(&real_db).unwrap());
-    let first_opens_same_db = ContextDb::create(&link_db).is_ok();
+    drop(ContextDb::create(&link_db).expect("the symlink must open the created store"));
 
-    let _ = child.kill();
-    let _ = child.wait();
-
+    let error = second_lock.expect_err(
+        "a second process took the serving lock when the child started on a dangling symlink",
+    );
     assert!(
-        second_lock.is_err() || !first_opens_same_db,
-        "two processes acquired distinct ServingLocks ({:?} vs {:?}) and both opened the same context.db",
-        first_lock_path,
-        crate::serving_lock::path(&real_db).unwrap(),
+        error.starts_with("serving_lock_held:")
+            && error.contains(&format!("(pid {})", child.pid())),
+        "expected refusal naming the child at {first_lock_path:?}: {error}"
     );
 }
 
