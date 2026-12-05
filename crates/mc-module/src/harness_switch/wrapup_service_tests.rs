@@ -535,10 +535,12 @@ async fn the_watch_hints_once_per_change_of_the_summarizer_object() {
     handled(&notices, notice()).await;
     assert!(hinted.try_recv().is_err());
 
-    // The route is gone: the next hint is the last thing the loop does.
+    // The route is gone: the next hint is the last thing the loop does. The
+    // hold let go is itself a change the loop hears from the gate, so it may
+    // have ended before the notice is sent.
     route_open.store(false, Ordering::SeqCst);
     drop(hold);
-    notices.send(notice()).await.unwrap();
+    let _ = notices.send(notice()).await;
     watching.await.unwrap();
     assert!(hinted.try_recv().is_ok());
 

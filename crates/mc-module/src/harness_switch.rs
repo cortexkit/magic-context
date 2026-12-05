@@ -1294,6 +1294,8 @@ where
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let config = module.settings();
     let work = params.clone();
+    let gate = std::sync::Arc::clone(module.journal().gate());
+    let names = params.names();
     let failed = std::sync::Arc::new(Mutex::new(None));
     let put_back_failed = std::sync::Arc::clone(&failed);
     let joined = tokio::task::spawn_blocking(move || -> Result<crate::move_in::Moved, Refusal> {
@@ -1385,7 +1387,11 @@ where
         });
         #[cfg(test)]
         before_store_work();
+        // The mover's own records change what the gate will answer for both
+        // names once learned; its start and end wake whoever follows them.
+        gate.wake(&names);
         let moved = crate::move_in::move_in(db, &store, &config, &request).map_err(mover_refusal);
+        gate.wake(&names);
         if moved.is_ok() {
             if let Some(put_back) = &mut put_back {
                 put_back.finished = true;

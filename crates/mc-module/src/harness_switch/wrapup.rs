@@ -300,11 +300,14 @@ where
     }
 }
 
-/// Follow `subscription` (the apps' watch for `chat`) and hand `emit` one
-/// hint for every change of the chat's `summarizer` object, or of the
-/// gate's answer for the name. The apps' watch hints on any change of the
-/// chat's rows; only a change of that object is a hint here. Ends when the
-/// watch ends or `emit` answers false (the route is gone).
+/// Follow `subscription` (the apps' watch for `chat`) and the gate's
+/// changes, and hand `emit` one hint for every change of the chat's
+/// `summarizer` object, or of the gate's answer for the name. The apps'
+/// watch hints on any change of the chat's rows; the gate tells every hold
+/// taken or let go (a switch's, a retire's, an agent-data move's) and every
+/// move it learns. Either wakes a fresh read, and only a change of the
+/// object is a hint here. Ends when the watch ends or `emit` answers false
+/// (the route is gone).
 pub(crate) async fn watch_loop<C, F, Fut>(
     module: &Module<C>,
     chat: &Chat,
@@ -315,11 +318,31 @@ pub(crate) async fn watch_loop<C, F, Fut>(
     F: FnMut(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    use tokio::sync::broadcast::error::RecvError;
+    // Followed before the first read, so no change after it is missed.
+    let mut gate = module.journal().gate().subscribe_changes();
     let mut last = summarizer_state(module, chat).await;
+    #[cfg(test)]
+    if let Some(read) = WATCH_FIRST_READ.lock().unwrap().take() {
+        let _ = read.send(());
+    }
     loop {
-        match subscription.recv().await {
-            Ok(Some(_)) => {}
-            _ => return,
+        let wake = tokio::select! {
+            notice = subscription.recv() => matches!(notice, Ok(Some(_))),
+            change = gate.recv() => match change {
+                Ok(change) => {
+                    if !change.concerns(&chat.harness, &chat.session) {
+                        continue;
+                    }
+                    true
+                }
+                // Fallen behind: any chat may have changed.
+                Err(RecvError::Lagged(_)) => true,
+                Err(RecvError::Closed) => false,
+            },
+        };
+        if !wake {
+            return;
         }
         let now = summarizer_state(module, chat).await;
         if now == last {
@@ -331,6 +354,12 @@ pub(crate) async fn watch_loop<C, F, Fut>(
         }
     }
 }
+
+/// A test's signal, sent once a watch has read the chat's state it compares
+/// every later read with.
+#[cfg(test)]
+pub(crate) static WATCH_FIRST_READ: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
 
 /// The subscription a `summarizer.watch` follows: the apps' own watch, for
 /// this one chat.
