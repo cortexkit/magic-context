@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::tests::FOLDER;
 use super::*;
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::dreamer::tasks::lift_workspace::tests::{insert, row, PROJECT};
 use crate::dreamer::tasks::lift_workspace::LiftWorkspace;
 use crate::workspace_members::tests::answer;
@@ -88,16 +88,6 @@ fn engine(db: &ContextDb, profile: Arc<Profile>, workspace: &str) -> Arc<Engine>
     engine
 }
 
-async fn settled(engine: &Engine) {
-    for _ in 0..500 {
-        if engine.running.lock().unwrap().is_empty() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the run never ended");
-}
-
 /// Each run's task, kind and outcome.
 fn runs(db: &ContextDb) -> Vec<(String, String, Option<String>)> {
     db.with_connection(|conn| {
@@ -163,8 +153,9 @@ async fn a_round_with_the_bundled_profile_lifts_a_shared_workspace_once() {
         Some(listing("ws-lift-bundled", &["subc", "magic-context"])),
         &[Ends::Reply(MOVE_ONE)],
     );
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     // The bundled profile ships the lift on: the first round runs it once
     // for the shared workspace, and the memory the reply places moves.
@@ -182,8 +173,9 @@ async fn a_workspace_of_one_project_gets_no_run_and_no_record() {
         Some(listing("ws-lift-solo", &["magic-context"])),
         &[Ends::Reply(MOVE_ONE)],
     );
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert!(client.sends.lock().unwrap().is_empty());
     assert!(runs(&db).is_empty());
@@ -198,8 +190,9 @@ async fn without_an_answer_from_entorhinal_the_project_is_skipped_not_done() {
     let (_dir, db) = store();
     let engine = engine(&db, profile(true), "ws-lift-silent");
     let client = client(None, &[Ends::Reply(MOVE_ONE)]);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert!(client.sends.lock().unwrap().is_empty());
     assert!(runs(&db).is_empty());
@@ -217,8 +210,9 @@ async fn a_lift_runs_once_per_project_and_workspace() {
         Some(listing("ws-lift-once", &["subc", "magic-context"])),
         &[Ends::Reply(MOVE_ONE)],
     );
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(
@@ -248,8 +242,9 @@ async fn a_lift_runs_once_per_project_and_workspace() {
         .is_empty());
 
     // The next rounds find the workspace done and send nothing more.
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(runs(&db).len(), 1);
 }
@@ -281,8 +276,9 @@ async fn a_project_that_moves_to_another_workspace_gets_one_run_there() {
         )),
         &[Ends::Reply(MOVE_ONE)],
     );
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(record(&db).done_for.as_deref(), Some("ws-lift-second"));
@@ -307,8 +303,9 @@ async fn a_lift_that_fails_is_recorded_as_not_done_and_waits_before_it_is_tried_
             Ends::Reply(incomplete),
         ],
     );
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(runs(&db)[0].2.as_deref(), Some("failed"));
     assert_eq!(level(&db, 1), "project");
@@ -320,8 +317,9 @@ async fn a_lift_that_fails_is_recorded_as_not_done_and_waits_before_it_is_tried_
 
     // A round before then starts nothing.
     let sent = client.sends.lock().unwrap().len();
-    engine.tick(&db, &client, &Settings::default(), retry - 1);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), retry - 1)
+        .settled(&engine)
+        .await;
     assert_eq!(client.sends.lock().unwrap().len(), sent);
     assert_eq!(runs(&db).len(), 1);
 }
@@ -381,8 +379,9 @@ async fn a_project_the_settings_leave_out_gets_no_lift() {
         ..Settings::default()
     };
     engine.retain_projects(&elsewhere);
-    engine.tick(&db, &client, &elsewhere, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &elsewhere, now_ms())
+        .settled(&engine)
+        .await;
     assert!(client.sends.lock().unwrap().is_empty());
     assert!(runs(&db).is_empty());
 
@@ -394,8 +393,9 @@ async fn a_project_the_settings_leave_out_gets_no_lift() {
     engine.see_project(&db, PROJECT, FOLDER, profile(true), &listed, now_ms());
     engine.see_workspace(PROJECT, Some("ws-lift-listed"));
     engine.retain_projects(&listed);
-    engine.tick(&db, &client, &listed, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &listed, now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(level(&db, 1), "workspace");
 }
@@ -413,14 +413,16 @@ async fn the_lift_waits_until_verify_and_curate_have_run_on_the_project() {
     );
     ran(&db, "verify", "applied");
     ran(&db, "curate", "failed");
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert!(client.sends.lock().unwrap().is_empty());
     assert_eq!(record(&db), store::OnceRecord::default());
 
     ran(&db, "curate", "nothing_to_do");
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(level(&db, 1), "workspace");
 }
@@ -436,14 +438,14 @@ async fn a_queued_lift_whose_project_is_refused_before_it_starts_moves_nothing()
         Some(listing("ws-lift-refused", &["subc", "magic-context"])),
         &[Ends::Reply(MOVE_ONE)],
     );
-    engine.tick(&db, &client, &Settings::default(), now_ms());
+    let fence = DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms());
     // Tokio's test runtime runs on one thread, so the queued lift has not
     // started yet.
     engine.see_refused_project(
         PROJECT,
         "This session's memory pack is not on this computer",
     );
-    settled(&engine).await;
+    fence.settled(&engine).await;
 
     assert!(client.sends.lock().unwrap().is_empty());
     assert!(runs(&db).is_empty());
@@ -548,8 +550,9 @@ async fn a_lift_moves_no_row_once_its_project_is_refused() {
         Some(listing("ws-lift-late", &["subc", "magic-context"])),
         &[Ends::Reply(MOVE_ONE)],
     );
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(
