@@ -6,6 +6,7 @@ import {
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
+import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import { piDeduplicatedToolCallIds } from "./pi-dispatch-structure";
 import { piProviderInput } from "./pi-provider-input";
 
@@ -155,8 +156,13 @@ export function piPreparedHistory(
 		// The tail's result ids, and the continued turn's calls, as Oh My Pi's
 		// transformMessages renames a reused call id before it encodes them.
 		const renamed = piDeduplicatedToolCallIds(messages, model);
+		// Voice rows depend on the whole history before the tail; the pass
+		// keeps assistant messages as they are, so the continued one marks
+		// where the tail starts.
+		const voiced = piOmpVoiceRows(renamed, ompHostVersion);
+		const start = voiced === renamed ? index : voiced.indexOf(renamed[index]);
 		const delta = piEncodeChainTail(
-			renamed.slice(index + 1),
+			voiced.slice(start + 1),
 			object(renamed[index]) ?? assistant,
 			response.responseItems,
 			model,

@@ -44,6 +44,7 @@ import {
 	piWireRoleDiffers,
 	piWireRoleKind,
 } from "./pi-dispatch-leading-rows";
+import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import {
 	type PiResponsesTextAlternatives,
 	type PiResponsesTextChoices,
@@ -911,7 +912,11 @@ function buildPiPreparedStructure(
 	}
 	const projectedMessages = projectMissingToolResults(
 		model?.api && host === "omp"
-			? piAgentHistory(messages, model.api, ompHostVersion)
+			? piAgentHistory(
+					piOmpVoiceRows(messages, ompHostVersion),
+					model.api,
+					ompHostVersion,
+				)
 			: messages,
 		model,
 		host,
