@@ -71,7 +71,11 @@ function scenario(
 		id: `e${index}`,
 		message,
 	}));
-	const check = (returned: Message[], typedWire: string, extra = FOREIGN) => {
+	const check = (
+		returned: Message[],
+		typedWire: string,
+		extra: string | string[] = FOREIGN,
+	) => {
 		const prepared = piPreparedStructure(
 			returned,
 			{ api, provider: "test", id: "test" },
@@ -89,7 +93,7 @@ function scenario(
 						content: [{ type: "text", text: "first answer" }],
 					},
 			user(typedWire),
-			user(extra),
+			...[extra].flat().map(user),
 		];
 		const payload = google
 			? { contents: rows }
@@ -211,6 +215,18 @@ for (const api of ["google-generative-ai", "anthropic-messages"] as const)
 					expect(result.mismatch).toBeDefined();
 					expect(JSON.stringify(result)).toContain("session-content");
 				}
+			});
+			// The test reads each added row alone (pi-dispatch-foreign-split.test.ts
+			// pins the same limit for a message without rich text).
+			test(`a ${name} row's rendered copy split over two added rows is not recognised (the stated limit)`, () => {
+				const s = scenario(api, typed);
+				const cut = Math.floor(rendered.length / 2);
+				const result = s.check(s.settled, `§3§ ${rendered}`, [
+					rendered.slice(0, cut),
+					rendered.slice(cut),
+				]);
+				expect(result.mismatch).toBeUndefined();
+				expect(result.foreign?.count).toBe(2);
 			});
 			test(`a real foreign row beside a ${name} row is accepted`, () => {
 				const s = scenario(api, typed);
