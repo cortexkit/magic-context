@@ -4654,7 +4654,7 @@ describe("historian prompt sized to the producer window", () => {
             expect(run.models).toEqual(["c1F"]);
             expect(run.failure.failureCount).toBe(shape === "FFS" ? 1 : 0);
             expect(run.notes).toEqual([
-                `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30574 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
+                `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30660 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
                 `skipping ${provider}/${c0} until 2027-01-15T08:02:00.000Z: provider said to retry later`,
                 `historian: trying ${provider}/c1F during retry-after until 2027-01-15T08:01:30.000Z: no other usable model is ready`,
             ]);
@@ -4692,7 +4692,7 @@ describe("historian prompt sized to the producer window", () => {
         expect(run.models).toEqual(["c1F", "c0F"]);
         expect(run.requests[1]?.variant).toBe("high");
         expect(run.notes).toEqual([
-            `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30574 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
+            `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30660 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
             `historian: trying ${provider}/c1F during retry-after until 2027-01-15T08:01:30.000Z: no other usable model is ready`,
         ]);
     });
@@ -4710,10 +4710,11 @@ describe("historian prompt sized to the producer window", () => {
         });
         const bytes = JSON.stringify(run.requests[0]);
         expect(run.models[0]).toBe("large");
-        // The serialized-body witness uses string length, not UTF-8 length.
-        expect(bytes.length).toBe(45_572);
+        // The source clip leaves room for the fixed historian instructions.
+        // Pin the serialized body so sizing to the larger fallback cannot pass.
+        expect(bytes.length).toBe(45_296);
         expect(new Bun.CryptoHasher("sha256").update(bytes).digest("hex").slice(0, 12)).toBe(
-            "c2ed53cb92f8",
+            "47afac18cf9f",
         );
     });
 

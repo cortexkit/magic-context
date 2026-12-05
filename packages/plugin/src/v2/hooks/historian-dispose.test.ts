@@ -96,7 +96,6 @@ test("drops the scheduled historian before reading history when its OpenCode 2 i
         area: "historian-dispose",
         historian: true,
         instructions: false,
-        configOverrides: { historian: { disable: false, turn_two: "off" } },
     });
     f.onCleanup(() => createExecutor.mockRestore());
     try {
@@ -266,7 +265,12 @@ test("an old historian cannot read through the replacement instance's provider f
         const open = spyOn(executor, "open").mockResolvedValue({ id: "history-child" });
         const attempt = spyOn(executor, "attempt").mockResolvedValue(undefined);
         const collect = spyOn(executor, "collect").mockResolvedValue({
-            text: '<compartment start="2" end="3" title="Reviewed"><p1>Reviewed the implementation.</p1></compartment><unprocessed_from>4</unprocessed_from>',
+            text: JSON.stringify({
+                result: {
+                    step: "turn_one",
+                    xml: '<compartment start="2" end="3" title="Reviewed"><p1>Reviewed the implementation.</p1></compartment><unprocessed_from>4</unprocessed_from>',
+                },
+            }),
             usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
             lengthCapped: false,
         });
@@ -282,7 +286,7 @@ test("an old historian cannot read through the replacement instance's provider f
         expect(readers.v2.mock.calls.length).toBeGreaterThan(0);
         expect(readers.v1).not.toHaveBeenCalled();
         expect(attempt).toHaveBeenCalledTimes(1);
-        expect(replacement.run.published).toBe(true);
+        expect(replacement.run.published, f.sessionLogs().join("\n")).toBe(true);
     } finally {
         await f.cleanup();
     }
