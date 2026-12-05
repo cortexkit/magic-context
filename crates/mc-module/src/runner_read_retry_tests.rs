@@ -28,11 +28,13 @@ async fn refused_setup_read_blocks_twenty_notices_then_a_new_setup_probes_once()
     let entries = vec![text(1, "a"), text(2, "b"), text(3, "c"), text(4, "d")];
     setup.newest = entries.last().map(cursor);
     *client.entries.lock().unwrap() = entries;
+    // Every notice would get the same refusal if it sent a read.
+    let denied = Err(refusal("transient", Some(1_000)));
     client
         .pages
         .lock()
         .unwrap()
-        .push_back(Err(refusal("transient", Some(1_000))));
+        .extend(std::iter::repeat_n(denied, 21));
     let features = session.features;
     session
         .setup(&client, &settings, &route, &setup, features)
@@ -62,11 +64,12 @@ async fn refused_setup_read_blocks_twenty_notices_then_a_new_setup_probes_once()
     assert_eq!(client.reads.lock().unwrap().len(), 1);
 
     advance(Duration::from_millis(500)).await;
-    client
-        .pages
-        .lock()
-        .unwrap()
-        .push_back(Err(refusal("transient", Some(2_000))));
+    {
+        // The next Setup sees a fresh refusal and a different retry time.
+        let mut pages = client.pages.lock().unwrap();
+        pages.clear();
+        pages.push_back(Err(refusal("transient", Some(2_000))));
+    }
     session
         .setup(&client, &settings, &route, &setup, features)
         .await;
