@@ -18,11 +18,10 @@
 //! `flow-scopes/v1` promises the daemon that the module never treats a flow
 //! as its owner agent for approvals, writes or grants, and keeping flows to a
 //! fixed list of reads keeps that true whatever checks the module's other
-//! surfaces make. No
-//! `ctx_*` tool is reachable from a flow. Each operation also checks the
-//! route's stamp before it reads anything ([`authorize_caller`]): the call
-//! must come through the module that carries flow calls (Basal), under a
-//! flow scope its owner authorized.
+//! surfaces make. Flows cannot reach the module's agent tools (`ctx_*`).
+//! Before either read, [`authorize_caller`] checks that Basal carried the
+//! call and that the daemon stamped its scope as owned and authorized by
+//! Basal, which registers and approves flows.
 //! Any operator-approved flow may read a proposal; the flow's author is not
 //! checked.
 
@@ -42,8 +41,8 @@ pub(crate) const STATE: &str = "docs_proposals.state";
 pub(crate) const FLOW_ROUTE_METHODS: &[&str] = &[EVENTS_GET, STATE];
 /// The module that carries every flow's calls to other modules.
 const FLOW_CARRIER: &str = "basal";
-/// The module that owns flow scopes and is authorized to set their attributes.
-const FLOW_SCOPE_OWNER: &str = crate::prefrontal::MODULE_ID;
+/// Basal registers and approves flows, so it owns their scopes and sets their attributes.
+const FLOW_SCOPE_OWNERS: &[&str] = &["basal"];
 
 fn reserved(principal: &Principal, module: &str) -> bool {
     matches!(principal, Principal::Reserved { module_id } if module_id == module)
@@ -54,24 +53,29 @@ pub(crate) fn flow_scoped(scope: Option<&ScopeStamp>) -> bool {
     scope.is_some_and(|scope| scope.attributes.flow_id.is_some())
 }
 
-/// The refusal for a request on a flow-scoped route that isn't one of
-/// [`FLOW_ROUTE_METHODS`] in the `{"method": ...}` shape, or `None` for one
-/// that is. A tool call (`{"name", "arguments"}`) carries no method and is
-/// refused too, as is a body that isn't JSON.
-pub(crate) fn flow_route_refusal(body: &[u8]) -> Option<ErrorBody> {
-    let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+/// The allowed method, or the name to include in a refusal. A tool call
+/// (`{"name", "arguments"}`) carries no method and is refused too.
+pub(crate) fn flow_route_method(request: &Value) -> Result<&'static str, &str> {
     let method = request.get("method").and_then(Value::as_str);
-    if method.is_some_and(|method| FLOW_ROUTE_METHODS.contains(&method)) {
-        return None;
+    if let Some(op) = FLOW_ROUTE_METHODS
+        .iter()
+        .copied()
+        .find(|op| Some(*op) == method)
+    {
+        return Ok(op);
     }
-    let named = method
+    Err(method
         .or_else(|| request.get("name").and_then(Value::as_str))
         .or_else(|| request.get("kind").and_then(Value::as_str))
-        .unwrap_or("(no method)");
-    Some(ErrorBody::new(
-        "flow_route_not_admitted",
-        format!("a flow-scoped route may call only {FLOW_ROUTE_METHODS:?}, not `{named}`"),
-    ))
+        .unwrap_or("(no method)"))
+}
+
+pub(crate) fn flow_route_refusal(named: &str) -> ErrorBody {
+    ErrorBody::new("flow_route_not_admitted", flow_route_refusal_message(named))
+}
+
+pub(crate) fn flow_route_refusal_message(named: &str) -> String {
+    format!("a flow-scoped route may call only {FLOW_ROUTE_METHODS:?}, not `{named}`")
 }
 
 /// Admits a route only when the daemon stamped it as a flow's: carried by
@@ -79,11 +83,11 @@ pub(crate) fn flow_route_refusal(body: &[u8]) -> Option<ErrorBody> {
 /// made for a flow. Every refusal names the field that failed. With only
 /// `flow-scopes/v1` declared the daemon sends no explicit call mode, so the
 /// mode is derived from the stamp exactly as the SDK derives it for the bind.
-pub(crate) fn authorize_caller(
+pub(crate) fn authorize_caller<'a>(
     method: &str,
     principal: Option<&Principal>,
-    scope: Option<&ScopeStamp>,
-) -> Result<(), String> {
+    scope: Option<&'a ScopeStamp>,
+) -> Result<&'a str, String> {
     if !principal.is_some_and(|principal| reserved(principal, FLOW_CARRIER)) {
         return Err(format!(
             "{method} needs the flow carrier reserved:{FLOW_CARRIER}, got {principal:?}"
@@ -92,23 +96,27 @@ pub(crate) fn authorize_caller(
     let Some(scope) = scope else {
         return Err(format!("{method} needs a daemon scope stamp"));
     };
-    if !reserved(&scope.owner, FLOW_SCOPE_OWNER) {
+    if !FLOW_SCOPE_OWNERS
+        .iter()
+        .any(|owner| reserved(&scope.owner, owner))
+    {
         return Err(format!(
-            "{method} needs a scope owned by reserved:{FLOW_SCOPE_OWNER}, got {:?}",
+            "{method} needs a scope owned by reserved:{}, got {:?}",
+            FLOW_SCOPE_OWNERS.join(" or reserved:"),
             scope.owner
         ));
     }
     if !scope.owner_authorized {
         return Err(format!("{method} needs an owner_authorized scope"));
     }
-    if scope.attributes.flow_id.is_none() {
+    let Some(flow_id) = scope.attributes.flow_id.as_deref() else {
         return Err(format!("{method} needs a scope with `flow_id`"));
-    }
+    };
     let mode = derive_call_mode(Some(scope));
     if mode != CallMode::Flow {
         return Err(format!("{method} needs call mode `flow`, got {mode:?}"));
     }
-    Ok(())
+    Ok(flow_id)
 }
 
 fn invalid(field: &str) -> ErrorBody {

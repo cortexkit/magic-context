@@ -359,11 +359,12 @@ async fn other_surfaces_keep_their_own_refusals_for_the_preview_method() {
 
     let mut flow = bind(management(), Some(reserved("basal")), "flow");
     let mut scope = subc_protocol::scope::ScopeStamp::new(
-        reserved("prefrontal"),
+        reserved("basal"),
         "flow-scope",
         1,
         subc_protocol::scope::ScopeKind::Worker,
     );
+    scope.owner_authorized = true;
     scope.attributes.flow_id = Some("preview-flow".into());
     flow.scope = Some(scope);
     accept(&handler, &flow).await;
