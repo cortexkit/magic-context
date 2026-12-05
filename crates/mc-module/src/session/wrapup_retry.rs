@@ -83,17 +83,14 @@ impl Retry {
     }
 
     pub(crate) fn waiting(&self) -> Option<(Party, i64)> {
-        if self.expires_ms.is_some() {
-            return self.wait;
-        }
-        match self.next? {
+        self.wait.or_else(|| match self.next? {
             Deadline {
                 at_ms,
                 cause: Cause::Waiting(party),
                 ..
             } => Some((party, at_ms)),
             _ => None,
-        }
+        })
     }
 
     fn paused(&self, now: i64) -> bool {

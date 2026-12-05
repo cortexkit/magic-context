@@ -882,6 +882,74 @@ async fn summarizer_status_stops_only_for_a_missing_anchor() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn summarizer_cold_read_keeps_a_sign_in_that_came_after_the_stop() {
+    use crate::summary::account_wait::{AccountWait, SendKind, TEST_NOW_MS};
+    use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
+    use cortexkit_role_llm_runner::run::{states, RunResult};
+
+    let now = 1_800_000_000_000_i64;
+    for case in ["no_stop", "person_stop", "legacy_target"] {
+        let (mut session, client, settings) = ready();
+        session.index_ready = true;
+        session.view_anchor = true;
+        TEST_NOW_MS
+            .scope(now, schedule(&mut session, &client, &settings, 0))
+            .await;
+        match case {
+            "person_stop" => session.stop_wrapup_retry(),
+            "legacy_target" => {
+                let mut durable = session.durable();
+                durable.wrapup_retry = None;
+                let index = session.index.clone();
+                let (mut restored, _, _) = ready();
+                restored.restore(durable);
+                restored.index = index;
+                restored.index_ready = true;
+                restored.view_anchor = true;
+                restored.wrapup_timer_ready = true;
+                session = restored;
+            }
+            _ => {}
+        }
+
+        let mut run = RunResult::new("child", states::PAUSED);
+        run.awaits = Some(RunAwaits::new(AwaitParty::Person, now as u64));
+        let wait = AccountWait::of_person(&run, SendKind::TurnOne, now).unwrap();
+        TEST_NOW_MS
+            .scope(now, async {
+                session.begin_summary(&settings, 1, 5, false, false);
+                session
+                    .summary_finished(
+                        &client,
+                        &settings,
+                        Err(run::SummaryError::AccountWait(wait)),
+                        now,
+                    )
+                    .await;
+                session.settle_wrapup_status();
+                session.restore_wrapup_retry_schedule(now);
+            })
+            .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sessions.db");
+        let store = crate::store::Store::open(&path).unwrap();
+        store.save(&session.key, &session.durable()).unwrap();
+        drop(store);
+        let app = crate::app_read::AppRead::new(Some(path), None);
+        let request = json!({"session": session.key, "section": "summarizer"});
+        let read = || app.read("session_data.read", request.clone());
+        app.summarizer_changed(&session.key, session.summarizer_projection());
+        let live = read().await.unwrap()["row"]["summarizer"].clone();
+        assert_eq!(live["on"], "person", "{case}");
+        app.release(&session.key);
+        let cold = read().await.unwrap()["row"]["summarizer"].clone();
+        assert_eq!(cold["state"], "waiting", "{case}: {cold}");
+        assert_eq!(cold["on"], "person", "{case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn summarizer_stop_mark_keeps_the_chats_sign_in_and_account_waits() {
     use crate::summary::account_wait::{AccountWait, SendKind, TEST_NOW_MS};
     use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
