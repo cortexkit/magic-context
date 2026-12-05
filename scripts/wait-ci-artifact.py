@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wait for a same-attempt artifact, stopping on a terminal producer or bounded deadline."""
+"""Wait for a CI artifact from this run, within the producer and total wait budgets."""
 
 import argparse
 import contextlib
@@ -22,12 +22,16 @@ from urllib.request import Request, urlopen
 from ci_artifact_rate_limit import QUEUE_ALLOWANCE_SECONDS, RateLimitBeyondCap, rate_limit, wait_out_rate_limit
 
 ARTIFACT_PROPAGATION_GRACE_SECONDS = 60
-# Pauses between retries of a transient API error; the last one repeats. The
-# script already waits up to its total cap for the producer, so a GitHub API
-# outage of a few minutes (502s for minutes at a time on 2026-11-12) is
-# waited out under that cap instead of failing the consuming job.
+# Pauses between retries of a transient API error; the last one repeats.
 TRANSIENT_RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
+# Let the job-list retries reach their steady pacing and repeat it for about a
+# minute before trusting an earlier attempt without job evidence.
+JOB_LIST_OUTAGE_SECONDS = 120
 RETRY_LOG_INTERVAL_SECONDS = 60
+
+
+class JobListUnavailable(Exception):
+    pass
 
 
 def _timestamp(value, producer):
@@ -63,8 +67,9 @@ def wait_for_artifact(
     upload_step=None,
     uniform=random.uniform,
     total_deadline=None,
+    current_name=None,
     select_artifacts=lambda items: items,
-    has_unchecked_candidate=lambda items: False,
+    select_outage_artifact=lambda items: None,
 ):
     max_wait = resolve_max_wait_seconds(timeout, max_wait)
     if total_deadline is None:
@@ -72,44 +77,64 @@ def wait_for_artifact(
     success_missing_deadline = None
     producer_deadline = None
     next_jobs = clock() + (uniform(0, 10) if upload_step else 0)
-    next_artifacts = float("inf")
+    next_artifacts = next_jobs
     last_jobs = float("-inf")
     artifact_interval = None
+    jobs_unavailable_since = None
+    job_failures = 0
+    outage_fallback = False
 
     def refresh_job():
-        nonlocal last_jobs, next_jobs, next_artifacts, producer_deadline
+        nonlocal last_jobs, next_jobs, next_artifacts, producer_deadline, success_missing_deadline
+        nonlocal jobs_unavailable_since, job_failures, outage_fallback
         last_jobs = clock()
-        matches = [job for job in fetch("jobs")["jobs"] if job["name"] == producer]
+        try:
+            matches = [job for job in fetch("jobs")["jobs"] if job["name"] == producer]
+        except JobListUnavailable:
+            now = clock()
+            if jobs_unavailable_since is None:
+                jobs_unavailable_since = now
+            next_jobs = now + TRANSIENT_RETRY_DELAYS[min(job_failures, len(TRANSIENT_RETRY_DELAYS) - 1)]
+            job_failures += 1
+            outage_fallback = now - jobs_unavailable_since >= JOB_LIST_OUTAGE_SECONDS
+            producer_deadline = success_missing_deadline = None
+            return False, artifact_interval or (12, 15), None
+        jobs_unavailable_since = None
+        job_failures = 0
+        outage_fallback = False
         if len(matches) > 1:
             raise RuntimeError(f"{producer}: ambiguous producer jobs")
         job = matches[0] if matches else None
         completed = job is not None and job["status"] == "completed"
         if job is not None and completed and job["conclusion"] != "success":
-            raise RuntimeError(f"{producer}: producer ended {job['conclusion']} without a usable artifact")
+            return completed, None, job
         started = _timestamp(job.get("started_at"), producer) if job and job["status"] == "in_progress" else None
         producer_deadline = started + timeout if started is not None else None
 
-        # Until the upload starts, an artifact query cannot tell us anything new.
+        # After the first check, defer artifact polling while the upload is queued.
         step = next((step for step in (job or {}).get("steps", []) or []
                      if upload_step and step.get("name") == upload_step), None)
         if step and not completed and step.get("status") == "queued":
             next_artifacts = float("inf")
             next_jobs = last_jobs + uniform(27, 30)
-            return completed, None
+            return completed, None, None
         else:
             if next_artifacts == float("inf"):
                 next_artifacts = clock()
             # Once uploads can exist, only the artifact list needs frequent reads.
             next_jobs = last_jobs + uniform(60, 65)
-            return completed, (5, 10) if step else (12, 15)
+            return completed, (5, 10) if step else (12, 15), None
 
-    def check_deadlines(now):
-        if success_missing_deadline is not None and now >= success_missing_deadline:
+    def check_total_deadline():
+        if clock() >= total_deadline:
+            raise RuntimeError(f"{producer}: artifact wait timed out after {max_wait:g}s total cap")
+
+    def check_deadlines():
+        if success_missing_deadline is not None and clock() >= success_missing_deadline:
             raise RuntimeError(f"{producer}: producer succeeded without artifact {artifact}")
         if producer_deadline is not None and wall_clock() >= producer_deadline:
             raise RuntimeError(f"{producer}: artifact wait timed out after {timeout:g}s since producer started")
-        if now >= total_deadline:
-            raise RuntimeError(f"{producer}: artifact wait timed out after {max_wait:g}s total cap")
+        check_total_deadline()
 
     def deadlines(now):
         expires = min(total_deadline, success_missing_deadline or total_deadline)
@@ -120,33 +145,58 @@ def wait_for_artifact(
         jobs_due = min(next_jobs, expires - 1) if last_jobs < expires - 1 else next_jobs
         return expires, jobs_due
 
-    def ready_artifacts(artifacts):
-        return [item for item in select_artifacts(artifacts) if item["name"] == artifact and not item["expired"]]
+    def read_artifacts():
+        check_total_deadline()
+        artifacts = fetch("artifacts")["artifacts"]
+        check_total_deadline()
+        return artifacts
+
+    def ready_artifacts(items, name):
+        return [item for item in items if item["name"] == name and not item["expired"]]
+
+    def unique_id(ready):
+        if len(ready) > 1:
+            raise RuntimeError(f"{producer}: ambiguous artifact {artifact}")
+        return ready[0]["id"] if ready else None
 
     completed = False
     while True:
+        check_total_deadline()
+        artifacts = None
+        # The jobs listing can fail even when this attempt's artifact exists.
+        # Read the artifact list first whenever both polls are due.
+        if clock() >= next_artifacts:
+            artifacts = read_artifacts()
+            ready = unique_id(ready_artifacts(artifacts, current_name or artifact))
+            if ready is not None:
+                return ready
         now = clock()
         _, jobs_due = deadlines(now)
-        fresh_jobs = now >= jobs_due and now < total_deadline
+        fresh_jobs = now >= jobs_due or (
+            artifacts is not None and jobs_unavailable_since is None and not completed
+            and ready_artifacts(select_artifacts(artifacts), artifact)
+        )
+        failed_job = None
         if fresh_jobs:
-            completed, artifact_interval = refresh_job()
-        check_deadlines(clock())
-        if clock() >= next_artifacts:
-            artifacts = fetch("artifacts")["artifacts"]
-            ready = ready_artifacts(artifacts)
-            if not fresh_jobs and not completed and (ready or has_unchecked_candidate(artifacts)):
-                # Check the latest producer state before accepting a candidate,
-                # but reuse the artifact page we already fetched to validate it.
-                completed, artifact_interval = refresh_job()
-                ready = ready_artifacts(artifacts)
-            check_deadlines(clock())
-            if len(ready) == 1:
-                return ready[0]["id"]
-            if len(ready) > 1:
-                raise RuntimeError(f"{producer}: ambiguous artifact {artifact}")
-            if artifact_interval:
-                low, high = artifact_interval
-                next_artifacts = now + uniform(low, high)
+            completed, artifact_interval, failed_job = refresh_job()
+        if (fresh_jobs and jobs_unavailable_since is not None) or (
+            artifacts is None and (failed_job is not None or clock() >= next_artifacts)
+        ):
+            artifacts = read_artifacts()
+            ready = unique_id(ready_artifacts(artifacts, current_name or artifact))
+            if ready is not None:
+                return ready
+        if failed_job is not None:
+            raise RuntimeError(f"{producer}: producer ended {failed_job['conclusion']} without a usable artifact")
+        check_deadlines()
+        if artifacts is not None and artifact_interval is not None:
+            if jobs_unavailable_since is None:
+                ready = unique_id(ready_artifacts(select_artifacts(artifacts), artifact))
+            else:
+                ready = select_outage_artifact(artifacts) if outage_fallback else None
+            if ready is not None:
+                return ready
+            next_artifacts = clock() + uniform(*artifact_interval)
             if completed and success_missing_deadline is None:
                 success_missing_deadline = min(total_deadline, clock() + ARTIFACT_PROPAGATION_GRACE_SECONDS)
         expires, jobs_due = deadlines(clock())
@@ -333,8 +383,8 @@ class WaitTests(unittest.TestCase):
             return {"jobs": [{"name": "producer", "status": "completed", "conclusion": "cancelled"}]} if kind == "jobs" else {"artifacts": []}
 
         with self.assertRaisesRegex(RuntimeError, "producer: producer ended cancelled"):
-            wait_for_artifact(fetch, "producer", "artifact", 20, max_wait=120)
-        self.assertEqual(calls, ["jobs"])
+            wait_for_artifact(fetch, "producer", "artifact", 20, lambda: 0, max_wait=120)
+        self.assertEqual(calls, ["artifacts", "jobs"])
 
     def test_producer_timed_out(self):
         with self.assertRaisesRegex(RuntimeError, "producer: producer ended timed_out"):
@@ -486,6 +536,11 @@ class ArtifactSelectionTests(unittest.TestCase):
     def add_artifact(self, attempt, created_at):
         self.artifacts.append({"id": 100 + attempt, "name": f"dist-{attempt}", "expired": False, "created_at": created_at})
 
+    def add_copied_producers_artifact(self):
+        self.history_broken = False
+        self.history.append(dict(self.current, id=1, run_attempt=1))
+        self.add_artifact(1, "2026-11-27T08:09:30Z")
+
     def run_main(self):
         def pause(seconds):
             self.pauses.append(seconds)
@@ -546,6 +601,140 @@ class ArtifactSelectionTests(unittest.TestCase):
                 contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
             main()
 
+    def test_ready_current_artifact_skips_unavailable_job_listing(self):
+        self.add_artifact(4, "2026-11-27T08:09:30Z")
+
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                raise HTTPError(route, 502, "Bad Gateway", Message(), None)
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
+        self.run_main()
+        self.assertIn("artifact 104 ready", self.output.getvalue())
+        self.assertEqual(self.routes, ["/artifacts?per_page=100&page=1"])
+
+    def test_current_artifact_appears_while_job_listing_is_down(self):
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                if self.now >= 15 and not self.artifacts:
+                    self.add_artifact(4, "2026-11-27T08:00:15Z")
+                raise TimeoutError("connection timed out")
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
+        self.run_main()
+        self.assertIn("artifact 104 ready", self.output.getvalue())
+        self.assertEqual(self.now, 15)
+        self.assertGreater(self.routes.count("/artifacts?per_page=100&page=1"), 1)
+
+    def test_failed_only_rerun_with_unavailable_jobs_uses_earlier_artifact(self):
+        self.attempt = 2
+        self.upload_step = "Publish CI artifact"
+        self.uniform = lambda low, high: low
+        self.add_artifact(1, "2026-11-27T08:09:30Z")
+        self.artifacts += [
+            dict(self.artifacts[0], id=102, name="dist-2", expired=True),
+            dict(self.artifacts[0], id=103, name="dist-3"),
+            dict(self.artifacts[0], id=104, name="dist-other-2"),
+            dict(self.artifacts[0], id=105, name="dist-01"),
+        ]
+
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                raise HTTPError(route, 502, "Bad Gateway", Message(), None)
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
+        self.run_main()
+        self.assertIn("artifact 101 ready", self.output.getvalue())
+        self.assertEqual(self.now, 121)
+        self.assertEqual(self.output.getvalue().count("could not read the job list; using artifact from attempt 1"), 1)
+
+    def test_outage_fallback_uses_newest_unexpired_earlier_artifact(self):
+        self.upload_step = "Publish CI artifact"
+        self.uniform = lambda low, high: low
+        for attempt in (3, 2, 1):
+            self.add_artifact(attempt, "2026-11-27T08:09:30Z")
+        self.artifacts[0]["expired"] = True
+
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                raise HTTPError(route, 502, "Bad Gateway", Message(), None)
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
+        self.run_main()
+        self.assertIn("artifact 102 ready", self.output.getvalue())
+        self.assertIn("could not read the job list; using artifact from attempt 2", self.output.getvalue())
+
+    def test_failed_only_rerun_with_healthy_jobs_validates_previous_artifact(self):
+        self.attempt = 2
+        previous = dict(self.current, id=1, run_attempt=1)
+        self.add_artifact(1, "2026-11-27T08:09:30Z")
+
+        def fake_api(route):
+            if route == "/attempts/2/jobs?per_page=100&page=1":
+                return {"jobs": [], "total_count": 0}
+            if route == "/jobs?filter=all&per_page=100&page=1":
+                return {"jobs": [previous], "total_count": 1}
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
+        self.run_main()
+        self.assertIn("artifact 101 ready", self.output.getvalue())
+        self.assertIn("/jobs?filter=all&per_page=100&page=1", self.routes)
+        self.assertEqual(self.now, 0)
+        self.assertNotIn("could not read the job list", self.output.getvalue())
+
+    def test_recovered_job_listing_resets_the_outage_before_earlier_artifact_fallback(self):
+        self.upload_step = "Publish CI artifact"
+        self.uniform = lambda low, high: low
+        self.add_artifact(1, "2026-11-27T08:09:30Z")
+        jobs_at = []
+
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                jobs_at.append(self.now)
+                if self.now != 121:
+                    raise HTTPError(route, 502, "Bad Gateway", Message(), None)
+                job = dict(self.current, status="queued", started_at=None, completed_at=None,
+                           steps=[dict(name=self.upload_step, status="queued")])
+                return {"jobs": [job], "total_count": 1}
+            if self.now >= 155 and len(self.artifacts) == 1:
+                self.add_artifact(4, "2026-11-27T08:02:35Z")
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
+        self.run_main()
+        self.assertIn("artifact 104 ready", self.output.getvalue())
+        self.assertIn(121, jobs_at)
+        self.assertIn(148, jobs_at)
+        self.assertNotIn("could not read the job list", self.output.getvalue())
+
+    def test_one_failed_job_listing_does_not_skip_earlier_artifact_validation(self):
+        route = "/attempts/4/jobs?per_page=100&page=1"
+        self.failures[route] = [HTTPError(route, 502, "Bad Gateway", Message(), None)]
+        self.current.update(conclusion="failure")
+        self.add_artifact(1, "2026-11-27T08:09:30Z")
+        with self.assertRaisesRegex(RuntimeError, "producer ended failure without a usable artifact"):
+            self.run_main()
+        self.assertEqual(self.routes.count(route), 2)
+        self.assertEqual(self.now, 1)
+        self.assertNotIn("could not read the job list", self.output.getvalue())
+
+    def test_job_listing_outage_without_artifact_still_hits_the_cap(self):
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                raise HTTPError(route, 502, "Bad Gateway", Message(), None)
+            return {"artifacts": [], "total_count": 0}
+
+        self.fake_api = fake_api
+        with self.assertRaisesRegex(RuntimeError, "artifact wait timed out after 120s total cap"):
+            self.run_main()
+        self.assertEqual(self.now, 120)
+        self.assertGreater(self.routes.count("/artifacts?per_page=100&page=1"), 1)
+
     def test_history_failure_finds_the_original_artifact_on_attempt_four(self):
         self.add_artifact(1, "2026-11-27T08:10:45Z")
         self.run_main()
@@ -562,7 +751,7 @@ class ArtifactSelectionTests(unittest.TestCase):
 
     def test_artifact_outside_producer_interval_is_refused_without_retrying_history_again(self):
         self.add_artifact(1, "2026-11-27T07:59:59Z")
-        self.add_artifact(4, "2026-11-27T08:11:01Z")
+        self.add_artifact(2, "2026-11-27T08:11:01Z")
         with self.assertRaisesRegex(RuntimeError, "producer succeeded without artifact dist"):
             self.run_main()
         self.assertGreater(self.routes.count("/artifacts?per_page=100&page=1"), 1)
@@ -573,20 +762,17 @@ class ArtifactSelectionTests(unittest.TestCase):
     def test_history_and_interval_disagreement_names_both_attempts(self):
         self.history_broken = False
         self.add_artifact(1, "2026-11-27T08:09:30Z")
-        self.add_artifact(4, "2026-11-27T07:59:50Z")
         with self.assertRaisesRegex(RuntimeError, "history selects dist-4.*interval selects dist-1"):
             self.run_main()
 
     def test_ambiguous_interval_is_refused(self):
         self.add_artifact(1, "2026-11-27T08:09:30Z")
-        self.add_artifact(4, "2026-11-27T08:09:40Z")
-        with self.assertRaisesRegex(RuntimeError, "ambiguous.*dist-1.*dist-4"):
+        self.add_artifact(2, "2026-11-27T08:09:40Z")
+        with self.assertRaisesRegex(RuntimeError, "ambiguous.*dist-1.*dist-2"):
             self.run_main()
 
     def test_healthy_history_and_interval_agree_on_copied_producer(self):
-        self.history_broken = False
-        self.history.append(dict(self.current, id=1, run_attempt=1))
-        self.add_artifact(1, "2026-11-27T08:09:30Z")
+        self.add_copied_producers_artifact()
         self.run_main()
         self.assertIn("artifact 101 ready", self.output.getvalue())
 
@@ -596,9 +782,9 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.run_main()
         retry_lines = [line for line in self.output.getvalue().splitlines() if "retrying" in line]
         self.assertEqual(retry_lines, [
+            "producer: retrying artifact API query /artifacts?per_page=100&page=1 (HTTP 503)",
+            "producer: retrying artifact API query /artifacts?per_page=100&page=1 (HTTP 503)",
             "producer: retrying artifact API query /jobs?filter=all&per_page=100&page=2 (HTTP 502)",
-            "producer: retrying artifact API query /artifacts?per_page=100&page=1 (HTTP 503)",
-            "producer: retrying artifact API query /artifacts?per_page=100&page=1 (HTTP 503)",
         ])
         self.assertNotIn("test-token", self.output.getvalue())
         self.assertNotIn("secret-response-header", self.output.getvalue())
@@ -619,8 +805,7 @@ class ArtifactSelectionTests(unittest.TestCase):
     def test_primary_403_waits_until_reset_with_jitter_and_logs_once(self):
         route = "/attempts/4/jobs?per_page=100&page=1"
         response = self.api_limit(route, 403, [("X-RateLimit-Remaining", 0), ("X-RateLimit-Reset", int(self.wall_start) + 90)])
-        self.history_broken = False
-        self.add_artifact(4, "2026-11-27T08:09:30Z")
+        self.add_copied_producers_artifact()
         self.run_main()
         self.assertEqual(self.routes.count(route), 2)
         self.assertEqual(self.pauses, [95])
@@ -638,7 +823,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.run_main()
         self.assertEqual(self.routes.count(history), 3)  # Rate limit and two existing 502 attempts.
         self.assertEqual(self.routes.count(artifacts), 2)
-        self.assertEqual(self.pauses, [35, 1, 35])
+        self.assertEqual(self.pauses, [35, 35, 1])
         self.assertEqual(self.output.getvalue().count("waiting for secondary rate limit until"), 2)
         self.assertIn("artifact 101 ready", self.output.getvalue())
         self.assert_private_response_omitted()
@@ -646,8 +831,7 @@ class ArtifactSelectionTests(unittest.TestCase):
     def test_headerless_limit_uses_only_the_documented_message_and_backs_off(self):
         route = "/attempts/4/jobs?per_page=100&page=1"
         self.api_limit(route, 403, message="API rate limit exceeded for installation. secret-response-body")
-        self.history_broken = False
-        self.add_artifact(4, "2026-11-27T08:09:30Z")
+        self.add_copied_producers_artifact()
         self.run_main()
         self.assertEqual(self.pauses, [65])
         self.assertIn("waiting for primary rate limit until", self.output.getvalue())
@@ -658,8 +842,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.upload_step = "Publish CI artifact"
         for _ in range(2):
             self.api_limit(route, 429, message="You have exceeded a secondary rate limit. secret-response-body")
-        self.history_broken = False
-        self.add_artifact(4, "2026-11-27T08:09:30Z")
+        self.add_copied_producers_artifact()
         self.run_main()
         self.assertEqual(self.pauses, [10, 65, 125])
         self.assert_private_response_omitted()
@@ -676,11 +859,10 @@ class ArtifactSelectionTests(unittest.TestCase):
     def test_jitter_cannot_use_up_the_remaining_cap(self):
         route = "/attempts/4/jobs?per_page=100&page=1"
         self.api_limit(route, 403, [("Retry-After", 119)])
-        self.history_broken = False
-        self.add_artifact(4, "2026-11-27T08:09:30Z")
+        self.add_copied_producers_artifact()
         self.run_main()
         self.assertEqual(self.pauses, [119.5])
-        self.assertIn("artifact 104 ready", self.output.getvalue())
+        self.assertIn("artifact 101 ready", self.output.getvalue())
 
     def test_permission_403_is_fatal_without_retry_or_response_text(self):
         route = "/attempts/4/jobs?per_page=100&page=1"
@@ -688,7 +870,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ApiQueryError, r"artifact API query failed .* \(HTTP 403\)$") as caught:
             self.run_main()
         self.assertNotIn("secret-response-reason", str(caught.exception))
-        self.assertEqual(self.routes, [route])
+        self.assertEqual(self.routes, ["/artifacts?per_page=100&page=1", route])
         self.assertEqual(self.pauses, [])
         self.assertTrue(response.closed)
         self.assert_private_response_omitted()
@@ -717,22 +899,34 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.fake_api = fake_api
         self.run_main()
         self.assertEqual(self.now, 240.5)
-        self.assertEqual(self.routes.count(jobs + "1"), 10)
-        self.assertEqual(self.routes.count(jobs + "2"), 10)
-        self.assertEqual(self.routes.count(artifacts + "1"), 2)
-        self.assertEqual(self.conditional.count(jobs + "1"), 9)
-        self.assertEqual(self.conditional.count(jobs + "2"), 8)
+        self.assertEqual(self.routes[0], artifacts + "1")
+        self.assertEqual(self.routes.count(jobs + "1"), 9)
+        self.assertEqual(self.routes.count(jobs + "2"), 9)
+        self.assertEqual(self.routes.count(artifacts + "1"), 3)
+        self.assertEqual(self.conditional.count(jobs + "1"), 8)
+        self.assertEqual(self.conditional.count(jobs + "2"), 7)
+        self.assertEqual(self.conditional.count(artifacts + "1"), 1)
+        self.assertEqual((len(self.routes), len(self.routes) - len(self.conditional)), (21, 5))
         self.assertIn("artifact 101 ready", self.output.getvalue())
 
     def test_missing_upload_step_falls_back_to_artifact_polling(self):
         self.upload_step = "Publish CI artifact"
         self.current.update(status="in_progress", completed_at=None, steps=[{"name": "Renamed", "status": "queued"}])
-        self.add_artifact(4, "2026-11-27T08:00:10Z")
-        self.run_main()
-        self.assertEqual(self.now, 10)
-        self.assertEqual(self.routes, ["/attempts/4/jobs?per_page=100&page=1", "/artifacts?per_page=100&page=1"])
 
-    def test_late_waiter_uses_two_requests_when_upload_is_already_complete(self):
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                return {"jobs": [self.current], "total_count": 1}
+            if self.now >= 25:
+                self.add_artifact(4, "2026-11-27T08:00:25Z")
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
+        self.run_main()
+        self.assertEqual(self.now, 25)
+        self.assertEqual(self.routes, ["/artifacts?per_page=100&page=1", "/attempts/4/jobs?per_page=100&page=1",
+                                       "/artifacts?per_page=100&page=1"])
+
+    def test_late_waiter_uses_one_request_when_upload_is_already_complete(self):
         self.upload_step = "Publish CI artifact"
         self.now = 120
         self.current.update(status="in_progress", completed_at=None,
@@ -740,7 +934,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.add_artifact(4, "2026-11-27T08:01:30Z")
         self.run_main()
         self.assertIn("artifact 104 ready", self.output.getvalue())
-        self.assertEqual(self.routes, ["/attempts/4/jobs?per_page=100&page=1", "/artifacts?per_page=100&page=1"])
+        self.assertEqual(self.routes, ["/artifacts?per_page=100&page=1"])
         self.assertEqual(self.pauses, [10])  # Startup jitter only, no polling delay.
 
     def test_artifact_can_wake_a_waiter_that_last_saw_a_queued_producer_without_steps(self):
@@ -760,7 +954,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.run_main()
         self.assertIn("artifact 104 ready", self.output.getvalue())
         self.assertEqual(self.now, 12)
-        self.assertEqual(sum(route.startswith("/attempts/") for route in self.routes), 2)
+        self.assertEqual(sum(route.startswith("/attempts/") for route in self.routes), 1)
 
     def test_failure_after_upload_starts_is_seen_on_the_next_jobs_check(self):
         self.upload_step = "Publish CI artifact"
@@ -779,7 +973,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.assertEqual(self.now, 65)
         self.assertEqual(sum(route.startswith("/attempts/") for route in self.routes), 2)
 
-    def test_artifact_candidate_cannot_hide_a_new_producer_failure(self):
+    def test_earlier_artifact_cannot_hide_a_new_producer_failure(self):
         self.upload_step = "Publish CI artifact"
         self.uniform = lambda low, high: low
 
@@ -789,13 +983,13 @@ class ArtifactSelectionTests(unittest.TestCase):
                            conclusion="failure", steps=[dict(name=self.upload_step, status="in_progress")])
                 return {"jobs": [job], "total_count": 1}
             if self.now and not self.artifacts:
-                self.add_artifact(4, "2026-11-27T08:00:05Z")
+                self.add_artifact(1, "2026-11-27T08:00:05Z")
             return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
 
         self.fake_api = fake_api
         with self.assertRaisesRegex(RuntimeError, "producer ended failure without a usable artifact"):
             self.run_main()
-        self.assertEqual(self.now, 5)
+        self.assertEqual(self.now, 60)
 
     def test_last_jobs_check_preserves_the_failure_before_the_cap(self):
         now = [0]
@@ -812,15 +1006,24 @@ class ArtifactSelectionTests(unittest.TestCase):
                               lambda delay: now.__setitem__(0, now[0] + delay), max_wait=20)
         self.assertEqual([at for at, kind in calls if kind == "jobs"], [0, 19])
 
-    def test_matching_attempt_outside_window_is_refused_even_when_history_works(self):
-        self.history_broken = False
-        self.add_artifact(4, "2026-11-27T08:11:01Z")
+    def test_matching_earlier_attempt_outside_window_is_refused_even_when_history_works(self):
+        self.add_copied_producers_artifact()
+        self.artifacts[0]["created_at"] = "2026-11-27T08:11:01Z"
         with self.assertRaisesRegex(RuntimeError, "producer succeeded without artifact dist"):
             self.run_main()
 
     def test_an_in_progress_producer_cannot_reuse_an_artifact_predating_its_start(self):
-        self.current.update(status="in_progress", completed_at=None)
-        self.add_artifact(4, "2026-11-27T07:59:59Z")
+        previous = dict(self.current, id=1, run_attempt=1, status="in_progress", completed_at=None)
+        self.add_artifact(1, "2026-11-27T07:59:59Z")
+
+        def fake_api(route):
+            if route.startswith("/attempts/"):
+                return {"jobs": [], "total_count": 0}
+            if route.startswith("/jobs?"):
+                return {"jobs": [previous], "total_count": 1}
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
+
+        self.fake_api = fake_api
         with self.assertRaisesRegex(RuntimeError, "artifact wait timed out"):
             self.run_main()
 
@@ -862,7 +1065,7 @@ def main():
         last_retry_log[route] = now
         log(f"{args.producer}: retrying artifact API query {route} ({_api_error_kind(error)})")
 
-    def request_page(route, max_retries):
+    def request_page(route, max_retries, defer_transient):
         request = Request(base + route, headers={
             "Authorization": "Bearer " + os.environ["GH_TOKEN"],
             "Accept": "application/vnd.github+json",
@@ -870,18 +1073,24 @@ def main():
         })
         try:
             # An authorized 304 does not count against GitHub's primary REST limit.
-            return _request_json(request, deadline, max_retries=max_retries, on_retry=lambda error: log_retry(route, error),
+            return _request_json(request, deadline, max_retries=0 if defer_transient else max_retries,
+                                 on_retry=lambda error: log_retry(route, error),
                                  pages=pages, label=args.producer, log=log)
         except RateLimitBeyondCap:
             raise
         except Exception as error:
+            if defer_transient and _is_transient_api_error(error):
+                # Retry through the polling loop so an outage on the jobs
+                # endpoint does not also block reads of the artifact list.
+                log_retry(route, error)
+                raise JobListUnavailable from None
             raise ApiQueryError(f"{args.producer}: artifact API query failed for {route} ({_api_error_kind(error)})") from None
 
-    def inventory(route, kind, max_retries=None):
-        first = request_page(route + "per_page=100&page=1", max_retries)
+    def inventory(route, kind, max_retries=None, *, defer_transient=False):
+        first = request_page(route + "per_page=100&page=1", max_retries, defer_transient)
         items = first[kind].copy()
         for page in range(2, (first["total_count"] + 99) // 100 + 1):
-            items.extend(request_page(route + f"per_page=100&page={page}", max_retries)[kind])
+            items.extend(request_page(route + f"per_page=100&page={page}", max_retries, defer_transient)[kind])
         return items
 
     def job_history():
@@ -899,7 +1108,7 @@ def main():
     def fetch(kind):
         nonlocal selected_job, selected_attempt
         if kind == "jobs":
-            current = inventory(f"/attempts/{attempt}/jobs?", "jobs")
+            current = inventory(f"/attempts/{attempt}/jobs?", "jobs", defer_transient=True)
             history_needed = not any(job["name"] in (args.producer, "Preflight (checks and dists)") for job in current)
             history = job_history() if history_needed else None
             matches = producer_for_attempt(current, history or [], args.producer)
@@ -936,12 +1145,27 @@ def main():
         matches = [item for item in artifacts if item["name"] == expected_name]
         return [dict(item, name=args.artifact) for item in matches]
 
-    def has_unchecked_candidate(artifacts):
-        # If GitHub previously reported a queued or missing producer, an
-        # artifact can become visible before our next scheduled jobs read.
-        return (not selected_job or not selected_job.get("started_at")) and any(
-            item["name"] == f"{args.artifact}-{attempt}" and not item["expired"] for item in artifacts
-        )
+    def select_outage_artifact(artifacts):
+        by_attempt = {}
+        prefix = args.artifact + "-"
+        for item in artifacts:
+            if item["expired"] or not item["name"].startswith(prefix):
+                continue
+            suffix = item["name"].removeprefix(prefix)
+            if not (suffix.isascii() and suffix.isdecimal() and not suffix.startswith("0")):
+                continue
+            earlier_attempt = int(suffix)
+            if 1 <= earlier_attempt < attempt:
+                by_attempt.setdefault(earlier_attempt, []).append(item)
+        if not by_attempt:
+            return None
+        newest = max(by_attempt)
+        if len(by_attempt[newest]) != 1:
+            raise RuntimeError(f"{args.producer}: ambiguous artifact {prefix}{newest}")
+        # An earlier attempt built this same commit. The required CI summary
+        # still fails the run if the current attempt's producer fails.
+        log(f"{args.producer}: could not read the job list; using artifact from attempt {newest}")
+        return by_attempt[newest][0]["id"]
 
     print(
         f"Waiting for {args.producer}: {args.artifact} (producer runtime {args.timeout_minutes:g} minutes, "
@@ -950,7 +1174,8 @@ def main():
     )
     artifact_id = wait_for_artifact(fetch, args.producer, args.artifact, producer_timeout, max_wait=max_wait,
                                     upload_step=args.upload_step, total_deadline=deadline,
-                                    select_artifacts=select_artifacts, has_unchecked_candidate=has_unchecked_candidate)
+                                    current_name=f"{args.artifact}-{attempt}", select_artifacts=select_artifacts,
+                                    select_outage_artifact=select_outage_artifact)
     print(f"{args.producer}: artifact {artifact_id} ready", flush=True)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
