@@ -175,6 +175,14 @@ function steered(tokens: Token[]): Token[] {
  * PI_RICH_TEXT_MAX_PASTE_CLOSERS candidates per paste and
  * PI_RICH_TEXT_MAX_MATCH_STEPS steps per row; over either bound the row has
  * no plan and the continued request is stopped.
+ *
+ * Accepting any reading is safe. Every reading holds all strings of the
+ * returned list in order, anchored at both ends, so it can differ from the
+ * host's true row only between a paste's opening tag and one of its closing
+ * tags; the host puts text there only when its own list holds it inside the
+ * message, and the plugin never changes text inside a kept list (it adds only
+ * in front and behind, and a drop removes the list), so no edit of the plugin
+ * can hide there.
  */
 export const PI_RICH_TEXT_MAX_PASTE_CLOSERS = 64;
 export const PI_RICH_TEXT_MAX_MATCH_STEPS = 4096;

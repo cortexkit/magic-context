@@ -44,6 +44,7 @@ afterEach(runCleanups);
 
 const png = { type: "image", mimeType: "image/png", data: "AAAA" };
 const imageAtom = { type: "image", n: 1, ref: 1, dims: { w: 1, h: 1 } };
+const imageAtom2 = { type: "image", n: 2, ref: 2, dims: { w: 1, h: 1 } };
 const mention = {
 	type: "mention",
 	url: "issue://9",
@@ -51,11 +52,21 @@ const mention = {
 	label: "#9",
 };
 
-type Form = "control" | "plain" | "image";
+// "atoms": the message's own text stands between two images the host renders,
+// so every lane is checked against the part of a kept list that lies between
+// its first and its last atom.
+type Form = "control" | "plain" | "image" | "atoms";
 function userOf(form: Form, body: string, time: number, tail = ""): Message {
 	const text = `${body}${tail}`;
 	if (form === "control")
 		return { role: "user", content: [{ type: "text", text }], timestamp: time };
+	if (form === "atoms")
+		return {
+			role: "user",
+			content: [{ type: "text", text: `A  ${text}  Z` }, png, png],
+			richText: ["A ", imageAtom, ` ${text} `, imageAtom2, " Z"],
+			timestamp: time,
+		};
 	if (form === "plain")
 		return {
 			role: "user",
@@ -93,9 +104,26 @@ const texts = (message: Message) =>
 	(message.content as { type: string; text?: string }[])
 		.filter((part) => part.type === "text")
 		.map((part) => part.text ?? "");
+// The elements of a list from its first atom to its last, strings between
+// them included, as bytes.
+const betweenAtoms = (list: unknown) => {
+	const parts = Array.isArray(list) ? list : [list];
+	const atoms = parts.flatMap((part, index) =>
+		typeof part === "string" ? [] : [index],
+	);
+	return JSON.stringify(parts.slice(atoms[0], (atoms.at(-1) ?? -1) + 1));
+};
+// A kept list after the pass: the tag in front, the host's list unchanged
+// from its first atom to its last.
+const expectKeptBetweenAtoms = (out: Message, input: Message) => {
+	expect(Array.isArray(out.richText)).toBe(true);
+	expect((out.richText as unknown[])[0]).toMatch(/^§\d+§ /);
+	expect(betweenAtoms(out.richText)).toBe(betweenAtoms(input.richText));
+	expect(betweenAtoms(out.richText)).toContain('"type":"image"');
+};
 
 describe("inventory edits on rich user messages, through the pipeline", () => {
-	for (const form of ["control", "plain", "image"] as const)
+	for (const form of ["control", "plain", "image", "atoms"] as const)
 		test(`${form}: an appended note nudge and search hint reach the field the host reads`, async () => {
 			const messages = [
 				userOf(form, "FIRST", 1),
@@ -117,7 +145,12 @@ describe("inventory edits on rich user messages, through the pipeline", () => {
 			const out = await f.pass();
 			const latest = at(out, 3);
 			const first = at(out, 1);
-			if (form === "image") {
+			if (form === "atoms") {
+				expectKeptBetweenAtoms(latest, userOf(form, "LATEST", 3));
+				expectKeptBetweenAtoms(first, userOf(form, "FIRST", 1));
+				expect((latest.richText as unknown[]).at(-1)).toBe(nudge);
+				expect((first.richText as unknown[]).at(-1)).toBe(hint);
+			} else if (form === "image") {
 				expect(latest.richText).toEqual([
 					expect.stringMatching(/^§\d+§ $/),
 					"LATEST ",
@@ -139,7 +172,7 @@ describe("inventory edits on rich user messages, through the pipeline", () => {
 			}
 		});
 
-	for (const form of ["control", "plain", "image"] as const)
+	for (const form of ["control", "plain", "image", "atoms"] as const)
 		test(`${form}: a reminder inside old text is removed, except where the host renders the body`, async () => {
 			const reminder = "\n<system-reminder>OLD_REMINDER</system-reminder>";
 			const messages = [
@@ -161,7 +194,10 @@ describe("inventory edits on rich user messages, through the pipeline", () => {
 			signalPiPendingMaterialization(session);
 			const out = await f.pass(90);
 			const first = at(out, 1);
-			if (form === "image") {
+			if (form === "atoms") {
+				expectKeptBetweenAtoms(first, userOf(form, "FIRST", 1, reminder));
+				expect(betweenAtoms(first.richText)).toContain("OLD_REMINDER");
+			} else if (form === "image") {
 				expect(texts(first).join("")).toContain("OLD_REMINDER");
 				expect(first.richText).toEqual([
 					expect.stringMatching(/^§\d+§ $/),
@@ -175,7 +211,7 @@ describe("inventory edits on rich user messages, through the pipeline", () => {
 			}
 		});
 
-	for (const form of ["control", "plain", "image"] as const)
+	for (const form of ["control", "plain", "image", "atoms"] as const)
 		test(`${form}: compression of old text skips a message whose body the host renders`, async () => {
 			const long =
 				"This is a fairly long old user request that the compressor should shorten considerably";
@@ -206,7 +242,10 @@ describe("inventory edits on rich user messages, through the pipeline", () => {
 			const tag = getTagsBySession(f.db, session).find(
 				(row) => row.type === "message" && row.messageId.startsWith("entry-1"),
 			);
-			if (form === "image") {
+			if (form === "atoms") {
+				expect(tag?.cavemanDepth ?? 0).toBe(0);
+				expectKeptBetweenAtoms(first, userOf(form, long, 1));
+			} else if (form === "image") {
 				expect(tag?.cavemanDepth ?? 0).toBe(0);
 				expect(first.richText).toEqual([
 					expect.stringMatching(/^§\d+§ $/),
@@ -217,6 +256,39 @@ describe("inventory edits on rich user messages, through the pipeline", () => {
 				expect(tag?.cavemanDepth ?? 0).toBeGreaterThan(0);
 				expect(texts(first).join("")).not.toContain(long);
 				expect("richText" in first).toBe(false);
+			}
+		});
+
+	for (const form of ["control", "plain", "image", "atoms"] as const)
+		test(`${form}: a time marker goes in front of the field the host reads`, async () => {
+			// Hours apart, so the pass writes a time marker in front of the later message.
+			const later = 2 * 3_600_000;
+			const messages = [
+				userOf(form, "FIRST", 1),
+				reply(2),
+				userOf(form, "LATER", later),
+			];
+			const out = await fixture(
+				`rich-marker-${form}`,
+				messages,
+				codex,
+				{
+					injection: { injectionBudgetTokens: 10_000, temporalAwareness: true },
+				},
+				true,
+			).pass();
+			const message = at(out, later);
+			if (form === "control" || form === "plain") {
+				expect("richText" in message).toBe(false);
+				expect(texts(message).join("")).toMatch(
+					/^§\d+§ <!-- \+[^>]+ -->\nLATER/,
+				);
+			} else {
+				expect((message.richText as unknown[])[0]).toMatch(
+					/^§\d+§ <!-- \+[^>]+ -->\n$/,
+				);
+				if (form === "atoms")
+					expectKeptBetweenAtoms(message, userOf(form, "LATER", later));
 			}
 		});
 });
@@ -235,7 +307,7 @@ describe("the processed-image strip on a rich user message", () => {
 		for (let i = 0; estimateTokens(text) < 1_600; i++) text += `token_${i} `;
 		return text;
 	})();
-	for (const form of ["control", "plain", "image"] as const)
+	for (const form of ["control", "plain", "image", "atoms"] as const)
 		test(`${form}: the image leaves and the strip mark reaches the model`, async () => {
 			const db = createTestDb();
 			const sessionId = `rich-image-strip-${form}`;
@@ -261,7 +333,9 @@ describe("the processed-image strip on a rich user message", () => {
 										text:
 											form === "image"
 												? "old screenshot "
-												: "old screenshot issue://9",
+												: form === "atoms"
+													? "old  screenshot "
+													: "old screenshot issue://9",
 									},
 									shot(),
 								],
@@ -270,7 +344,9 @@ describe("the processed-image strip on a rich user message", () => {
 							richText:
 								form === "image"
 									? ["old screenshot ", imageAtom]
-									: ["old screenshot ", mention],
+									: form === "atoms"
+										? ["old ", imageAtom, " screenshot ", imageAtom2]
+										: ["old screenshot ", mention],
 						} as PiMessage);
 			const build = () => [
 				first,
@@ -332,7 +408,12 @@ describe("the processed-image strip on a rich user message", () => {
 						imageAtom,
 						"\n[image stripped]",
 					]);
-				else expect("richText" in message).toBe(false);
+				else if (form === "atoms") {
+					expectKeptBetweenAtoms(message, first as Message);
+					expect((message.richText as unknown[]).at(-1)).toBe(
+						"\n[image stripped]",
+					);
+				} else expect("richText" in message).toBe(false);
 			} finally {
 				clearContextHandlerSession(sessionId);
 				closeQuietly(db);

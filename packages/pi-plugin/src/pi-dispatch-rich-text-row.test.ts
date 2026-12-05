@@ -149,6 +149,10 @@ describe("a wrapped paste's body, the only free text", () => {
 		).toBeUndefined();
 	});
 	test("ambiguous: a body holding a whole fake closer and the following string is accepted, since the paste body is the only free text", () => {
+		// Safe: the reading differs from the host's true row only inside the
+		// paste, and the host puts text there only when its own list holds it
+		// there; the plugin never changes text inside a kept list, so no edit of
+		// the plugin can hide in such a reading (see matchPiRichTextRow).
 		const pattern = tokens(["a ", paste(1), " end"]);
 		expect(
 			matchPiRichTextRow(
@@ -162,6 +166,19 @@ describe("a wrapped paste's body, the only free text", () => {
 				'a <ATT id="1">\nbody\n</ATT> end and more\n</ATT> END',
 			),
 		).toBeDefined();
+	});
+	test("a lost front or back addition is refused, even when the body holds a closing line and the lost text", () => {
+		const pattern = tokens(["§3§ ", "a ", paste(1), " end", "\n\nHINT"]);
+		const body = "x\n</ATT> end\n\nHINT\n§3§ a ";
+		const row = (front: string, back: string) =>
+			`${front}a <ATT id="1">\n${body}\n</ATT> end${back}`;
+		expect(
+			matchPiRichTextRow(pattern, row("§3§ ", "\n\nHINT")),
+		).toBeUndefined();
+		expect(matchPiRichTextRow(pattern, row("", "\n\nHINT"))).toContain(
+			"part 1 of 3",
+		);
+		expect(matchPiRichTextRow(pattern, row("§3§ ", ""))).toBeDefined();
 	});
 	test("two pastes each find their own closer", () => {
 		const pattern = tokens(["a ", paste(1), " mid ", paste(2), " end"]);
