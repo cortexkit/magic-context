@@ -276,8 +276,7 @@ const LEDGER_SQL =
     "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at INTEGER NOT NULL)";
 
 /** A row in the downstream lane (10,000 and above), which reads as upstream version 0. */
-const FORK_ROW_SQL =
-    "INSERT INTO schema_migrations VALUES (10000, 'downstream migration', 1)";
+const FORK_ROW_SQL = "INSERT INTO schema_migrations VALUES (10000, 'downstream migration', 1)";
 
 /**
  * The schema a store had before the migration ledger existed (before 0.6), with
@@ -396,9 +395,12 @@ describe("a file whose only table is an empty ledger or one of SQLite's own hold
 });
 
 // Each of these stores reads as upstream version 0 but holds tables, so an
-// older build may still have it open. The refusal and the probe counts are the
-// ones the guard gave before stores holding no tables skipped it; the same
-// assertions pass against that earlier storage-db.ts.
+// older build may still have it open. The guard treats it like any other used
+// store below this build's version: it refuses, names the live Pi process, and
+// reads the process list three times through the synchronous opener (the list
+// itself and two walks up this process's parents) or once through the
+// asynchronous one. These are the same refusal and probe counts the guard gave
+// these stores before stores holding no tables were exempted.
 const usedStoresAtVersionZero = [
     {
         name: "a store written before the migration ledger existed, with rows",
@@ -470,7 +472,10 @@ describe("a used store whose upstream version reads 0 keeps the live-process mig
     for (const opener of ["synchronous", "asynchronous"] as const) {
         it(`#given a pre-ledger store opened by explicit path with a live OpenCode server record in its folder #when the ${opener} opener opens it #then it refuses as before`, async () => {
             useTempDataHome("storage-used-zero-explicit-");
-            const dbPath = join(createTestTempDirFromPath(join(tmpdir(), "storage-explicit-")), "context.db");
+            const dbPath = join(
+                createTestTempDirFromPath(join(tmpdir(), "storage-explicit-")),
+                "context.db",
+            );
             tempDirs.push(dirname(dbPath));
             runSql(dbPath, PRE_LEDGER_SQL);
             const counts = armProbes(dbPath, { openCodeServer: true });

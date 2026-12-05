@@ -20,8 +20,8 @@
 // session that happens to run on the machine cannot change the result.
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import type { execFileSync } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

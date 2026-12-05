@@ -297,7 +297,10 @@ describe("doctor's fence check follows the runtime's classification of the store
                 " 41001 node /opt/node_modules/@mariozechner/pi-coding-agent/dist/cli.js\n") as typeof execFileSync,
         });
         try {
-            completeStore(db, `DELETE FROM schema_migrations WHERE version = ${LATEST_SUPPORTED_VERSION}`);
+            completeStore(
+                db,
+                `DELETE FROM schema_migrations WHERE version = ${LATEST_SUPPORTED_VERSION}`,
+            );
             const versions = readStorageVersions(db);
             expect(versions.context_db_schema_version).toBe(LATEST_SUPPORTED_VERSION - 1);
 
