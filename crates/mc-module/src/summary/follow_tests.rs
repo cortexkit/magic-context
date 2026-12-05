@@ -534,7 +534,7 @@ fn follow_of(
     pack: Option<&str>,
 ) -> Option<Follow> {
     match inherited(db, &job.session, from, cut, pack)? {
-        Inherited::Follow(follow) => Some(follow),
+        Inherited::Follow(follow) => Some(*follow),
         Inherited::GivenUp(_) => None,
     }
 }

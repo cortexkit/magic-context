@@ -524,7 +524,7 @@ impl Session {
             self.cut_ordinal(),
             prompts.categories.pack(),
         )? {
-            crate::summary::follow::Inherited::Follow(follow) => follow,
+            crate::summary::follow::Inherited::Follow(follow) => *follow,
             crate::summary::follow::Inherited::GivenUp(lift) => {
                 self.restore_floor_lift(lift.map(SpentLift::from));
                 return None;

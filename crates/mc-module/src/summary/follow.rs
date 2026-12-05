@@ -219,7 +219,7 @@ impl Follow {
 /// earlier module process when this process started.
 pub(crate) enum Inherited {
     /// A run this process follows.
-    Follow(Follow),
+    Follow(Box<Follow>),
     /// The record was given up without a run: the floor lift the earlier
     /// process spent for it, if it spent one, goes back to the session, so
     /// its next ordinary pass can ask the same question.
@@ -306,12 +306,12 @@ pub(crate) fn inherited(
             );
         })
         .ok()?;
-    Some(Inherited::Follow(Follow {
+    Some(Inherited::Follow(Box::new(Follow {
         record,
         shape,
         sent,
         _claim: Arc::new(claim),
-    }))
+    })))
 }
 
 /// Give the record up, so the next pass sends its chunk again. A record
