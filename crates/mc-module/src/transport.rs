@@ -1843,6 +1843,10 @@ pub struct Handler {
     /// Every bound `mc-harness-switch/v1` route, by channel. Only
     /// prefrontal's module binds one ([`harness_switch_admission`]).
     switch_bound: Mutex<HashSet<u16>>,
+    /// Every `summarizer.watch` streaming on a harness switch route, by
+    /// channel and chat, with the sender that ends it
+    /// (`summarizer.unwatch`, or the route bound again).
+    switch_watches: Mutex<HashMap<(u16, String), tokio::sync::oneshot::Sender<()>>>,
     /// Every route the daemon bound under a flow's scope, by channel, with
     /// its stamp. Such a route reaches only the flow operations
     /// ([`crate::docs_proposals::flow`]), whatever surface it targets.
@@ -2104,6 +2108,22 @@ enum AppAnswer {
 /// Whether a route is opened to the `mc-harness-switch/v1` service, on any
 /// module: a route to another module's service of that name is refused at
 /// admission rather than judged as an app route.
+/// A harness switch refusal as the route answers it: an error frame with
+/// its code, message and detail.
+fn refusal_outcome(refusal: Refusal) -> HandlerOutcome {
+    match refusal.detail {
+        Some(detail) => HandlerOutcome::ErrorWithDetail {
+            code: refusal.code,
+            message: refusal.message,
+            detail,
+        },
+        None => HandlerOutcome::Error {
+            code: refusal.code,
+            message: refusal.message,
+        },
+    }
+}
+
 fn harness_switch_route(request: &RouteBindRequest) -> bool {
     matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::harness_switch::SERVICE_ID)
 }
@@ -2326,6 +2346,7 @@ impl Handler {
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
             switch_bound: Mutex::default(),
+            switch_watches: Mutex::default(),
             flow_bound: Mutex::default(),
             answer_routes: Mutex::default(),
         }
@@ -2384,15 +2405,68 @@ impl Handler {
     /// a bound harness switch route: the answer or the refusal. `None` for
     /// any other channel.
     async fn harness_switch(&self, channel: u16, body: &[u8]) -> Option<Result<Value, Refusal>> {
-        if !self
-            .switch_bound
-            .lock()
-            .expect("harness switch routes")
-            .contains(&channel)
-        {
+        if !self.switch_bound_on(channel) {
             return None;
         }
         Some(crate::harness_switch::handle(&self.module, body).await)
+    }
+
+    fn switch_bound_on(&self, channel: u16) -> bool {
+        self.switch_bound
+            .lock()
+            .expect("harness switch routes")
+            .contains(&channel)
+    }
+
+    /// `summarizer.watch` and `summarizer.unwatch` on a bound harness switch
+    /// route. A watch streams one hint naming the chat for every change of
+    /// its `summarizer` object, using the apps' own watch for that chat,
+    /// until `summarizer.unwatch` of the chat on this route, or the route
+    /// closes. `None` for any other request.
+    async fn harness_switch_watch(&self, ctx: &RequestCtx, body: &[u8]) -> Option<HandlerOutcome> {
+        let channel = ctx.route_handle().channel;
+        if !self.switch_bound_on(channel) {
+            return None;
+        }
+        let (watch, chat) = crate::harness_switch::watch_params(body)?;
+        let chat = match chat {
+            Ok(chat) => chat,
+            Err(refusal) => return Some(refusal_outcome(refusal)),
+        };
+        let name = format!("{}:{}:{}", chat.runner, chat.harness, chat.session);
+        if !watch {
+            let ended = self
+                .switch_watches
+                .lock()
+                .expect("harness switch watches")
+                .remove(&(channel, name))
+                .is_some();
+            return Some(HandlerOutcome::Response(crate::harness_switch::result_bytes(
+                &json!({"unwatched": ended}),
+            )));
+        }
+        let subscription =
+            match crate::harness_switch::summarizer_subscribe(&self.module, &chat).await {
+                Ok(subscription) => subscription,
+                Err(refusal) => return Some(refusal_outcome(refusal)),
+            };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.switch_watches
+            .lock()
+            .expect("harness switch watches")
+            .insert((channel, name), stop);
+        let watching = crate::harness_switch::watch_loop(
+            &self.module,
+            &chat,
+            subscription,
+            |bytes| async move { ctx.emit(bytes).await.is_ok() },
+        );
+        tokio::select! {
+            _ = ctx.cancelled() => {}
+            _ = stopped => {}
+            () = watching => {}
+        }
+        Some(HandlerOutcome::Streamed)
     }
 
     /// An `agent-data` request on `channel`, when that channel is a bound
@@ -3128,6 +3202,11 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("harness switch routes")
             .remove(&request.handle.channel);
+        // Dropping a watch's sender ends its stream.
+        self.switch_watches
+            .lock()
+            .expect("harness switch watches")
+            .retain(|(channel, _), _| *channel != request.handle.channel);
         self.command_bound
             .lock()
             .expect("command routes")
@@ -3526,22 +3605,15 @@ impl Handler {
     ) -> HandlerOutcome {
         // Before any other route: a harness switch request never reaches a
         // session, app or context handler.
+        if let Some(outcome) = self.harness_switch_watch(ctx, body).await {
+            return outcome;
+        }
         if let Some(answer) = self.harness_switch(ctx.route_handle().channel, body).await {
             return match answer {
                 Ok(answer) => {
                     HandlerOutcome::Response(crate::harness_switch::result_bytes(&answer))
                 }
-                Err(refusal) => match refusal.detail {
-                    Some(detail) => HandlerOutcome::ErrorWithDetail {
-                        code: refusal.code,
-                        message: refusal.message,
-                        detail,
-                    },
-                    None => HandlerOutcome::Error {
-                        code: refusal.code,
-                        message: refusal.message,
-                    },
-                },
+                Err(refusal) => refusal_outcome(refusal),
             };
         }
         // Before any other route: a move's request never reaches a session,

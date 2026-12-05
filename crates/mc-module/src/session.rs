@@ -1313,6 +1313,7 @@ mod user_commands;
 mod views;
 pub(crate) mod wrapup;
 pub(crate) mod wrapup_retry;
+pub(crate) mod wrapup_switch;
 pub(crate) use statement_order::epoch_admits;
 use statement_order::{Standing, StatedView};
 

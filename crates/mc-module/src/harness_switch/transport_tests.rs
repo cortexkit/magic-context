@@ -39,7 +39,7 @@ fn reserved(module_id: &str) -> Option<Principal> {
 
 /// A request every bound route answers without any store: an unknown op.
 fn unknown_op() -> Vec<u8> {
-    wire::encode("wrapup.start", &json!({}))
+    wire::encode("move.abort", &json!({}))
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn the_manifest_declares_the_harness_switch_service_with_or_without_agent_data()
                 "service_id": "mc-harness-switch/v1",
                 "transport": "bulk",
                 "agent_facing": false,
-                "operations": ["move.check", "move.run"],
+                "operations": ["move.check", "move.run", "wrapup.start", "summarizer.read", "summarizer.watch", "summarizer.unwatch"],
             })]
         );
     }

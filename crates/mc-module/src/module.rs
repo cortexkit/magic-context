@@ -173,6 +173,8 @@ enum Job {
         request: crate::user_commands::Request,
         reply: oneshot::Sender<Result<Value, subc_protocol::ErrorBody>>,
     },
+    /// The harness switch's `wrapup.start` on this chat.
+    SwitchWrapup(oneshot::Sender<crate::session::wrapup_switch::SwitchWrapupAnswer>),
     Setup(Route, SetupRequest, preset::Features),
     Notice(NoticeRequest),
     Ride(
@@ -666,6 +668,41 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// The runner client, for calls a service makes on a chat's routes.
     pub(crate) fn runner_client(&self) -> &C {
         &self.inner.client
+    }
+
+    /// Hand the harness switch's `wrapup.start` to `key`'s worker, as a
+    /// command run is handed over: a chat no worker holds gets one when its
+    /// saved state exists. The receiver yields the worker's answer.
+    pub(crate) fn switch_wrapup(
+        &self,
+        key: &SessionRef,
+    ) -> oneshot::Receiver<crate::session::wrapup_switch::SwitchWrapupAnswer> {
+        use crate::session::wrapup_switch::SwitchWrapupAnswer;
+        let (reply, answer) = oneshot::channel();
+        let mut workers = self.inner.workers.lock().expect("worker map");
+        if !workers.contains_key(key)
+            && self
+                .inner
+                .store
+                .as_ref()
+                .and_then(|store| store.load(key))
+                .is_some()
+        {
+            workers.insert(key.clone(), self.spawn_worker(key.clone()));
+        }
+        match workers.get_mut(key) {
+            Some(slot) => {
+                if let Err(failed) = self.running(slot, key).send(Job::SwitchWrapup(reply)) {
+                    if let Job::SwitchWrapup(reply) = failed.0 {
+                        let _ = reply.send(SwitchWrapupAnswer::Unknown);
+                    }
+                }
+            }
+            None => {
+                let _ = reply.send(SwitchWrapupAnswer::Unknown);
+            }
+        }
+        answer
     }
 
     /// After a mover in this process wrote a chat's move records: learn them
@@ -2389,6 +2426,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Tool { .. }
                         | Job::PreUser { .. }
                         | Job::Command { .. }
+                        | Job::SwitchWrapup(_)
                 ) {
                     run_ended = false;
                 }
@@ -2430,6 +2468,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Ride(..)
                         | Job::Tool { .. }
                         | Job::Command { .. }
+                        | Job::SwitchWrapup(_)
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
                 );
@@ -2584,6 +2623,53 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // jobs were queued while the worker was blocked.
                         run_ended = subagent;
                         continue;
+                    }
+                    Job::SwitchWrapup(reply) => {
+                        use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer};
+                        // As a command run does: a chat no worker held comes
+                        // back from its saved state.
+                        if session.is_none() {
+                            if let Some(durable) =
+                                inner.store.as_ref().and_then(|store| store.load(&held_key))
+                            {
+                                let route = Route {
+                                    session: held_key.clone(),
+                                    project: None,
+                                    workdir: None,
+                                    agent_id: None,
+                                };
+                                let mut restored = Session::tools_only(&route, inner.db.clone());
+                                restored.set_store(inner.store.clone());
+                                restored.load_summaries();
+                                restored.restore(durable);
+                                session = Some(restored);
+                            }
+                        }
+                        let answer = match &mut session {
+                            None => SwitchWrapupAnswer::Unknown,
+                            Some(session) => {
+                                session.switch_bring_up(inner.client.as_ref()).await;
+                                match session.switch_wrapup_start(settings) {
+                                    Ok(done) => {
+                                        if matches!(done, SwitchWrapup::Scheduled { fresh: true, .. }) {
+                                            if let Some(request) =
+                                                session.pending_wrapup_summary(settings)
+                                            {
+                                                start_summary(
+                                                    &inner,
+                                                    own.clone(),
+                                                    request,
+                                                    &held_key,
+                                                );
+                                            }
+                                        }
+                                        SwitchWrapupAnswer::Done(done)
+                                    }
+                                    Err(why) => SwitchWrapupAnswer::Refused(why),
+                                }
+                            }
+                        };
+                        let _ = reply.send(answer);
                     }
                     Job::Command { request, reply } => {
                         if session.is_none() {
@@ -3349,6 +3435,12 @@ fn hold(
             let _ = reply.send(Err(session_moving_command()));
             None
         }
+        Job::SwitchWrapup(reply) => {
+            let _ = reply.send(crate::session::wrapup_switch::SwitchWrapupAnswer::Gated(
+                gated.refusal(),
+            ));
+            None
+        }
         Job::Tool { reply, .. } => {
             let _ = reply.send(Err(ModuleError::Gated(gated.clone())));
             None
@@ -3384,6 +3476,7 @@ fn session_moving_command() -> subc_protocol::ErrorBody {
 fn job_kind(job: &Job) -> &'static str {
     match job {
         Job::Command { .. } => "command",
+        Job::SwitchWrapup(_) => "switch_wrapup",
         Job::Setup(..) => "setup",
         Job::Notice(_) => "notice",
         Job::Ride(..) => "ride",
@@ -3626,6 +3719,9 @@ fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
                 "store_unavailable",
                 "The session's history can't be read right now; try again shortly.",
             )));
+        }
+        Job::SwitchWrapup(reply) => {
+            let _ = reply.send(crate::session::wrapup_switch::SwitchWrapupAnswer::SummariesUnread);
         }
         // Jobs that need no summaries run as usual and never come here.
         job => unread.push_back(job),

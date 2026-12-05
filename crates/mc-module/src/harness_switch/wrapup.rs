@@ -1,0 +1,285 @@
+//! Step 2 of `mc-harness-switch/v1`: `wrapup.start` (summarize everything up
+//! to the chat's newest message, as the person's "Summarize history" with
+//! keep 0) and the `summarizer` reads and watch prefrontal follows it with.
+
+use super::*;
+use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer, SwitchWrapupRefusal};
+
+/// `wrapup.start` refusals in the design's words.
+pub const SUMMARIZER_OFF: &str = "summarizer_off";
+pub const NO_SAFE_BOUNDARY: &str = "no_safe_boundary";
+pub const NOT_READY: &str = "not_ready";
+
+/// The params of `wrapup.start`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WrapupParams {
+    pub switch_id: String,
+    pub chat: Chat,
+}
+
+/// The params of `summarizer.read`, `summarizer.watch` and
+/// `summarizer.unwatch`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatParams {
+    pub chat: Chat,
+}
+
+fn validate_chat(chat: &Chat) -> Result<(), Refusal> {
+    for (field, value) in [
+        ("chat.harness", &chat.harness),
+        ("chat.session", &chat.session),
+        ("chat.runner", &chat.runner),
+    ] {
+        if value.is_empty() {
+            return Err(Refusal::invalid_params(field, format!("{field} is empty")));
+        }
+    }
+    Ok(())
+}
+
+impl WrapupParams {
+    pub(super) fn validate(&self) -> Result<(), Refusal> {
+        if self.switch_id.is_empty() {
+            return Err(Refusal::invalid_params("switch_id", "switch_id is empty"));
+        }
+        if self.switch_id.len() > 200 {
+            return Err(Refusal::invalid_params(
+                "switch_id",
+                "switch_id is longer than 200 bytes",
+            ));
+        }
+        validate_chat(&self.chat)
+    }
+}
+
+impl ChatParams {
+    pub(super) fn validate(&self) -> Result<(), Refusal> {
+        validate_chat(&self.chat)
+    }
+}
+
+fn not_ready(message: &str, retry: bool, cause: Option<&str>) -> Refusal {
+    let mut detail = json!({ "retry": retry });
+    if let Some(cause) = cause {
+        detail["cause"] = cause.into();
+    }
+    Refusal::new(NOT_READY, message, Some(detail))
+}
+
+/// Every reason the code gives for not starting a wrap-up, in the design's
+/// words: one table, so a new reason fails to build until it is mapped.
+/// `not_ready` with `retry: true` only for states that end by themselves;
+/// `retry: false` (with a cause) for one that only the chat's own next turn
+/// ends.
+pub(crate) fn wrapup_refusal(why: SwitchWrapupRefusal) -> Refusal {
+    use SwitchWrapupRefusal as Why;
+    let soon = "The chat's history is being brought up to date; send the same request again shortly.";
+    match why {
+        Why::NotCompacting => Refusal::new(
+            SUMMARIZER_OFF,
+            "Magic Context does not summarize this chat: it never set it up as its summarizer.",
+            None,
+        ),
+        Why::Suspended => Refusal::new(
+            SUMMARIZER_OFF,
+            "The chat's runner does not let Magic Context summarize this chat.",
+            None,
+        ),
+        Why::SummarizerDisabled => Refusal::new(
+            SUMMARIZER_OFF,
+            "This chat's preset has no summarizer.",
+            None,
+        ),
+        Why::NoSafeBoundary => Refusal::new(
+            NO_SAFE_BOUNDARY,
+            "The chat's history cannot be cut at its newest message.",
+            None,
+        ),
+        Why::IndexNotReady
+        | Why::ViewUnknown
+        | Why::ViewPending
+        | Why::ShortOfMoveFloor
+        | Why::ShortOfNumbersFloor
+        | Why::SaveFailed => not_ready(soon, true, None),
+        Why::TranscriptBehind => not_ready(
+            "This chat has to run once before its history can be summarized.",
+            false,
+            Some("transcript_behind"),
+        ),
+    }
+}
+
+/// A worker's answer to `wrapup.start` as the service answers it.
+pub(crate) fn wrapup_answer(answer: SwitchWrapupAnswer) -> Result<Value, Refusal> {
+    match answer {
+        SwitchWrapupAnswer::Done(SwitchWrapup::Scheduled { total_messages, .. }) => {
+            Ok(json!({"outcome": "scheduled", "total_messages": total_messages}))
+        }
+        SwitchWrapupAnswer::Done(SwitchWrapup::NothingToDo { through_message_id }) => Ok(
+            json!({"outcome": "nothing_to_do", "through_message_id": through_message_id}),
+        ),
+        SwitchWrapupAnswer::Refused(why) => Err(wrapup_refusal(why)),
+        SwitchWrapupAnswer::Unknown => Err(Refusal::new(
+            SESSION_UNKNOWN,
+            "This module holds no saved state of this chat.",
+            None,
+        )),
+        SwitchWrapupAnswer::Gated(refusal) => Err(refusal),
+        SwitchWrapupAnswer::SummariesUnread => Err(not_ready(
+            "The chat's summaries could not be read right now; send the same request again shortly.",
+            true,
+            None,
+        )),
+    }
+}
+
+/// `wrapup.start`. It takes no hold of its own: a chat the gate holds is
+/// refused with the gate's word, and a check running beside it is allowed.
+pub(super) async fn serve_wrapup<C>(module: &Module<C>, params: WrapupParams) -> Result<Value, Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let digest: [u8; 32] = Sha256::digest(
+        serde_json::to_vec(&(WRAPUP_START, &params)).expect("requests serialize"),
+    )
+    .into();
+    let switch = module.harness_switch();
+    if let Begin::Answer(answer) = switch.begin(Op::Wrapup, &params.switch_id, digest)? {
+        return Ok(answer);
+    }
+    let key = params.chat.session_ref();
+    let gate = module.journal().gate();
+    if gate.switch_held(&key.harness, &key.session) {
+        return Err(Refusal::new(
+            CHAT_HELD,
+            "A move on this computer holds this chat; retry after it ends.",
+            None,
+        ));
+    }
+    gate.check(&key).map_err(|gated| gated.refusal())?;
+    let answer = match tokio::time::timeout(WAIT, module.switch_wrapup(&key)).await {
+        // The bring-up goes on in the chat's worker; the next call finds it.
+        Err(_) => {
+            return Err(not_ready(
+                "The chat's history is being brought up to date; send the same request again shortly.",
+                true,
+                None,
+            ))
+        }
+        Ok(Err(_)) => {
+            return Err(Refusal::new(
+                "internal",
+                "The chat's worker stopped before it answered; send the same request again.",
+                None,
+            ))
+        }
+        Ok(Ok(answer)) => wrapup_answer(answer)?,
+    };
+    switch.remember(Op::Wrapup, &params.switch_id, digest, &answer);
+    tracing::info!(
+        switch_id = %params.switch_id,
+        outcome = answer["outcome"].as_str().unwrap_or_default(),
+        "ck-mc: harness switch: wrapup.start answered"
+    );
+    Ok(answer)
+}
+
+/// The app read's params naming `chat`.
+fn read_params(chat: &Chat) -> Value {
+    json!({"session": chat.session_ref(), "section": "summarizer"})
+}
+
+/// `summarizer.read`: exactly what the apps get for the chat's `summarizer`
+/// section, from the same read, gate included.
+pub(crate) async fn summarizer_read<C>(module: &Module<C>, chat: &Chat) -> Result<Value, Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    module
+        .app_request("session_data.read", read_params(chat))
+        .await
+}
+
+/// The chat a `summarizer.watch` or `summarizer.unwatch` request names, or
+/// `None` for any other request on the route.
+pub fn watch_params(body: &[u8]) -> Option<(bool, Result<Chat, Refusal>)> {
+    let (method, params) = wire::decode(body).ok()?;
+    let watch = match method.as_str() {
+        SUMMARIZER_WATCH => true,
+        SUMMARIZER_UNWATCH => false,
+        _ => return None,
+    };
+    let chat = wire::params::<ChatParams>(params).and_then(|params| {
+        params.validate()?;
+        Ok(params.chat)
+    });
+    Some((watch, chat))
+}
+
+/// One hint on a watching route: the chat whose `summarizer` object changed.
+pub fn hint_bytes(chat: &Chat) -> Vec<u8> {
+    result_bytes(&json!({"hint": "summarizer", "chat": chat}))
+}
+
+/// What the watch compares to tell one change of the `summarizer` object
+/// from another: the object itself, or the gate's refusal for the name.
+pub(crate) async fn summarizer_state<C>(module: &Module<C>, chat: &Chat) -> Value
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    match summarizer_read(module, chat).await {
+        Ok(read) => read["row"].clone(),
+        Err(refusal) => json!({"refused": refusal.code}),
+    }
+}
+
+/// Follow `subscription` (the apps' watch for `chat`) and hand `emit` one
+/// hint for every change of the chat's `summarizer` object, or of the
+/// gate's answer for the name. The apps' watch hints on any change of the
+/// chat's rows; only a change of that object is a hint here. Ends when the
+/// watch ends or `emit` answers false (the route is gone).
+pub(crate) async fn watch_loop<C, F, Fut>(
+    module: &Module<C>,
+    chat: &Chat,
+    mut subscription: crate::app_read::Subscription,
+    mut emit: F,
+) where
+    C: RunnerClient + Router + Send + Sync + 'static,
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut last = summarizer_state(module, chat).await;
+    loop {
+        match subscription.recv().await {
+            Ok(Some(_)) => {}
+            _ => return,
+        }
+        let now = summarizer_state(module, chat).await;
+        if now == last {
+            continue;
+        }
+        last = now;
+        if !emit(hint_bytes(chat)).await {
+            return;
+        }
+    }
+}
+
+/// The subscription a `summarizer.watch` follows: the apps' own watch, for
+/// this one chat.
+pub(crate) async fn summarizer_subscribe<C>(
+    module: &Module<C>,
+    chat: &Chat,
+) -> Result<crate::app_read::Subscription, Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    module
+        .app_watch(
+            crate::prefrontal::MODULE_ID.into(),
+            json!({"sessions": [chat.session_ref()]}),
+        )
+        .await
+}

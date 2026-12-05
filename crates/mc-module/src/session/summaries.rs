@@ -495,9 +495,24 @@ impl Session {
         if !self.resume_if_transcript_whole(client, stated, None).await {
             return;
         }
+        let differs =
+            |session: &Self| session.runner_differs(session.judged_view(stated).as_ref());
+        self.read_again_and_adopt(client, differs).await;
+    }
+
+    /// Read the transcript again from the cut and, once the read holds it,
+    /// read back and adopt the view the runner applies when `differs` says
+    /// it may not be ck-mc's own. Reads only: shared by a ride for a held
+    /// session and the harness switch's bring-up of a chat restored from its
+    /// saved state ([`Session::switch_bring_up`]).
+    pub(super) async fn read_again_and_adopt<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        differs: impl Fn(&Self) -> bool,
+    ) {
         self.index = Index::starting_at(self.cut.unwrap_or(1));
         self.index_ready = self.read_until(client, None, true).await;
-        if self.index_ready && self.runner_differs(self.judged_view(stated).as_ref()) {
+        if self.index_ready && differs(self) {
             self.adopt_runner_view(client).await;
         }
     }

@@ -56,6 +56,10 @@ use crate::move_in::MoveRequest;
 use crate::routing::Router;
 
 pub mod list;
+mod wrapup;
+pub use wrapup::{hint_bytes, watch_params, ChatParams, WrapupParams};
+pub(crate) use wrapup::{summarizer_subscribe, watch_loop};
+use wrapup::{serve_wrapup, summarizer_read};
 
 /// The internal service's id, as prefrontal targets it.
 pub const SERVICE_ID: &str = "mc-harness-switch/v1";
@@ -63,8 +67,23 @@ pub const SERVICE_ID: &str = "mc-harness-switch/v1";
 pub const MOVE_CHECK: &str = "move.check";
 /// Move a chat's memory. The point of no return.
 pub const MOVE_RUN: &str = "move.run";
+/// Summarize everything up to the chat's newest message.
+pub const WRAPUP_START: &str = "wrapup.start";
+/// The chat's `summarizer` object, as the apps read it.
+pub const SUMMARIZER_READ: &str = "summarizer.read";
+/// One hint on the route for every change of that object.
+pub const SUMMARIZER_WATCH: &str = "summarizer.watch";
+/// Stop the hints of a `summarizer.watch` on this route.
+pub const SUMMARIZER_UNWATCH: &str = "summarizer.unwatch";
 /// The operations the manifest declares for the service.
-pub const OPS: [&str; 2] = [MOVE_CHECK, MOVE_RUN];
+pub const OPS: [&str; 6] = [
+    MOVE_CHECK,
+    MOVE_RUN,
+    WRAPUP_START,
+    SUMMARIZER_READ,
+    SUMMARIZER_WATCH,
+    SUMMARIZER_UNWATCH,
+];
 
 /// How long a call waits for its work before it answers `running`.
 pub const WAIT: Duration = Duration::from_secs(5);
@@ -217,6 +236,7 @@ impl MoveParams {
 enum Op {
     Check,
     Run,
+    Wrapup,
 }
 
 impl Op {
@@ -224,6 +244,7 @@ impl Op {
         match self {
             Self::Check => MOVE_CHECK,
             Self::Run => MOVE_RUN,
+            Self::Wrapup => WRAPUP_START,
         }
     }
 }
@@ -307,12 +328,11 @@ impl Default for Switch {
     }
 }
 
-fn conflict(params: &MoveParams, op: Op) -> Refusal {
+fn conflict(switch_id: &str, op: Op) -> Refusal {
     Refusal::new(
         REQUEST_CONFLICT,
         format!(
-            "Switch {} already has a different {} request.",
-            params.switch_id,
+            "Switch {switch_id} already has a different {} request.",
             op.name()
         ),
         None,
@@ -347,14 +367,14 @@ impl Switch {
     fn find(
         works: &HashMap<(String, Op), Work>,
         op: Op,
-        params: &MoveParams,
+        switch_id: &str,
         digest: [u8; 32],
     ) -> Result<Begin, Refusal> {
-        let Some(work) = works.get(&(params.switch_id.clone(), op)) else {
+        let Some(work) = works.get(&(switch_id.to_owned(), op)) else {
             return Ok(Begin::Start);
         };
         if work.digest != digest {
-            return Err(conflict(params, op));
+            return Err(conflict(switch_id, op));
         }
         Ok(match work.answer() {
             Some(answer) => Begin::Answer(answer),
@@ -362,10 +382,29 @@ impl Switch {
         })
     }
 
-    fn begin(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Begin, Refusal> {
+    fn begin(&self, op: Op, switch_id: &str, digest: [u8; 32]) -> Result<Begin, Refusal> {
         let mut works = self.works.lock().expect("harness switch works");
         Self::prune(&mut works);
-        Self::find(&works, op, params, digest)
+        Self::find(&works, op, switch_id, digest)
+    }
+
+    /// Remember an answer `op` gave at once, without work in flight, so the
+    /// identical request gets it again and a different one is refused.
+    fn remember(&self, op: Op, switch_id: &str, digest: [u8; 32], answer: &Value) {
+        let mut works = self.works.lock().expect("harness switch works");
+        let id = self.ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (_, outcome) = watch::channel(Some(Ok(answer.clone())));
+        works.insert(
+            (switch_id.to_owned(), op),
+            Work {
+                id,
+                digest,
+                list_sha256: String::new(),
+                outcome,
+                finished_at: Some(tokio::time::Instant::now()),
+            },
+        );
+        Self::prune(&mut works);
     }
 
     /// Record the work `op` starts, unless an identical call recorded it
@@ -373,7 +412,7 @@ impl Switch {
     fn start(&self, op: Op, params: &MoveParams, digest: [u8; 32]) -> Result<Started, Refusal> {
         let mut works = self.works.lock().expect("harness switch works");
         Self::prune(&mut works);
-        match Self::find(&works, op, params, digest)? {
+        match Self::find(&works, op, &params.switch_id, digest)? {
             Begin::Start => {}
             found => return Ok((None, found)),
         }
@@ -443,6 +482,21 @@ where
         let op = match method.as_str() {
             MOVE_CHECK => Op::Check,
             MOVE_RUN => Op::Run,
+            WRAPUP_START => {
+                op_name = WRAPUP_START;
+                let params: WrapupParams = wire::params(params)?;
+                params.validate()?;
+                switch_id = Some(params.switch_id.clone());
+                return serve_wrapup(module, params).await;
+            }
+            SUMMARIZER_READ => {
+                op_name = SUMMARIZER_READ;
+                let params: ChatParams = wire::params(params)?;
+                params.validate()?;
+                return summarizer_read(module, &params.chat).await;
+            }
+            // Watching streams hints on the route, which the transport
+            // serves ([`watch_params`]); it never reaches this answer.
             other => return Err(Refusal::unknown_method(other)),
         };
         op_name = op.name();
@@ -471,7 +525,7 @@ where
         Sha256::digest(serde_json::to_vec(&(op.name(), &params)).expect("requests serialize"))
             .into();
     let switch = module.harness_switch();
-    let outcome = match switch.begin(op, &params, digest)? {
+    let outcome = match switch.begin(op, &params.switch_id, digest)? {
         Begin::Answer(answer) => return Ok(answer),
         Begin::Attach(outcome) => outcome,
         Begin::Start => {
@@ -510,6 +564,7 @@ where
                         let outcome = match op {
                             Op::Check => check(&module, params).await,
                             Op::Run => run(&module, params).await,
+                            Op::Wrapup => unreachable!("wrapup.start is served by serve_wrapup"),
                         };
                         drop(permit);
                         let answered = outcome.is_ok();
