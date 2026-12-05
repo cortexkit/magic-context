@@ -2709,7 +2709,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 session.switch_bring_up(inner.client.as_ref()).await;
                                 match session.switch_wrapup_start(settings) {
                                     Ok(done) => {
-                                        if matches!(done, SwitchWrapup::Scheduled { fresh: true, .. }) {
+                                        if matches!(
+                                            done,
+                                            SwitchWrapup::Scheduled { fresh: true, .. }
+                                        ) {
                                             if let Some(request) =
                                                 session.pending_wrapup_summary(settings)
                                             {
@@ -4162,6 +4165,10 @@ mod quiet_session_tests;
 /// and waits for the receiver before it takes the worker-map lock. Tests
 /// use it to put a move's hold between admission and the insert.
 #[cfg(test)]
-pub(crate) static AFTER_TOOL_ADMIT: std::sync::Mutex<
-    Option<(SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>)>,
-> = std::sync::Mutex::new(None);
+pub(crate) static AFTER_TOOL_ADMIT: std::sync::Mutex<Option<ToolAdmitPause>> =
+    std::sync::Mutex::new(None);
+
+/// The chat whose admitted tool call stops, the sender that says it got
+/// there, and the receiver it waits on.
+#[cfg(test)]
+pub(crate) type ToolAdmitPause = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);

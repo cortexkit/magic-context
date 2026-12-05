@@ -1053,7 +1053,10 @@ async fn quiet_wrapup_a_harness_switch_move_drops_the_waiting_retry() {
     for key in [&old, &new] {
         conn.execute(
             "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![crate::move_in::fence_key(&key.harness, &key.session), record],
+            rusqlite::params![
+                crate::move_in::fence_key(&key.harness, &key.session),
+                record
+            ],
         )
         .unwrap();
     }
@@ -1086,7 +1089,9 @@ async fn quiet_wrapup_a_harness_switch_move_drops_the_waiting_retry() {
     module.setup(route, f.setup.clone()).unwrap();
     module.idle(&new).await.unwrap();
     let state = f.store.load(&new);
-    assert!(state.as_ref().is_none_or(|state| state.wrapup_target.is_none()));
+    assert!(state
+        .as_ref()
+        .is_none_or(|state| state.wrapup_target.is_none()));
     assert!(state.is_none_or(|state| state.wrapup_retry.is_none()));
     assert!(module.wrapup_retries_run().is_empty());
 }

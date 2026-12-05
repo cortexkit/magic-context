@@ -58,9 +58,10 @@ async fn final_l4_tool_admitted_before_the_hold_creates_a_worker_after_quiescenc
     tool_reached.await.unwrap();
     let (release_store, store_reached) = stop_store_work();
     let run_module = fixture.module.clone();
-    let run = tokio::spawn(async move {
-        handle(&run_module, &wire::encode(MOVE_RUN, &forward("s1"))).await
-    });
+    let run =
+        tokio::spawn(
+            async move { handle(&run_module, &wire::encode(MOVE_RUN, &forward("s1"))).await },
+        );
     store_reached.await.unwrap();
     release_tool.send(()).unwrap();
     let tool_answer = tool.await.unwrap();
@@ -121,7 +122,11 @@ async fn a_context_read_of_a_held_chat_with_no_worker_makes_none() {
                 );
                 interrupt_next_move();
                 assert_eq!(
-                    fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err().code,
+                    fixture
+                        .call(MOVE_RUN, &forward("s1"))
+                        .await
+                        .unwrap_err()
+                        .code,
                     MOVE_INCOMPLETE
                 );
                 None
@@ -227,10 +232,7 @@ fn write_record_version(fixture: &Fixture, version: u64, list_sha256: &str) {
         .unwrap()
         .execute(
             "UPDATE schema_migrations_meta SET value = ?1 WHERE key = ?2",
-            rusqlite::params![
-                record.to_string(),
-                record_key("opencode2", "oc-synthetic")
-            ],
+            rusqlite::params![record.to_string(), record_key("opencode2", "oc-synthetic")],
         )
         .unwrap();
 }
@@ -428,4 +430,32 @@ async fn a_quiet_worker_of_the_chats_is_discarded_by_the_move() {
     );
     release.send(()).unwrap();
     let _ = run.await.unwrap();
+}
+
+/// The old chat's saved wrap-up target stays with the old chat's state: the
+/// mover builds the new chat's state from the list, so nothing of a wrap-up
+/// (or its retry timer) starts under the new name after the move, and a
+/// person's stop that a move dropped has nothing there to stop.
+#[tokio::test]
+async fn a_saved_wrapup_target_of_the_old_chat_does_not_move() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
+    let mut durable = store.load(&source()).unwrap();
+    durable.wrapup_target = Some(crate::session::wrapup::Target {
+        until: 7,
+        last_mid: "oc-6".into(),
+    });
+    store.save(&source(), &durable).unwrap();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    assert_eq!(
+        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        "done"
+    );
+    let moved = store.load(&destination()).unwrap();
+    assert_eq!(moved.wrapup_target, None);
+    assert!(moved.wrapup_retry.is_none());
 }

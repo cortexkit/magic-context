@@ -495,8 +495,7 @@ impl Session {
         if !self.resume_if_transcript_whole(client, stated, None).await {
             return;
         }
-        let differs =
-            |session: &Self| session.runner_differs(session.judged_view(stated).as_ref());
+        let differs = |session: &Self| session.runner_differs(session.judged_view(stated).as_ref());
         self.read_again_and_adopt(client, differs).await;
     }
 

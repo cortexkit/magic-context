@@ -2441,9 +2441,9 @@ impl Handler {
                 .expect("harness switch watches")
                 .remove(&(channel, name))
                 .is_some();
-            return Some(HandlerOutcome::Response(crate::harness_switch::result_bytes(
-                &json!({"unwatched": ended}),
-            )));
+            return Some(HandlerOutcome::Response(
+                crate::harness_switch::result_bytes(&json!({"unwatched": ended})),
+            ));
         }
         let subscription =
             match crate::harness_switch::summarizer_subscribe(&self.module, &chat).await {

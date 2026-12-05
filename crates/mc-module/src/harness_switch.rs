@@ -58,8 +58,8 @@ use crate::routing::Router;
 pub mod list;
 mod wrapup;
 pub use wrapup::{hint_bytes, watch_params, ChatParams, WrapupParams};
-pub(crate) use wrapup::{summarizer_subscribe, watch_loop};
 use wrapup::{serve_wrapup, summarizer_read};
+pub(crate) use wrapup::{summarizer_subscribe, watch_loop};
 
 /// The internal service's id, as prefrontal targets it.
 pub const SERVICE_ID: &str = "mc-harness-switch/v1";
@@ -899,15 +899,12 @@ impl Cleanup {
     /// means something only together with a mover record.
     fn take_back(&self, prior: Option<&str>) -> Result<(), String> {
         #[cfg(test)]
-        if FAIL_TAKE_BACK
-            .fetch_update(
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-                |left| left.checked_sub(1),
-            )
-            .is_ok()
         {
-            return Err("the test failed the write".into());
+            let left = FAIL_TAKE_BACK.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                FAIL_TAKE_BACK.store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                return Err("the test failed the write".into());
+            }
         }
         crate::context_db::ContextDb::open_for_move(&self.context_db).and_then(|db| {
             db.with_connection(|conn| {
@@ -958,8 +955,10 @@ impl Drop for RecordPutBack {
                 %error,
                 "ck-mc: harness switch: could not take back its record after the mover refused"
             );
-            *self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(self.cleanup.clone());
+            *self
+                .failed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.cleanup.clone());
         }
     }
 }

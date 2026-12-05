@@ -31,7 +31,8 @@ use subc_protocol::manifest::{
 };
 use subc_protocol::{BindIdentity, RouteTarget, SUBC_MODULE_ID_ENV};
 
-use super::{dev_copy, required_binary, spawn, Process, Root, COUNTER, START_TIMEOUT};
+use super::{required_binary, spawn, Process, Root, COUNTER, START_TIMEOUT};
+use cortexkit_test_support::ckdev_binary;
 
 /// Set in a copy of this binary the daemon launched: it serves as a
 /// stand-in module.
@@ -203,13 +204,9 @@ impl Machine {
         // The list the old chat's runner sealed.
         std::fs::write(dir.join("lists/list-forward.json"), LIST).unwrap();
 
-        let daemon = dev_copy(&required_binary("MC_TEST_CK_SUBC_BIN"), &dir, "subc");
-        let runner = dev_copy(
-            &required_binary("MC_TEST_MOCK_RUNNER_BIN"),
-            &dir,
-            "mock-runner",
-        );
-        let module = dev_copy(Path::new(env!("CARGO_BIN_EXE_ck-mc")), &dir, "mc");
+        let daemon = ckdev_binary(required_binary("MC_TEST_CK_SUBC_BIN"));
+        let runner = ckdev_binary(required_binary("MC_TEST_MOCK_RUNNER_BIN"));
+        let module = ckdev_binary(env!("CARGO_BIN_EXE_ck-mc"));
         let stand_in = std::env::current_exe().unwrap();
         let connection_file = dir.join("runtime/subc-connection.json");
         let entry = |program: &Path, args: Value, env: Value| json!({"program": program, "args": args, "env": env, "enabled": true, "reserved": true});
