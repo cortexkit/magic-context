@@ -1000,6 +1000,24 @@ export function formatLiveProcessMigrationRefusal(
     return `[magic-context] storage fatal: refusing to migrate ${dbPath} from upstream migration v${persistedVersion} to v${latestSupportedVersion} while ${blockers.join(", ")} still use the old plugin build. Restart the blocking harness, then retry this process.`;
 }
 
+/**
+ * Whether opening a store at `persistedVersion` must first check for live hosts
+ * that may still run an older build.
+ *
+ * The guard exists to protect a store that an older build has used: migrating
+ * it while that build is still running would leave the build on a schema it
+ * does not understand. Version 0 means no build has ever committed a migration
+ * to this store (every build since 0.6.0 commits one on its first open), so it
+ * has nothing to protect. Its first open therefore skips the guard. Running it
+ * would do harm: the process probe cannot tell whether a live Pi or OpenCode
+ * process uses this store or even loaded Magic Context, so every unrelated
+ * session on the machine would refuse a first install, and two sessions
+ * starting together on a new store would refuse each other.
+ */
+function migrationGuardApplies(persistedVersion: number, latestSupportedVersion: number): boolean {
+    return persistedVersion > 0 && persistedVersion < latestSupportedVersion;
+}
+
 function enforceMigrationOnOpenGuard(
     db: Database,
     dbPath: string,
@@ -1010,6 +1028,13 @@ function enforceMigrationOnOpenGuard(
     const persistedVersion = getPersistedSchemaVersion(db);
     if (persistedVersion >= latestSupportedVersion) {
         lastMigrationOnOpenRefusal = null;
+        return true;
+    }
+    if (!migrationGuardApplies(persistedVersion, latestSupportedVersion)) {
+        lastMigrationOnOpenRefusal = null;
+        log(
+            `[magic-context] storage: ${dbPath} is a new store; creating it at upstream migration v${latestSupportedVersion} without the live-process migration guard`,
+        );
         return true;
     }
     const discovery = inspectRpcServerDiscovery(dbDir, processes);
@@ -2935,10 +2960,14 @@ export async function openDatabaseAsync(
                 closeQuietly(db);
                 return null;
             }
-            const processes =
-                getPersistedSchemaVersion(db) < latestSupportedVersion
-                    ? await inspectProcessesAsync()
-                    : undefined;
+            // Probe processes only when the guard will use them; a new store
+            // skips the guard (see migrationGuardApplies).
+            const processes = migrationGuardApplies(
+                getPersistedSchemaVersion(db),
+                latestSupportedVersion,
+            )
+                ? await inspectProcessesAsync()
+                : undefined;
             if (
                 !enforceMigrationOnOpenGuard(db, dbPath, dbDir, latestSupportedVersion, processes)
             ) {

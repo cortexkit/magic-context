@@ -1,14 +1,24 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, it } from "bun:test";
+import type { execFileSync } from "node:child_process";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
     FORK_MIGRATION_VERSION_FLOOR,
     initializeDatabase,
     LATEST_SUPPORTED_VERSION,
     runMigrations,
 } from "@magic-context/core/features/magic-context/storage";
-import { Database } from "@magic-context/core/shared/sqlite";
 import {
+    __resetRpcIdentityTestHooks,
+    __setRpcIdentityTestHooks,
+} from "@magic-context/core/shared/rpc-utils";
+import { Database } from "@magic-context/core/shared/sqlite";
+import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
+import {
+    checkLiveStorageVersionFence,
     checkStorageVersionFence,
     formatStorageVersions,
     readStorageVersions,
@@ -143,4 +153,87 @@ describe("checkStorageVersionFence", () => {
             "stop it or update its Magic Context build, then start this host once",
         );
     });
+});
+
+describe("doctor's fence check on a new store", () => {
+    const blocker = [{ kind: "Pi" as const, pid: 41001 }];
+
+    it("reports a version-0 store as new, without reading processes or naming a blocked upgrade", () => {
+        let probed = 0;
+        const result = checkStorageVersionFence(
+            { context_db_schema_version: 0, plugin_supported_version: 74 },
+            {
+                blockingProcesses: () => {
+                    probed++;
+                    return blocker;
+                },
+            },
+        );
+
+        expect(result).toEqual({
+            alarm: false,
+            message:
+                "New store: context.db has no upstream migrations yet; this build creates it at v74 on first start.",
+        });
+        expect(probed).toBe(0);
+    });
+
+    it("still reads processes and reports the blocked upgrade for a used store below the build", () => {
+        let probed = 0;
+        const result = checkStorageVersionFence(
+            { context_db_schema_version: 1, plugin_supported_version: 74 },
+            {
+                blockingProcesses: () => {
+                    probed++;
+                    return blocker;
+                },
+            },
+        );
+
+        expect(probed).toBe(1);
+        expect(result.alarm).toBe(true);
+        expect(result.message).toContain("Pi (PID 41001)");
+        expect(result.message).toContain(
+            "The database is at upstream migration v1; this build needs v74.",
+        );
+    });
+
+    // The Pi and OpenCode doctors both call checkLiveStorageVersionFence, so
+    // these two cases cover each doctor's live-process read.
+    for (const scenario of [
+        { version: 0, alarm: false },
+        { version: LATEST_SUPPORTED_VERSION - 1, alarm: true },
+    ]) {
+        it(`#given a confirmed Pi process and a store at v${scenario.version} #then the doctors ${scenario.alarm ? "report" : "do not report"} a blocked upgrade`, () => {
+            const storageDir = createTestTempDirFromPath(join(tmpdir(), "mc-doctor-new-store-"));
+            let probed = 0;
+            __setRpcIdentityTestHooks({
+                processListExecFileSync: (() => {
+                    probed++;
+                    return " 41001 node /opt/node_modules/@mariozechner/pi-coding-agent/dist/cli.js\n";
+                }) as typeof execFileSync,
+            });
+            try {
+                const result = checkLiveStorageVersionFence(
+                    {
+                        context_db_schema_version: scenario.version,
+                        plugin_supported_version: LATEST_SUPPORTED_VERSION,
+                    },
+                    storageDir,
+                );
+
+                expect(result.alarm).toBe(scenario.alarm);
+                if (scenario.alarm) {
+                    expect(probed).toBeGreaterThan(0);
+                    expect(result.message).toContain("Pi (PID 41001)");
+                } else {
+                    expect(probed).toBe(0);
+                    expect(result.message).toStartWith("New store:");
+                }
+            } finally {
+                __resetRpcIdentityTestHooks();
+                rmSync(storageDir, { recursive: true, force: true });
+            }
+        });
+    }
 });

@@ -31,6 +31,8 @@ Every connection sets a 5-second `busy_timeout` before its first schema read. Op
 
 Opening a database with pending migrations is itself guarded (`enforceMigrationOnOpenGuard`): if a live OpenCode server or Pi process that uses an older plugin build still holds the database, the migration is refused and logged, because migrating under a running old build would leave that build on a schema it does not understand. For the default shared database the check covers every live instance; for a non-default path, only processes using the same data directory. If the absence of a live server cannot be proven (an unreadable discovery file), the migration is refused too.
 
+The guard protects a store that an older build may still be using. A store that no build has upgraded yet (version 0, such as one created on a first install) has nothing to protect, so it is created without the guard and without looking at other processes: the process check cannot tell whether a live session uses this store at all. One limit follows. If two different plugin builds start in the same instant on a machine that has no store yet, and the newer one creates it first, the older one finds a store newer than itself and refuses loudly at its schema fence, asking for an update; nothing is lost or written wrongly.
+
 Versions below 10,000 belong to upstream Magic Context; forks and sibling plugins sharing `context.db` use 10,000 and above, which the fence ignores (`docs/migration-version-lanes.md`).
 
 ## Adding a migration

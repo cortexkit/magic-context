@@ -13,6 +13,10 @@ import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
+import {
+    __resetRpcIdentityTestHooks,
+    __setRpcIdentityTestHooks,
+} from "@magic-context/core/shared/rpc-utils";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { loadPiConfig } from "@magic-context/pi-core/config";
 import { parse as parseJsonc } from "comment-json";
@@ -395,6 +399,34 @@ describe("Pi doctor", () => {
         );
         expect(output).toContain("Summary: PASS");
         expect(output).toContain("FAIL 0");
+    });
+
+    it("reports a new shared store without a blocked upgrade while a Pi process is live", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const prompts = new MockPrompts();
+        // The mocked store has no schema_migrations table, so it reads as
+        // upstream version 0: a store no build has upgraded yet.
+        const options = baseOptions(root, cwd, prompts);
+        __setRpcIdentityTestHooks({
+            processListExecFileSync: (() =>
+                " 41001 node /opt/node_modules/@mariozechner/pi-coding-agent/dist/cli.js\n") as never,
+        });
+        try {
+            const code = await runDoctor(options);
+
+            const output = prompts.messages.join("\n");
+            expect(output).toContain(
+                `New store: context.db has no upstream migrations yet; this build creates it at v${LATEST_SUPPORTED_VERSION} on first start.`,
+            );
+            expect(output).not.toContain("cannot migrate the shared database");
+            expect(output).not.toContain("PID 41001");
+            expect(code).toBe(0);
+        } finally {
+            __resetRpcIdentityTestHooks();
+        }
     });
 
     it("does not fail or run Pi checks when Magic Context is not installed", async () => {

@@ -430,6 +430,7 @@ const TEMPLATE_DATA = [
 "signed thinking fit: could not copy the pass input (\x01); an over-window held request will be refused rather than retried",
 "[magic-context] WARN canonical ordinal warm-up failed for \x01 (\x01: \x01); counts remain bounded and callers must defer or retry\x020s",
 "compaction-marker drain: pending ordinal \x01 is newer than consumed boundary \x01; preserving deferred history refresh signal",
+"[magic-context] storage: \x01 is a new store; creating it at upstream migration v\x01 without the live-process migration guard\x020p",
 "[dreamer] map-memories: stopping before batch \x01/\x01 — remaining budget \x01ms is below the \x01ms batch floor; banking \x01 mapping(s)",
 "pending ops WILL APPLY — reason=m0_hard_fold (drain folded into executed m[0] bust, scheduler=\x01), pendingOps=\x01 context=\x01%",
 "auto-search: decision outcome=\x01 reason=exited lanes=\x01 nearMisses=\x01 threshold=\x01 pool=\x01 rows=\x01 workerStarted=\x01 peek=\x01 elapsedMs=\x01",

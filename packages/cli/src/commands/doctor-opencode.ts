@@ -30,7 +30,6 @@ import {
     formatShadowBackfillStall,
     listShadowBackfillStalls,
 } from "@magic-context/core/features/magic-context/shadow-backfill-state";
-import { getLiveMigrationBlockingProcesses } from "@magic-context/core/features/magic-context/storage-db";
 import {
     AUTO_UPDATE_CHECK_STATE_FILENAME,
     isUpdaterPinnedSpec,
@@ -114,6 +113,7 @@ import {
 } from "../lib/redaction";
 import { rerankConfigSummary } from "../lib/rerank-summary";
 import {
+    checkLiveStorageVersionFence,
     checkStorageVersionFence,
     formatStorageVersions,
     readStorageVersions,
@@ -2176,11 +2176,10 @@ export async function runDoctor(
                     }
                 }
 
-                const fenceCheck = checkStorageVersionFence(storageVersions, {
-                    blockingProcesses: getLiveMigrationBlockingProcesses(
-                        getMagicContextStorageDir(),
-                    ),
-                });
+                const fenceCheck = checkLiveStorageVersionFence(
+                    storageVersions,
+                    getMagicContextStorageDir(),
+                );
                 if (fenceCheck.alarm) fail(fenceCheck.message);
                 else log.info(fenceCheck.message);
                 try {
