@@ -1024,7 +1024,8 @@ async fn quiet_wrapup_a_harness_switch_move_drops_the_waiting_retry() {
         .unwrap(),
     };
 
-    let held = hold(&module, &params, SwitchKind::Check).await.unwrap();
+    // No work of the service owns this hold (its works are numbered from 1).
+    let held = hold(&module, &params, SwitchKind::Check, 0).await.unwrap();
     quiesce_for_move(&module, &params, &held).await.unwrap();
     // The old name has no worker now, so the clock moves without the
     // fixture's worker barrier.

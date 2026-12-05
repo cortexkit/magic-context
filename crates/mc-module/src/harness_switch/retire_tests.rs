@@ -263,6 +263,49 @@ async fn a_retire_deletes_the_service_record_with_the_movers_fence() {
     assert_eq!(fence(&fixture), None);
 }
 
+/// The service's record is never read as the mover's progress, whatever it
+/// holds: a record a newer build wrote (another version) may carry fields
+/// a plan's progress carries, such as `state: "staging"`, which a retire
+/// skips as a move's scratch. Beside a finished move it is still deleted
+/// with the mover's fence.
+#[tokio::test]
+async fn a_service_record_that_looks_like_progress_is_still_deleted_with_its_fence() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    assert_eq!(
+        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        "done"
+    );
+    let newer = json!({
+        "version": 2,
+        "state": "staging",
+        "target": {"runner": "thalamus-harness", "harness": "claude-code", "session": "cc-synthetic"},
+    });
+    Connection::open(fixture.path("context.db"))
+        .unwrap()
+        .execute(
+            "UPDATE schema_migrations_meta SET value = ?1 WHERE key = ?2",
+            rusqlite::params![newer.to_string(), record_key("opencode2", "oc-synthetic")],
+        )
+        .unwrap();
+    assert_eq!(service_record(&fixture), Some(newer.to_string()));
+    let retire = crate::retire::Retire::new(
+        crate::retire::tests::support_tests::nothing_listed(),
+        fixture.module.retire_host().unwrap(),
+    );
+    let named = std::collections::BTreeSet::from([AGENT.to_owned()]);
+    assert_eq!(
+        retire.delete_chat(AGENT, "oc-synthetic", &named).await,
+        Ok(crate::retire::Done::Deleted)
+    );
+    assert_eq!(service_record(&fixture), None);
+    assert_eq!(fence(&fixture), None);
+}
+
 /// The limit: after a crash between the service's record and the mover's
 /// first write, no fence owns the record. A retire of that chat finishes
 /// and leaves the record (two chat names, a runner and harness name and the

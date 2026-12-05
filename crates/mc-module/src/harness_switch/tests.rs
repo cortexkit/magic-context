@@ -26,6 +26,8 @@ use crate::client::{Child, ClientError};
 mod broca_tests;
 #[path = "cold_wrapup_command_tests.rs"]
 mod cold_wrapup_command_tests;
+#[path = "first_call_tests.rs"]
+mod first_call_tests;
 #[path = "holds_and_cleanup_tests.rs"]
 mod holds_and_cleanup_tests;
 #[path = "retire_tests.rs"]
@@ -616,20 +618,32 @@ async fn a_run_moves_and_a_repeat_answers_the_same_bytes_writing_nothing() {
     }
     let again = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(result_bytes(&again), bytes);
-    assert_eq!(fixture.pages(), pages, "the repeat read nothing");
+    // The store answers the repeat: no page of the list is asked for.
+    assert_eq!(fixture.pages(), pages, "the repeat read no list page");
     assert_eq!(fixture.dump(), before);
-    let mut other = forward("s1");
-    other["list"]["messages"] = 7.into();
+    // A different request under the same key: a finished move is held by
+    // the store alone, which refuses a request naming another list.
+    let other_list = changed_list("tag_floor");
+    fixture
+        .lists
+        .lists
+        .lock()
+        .unwrap()
+        .insert("list-other".into(), other_list.clone());
+    let other = params("s1", "list-other", &other_list);
     assert_eq!(
         fixture.call(MOVE_RUN, &other).await.unwrap_err().code,
         REQUEST_CONFLICT
     );
 
     // After a restart the store's records answer: the identical request
-    // gets the saved reply, byte for byte, and writes nothing.
+    // gets the saved reply, byte for byte, writes nothing and reads no
+    // page of the list, as in the same process.
     fixture.restart();
+    let pages = fixture.pages();
     let restarted = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(result_bytes(&restarted), bytes);
+    assert_eq!(fixture.pages(), pages, "the repeat read no list page");
     assert_eq!(fixture.dump(), before);
 }
 
@@ -976,11 +990,9 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     let answer = fixture.call(MOVE_RUN, &run).await.unwrap();
     assert_eq!(answer, running);
     samples.push(("move-run-running.json", answered(MOVE_RUN, &run, &answer)));
-    fixture.lists.open.send_replace(true);
-    let answer = settle(&fixture, MOVE_RUN, &run).await.unwrap();
-    assert_eq!(answer["state"], "done");
-    samples.push(("move-run-done.json", answered(MOVE_RUN, &run, &answer)));
-
+    // A different request under the same key while the move runs. (A
+    // finished move is remembered by the store alone, which refuses only a
+    // request naming another list; that sample follows.)
     let mut conflict = forward("switch-1");
     conflict["list"]["messages"] = 7.into();
     let refusal = fixture.call(MOVE_RUN, &conflict).await.unwrap_err();
@@ -989,6 +1001,10 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         "refusal-request-conflict.json",
         refused(MOVE_RUN, &conflict, &refusal),
     ));
+    fixture.lists.open.send_replace(true);
+    let answer = settle(&fixture, MOVE_RUN, &run).await.unwrap();
+    assert_eq!(answer["state"], "done");
+    samples.push(("move-run-done.json", answered(MOVE_RUN, &run, &answer)));
 
     // The store holds this move for another list (here: another tag floor).
     let changed = changed_list("tag_floor");
@@ -1195,7 +1211,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         .setup(route(destination()), setup_request())
         .unwrap();
     reached.await.unwrap();
-    let refusal = settle(&fixture, MOVE_RUN, &slow).await.unwrap_err();
+    let refusal = outcome(&fixture, MOVE_RUN, &slow).await.unwrap_err();
     assert_eq!(refusal.detail, Some(json!({"cause": "session_busy"})));
     samples.push((
         "refusal-chat-held-session-busy.json",
@@ -1410,6 +1426,28 @@ async fn settle(fixture: &Fixture, method: &str, params: &Value) -> Result<Value
     }
 }
 
+/// The outcome of the one work a call starts, awaited on the work itself.
+/// For a work that runs into a long timer on the paused clock: the clock
+/// may jump past it while a repeated call asks its first questions on a
+/// blocking thread, so a repeat could arrive after the work ended (a
+/// refusal is let go at once) and start it again.
+async fn outcome(fixture: &Fixture, method: &str, params: &Value) -> Result<Value, Refusal> {
+    let first = fixture.call(method, params).await;
+    if !first
+        .as_ref()
+        .is_ok_and(|answer| answer["state"] == "running")
+    {
+        return first;
+    }
+    let mut outcome = fixture
+        .module
+        .harness_switch()
+        .outcome_of(method, params["switch_id"].as_str().unwrap())
+        .expect("the work runs");
+    let finished = outcome.wait_for(Option::is_some).await.unwrap().clone();
+    finished.expect("waited for an outcome")
+}
+
 /// Stop the next end-of-job save of `chat`'s worker; the first receiver
 /// fires when the worker got there, the sender lets it go on.
 fn stop_worker_save(
@@ -1561,7 +1599,7 @@ async fn a_move_refuses_when_a_job_does_not_finish_in_time() {
     reached.await.unwrap();
     let before = dump(&fixture.path("context.db"));
     let started = tokio::time::Instant::now();
-    let refusal = settle(&fixture, MOVE_RUN, &forward("s1"))
+    let refusal = outcome(&fixture, MOVE_RUN, &forward("s1"))
         .await
         .unwrap_err();
     assert!(started.elapsed() >= QUIESCE_BUDGET);
@@ -2061,7 +2099,9 @@ async fn closing_1205_a_check_takes_over_a_sticky_hold_and_frees_a_moved_chat() 
 
 /// A check that names only one of the sticky names (the old chat, toward
 /// another chat) also reads the records first; the old name then stays
-/// refused as moved, whatever the check itself answers.
+/// refused as moved, whatever the check itself answers. (It answers that
+/// the old chat already moved, naming where: a first call's question
+/// asked before the list is read.)
 #[tokio::test]
 async fn a_check_naming_one_sticky_name_reads_the_records_first() {
     let _serial = SERIAL.lock().await;
@@ -2069,8 +2109,12 @@ async fn a_check_naming_one_sticky_name_reads_the_records_first() {
     sticky_after_a_finished_move(&fixture).await;
     let mut elsewhere = forward("s3");
     elsewhere["destination"]["session"] = "cc-elsewhere".into();
-    let answer = fixture.call(MOVE_CHECK, &elsewhere).await;
-    assert_eq!(answer.unwrap_err().code, list::LIST_MISMATCH);
+    let refusal = fixture.call(MOVE_CHECK, &elsewhere).await.unwrap_err();
+    assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"moved_to": destination_chat()}))
+    );
     assert_eq!(
         fixture.gate().check(&source()).unwrap_err().code,
         crate::agent_data::SESSION_MOVED
@@ -2202,7 +2246,7 @@ async fn a_move_refuses_when_workers_keep_starting_until_the_budget_ends() {
     }));
     let before = dump(&fixture.path("context.db"));
     let started_at = tokio::time::Instant::now();
-    let refusal = settle(&fixture, MOVE_RUN, &forward("s1")).await;
+    let refusal = outcome(&fixture, MOVE_RUN, &forward("s1")).await;
     *crate::module::WHILE_QUIESCING.lock().unwrap() = None;
     let refusal = refusal.unwrap_err();
     assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");

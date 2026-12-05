@@ -361,9 +361,15 @@ fn independent_distinct_chats_with_ambiguous_colons_keep_independent_watches() {
         harness: "part:harness".into(),
         session: "chat".into(),
     };
+    // The two chats differ, but joined with colons (the watch map's old
+    // key) they are spelled alike.
+    let joined = |chat: &crate::harness_switch::Chat| {
+        format!("{}:{}:{}", chat.runner, chat.harness, chat.session)
+    };
+    assert_ne!(first, second);
     assert_eq!(
-        Handler::switch_watch_name(&first),
-        Handler::switch_watch_name(&second),
+        joined(&first),
+        joined(&second),
         "the fixture must exercise the ambiguous encoding"
     );
     let (mut first_stopped, _first_registration) = handler.switch_watch_register(5, &first);

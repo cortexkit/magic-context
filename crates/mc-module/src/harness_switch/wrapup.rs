@@ -174,24 +174,14 @@ where
         Sha256::digest(serde_json::to_vec(&(WRAPUP_START, &params)).expect("requests serialize"))
             .into();
     let switch = module.harness_switch();
+    // Step 2 before memory: a remembered answer, or work in flight to
+    // attach to, counts only once the questions a first call asks pass now.
+    super::first_call_questions(module, super::Asking::Wrapup { chat: &params.chat }).await?;
     let outcome = match switch.begin(Op::Wrapup, &params.switch_id, digest)? {
         Begin::Answer(answer) => return Ok(answer),
         Begin::Attach(outcome) => outcome,
         Begin::Start => {
             let key = params.chat.session_ref();
-            let journal = module.journal();
-            super::refuse_retired(module, &[(key.harness.clone(), key.session.clone())]).await?;
-            if journal.held_against_switch(&[(key.harness.clone(), key.session.clone())]) {
-                return Err(Refusal::new(
-                    CHAT_HELD,
-                    "Another move holds this chat; retry after it ends.",
-                    None,
-                ));
-            }
-            journal
-                .gate()
-                .check(&key)
-                .map_err(|gated| gated.refusal())?;
             match switch.start(Op::Wrapup, &params.switch_id, "", digest)? {
                 (Some((id, sender)), Begin::Attach(outcome)) => {
                     let module = module.clone();
@@ -212,9 +202,8 @@ where
                                 "ck-mc: harness switch: wrapup.start answered"
                             );
                         }
-                        let answered = outcome.is_ok();
                         let _ = sender.send(Some(outcome));
-                        module.harness_switch().settle(&work, id, answered);
+                        module.harness_switch().settle(&work, id);
                     });
                     outcome
                 }
@@ -343,6 +332,8 @@ pub(crate) async fn watch_loop<C, F, Fut>(
         if !wake {
             return;
         }
+        #[cfg(test)]
+        WATCH_READS.with(|reads| reads.set(reads.get() + 1));
         let now = summarizer_state(module, chat).await;
         if now == last {
             continue;
@@ -359,6 +350,13 @@ pub(crate) async fn watch_loop<C, F, Fut>(
 #[cfg(test)]
 pub(crate) static WATCH_FIRST_READ: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
     std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's count of the reads a watch made after its first, on this
+    /// thread (a test's runtime runs its watch on the test's own thread).
+    pub(crate) static WATCH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The subscription a `summarizer.watch` follows: the apps' own watch, for
 /// this one chat.

@@ -207,6 +207,10 @@ pub(crate) enum SwitchKind {
 struct SwitchHold {
     /// Tells the holds of one switch operation from another's.
     token: u64,
+    /// The harness switch's piece of work that took it, if one did: a
+    /// later call under that work's key must not count the work's own hold
+    /// as another operation's.
+    owner: Option<u64>,
     kind: SwitchKind,
     /// Where the chat is moving to, named in the refusal.
     to: SessionRef,
@@ -386,6 +390,12 @@ impl GateChange {
         match self {
             Self::Names(names) => names.iter().any(|(h, s)| h == harness && s == session),
             Self::ChatId(id) => id == session,
+            // No live follower receives `All` today: it is sent when the
+            // journal turns out unreadable while it loads, before anything
+            // follows the gate, and by a rebuild after that, which a running
+            // module never makes ([`Gate::rebuild`]). Reading the journal
+            // again while serving would make it reachable; every follower
+            // must then read its chat again.
             Self::All => true,
         }
     }
@@ -403,12 +413,49 @@ impl Default for Changes {
     }
 }
 
+/// A gate change that is already visible in the gate's state and not yet
+/// told to its followers. A transition made under the journal's lock
+/// returns one, and the journal tells it ([`Gate::tell`]) after dropping
+/// that lock. Empty while nobody follows the gate.
+#[must_use = "a pending gate change must be told once the caller's locks are released"]
+#[derive(Debug)]
+pub(crate) struct PendingChange(Option<GateChange>);
+
+/// A test's hook, run each time the gate tells a change, to observe what
+/// is still locked at that moment.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct OnTell(std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>);
+
+#[cfg(test)]
+impl OnTell {
+    pub(crate) fn set(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.0.lock().unwrap() = Some(std::sync::Arc::new(hook));
+    }
+
+    fn run(&self) {
+        let hook = self.0.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for OnTell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnTell")
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Gate {
     /// Tells whoever follows a chat (a harness switch's
     /// `summarizer.watch`) that what the gate answers for it may have
     /// changed. Sent after each transition, never on a check.
     changes: Changes,
+    #[cfg(test)]
+    pub(crate) on_tell: OnTell,
     /// False while the journal is readable and neither it nor local moves
     /// hold a session, so a check is this one load and nothing else.
     any: AtomicBool,
@@ -608,8 +655,25 @@ impl Gate {
     /// Tell the gate's followers about `change`, made by the caller, after
     /// its locks are released. Nothing is built while nobody follows.
     fn changed(&self, change: impl FnOnce() -> GateChange) {
-        if self.changes.0.receiver_count() > 0 {
-            let _ = self.changes.0.send(change());
+        self.tell(self.pending(change));
+    }
+
+    /// `change`, made visible already, to be told once the caller's own
+    /// locks are released ([`Self::tell`]). Nothing is built while nobody
+    /// follows; a follower that subscribes in between reads the gate's
+    /// state fresh, which already holds the change.
+    fn pending(&self, change: impl FnOnce() -> GateChange) -> PendingChange {
+        PendingChange((self.changes.0.receiver_count() > 0).then(change))
+    }
+
+    /// Tell the gate's followers about a change made earlier. The journal
+    /// calls this after it dropped its own guard, so a follower woken by it
+    /// never finds the journal still locked by the change that woke it.
+    pub(crate) fn tell(&self, pending: PendingChange) {
+        #[cfg(test)]
+        self.on_tell.run();
+        if let Some(change) = pending.0 {
+            let _ = self.changes.0.send(change);
         }
     }
 
@@ -883,8 +947,9 @@ impl Gate {
     }
 
     /// Rebuild from the journal's contents. Called under the journal lock,
-    /// after the change it reflects is durable.
-    pub(super) fn rebuild(&self, contents: &Contents) {
+    /// after the change it reflects is durable; the caller tells the
+    /// returned change once it dropped that lock.
+    pub(super) fn rebuild(&self, contents: &Contents) -> PendingChange {
         let mut holds: HashMap<String, Vec<Hold>> = HashMap::new();
         for entry in &contents.sessions {
             // A move in flight wins over an older tombstone: the session
@@ -930,10 +995,18 @@ impl Gate {
         index.holds = holds;
         self.any.store(index.any(), Ordering::Release);
         drop(index);
+        // Unreachable with a live follower today: the journal is marked
+        // unreadable only while it loads (before anything can follow the
+        // gate), and an unreadable journal takes no change after that, so
+        // no rebuild follows one in a running module. A path that reads the
+        // journal again while the module serves would make it reachable;
+        // the followers then must learn that every chat may have changed.
         if was_unreadable {
-            self.changed(|| GateChange::All);
+            self.pending(|| GateChange::All)
         } else if !touched.is_empty() {
-            self.changed(|| GateChange::Names(touched));
+            self.pending(|| GateChange::Names(touched))
+        } else {
+            PendingChange(None)
         }
     }
 
@@ -951,6 +1024,25 @@ impl Gate {
             .expect("agent-data gate")
             .switch
             .contains_key(&fence_key(harness, session))
+    }
+
+    /// Whether a harness switch hold other than one `own` took holds the
+    /// chat with this harness and session id (with `own` `None`, any hold).
+    pub(crate) fn switch_held_by_other(
+        &self,
+        harness: &str,
+        session: &str,
+        own: Option<u64>,
+    ) -> bool {
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        self.index
+            .read()
+            .expect("agent-data gate")
+            .switch
+            .get(&fence_key(harness, session))
+            .is_some_and(|hold| own.is_none() || hold.owner != own)
     }
 
     /// Whether a harness switch in this process holds chat id `session`
@@ -981,31 +1073,36 @@ impl Gate {
     /// holds the chat ([`Self::switch_holds_chat_id`]), so either this hold
     /// is seen there and the retire waits for a later round, or the retire's
     /// hold is seen here and the switch is refused: never both.
+    ///
+    /// `None` when refused; otherwise the change to tell once the journal
+    /// lock is dropped. `owner` is the switch work taking it, if any.
     pub(super) fn hold_switch(
         &self,
         names: &[(String, String)],
         kind: SwitchKind,
         to: &SessionRef,
         token: u64,
-    ) -> bool {
+        owner: Option<u64>,
+    ) -> Option<PendingChange> {
         if names
             .iter()
             .any(|(_, session)| self.retired(session).is_some())
         {
-            return false;
+            return None;
         }
         let mut index = self.index.write().expect("agent-data gate");
         if names
             .iter()
             .any(|(harness, session)| index.switch.contains_key(&fence_key(harness, session)))
         {
-            return false;
+            return None;
         }
         for (harness, session) in names {
             index.switch.insert(
                 fence_key(harness, session),
                 SwitchHold {
                     token,
+                    owner,
                     kind,
                     to: to.clone(),
                     sticky: false,
@@ -1014,8 +1111,7 @@ impl Gate {
         }
         self.any.store(true, Ordering::Release);
         drop(index);
-        self.changed(|| GateChange::Names(names.to_vec()));
-        true
+        Some(self.pending(|| GateChange::Names(names.to_vec())))
     }
 
     /// The chat names of the switch holds `which` selects.
@@ -1031,9 +1127,15 @@ impl Gate {
 
     /// Tell the followers of `names` (switch holds that changed), if any.
     fn switch_changed(&self, names: Vec<(String, String)>) {
-        if !names.is_empty() {
-            self.changed(|| GateChange::Names(names));
+        self.tell(self.switch_pending(names));
+    }
+
+    /// The change for `names` (switch holds that changed), to tell later.
+    fn switch_pending(&self, names: Vec<(String, String)>) -> PendingChange {
+        if names.is_empty() {
+            return PendingChange(None);
         }
+        self.pending(|| GateChange::Names(names))
     }
 
     /// The sticky holds on any of `names`: for each, the operation's token
@@ -1074,15 +1176,15 @@ impl Gate {
 
     /// Turn the holds of the switch operation `token` into run holds, which
     /// also stop every surface from serving the names. Called under the
-    /// journal lock.
-    pub(super) fn upgrade_switch(&self, token: u64) {
+    /// journal lock; the caller tells the returned change after dropping it.
+    pub(super) fn upgrade_switch(&self, token: u64) -> PendingChange {
         let mut index = self.index.write().expect("agent-data gate");
         for hold in index.switch.values_mut().filter(|hold| hold.token == token) {
             hold.kind = SwitchKind::Run;
         }
         let changed = Self::switch_names(&index, |hold| hold.token == token);
         drop(index);
-        self.switch_changed(changed);
+        self.switch_pending(changed)
     }
 
     /// Keep the holds of the switch operation `token` after it ends, closed

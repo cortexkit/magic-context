@@ -1829,8 +1829,12 @@ mod core_attempt_tests {
 }
 
 /// Every `summarizer.watch` streaming on a harness switch route, by channel
-/// and chat: the id of its registration and the sender that ends it.
-type SwitchWatches = Mutex<HashMap<(u16, String), (u64, tokio::sync::oneshot::Sender<()>)>>;
+/// and chat: the id of its registration and the sender that ends it. The
+/// chat is the key as its three fields, never a string joining them: a
+/// runner, harness or session may contain the joining character, and two
+/// different chats must never share an entry.
+type SwitchWatches =
+    Mutex<HashMap<(u16, crate::harness_switch::Chat), (u64, tokio::sync::oneshot::Sender<()>)>>;
 
 /// One `summarizer.watch`'s entry in [`Handler`]'s watch map, removed when
 /// this is dropped: the stream's handler holds it for as long as it
@@ -1839,7 +1843,7 @@ type SwitchWatches = Mutex<HashMap<(u16, String), (u64, tokio::sync::oneshot::Se
 /// the older registration then leaves the newer entry alone.
 struct SwitchWatchRegistration<'a> {
     watches: &'a SwitchWatches,
-    key: (u16, String),
+    key: (u16, crate::harness_switch::Chat),
     id: u64,
 }
 
@@ -2607,10 +2611,6 @@ impl Handler {
         }
     }
 
-    fn switch_watch_name(chat: &crate::harness_switch::Chat) -> String {
-        format!("{}:{}:{}", chat.runner, chat.harness, chat.session)
-    }
-
     /// Record a `summarizer.watch` of `chat` on `channel`. The receiver
     /// resolves when the watch must end: `summarizer.unwatch` of the chat on
     /// this route, a newer watch of it there, or the channel bound again.
@@ -2626,7 +2626,7 @@ impl Handler {
     ) {
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = (channel, Self::switch_watch_name(chat));
+        let key = (channel, chat.clone());
         let (stop, stopped) = tokio::sync::oneshot::channel();
         self.switch_watches
             .lock()
@@ -2647,7 +2647,7 @@ impl Handler {
         self.switch_watches
             .lock()
             .expect("harness switch watches")
-            .remove(&(channel, Self::switch_watch_name(chat)))
+            .remove(&(channel, chat.clone()))
             .is_some()
     }
 

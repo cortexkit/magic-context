@@ -180,3 +180,37 @@ async fn every_gate_transition_that_changes_the_answer_wakes_the_watch() {
     assert_eq!(state(&moving).await, moved);
     watching.hint("the move").await;
 }
+
+/// A gate change that concerns another chat costs the watch no read: it is
+/// let pass before the read. Counted: two changes for another chat, then
+/// one for the watched chat, make exactly one read, the watched chat's.
+#[tokio::test]
+async fn a_gate_change_for_another_chat_costs_the_watch_no_read() {
+    let _serial = SERIAL.lock().await;
+    let fixture = cold_chat().await;
+    let chat = watched_chat();
+    let mut watching = watch(&fixture, &chat).await;
+    let journal = fixture.module.journal();
+    let reads = wrapup::WATCH_READS.with(std::cell::Cell::get);
+    // Another chat's run hold taken and let go: two changes, not this chat's.
+    let other = journal
+        .hold_for_switch(
+            &[("opencode2".to_owned(), "oc-other".to_owned())],
+            SwitchKind::Run,
+            &destination(),
+        )
+        .unwrap();
+    drop(other);
+    // Then the watched chat's own change. The watch takes the changes in
+    // order, so once its hint is here the two before it were handled.
+    journal
+        .gate()
+        .hold_retired("oc-synthetic", Retired::Deciding);
+    watching.hint("a retire's hold").await;
+    assert_eq!(
+        wrapup::WATCH_READS.with(std::cell::Cell::get) - reads,
+        1,
+        "only the watched chat's change was read"
+    );
+    journal.gate().release_retired("oc-synthetic");
+}

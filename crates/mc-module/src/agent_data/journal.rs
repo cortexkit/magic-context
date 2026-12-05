@@ -429,7 +429,8 @@ impl Journal {
         let gate = Arc::new(Gate::default());
         let contents = match read(&path) {
             Ok(contents) => {
-                gate.rebuild(&contents);
+                // Nothing follows a gate that is still being made.
+                gate.tell(gate.rebuild(&contents));
                 Some(contents)
             }
             Err(reason) => {
@@ -475,29 +476,52 @@ impl Journal {
     /// [`Gate::switch_held`] under this lock, and this hold never both win.
     /// `None` when another holder has any of them: an agent-data move in
     /// flight on any runner of the name, another switch operation, or a
-    /// journal that can't be read (which may name any chat).
+    /// journal that can't be read (which may name any chat). The service
+    /// itself holds through [`Self::hold_for_switch_by`]; tests hold here.
+    #[cfg(test)]
     pub(crate) fn hold_for_switch(
         &self,
         names: &[(String, String)],
         kind: super::gate::SwitchKind,
         to: &cortexkit_role_compaction::read::SessionRef,
     ) -> Option<super::gate::SwitchHoldGuard> {
+        self.hold_for_switch_by(names, kind, to, None)
+    }
+
+    /// [`Self::hold_for_switch`], for the harness switch's piece of work
+    /// `owner`: its hold is marked as that work's, so a later call under the
+    /// work's own key does not count it as another operation's
+    /// ([`Self::held_against_switch_except`]).
+    pub(crate) fn hold_for_switch_by(
+        &self,
+        names: &[(String, String)],
+        kind: super::gate::SwitchKind,
+        to: &cortexkit_role_compaction::read::SessionRef,
+        owner: Option<u64>,
+    ) -> Option<super::gate::SwitchHoldGuard> {
         static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let current = self.contents.lock().expect("agent-data journal");
-        let contents = current.as_ref()?;
-        let moving = contents.sessions.iter().any(|entry| {
-            entry.moving.is_some()
-                && names.iter().any(|(harness, session)| {
-                    &entry.harness == harness && &entry.session == session
-                })
-        });
-        if moving {
-            return None;
-        }
-        let token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.gate
-            .hold_switch(names, kind, to, token)
-            .then(|| super::gate::SwitchHoldGuard::new(Arc::clone(&self.gate), token))
+        let (token, pending) = {
+            let current = self.contents.lock().expect("agent-data journal");
+            let contents = current.as_ref()?;
+            let moving = contents.sessions.iter().any(|entry| {
+                entry.moving.is_some()
+                    && names.iter().any(|(harness, session)| {
+                        &entry.harness == harness && &entry.session == session
+                    })
+            });
+            if moving {
+                return None;
+            }
+            let token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (token, self.gate.hold_switch(names, kind, to, token, owner)?)
+        };
+        // The hold is in the gate already; its followers learn of it once
+        // the journal lock is released.
+        self.gate.tell(pending);
+        Some(super::gate::SwitchHoldGuard::new(
+            Arc::clone(&self.gate),
+            token,
+        ))
     }
 
     /// Whether [`Self::hold_for_switch`] would refuse `names` now, without
@@ -506,6 +530,17 @@ impl Journal {
     /// switch operation that takes no hold of its own (`wrapup.start`) asks
     /// this, so it refuses `chat_held` exactly where `move.check` would.
     pub(crate) fn held_against_switch(&self, names: &[(String, String)]) -> bool {
+        self.held_against_switch_except(names, None)
+    }
+
+    /// [`Self::held_against_switch`], leaving out the hold the harness
+    /// switch's piece of work `own` took, if any: that work is the call's
+    /// own, not another operation.
+    pub(crate) fn held_against_switch_except(
+        &self,
+        names: &[(String, String)],
+        own: Option<u64>,
+    ) -> bool {
         let current = self.contents.lock().expect("agent-data journal");
         let Some(contents) = current.as_ref() else {
             return true;
@@ -517,14 +552,17 @@ impl Journal {
                 })
         }) || names
             .iter()
-            .any(|(harness, session)| self.gate.switch_held(harness, session))
+            .any(|(harness, session)| self.gate.switch_held_by_other(harness, session, own))
     }
 
     /// Turn a switch operation's holds into run holds, under the journal
     /// lock, so no agent-data step sees the names between the two kinds.
     pub(crate) fn upgrade_switch(&self, guard: &super::gate::SwitchHoldGuard) {
-        let _lock = self.contents.lock().expect("agent-data journal");
-        self.gate.upgrade_switch(guard.token());
+        let pending = {
+            let _lock = self.contents.lock().expect("agent-data journal");
+            self.gate.upgrade_switch(guard.token())
+        };
+        self.gate.tell(pending);
     }
 
     /// Every session an activated import installed on this machine, with
@@ -597,23 +635,29 @@ impl Journal {
         &self,
         edit: impl FnOnce(&mut Contents) -> Result<R, E>,
     ) -> Result<Result<R, E>, ChangeError> {
-        let mut current = self.contents.lock().expect("agent-data journal");
-        let Some(contents) = current.as_ref() else {
-            return Err(ChangeError::Unreadable);
+        let (result, pending) = {
+            let mut current = self.contents.lock().expect("agent-data journal");
+            let Some(contents) = current.as_ref() else {
+                return Err(ChangeError::Unreadable);
+            };
+            let mut next = contents.clone();
+            let result = match edit(&mut next) {
+                Ok(result) => result,
+                Err(error) => return Ok(Err(error)),
+            };
+            if next == *contents {
+                return Ok(Ok(result));
+            }
+            if let Some(path) = &self.path {
+                write(path, &next).map_err(ChangeError::Io)?;
+            }
+            let pending = self.gate.rebuild(&next);
+            *current = Some(next);
+            (result, pending)
         };
-        let mut next = contents.clone();
-        let result = match edit(&mut next) {
-            Ok(result) => result,
-            Err(error) => return Ok(Err(error)),
-        };
-        if next == *contents {
-            return Ok(Ok(result));
-        }
-        if let Some(path) = &self.path {
-            write(path, &next).map_err(ChangeError::Io)?;
-        }
-        self.gate.rebuild(&next);
-        *current = Some(next);
+        // The gate matches the journal already; its followers learn of the
+        // change once the journal lock is released.
+        self.gate.tell(pending);
         Ok(Ok(result))
     }
 }
@@ -699,3 +743,7 @@ fn log_held(contents: &Contents, agent_data: bool) {
 #[cfg(test)]
 #[path = "journal_imports_tests.rs"]
 mod imports_tests;
+
+#[cfg(test)]
+#[path = "journal_broadcast_tests.rs"]
+mod broadcast_tests;

@@ -311,7 +311,7 @@ fn journal_release_wins_over_local_move_in_both_checks() {
         holder_box: Some("other-box".into()),
         archive: None,
     });
-    gate.rebuild(&journal);
+    gate.tell(gate.rebuild(&journal));
     let before = gate.check(&a).unwrap_err();
     let db = fixture();
     saved(&db, &a, &a, &b);
@@ -320,16 +320,32 @@ fn journal_release_wins_over_local_move_in_both_checks() {
     // Rebuilding and recovering the journal must preserve local holds.
     gate.refuse_all("temporarily unreadable".into());
     assert_eq!(gate.check(&a).unwrap_err().code, SESSION_MOVING);
-    gate.rebuild(&journal);
+    gate.tell(gate.rebuild(&journal));
     assert_eq!(before.detail, Some(json!({"holder": "other-box"})));
     assert_eq!(gate.check(&a).unwrap_err(), before);
     assert_eq!(
         gate.check_any_runner(&a.harness, &a.session).unwrap_err(),
         before
     );
-    gate.rebuild(&Contents::default());
+    gate.tell(gate.rebuild(&Contents::default()));
     assert_eq!(
         gate.check(&a).unwrap_err().detail,
         Some(json!({"moved_to": b}))
     );
+}
+
+/// No live follower receives `GateChange::All` today (see
+/// `GateChange::concerns`). These pin the two places it matters the day one
+/// does: a rebuild after an unreadable journal tells `All`, and `All`
+/// concerns every chat, so the follower reads its chat again.
+#[test]
+fn a_rebuild_after_an_unreadable_journal_tells_every_chat_changed() {
+    let gate = Gate::default();
+    let mut changes = gate.subscribe_changes();
+    gate.refuse_all("unreadable".into());
+    assert_eq!(changes.try_recv().unwrap(), GateChange::All);
+    gate.tell(gate.rebuild(&Contents::default()));
+    let change = changes.try_recv().unwrap();
+    assert_eq!(change, GateChange::All);
+    assert!(change.concerns("any-harness", "any-chat"));
 }
