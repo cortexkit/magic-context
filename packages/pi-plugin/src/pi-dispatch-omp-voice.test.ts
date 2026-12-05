@@ -70,13 +70,20 @@ describe("the voice rows Oh My Pi adds from 19.3.0", () => {
 		const voice = [user("first"), delegation(), user("typed")];
 		for (const version of ["18.18.6", "19.2.1"])
 			expect(piOmpVoiceRows(voice, version)).toBe(voice);
-		const plain = [user("first"), ended({ excludeFromContext: true }), user("typed")];
+		const plain = [
+			user("first"),
+			ended({ excludeFromContext: true }),
+			user("typed"),
+		];
 		for (const version of ["19.3.0", "19.4.3", undefined])
 			expect(piOmpVoiceRows(plain, version)).toBe(plain);
 	});
 
 	test("the spoken request is wrapped in the voice-request notice", () => {
-		const [, wrapped] = piOmpVoiceRows([user("first"), delegation("a  \n\n\nb")], "19.4.3");
+		const [, wrapped] = piOmpVoiceRows(
+			[user("first"), delegation("a  \n\n\nb")],
+			"19.4.3",
+		);
 		expect((wrapped as Record<string, unknown>).content).toBe(
 			`${VOICE_HEAD}a  \n\n\nb`,
 		);
@@ -118,54 +125,103 @@ describe("the voice rows Oh My Pi adds from 19.3.0", () => {
 		const v = "19.4.3";
 		// A prompt written during the call keeps the scope open.
 		expect(
-			types(piOmpVoiceRows([delegation(), user("in call", { duringLiveCall: true }), user("after")], v)),
+			types(
+				piOmpVoiceRows(
+					[
+						delegation(),
+						user("in call", { duringLiveCall: true }),
+						user("after"),
+					],
+					v,
+				),
+			),
 		).toEqual(["live-delegation", "user", "live-ended", "user"]);
 		// Agent-attributed and synthetic user messages are not written prompts.
 		expect(
 			types(
 				piOmpVoiceRows(
-					[delegation(), user("agent", { attribution: "agent" }), user("synthetic", { synthetic: true })],
+					[
+						delegation(),
+						user("agent", { attribution: "agent" }),
+						user("synthetic", { synthetic: true }),
+					],
 					v,
 				),
 			),
 		).toEqual(["live-delegation", "user", "user"]);
 		// A user-invoked skill prompt closes it; an excluded one does not.
-		const skill = { role: "custom", customType: "skill-prompt", content: "S", attribution: "user", timestamp: 7 };
+		const skill = {
+			role: "custom",
+			customType: "skill-prompt",
+			content: "S",
+			attribution: "user",
+			timestamp: 7,
+		};
 		expect(types(piOmpVoiceRows([delegation(), skill], v))).toEqual([
 			"live-delegation",
 			"live-ended",
 			"skill-prompt",
 		]);
 		expect(
-			types(piOmpVoiceRows([delegation(), { ...skill, excludeFromContext: true }], v)),
+			types(
+				piOmpVoiceRows(
+					[delegation(), { ...skill, excludeFromContext: true }],
+					v,
+				),
+			),
 		).toEqual(["live-delegation", "skill-prompt"]);
 		// The host turns a collaboration prompt into a user message first, so its
 		// flag does not matter and its details decide whether it was in the call.
-		const collab = { role: "custom", customType: "collab-prompt", content: "C", attribution: "user", timestamp: 8 };
+		const collab = {
+			role: "custom",
+			customType: "collab-prompt",
+			content: "C",
+			attribution: "user",
+			timestamp: 8,
+		};
 		expect(
-			types(piOmpVoiceRows([delegation(), { ...collab, excludeFromContext: true }], v)),
+			types(
+				piOmpVoiceRows(
+					[delegation(), { ...collab, excludeFromContext: true }],
+					v,
+				),
+			),
 		).toEqual(["live-delegation", "live-ended", "collab-prompt"]);
 		expect(
-			types(piOmpVoiceRows([delegation(), { ...collab, details: { duringLiveCall: true } }], v)),
+			types(
+				piOmpVoiceRows(
+					[delegation(), { ...collab, details: { duringLiveCall: true } }],
+					v,
+				),
+			),
 		).toEqual(["live-delegation", "collab-prompt"]);
 		// An excluded delegation opens nothing.
 		expect(
-			types(piOmpVoiceRows([delegation("x", { excludeFromContext: true }), user("after")], v)),
+			types(
+				piOmpVoiceRows(
+					[delegation("x", { excludeFromContext: true }), user("after")],
+					v,
+				),
+			),
 		).toEqual(["live-delegation", "user"]);
 	});
 
 	test("a saved ended notice is sent only when it closes an open scope", () => {
-		expect(types(piOmpVoiceRows([user("a"), ended(), user("b")], "19.4.3"))).toEqual([
-			"user",
-			"user",
-		]);
+		expect(
+			types(piOmpVoiceRows([user("a"), ended(), user("b")], "19.4.3")),
+		).toEqual(["user", "user"]);
 		const kept = piOmpVoiceRows([delegation(), ended(), user("b")], "19.4.3");
 		expect(types(kept)).toEqual(["live-delegation", "live-ended", "user"]);
 		expect((kept[1] as Record<string, unknown>).content).toBe("SAVED NOTICE");
 	});
 
 	test("a compaction summary carries the scope across the cut", () => {
-		const summary = { role: "compactionSummary", summary: "S", liveVoiceOpen: true, timestamp: 1 };
+		const summary = {
+			role: "compactionSummary",
+			summary: "S",
+			liveVoiceOpen: true,
+			timestamp: 1,
+		};
 		expect(types(piOmpVoiceRows([summary, user("after")], "19.4.3"))).toEqual([
 			"compactionSummary",
 			"live-ended",
@@ -184,17 +240,28 @@ describe("the voice rows Oh My Pi adds from 19.3.0", () => {
 
 	test("Magic Context's two history rows at the head close the scope like typed prompts", () => {
 		const head = [
-			{ role: "user", content: [{ type: "text", text: "<session-history>h</session-history>" }], timestamp: 1 },
-			{ role: "user", content: [{ type: "text", text: "<session-history-since>s" }], timestamp: 2 },
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "<session-history>h</session-history>" },
+				],
+				timestamp: 1,
+			},
+			{
+				role: "user",
+				content: [{ type: "text", text: "<session-history-since>s" }],
+				timestamp: 2,
+			},
 		];
-		const summary = { role: "compactionSummary", summary: "S", liveVoiceOpen: true, timestamp: 0 };
-		expect(types(piOmpVoiceRows([summary, ...head, user("typed")], "19.4.3"))).toEqual([
-			"compactionSummary",
-			"live-ended",
-			"user",
-			"user",
-			"user",
-		]);
+		const summary = {
+			role: "compactionSummary",
+			summary: "S",
+			liveVoiceOpen: true,
+			timestamp: 0,
+		};
+		expect(
+			types(piOmpVoiceRows([summary, ...head, user("typed")], "19.4.3")),
+		).toEqual(["compactionSummary", "live-ended", "user", "user", "user"]);
 	});
 });
 
@@ -223,7 +290,10 @@ describe("the request check expects the voice rows", () => {
 			piPreparedStructureMismatch({ input: [sent[0], sent[1], sent[3]] }, plan),
 		).toBeDefined();
 		expect(
-			piPreparedStructureMismatch({ input: [...sent.slice(0, 3), sent[2], sent[3]] }, plan),
+			piPreparedStructureMismatch(
+				{ input: [...sent.slice(0, 3), sent[2], sent[3]] },
+				plan,
+			),
 		).toBeDefined();
 		// A full request compares these rows by place and count, not by text, and
 		// reads a developer row like a user row; the chain tail below compares
@@ -244,22 +314,27 @@ describe("the request check expects the voice rows", () => {
 			providerPayload: {
 				type: "openaiResponsesHistory",
 				dt: true,
-				items: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "spoken answer" }] }],
+				items: [
+					{
+						type: "message",
+						role: "assistant",
+						content: [{ type: "output_text", text: "spoken answer" }],
+					},
+				],
 			},
 			content: [{ type: "text", text: "spoken answer" }],
 			timestamp: 7,
 		};
 		const delta = (history: unknown[], version?: string) =>
 			piPreparedHistory(history, model, version)?.continuation?.delta;
-		expect(delta([user("first"), delegation(), assistant, user("typed")], "19.4.3")).toEqual([
-			developer(PI_OMP_LIVE_ENDED_TEXT),
-			wireUser("typed"),
-		]);
-		expect(delta([user("first"), assistant, delegation("NOW")], "19.4.3")).toEqual([
-			developer(`${VOICE_HEAD}NOW`),
-		]);
-		expect(delta([user("first"), delegation(), assistant, user("typed")], "18.18.6")).toEqual([
-			wireUser("typed"),
-		]);
+		expect(
+			delta([user("first"), delegation(), assistant, user("typed")], "19.4.3"),
+		).toEqual([developer(PI_OMP_LIVE_ENDED_TEXT), wireUser("typed")]);
+		expect(
+			delta([user("first"), assistant, delegation("NOW")], "19.4.3"),
+		).toEqual([developer(`${VOICE_HEAD}NOW`)]);
+		expect(
+			delta([user("first"), delegation(), assistant, user("typed")], "18.18.6"),
+		).toEqual([wireUser("typed")]);
 	});
 });

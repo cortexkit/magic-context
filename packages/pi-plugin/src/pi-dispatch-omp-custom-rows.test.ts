@@ -62,13 +62,8 @@ describe("a custom message marked excludeFromContext", () => {
 		timestamp: 1,
 	};
 	const prepare = (messages: unknown[], version?: string, api = model.api) =>
-		preparePiDispatch(
-			messages,
-			{ ...model, api },
-			true,
-			undefined,
-			version,
-		).structure as PiPreparedStructure;
+		preparePiDispatch(messages, { ...model, api }, true, undefined, version)
+			.structure as PiPreparedStructure;
 
 	for (const api of ["openai-codex-responses", "openai-responses"]) {
 		test(`has no chain-tail row from 19.0.0 and an unreadable version on ${api}`, () => {
@@ -230,9 +225,7 @@ describe("a skill prompt the user invoked, in a chain tail", () => {
 	test("sent while the agent works gets the interjection notice from 19.4.2", () => {
 		const steered = skill("BODY\n\nARGS", { ...plain, steering: true });
 		for (const version of ["19.4.2", "19.4.3", undefined])
-			expect(tail(steered, version)).toEqual([
-				userRow(`${HEAD}BODY\n\nARGS`),
-			]);
+			expect(tail(steered, version)).toEqual([userRow(`${HEAD}BODY\n\nARGS`)]);
 		for (const version of ["18.18.6", "19.4.1"])
 			expect(tail(steered, version)).toEqual([userRow("BODY\n\nARGS")]);
 		// The host joins text blocks with a newline before it wraps them.
@@ -248,9 +241,9 @@ describe("a skill prompt the user invoked, in a chain tail", () => {
 				"19.4.3",
 			),
 		).toEqual([userRow(`${HEAD}BODY\nARGS`)]);
-		expect(tail(skill("BODY", { ...plain, steering: false }), "19.4.3")).toEqual(
-			[userRow("BODY")],
-		);
+		expect(
+			tail(skill("BODY", { ...plain, steering: false }), "19.4.3"),
+		).toEqual([userRow("BODY")]);
 	});
 
 	test("has no plan with rich text, images or details the host reads another way", () => {
@@ -290,7 +283,10 @@ test("other user-attributed custom kinds keep no chain-tail plan", () => {
 	for (const message of [
 		custom("probe:user", "CHECK", { attribution: "user" }),
 		custom("live-delegation", "CHECK", { attribution: "user" }),
-		{ ...custom("skill-prompt", "CHECK", { attribution: "user" }), role: "hookMessage" },
+		{
+			...custom("skill-prompt", "CHECK", { attribution: "user" }),
+			role: "hookMessage",
+		},
 	])
 		expect(tail(message, "19.4.3")).toBeUndefined();
 });
@@ -340,7 +336,12 @@ describe("the interjection notice follows the host's template engine", () => {
 
 	test("from 19.4.0 only whitespace-only lines at the edges are dropped", () => {
 		const render = (text: string) =>
-			piOmpRenderNotice(PI_OMP_STEERING_TEMPLATE, "{{message}}", text, "19.4.3");
+			piOmpRenderNotice(
+				PI_OMP_STEERING_TEMPLATE,
+				"{{message}}",
+				text,
+				"19.4.3",
+			);
 		expect(render("\n  \nbody  \n\n")).toBe(`${HEAD}body  `);
 		expect(render("a\r\nb")).toBe(`${HEAD}a\r\nb`);
 		expect(render("$& {{message}}")).toBe(`${HEAD}$& {{message}}`);

@@ -216,11 +216,7 @@ export function piEncodeChainTail(
 			} else {
 				// Do not guess rows for image-bearing messages that expand to more
 				// than one provider item.
-				const converted = piAgentHistory(
-					[message],
-					model.api,
-					ompHostVersion,
-				);
+				const converted = piAgentHistory([message], model.api, ompHostVersion);
 				const developer = object(converted[0]);
 				if (
 					converted.length !== 1 ||

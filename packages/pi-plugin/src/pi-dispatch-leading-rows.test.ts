@@ -135,7 +135,11 @@ describe("rows the prepared side expects as leading developer items", () => {
 				undefined,
 				version,
 			).structure as PiPreparedStructure;
-		const leading = [skill(1, { excludeFromContext: true }), skill(2), prompt()];
+		const leading = [
+			skill(1, { excludeFromContext: true }),
+			skill(2),
+			prompt(),
+		];
 		expect(k(leading)).toBe(1);
 		expect(at("19.0.0", leading).leadingSessionRows).toBe(1);
 		expect(at("18.22.2", leading).leadingSessionRows).toBe(2);
