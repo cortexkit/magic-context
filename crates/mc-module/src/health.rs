@@ -126,6 +126,9 @@ pub(crate) struct Health {
     pub(crate) context_open: bool,
     pub(crate) sessions_open: bool,
     pub(crate) session_count: usize,
+    /// Chats in memory whose runner reads have been refused for over ten
+    /// minutes: how many, and the wall time in ms the oldest refusal began.
+    pub(crate) refused_reads: Option<(usize, i64)>,
     pub(crate) dreamer_enabled: bool,
     pub(crate) bus_connected: bool,
     pub(crate) bus_unreachable: bool,
@@ -225,6 +228,19 @@ impl Health {
             .as_array_mut()
             .expect("headline array")
             .push(json!("memory_sharing"));
+        // Only while some chat's reads are refused, so a healthy module's
+        // report stays as it was.
+        if let Some((count, oldest_ms)) = self.refused_reads {
+            let chats = if count == 1 { "chat has" } else { "chats have" };
+            metrics["runner_reads_refused"] = json!(format!(
+                "{count} {chats} had its runner refuse transcript reads for over ten minutes, the oldest since {}",
+                crate::upkeep::iso_8601(oldest_ms)
+            ));
+            metrics["headline"]
+                .as_array_mut()
+                .expect("headline array")
+                .push(json!("runner_reads_refused"));
+        }
 
         let (status, detail, summary) = outcome(&reasons);
         HealthReport {
@@ -329,3 +345,69 @@ fn replica(
 #[cfg(test)]
 #[path = "health_tests.rs"]
 mod tests;
+
+/// Since when the runner has refused one chat's transcript reads: the
+/// monotonic time for the ten-minute threshold, and the wall time in ms for
+/// the report. Shared by a session and its copies; the chat leaves the count
+/// when the last of them is dropped.
+#[derive(Debug, Default)]
+pub(crate) struct RefusedSince(std::sync::Mutex<Option<(tokio::time::Instant, i64)>>);
+
+impl RefusedSince {
+    /// A read answered (`answered`) or was refused.
+    pub(crate) fn note(&self, answered: bool) {
+        let mut since = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if answered {
+            *since = None;
+        } else if since.is_none() {
+            *since = Some((
+                tokio::time::Instant::now(),
+                crate::summary::account_wait::now_ms(),
+            ));
+        }
+    }
+}
+
+/// Every chat in memory whose runner reads may be refused.
+#[derive(Debug, Default)]
+pub(crate) struct RefusedReads(std::sync::Mutex<Vec<std::sync::Weak<RefusedSince>>>);
+
+impl RefusedReads {
+    /// A new chat's record, counted while it lives.
+    pub(crate) fn register(&self) -> std::sync::Arc<RefusedSince> {
+        let since = std::sync::Arc::new(RefusedSince::default());
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::sync::Arc::downgrade(&since));
+        since
+    }
+
+    /// How many chats have had their reads refused for longer than
+    /// `longer_than`, and the wall time the oldest refusal began; None when
+    /// no chat has. Chats no longer in memory are let go.
+    pub(crate) fn over(&self, longer_than: std::time::Duration) -> Option<(usize, i64)> {
+        let mut chats = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        chats.retain(|chat| chat.strong_count() > 0);
+        let now = tokio::time::Instant::now();
+        let refused: Vec<i64> = chats
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(|chat| {
+                *chat
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .filter(|(since, _)| now.duration_since(*since) > longer_than)
+            .map(|(_, wall)| wall)
+            .collect();
+        Some((refused.len(), *refused.iter().min()?))
+    }
+}

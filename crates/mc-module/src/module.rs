@@ -117,6 +117,8 @@ struct Inner<C> {
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, Option<String>>>,
     setup_count: AtomicUsize,
+    /// The chats in memory whose runner reads may be refused, for health.
+    refused_reads: crate::health::RefusedReads,
     /// Summarizer runs in progress, so [`Module::idle`] can wait for them.
     summaries_running: Mutex<usize>,
     stretch_queue: Arc<queue::Queue>,
@@ -498,6 +500,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
                 setup_count: AtomicUsize::new(0),
+                refused_reads: Default::default(),
                 summaries_running: Mutex::new(0),
                 stretch_queue: Arc::default(),
                 stretch_clock: schedule::Clock::new(now_ms()),
@@ -557,6 +560,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             context_open: self.inner.db.is_some(),
             sessions_open: self.inner.store.is_some(),
             session_count: self.inner.setup_count.load(Ordering::Relaxed),
+            refused_reads: self
+                .inner
+                .refused_reads
+                .over(std::time::Duration::from_secs(10 * 60)),
             dreamer_enabled: self.inner.dreamer_enabled.load(Ordering::Relaxed),
             bus_connected,
             bus_unreachable,
@@ -2741,6 +2748,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 Session::new(&route, &request, features, inner.db.clone());
                             fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
                             fresh.set_store(inner.store.clone());
+                            fresh.share_refused_reads(&inner.refused_reads);
                             fresh.load_summaries();
                             if let Some(durable) = inner
                                 .store
@@ -2857,9 +2865,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // view: the runner may hold it from here on.
                         let mut save_failed = false;
                         if let (Some(store), Some(session), Some(_)) =
-                            (&inner.store, session.as_ref(), view.as_ref())
+                            (&inner.store, session.as_mut(), view.as_ref())
                         {
-                            let durable = session.durable();
+                            let durable = session.durable_with_witness();
                             match store.save(session.key(), &durable) {
                                 Ok(()) => saved = Some(durable),
                                 Err(error) => {
@@ -3061,6 +3069,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 }
                 // A tools-only session has nothing to keep across a restart.
+                if let Some(session) = session.as_mut() {
+                    session.refresh_witness();
+                }
                 if let (Some(store), Some(session)) = (
                     &inner.store,
                     session.as_ref().filter(|session| session.compacting()),

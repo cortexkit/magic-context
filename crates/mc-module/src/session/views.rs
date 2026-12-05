@@ -1067,6 +1067,7 @@ impl Session {
                     new_signed: (self.view_anchor && self.reasoning_is_bound())
                         .then(|| "strip".into()),
                     signed_floor: self.signed_floor.clone(),
+                    cut_anchor: self.index.cut_anchor(),
                     force: self.render_failed.repair_pending,
                 },
                 |op| {

@@ -12,16 +12,22 @@ const MAX_WAIT_MS: u64 = 10 * 60 * 1000;
 const LOGGED: u8 = 1;
 const SKIPPED: u8 = 2;
 
+/// A transcript read waits apart by where it reads: `Entries` for any read
+/// that may reach the cut message or history before it (a runner can refuse
+/// those while it still serves its window), `EntriesInside` for a read that
+/// asks only for entries after the cut message. A refusal of one never holds
+/// the other.
 #[derive(Clone, Copy)]
 enum Operation {
     Entries,
     AppliedView,
+    EntriesInside,
 }
 
 impl Operation {
     fn name(self) -> &'static str {
         match self {
-            Self::Entries => "session.entries",
+            Self::Entries | Self::EntriesInside => "session.entries",
             Self::AppliedView => "session.applied_view",
         }
     }
@@ -29,7 +35,7 @@ impl Operation {
 
 #[derive(Debug, Default)]
 struct State {
-    slots: [Slot; 2],
+    slots: [Slot; 3],
 }
 
 #[derive(Debug, Default)]
@@ -77,6 +83,14 @@ impl ReadWait {
     pub(crate) fn reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
         Reader::new(client, self.handle(), true)
     }
+
+    /// A reader for transcript reads that ask only for entries after the cut
+    /// message, which wait apart from every other transcript read.
+    pub(crate) fn inside_reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
+        let mut reader = self.reader(client);
+        reader.inside = true;
+        reader
+    }
 }
 
 impl ReadWaitHandle {
@@ -89,6 +103,7 @@ pub(crate) struct Reader<'a, C> {
     client: &'a C,
     wait: ReadWaitHandle,
     foreground: bool,
+    inside: bool,
     disposition: AtomicU8,
     retry_deadline: Mutex<Option<Instant>>,
 }
@@ -99,6 +114,7 @@ impl<'a, C> Reader<'a, C> {
             client,
             wait,
             foreground,
+            inside: false,
             disposition: AtomicU8::new(0),
             retry_deadline: Mutex::new(None),
         }
@@ -229,7 +245,12 @@ impl<C: RunnerClient> EntryReader for Reader<'_, C> {
         session: &SessionRef,
         request: ReadRequest,
     ) -> Result<ReadPage, ClientError> {
-        self.read(session, Operation::Entries, async {
+        let operation = if self.inside {
+            Operation::EntriesInside
+        } else {
+            Operation::Entries
+        };
+        self.read(session, operation, async {
             self.client.read(session, request).await
         })
         .await

@@ -86,6 +86,7 @@ mod health {
             context_open: true,
             sessions_open: true,
             session_count: 0,
+            refused_reads: None,
             dreamer_enabled: false,
             bus_connected: true,
             bus_unreachable: false,
