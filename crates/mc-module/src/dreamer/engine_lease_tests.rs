@@ -161,6 +161,8 @@ fn steps(file: &str, role: &str) -> Vec<Step> {
     notices(file, role).into_iter().map(Step::Notice).collect()
 }
 
+// The acknowledgement must arrive while both planners are held, but the
+// dedicated lease runtime's protocol deadline has no test-owned clock.
 #[cfg(feature = "memory-replica")]
 #[test]
 fn lease_ack_survives_two_blocked_classify_planners() {

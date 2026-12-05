@@ -861,6 +861,8 @@ fn live_and_gone(rows: &[Row]) -> Fixture {
 
 const ARCHIVE_2: &str = "<verify>\n<archive id=\"2\" reason=\"its subject was removed\" missing=\"gone_function\"/>\n</verify>";
 
+// The test waits on a real deadline for the lease acknowledgement because the
+// planner does not signal when it reaches the contested database read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn verify_planning_keeps_the_lease_reader_running() {
     use crate::dreamer::lease::{self, Lease};

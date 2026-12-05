@@ -11,6 +11,8 @@ use rusqlite::Connection;
 
 use crate::move_batches::Writer;
 
+// The test holds a real transaction open to drive the next batch size because
+// the writer does not accept a controlled timing sample at its feedback boundary.
 #[test]
 fn a_long_write_transaction_shrinks_the_next_batch_and_short_ones_grow_it() {
     let mut conn = Connection::open_in_memory().unwrap();

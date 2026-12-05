@@ -348,6 +348,8 @@ async fn stated_limit_other_lineage_clears_session_id_only_state_across_harnesse
     );
 }
 
+// The test waits for silence after import and plain activation because nothing
+// signals the decision not to wake the worker that migrates legacy project rows.
 #[tokio::test]
 async fn only_a_durable_install_of_a_legacy_key_wakes_its_mover() {
     use std::time::Duration;

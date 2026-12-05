@@ -1,4 +1,52 @@
 {
+  "crates/mc-module/src/agent_data/r3_review.rs": {
+    "elapsed-bound": 1,
+    "reason": "The restore must wake a settled mover before the next join, but the mover does not signal when its empty scan enters the install wait."
+  },
+  "crates/mc-module/src/bus_renewal_tests.rs": {
+    "timed-negative": 1,
+    "reason": "Discard must leave the old connection open for its pending acknowledgement, but the close decision is not observable before the socket closes."
+  },
+  "crates/mc-module/src/caveman.rs": {
+    "elapsed-bound": 2,
+    "reason": "The whitespace scan and path restoration must stay linear, but neither operation exposes a work count that would reveal repeated scans."
+  },
+  "crates/mc-module/src/config/managed_tests.rs": {
+    "elapsed-bound": 7,
+    "reason": "Configuration resolution must wait once for a first response when needed and skip waiting for a saved view or standalone use, but its synchronous wait has neither a controllable deadline nor an entry or skip signal."
+  },
+  "crates/mc-module/src/entorhinal_changes_tests.rs": {
+    "sleep-before-assert": 2,
+    "reason": "Duplicate registry markers must not start more workspace reads, but no acknowledgement shows that the marker and all detached reads it could start have been processed."
+  },
+  "crates/mc-module/src/lifecycle_tests.rs": {
+    "elapsed-bound": 1,
+    "reason": "The session-store save must fail rather than wait behind another writer, but the test cannot observe the busy policy on the actual save connection."
+  },
+  "crates/mc-module/src/move_in/guarded_tests.rs": {
+    "elapsed-bound": 1,
+    "reason": "The move retry must wait for the busy session-store save and finish after release, but the fixture sees the other writer acquire its lock, not the retry reaching the contested save."
+  },
+  "crates/mc-module/src/retire/wal_tests.rs": {
+    "elapsed-bound": 2,
+    "reason": "The reset and delete must not block behind a reader, but SQLite exposes neither checkpoint progress nor the temporary busy policy used inside the checkpoint."
+  },
+  "crates/mc-module/src/statement_epoch_tests.rs": {
+    "sleep-before-assert": 1,
+    "reason": "Setup must not queue work while the setup lock is held, but the test has no signal that the concurrent Setup has actually attempted the lock."
+  },
+  "crates/mc-module/tests/doctor_cli.rs": {
+    "elapsed-bound": 1,
+    "reason": "The CLI must avoid reading the huge sparse store or walking the private tree, but it exposes no portable count of the reads and directory visits."
+  },
+  "crates/mc-module/tests/registration_live.rs": {
+    "elapsed-bound": 3,
+    "reason": "The live daemon must acknowledge binds and serve health and route requests through registration, but the fixture cannot hold the live binds at a known phase or drive the upstream deadlines."
+  },
+  "crates/mc-module/tests/support/agent_surface.rs": {
+    "elapsed-bound": 1,
+    "reason": "The hint must return from its separate reader while the shared connection is held, but the real deadline after the SQLite search cannot be controlled by the fixture clock."
+  },
   "packages/e2e-tests/tests/idle-ttl-pending-drops.test.ts": {
     "sleep-before-assert": 1,
     "reason": "Real-host setup spaces two prompt requests; the first assertion reads the clock from a response that has already been served."

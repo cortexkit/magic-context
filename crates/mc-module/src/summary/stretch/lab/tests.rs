@@ -260,6 +260,8 @@ fn offline_cut_export_import_and_calibrated_folds() {
     }
     assert_eq!(reports[7]["status"], "refused");
     assert!(reports[7]["reason"].as_str().unwrap().contains("duplicate"));
+    // Only file timestamps witness the manifest being published last because
+    // the export exposes no portable artifact finalization event.
     let finished = fs::metadata(out.join("run.json"))
         .unwrap()
         .modified()

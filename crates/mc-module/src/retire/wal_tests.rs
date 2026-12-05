@@ -128,6 +128,8 @@ fn writes(path: &std::path::Path, first: u64) -> (Duration, u64) {
 /// long. A ratio and not a wall time, because CI machines differ in speed
 /// by far more than that, while a reset that kept writers out across its
 /// copy of the log would hold up every write it overlaps.
+// The test compares real write durations because SQLite does not signal when
+// the active checkpoint overlaps a write on the independent connection.
 #[test]
 fn a_writer_on_another_connection_is_not_held_up() {
     let dir = tempfile::tempdir().unwrap();

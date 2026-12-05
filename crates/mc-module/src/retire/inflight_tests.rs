@@ -259,6 +259,8 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
     );
 }
 
+// The test gives a late summary time to write after deletion because the
+// fixture cannot observe counted completion independently of deletion itself.
 #[tokio::test]
 async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_after() {
     #[derive(Clone, Default)]
