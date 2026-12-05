@@ -24,6 +24,8 @@ use crate::client::{Child, ClientError};
 
 #[path = "broca_tests.rs"]
 mod broca_tests;
+#[path = "holds_and_cleanup_tests.rs"]
+mod holds_and_cleanup_tests;
 #[path = "setup_tests.rs"]
 mod setup_tests;
 #[path = "thalamus_tests.rs"]
@@ -46,6 +48,10 @@ struct Lists {
     lists: Mutex<HashMap<String, Vec<u8>>>,
     pages: AtomicUsize,
     open: watch::Sender<bool>,
+    /// Every view a chat's worker offered, and the one the runner reports
+    /// as applied (none unless a test sets it).
+    offered: Mutex<Vec<cortexkit_role_compaction::view::View>>,
+    applied: Mutex<Option<cortexkit_role_compaction::view::View>>,
 }
 
 impl Default for Lists {
@@ -54,6 +60,8 @@ impl Default for Lists {
             lists: Mutex::default(),
             pages: AtomicUsize::new(0),
             open: watch::channel(true).0,
+            offered: Mutex::default(),
+            applied: Mutex::default(),
         }
     }
 }
@@ -73,6 +81,7 @@ impl RunnerClient for Runner {
         let refused = |code: &str| Err(ClientError::refused(code, "refused"));
         match id {
             "list-forbidden" => return refused("compaction_not_permitted"),
+            "list-caller-forbidden" => return refused("caller_forbidden"),
             "list-served-by-destination" => return refused("harness_move_served_by_destination"),
             "list-unknown-method" => return refused("unknown_method"),
             _ => {}
@@ -108,12 +117,16 @@ impl RunnerClient for Runner {
     async fn apply_view(
         &self,
         _: &SessionRef,
-        _: ApplyViewRequest,
+        request: ApplyViewRequest,
     ) -> Result<ApplyViewAnswer, ClientError> {
+        self.0.offered.lock().unwrap().push(request.view);
         Ok(ApplyViewAnswer::Accepted)
     }
     async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
-        Ok(AppliedViewAnswer::default())
+        let mut answer = AppliedViewAnswer::default();
+        answer.view = self.0.applied.lock().unwrap().clone();
+        answer.applied_by = answer.view.as_ref().map(|_| crate::MODULE_ID.to_owned());
+        Ok(answer)
     }
     async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
         unreachable!()
@@ -1111,6 +1124,26 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     ));
     release.send(()).unwrap();
 
+    // A refused move's record could not be taken back.
+    let fixture = Fixture::new();
+    let cleanup = forward("switch-13");
+    assert_eq!(settle(&fixture, MOVE_CHECK, &cleanup).await, Ok(ok_check()));
+    crate::store::Store::open(&fixture.path("sessions.db"))
+        .unwrap()
+        .save(&destination(), &crate::store::Durable::default())
+        .unwrap();
+    FAIL_TAKE_BACK.store(1, std::sync::atomic::Ordering::SeqCst);
+    let refusal = settle(&fixture, MOVE_RUN, &cleanup).await.unwrap_err();
+    FAIL_TAKE_BACK.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"cause": "cleanup_failed", "rerun": true}))
+    );
+    samples.push((
+        "refusal-chat-held-cleanup-failed.json",
+        refused(MOVE_RUN, &cleanup, &refusal),
+    ));
+
     // The records of a move could not be read; a later operation could not
     // read them either.
     let fixture = Fixture::new();
@@ -1215,9 +1248,15 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         samples.push((name, refused(MOVE_CHECK, &params, &refusal)));
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata")
-        .join(SAMPLES);
+    // The build server's checkout may sit under another path than the one
+    // the crate was compiled at; a writer can name the folder to write.
+    let root = std::env::var_os("MC_HARNESS_SWITCH_SAMPLES_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata")
+                .join(SAMPLES)
+        });
     let write = std::env::var_os("MC_WRITE_HARNESS_SWITCH_SAMPLES").is_some();
     if write {
         std::fs::create_dir_all(&root).unwrap();

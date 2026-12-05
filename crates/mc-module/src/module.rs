@@ -346,7 +346,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let slot = match workers.entry(session.clone()) {
                     std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        if !moving && !saved_target {
+                        // A worker made to hold the stop for an agent-data
+                        // move's resume; a harness switch's run discards
+                        // every worker of the chat, so none is made for it.
+                        if (!moving && !saved_target)
+                            || self
+                                .inner
+                                .journal
+                                .gate()
+                                .switch_runs(&session.harness, &session.session)
+                        {
                             return None;
                         }
                         slot.insert(self.spawn_worker(session.clone()))
@@ -665,6 +674,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .any(|key| key.harness == harness && key.session == session)
     }
 
+    /// Whether `key`'s worker gave its place up to what it keeps of the
+    /// session (a quiet slot).
+    #[cfg(test)]
+    pub(crate) fn worker_is_quiet(&self, key: &SessionRef) -> bool {
+        matches!(
+            self.inner.workers.lock().expect("worker map").get(key),
+            Some(Slot::Quiet(_))
+        )
+    }
+
     /// The runner client, for calls a service makes on a chat's routes.
     pub(crate) fn runner_client(&self) -> &C {
         &self.inner.client
@@ -688,7 +707,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .and_then(|store| store.load(key))
                 .is_some()
         {
-            workers.insert(key.clone(), self.spawn_worker(key.clone()));
+            if let Err(gated) = self.worker_slot(&mut workers, key) {
+                let _ = reply.send(SwitchWrapupAnswer::Gated(gated.refusal()));
+                return answer;
+            }
         }
         match workers.get_mut(key) {
             Some(slot) => {
@@ -921,6 +943,27 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .map_err(ModuleError::Gated)
     }
 
+    /// `key`'s worker slot, creating its worker when it has none. A new
+    /// worker is made only after the gate is read here, under the worker-map
+    /// lock the caller holds: a call admitted before a move took its hold
+    /// would otherwise make a worker after the move's last collection of
+    /// workers, and that worker would outlive the move. With nothing held
+    /// the read is one atomic load. An existing slot is returned as it is;
+    /// its jobs meet the gate in the worker.
+    fn worker_slot<'w>(
+        &self,
+        workers: &'w mut HashMap<SessionRef, Slot>,
+        key: &SessionRef,
+    ) -> Result<&'w mut Slot, crate::agent_data::gate::Gated> {
+        match workers.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                self.inner.journal.gate().check(key)?;
+                Ok(slot.insert(self.spawn_worker(key.clone())))
+            }
+        }
+    }
+
     /// Run the jobs the session's worker held while a move held the
     /// session. Jobs stay held while the move still holds it; a session
     /// with no worker, or a quiet one, holds nothing.
@@ -1051,7 +1094,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// no worker is live but sessions.db holds the session's saved state, a
     /// worker is started for it, as for a command run, and the read restores
     /// the session from that state.
-    async fn recent(
+    pub(crate) async fn recent(
         &self,
         recent: crate::context_read::Recent,
     ) -> Result<Value, cortexkit_role_compaction::wire::Refusal> {
@@ -1085,9 +1128,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         let worker = {
             let mut workers = self.inner.workers.lock().expect("worker map");
-            let slot = workers
-                .entry(key.clone())
-                .or_insert_with(|| self.spawn_worker(key.clone()));
+            let slot = self
+                .worker_slot(&mut workers, &key)
+                .map_err(|gated| gated.refusal())?;
             self.running(slot, &key)
         };
         let (reply, answer) = oneshot::channel();
@@ -1214,9 +1257,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let epoch = request.statement_epoch.clone();
         {
             let mut workers = self.inner.workers.lock().expect("worker map");
-            let slot = workers
-                .entry(key.clone())
-                .or_insert_with(|| self.spawn_worker(key.clone()));
+            let slot = self
+                .worker_slot(&mut workers, &key)
+                .map_err(ModuleError::Gated)?;
             self.running(slot, &key)
                 .send(Job::Setup(route, request, features))
                 .map_err(|_| ModuleError::Stopped)?;
@@ -1393,13 +1436,30 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         arrived: std::time::Instant,
     ) -> Result<String, ModuleError> {
         self.admit(&route.session)?;
+        // Tests stop an admitted call here, before the worker-map lock, to
+        // force a move's hold in between.
+        #[cfg(test)]
+        {
+            let hook = {
+                let mut hook = AFTER_TOOL_ADMIT.lock().unwrap();
+                if hook.as_ref().is_some_and(|(key, ..)| key == &route.session) {
+                    hook.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, reached, release)) = hook {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+        }
         let (reply, answer) = oneshot::channel();
         {
             let key = &route.session;
             let mut workers = self.inner.workers.lock().expect("worker map");
-            let slot = workers
-                .entry(key.clone())
-                .or_insert_with(|| self.spawn_worker(key.clone()));
+            let slot = self
+                .worker_slot(&mut workers, key)
+                .map_err(ModuleError::Gated)?;
             let worker = self.running(slot, key);
             let mut timing = Box::new(crate::tool_timing::ToolTiming::new(arrived));
             timing.mark("route");
@@ -2121,10 +2181,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let (reply, answer) = oneshot::channel();
         let unsent = {
             let mut workers = self.inner.workers.lock().expect("worker map");
-            if restores {
-                workers
-                    .entry(key.clone())
-                    .or_insert_with(|| self.spawn_worker(key.clone()));
+            if restores && self.worker_slot(&mut workers, &key).is_err() {
+                return Err(session_moving_command());
             }
             match workers.get_mut(&key) {
                 Some(slot) => {
@@ -4099,3 +4157,11 @@ mod config_tests {
 #[cfg(test)]
 #[path = "quiet_session_tests.rs"]
 mod quiet_session_tests;
+
+/// A tool call for this chat that passed admission tells the first sender
+/// and waits for the receiver before it takes the worker-map lock. Tests
+/// use it to put a move's hold between admission and the insert.
+#[cfg(test)]
+pub(crate) static AFTER_TOOL_ADMIT: std::sync::Mutex<
+    Option<(SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>)>,
+> = std::sync::Mutex::new(None);

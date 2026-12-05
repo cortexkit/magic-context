@@ -723,6 +723,19 @@ impl Gate {
         !switch && !local
     }
 
+    /// Whether a harness switch's `move.run` holds this name (its run hold,
+    /// not a check's reservation). One atomic load when nothing is held.
+    pub(crate) fn switch_runs(&self, harness: &str, session: &str) -> bool {
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        let index = self.index.read().expect("agent-data gate");
+        index
+            .switch
+            .get(&fence_key(harness, session))
+            .is_some_and(|hold| hold.kind == SwitchKind::Run)
+    }
+
     /// Drop every hold of the switch operation `token`, except holds left
     /// sticky.
     pub(super) fn release_switch(&self, token: u64) {
@@ -753,7 +766,7 @@ impl SwitchHoldGuard {
         Self { gate, token }
     }
 
-    pub(super) fn token(&self) -> u64 {
+    pub(crate) fn token(&self) -> u64 {
         self.token
     }
 

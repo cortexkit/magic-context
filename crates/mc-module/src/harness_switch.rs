@@ -316,6 +316,9 @@ pub struct Switch {
     works: Mutex<HashMap<(String, Op), Work>>,
     reading: std::sync::Arc<tokio::sync::Semaphore>,
     ids: std::sync::atomic::AtomicU64,
+    /// Records refused moves could not take back, by the token of the
+    /// sticky hold each left.
+    cleanups: Mutex<HashMap<u64, Cleanup>>,
 }
 
 impl Default for Switch {
@@ -324,6 +327,7 @@ impl Default for Switch {
             works: Mutex::default(),
             reading: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_READING)),
             ids: std::sync::atomic::AtomicU64::new(1),
+            cleanups: Mutex::default(),
         }
     }
 }
@@ -665,6 +669,10 @@ pub fn record_key(harness: &str, session: &str) -> String {
     format!("{RECORD_PREFIX}{harness}:{session}")
 }
 
+/// The only version of [`ServiceRecord`] this build writes and treats as
+/// its own.
+const RECORD_VERSION: u32 = 1;
+
 /// What the service records, before the mover starts, about a move it
 /// starts: the new chat and the whole list's SHA-256. The mover's own
 /// records compare only the message rows; this ties a started or finished
@@ -702,7 +710,10 @@ impl Standing {
             &record_key(&params.source.harness, &params.source.session),
         )
         .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?
-        .and_then(|value| serde_json::from_value::<ServiceRecord>(value).ok());
+        .and_then(|value| serde_json::from_value::<ServiceRecord>(value).ok())
+        // A record of another version was written by a build this one does
+        // not know (a rollback from a newer one): never this service's.
+        .filter(|ours| ours.version == RECORD_VERSION);
         Ok(match ours {
             Some(ours)
                 if ours.list_sha256 == params.list.sha256 && ours.to == params.destination =>
@@ -808,6 +819,33 @@ where
 {
     let gate = module.journal().gate();
     for (token, to) in gate.sticky_moves(names) {
+        // A record a refused move could not take back is taken back first:
+        // with no mover record it is a stale claim and is removed.
+        let cleanup = module
+            .harness_switch()
+            .cleanups
+            .lock()
+            .expect("harness switch cleanups")
+            .get(&token)
+            .cloned();
+        if let Some(cleanup) = cleanup {
+            let removed = tokio::task::spawn_blocking(move || cleanup.take_back(None))
+                .await
+                .unwrap_or_else(|_| Err("the write stopped".into()));
+            if let Err(error) = removed {
+                tracing::warn!(
+                    %error,
+                    "ck-mc: harness switch: could not take back its record again"
+                );
+                return Err(cleanup_failed());
+            }
+            module
+                .harness_switch()
+                .cleanups
+                .lock()
+                .expect("harness switch cleanups")
+                .remove(&token);
+        }
         let (context_db, _) = module.store_paths().ok_or_else(store_unavailable)?;
         let moves = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
@@ -845,51 +883,95 @@ where
     Ok(())
 }
 
-/// Puts the service's record back as it was when dropped, unless the
-/// mover's record shows the move started: a record means something only
-/// together with a mover record. Dropped on every end of the store task
-/// that is not a finished move, an unwinding panic included.
-struct RecordPutBack {
+/// The service's record that could not be taken back, kept with the sticky
+/// hold it left: the next operation on those names takes it back first.
+#[derive(Clone)]
+struct Cleanup {
     context_db: std::path::PathBuf,
     key: String,
-    /// The value before this run wrote its own, if any.
-    prior: Option<String>,
     source: Chat,
     destination: Chat,
 }
 
+impl Cleanup {
+    /// Put `prior` back as the record's value (`None`: remove the record),
+    /// unless the mover's record shows the move started: a service record
+    /// means something only together with a mover record.
+    fn take_back(&self, prior: Option<&str>) -> Result<(), String> {
+        #[cfg(test)]
+        if FAIL_TAKE_BACK
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err("the test failed the write".into());
+        }
+        crate::context_db::ContextDb::open_for_move(&self.context_db).and_then(|db| {
+            db.with_connection(|conn| {
+                if move_record(conn, &self.source, &self.destination)
+                    .map_err(|refusal| refusal.message)?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                match prior {
+                    Some(value) => conn.execute(
+                        "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+                        rusqlite::params![self.key, value],
+                    ),
+                    None => conn.execute(
+                        "DELETE FROM schema_migrations_meta WHERE key = ?1",
+                        [&self.key],
+                    ),
+                }
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            })
+        })
+    }
+}
+
+/// Puts the service's record back as it was when dropped, unless the
+/// mover's record shows the move started. Dropped on every end of the store
+/// task that is not a finished move, an unwinding panic included. When the
+/// write fails, `failed` gets the record, and the operation keeps both names
+/// held.
+struct RecordPutBack {
+    cleanup: Cleanup,
+    /// The value before this run wrote its own, if any.
+    prior: Option<String>,
+    failed: std::sync::Arc<Mutex<Option<Cleanup>>>,
+    /// The mover answered that the move is done: the record stays.
+    finished: bool,
+}
+
 impl Drop for RecordPutBack {
     fn drop(&mut self) {
-        let restored =
-            crate::context_db::ContextDb::open_for_move(&self.context_db).and_then(|db| {
-                db.with_connection(|conn| {
-                    if move_record(conn, &self.source, &self.destination)
-                        .map_err(|refusal| refusal.message)?
-                        .is_some()
-                    {
-                        return Ok(());
-                    }
-                    match &self.prior {
-                        Some(value) => conn.execute(
-                            "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
-                            rusqlite::params![self.key, value],
-                        ),
-                        None => conn.execute(
-                            "DELETE FROM schema_migrations_meta WHERE key = ?1",
-                            [&self.key],
-                        ),
-                    }
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-                })
-            });
-        if let Err(error) = restored {
+        if self.finished {
+            return;
+        }
+        if let Err(error) = self.cleanup.take_back(self.prior.as_deref()) {
             tracing::warn!(
                 %error,
                 "ck-mc: harness switch: could not take back its record after the mover refused"
             );
+            *self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(self.cleanup.clone());
         }
     }
+}
+
+/// The refusal while a record the service could not take back keeps the
+/// names held.
+fn cleanup_failed() -> Refusal {
+    Refusal::new(
+        CHAT_HELD,
+        "The move did not start, but its record could not be taken back; send the same request again.",
+        Some(json!({"cause": "cleanup_failed", "rerun": true})),
+    )
 }
 
 /// A mover's `session_already_moved` names the chat the old chat moved to
@@ -1031,6 +1113,12 @@ pub(crate) static QUIESCING: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = M
 pub(crate) static FAIL_RECORD_READ: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// A test's switch: this many of the next writes that take the service's
+/// record back fail.
+#[cfg(test)]
+pub(crate) static FAIL_TAKE_BACK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// How long a move waits for the chats' workers to finish their jobs.
 pub const QUIESCE_BUDGET: Duration = Duration::from_secs(30);
 
@@ -1149,7 +1237,10 @@ where
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let config = module.settings();
     let work = params.clone();
+    let failed = std::sync::Arc::new(Mutex::new(None));
+    let put_back_failed = std::sync::Arc::clone(&failed);
     let joined = tokio::task::spawn_blocking(move || -> Result<crate::move_in::Moved, Refusal> {
+        let failed = put_back_failed;
         // As `ck-mc move-in` does: an agent-data move that holds either name
         // refuses before any write.
         let from = request
@@ -1192,8 +1283,22 @@ where
                 )
                 .optional()
                 .map_err(|error| Refusal::new(MOVE_FAILED, error.to_string(), None))?;
+            // With no mover record a record of another version is a stale
+            // claim like any other; replacing it is said once.
+            if let Some(version) = prior
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                .and_then(|value| value["version"].as_u64())
+                .filter(|version| *version != u64::from(RECORD_VERSION))
+            {
+                tracing::info!(
+                    switch_id = %work.switch_id,
+                    version,
+                    "ck-mc: harness switch: replaced a record of a version this build does not know"
+                );
+            }
             let record = ServiceRecord {
-                version: 1,
+                version: RECORD_VERSION,
                 to: work.destination.clone(),
                 list_sha256: work.list.sha256.clone(),
             };
@@ -1211,22 +1316,43 @@ where
         // back on every end of this task that leaves no started move, a
         // refusal or an unwinding panic alike.
         let mut put_back = prior.map(|prior| RecordPutBack {
-            context_db: context_db.clone(),
-            key: record_key.clone(),
+            cleanup: Cleanup {
+                context_db: context_db.clone(),
+                key: record_key.clone(),
+                source: work.source.clone(),
+                destination: work.destination.clone(),
+            },
             prior,
-            source: work.source.clone(),
-            destination: work.destination.clone(),
+            failed: std::sync::Arc::clone(&failed),
+            finished: false,
         });
         #[cfg(test)]
         before_store_work();
         let moved = crate::move_in::move_in(db, &store, &config, &request).map_err(mover_refusal);
         if moved.is_ok() {
-            put_back = None;
+            if let Some(put_back) = &mut put_back {
+                put_back.finished = true;
+            }
         }
-        drop(put_back);
         moved.map_err(|refusal| with_moved_to(&context_db, &work.source, refusal))
     })
     .await;
+    // The record could not be taken back: both names stay held, as after a
+    // failed read of the records, until the next operation takes it back.
+    let failed = failed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(cleanup) = failed {
+        module
+            .harness_switch()
+            .cleanups
+            .lock()
+            .expect("harness switch cleanups")
+            .insert(hold.token(), cleanup);
+        hold.stick();
+        return Err(cleanup_failed());
+    }
     let move_started = after_mover(module, &params, hold).await?;
     let moved = match joined {
         Ok(moved) => moved?,

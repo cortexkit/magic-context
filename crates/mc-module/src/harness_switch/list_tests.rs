@@ -351,8 +351,8 @@ fn a_runner_refusal_of_this_caller_is_forbidden() {
     }
     let list = LIST.as_bytes();
     for (code, expected) in [
-        // Not a code of the contract, and no pinned recording sends it.
-        ("caller_forbidden", LIST_UNREADABLE),
+        // A runner's "not this caller", in either word, is forbidden.
+        ("caller_forbidden", LIST_FORBIDDEN),
         ("compaction_not_permitted", LIST_FORBIDDEN),
         ("invalid_params", LIST_UNREADABLE),
     ] {

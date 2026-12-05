@@ -56,7 +56,9 @@ Every code below, with every `detail.cause` it can carry:
   answered `harness_move_list_gone`), differs from the request (length,
   checksum, or other chats), or is not a move list.
 - `refusal-list-forbidden.json`: the runner does not let this module read
-  the list; `detail.cause` is the runner's code, `compaction_not_permitted`.
+  the list; `detail.cause` is the runner's code: `compaction_not_permitted`
+  (the compaction contract's word, recorded here) or `caller_forbidden`
+  (the word in Thalamus's earlier recordings), both answered the same way.
 - `list_unreadable` causes, each closed (repeating the same request cannot
   help): `refusal-list-served-by-destination.json`
   (`harness_move_served_by_destination`: the list was asked of the old
@@ -85,6 +87,10 @@ Every code below, with every `detail.cause` it can carry:
     `rerun: true`): an earlier move of one of these chats could not have its
     records read afterwards, and they still cannot be read. Both chats stay
     closed; send the same request again.
+  - `refusal-chat-held-cleanup-failed.json` (`cleanup_failed`, with
+    `rerun: true`): the move did not start, but the service could not take
+    back the record it wrote before the mover. Both chats stay closed until
+    the next request on them takes it back; send the same request again.
 - `refusal-another-list.json`: `request_conflict` with cause
   `another_list`: the store holds a started or finished move of these chats
   for another list (any field differs, not only the messages); refused

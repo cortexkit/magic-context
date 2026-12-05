@@ -194,7 +194,10 @@ fn runner_refusal(chat: &SessionRef, list: &ListRef, offset: u64, code: Option<&
             format!("The runner {} no longer has list {}.", chat.runner, list.id),
             None,
         ),
-        Some(code @ "compaction_not_permitted") => Refusal::new(
+        // A runner's "not this caller": `caller_forbidden` (Thalamus's
+        // earlier recordings) and `compaction_not_permitted` (the compaction
+        // contract's word, which both runners send now).
+        Some(code @ ("caller_forbidden" | "compaction_not_permitted")) => Refusal::new(
             LIST_FORBIDDEN,
             format!(
                 "The runner {} does not let this module read list {}.",
