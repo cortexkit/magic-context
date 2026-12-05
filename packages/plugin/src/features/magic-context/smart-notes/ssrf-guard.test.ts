@@ -1,4 +1,4 @@
-import { describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import * as https from "node:https";
 
@@ -331,65 +331,104 @@ describe("smart-note redirects", () => {
         expect(error.message).toMatch(/SMART_NOTE_NETWORK: response body too large/);
     });
 
-    // These tests hang the slow step until the deadline aborts it, rather than
-    // racing fixed sleeps against a tight budget: on a loaded CI runner the
-    // sleeps alone overran a 40 ms budget before the redirect was requested.
     test("the wall-clock deadline also covers DNS on a redirect hop", async () => {
         let calls = 0;
         let lookups = 0;
-        const error = await guardedSmartNoteHttpGet("https://public.test/", {
-            signal,
-            timeoutMs: 50,
-            resolver: {
-                lookup: async () => {
-                    lookups++;
-                    // The redirect target's DNS never answers.
-                    if (lookups > 1) await new Promise(() => {});
-                    return [{ address: "93.184.216.34", family: 4 }];
+        const redirectLookup = Promise.withResolvers<void>();
+        const dnsAnswer = Promise.withResolvers<[{ address: string; family: 4 }]>();
+        const addresses = [{ address: "93.184.216.34", family: 4 }] as const;
+        jest.useFakeTimers();
+        try {
+            const pending = guardedSmartNoteHttpGet("https://public.test/", {
+                signal,
+                timeoutMs: 50,
+                resolver: {
+                    lookup: async () => {
+                        lookups++;
+                        if (lookups === 1) return [...addresses];
+                        redirectLookup.resolve();
+                        return dnsAnswer.promise;
+                    },
                 },
-            },
-            requestAddress: async () => {
-                calls++;
-                return { status: 302, body: "", location: "/final" };
-            },
-        }).catch((error) => error);
-        expect(calls).toBe(1);
-        expect(lookups).toBe(2);
-        expect(error).toBeInstanceOf(SmartNoteNetworkError);
-        expect(error.message).toBe("SMART_NOTE_NETWORK: request timed out");
+                requestAddress: async () => {
+                    calls++;
+                    return calls === 1
+                        ? { status: 302, body: "", location: "/final" }
+                        : { status: 200, body: "late DNS answer" };
+                },
+            }).catch((error) => error);
+            expect(await Promise.race([redirectLookup.promise.then(() => "lookup"), pending])).toBe(
+                "lookup",
+            );
+            jest.advanceTimersByTime(50);
+            // A DNS answer just after the deadline cannot start a second request.
+            dnsAnswer.resolve([...addresses]);
+            const error = await pending;
+            expect(calls).toBe(1);
+            expect(lookups).toBe(2);
+            expect(error).toBeInstanceOf(SmartNoteNetworkError);
+            expect(error.message).toBe("SMART_NOTE_NETWORK: request timed out");
+        } finally {
+            dnsAnswer.resolve([...addresses]);
+            jest.useRealTimers();
+        }
     });
 
     test("one wall-clock budget spans DNS and every redirect request", async () => {
         const budgets: number[] = [];
         let chainSignal: AbortSignal | undefined;
-        const error = await guardedSmartNoteHttpGet("https://public.test/", {
-            signal,
-            timeoutMs: 500,
-            resolver: {
-                lookup: async () => {
-                    await Bun.sleep(20);
-                    return [{ address: "93.184.216.34", family: 4 }];
+        const lookups = [0, 1].map(() => ({
+            arrived: Promise.withResolvers<void>(),
+            release: Promise.withResolvers<void>(),
+        }));
+        let nextLookup = 0;
+        const redirected = Promise.withResolvers<void>();
+        jest.useFakeTimers();
+        try {
+            const pending = guardedSmartNoteHttpGet("https://public.test/", {
+                signal,
+                timeoutMs: 500,
+                resolver: {
+                    lookup: async () => {
+                        const step = lookups[nextLookup++]!;
+                        step.arrived.resolve();
+                        await step.release.promise;
+                        return [{ address: "93.184.216.34", family: 4 }];
+                    },
                 },
-            },
-            requestAddress: async (_validation, _candidate, options) => {
-                budgets.push(options.timeoutMs);
-                chainSignal = options.signal;
-                if (budgets.length === 1) return { status: 302, body: "", location: "/final" };
-                // The redirected request hangs until the shared deadline aborts it.
-                await new Promise((resolve) =>
-                    options.signal.addEventListener("abort", resolve, { once: true }),
-                );
-                return { status: 200, body: "late" };
-            },
-        }).catch((error) => error);
-        expect(budgets).toHaveLength(2);
-        // Two 20 ms lookups have already been spent, so the redirect gets what is
-        // left of the original budget, never a fresh one.
-        expect(budgets[1]).toBeLessThanOrEqual(500 - 40 + 1);
-        expect(budgets[1]).toBeLessThan(budgets[0] ?? 0);
-        expect(error).toBeInstanceOf(SmartNoteNetworkError);
-        expect(error.message).toBe("SMART_NOTE_NETWORK: request timed out");
-        expect(chainSignal?.aborted).toBe(true);
+                requestAddress: async (_validation, _candidate, options) => {
+                    budgets.push(options.timeoutMs);
+                    chainSignal = options.signal;
+                    if (budgets.length === 1) return { status: 302, body: "", location: "/final" };
+                    // The redirected request hangs until the shared deadline aborts it.
+                    await new Promise<void>((resolve) => {
+                        options.signal.addEventListener("abort", () => resolve(), { once: true });
+                        redirected.resolve();
+                    });
+                    return { status: 200, body: "late" };
+                },
+            }).catch((error) => error);
+            for (const step of lookups) {
+                expect(
+                    await Promise.race([step.arrived.promise.then(() => "lookup"), pending]),
+                ).toBe("lookup");
+                jest.advanceTimersByTime(20);
+                step.release.resolve();
+            }
+            expect(await Promise.race([redirected.promise.then(() => "redirected"), pending])).toBe(
+                "redirected",
+            );
+            // The second hop inherits what is left after both lookups, not a fresh budget.
+            jest.advanceTimersByTime(460);
+            const error = await pending;
+            expect(budgets).toEqual([480, 460]);
+            expect(error).toBeInstanceOf(SmartNoteNetworkError);
+            expect(error.message).toBe("SMART_NOTE_NETWORK: request timed out");
+            expect(chainSignal?.aborted).toBe(true);
+        } finally {
+            for (const step of lookups) step.release.resolve();
+            jest.useRealTimers();
+        }
     });
 });
 

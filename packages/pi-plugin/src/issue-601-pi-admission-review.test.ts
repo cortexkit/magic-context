@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,14 +7,18 @@ import { updateSessionMeta } from "@magic-context/core/features/magic-context/st
 import { resetEmergencyRecoveryRegistryForTest } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../plugin/src/shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	clearContextHandlerSession,
 	__test as contextHandlerInternals,
 	registerPiContextHandler,
 } from "./context-handler";
+import { PI_CONTEXT_BUDGET } from "./pi-context-budget";
 import { contextHost } from "./pi-context-host.test";
 import { notePiLkgProviderUsage } from "./pi-lkg";
+import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import {
 	assistantMessage,
 	createFakePi,
@@ -28,15 +32,13 @@ import {
 // also has the shared 16.5 s yielding budget, after trying a valid LKG.
 // Pi's 5000 ms connection setting must be restored after every bounded attempt.
 const PRODUCTION_PI_BUSY_TIMEOUT_MS = 5000;
-const BACKGROUND_HOLD_MS = 3200;
-const TURN_BUDGET_MS = 1500;
+const flushWork = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function holdWriter(path: string, holdMs?: number) {
+function holdWriter(path: string) {
 	const state = new Int32Array(new SharedArrayBuffer(8));
 	const errorBytes = new Uint8Array(new SharedArrayBuffer(4096));
-	// A synchronous rendezvous stops deferred writes from the preceding context
-	// pass racing a zero-timeout BEGIN in the holder. SQLite still runs on another
-	// thread, so it can release the lock while the tested turn blocks in SQLite.
+	// These fixture checks need a synchronous rendezvous to distinguish locker
+	// readiness from the main thread entering its deferred callbacks.
 	const writer = new Worker(
 		`const { workerData } = require('node:worker_threads');
 		const { Database } = require('bun:sqlite');
@@ -45,7 +47,7 @@ function holdWriter(path: string, holdMs?: number) {
 			const db = new Database(workerData.path);
 			db.exec('BEGIN IMMEDIATE');
 			Atomics.store(state, 0, 1); Atomics.notify(state, 0);
-			Atomics.wait(state, 1, 0, workerData.holdMs);
+			Atomics.wait(state, 1, 0);
 			db.exec('COMMIT'); db.close();
 			Atomics.store(state, 0, 2);
 		} catch (error) {
@@ -57,7 +59,6 @@ function holdWriter(path: string, holdMs?: number) {
 			eval: true,
 			workerData: {
 				path,
-				holdMs,
 				state: state.buffer,
 				errorBytes: errorBytes.buffer,
 			},
@@ -71,7 +72,7 @@ function holdWriter(path: string, holdMs?: number) {
 	const detail = () =>
 		workerError?.message ??
 		new TextDecoder().decode(errorBytes).replace(/\0.*$/s, "");
-	Atomics.wait(state, 0, 0, PRODUCTION_PI_BUSY_TIMEOUT_MS);
+	Atomics.wait(state, 0, 0);
 	if (Atomics.load(state, 0) !== 1) {
 		void writer.terminate();
 		throw new Error(`writer did not acquire lock: ${detail()}`);
@@ -162,6 +163,8 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 			);
 			tempDirs.push(dir);
 			const path = join(dir, "context.db");
+			let entered = Promise.withResolvers<void>();
+			const probe = observePiWriterAdmission(() => entered.resolve());
 			const db = createTestDb(path);
 			const sessionId = `pi-envelope-${mode}`;
 			sessions.add(sessionId);
@@ -277,30 +280,49 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 							},
 						],
 					});
-				// Keep replay/refusal turns locked until their assertions finish;
-				// a wall-clock release can make a loaded runner test an unlocked turn.
-				const writer = holdWriter(path);
+				await flushWork();
+				probe.timeouts.length = 0;
+				probe.busyTimeouts.length = 0;
+				entered = Promise.withResolvers<void>();
+				const tags = () =>
+					db.prepare("SELECT * FROM tags WHERE session_id=?").all(sessionId);
+				const before = tags();
+				const writer = await startGatedSqliteWriteLocker(path);
+				const clock = startSqliteRetryClock();
+				const jitter = spyOn(Math, "random").mockReturnValue(0.5);
 				try {
-					const started = performance.now();
-					const served = await host.emit(
-						handler as never,
-						secondRaw,
-						secondCtx,
-					);
-					const elapsedMs = performance.now() - started;
-					if (process.env.MC_BACKGROUND_BENCHMARK === "1")
-						console.info(
-							JSON.stringify({
-								scenario: mode,
-								turnMs: elapsedMs,
-								refused: host.controller.signal.aborted,
-							}),
-						);
+					let settled = false;
+					const pending = host
+						.emit(handler as never, secondRaw, secondCtx)
+						.then((value) => {
+							settled = true;
+							return value;
+						});
+					await Promise.race([entered.promise, pending]);
+					await flushWork();
+					expect(probe.timeouts).toEqual([25]);
 					const replayable =
 						mode === "complete" || mode === "different-model usage";
-					expect(elapsedMs).toBeLessThan(replayable ? TURN_BUDGET_MS : 18000);
-					if (!replayable) expect(elapsedMs).toBeGreaterThanOrEqual(16500);
-					expect(writer.isHeld()).toBe(true);
+					if (!replayable) {
+						await clock.advance(500);
+						for (let retry = 0; retry < 15; retry++) await clock.advance(1000);
+						await clock.advance(999);
+						expect(performance.now()).toBe(PI_CONTEXT_BUDGET.writerMs - 1);
+						expect(settled).toBe(false);
+						expect(probe.timeouts).toEqual(Array(17).fill(25));
+						expect(tags()).toEqual(before);
+						await clock.advance(1);
+						await flushWork();
+						expect(probe.timeouts).toEqual([...Array(17).fill(25), 0]);
+					}
+					expect(settled).toBe(true);
+					expect(probe.busyTimeouts).toEqual(probe.timeouts);
+					expect(performance.now()).toBe(
+						replayable ? 0 : PI_CONTEXT_BUDGET.writerMs,
+					);
+					expect(performance.now()).toBeLessThan(PI_CONTEXT_BUDGET.outcomeMs);
+					expect(tags()).toEqual(before);
+					const served = await pending;
 					if (mode === "complete" || mode === "different-model usage") {
 						expect(logs.join("\n")).toContain("LKG replay served");
 						expect(served).toEqual([...first, secondRaw[1]]);
@@ -319,21 +341,31 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 						timeout: PRODUCTION_PI_BUSY_TIMEOUT_MS,
 					});
 				} finally {
-					await writer.release();
+					jitter.mockRestore();
+					clock.restore();
+					writer.release();
+					expect(await writer.exited).toBe(0);
 				}
+				Object.assign(fake.pi, { getAllTools: () => [] });
+				const retryHost = contextHost();
+				expect(await retryHost.emit(handler as never, raw, ctx)).toEqual(first);
+				expect(retryHost.controller.signal.aborted).toBe(false);
 			} finally {
 				restoreLog();
 				closeQuietly(db);
+				probe.restore();
 			}
 		}, 30000);
 	}
 
-	it("waits for a 3.2 s writer and serves a managed first turn without refusal", async () => {
+	it("waits through multiple busy retries and serves a managed first turn after the writer exits", async () => {
 		const dir = createTestTempDirFromPath(
 			join(tmpdir(), "pi-production-timeout-"),
 		);
 		tempDirs.push(dir);
 		const path = join(dir, "context.db");
+		let entered = Promise.withResolvers<void>();
+		const probe = observePiWriterAdmission(() => entered.resolve());
 		const db = createTestDb(path);
 		try {
 			const sessionId = "pi-production-timeout";
@@ -345,24 +377,40 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 			Object.assign(fake.pi, host.api);
 			registerPiContextHandler(fake.pi as never, { db });
 			const handler = fake.handlers.get("context");
-			const writer = holdWriter(path, BACKGROUND_HOLD_MS);
+			probe.timeouts.length = 0;
+			probe.busyTimeouts.length = 0;
+			entered = Promise.withResolvers<void>();
+			const writer = await startGatedSqliteWriteLocker(path);
+			const clock = startSqliteRetryClock();
+			const jitter = spyOn(Math, "random").mockReturnValue(0.5);
 			try {
 				const raw = [userMessage("first turn", 1)];
 				const ctx = fakeContext(sessionId, dir, ["entry-1"], raw);
-				const startedAt = performance.now();
-				const served = await host.emit(handler as never, raw, ctx);
-				const elapsedMs = performance.now() - startedAt;
-				if (process.env.MC_BACKGROUND_BENCHMARK === "1")
-					console.info(
-						JSON.stringify({
-							scenario: "first-turn-3200ms-holder",
-							turnMs: elapsedMs,
-							refused: host.controller.signal.aborted,
-						}),
-					);
-				expect(elapsedMs).toBeGreaterThanOrEqual(BACKGROUND_HOLD_MS);
-				expect(elapsedMs).toBeLessThan(5500);
-				expect(writer.isHeld()).toBe(false);
+				let settled = false;
+				const pending = host.emit(handler as never, raw, ctx).then((value) => {
+					settled = true;
+					return value;
+				});
+				await Promise.race([entered.promise, pending]);
+				await flushWork();
+				expect(probe.timeouts).toEqual([25]);
+				await clock.advance(500);
+				await clock.advance(1000);
+				await clock.advance(1000);
+				await clock.advance(999);
+				expect(settled).toBe(false);
+				expect(probe.timeouts).toEqual([25, 25, 25, 25]);
+				expect(probe.busyTimeouts).toEqual([25, 25, 25, 25]);
+				expect(
+					db.prepare("SELECT * FROM tags WHERE session_id=?").all(sessionId),
+				).toEqual([]);
+				writer.release();
+				expect(await writer.exited).toBe(0);
+				await clock.advance(1);
+				await flushWork();
+				expect(settled).toBe(true);
+				expect(probe.timeouts.slice(0, 5)).toEqual([25, 25, 25, 25, 25]);
+				const served = await pending;
 				expect(host.controller.signal.aborted).toBe(false);
 				expect(host.entries).toHaveLength(0);
 				expect(JSON.stringify(served)).toContain("§1§ first turn");
@@ -370,10 +418,14 @@ describe("Pi in-turn lock wait at the production busy timeout", () => {
 					timeout: PRODUCTION_PI_BUSY_TIMEOUT_MS,
 				});
 			} finally {
-				await writer.release();
+				jitter.mockRestore();
+				clock.restore();
+				writer.release();
+				expect(await writer.exited).toBe(0);
 			}
 		} finally {
 			closeQuietly(db);
+			probe.restore();
 		}
 	}, 30000);
 });

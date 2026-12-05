@@ -1,6 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { Database } from "../../shared/sqlite";
+import { observeSqliteBusy, startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import { openDatabase } from "./storage-db";
 import {
@@ -42,19 +44,29 @@ function stageFlushDecision(): void {
 
 async function withLockedStore(
     label: string,
-    run: (db: Database, rows: () => string[], release: () => void) => Promise<void>,
+    run: (fixture: {
+        db: Database;
+        rows: () => string[];
+        release: () => Promise<void>;
+        advance: (ms: number) => Promise<void>;
+        timeouts: number[];
+        errors: unknown[];
+    }) => Promise<void>,
 ): Promise<void> {
     const { dir, cleanup } = createTestTempDir(label);
     const path = join(dir, "context.db");
     const db = openDatabase(path);
     if (!db) throw new Error("throwaway database unavailable");
-    // Another connection takes the write lock, as a host worker thread does.
-    const blocker = new Database(path);
-    blocker.exec("PRAGMA busy_timeout=0");
-    blocker.exec("BEGIN IMMEDIATE");
-    const release = () => {
-        if (blocker.inTransaction) blocker.exec("COMMIT");
+    const locker = await startGatedSqliteWriteLocker(path);
+    const release = async () => {
+        locker.release();
+        expect(await locker.exited).toBe(0);
     };
+    const probe = observeSqliteBusy(
+        (sql, method) =>
+            method === "run" && sql.startsWith("INSERT OR REPLACE INTO transform_decisions"),
+    );
+    const clock = startSqliteRetryClock();
     const rows = () =>
         (
             db
@@ -64,10 +76,13 @@ async function withLockedStore(
                 .all(SESSION) as { message_id: string; materialize_reason: string }[]
         ).map((row) => `${row.message_id}:${row.materialize_reason}`);
     try {
-        await run(db, rows, release);
+        await run({ db, rows, release, advance: clock.advance, ...probe });
     } finally {
-        release();
-        blocker.close();
+        decisions.reset();
+        clock.restore();
+        probe.restore();
+        locker.release();
+        await locker.exited;
         db.close();
         cleanup();
     }
@@ -125,43 +140,84 @@ test("each queued decision writer connection sets busy_timeout once before WAL s
 });
 
 test("a decision row that meets another connection's write lock is written once the lock is released", async () => {
-    await withLockedStore("mc-decision-retry-", async (db, rows, release) => {
-        stageFlushDecision();
-        expect(
-            scheduleOpenCodeTransformDecisionWrite({
-                db,
-                sessionId: SESSION,
-                messageId: "msg_flush",
-                inputTokens: 10_000,
-            }),
-        ).toBe(true);
-        // The queued write and its first retries find the lock still held.
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        expect(rows()).toEqual([]);
+    await withLockedStore(
+        "mc-decision-retry-",
+        async ({ db, rows, release, advance, timeouts, errors }) => {
+            stageFlushDecision();
+            expect(
+                scheduleOpenCodeTransformDecisionWrite({
+                    db,
+                    sessionId: SESSION,
+                    messageId: "msg_flush",
+                    inputTokens: 10_000,
+                }),
+            ).toBe(true);
+            const written = decisions.waitForWrites(SESSION);
+            expect(timeouts).toEqual([]);
+            await advance(0);
+            expect(timeouts).toEqual([0]);
+            expect(errors).toEqual([expect.objectContaining({ code: "SQLITE_BUSY" })]);
+            expect(rows()).toEqual([]);
 
-        release();
-        await decisions.waitForWrites(SESSION);
-        expect(rows()).toEqual(["msg_flush:user_flush"]);
-    });
+            await release();
+            await advance(9);
+            expect(timeouts).toEqual([0]);
+            expect(rows()).toEqual([]);
+            await advance(1);
+            expect(timeouts).toEqual([0, 0]);
+            await written;
+            expect(rows()).toEqual(["msg_flush:user_flush"]);
+        },
+    );
 });
 
 test("a decision row whose write lock is never released is dropped after the retries, without blocking", async () => {
-    await withLockedStore("mc-decision-retry-exhausted-", async (db, rows) => {
-        stageFlushDecision();
-        scheduleOpenCodeTransformDecisionWrite({
-            db,
-            sessionId: SESSION,
-            messageId: "msg_flush",
-            inputTokens: 10_000,
-        });
-        const started = performance.now();
-        const settled = await Promise.race([
-            decisions.waitForWrites(SESSION).then(() => "settled"),
-            new Promise((resolve) => setTimeout(() => resolve("still retrying"), 5_000)),
-        ]);
-        expect(settled).toBe("settled");
-        // The retries stop after about two seconds rather than waiting on the lock.
-        expect(performance.now() - started).toBeLessThan(4_000);
-        expect(rows()).toEqual([]);
-    });
-}, 10_000);
+    await withLockedStore(
+        "mc-decision-retry-exhausted-",
+        async ({ db, rows, release, advance, timeouts, errors }) => {
+            stageFlushDecision();
+            expect(
+                scheduleOpenCodeTransformDecisionWrite({
+                    db,
+                    sessionId: SESSION,
+                    messageId: "msg_flush",
+                    inputTokens: 10_000,
+                }),
+            ).toBe(true);
+            let settled = false;
+            const written = decisions.waitForWrites(SESSION).then(() => {
+                settled = true;
+            });
+            await advance(0);
+            const delays = [10, 25, 50, 100, 250, 500, 1000];
+            for (const [retry, delay] of delays.entries()) {
+                await advance(delay - 1);
+                expect(timeouts).toEqual(Array(retry + 1).fill(0));
+                expect(settled).toBe(false);
+                await advance(1);
+                expect(timeouts).toEqual(Array(retry + 2).fill(0));
+            }
+            expect(settled).toBe(true);
+            await written;
+            expect(errors).toEqual(Array(8).fill(expect.objectContaining({ code: "SQLITE_BUSY" })));
+            expect(rows()).toEqual([]);
+
+            await release();
+            await advance(1000);
+            expect(timeouts).toHaveLength(8);
+            expect(rows()).toEqual([]);
+            stageFlushDecision();
+            expect(
+                scheduleOpenCodeTransformDecisionWrite({
+                    db,
+                    sessionId: SESSION,
+                    messageId: "msg_next",
+                    inputTokens: 10_000,
+                }),
+            ).toBe(true);
+            await advance(0);
+            expect(timeouts).toEqual(Array(9).fill(0));
+            expect(rows()).toEqual(["msg_next:user_flush"]);
+        },
+    );
+});

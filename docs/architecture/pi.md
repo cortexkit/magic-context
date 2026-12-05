@@ -14,7 +14,7 @@ Read `PARITY.md` before changing anything here that has an OpenCode counterpart.
 - `packages/pi-plugin/src/system-entry-pi.ts`, `compaction-marker-manager-pi.ts`: Pi system entries and compaction checkpoints.
 - `packages/pi-plugin/src/clone-inheritance.ts`, `packages/plugin/src/features/magic-context/storage-clone.ts`: state inheritance on fork.
 - `packages/pi-plugin/src/subagent-runner.ts`, `subagent-entry.ts`, `pi-historian-runner.ts`, `dreamer/`: hidden-agent execution.
-- `packages/pi-plugin/src/pi-context-refusal.ts`: the refusal guard.
+- `packages/pi-plugin/src/pi-context-refusal.ts`: the refusal guard, and on Oh My Pi the request check.
 - `packages/pi-plugin/src/ctx-reduce-nudge-pi.ts`, `served-array-ledger.ts`, `provider-error-recovery-pi.ts`, `pi-boot-deadline.ts`.
 - `packages/plugin/src/shared/harness-provider-map.ts`: provider-id translation between OpenCode and Pi model references.
 
@@ -58,13 +58,31 @@ Pi keeps JSONL entry ids when cloning a branch, so a fork can inherit context st
 
 ## Hidden agents: the subagent runner
 
-Pi has no in-process child sessions, so the historian, recomp and dreamer run as separate `pi --print --mode json --no-session` processes (`subagent-runner.ts`, `pi-historian-runner.ts`, `dreamer/`). `--no-session` keeps their transcripts out of the user's session picker. Children load the lean `subagent-entry.ts`, which does not register a context hook, so a subagent cannot recurse into Magic Context. Prompts over about 96 KiB go through stdin instead of the command line to stay under the operating system's argument limit. The runner resolves the host's own CLI (Pi or OMP), captures provider errors from the child's JSON output, and enforces timeouts by killing the process; there is no in-config step cap on Pi. Dreamer module resolution (`dreamer/pi-session-api.ts`) prefers the running host's own `pi-coding-agent` package.
+Pi has no in-process child sessions, so the historian, the `/ctx-recomp` rebuild and the dreamer run as separate processes (`subagent-runner.ts`, `pi-historian-runner.ts`, `dreamer/`). `--no-session` keeps their transcripts out of the user's session picker. Children load the lean `subagent-entry.ts`, which does not register a context hook, so a subagent cannot recurse into Magic Context. In print mode (`--print --mode json`), the runner sends the child's message on stdin and closes the stream. Budgeted plain-Pi runs that use remote procedure calls (`--mode rpc`) send the message in a JSON prompt on stdin and keep the pipe open for later commands. Neither puts message text in process arguments, which other local processes can read and the operating system limits in size. The system prompt is passed by temporary-file path. The runner resolves the host's own CLI (Pi or OMP), captures provider errors from the child's JSON output, and enforces timeouts by killing the process; there is no in-config step cap on Pi. Dreamer module resolution (`dreamer/pi-session-api.ts`) prefers the running host's own `pi-coding-agent` package.
+
+Setting `MC_PI_HISTORIAN_TRACE=1` opts into logging full host events, which can include conversation text. Leave it unset for normal runs.
 
 In pi-web, several sessions share one process. Startup maintenance runs once per process; dreamer registration is process-shared and tracks which instance owns each project timer, so one session's shutdown cannot stop another's. `session_shutdown` drains only that session's in-flight work.
 
 ## Refusal guard
 
 Pi catches exceptions from context handlers and continues with the original messages, which would send an unmanaged prompt. `registerPiGuardedContext` wraps both the main context handler and the fail-closed handler: when either throws, it logs the error, appends a display-only `magic-context-turn-refused` entry asking the user to resend, and calls `ctx.abort()`. The entry is never shown to the model.
+
+## The request check on Oh My Pi
+
+The context hook hands the host a transformed message list, but the host builds the provider request afterwards, from that list and from state of its own. On Oh My Pi the plugin therefore looks at each request once more, just before it is sent (`before_provider_request` in `pi-context-refusal.ts`; the comparison is in `pi-dispatch-structure.ts`). It compares the request with what the transform prepared and refuses the turn on a difference, with the same `magic-context-turn-refused` entry as the refusal guard. The log line `dispatch structure refused:` names the first row that differed, with lengths and fingerprints and no message text. The check exists so that a request can never silently carry content the transform removed, or a changed version of content it kept. Plain Pi does not run this comparison.
+
+Rows are compared in order. For each row the check compares:
+
+- its role;
+- for an assistant reply on the Responses APIs, the text of each message and its phase; a reply that the host may send in more than one correct form (replayed as stored, or rebuilt from its visible text after a model switch) is accepted in each of those forms, exactly;
+- the placeholder of an assistant reply the transform dropped;
+- images, where the plugin decides which images a request carries;
+- the number and the ids of tool calls, and the number and the ids of tool results.
+
+It does not compare the arguments of a tool call or the content of a tool result, and it compares the text of a user message only for rows the plugin wrote itself. So a tool result that carries other content than the prepared row, including the original output in place of a `[dropped §N§]` placeholder, passes the check. A stock host builds every tool result from the row the transform returned, so this takes another extension or a host fault. Skill prompts and file mentions that Oh My Pi sends as `developer` messages at the start of a Codex Responses request are matched by role and position, not by text; the transform never edits or removes those messages.
+
+The check also does not compare reasoning items, and on the plain Responses API the plugin does not remove them. Oh My Pi keeps the provider's output items for each assistant reply and replays them as stored while the model stays the same. Clearing old reasoning empties the reply's thinking blocks, but the stored reasoning item stays, so the host still sends it on same-model requests. It is left out only when the host rebuilds the reply from its blocks: after a model switch, or on a cold start for providers whose history is bound to a connection. This is deliberate. OpenAI asks clients to pass reasoning items back together with the tool calls they belong to, and the plugin does not break up that pairing on a provider it cannot test. On the Codex Responses API the plugin can remove older encrypted reasoning items from the copy it prepares, when the model's compatibility settings allow it (`native-replay-pi.ts`).
 
 ## The model's own tag prefix
 

@@ -2,60 +2,84 @@ import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createSqliteTurnDatabase } from "@magic-context/core/shared/sqlite";
 import {
-	createSqliteTurnDatabase,
-	Database,
-} from "@magic-context/core/shared/sqlite";
+	observeSqliteBusy,
+	startSqliteRetryClock,
+} from "../../plugin/src/shared/sqlite-busy-test-support";
+import { startGatedSqliteLocker } from "../../plugin/src/shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	inPiHistorianRootContext,
 	waitForPiHistorianInTurn,
 } from "./pi-historian-turn-wait";
 
-async function underLock(run: (read: () => unknown) => Promise<void>) {
+async function underLock(
+	run: (
+		read: () => unknown,
+		timeouts: number[],
+		clock: ReturnType<typeof startSqliteRetryClock>,
+	) => Promise<void>,
+) {
 	const dir = createTestTempDirFromPath(join(tmpdir(), "pi-historian-native-"));
 	const path = join(dir, "context.db");
+	const probe = observeSqliteBusy(
+		(sql, method) => sql === "SELECT * FROM t" && method === "get",
+	);
 	const db = createSqliteTurnDatabase(path);
 	db.exec(
 		"PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=900; CREATE TABLE t(value); INSERT INTO t VALUES(1)",
 	);
 	const read = db.prepare("SELECT * FROM t");
-	const locker = new Database(path);
-	locker.exec("BEGIN EXCLUSIVE");
 	try {
-		await run(() => read.get());
+		const locker = await startGatedSqliteLocker(path, "exclusive");
+		const clock = startSqliteRetryClock();
+		try {
+			await run(() => read.get(), probe.timeouts, clock);
+		} finally {
+			clock.restore();
+			locker.release();
+			expect(await locker.exited).toBe(0);
+		}
+		expect(read.get()).toEqual({ value: 1 });
 	} finally {
-		locker.exec("ROLLBACK");
-		locker.close();
 		db.close();
+		probe.restore();
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
 
 test("an awaited root historian shares the waiting turn's native deadline", async () => {
-	await underLock(async (read) => {
+	await underLock(async (read, timeouts, clock) => {
 		const gate = Promise.withResolvers<void>();
 		const pending = inPiHistorianRootContext("waiting", async () => {
 			await gate.promise;
 			return read();
 		});
-		const start = performance.now();
-		await expect(
-			waitForPiHistorianInTurn(
-				"waiting",
-				() => Math.max(0, 80 - (performance.now() - start)),
-				() => {
-					gate.resolve();
-					return pending;
-				},
-			),
-		).rejects.toThrow(/locked|busy/i);
-		expect(performance.now() - start).toBeLessThan(400);
+		const waiting = waitForPiHistorianInTurn(
+			"waiting",
+			() => Math.max(0, 80 - performance.now()),
+			() => pending,
+		);
+		try {
+			await clock.advance(79);
+			expect(() => inPiHistorianRootContext("waiting", read)).toThrow(
+				/locked|busy/i,
+			);
+			expect(timeouts).toEqual([1]);
+			await clock.advance(1);
+			gate.resolve();
+			await expect(waiting).rejects.toThrow(/locked|busy/i);
+			expect(timeouts).toEqual([1, 0]);
+		} finally {
+			gate.resolve();
+			await waiting.catch(() => {});
+		}
 	});
 });
 
 test("historian native waits keep background timeouts after a turn stops waiting", async () => {
-	await underLock(async (read) => {
+	await underLock(async (read, timeouts) => {
 		await expect(
 			waitForPiHistorianInTurn(
 				"background",
@@ -63,16 +87,15 @@ test("historian native waits keep background timeouts after a turn stops waiting
 				() => Promise.reject(new Error("turn ended")),
 			),
 		).rejects.toThrow("turn ended");
-		const start = performance.now();
 		expect(() => inPiHistorianRootContext("background", read)).toThrow(
 			/locked|busy/i,
 		);
-		expect(performance.now() - start).toBeGreaterThan(700);
+		expect(timeouts).toEqual([900]);
 	});
 });
 
 test("an older historian waiter cannot remove a newer turn's allowance", async () => {
-	await underLock(async (read) => {
+	await underLock(async (read, timeouts) => {
 		const older = Promise.withResolvers<void>();
 		const newer = Promise.withResolvers<void>();
 		const oldWait = waitForPiHistorianInTurn(
@@ -88,11 +111,10 @@ test("an older historian waiter cannot remove a newer turn's allowance", async (
 		try {
 			older.resolve();
 			await oldWait;
-			const start = performance.now();
 			expect(() => inPiHistorianRootContext("overlap", read)).toThrow(
 				/locked|busy/i,
 			);
-			expect(performance.now() - start).toBeLessThan(400);
+			expect(timeouts).toEqual([80]);
 		} finally {
 			newer.resolve();
 			await newWait;

@@ -154,7 +154,9 @@ import {
 import {
 	describeHistorianPromptTrim,
 	fitHistorianPrompt,
+	logSkippedHistorianWindows,
 	PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
+	withHistorianHintReserve,
 } from "@magic-context/core/hooks/magic-context/historian-prompt-fit";
 import { logWeakTailFactPromotion } from "@magic-context/core/hooks/magic-context/historian-publish-stage-logger";
 import { readTurnTwoExcerpt } from "@magic-context/core/hooks/magic-context/historian-turn-two-step";
@@ -192,6 +194,10 @@ import type {
 	ModelInput,
 	ResolvedModelEntry,
 } from "@magic-context/core/shared/model-resolution";
+import {
+	belowFloorProducerHint,
+	isSaneLimit,
+} from "@magic-context/core/shared/models-dev-cache";
 import { toModelEntry } from "@magic-context/core/shared/resolve-fallbacks";
 import {
 	type Database,
@@ -483,7 +489,7 @@ export interface PiHistorianDeps {
 	/** Known context limit for the same resolved historian model. Unknown means no producer guard. */
 	historianContextLimit?: number;
 	producerContextLimits?: ReadonlyMap<string, number>;
-	/** Live Pi/OMP registry lookup; its models include host snapshot and custom overrides. */
+	/** Raw Pi/OMP registry lookup; only plausible windows can guard a request. */
 	resolveHostContextLimit?: (model: string) => number | undefined;
 	resolveHostOutputLimit?: (model: string) => number | undefined;
 	/** Boundary resolved by the Pi trigger/recovery decision with the real model context. */
@@ -620,8 +626,12 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 	const primaryModelKey = piModelRefToCanonical(
 		historianModel ?? fallbackModelId ?? "",
 	);
+	const trustedHostWindow = (key: string) => {
+		const window = deps.resolveHostContextLimit?.(key);
+		return isSaneLimit(window) ? window : undefined;
+	};
 	const primaryWindow =
-		deps.resolveHostContextLimit?.(primaryModelKey) ?? historianContextLimit;
+		trustedHostWindow(primaryModelKey) ?? historianContextLimit;
 	const maxOutputTokens =
 		configuredMaxOutputTokens ??
 		(primaryWindow === undefined
@@ -689,8 +699,11 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		providerHistorianChunkTokens,
 		piModelRefToCanonical(historianModel ?? fallbackModelId ?? ""),
 	);
-	const resolveProducerContextLimit = (model: string): number | undefined => {
-		const hostWindow = deps.resolveHostContextLimit?.(model);
+	const resolveProducerContextLimit = (
+		model: string,
+		logWindow = true,
+	): number | undefined => {
+		const hostWindow = trustedHostWindow(model);
 		const primaryWindow =
 			model === piModelRefToCanonical(historianModel)
 				? historianContextLimit
@@ -699,7 +712,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		const cachedWindow = resolveKnownHistorianContextLimit(model);
 		const window =
 			hostWindow ?? primaryWindow ?? suppliedWindow ?? cachedWindow;
-		if (!loggedProducerWindows.has(model)) {
+		if (logWindow && !loggedProducerWindows.has(model)) {
 			loggedProducerWindows.add(model);
 			sessionLog(
 				sessionId,
@@ -1005,44 +1018,52 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				deps.language,
 			);
 			const anchoredFacts = turnOneLane === "enabled" && projectMemoryEnabled;
-			const fitModelKey = piModelRefToCanonical(historianModel ?? "");
-			const fitContext = fitModelKey
-				? resolveProducerContextLimit(fitModelKey)
-				: undefined;
-			// Every attempt in the chain (configured fallbacks, then the session
-			// model as the last resort) sends this same prompt, so size it for each
-			// of their windows too, resolved as the dispatch guard resolves them.
-			const fallbackWindows = [
-				...(fallbackModels ?? []).map((entry) =>
-					typeof entry === "string" ? entry : entry.model,
-				),
-				fallbackModelId,
-			]
-				.map((model) => (model ? piModelRefToCanonical(model) : ""))
-				.filter((key) => key.length > 0 && key !== fitModelKey)
-				.map((key) => {
-					const context = resolveProducerContextLimit(key);
-					return {
-						modelKey: key,
-						contextLimitTokens: context,
-						maxOutputTokens: historianProducerReserve(
-							context,
-							maxOutputTokens,
-							deps.resolveHostOutputLimit?.(key),
+			const fallbackChain = buildHistorianFallbackChain(
+				historianModel,
+				thinkingLevel,
+				fallbackModels,
+			);
+			const fitWindow = (key: string, readHint = true) => {
+				const context = key
+					? resolveProducerContextLimit(key, false)
+					: undefined;
+				const catalogOutput = deps.resolveHostOutputLimit?.(key);
+				const hint =
+					readHint &&
+					context === undefined &&
+					belowFloorProducerHint({
+						context: deps.resolveHostContextLimit?.(key),
+						output: catalogOutput,
+					});
+				return {
+					modelKey: key || undefined,
+					contextLimitTokens: context,
+					publishedOutputTokens: catalogOutput,
+					maxOutputTokens,
+					...(hint && {
+						belowFloorHint: withHistorianHintReserve(
+							hint,
+							configuredMaxOutputTokens,
 						),
-					};
-				});
+					}),
+				};
+			};
+			const firstWindow = fitWindow(primaryModelKey);
+			const fallbackWindows = fallbackChain.map((entry) =>
+				fitWindow(piModelRefToCanonical(entry.model)),
+			);
+			// The live session model has always constrained Pi's prompt sizing, but
+			// it must not make a hint skippable unless it is a configured fallback.
+			const sessionModelKey = piModelRefToCanonical(fallbackModelId ?? "");
+			const sizingOnlyWindows =
+				sessionModelKey && sessionModelKey !== primaryModelKey
+					? [fitWindow(sessionModelKey, false)]
+					: [];
 			const promptFit = fitHistorianPrompt({
-				window: {
-					modelKey: fitModelKey || undefined,
-					contextLimitTokens: fitContext,
-					maxOutputTokens: historianProducerReserve(
-						fitContext,
-						maxOutputTokens,
-						deps.resolveHostOutputLimit?.(fitModelKey),
-					),
-				},
+				window: firstWindow,
 				fallbackWindows,
+				sizingOnlyWindows,
+				skipUnfitCandidates: true,
 				systemPrompt: historianSystemPrompt,
 				requestedChunkTokens: historianChunkTokens,
 				sessionId,
@@ -1097,11 +1118,20 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				);
 				return;
 			}
+			const firstRetained =
+				[firstWindow, ...fallbackWindows].find(
+					(_, index) => !promptFit.skipped?.has(index),
+				) ?? firstWindow;
+			const sourceContextLimit =
+				firstRetained === firstWindow
+					? historianContextLimit
+					: firstRetained.contextLimitTokens;
+			const sourceOutputCap = firstRetained.maxOutputTokens;
 			const chunkTokens = promptFit.chunkTokens;
 			if (promptFit.trimmed || chunkTokens < historianChunkTokens) {
 				sessionLog(
 					sessionId,
-					`historian prompt fit: sized to ${fitModelKey || "unknown"} (${describeHistorianPromptTrim(promptFit)}; requestedChunkTokens=${historianChunkTokens})`,
+					`historian prompt fit: sized to ${firstRetained.modelKey || "unknown"} (${describeHistorianPromptTrim(promptFit)}; requestedChunkTokens=${historianChunkTokens})`,
 				);
 			}
 
@@ -1217,8 +1247,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					? fitAtomicHistorianSourceToProducerWindow({
 							text: chunk.text,
 							resultBoundaries: chunk.toolResultBoundaries,
-							contextLimitTokens: historianContextLimit,
-							maxOutputTokens,
+							contextLimitTokens: sourceContextLimit,
+							maxOutputTokens: sourceOutputCap,
 							maxSourceTokens: promptFit.roomTokens,
 						})
 					: null;
@@ -1243,8 +1273,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			}
 			const producerWindowFailure = producerWindowFailureReason({
 				producerSourceTokens,
-				contextLimitTokens: historianContextLimit,
-				maxOutputTokens,
+				contextLimitTokens: sourceContextLimit,
+				maxOutputTokens: sourceOutputCap,
 			});
 			if (producerWindowFailure) {
 				telemetry.failureReason = producerWindowFailure;
@@ -1512,34 +1542,44 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					claim: true,
 				});
 			}
-			const firstResult =
+			const skippedPrimary = recoveredResult
+				? undefined
+				: promptFit.skipped?.get(0);
+			const firstResult: SubagentRunResult =
 				recoveredResult ??
-				(await runHistorianSubagentWithTransientRetries({
-					runner: publicationRunner,
-					sessionId,
-					passLabel: "first",
-					retryBackoffMs,
-					options: {
-						agent: HISTORIAN_AGENT_NAME,
-						systemPrompt: historianSystemPrompt,
-						userMessage:
-							prompt +
-							(turnOneLane === "enabled"
-								? `\n\n${authorizationRequest.formatInstruction}`
-								: ""),
-						model: historianModel,
-						timeoutMs: historianTimeoutMs,
-						cwd: directory,
-						signal,
-						thinkingLevel,
-						temperature,
-						maxOutputTokens,
-						onProgress: buildProgressLogger("first"),
-						accountingSessionId: sessionId,
-						accountingSubagent: "historian",
-						accountingModelConfigKey: deps.modelConfigKey,
-					},
-				}));
+				(skippedPrimary
+					? {
+							ok: false,
+							reason: "model_failed",
+							error: skippedPrimary.reason,
+							durationMs: 0,
+						}
+					: await runHistorianSubagentWithTransientRetries({
+							runner: publicationRunner,
+							sessionId,
+							passLabel: "first",
+							retryBackoffMs,
+							options: {
+								agent: HISTORIAN_AGENT_NAME,
+								systemPrompt: historianSystemPrompt,
+								userMessage:
+									prompt +
+									(turnOneLane === "enabled"
+										? `\n\n${authorizationRequest.formatInstruction}`
+										: ""),
+								model: historianModel,
+								timeoutMs: historianTimeoutMs,
+								cwd: directory,
+								signal,
+								thinkingLevel,
+								temperature,
+								maxOutputTokens,
+								onProgress: buildProgressLogger("first"),
+								accountingSessionId: sessionId,
+								accountingSubagent: "historian",
+								accountingModelConfigKey: deps.modelConfigKey,
+							},
+						}));
 
 			let validatedPass = await validateHistorianResult(
 				firstResult,
@@ -1620,11 +1660,6 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			// candidate is run and validated explicitly because a model can complete
 			// successfully while producing no usable compartments. Only explicitly
 			// configured fallback models may receive these summarization requests.
-			const fallbackChain = buildHistorianFallbackChain(
-				historianModel,
-				thinkingLevel,
-				fallbackModels,
-			);
 			if (
 				validatedPass.kind !== "ok" &&
 				(turnOneLane !== "enabled" || validatedPass.kind === "spawn-failed") &&
@@ -1636,6 +1671,13 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			) {
 				for (let i = 0; i < fallbackChain.length; i += 1) {
 					const candidate = fallbackChain[i];
+					if (promptFit.skipped?.has(i + 1)) continue;
+					logSkippedHistorianWindows(
+						sessionId,
+						promptFit.skipped,
+						i + 1,
+						candidate.model,
+					);
 					sessionLog(
 						sessionId,
 						`historian: escalating to configured fallback model ${candidate.model}`,
@@ -1690,6 +1732,9 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						validatedPass = fbPass;
 						break;
 					}
+					// With no primary attempt, only a real fallback failure can
+					// explain why this pass could not publish.
+					if (skippedPrimary) validatedPass = fbPass;
 				}
 			}
 
@@ -1747,10 +1792,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						: validatedPass.kind === "no-output"
 							? "empty_output"
 							: piSubagentFailureReason(validatedPass);
-				// A window refusal here comes from a fallback model (the primary was
-				// fitted above). Treat it like any other failed pass: count it, notify,
-				// and keep the reserved drain budget spent even though nothing was
-				// dispatched, so the next trigger does not retry at once.
+				// Keep the retry throttle if a pre-send window check refused the
+				// attempt. Without a dispatch, other failures release the reservation.
 				if (
 					!producerDispatched &&
 					!PRODUCER_PROMPT_FIT_FAILURE_PATTERN.test(errorMsg)

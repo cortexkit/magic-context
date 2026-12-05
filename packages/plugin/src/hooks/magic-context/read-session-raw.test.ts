@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
@@ -14,7 +14,7 @@ import {
 } from "./read-session-raw";
 
 describe("raw session point lookup", () => {
-    it("uses the message-id part index with adversarial 100k-part session statistics", () => {
+    function checkPointLookup(fillers: number) {
         const db = new Database(":memory:");
         try {
             db.exec(`
@@ -43,7 +43,7 @@ describe("raw session point lookup", () => {
                     ('m-filler', 'session', 1, 1, '{"role":"user"}'),
                     ('m-target', 'session', 2, 2, '{"role":"assistant","finish":"stop"}');
                 WITH RECURSIVE seq(i) AS (
-                    SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 100000
+                    SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ${fillers}
                 )
                 INSERT INTO part
                     (id, message_id, session_id, time_created, time_updated, data)
@@ -55,8 +55,8 @@ describe("raw session point lookup", () => {
                     ('target-2', 'm-target', 'session', 3, 3, '{"type":"text","text":"second"}');
 
                 ANALYZE;
-                UPDATE sqlite_stat1 SET stat = '100002 1' WHERE idx = 'part_session_idx';
-                UPDATE sqlite_stat1 SET stat = '100002 100002 1'
+                UPDATE sqlite_stat1 SET stat = '${fillers + 2} 1' WHERE idx = 'part_session_idx';
+                UPDATE sqlite_stat1 SET stat = '${fillers + 2} ${fillers + 2} 1'
                     WHERE idx = 'part_message_id_id_idx';
                 ANALYZE sqlite_schema;
             `);
@@ -80,22 +80,30 @@ describe("raw session point lookup", () => {
             expect(pointPlan.some((detail) => /\bSCAN part\b/i.test(detail))).toBe(false);
             expect(pointPlan.join(" | ")).toContain("part_message_id_id_idx");
 
-            const scanStartedAt = performance.now();
-            db.prepare(legacySql).all("session", "m-target");
-            const scanMs = performance.now() - scanStartedAt;
-            const pointStartedAt = performance.now();
-            const target = readRawSessionMessageByIdFromDb(db, "session", "m-target");
-            const pointMs = performance.now() - pointStartedAt;
-
-            expect(target?.parts).toHaveLength(2);
-            // The query plans above are the proof that the point lookup never scans.
-            // The wall-clock comparison is only meaningful on a quiet machine: under
-            // load a single 100k-part scan can finish in a few milliseconds while an
-            // unrelated scheduler stall lands on the point lookup, so it is opt-in.
-            if (process.env.MC_PERF_GATE) expect(pointMs).toBeLessThan(scanMs);
+            // The index ranges, not the result counts, distinguish the work of
+            // these queries: the legacy plan visits all parts in the session.
+            expect(
+                db.prepare("SELECT COUNT(*) AS n FROM part WHERE session_id = ?").get("session"),
+            ).toEqual({ n: fillers + 2 });
+            expect(
+                db.prepare("SELECT COUNT(*) AS n FROM part WHERE message_id = ?").get("m-target"),
+            ).toEqual({ n: 2 });
+            const prepare = spyOn(db, "prepare");
+            try {
+                expect(
+                    readRawSessionMessageByIdFromDb(db, "session", "m-target")?.parts,
+                ).toHaveLength(2);
+                expect(prepare).toHaveBeenCalledWith(RAW_MESSAGE_PARTS_BY_ID_SQL);
+            } finally {
+                prepare.mockRestore();
+            }
         } finally {
             closeQuietly(db);
         }
+    }
+
+    it("uses the message-id part index with adversarial 100k-part session statistics", () => {
+        for (const fillers of [100, 100_000]) checkPointLookup(fillers);
     });
 });
 

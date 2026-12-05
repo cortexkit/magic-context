@@ -221,6 +221,11 @@ function startBackgroundCompartmentAgent(
     // raw-history reads, boundary validation and prompt fitting begin.
     const promise = new Promise<void>((resolve) => setTimeout(resolve, 0))
         .then(async () => {
+            // Disposal can remove the history provider before this timer fires.
+            if (deps.isHistorianInstanceDisposed?.()) {
+                updateSessionMeta(deps.db, deps.sessionId, { compartmentInProgress: false });
+                return;
+            }
             if (getHistoryHealQueue(deps.db, deps.sessionId).length) {
                 // Repair old gaps under the existing lease before taking another incremental snapshot.
                 // Publication queues the existing structural m[0] mutation for the next pass.

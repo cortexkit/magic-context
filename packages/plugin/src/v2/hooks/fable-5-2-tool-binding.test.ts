@@ -22,6 +22,21 @@ const THINKING = "SIGNED_AGAINST_THE_FIRST_TOOL_LIST";
 const BINDING_400 =
     'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header.';
 
+// OpenCode 2.4.3 wraps an Anthropic 400 this way in both failure events.
+function providerFailure(message: string) {
+    return {
+        type: "provider.invalid-request",
+        message,
+        status: 400,
+        response: {
+            body: JSON.stringify({
+                type: "error",
+                error: { type: "invalid_request_error", message },
+            }),
+        },
+    };
+}
+
 type Tools = SessionContext["tools"];
 type HostEvent = { type: string; data: Record<string, unknown> };
 
@@ -59,7 +74,7 @@ function eventBus() {
  * Serve a completed turn's signed thinking across two requests with the same
  * tools, apply `change` to every later request's tools, and serve one more.
  * With `rejection`, the host then reports that request's 400 as a
- * `session.error` and the user sends one more prompt.
+ * `session.execution.failed` and the user sends one more prompt.
  */
 async function serveAcrossToolChange(
     seed: number,
@@ -106,7 +121,7 @@ async function serveAcrossToolChange(
         let retried: string | undefined;
         if (rejection) {
             await events.emit({
-                type: "session.error",
+                type: "session.execution.failed",
                 data: { sessionID: f.session, error: rejection.error },
             });
             f.user("Please continue.", 1000);
@@ -160,9 +175,9 @@ test("OpenCode 2, claude-fable-5-2: a schema-only tool change strips the kept si
     expect(served.changed).not.toContain(THINKING);
 }, 60000);
 
-// Control for the recovery case below: a host `session.error` reaches the
+// Control for the recovery case below: a failed execution reaches the
 // OpenCode 2 recovery arm, which recognises the latest-turn thinking error.
-test("OpenCode 2, claude-fable-5-2: a session.error with the latest-turn thinking error arms its restore", async () => {
+test("OpenCode 2, claude-fable-5-2: a failed execution with the latest-turn thinking error arms its restore", async () => {
     const events = eventBus();
     const f = await oc2ContextFixture(52005, {
         area: "fable-5-2-tool-binding",
@@ -177,18 +192,12 @@ test("OpenCode 2, claude-fable-5-2: a session.error with the latest-turn thinkin
         await f.pass();
         expect(getThinkingBindingRecoveryTarget(f.db, f.session)).toBeNull();
         await events.emit({
-            type: "session.error",
+            type: "session.execution.failed",
             data: {
                 sessionID: f.session,
-                error: {
-                    name: "APIError",
-                    data: {
-                        message:
-                            "messages.3.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
-                        statusCode: 400,
-                        isRetryable: false,
-                    },
-                },
+                error: providerFailure(
+                    "messages.3.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
+                ),
             },
         });
         expect(getThinkingBindingRecoveryTarget(f.db, f.session)).toStartWith(
@@ -207,14 +216,7 @@ test("OpenCode 2, claude-fable-5-2: a session.error with the latest-turn thinkin
 // thinking on the rejected request.
 test("OpenCode 2, claude-fable-5-2: the next prompt after a binding 400 goes out without the rejected thinking", async () => {
     const served = await serveAcrossToolChange(52004, () => {}, {
-        error: {
-            name: "APIError",
-            data: {
-                message: BINDING_400,
-                statusCode: 400,
-                isRetryable: false,
-            },
-        },
+        error: providerFailure(BINDING_400),
     });
     expect(served.changed).toContain(THINKING);
     expect(served.retried).toBeDefined();
@@ -241,14 +243,8 @@ test("OpenCode 2, claude-fable-5-2: a session.step.failed with the binding 400 a
             type: "session.step.failed",
             data: {
                 sessionID: f.session,
-                error: {
-                    name: "APIError",
-                    data: {
-                        message: BINDING_400,
-                        statusCode: 400,
-                        isRetryable: false,
-                    },
-                },
+                assistantMessageID: "failed-step",
+                error: providerFailure(BINDING_400),
             },
         });
         expect(getThinkingBindingRecoveryTarget(f.db, f.session)).toBe(

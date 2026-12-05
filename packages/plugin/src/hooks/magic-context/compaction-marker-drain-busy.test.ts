@@ -16,7 +16,6 @@ import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import {
     appendCompartments,
     replaceAllCompartments,
@@ -45,6 +44,7 @@ import { createMessagesTransformHandler } from "../../plugin/messages-transform"
 import * as loggerModule from "../../shared/logger";
 import { SqliteAcquisitionBusyError } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
 import { MARKER_SUMMARY_TEXT, type MarkerUpdateOutcome } from "./compaction-marker-manager";
 import { readExecuteReclaimState } from "./execute-reclaim";
 import { clearInjectionCache, injectM0M1 } from "./inject-compartments";
@@ -390,10 +390,8 @@ async function sessionInToolLoop(name: string, shape = DEFAULT_SHAPE) {
             return result(error instanceof Error ? error : new Error(String(error)));
         } finally {
             logs.mockRestore();
-            // A healthy pass saves its last-good request from a deferred
-            // callback. Real steps are seconds apart, so let it run before the
-            // next pass, as it would on a real host.
-            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+            // Let the preceding pass save the request it served before sending another step.
+            await drainLastGoodSaves();
         }
     };
     const toolTagOf = (step: number) => {

@@ -85,7 +85,7 @@ test("dispatch divergence: missing tail and call count have explicit counts", ()
 		"row=1 expectedRows=4 actualRows=4 expectedRole=assistant actualRole=assistant expectedCalls=1 actualCalls=0",
 	);
 	expect(piPreparedStructureMismatch(changed, prepared)).toContain(
-		"comparison=count",
+		"comparison=call count",
 	);
 });
 

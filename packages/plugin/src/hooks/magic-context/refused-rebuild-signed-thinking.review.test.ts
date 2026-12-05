@@ -32,6 +32,7 @@ import { createTagger } from "../../features/magic-context/tagger";
 import { createMessagesTransformHandler } from "../../plugin/messages-transform";
 import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
 import { createDbLkgPersistence } from "./lkg-persist";
 import * as lkgRecoveryPrefix from "./lkg-recovery-prefix";
 import * as lkgServedMarker from "./lkg-served-marker";
@@ -389,9 +390,7 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
                 return { messages: output.messages, prompt };
             } finally {
                 log.mockRestore();
-                // A healthy pass saves its last-good request from a deferred
-                // callback; let it run before the next pass, as on a real host.
-                await new Promise<void>((resolve) => setTimeout(resolve, 10));
+                await drainLastGoodSaves();
             }
         },
         relevantLogs() {

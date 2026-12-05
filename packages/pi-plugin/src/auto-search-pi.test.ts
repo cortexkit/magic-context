@@ -15,6 +15,7 @@ import {
 	getAutoSearchHintDecisions,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
+import { AUTO_SEARCH_TIMEOUT_MS } from "@magic-context/core/hooks/magic-context/auto-search-deadline";
 import {
 	createAutoSearchReplayFixture,
 	replayHint,
@@ -960,16 +961,23 @@ describe("runAutoSearchHintForPi", () => {
 
 	it("aborts at the embedding checkpoint before an overdue search can scan vectors", async () => {
 		const db = createTestDb();
+		useSearchClock();
 		let observedAborted = false;
 		const embed = spyOn(
 			embeddingModule,
 			"embedTextForProject",
-		).mockImplementation(async () => {
-			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3100);
+		).mockImplementation(async (_project, _text, signal) => {
+			expect(signal?.aborted).toBe(false);
+			// Simulate synchronous embedding reaching the original deadline without
+			// running its timer; the checkpoint must abort before search resumes.
+			jest.setSystemTime(Date.now() + 1);
+			expect(signal?.aborted).toBe(false);
 			return null;
 		});
 		const search = spyOn(searchModule, "searchAutoHint").mockImplementation(
 			async (_db, _session, _project, prompt, options) => {
+				jest.setSystemTime(Date.now() + AUTO_SEARCH_TIMEOUT_MS - 1);
+				expect(options?.signal?.aborted).toBe(false);
 				await options?.embedQuery?.(prompt, options.signal);
 				observedAborted = options?.signal?.aborted ?? false;
 				return [memoryResult()];
@@ -984,9 +992,8 @@ describe("runAutoSearchHintForPi", () => {
 				messages,
 				entryIds: ["user"],
 				options: baseOptions,
-				ensureProjectRegistered: () =>
-					new Promise((resolve) => setTimeout(resolve, 2900)),
 			});
+			expect(embed).toHaveBeenCalledTimes(1);
 			expect(observedAborted).toBe(true);
 			expect(JSON.stringify(messages)).toBe(before);
 			expect(getAutoSearchHintDecisions(db, "ses-auto")[0]?.reason).toBe(
@@ -1002,14 +1009,12 @@ describe("runAutoSearchHintForPi", () => {
 	it("cold preparation is deferred and a later registered turn can hint", async () => {
 		snapshotSpy.mockReturnValue(null);
 		const db = createTestDb();
+		useSearchClock();
 		const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(
 			async () => [memoryResult()],
 		);
-		let release: (() => void) | undefined;
-		const preparation = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		let watchdog: ReturnType<typeof setTimeout> | undefined;
+		const preparation = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
 		try {
 			const messages = [userMessage("What's the current status ?", 1)];
 			const before = JSON.stringify(messages);
@@ -1019,22 +1024,24 @@ describe("runAutoSearchHintForPi", () => {
 				messages,
 				entryIds: ["user"],
 				options: baseOptions,
-				ensureProjectRegistered: () => preparation,
+				ensureProjectRegistered: () => {
+					entered.resolve();
+					return preparation.promise;
+				},
 			});
 			const result = await Promise.race([
 				pass.then(() => "served"),
-				new Promise<string>((resolve) => {
-					watchdog = setTimeout(() => resolve("watchdog"), 3500);
-				}),
+				flushSearch().then(() => "still waiting for registration"),
 			]);
 			expect(result).toBe("served");
 			expect(JSON.stringify(messages)).toBe(before);
 			expect(getAutoSearchHintDecisions(db, "ses-auto")[0]?.reason).toBe(
 				"empty",
 			);
-			release?.();
-			await pass;
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			jest.runOnlyPendingTimers();
+			await entered.promise;
+			preparation.resolve();
+			await flushSearch();
 			expect(spy).toHaveBeenCalledTimes(0);
 			snapshotSpy.mockReturnValue(
 				autoSearchTestSnapshot(baseOptions.projectPath),
@@ -1055,8 +1062,7 @@ describe("runAutoSearchHintForPi", () => {
 			expect(textOf(next[2])).toContain("<ctx-search-hint>");
 			expect(spy).toHaveBeenCalledTimes(1);
 		} finally {
-			release?.();
-			if (watchdog) clearTimeout(watchdog);
+			preparation.resolve();
 			spy.mockRestore();
 			closeQuietly(db);
 		}

@@ -196,7 +196,7 @@ test("OC2 runner rejects a plain-object media part while accepting host-created 
     }
 });
 
-test("plugin activation rejects a failed plugin with the host error before its deadline", async () => {
+test("plugin activation rejects a failed plugin with the host error", async () => {
 	const pluginRoot = mkdtempSync(join(tmpdir(), "mc-oc2-broken-plugin-"));
 	writeFileSync(
 		join(pluginRoot, "index.js"),
@@ -215,11 +215,11 @@ test("plugin activation rejects a failed plugin with the host error before its d
 			location: { directory: host.cwd },
 			model: { providerID: "openai", id: "mock-model" },
 		});
-		const started = Date.now();
+		// The unit test "failed plugin inventory must not open an event subscription"
+		// proves immediate failure without making this host run measure it.
 		await expect(
 			awaitPluginActivation(client, host.cwd, "broken-activation", 60_000),
 		).rejects.toThrow("deliberate broken plugin fixture");
-		expect(Date.now() - started).toBeLessThan(60_000);
 	} finally {
 		await host.stop();
 		rmSync(pluginRoot, { recursive: true, force: true });

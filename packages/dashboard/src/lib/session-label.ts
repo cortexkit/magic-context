@@ -1,3 +1,5 @@
+import { ownRecordValue } from "./own-record-value";
+
 /**
  * How a session is named on screen. A session with a human title shows the
  * title; a background run whose name is only `<owner>:<kind>-<id>` (Broca runs
@@ -40,7 +42,7 @@ export function runNameLabel(raw: string): SessionLabel {
   const owner = colon > 0 && !/\s/.test(raw.slice(0, colon)) ? raw.slice(0, colon) : null;
   const rest = owner ? raw.slice(colon + 1) : raw;
   const kind = /^([a-z]+)([-_])(.+)$/i.exec(rest);
-  const kindLabel = kind ? RUN_KINDS[kind[1].toLowerCase()] : undefined;
+  const kindLabel = kind ? ownRecordValue(RUN_KINDS, kind[1].toLowerCase()) : undefined;
   if (!kind || !kindLabel) return { name: raw, owner: null, id: null, tooltip: raw };
   // An Alfonso task id keeps its `bg_` prefix: that is the id people copy.
   let id = kind[2] === "_" ? rest : kind[3];

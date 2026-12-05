@@ -1,0 +1,10 @@
+{
+  "packages/e2e-tests/tests/idle-ttl-pending-drops.test.ts": {
+    "sleep-before-assert": 1,
+    "reason": "Real-host setup spaces two prompt requests; the first assertion reads the clock from a response that has already been served."
+  },
+  "packages/plugin/src/hooks/magic-context/module-transport.test.ts": {
+    "timed-negative": 1,
+    "reason": "Rust transform mode test; the mode is removed in 0.50, so this real-time check is not rewritten"
+  }
+}

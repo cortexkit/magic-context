@@ -67,7 +67,7 @@ test("a replayed native tag strip is admitted for an unsigned block, and the uns
 		// The pass decided the native bytes; a request still carrying the stored
 		// "§42§ Hello" was not prepared by it.
 		expect(mismatch(messages, signedHistory().providerPayload.items)).toContain(
-			"comparison=content",
+			"comparison=assistant text",
 		);
 	} finally {
 		db.close();
@@ -99,7 +99,7 @@ test.each([
 			replay.content.push(sibling.content[0]);
 			replay.providerPayload.items.push(sibling.providerPayload.items[0]);
 		}
-		expect(mismatch(messages, input)).toContain("comparison=content");
+		expect(mismatch(messages, input)).toContain("comparison=assistant text");
 	} finally {
 		db.close();
 	}

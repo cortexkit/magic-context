@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +39,7 @@ import {
     getMemoriesForList,
     ModuleMemoryAuthorityError,
 } from "../../features/magic-context/memory/storage-memory";
+import * as memoryEmbeddings from "../../features/magic-context/memory/storage-memory-embeddings";
 import { handleUntrustedLoad } from "../../plugin/embedding-bootstrap-helpers";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -303,8 +304,17 @@ const toolContext = (sessionID = "ses-memory", agent = "general") =>
 const dreamerToolContext = (directory: string, sessionID = "ses-dream") =>
     ({ sessionID, agent: DREAMER_AGENT, directory }) as never;
 
-function wait(ms = 0): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+function observeEmbeddingWrite(db: Database) {
+    const finished = Promise.withResolvers<boolean>();
+    const save = memoryEmbeddings.saveEmbeddingIfHashMatches;
+    const spy = spyOn(memoryEmbeddings, "saveEmbeddingIfHashMatches").mockImplementation(
+        (...args) => {
+            const saved = save(...args);
+            if (args[0] === db) finished.resolve(saved);
+            return saved;
+        },
+    );
+    return { finished: finished.promise, stop: () => spy.mockRestore() };
 }
 
 function getProjectMemoryEpoch(db: Database, projectPath: string): number {
@@ -668,8 +678,13 @@ describe("createCtxMemoryTools", () => {
             expect(result).toContain("Saved memory [ID:");
             expect(memory).toBeDefined();
             await started;
-            release?.();
-            await wait();
+            const write = observeEmbeddingWrite(db);
+            try {
+                release?.();
+                expect(await write.finished).toBe(true);
+            } finally {
+                write.stop();
+            }
 
             const row = db
                 .prepare(
@@ -1613,8 +1628,10 @@ describe("createCtxMemoryTools", () => {
         it("direct dreamer update starts a fresh embedding request", async () => {
             registerMemoryEmbeddingsForProject(db);
             let calls = 0;
+            const started = Promise.withResolvers<void>();
             installTestEmbeddingProvider(async () => {
                 calls++;
+                started.resolve();
                 return new Float32Array([3, 4]);
             });
             const memory = insertMemory(db, {
@@ -1627,7 +1644,7 @@ describe("createCtxMemoryTools", () => {
                 toolContext("ses-dreamer", DREAMER_AGENT),
             );
             expectAutomatedEdit(db, result, [memory]);
-            await wait();
+            await started.promise;
             expect(calls).toBe(1);
         });
         it("agent update drops an embedding result when a later revision changes the content", async () => {
@@ -1656,8 +1673,13 @@ describe("createCtxMemoryTools", () => {
             db.prepare(
                 "UPDATE memories SET content=?,normalized_hash=?,revision=revision+1 WHERE id=?",
             ).run("cache_ttl=30m", computeNormalizedHash("cache_ttl=30m"), memory.id);
-            release?.();
-            await wait();
+            const write = observeEmbeddingWrite(db);
+            try {
+                release?.();
+                expect(await write.finished).toBe(false);
+            } finally {
+                write.stop();
+            }
             expect(
                 db
                     .prepare("SELECT COUNT(*) AS n FROM memory_embeddings WHERE memory_id=?")

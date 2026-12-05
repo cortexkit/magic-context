@@ -23,6 +23,8 @@ import {
     ensureStorageDirectorySync,
     writeStorageFileAtomicSync,
 } from "@magic-context/core/shared/storage-permissions";
+import { helpHint } from "../lib/cli-help";
+import { commandTokens } from "../lib/cli-options";
 import {
     CLI_SCHEMA_FLOOR_VERSION,
     openExistingContextDatabase,
@@ -58,21 +60,21 @@ export interface MergeIdentityCliOptions {
 
 export function parseMergeIdentityArgs(args: string[]): MergeIdentityCliOptions {
     const values: Record<string, string> = {};
-    const switches = new Set(["--apply", "--force", "--dry-run", "--yes", "--verbose"]);
-    for (let i = 0; i < args.length; i++) {
-        const flag = args[i];
-        if (["--from", "--to", "--db", "--host-db", "--backup-root"].includes(flag)) {
-            const value = args[++i];
-            if (!value || value.startsWith("--")) throw new Error(`${flag} requires a value`);
+    const switches = new Set<string>();
+    for (const token of commandTokens("doctor merge-identities", args)) {
+        if (token.kind !== "option" || token.name === "--help" || token.name === "-h")
+            throw new Error(`Unknown doctor merge-identities option: ${token.raw}`);
+        const { name: flag, value } = token;
+        if (token.takesValue) {
+            if (!value) throw new Error(`${flag} requires a value`);
             if (values[flag]) throw new Error(`Repeated option: ${flag}`);
             values[flag] = value;
-        } else if (!switches.has(flag))
-            throw new Error(`Unknown doctor merge-identities option: ${flag}`);
+        } else switches.add(flag);
     }
     if (Boolean(values["--from"]) !== Boolean(values["--to"]))
         throw new Error("Supply both --from and --to");
-    const apply = args.includes("--apply") || args.includes("--yes");
-    if (apply && (!values["--from"] || args.includes("--dry-run")))
+    const apply = switches.has("--apply") || switches.has("--yes");
+    if (apply && (!values["--from"] || switches.has("--dry-run")))
         throw new Error("--apply requires --from/--to and cannot be combined with --dry-run");
     return {
         from: values["--from"],
@@ -82,8 +84,8 @@ export function parseMergeIdentityArgs(args: string[]): MergeIdentityCliOptions 
         backupRoot: values["--backup-root"],
         dryRun: !apply,
         yes: apply,
-        force: args.includes("--force"),
-        verbose: args.includes("--verbose"),
+        force: switches.has("--force"),
+        verbose: switches.has("--verbose"),
     };
 }
 
@@ -417,7 +419,15 @@ export interface MergeIdentityDeps {
 }
 
 export function runMergeIdentityCli(args: string[], deps: Partial<MergeIdentityDeps> = {}): number {
-    const options = parseMergeIdentityArgs(args);
+    let options: MergeIdentityCliOptions;
+    try {
+        options = parseMergeIdentityArgs(args);
+    } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        throw new Error(`${error.message}\n${helpHint("doctor merge-identities")}`, {
+            cause: error,
+        });
+    }
     if (options.from && !/^(git|dir):/.test(options.from)) {
         // A source folder names its historical folder key, even if it is now a git repo or gone.
         options.from = directoryFallback(options.from);

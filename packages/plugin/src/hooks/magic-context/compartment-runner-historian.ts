@@ -75,7 +75,12 @@ import {
     validateHistorianOutput,
 } from "./compartment-runner-validation";
 import { resolveHistorianProducerLimits } from "./derive-budgets";
-import { PRODUCER_PROMPT_FIT_FAILURE_PATTERN } from "./historian-prompt-fit";
+import {
+    type HistorianWindowSkip,
+    logSkippedHistorianWindow,
+    logSkippedHistorianWindows,
+    PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
+} from "./historian-prompt-fit";
 import { reportedProfile } from "./historian-turn-two-carrier";
 import {
     historianProducerReserve,
@@ -494,6 +499,142 @@ function isInstanceDisposal(
     );
 }
 
+function historianFallbackChain(args: {
+    model?: ModelInput;
+    fallbackModels?: readonly ModelInput[];
+    fallbackModelId?: string;
+}): ResolvedModelEntry[] {
+    const seen = new Set<string>();
+    const chain: ResolvedModelEntry[] = [];
+    const primary = toModelEntry(args.model);
+    for (const candidateInput of [
+        ...(args.fallbackModels ?? []),
+        ...(!primary && args.fallbackModelId ? [{ model: args.fallbackModelId }] : []),
+    ]) {
+        const candidate = toModelEntry(candidateInput);
+        if (!candidate) continue;
+        const key = `${candidate.model}\u0000${candidate.qualifier ?? ""}`;
+        if (!candidate.model || seen.has(key)) continue;
+        // Different variants of the same model are intentional attempts.
+        if (primary?.model === candidate.model && primary.qualifier === candidate.qualifier) {
+            continue;
+        }
+        seen.add(key);
+        chain.push(candidate);
+    }
+    return chain;
+}
+
+export function configuredHistorianFallbacks(args: {
+    model?: ModelInput;
+    fallbackModels?: readonly ModelInput[];
+}): ResolvedModelEntry[] | undefined {
+    const model = toModelEntry(args.model);
+    if (!model || !parseModelOverride(model.model)) return undefined;
+    return historianFallbackChain(args).filter((candidate) => parseModelOverride(candidate.model));
+}
+
+interface HistorianWindowDecisions {
+    skipped?: ReadonlyMap<number, HistorianWindowSkip>;
+    unfitHints?: ReadonlyMap<number, HistorianWindowSkip>;
+}
+
+function dispatchHistorianWindows(
+    args: { parentSessionId: string; model?: ModelInput; fallbackModels?: readonly ModelInput[] },
+    selected: ReturnType<typeof selectHiddenModelStart>,
+    decisions: HistorianWindowDecisions,
+    logRetryAfter: (message: string) => void,
+) {
+    const known = new Map(
+        Array.from(decisions.skipped?.values() ?? [], (skip) => [skip.modelKey, skip]),
+    );
+    const hints = new Map(
+        Array.from(decisions.unfitHints?.values() ?? [], (skip) => [skip.modelKey, skip]),
+    );
+    const cooling = new Map(hiddenModelCooldowns.live().map((entry) => [entry.model, entry]));
+
+    // Keep the normal retry-after selection. Skip known-unfit windows in its
+    // suffix. A hint can be wrong, so defer it only to a later, different model
+    // that is neither skipped nor cooling down. If the suffix has no attempt left,
+    // select again from the configured models that aren't known to be too small.
+    const plan = (start: typeof selected) => {
+        const fallbackChain = historianFallbackChain({
+            model: start.primary,
+            fallbackModels: start.fallbacks,
+        });
+        const chain = [toModelEntry(start.primary), ...fallbackChain];
+        const skipped = new Map<number, HistorianWindowSkip>();
+        const ready = new Set<string>();
+        for (let index = chain.length - 1; index >= 0; index--) {
+            const model = chain[index]?.model;
+            if (!model || !parseModelOverride(model)) continue;
+            const knownSkip = known.get(model);
+            const hint = hints.get(model);
+            if (knownSkip) skipped.set(index, knownSkip);
+            else if (hint && ready.size > (ready.has(model) ? 1 : 0)) {
+                skipped.set(index, hint);
+            } else if (!cooling.has(model)) ready.add(model);
+        }
+        return { ...start, fallbackChain, skipped, reselected: false };
+    };
+    const initial = plan(selected);
+    if (
+        !initial.skipped.has(0) ||
+        initial.fallbackChain.some(
+            (entry, index) => parseModelOverride(entry.model) && !initial.skipped.has(index + 1),
+        )
+    )
+        return initial;
+    const eligible = [args.model, ...(args.fallbackModels ?? [])].filter(
+        (candidate): candidate is ModelInput => {
+            const model = toModelEntry(candidate)?.model;
+            return model !== undefined && parseModelOverride(model) !== null && !known.has(model);
+        },
+    );
+    if (eligible.length === 0) return initial;
+
+    // First say why the original chain was given up (a model whose window is
+    // too small), then write the retry-pause lines of the replacement chain.
+    // The same provider and model can appear twice in a chain with different
+    // variants (reasoning levels), and a retry pause applies to the model, not
+    // the variant. So collect the pause lines first and write only those for
+    // models this pass will not send to: a line must never say "skipping X"
+    // when a later entry for X is the one that gets the request.
+    const retryNotes: { model: string; message: string }[] = [];
+    const rerun = plan(
+        selectHiddenModelStart(
+            eligible[0],
+            eligible.slice(1),
+            () => {},
+            (message, entry) => retryNotes.push({ model: entry.model, message }),
+        ),
+    );
+    const attempts = new Set(
+        [toModelEntry(rerun.primary), ...rerun.fallbackChain].flatMap((entry, index) =>
+            entry && parseModelOverride(entry.model) && !rerun.skipped.has(index)
+                ? [entry.model]
+                : [],
+        ),
+    );
+    const [nextModel] = attempts;
+    if (nextModel) {
+        for (const skip of initial.skipped.values()) {
+            logSkippedHistorianWindow(args.parentSessionId, skip, nextModel);
+        }
+    }
+    for (const { model, message } of retryNotes) {
+        if (!attempts.has(model)) logRetryAfter(message);
+    }
+    const retry = nextModel && cooling.get(nextModel);
+    if (retry && retry.until > Date.now()) {
+        shared.sessionLog(
+            args.parentSessionId,
+            `historian: trying ${retry.model} during retry-after until ${new Date(retry.until).toISOString()}: no other usable model is ready`,
+        );
+    }
+    return { ...rerun, reselected: true };
+}
+
 export async function runValidatedHistorianPass(args: {
     client: PluginContext["client"] | undefined;
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
@@ -519,6 +660,7 @@ export async function runValidatedHistorianPass(args: {
      * only when no historian primary was configured.
      */
     fallbackModels?: readonly ModelInput[];
+    windowDecisions?: HistorianWindowDecisions;
     callbacks?: HistorianProgressCallbacks;
     /** When true, run a second editor pass after successful historian output
      *  to clean low-signal U: lines and cross-compartment duplicates. If editor
@@ -536,10 +678,20 @@ export async function runValidatedHistorianPass(args: {
     turnOneStageKey?: string;
     recoverTurnOne?: boolean;
 }): Promise<ValidatedHistorianPassResult> {
+    const logHistorianRetryAfter = (message: string) =>
+        shared.sessionLog(args.parentSessionId, message);
+    const initialRetryNotes: string[] = [];
     const selected = selectHiddenModelStart(args.model, args.fallbackModels, (message) =>
-        shared.sessionLog(args.parentSessionId, message),
+        initialRetryNotes.push(message),
     );
-    args = { ...args, model: selected.primary, fallbackModels: selected.fallbacks };
+    const dispatchPlan =
+        args.windowDecisions &&
+        dispatchHistorianWindows(args, selected, args.windowDecisions, logHistorianRetryAfter);
+    if (!dispatchPlan?.reselected) {
+        for (const message of initialRetryNotes) logHistorianRetryAfter(message);
+    }
+    const start = dispatchPlan ?? selected;
+    args = { ...args, model: start.primary, fallbackModels: start.fallbacks };
     const withChild = (
         result: ValidatedHistorianPassResult,
         run: HistorianRunResult,
@@ -547,12 +699,19 @@ export async function runValidatedHistorianPass(args: {
         result.ok
             ? { ...result, retainedChild: run.retained, reportedProfile: run.reportedProfile }
             : result;
-    const firstRun = await runHistorianPrompt({
-        ...args,
-        dumpLabel: `${args.dumpLabelBase}-initial`,
-        modelOverride: args.model,
-        agentId: args.agentId,
-    });
+    const skippedPrimary = dispatchPlan?.skipped.get(0);
+    const firstRun: HistorianRunResult = skippedPrimary
+        ? {
+              ok: false,
+              error: skippedPrimary.reason,
+              failureReason: skippedPrimary.reason,
+          }
+        : await runHistorianPrompt({
+              ...args,
+              dumpLabel: `${args.dumpLabelBase}-initial`,
+              modelOverride: args.model,
+              agentId: args.agentId,
+          });
     if (!firstRun.ok || !firstRun.result) {
         if (
             firstRun.failureReason === "outcome_unknown" ||
@@ -581,6 +740,7 @@ export async function runValidatedHistorianPass(args: {
             };
         return runFallbackHistorianPass({
             ...args,
+            dispatchPlan,
             prompt: args.prompt,
             error: firstRun.error ?? "historian run failed",
             failureReason: firstRun.failureReason ?? "provider_error",
@@ -649,6 +809,7 @@ export async function runValidatedHistorianPass(args: {
             };
         return runFallbackHistorianPass({
             ...args,
+            dispatchPlan,
             prompt: repairPrompt,
             error: repairRun.error ?? "historian repair run failed",
             failureReason: repairRun.failureReason ?? "provider_error",
@@ -686,6 +847,7 @@ export async function runValidatedHistorianPass(args: {
 
     return runFallbackHistorianPass({
         ...args,
+        dispatchPlan,
         prompt: repairPrompt,
         error: repairValidation.error ?? "invalid compartment output",
         failureReason: repairValidation.error ?? "parse_failed",
@@ -1407,6 +1569,7 @@ async function runFallbackHistorianPass(args: {
      */
     fallbackModelId?: string;
     callbacks?: HistorianProgressCallbacks;
+    dispatchPlan?: ReturnType<typeof dispatchHistorianWindows>;
     agentId?: string;
     error: string;
     failureReason?: string;
@@ -1425,25 +1588,7 @@ async function runFallbackHistorianPass(args: {
     // exactly the path a misconfigured/empty-returning primary needs, since an
     // empty-but-successful response never throws and so never triggers the
     // throw-based chain inside the prompt call.
-    const seen = new Set<string>();
-    const chain: ResolvedModelEntry[] = [];
-    const primary = toModelEntry(args.model);
-    for (const candidateInput of [
-        ...(args.fallbackModels ?? []),
-        ...(!primary && args.fallbackModelId ? [{ model: args.fallbackModelId }] : []),
-    ]) {
-        const candidate = toModelEntry(candidateInput);
-        if (!candidate) continue;
-        const key = `${candidate.model}\u0000${candidate.qualifier ?? ""}`;
-        if (!candidate.model || seen.has(key)) continue;
-        // Do not repeat the primary attempt, but keep the same model when its
-        // fallback intentionally selects a different variant.
-        if (primary?.model === candidate.model && primary.qualifier === candidate.qualifier) {
-            continue;
-        }
-        seen.add(key);
-        chain.push(candidate);
-    }
+    const chain = args.dispatchPlan?.fallbackChain ?? historianFallbackChain(args);
     if (chain.length === 0) {
         return {
             ok: false,
@@ -1457,7 +1602,13 @@ async function runFallbackHistorianPass(args: {
     for (let i = 0; i < chain.length; i += 1) {
         const modelOverride = chain[i];
         const modelId = modelOverride.model;
-        if (!parseModelOverride(modelId)) continue;
+        if (args.dispatchPlan?.skipped.has(i + 1) || !parseModelOverride(modelId)) continue;
+        logSkippedHistorianWindows(
+            args.parentSessionId,
+            args.dispatchPlan?.skipped,
+            i + 1,
+            modelId,
+        );
 
         const isSessionModelLastResort = modelId === args.fallbackModelId && i === chain.length - 1;
         shared.sessionLog(

@@ -116,8 +116,11 @@ try {
         reads = 0;
         await measure(`V2-3 ${size} events`, 1, async () => {
             await storage.set("version-check-at", Date.now());
-            const checks = startUpdateChecks({ storage, event: { subscribe: async function* () { for (let i = 0; i < size; i++) yield {}; } } }, async () => null);
-            await checks.done;
+            const drained = Promise.withResolvers<void>();
+            const checks = startUpdateChecks({ storage, event: { subscribe: async function* () { for (let i = 0; i < size; i++) yield {}; drained.resolve(); } } }, async () => null);
+            await drained.promise;
+            // The worker reconnects after EOF, so dispose after the measured batch is drained.
+            await checks.dispose();
         });
         console.log(`V2-3 storage reads=${reads}`);
         pool.close(); reader.close(); writer.close(); storageDB.close();

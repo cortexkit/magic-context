@@ -53,6 +53,7 @@ import { type PromptIO, promptIO } from "../lib/prompts";
 import { compareSemverPrecedence } from "./doctor-opencode2-cache";
 
 const MIN_OMP_VERSION = "17.1.7";
+const MIN_OMP_CODEX_WEBSOCKET_VERSION = "18.4.4";
 const OMP_PLUGIN_UPGRADE = `Run \`omp plugin install ${OMP_PLUGIN_PACKAGE}@latest\`, then restart running Oh My Pi sessions.`;
 type Status = "pass" | "warn" | "fail" | "info";
 interface PluginVersions {
@@ -216,6 +217,16 @@ async function runHealthChecks(options: {
     } else {
         const version = options.deps.getOmpVersion(omp.path);
         ompVersion = version;
+        if (
+            !isOlderThan(version, MIN_OMP_VERSION) &&
+            isOlderThan(version, MIN_OMP_CODEX_WEBSOCKET_VERSION)
+        ) {
+            add(
+                results,
+                "warn",
+                `Oh My Pi ${version}: Magic Context refuses ChatGPT (Codex) WebSocket follow-ups on this version. Run \`omp update\` or turn off WebSockets with \`omp config set providers.openaiWebsockets off\`.`,
+            );
+        }
         const plugins = options.deps.listOmpPlugins(omp.path);
         if (!plugins) {
             add(results, "fail", "`omp plugin list --json` failed or returned invalid JSON");

@@ -1941,6 +1941,330 @@ it("persists a boundary-only marker for a fully filtered Pi head without spawnin
 });
 
 describe("Pi historian prompt sized to the producer window", () => {
+	it("keeps the first Pi variant when the only alternative is the same hinted model", async () => {
+		const model = "test/registry-variants";
+		const { db, runner } = await runHistorianWith({
+			outputs: [successXml()],
+			historianModel: model,
+			thinkingLevel: "low",
+			fallbackModels: [{ model, qualifier: "high" }],
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: () => 16_384,
+			resolveHostOutputLimit: () => 2_048,
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual([model]);
+			expect(runner.run.mock.calls[0]?.[0].thinkingLevel).toBe("low");
+			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+				0,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("after a first-pass skip records the last real Pi fallback failure", async () => {
+		const first = {
+			ok: false as const,
+			reason: "model_failed" as const,
+			error: "context window exceeded",
+			durationMs: 1,
+		};
+		const last = {
+			ok: false as const,
+			reason: "parse_failed" as const,
+			error: "fallback transport returned an invalid payload",
+			durationMs: 1,
+		};
+		const capture = async (window: number | undefined) => {
+			const runner = runnerReturning(
+				window === undefined ? [first, first, last] : [first, last],
+			);
+			const { db } = await runHistorianWith({
+				runner,
+				historianModel: "test/failure-primary",
+				fallbackModels: ["test/fail-first", "test/fail-last"],
+				producerContextLimits: new Map(),
+				resolveHostContextLimit: (key) =>
+					key.endsWith("primary") ? window : 120_000,
+				resolveHostOutputLimit: () => 2_048,
+			});
+			try {
+				return {
+					accounts: getHistorianFailureState(db, "ses-historian"),
+					reason: latestHistorianFailureReason(db),
+					requests: JSON.stringify(
+						runner.run.mock.calls.slice(window === undefined ? 1 : 0),
+					),
+					models: attemptedModels(runner),
+				};
+			} finally {
+				closeQuietly(db);
+			}
+		};
+		const skipped = await capture(16_384);
+		const unskipped = await capture(undefined);
+		expect(skipped.models).toEqual(["test/fail-first", "test/fail-last"]);
+		expect(skipped.requests).toBe(unskipped.requests);
+		expect(skipped.accounts.failureCount).toBe(1);
+		expect(skipped.accounts.lastError).toBe(
+			`subagent run failed (parse_failed): ${last.error}`,
+		);
+		expect(skipped.reason).toBe("parse_failed");
+		expect(unskipped.accounts.lastError).toBe(
+			`subagent run failed (model_failed): ${first.error}`,
+		);
+	});
+
+	it("after a Pi first-pass skip records the fallback's invalid output", async () => {
+		const { db, runner } = await runHistorianWith({
+			outputs: [
+				'<compartment start="5000" end="5001" title="Wrong range"><p1>Cannot map.</p1></compartment>',
+			],
+			historianModel: "test/bad-output-primary",
+			fallbackModels: ["test/bad-output-fallback"],
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: (key) =>
+				key.endsWith("primary") ? 16_384 : 120_000,
+			resolveHostOutputLimit: () => 2_048,
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual(["test/bad-output-fallback"]);
+			const failure = getHistorianFailureState(db, "ses-historian");
+			expect(failure.failureCount).toBe(1);
+			expect(failure.lastError).toContain(
+				"Historian returned invalid compartment output: Compartment range 5000-5001 does not map",
+			);
+			expect(latestHistorianFailureReason(db)).toBe(failure.lastError);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("keeps known Pi sizing when the registry advertises a below-floor hint", async () => {
+		const capture = async (window: number | undefined, fallbacks: string[]) => {
+			const notices: string[] = [];
+			const { db, runner } = await runHistorianWith({
+				outputs: [successXml()],
+				historianModel: "test/parity-known",
+				fallbackModels: fallbacks,
+				historianContextLimit: 40_000,
+				producerContextLimits: new Map(),
+				resolveHostContextLimit: (key) =>
+					key.endsWith("known") ? window : 120_000,
+				resolveHostOutputLimit: () => 2_048,
+				notifyIssue: (notice) => {
+					notices.push(notice);
+				},
+			});
+			try {
+				return {
+					requests: JSON.stringify(runner.run.mock.calls),
+					models: attemptedModels(runner),
+					notices,
+					failures: getHistorianFailureState(db, "ses-historian").failureCount,
+				};
+			} finally {
+				closeQuietly(db);
+			}
+		};
+		for (const fallbacks of [[], ["test/parity-large"]]) {
+			const baseline = await capture(undefined, fallbacks);
+			expect(baseline.models).toEqual(["test/parity-known"]);
+			expect(baseline.failures).toBe(0);
+			expect(await capture(16_384, fallbacks)).toEqual(baseline);
+		}
+	});
+
+	it("skips a below-floor Pi registry hint and uses the configured fallback", async () => {
+		const runner = runnerReturning([successXml(), successXml()]);
+		const notifyIssue = mock(async (_message: string) => {});
+		const log = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+		const fixture = (
+			smallWindow: number | undefined,
+		): Parameters<typeof runHistorianWith>[0] => ({
+			notifyIssue,
+			readBranchEntries: () =>
+				Array.from({ length: 6 }, (_, index) => ({
+					type: "message",
+					id: `entry-${index + 1}`,
+					message: { role: index % 2 === 0 ? "user" : "assistant" },
+				})),
+			historianModel: "test/registry-small",
+			fallbackModels: ["test/registry-large"],
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: (key) =>
+				key.endsWith("small") ? smallWindow : 120_000,
+			resolveHostOutputLimit: (key) => (key.endsWith("small") ? 2_048 : 8_192),
+			twoPass: true,
+		});
+		try {
+			const { db } = await runHistorianWith({ ...fixture(16_384), runner });
+			try {
+				expect(attemptedModels(runner)).toEqual([
+					"test/registry-large",
+					"test/registry-small",
+				]);
+				expect(
+					runner.run.mock.calls.map(([options]) => options.accountingSubagent),
+				).toEqual(["historian", "historian_editor"]);
+				// With no trusted window, Pi uses a 32K output cap. A skipped primary
+				// carries the same cap to the fallback as a refusal would.
+				expect(runner.run.mock.calls[0]?.[0].maxOutputTokens).toBe(32_000);
+				expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+					0,
+				);
+				expect(notifyIssue).not.toHaveBeenCalled();
+				const messages = log.mock.calls.map(([, message]) => message);
+				expect(
+					messages.filter((message) =>
+						message.includes("below the plausibility floor"),
+					),
+				).toEqual([
+					expect.stringContaining(
+						"published context=16384 input=unknown output=2048 is below the plausibility floor and treated as a hint; using test/registry-large",
+					),
+				]);
+			} finally {
+				closeQuietly(db);
+			}
+			const refused = runnerReturning([
+				new Error("context window exceeded"),
+				successXml(),
+				successXml(),
+			]);
+			const { db: control } = await runHistorianWith({
+				...fixture(undefined),
+				runner: refused,
+			});
+			try {
+				expect(attemptedModels(refused)).toEqual([
+					"test/registry-small",
+					"test/registry-large",
+					"test/registry-small",
+				]);
+				expect(JSON.stringify(runner.run.mock.calls)).toBe(
+					JSON.stringify(refused.run.mock.calls.slice(1)),
+				);
+			} finally {
+				closeQuietly(control);
+			}
+		} finally {
+			log.mockRestore();
+		}
+	});
+
+	it("sends a lone below-floor Pi registry hint exactly like a missing registry entry", async () => {
+		const run = async (window: number | undefined) => {
+			const { db, runner } = await runHistorianWith({
+				outputs: [successXml()],
+				historianModel: "test/registry-lone",
+				producerContextLimits: new Map(),
+				resolveHostContextLimit: () => window,
+				resolveHostOutputLimit: () => 2_048,
+			});
+			try {
+				expect(attemptedModels(runner)).toEqual(["test/registry-lone"]);
+				expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+				expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+					0,
+				);
+				return runner.run.mock.calls.map(([options]) =>
+					JSON.stringify(options),
+				);
+			} finally {
+				closeQuietly(db);
+			}
+		};
+		expect(await run(16_384)).toEqual(await run(undefined));
+	});
+
+	it("bypasses a below-floor Pi fallback after the primary refuses", async () => {
+		const runner = runnerReturning([
+			new Error("context window exceeded"),
+			successXml(),
+		]);
+		const { db } = await runHistorianWith({
+			runner,
+			fallbackModels: ["test/pi-fallback-small", "test/pi-fallback-large"],
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: (key) =>
+				key.endsWith("small") ? 16_384 : 120_000,
+			resolveHostOutputLimit: (key) => (key.endsWith("small") ? 2_048 : 8_192),
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual([
+				"test/model",
+				"test/pi-fallback-large",
+			]);
+			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+			expect(getHistorianFailureState(db, "ses-historian").failureCount).toBe(
+				0,
+			);
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("keeps Pi fallback request bytes and the run-wide cap when nothing is skipped", async () => {
+		const runner = runnerReturning([
+			new Error("context window exceeded"),
+			successXml(),
+		]);
+		const log = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+		const { db } = await runHistorianWith({
+			runner,
+			historianModel: "test/parity-primary",
+			fallbackModels: ["test/parity-fallback"],
+			fallbackModelId: "test/parity-session",
+			producerContextLimits: new Map(),
+			resolveHostContextLimit: (key) =>
+				key.endsWith("session") ? 52_000 : 160_000,
+			resolveHostOutputLimit: (key) =>
+				key.endsWith("primary") ? 8_192 : 2_048,
+			beforeRun: (database) => {
+				const projectPath = resolveProjectIdentity(process.cwd());
+				for (let index = 0; index < 150; index++) {
+					insertMemory(database, {
+						projectPath,
+						category: "ARCHITECTURE",
+						content: `Parity fact ${index}: ${"the ledger records changes before caching ".repeat(12)}`,
+					});
+				}
+			},
+		});
+		try {
+			expect(attemptedModels(runner)).toEqual([
+				"test/parity-primary",
+				"test/parity-fallback",
+			]);
+			const requests = runner.run.mock.calls.map(([options]) => options);
+			expect(requests.map((options) => options.maxOutputTokens)).toEqual([
+				8_192, 8_192,
+			]);
+			expect(requests[0].userMessage).toBe(requests[1].userMessage);
+			expect(requests[0].systemPrompt).toBe(requests[1].systemPrompt);
+			expect(getCompartments(db, "ses-historian")).toHaveLength(1);
+			expect(
+				log.mock.calls.some(([, message]) =>
+					message.startsWith(
+						"historian prompt fit: sized to test/parity-primary",
+					),
+				),
+			).toBe(true);
+			if (process.env.MC_1068_WIRE_REPORT === "1") {
+				const digest = new Bun.CryptoHasher("sha256")
+					.update(JSON.stringify(requests))
+					.digest("hex");
+				console.log(`historian wire digest ${digest}`);
+			}
+		} finally {
+			log.mockRestore();
+			closeQuietly(db);
+		}
+	});
+
 	it("counts a window too small for the fixed prompt as one failure and backs off until the window changes", async () => {
 		const db = createTestDb();
 		const holderId = "unfit-holder";

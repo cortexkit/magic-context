@@ -40,6 +40,7 @@ interface HostEntry {
 
 interface PackageJson {
 	name?: unknown;
+	version?: unknown;
 	exports?: unknown;
 	main?: unknown;
 	module?: unknown;
@@ -72,29 +73,40 @@ function readPackageJson(path: string): PackageJson | undefined {
 	}
 }
 
-function nearestPackageName(entryPath: string): string | undefined {
+function nearestPackageJson(entryPath: string): PackageJson | undefined {
 	let directory = dirname(entryPath);
 	const root = parse(directory).root;
 	while (true) {
 		const packagePath = join(directory, "package.json");
-		if (existsSync(packagePath)) {
-			const name = readPackageJson(packagePath)?.name;
-			return typeof name === "string" ? name : undefined;
-		}
+		if (existsSync(packagePath)) return readPackageJson(packagePath);
 		if (directory === root) return undefined;
 		directory = dirname(directory);
 	}
+}
+
+/** Use the running host's package, not an Oh My Pi installation found on PATH. */
+export function resolveOmpHostVersion(): string | undefined {
+	for (const entry of hostEntries()) {
+		const manifest = nearestPackageJson(entry.resolvedPath);
+		if (manifest?.name !== OMP_HOST_PACKAGE) continue;
+		const version = manifest.version;
+		// The compatibility cutoff is for stable releases; never log arbitrary manifest text.
+		return typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version)
+			? version
+			: undefined;
+	}
+	return undefined;
 }
 
 function packageNameDetection(
 	entries: readonly HostEntry[],
 ): PiHarnessDetection | undefined {
 	for (const entry of entries) {
-		const packageName = nearestPackageName(entry.resolvedPath);
+		const packageName = nearestPackageJson(entry.resolvedPath)?.name;
 		if (packageName === OMP_HOST_PACKAGE) {
 			return { kind: "omp", via: "package-name" };
 		}
-		if (packageName !== undefined && PI_HOST_PACKAGES.has(packageName)) {
+		if (typeof packageName === "string" && PI_HOST_PACKAGES.has(packageName)) {
 			return { kind: "pi", via: "package-name" };
 		}
 	}

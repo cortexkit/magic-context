@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +22,7 @@ import * as transformModule from "../../hooks/magic-context/transform";
 import type { MessageLike } from "../../hooks/magic-context/transform-operations";
 import { Database } from "../../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { drainLastGoodSaves } from "./__tests__/oc2-context.fixture";
 import { registerContext } from "./context";
 import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
@@ -174,19 +175,27 @@ async function createFixture(): Promise<Fixture> {
         async pass({ busted, prompt = "Host prompt, version one.", rust = false }) {
             nextBusted = busted;
             nextRust = rust;
-            await hook!({
-                sessionID: SESSION,
-                model: { providerID: "openai", id: "gpt-4.1", limit: { context: 1_000_000 } },
-                agent: "build",
-                system: [{ type: "text", text: prompt }],
-                options: {},
-                tools: {
-                    ctx_reduce: { description: "reduce", input: { type: "object" } },
-                    read: { description: "read file", input: { type: "object" } },
-                },
-                messages: structuredClone(messages),
-            } as SessionContext);
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            try {
+                await hook!({
+                    sessionID: SESSION,
+                    model: { providerID: "openai", id: "gpt-4.1", limit: { context: 1_000_000 } },
+                    agent: "build",
+                    system: [{ type: "text", text: prompt }],
+                    options: {},
+                    tools: {
+                        ctx_reduce: { description: "reduce", input: { type: "object" } },
+                        read: { description: "read file", input: { type: "object" } },
+                    },
+                    messages: structuredClone(messages),
+                } as SessionContext);
+                // Admission binds decisions through a zero-delay writer. Complete
+                // that write before a later request can bind another response.
+                jest.advanceTimersByTime(0);
+                await drainLastGoodSaves();
+            } finally {
+                jest.useRealTimers();
+            }
         },
         reply(finish = "tool-calls") {
             const id = `msg_reply_${String(++replies).padStart(3, "0")}`;

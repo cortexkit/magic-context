@@ -68,6 +68,9 @@ export interface PiChainState {
 	anchor?: PiChainAnchor;
 }
 
+export const PI_CHAIN_NO_COMPLETED_RESPONSE =
+	"no completed managed response is recorded for this continuation";
+
 /** Only these Oh My Pi serializers chain requests through previous_response_id. */
 export function piChainCapableApi(api: unknown): boolean {
 	return (
@@ -231,11 +234,7 @@ export function piExpandChainedRequest(
 ):
 	| { payload: Record<string, unknown>; input: unknown[] }
 	| { refusal: string } {
-	if (!anchor)
-		return {
-			refusal:
-				"no completed managed response is recorded for this continuation",
-		};
+	if (!anchor) return { refusal: PI_CHAIN_NO_COMPLETED_RESPONSE };
 	// After a later admitted request the response is stale, except for that
 	// request's own pass resending its admitted continuation; the fence's byte
 	// identity check then requires the resend to be unchanged.

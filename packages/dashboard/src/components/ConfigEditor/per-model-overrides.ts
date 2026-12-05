@@ -1,3 +1,6 @@
+import { ownRecordValue } from "../../lib/own-record-value";
+import { configDefault } from "./config-schema";
+
 export const PER_MODEL_KEYS = [
   "cache_ttl",
   "execute_threshold_percentage",
@@ -14,6 +17,10 @@ export function modelValues(value: unknown): Record<string, unknown> {
     : value === undefined
       ? {}
       : { default: value };
+}
+
+export function modelCellValue(value: unknown, model: string): unknown {
+  return ownRecordValue(modelValues(value), model);
 }
 
 export function overrideModels(values: PerModelValues): string[] {
@@ -59,5 +66,3 @@ export function removeModelRow(values: PerModelValues, model: string): PerModelV
 export function addModelRow(rows: string[], model: string): string[] {
   return model && model !== "default" && !rows.includes(model) ? [...rows, model] : rows;
 }
-
-import { configDefault } from "./config-schema";

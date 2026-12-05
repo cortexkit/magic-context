@@ -14,6 +14,7 @@ export async function captureProviderRequest(args: {
 	systemPrompt: string;
 	tools: Context["tools"];
 	beforeRequest: (payload: unknown) => unknown | Promise<unknown>;
+	onSerialized?: () => void;
 	signal?: AbortSignal;
 }): Promise<string | undefined> {
 	let body: string | undefined;
@@ -33,6 +34,7 @@ export async function captureProviderRequest(args: {
 		fetch: Object.assign(
 			async (...[_url, init]: Parameters<typeof fetch>) => {
 				body = String(init?.body);
+				args.onSerialized?.();
 				return new Response("synthetic provider error after request capture", {
 					status: 400,
 				});

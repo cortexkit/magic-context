@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { getSubagentInvocations } from "../../features/magic-context/storage-sub
 import type { PluginContext } from "../../plugin/types";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { recordPromptSessionError } from "../../shared/prompt-async-transport";
+import { startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
 import {
@@ -20,6 +21,27 @@ import { estimateTokens } from "./read-session-formatting";
 
 const tempDirs: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
+
+async function withHistorianClock<T>(
+    run: (clock: ReturnType<typeof startSqliteRetryClock>) => Promise<T>,
+    deliverOnSchedule?: (delay: number) => boolean,
+): Promise<T> {
+    const epoch = Date.now();
+    const clock = startSqliteRetryClock((delay) => {
+        // A selected timer becomes runnable only after the code registers it.
+        if (deliverOnSchedule?.(delay)) queueMicrotask(() => void clock.advance(delay));
+    });
+    const wall = spyOn(Date, "now").mockImplementation(() => epoch + performance.now());
+    try {
+        return await run(clock);
+    } finally {
+        wall.mockRestore();
+        clock.restore();
+    }
+}
+
+// The fake host replies through the production status poll, not a real delay.
+const deliverHostPoll = (delay: number) => delay === 1_000;
 
 afterEach(() => {
     clearModelsDevCache();
@@ -106,7 +128,7 @@ test("OpenCode 1 records the configured model and session.error when a child has
         session: {
             create: async () => ({ data: { id: "child-model-refusal" } }),
             promptAsync: async () => {
-                setTimeout(() => recordPromptSessionError("child-model-refusal", hostError), 10);
+                recordPromptSessionError("child-model-refusal", hostError);
                 return { data: undefined };
             },
             status: async () => ({ data: {} }),
@@ -117,19 +139,21 @@ test("OpenCode 1 records the configured model and session.error when a child has
         },
     } as unknown as PluginContext["client"];
 
-    await runValidatedHistorianPass({
-        client,
-        db,
-        parentSessionId: "parent-model-refusal",
-        sessionDirectory: directory,
-        prompt: "Messages 1-1:\n1: U: preserve this",
-        timeoutMs: 5_000,
-        model: { model, sourceConfigKey: "historian.opencode.model" },
-        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
-        priorCompartments: [],
-        sequenceOffset: 0,
-        dumpLabelBase: "model-refusal",
-    });
+    const start = () =>
+        runValidatedHistorianPass({
+            client,
+            db,
+            parentSessionId: "parent-model-refusal",
+            sessionDirectory: directory,
+            prompt: "Messages 1-1:\n1: U: preserve this",
+            timeoutMs: 5_000,
+            model: { model, sourceConfigKey: "historian.opencode.model" },
+            chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+            priorCompartments: [],
+            sequenceOffset: 0,
+            dumpLabelBase: "model-refusal",
+        });
+    await withHistorianClock(start, deliverHostPoll);
 
     const [row] = getSubagentInvocations(db, "parent-model-refusal");
     expect(row).toMatchObject({
@@ -150,29 +174,41 @@ test("a resolving timed-out historian prompt is archived and recorded as timed_o
     const abort = mock(async () => ({}));
     const update = mock(async () => ({}));
     const remove = mock(async () => ({}));
+    const listening = Promise.withResolvers<void>();
     const client = {
         session: {
             create: async () => ({ data: { id: "child-timeout" } }),
             prompt: ({ signal }: { signal: AbortSignal }) =>
-                new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve())),
+                new Promise<void>((resolve) => {
+                    signal.addEventListener("abort", () => resolve());
+                    listening.resolve();
+                }),
             messages: async () => ({ data: [] }),
             abort,
             update,
             delete: remove,
         },
     } as unknown as PluginContext["client"];
-    await runValidatedHistorianPass({
-        client,
-        db,
-        parentSessionId: "parent-timeout",
-        sessionDirectory: directory,
-        prompt: "Messages 1-1:\n1: U: preserve this",
-        timeoutMs: 20,
-        model: { model: "provider/timeout-model", sourceConfigKey: "historian.opencode.model" },
-        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
-        priorCompartments: [],
-        sequenceOffset: 0,
-        dumpLabelBase: "timeout",
+    const start = () =>
+        runValidatedHistorianPass({
+            client,
+            db,
+            parentSessionId: "parent-timeout",
+            sessionDirectory: directory,
+            prompt: "Messages 1-1:\n1: U: preserve this",
+            timeoutMs: 20,
+            model: { model: "provider/timeout-model", sourceConfigKey: "historian.opencode.model" },
+            chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+            priorCompartments: [],
+            sequenceOffset: 0,
+            dumpLabelBase: "timeout",
+        });
+    await withHistorianClock(async (clock) => {
+        const run = start();
+        // Reach the same timeout only once the transport can receive its abort.
+        await Promise.race([listening.promise, run]);
+        await clock.advance(20);
+        return run;
     });
     const rows = getSubagentInvocations(db, "parent-timeout");
     expect(rows[0]?.status).toBe("timed_out");
@@ -193,6 +229,7 @@ test("a timed-out primary historian falls back to the next model and publishes i
     const db = openDatabase();
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const attempted: string[] = [];
+    const listening = Promise.withResolvers<void>();
     const executor: HiddenCompletionExecutor = {
         capabilities: { tools: false, harness: "opencode" },
         open: async (request) => {
@@ -210,6 +247,7 @@ test("a timed-out primary historian falls back to the next model and publishes i
                 request.signal?.addEventListener("abort", () =>
                     reject(new Error("request aborted")),
                 );
+                listening.resolve();
             });
         },
         collect: async () => ({
@@ -221,22 +259,29 @@ test("a timed-out primary historian falls back to the next model and publishes i
         close: async () => {},
     };
 
-    const result = await runValidatedHistorianPass({
-        client: undefined,
-        hiddenCompletionExecutor: executor,
-        db,
-        parentSessionId: "parent-timeout-fallback",
-        sessionDirectory: directory,
-        prompt: "Messages 1-1:\n1: U: preserve this",
-        timeoutMs: 20,
-        model: { model: "prov/primary" },
-        fallbackModels: [{ model: "prov/fallback" }],
-        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
-        priorCompartments: [],
-        sequenceOffset: 0,
-        dumpLabelBase: "timeout-fallback",
-    });
+    const start = () =>
+        runValidatedHistorianPass({
+            client: undefined,
+            hiddenCompletionExecutor: executor,
+            db,
+            parentSessionId: "parent-timeout-fallback",
+            sessionDirectory: directory,
+            prompt: "Messages 1-1:\n1: U: preserve this",
+            timeoutMs: 20,
+            model: { model: "prov/primary" },
+            fallbackModels: [{ model: "prov/fallback" }],
+            chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+            priorCompartments: [],
+            sequenceOffset: 0,
+            dumpLabelBase: "timeout-fallback",
+        });
 
+    const result = await withHistorianClock(async (clock) => {
+        const run = start();
+        await Promise.race([listening.promise, run]);
+        await clock.advance(20);
+        return run;
+    });
     expect(attempted).toEqual(["prov/primary", "prov/fallback"]);
     expect(result.ok).toBe(true);
     expect(result.compartments?.[0]?.content).toContain("Fallback kept this.");
@@ -252,7 +297,8 @@ test("a free-model retry error falls back in a fresh historian child without acc
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
     const db = openDatabase();
-    const attempted: string[] = [];
+    const attempted: Array<{ model: string; child: string }> = [];
+    let statusReads = 0;
     const messages = new Map<string, unknown[]>();
     const retrying = new Set<string>();
     let nextChild = 0;
@@ -273,7 +319,7 @@ test("a free-model retry error falls back in a fresh historian child without acc
                 body: { model: { providerID: string; modelID: string } };
             }) => {
                 const model = `${body.model.providerID}/${body.model.modelID}`;
-                attempted.push(model);
+                attempted.push({ model, child: path.id });
                 const primary = model === "opencode/free-model";
                 if (primary) retrying.add(path.id);
                 messages.set(path.id, [
@@ -310,9 +356,12 @@ test("a free-model retry error falls back in a fresh historian child without acc
                 ]);
                 return { data: undefined };
             },
-            status: async () => ({
-                data: Object.fromEntries([...retrying].map((id) => [id, { type: "retry" }])),
-            }),
+            status: async () => {
+                statusReads += 1;
+                return {
+                    data: Object.fromEntries([...retrying].map((id) => [id, { type: "retry" }])),
+                };
+            },
             messages: async ({ path }: { path: { id: string } }) => ({
                 data: messages.get(path.id) ?? [],
             }),
@@ -320,27 +369,31 @@ test("a free-model retry error falls back in a fresh historian child without acc
             delete: async () => ({}),
         },
     } as unknown as PluginContext["client"];
-    const startedAt = Date.now();
-    const result = await runValidatedHistorianPass({
-        client,
-        db,
-        parentSessionId: "parent-provider-fallback",
-        sessionDirectory: directory,
-        prompt: "Messages 1-1:\n1: U: preserve this",
-        timeoutMs: 5_000,
-        model: { model: "opencode/free-model" },
-        fallbackModels: [{ model: "prov/fallback" }],
-        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
-        priorCompartments: [],
-        sequenceOffset: 0,
-        dumpLabelBase: "provider-fallback",
-    });
-    expect(attempted).toEqual(["opencode/free-model", "prov/fallback"]);
+    const start = () =>
+        runValidatedHistorianPass({
+            client,
+            db,
+            parentSessionId: "parent-provider-fallback",
+            sessionDirectory: directory,
+            prompt: "Messages 1-1:\n1: U: preserve this",
+            timeoutMs: 5_000,
+            model: { model: "opencode/free-model" },
+            fallbackModels: [{ model: "prov/fallback" }],
+            chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+            priorCompartments: [],
+            sequenceOffset: 0,
+            dumpLabelBase: "provider-fallback",
+        });
+    const result = await withHistorianClock(start, deliverHostPoll);
+    expect(attempted).toEqual([
+        { model: "opencode/free-model", child: "provider-child-0" },
+        { model: "prov/fallback", child: "provider-child-1" },
+    ]);
     expect(nextChild).toBe(2);
+    expect(statusReads).toBe(2);
     expect(abort).toHaveBeenCalledWith({ path: { id: "provider-child-0" } });
     expect(result.ok).toBe(true);
     expect(result.compartments?.[0]?.content).toContain("Fallback kept this.");
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
 });
 
 test("a failed historian repair passes its repair prompt to fallback models", async () => {
@@ -668,6 +721,7 @@ test("historian cache admission skips fresh prompts, writes transient retries an
     const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-cache-"));
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
+    const db = openDatabase();
     const requests: import("../../shared/model-suggestion-retry").PromptArgs[] = [];
     let opened = 0;
     let collected = 0;
@@ -688,18 +742,22 @@ test("historian cache admission skips fresh prompts, writes transient retries an
         }),
         close: async () => {},
     };
-    const result = await runValidatedHistorianPass({
-        client: undefined,
-        hiddenCompletionExecutor: executor,
-        db: openDatabase(),
-        parentSessionId: "parent-cache",
-        sessionDirectory: directory,
-        prompt: "Messages 1-1:\n1: U: preserve this",
-        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
-        priorCompartments: [],
-        sequenceOffset: 0,
-        dumpLabelBase: "cache",
-    });
+    const start = () =>
+        runValidatedHistorianPass({
+            client: undefined,
+            hiddenCompletionExecutor: executor,
+            db,
+            parentSessionId: "parent-cache",
+            sessionDirectory: directory,
+            prompt: "Messages 1-1:\n1: U: preserve this",
+            chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+            priorCompartments: [],
+            sequenceOffset: 0,
+            dumpLabelBase: "cache",
+        });
+    // The 503 schedules the first jittered backoff; the fake transport does not
+    // need two to three seconds of real time before it can accept the retry.
+    const result = await withHistorianClock(start, (delay) => delay >= 2_000 && delay <= 3_000);
     expect(result.ok).toBe(true);
     expect(opened).toBe(2);
     expect(requests.map((request) => request.cacheTail)).toEqual(["skip", "write", "skip"]);

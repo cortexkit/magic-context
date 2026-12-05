@@ -173,8 +173,9 @@ import {
     restoredTurnMessages,
 } from "./latest-thinking-recovery";
 import { importLegacyCkTagsOnce } from "./legacy-ck-tag-import";
+import { createDeferredLkgPublication } from "./lkg-deferred-publication";
 import { currentLkgRequestIdentity } from "./lkg-measured-request";
-import { loadPersistedLkgSlot, saveLkgSlotToDb } from "./lkg-persist";
+import { loadPersistedLkgSlot } from "./lkg-persist";
 import {
     dirtyLkgRecoveryRevision,
     invalidateCleanLkgRecoveryFence,
@@ -196,6 +197,7 @@ import {
     beginLkgPass,
     dropSlot,
     getInMemorySlot,
+    getInMemorySlotIdentity,
     type LkgSlot,
     lkgInputIdentity,
     releaseWithheldServedCapture,
@@ -561,6 +563,8 @@ export interface TransformDeps {
         cacheTtlConfigured?: boolean;
     };
     hiddenCompletionExecutor?: import("./compartment-runner-types").HiddenCompletionExecutor;
+    isHistorianInstanceDisposed?: () => boolean;
+    trackLastGoodForDispose?: boolean;
     /** Host marker lifecycle; omission preserves OpenCode 1 marker writes and replay. */
     compactionMarkerStrategy?: CompactionMarkerStrategy & {
         setPending?: typeof import("../../features/magic-context/storage").setPendingCompactionMarkerState;
@@ -972,6 +976,12 @@ export function createTransform(deps: TransformDeps) {
     const finalWireUsage = createFinalWireUsageTracker();
     const host = resolveTransformHostSeams(deps);
     const loadedSessions = new Set<string>();
+    const lastGood = createDeferredLkgPublication(
+        deps.db,
+        loadedSessions,
+        deps.trackLastGoodForDispose,
+        deps.compactionOff,
+    );
     const prefixHoldLogTurnIds = new Map<string, string | null>();
     const thinkingFitRetries = new Set<string>();
     // Sessions whose compaction mode changed in this process and that have not
@@ -2615,6 +2625,7 @@ export function createTransform(deps: TransformDeps) {
                 {
                     client: deps.client,
                     hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
+                    isHistorianInstanceDisposed: deps.isHistorianInstanceDisposed,
                     compactionMarkerStrategy: deps.compactionMarkerStrategy,
                     db,
                     sessionId,
@@ -3481,6 +3492,7 @@ export function createTransform(deps: TransformDeps) {
         const tCompartmentPhase = performance.now();
         const compartmentPhase = await runCompartmentPhase({
             hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
+            isHistorianInstanceDisposed: deps.isHistorianInstanceDisposed,
             compactionMarkerStrategy: deps.compactionMarkerStrategy,
             canRunCompartments,
             fullFeatureMode,
@@ -4984,7 +4996,7 @@ export function createTransform(deps: TransformDeps) {
             | { slot: LkgSlot; fullCoverage: boolean; prior: LkgSlot | undefined }
             | undefined;
         let savedAtReturn: LkgSlot | undefined;
-        let passReturned = false;
+        let queueLastGoodAtReturn: (() => void) | undefined;
         // The recovery state noteLkgHealthyPrefix below advances from this
         // pass's output; a refused publication puts this copy back.
         const recoveryStateBeforeCapture = snapshotLkgRecoverySession(sessionId);
@@ -5032,8 +5044,9 @@ export function createTransform(deps: TransformDeps) {
                 // dirty before returning, so its fence stays dirty until this save lands.
                 const capturedSlot = getInMemorySlot(sessionId);
                 savedAtReturn = capturedSlot;
-                afterCapture(sessionId, "deferred last-good save", () => {
-                    if (!capturedSlot) return;
+                afterCapture(sessionId, "prepare deferred last-good save", () => {
+                    const identity = getInMemorySlotIdentity(sessionId);
+                    if (!capturedSlot || !identity) return;
                     const revision =
                         lkgDirtyRevision(sessionId) ??
                         dirtyLkgRecoveryRevision(sessionId, capturedSlot);
@@ -5047,36 +5060,8 @@ export function createTransform(deps: TransformDeps) {
                         retainDirtyRevision:
                             recovery.prefix && !recoveryReleaseReason ? revision : undefined,
                     };
-                    withoutSqliteTransformPass(() =>
-                        setImmediate(() => {
-                            // A pass that threw after capturing did not return these
-                            // bytes; saving them would publish a request never served.
-                            if (!passReturned) return;
-                            // Ordinary saves preserve base's ordered deferred callbacks.
-                            // Recovery certification additionally rejects superseded captures.
-                            if (fence.requiredRevision) {
-                                const latest = getInMemorySlot(sessionId);
-                                if (
-                                    !latest ||
-                                    latest.capturedAt !== capturedSlot.capturedAt ||
-                                    latest.jsonPrefix !== capturedSlot.jsonPrefix ||
-                                    latest.lastInputMessageId !== capturedSlot.lastInputMessageId ||
-                                    latest.modelKey !== capturedSlot.modelKey ||
-                                    latest.providerKey !== capturedSlot.providerKey
-                                )
-                                    return;
-                            }
-                            try {
-                                saveLkgSlotToDb(db, sessionId, capturedSlot, undefined, fence);
-                            } catch (error) {
-                                sessionLog(
-                                    sessionId,
-                                    "Last-good deferred publication remains uncertified:",
-                                    error,
-                                );
-                            }
-                        }),
-                    );
+                    queueLastGoodAtReturn = () =>
+                        lastGood.schedule(sessionId, capturedSlot, identity, fence);
                 });
                 noteLkgHealthyPrefix(sessionId, lkgInput, messages, !!recoveryReleaseReason);
             }
@@ -5476,7 +5461,9 @@ export function createTransform(deps: TransformDeps) {
                     ),
                 }),
             );
-        passReturned = true;
+        // A refused pass must neither replace a queued save nor be drainable on disposal.
+        if (queueLastGoodAtReturn)
+            afterCapture(sessionId, "deferred last-good save", queueLastGoodAtReturn);
         afterCapture(sessionId, "pass permission report", () =>
             deps.onPassPermission?.(sessionId, postTransformResult.prefixMutationPermitted),
         );
@@ -5511,7 +5498,10 @@ export function createTransform(deps: TransformDeps) {
                 throw error;
             }
         });
-    return Object.assign(timedTransform, { clearSessionLogState });
+    return Object.assign(timedTransform, {
+        clearSessionLogState,
+        disposeLastGood: lastGood.disposeLastGood,
+    });
 }
 
 export { resolveHistoryBudgetTokens } from "./render-options";

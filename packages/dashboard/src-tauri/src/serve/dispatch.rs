@@ -19,6 +19,12 @@ struct NoArgs {}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnrichmentArgs {
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GetMemoriesArgs {
     project: Option<String>,
     workspace_id: Option<i64>,
@@ -858,7 +864,11 @@ pub async fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value,
         }
         "get_model_catalogs" => {
             parse_args::<NoArgs>(args)?;
-            json(commands::get_model_catalogs().await)
+            json(commands::load_model_catalogs(state).await)
+        }
+        "get_opencode_enrichment" => {
+            let a: EnrichmentArgs = parse_args(args)?;
+            json(commands::load_opencode_enrichment(state, &a.request_id).await)
         }
         "refresh_project_names" => {
             parse_args::<NoArgs>(args)?;

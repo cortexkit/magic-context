@@ -527,9 +527,9 @@ function slotFingerprint(slot: LkgSlot, metadata = serializeSlotMetadata(slot)):
 }
 
 /**
- * Persist a slot for the session, replacing any prior row. Returns false on
- * failure; callers decide whether memory-only replay is sufficient. Pi requires
- * a successful commit before installing the request and mirroring its identities.
+ * Persist a slot for the session. Ordinary saves replace any prior row; only
+ * disposal can skip a different copy by capture time. Pi requires a successful
+ * commit before installing the request and mirroring its identities.
  *
  * Only the prefix slices whose hash differs from the stored slice's hash are
  * written. Comparing against the stored hashes, not a hash this process
@@ -543,7 +543,8 @@ function persistLkgSlot(
     sessionId: string,
     slot: LkgSlot,
     options: LkgSaveOptions | (() => void) = {},
-): boolean {
+    onlyIfNewer = false,
+): "committed" | "skipped" | "failed" {
     const { force, publishMetadata, prepareMetadata, deferCertificate } =
         typeof options === "function"
             ? {
@@ -576,6 +577,7 @@ function persistLkgSlot(
     const metadata = serializeSlotMetadata(slot);
     const fingerprint = plainPublication ? undefined : slotFingerprint(slot, metadata);
     if (
+        !onlyIfNewer &&
         !force &&
         !publishMetadata &&
         !prepareMetadata &&
@@ -583,7 +585,7 @@ function persistLkgSlot(
         persistedFingerprints.get(db)?.get(sessionId) === fingerprint
     ) {
         const durable = loadPersistedLkgSlot(db, sessionId);
-        if (durable && slotFingerprint(durable) === fingerprint) return true;
+        if (durable && slotFingerprint(durable) === fingerprint) return "committed";
     }
     const layout = layoutLkgPrefix(slot.jsonPrefix);
     try {
@@ -601,66 +603,62 @@ function persistLkgSlot(
             unboundValue = undefined;
             prepared = undefined;
             try {
-                db.transaction(() => {
-                    // Some migration fixtures save slots created before the served-marker columns
-                    // existed. When those columns are present, an uncertified overwrite must clear
-                    // any prior served-capture metadata.
-                    const withServedMetadata =
-                        slot.servedCaptureId !== undefined ||
-                        (
-                            db.prepare("PRAGMA table_info(lkg_slots)").all() as Array<{
-                                name: string;
-                            }>
-                        ).some((column) => column.name === "served_capture_id");
-                    if (slot.servedCaptureId !== undefined) {
-                        const marker = readServedMarkerRow(db, sessionId);
-                        if (
-                            marker?.servedCaptureId !== slot.servedCaptureId ||
-                            marker.slotState !== "captured"
-                        )
-                            throw new Error("LKG capture was superseded or invalidated");
-                        // After session cleanup deletes the marker row the counter restarts,
-                        // so another writer can allocate an id equal to this slot's. Only the
-                        // connection that made the pending allocation may bind it; a stale
-                        // save from the older serve must not displace the newer one.
-                        if (!ownsServedMarkerAllocation(db, sessionId, marker))
-                            throw new Error("LKG capture id was allocated by another writer");
-                        // Once a save has bound an id to bytes, no other bytes may claim that
-                        // id.
-                        if (
-                            marker.servedDigest !== null &&
-                            marker.servedDigest !== certificateDigest
-                        )
-                            throw new Error("LKG capture id is bound to different bytes");
-                        if (deferCertificate && marker.servedDigest === null) {
-                            prepared = prepareCertificateSession(db, sessionId);
-                            unboundValue = pendingServedDigest(marker);
+                const committed = db
+                    .transaction(() => {
+                        // Some migration fixtures save slots created before the served-marker columns
+                        // existed. When those columns are present, an uncertified overwrite must clear
+                        // any prior served-capture metadata.
+                        const withServedMetadata =
+                            slot.servedCaptureId !== undefined ||
+                            (
+                                db
+                                    .prepare("SELECT name FROM pragma_table_info(?)")
+                                    .all("lkg_slots") as Array<{
+                                    name: string;
+                                }>
+                            ).some((column) => column.name === "served_capture_id");
+                        if (slot.servedCaptureId !== undefined) {
+                            const marker = readServedMarkerRow(db, sessionId);
+                            if (
+                                marker?.servedCaptureId !== slot.servedCaptureId ||
+                                marker.slotState !== "captured"
+                            )
+                                throw new Error("LKG capture was superseded or invalidated");
+                            // After session cleanup deletes the marker row the counter restarts,
+                            // so another writer can allocate an id equal to this slot's. Only the
+                            // connection that made the pending allocation may bind it; a stale
+                            // save from the older serve must not displace the newer one.
+                            if (!ownsServedMarkerAllocation(db, sessionId, marker))
+                                throw new Error("LKG capture id was allocated by another writer");
+                            if (onlyIfNewer && marker.pendingToken === null) {
+                                // An open process may see an equal bound id after another
+                                // writer replaces the row. Shutdown must prove who bound it.
+                                const bound = boundLkgCertificate(db, sessionId);
+                                if (
+                                    bound?.servedCaptureId !== slot.servedCaptureId ||
+                                    bound.digest !== marker.servedDigest
+                                )
+                                    throw new Error(
+                                        "LKG shutdown capture is not owned by this writer",
+                                    );
+                            }
+                            // Once a save has bound an id to bytes, no other bytes may claim that
+                            // id.
+                            if (
+                                marker.servedDigest !== null &&
+                                marker.servedDigest !== certificateDigest
+                            )
+                                throw new Error("LKG capture id is bound to different bytes");
+                            if (deferCertificate && marker.servedDigest === null) {
+                                prepared = prepareCertificateSession(db, sessionId);
+                                unboundValue = pendingServedDigest(marker);
+                            }
                         }
-                    }
-                    const storedHashes = new Map<unknown, unknown>();
-                    for (const row of db
-                        .prepare("SELECT chunk, hash FROM lkg_slot_chunks WHERE session_id = ?")
-                        .all(sessionId) as Array<{ chunk: unknown; hash: unknown }>) {
-                        storedHashes.set(row.chunk, row.hash);
-                    }
-                    const upsertChunk = db.prepare(
-                        `INSERT INTO lkg_slot_chunks (session_id, chunk, hash, body) VALUES (?, ?, ?, ?)
-                ON CONFLICT(session_id, chunk) DO UPDATE SET hash = excluded.hash, body = excluded.body`,
-                    );
-                    for (let index = 0; index < layout.chunks.length; index += 1) {
-                        if (storedHashes.get(index) === layout.chunkHashes[index]) continue;
-                        upsertChunk.run(
-                            sessionId,
-                            index,
-                            layout.chunkHashes[index],
-                            layout.chunks[index],
-                        );
-                    }
-                    db.prepare(
-                        "DELETE FROM lkg_slot_chunks WHERE session_id = ? AND chunk >= ?",
-                    ).run(sessionId, layout.chunks.length);
-                    db.prepare(
-                        `INSERT INTO lkg_slots (
+                        // At shutdown, let the upsert reject equal or newer rows before touching any chunks.
+                        const writeSlotRow = () =>
+                            db
+                                .prepare(
+                                    `INSERT INTO lkg_slots (
                     session_id, json_prefix_chars, json_prefix_chunks, json_prefix_hash,
                     input_id_seq, input_content_digests, input_content_signatures,
                     last_input_message_id, model_key, provider_key,
@@ -678,37 +676,65 @@ function persistLkgSlot(
                     provider_key = excluded.provider_key,
                     captured_at = excluded.captured_at,
                     row_version = excluded.row_version,
-                    capture_sequence = excluded.capture_sequence${withServedMetadata ? ", served_capture_id = excluded.served_capture_id, input_move_digests = excluded.input_move_digests" : ""}`,
-                    ).run(
-                        sessionId,
-                        layout.chars,
-                        layout.chunks.length,
-                        layout.hash,
-                        inputIdSeq,
-                        inputContentDigests,
-                        inputContentSignatures,
-                        slot.lastInputMessageId,
-                        slot.modelKey,
-                        slot.providerKey,
-                        slot.capturedAt,
-                        slot.rowVersion ?? null,
-                        slot.captureSequence ?? null,
-                        ...(withServedMetadata
-                            ? [slot.servedCaptureId ?? null, identity.inputMoveDigests]
-                            : []),
-                    );
-                    // Bind the marker to these exact bytes in the same transaction that
-                    // writes them, so no reader ever sees the id without its bytes. A
-                    // deferred-certificate save leaves the id unbound until dispatch.
-                    if (slot.servedCaptureId !== undefined && !deferCertificate)
+                    capture_sequence = excluded.capture_sequence${withServedMetadata ? ", served_capture_id = excluded.served_capture_id, input_move_digests = excluded.input_move_digests" : ""}${onlyIfNewer ? " WHERE lkg_slots.captured_at < excluded.captured_at" : ""}`,
+                                )
+                                .run(
+                                    sessionId,
+                                    layout.chars,
+                                    layout.chunks.length,
+                                    layout.hash,
+                                    inputIdSeq,
+                                    inputContentDigests,
+                                    inputContentSignatures,
+                                    slot.lastInputMessageId,
+                                    slot.modelKey,
+                                    slot.providerKey,
+                                    slot.capturedAt,
+                                    slot.rowVersion ?? null,
+                                    slot.captureSequence ?? null,
+                                    ...(withServedMetadata
+                                        ? [slot.servedCaptureId ?? null, identity.inputMoveDigests]
+                                        : []),
+                                );
+                        if (onlyIfNewer && writeSlotRow().changes === 0) return false;
+                        const storedHashes = new Map<unknown, unknown>();
+                        for (const row of db
+                            .prepare("SELECT chunk, hash FROM lkg_slot_chunks WHERE session_id = ?")
+                            .all(sessionId) as Array<{ chunk: unknown; hash: unknown }>) {
+                            storedHashes.set(row.chunk, row.hash);
+                        }
+                        const upsertChunk = db.prepare(
+                            `INSERT INTO lkg_slot_chunks (session_id, chunk, hash, body) VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id, chunk) DO UPDATE SET hash = excluded.hash, body = excluded.body`,
+                        );
+                        for (let index = 0; index < layout.chunks.length; index += 1) {
+                            if (storedHashes.get(index) === layout.chunkHashes[index]) continue;
+                            upsertChunk.run(
+                                sessionId,
+                                index,
+                                layout.chunkHashes[index],
+                                layout.chunks[index],
+                            );
+                        }
                         db.prepare(
-                            "UPDATE lkg_served_markers SET served_digest = ? WHERE session_id = ? AND served_capture_id = ?",
-                        ).run(certificateDigest ?? null, sessionId, slot.servedCaptureId);
-                    // Commit the metadata with the LKG slot and chunks, never in a later callback.
-                    if (preparedMetadata) {
-                        if (!preparedMetadata()) throw metadataConflict;
-                    } else publishMetadata?.();
-                }).immediate();
+                            "DELETE FROM lkg_slot_chunks WHERE session_id = ? AND chunk >= ?",
+                        ).run(sessionId, layout.chunks.length);
+                        if (!onlyIfNewer) writeSlotRow();
+                        // Bind the marker to these exact bytes in the same transaction that
+                        // writes them, so no reader ever sees the id without its bytes. A
+                        // deferred-certificate save leaves the id unbound until dispatch.
+                        if (slot.servedCaptureId !== undefined && !deferCertificate)
+                            db.prepare(
+                                "UPDATE lkg_served_markers SET served_digest = ? WHERE session_id = ? AND served_capture_id = ?",
+                            ).run(certificateDigest ?? null, sessionId, slot.servedCaptureId);
+                        // Commit the metadata with the LKG slot and chunks, never in a later callback.
+                        if (preparedMetadata) {
+                            if (!preparedMetadata()) throw metadataConflict;
+                        } else publishMetadata?.();
+                        return true;
+                    })
+                    .immediate();
+                if (!committed) return "skipped";
                 break;
             } catch (error) {
                 if (error !== metadataConflict || attempt >= 4) throw error;
@@ -732,8 +758,10 @@ function persistLkgSlot(
             // later bind: the certificate already names them.
             else rememberBoundCertificate(db, sessionId, certificate);
         }
-        return true;
+        return "committed";
     } catch (error) {
+        // Dispose handles the error and stops the drain on a busy writer.
+        if (onlyIfNewer) throw error;
         // Paired Pi publication reports its optional failure once per session/reason.
         if (!publishMetadata && !prepareMetadata)
             sessionLog(
@@ -741,7 +769,7 @@ function persistLkgSlot(
                 "LKG snapshot persistence failed (in-memory slot retained):",
                 error,
             );
-        return false;
+        return "failed";
     }
 }
 
@@ -772,16 +800,24 @@ export function saveLkgSlotToDb(
         cleanDigest?: string;
         onCommitted?: () => void;
         isLoadDeadline?: (error: unknown) => boolean;
+        onlyIfNewer?: boolean;
     } = {},
 ): boolean {
-    const { isLoadDeadline, ...publicationFence } = fence;
-    return commitLkgWithRecoveryFence({
+    const { isLoadDeadline, onlyIfNewer = false, ...publicationFence } = fence;
+    let skipped = false;
+    const committed = commitLkgWithRecoveryFence({
         sessionId,
         slot,
         ...publicationFence,
         load: () => loadPersistedLkgSlot(db, sessionId, true, false, isLoadDeadline),
-        commit: () => persistLkgSlot(db, sessionId, slot, options),
+        commit: () => {
+            const result = persistLkgSlot(db, sessionId, slot, options, onlyIfNewer);
+            // A skipped write must not certify this instance's recovery capture.
+            skipped = result === "skipped";
+            return result === "committed";
+        },
     });
+    return committed || skipped;
 }
 
 export function clearPersistedLkgSlot(db: Database, sessionId: string, reason?: string): void {

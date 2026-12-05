@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, jest } from "bun:test";
 import {
 	MemoryStageOwnershipLostError,
 	releaseMemoryReservations,
@@ -367,6 +367,7 @@ describe("Pi UUID stage lease", () => {
 				};
 			},
 		};
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
 		schedulePiHistorianTurnTwo({
 			formatInstructions: authorization.request.formatInstruction,
 			db,
@@ -388,6 +389,7 @@ describe("Pi UUID stage lease", () => {
 			log: () => {},
 		});
 		try {
+			jest.advanceTimersByTime(0);
 			await waiting;
 			const readLease = () => {
 				const row = db
@@ -405,7 +407,7 @@ describe("Pi UUID stage lease", () => {
 				return active;
 			};
 			const initial = readLease();
-			await new Promise<void>((resolve) => setTimeout(resolve, 10_100));
+			jest.advanceTimersByTime(10_000);
 			expect(readLease().expiresAt).toBeGreaterThan(initial.expiresAt);
 			alive = false;
 			expect(recoverLostPiRpcStages(db)).toBe(1);
@@ -422,6 +424,7 @@ describe("Pi UUID stage lease", () => {
 			recoverLostPiRpcStages(db);
 			finish();
 			await settlePiHistorianTurnTwoRuns();
+			jest.useRealTimers();
 			closeQuietly(db);
 		}
 	}, 20_000);

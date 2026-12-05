@@ -18,9 +18,8 @@
  *
  * Magic Context provides a built-in `todowrite` to close this parity gap.
  * The tool is intentionally minimal: it accepts the same `{ todos: [...] }`
- * shape OpenCode uses, returns a pretty-printed JSON acknowledgement
- * (matching OpenCode's `todo.ts` output), and lets the message_end capture
- * path in `index.ts` snapshot the args into `session_meta.last_todo_state`.
+ * shape OpenCode uses, returns a pretty-printed JSON acknowledgement and
+ * snapshots the list for replay when Magic Context next rebuilds the request.
  *
  * Wire-shape parity verified against:
  *   - OpenCode source: `~/Work/OSS/opencode/packages/opencode/src/tool/todo.ts`
@@ -29,12 +28,22 @@
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
+	type ContextDatabase,
+	getOrCreateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
+import {
 	TITLE_DONE_STATUSES,
 	TODO_PRIORITIES,
 	TODO_STATUSES,
 } from "@magic-context/core/hooks/magic-context/todo-view";
+import { log } from "@magic-context/core/shared/logger";
 import { type Static, Type } from "typebox";
+import { resolveSessionId } from "../commands/pi-command-utils";
 import { canRenderPiRows, hasOmpRowsTui } from "../pi-tui-compat";
+import {
+	capturePiTodowriteArgsIfCompatible,
+	type TodoOverlayUpdater,
+} from "../todo-capture-pi";
 import {
 	renderTodowriteCall,
 	renderTodowriteResult,
@@ -70,7 +79,17 @@ const PROMPT_GUIDELINES = [
 	"Never mark a todo completed if verification is failing, implementation is partial, or an unresolved blocker remains. Keep it `in_progress` and add or update a todo for the blocker instead.",
 ];
 
-export function createTodowriteTool(): ToolDefinition<typeof TodowriteParams> {
+type TodowriteCapture = {
+	db: ContextDatabase;
+	todowriteEnabled: boolean;
+	compactionOff: boolean;
+	todoOverlay?: TodoOverlayUpdater;
+	onTodosComplete?: (sessionId: string, toolCallId: string) => void;
+};
+
+export function createTodowriteTool(
+	capture?: TodowriteCapture,
+): ToolDefinition<typeof TodowriteParams> {
 	return {
 		name: TODO_TOOL_NAME,
 		label: "Todos",
@@ -79,18 +98,54 @@ export function createTodowriteTool(): ToolDefinition<typeof TodowriteParams> {
 		promptGuidelines: PROMPT_GUIDELINES,
 		parameters: TodowriteParams,
 		async execute(
-			_toolCallId,
+			toolCallId,
 			params: TodowriteParamsT,
 			_signal,
 			_onUpdate,
-			_ctx,
+			ctx,
 		) {
 			const todos = params.todos ?? [];
-			// Output shape matches OpenCode `todo.ts:46-52`: pretty-printed JSON
-			// of the full todos array. Magic Context's `tool_execution_start`
-			// and `message_end` handlers capture `params.todos` into
-			// `session_meta.last_todo_state` directly, so this output is
-			// purely for the agent's own visibility on the next turn.
+			// A shell-mounted call may not have its own tool_execution_start.
+			// The execute context identifies the session regardless of dispatch.
+			if (capture?.todowriteEnabled && ctx?.sessionManager) {
+				try {
+					const sessionId = resolveSessionId(ctx);
+					if (sessionId) {
+						const {
+							db,
+							todowriteEnabled,
+							todoOverlay,
+							compactionOff,
+							onTodosComplete,
+						} = capture;
+						const { isSubagent } = getOrCreateSessionMeta(db, sessionId);
+						const compatible = capturePiTodowriteArgsIfCompatible({
+							db,
+							sessionId,
+							todos,
+							todowriteEnabled,
+							todoOverlay,
+							persist: !isSubagent,
+							toolCallId,
+						});
+						if (
+							compatible &&
+							!compactionOff &&
+							!isSubagent &&
+							todos.length > 0 &&
+							todos.every(
+								({ status }) =>
+									status === "completed" || status === "cancelled",
+							)
+						) {
+							onTodosComplete?.(sessionId, toolCallId);
+						}
+					}
+				} catch (err) {
+					// Like event capture, a failed snapshot must not change the tool result.
+					log(`todowrite capture failed (continuing): ${String(err)}`);
+				}
+			}
 			const active = todos.filter(
 				(todo) => !TITLE_DONE_STATUSES.has(todo.status),
 			).length;

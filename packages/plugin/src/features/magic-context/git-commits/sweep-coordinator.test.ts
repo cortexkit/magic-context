@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { Database } from "../../../shared/sqlite";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
@@ -160,24 +160,25 @@ describe("git sweep coordinator", () => {
     it("parks a non-indexable project on the long re-probe cooldown", () => {
         const PROJECT = "dir:non-indexable";
         const holder = "holder-park";
-        const first = acquireGitSweepLease(db, PROJECT, holder);
-        expect(first.acquired).toBe(true);
+        const parkedAt = Date.parse("2026-01-01T00:00:00Z");
+        const reprobeAt = Date.parse("2026-01-02T00:00:00Z");
+        const clock = spyOn(Date, "now").mockReturnValue(parkedAt);
+        try {
+            expect(acquireGitSweepLease(db, PROJECT, holder).acquired).toBe(true);
+            expect(parkGitSweepNonIndexable(db, PROJECT, holder)).toBe(true);
 
-        expect(parkGitSweepNonIndexable(db, PROJECT, holder)).toBe(true);
+            clock.mockReturnValue(reprobeAt - 1);
+            expect(acquireGitSweepLease(db, PROJECT, "holder-2")).toMatchObject({
+                acquired: false,
+                reason: "cooldown_active",
+                nextAllowedAt: reprobeAt,
+            });
+            expect(parkGitSweepNonIndexable(db, PROJECT, "holder-2", 1)).toBe(false);
 
-        // Immediately after parking: cooldown blocks, far in the future.
-        const blocked = acquireGitSweepLease(db, PROJECT, "holder-2");
-        expect(blocked.acquired).toBe(false);
-        if (!blocked.acquired) {
-            expect(blocked.reason).toBe("cooldown_active");
-            // Re-probe horizon is ~24h out, well past the ordinary 10m cooldown.
-            expect((blocked.nextAllowedAt ?? 0) - Date.now()).toBeGreaterThan(60 * 60 * 1000);
+            clock.mockReturnValue(reprobeAt);
+            expect(acquireGitSweepLease(db, PROJECT, "holder-2").acquired).toBe(true);
+        } finally {
+            clock.mockRestore();
         }
-
-        // A short custom horizon expires and allows the re-probe.
-        const holder3 = "holder-3";
-        const again = acquireGitSweepLease(db, PROJECT, holder3);
-        expect(again.acquired).toBe(false);
-        expect(parkGitSweepNonIndexable(db, PROJECT, holder3, 1)).toBe(false);
     });
 });

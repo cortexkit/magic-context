@@ -56,18 +56,19 @@ const aliases = ["omp-pi-ai-18126", "omp-coding-agent-18126"];
 await pinOmpLoggerFiles(root, aliases);
 const require = createRequire(import.meta.url);
 const aiRoot = require.resolve(`${aliases[0]}/package.json`).slice(0, -12);
-const piRoot = require
-	.resolve("@earendil-works/pi-ai/package.json")
-	.slice(0, -12);
 const { buildResponsesInput } = await import(
 	`${aiRoot}src/providers/openai-shared.ts`
 );
 const { streamOpenAIResponses } = await import(
 	`${aiRoot}src/providers/openai-responses.ts`
 );
-const { convertResponsesMessages } = await import(
-	`${piRoot}dist/api/openai-responses-shared.js`
+// Select the direct Pi dependency by path: sequential tests also load npm
+// aliases for Oh My Pi and must not resolve this encoder through one of them.
+const piResponsesPath = new URL(
+	"../node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js",
+	import.meta.url,
 );
+const { convertResponsesMessages } = await import(piResponsesPath.href);
 const omp = await import(aliases[1]);
 await exerciseOmpLoggerFiles(aliases);
 reportOmpLogDescriptors();

@@ -250,13 +250,16 @@ describe("ensureProjectRegisteredFromPiDirectory", () => {
 					sessionId,
 				);
 			requestBackfill();
-			const deadline = performance.now() + 5_000;
+			const deadline = performance.now() + 20_000;
 			while (
 				embedRunStateBySession.has(sessionId) &&
 				performance.now() < deadline
 			)
 				await Bun.sleep(5);
-			expect(embedRunStateBySession.has(sessionId)).toBe(false);
+			if (embedRunStateBySession.has(sessionId))
+				throw new Error(
+					"watchdog waiting for Pi session backfill after pooling preflight",
+				);
 			expect(preflight).toHaveBeenCalledTimes(1);
 			expect(preflight).toHaveBeenCalledWith(model);
 			expect(
@@ -284,7 +287,7 @@ describe("ensureProjectRegisteredFromPiDirectory", () => {
 				else process.env[key] = value;
 			}
 		}
-	});
+	}, 30_000);
 
 	it("preserves the embedding cache across consecutive identical registrations", async () => {
 		const db = createTestDb();

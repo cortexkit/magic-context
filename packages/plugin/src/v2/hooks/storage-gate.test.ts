@@ -240,7 +240,6 @@ test("storage gate defers its opener until the caller returns and never piles up
         now: clock.now,
         open: () => {
             calls++;
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
             return new Promise<null>((resolve) => {
                 release = () => resolve(null);
             });
@@ -271,15 +270,27 @@ test("storage gate defers its opener until the caller returns and never piles up
 
 test("boot wait retains a healthy database when the pending open becomes ready", async () => {
     const database = openDatabase();
+    const opening = Promise.withResolvers<void>();
     const ready = Promise.withResolvers<typeof database>();
     const gate = createV2StorageGate({
-        open: () => ready.promise,
+        open: () => {
+            opening.resolve();
+            return ready.promise;
+        },
     });
-    const pending = probeV2StorageAtBoot(gate, 1000);
-    expect(gate.current()).toBeUndefined();
-    ready.resolve(database);
-    expect(await pending).toBe(database);
-    expect(gate.require()).toBe(database);
+    jest.useFakeTimers();
+    try {
+        const pending = probeV2StorageAtBoot(gate, 1000);
+        await opening.promise;
+        expect(gate.current()).toBeUndefined();
+        // The open becomes ready before the test lets the boot deadline run.
+        ready.resolve(database);
+        expect(await pending).toBe(database);
+        expect(gate.require()).toBe(database);
+    } finally {
+        ready.resolve(database);
+        jest.useRealTimers();
+    }
 });
 
 test("boot wait does not count time an off-thread schema migration spends", async () => {
@@ -322,12 +333,46 @@ test("boot wait does not count time an off-thread schema migration spends", asyn
 scaleTest(
     "boot wait gives up on an unresolved open after its deadline",
     async (slow) => {
-        const gate = createV2StorageGate({ open: () => new Promise<null>(() => {}) });
-        const started = performance.now();
-        const timeout = slow ? 15_000 : 30;
-        expect(await probeV2StorageAtBoot(gate, slow ? undefined : timeout)).toBeUndefined();
-        expect(performance.now() - started).toBeGreaterThanOrEqual(timeout);
-        expect(gate.current()).toBeUndefined();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const started = Date.now();
+        __setOffThreadMigrationClockForTests({
+            now: () => Date.now() - started,
+            setTimeout(callback, delayMs) {
+                const timer = setTimeout(callback, delayMs);
+                return () => clearTimeout(timer);
+            },
+        });
+        const opening = Promise.withResolvers<void>();
+        const opened = Promise.withResolvers<null>();
+        const gate = createV2StorageGate({
+            open: () => {
+                opening.resolve();
+                return opened.promise;
+            },
+        });
+        const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+        try {
+            let finished = false;
+            const timeout = slow ? 15_000 : 30;
+            const pending = probeV2StorageAtBoot(gate, slow ? undefined : timeout).then((db) => {
+                finished = true;
+                return db;
+            });
+            await opening.promise;
+            jest.advanceTimersByTime(timeout - 1);
+            await settle();
+            expect(finished).toBe(false);
+
+            jest.advanceTimersByTime(1);
+            await settle();
+            expect(finished).toBe(true);
+            expect(await pending).toBeUndefined();
+            expect(gate.current()).toBeUndefined();
+        } finally {
+            opened.resolve(null);
+            __resetOffThreadMigrationClockForTests();
+            jest.useRealTimers();
+        }
     },
     30_000,
 );

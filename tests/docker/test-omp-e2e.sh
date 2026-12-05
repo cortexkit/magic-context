@@ -185,7 +185,7 @@ const args = __test.buildArgs(
     {
         agent: "historian",
         systemPrompt: "loaded from the explicit path",
-        userMessage: "Run the one-shot child turn.",
+        userMessage: "",
         model: "mock/mock-model",
     },
     {
@@ -213,7 +213,8 @@ printf 'OMP resolved subagent invocation:'
 printf ' %q' "${OMP_SUBAGENT_INVOCATION[@]}"
 printf '\n'
 set +e
-MAGIC_CONTEXT_PI_SUBAGENT=1 timeout --signal=KILL 60 \
+printf '%s' 'Run the one-shot child turn.' | \
+    MAGIC_CONTEXT_PI_SUBAGENT=1 timeout --signal=KILL 60 \
     env "${OMP_SUBAGENT_INVOCATION[@]}" > /tmp/omp-subagent.log 2>&1
 OMP_SUBAGENT_EXIT=$?
 set -e

@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _resetHarnessForTesting } from "../../shared/harness";
 import { Database, withSqliteTransformPass } from "../../shared/sqlite";
+import { observeSqliteBusy } from "../../shared/sqlite-busy-test-support";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     __resetProjectIdentityForTests,
@@ -76,32 +78,43 @@ function returningRootCommit(rootCommit: string): typeof execFileSync {
 
 describe("runSessionProjectBackfill", () => {
     it("defers a busy background lease without spending the production 5 s timeout", async () => {
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+        );
         const db = createDb();
-        await runSessionProjectBackfill(db, [], { leaseKey: "prime" });
+        await runSessionProjectBackfill(db, [], { leaseKey: "prime", now: () => 1 });
         db.exec("PRAGMA busy_timeout=5000");
-        const blocker = new Database(db.filename);
+        probe.timeouts.length = 0;
+        const locker = await startGatedSqliteWriteLocker(db.filename);
+        const busy = expect.objectContaining({ code: "SQLITE_BUSY" });
+        const rows = () => db.prepare("SELECT * FROM session_project_backfill_state").all();
+        const before = rows();
         try {
-            blocker.exec("BEGIN IMMEDIATE");
-            const started = performance.now();
             await expect(
-                runSessionProjectBackfill(db, [], { leaseKey: "blocked" }),
-            ).rejects.toThrow();
-            expect(performance.now() - started).toBeLessThan(750);
-            const nestedStarted = performance.now();
+                runSessionProjectBackfill(db, [], { leaseKey: "blocked", now: () => 1 }),
+            ).rejects.toThrow(busy);
+            expect(probe.timeouts).toEqual([25]);
             await expect(
                 withSqliteTransformPass(() =>
-                    runSessionProjectBackfill(db, [], { leaseKey: "foreground-parent" }),
+                    runSessionProjectBackfill(db, [], {
+                        leaseKey: "foreground-parent",
+                        now: () => 1,
+                    }),
                 ),
-            ).rejects.toThrow();
-            expect(performance.now() - nestedStarted).toBeLessThan(200);
+            ).rejects.toThrow(busy);
+            expect(probe.timeouts).toEqual([25, 25]);
+            expect(rows()).toEqual(before);
             expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
-            blocker.exec("ROLLBACK");
-            expect((await runSessionProjectBackfill(db, [], { leaseKey: "blocked" })).status).toBe(
-                "completed",
-            );
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            expect(
+                (await runSessionProjectBackfill(db, [], { leaseKey: "blocked", now: () => 1 }))
+                    .status,
+            ).toBe("completed");
         } finally {
-            if (blocker.inTransaction) blocker.exec("ROLLBACK");
-            blocker.close();
+            locker.release();
+            await locker.exited;
+            probe.restore();
         }
     });
     it("backfills unmapped sessions and leaves mapped ones untouched", async () => {
@@ -554,13 +567,11 @@ describe("runSessionProjectBackfill", () => {
             },
             {
                 resolveIdentity: () => "git:shared-page",
-                yieldFn: () =>
-                    new Promise((resolve) =>
-                        setTimeout(() => {
-                            yields += 1;
-                            resolve();
-                        }, 0),
-                    ),
+                now: () => 1,
+                yieldFn: async () => {
+                    await new Promise<void>((resolve) => setImmediate(resolve));
+                    yields += 1;
+                },
             },
         );
 

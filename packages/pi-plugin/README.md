@@ -4,6 +4,8 @@ Cross-session memory and context management for [Pi coding agent](https://github
 
 Requires Pi `>= 0.74.0` or OMP `>= 17.1.7`.
 
+If you sign in to Oh My Pi with ChatGPT (Codex), use Oh My Pi 18.4.4 or newer for WebSocket follow-ups. On an older supported version, turn off WebSockets with `omp config set providers.openaiWebsockets off`.
+
 ---
 
 ## What it does

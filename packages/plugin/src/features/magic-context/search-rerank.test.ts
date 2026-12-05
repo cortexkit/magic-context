@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import fixture from "../../../../../scripts/fixtures/ctx-search-known-answers.json";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
@@ -269,12 +269,41 @@ test("transport failure retains arm A", async () => {
     ).toBe(baseline);
 });
 test("client-side deadline retains arm A even if transport ignores timeout", async () => {
-    const current = { ...session(response), client: client(() => new Promise(() => {})) };
-    const start = performance.now();
-    expect(
-        await rerankSearchResults(current, "How does this work?", baseline, pool, texts, 10),
-    ).toBe(baseline);
-    expect(performance.now() - start).toBeLessThan(1900);
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const called = Promise.withResolvers<string>();
+    const reply = Promise.withResolvers<unknown>();
+    const current = {
+        ...session(response),
+        client: client((method) => {
+            called.resolve(method);
+            return reply.promise;
+        }),
+    };
+    try {
+        let actual: UnifiedSearchResult[] | undefined;
+        const reranked = rerankSearchResults(
+            current,
+            "How does this work?",
+            baseline,
+            pool,
+            texts,
+            10,
+        );
+        void reranked.then((results) => {
+            actual = results;
+        });
+        expect(await Promise.race([called.promise, reranked])).toBe("rerank.score");
+        jest.advanceTimersByTime(1_499);
+        await settle();
+        expect(actual).toBeUndefined();
+        jest.advanceTimersByTime(1);
+        await settle();
+        expect(actual).toBe(baseline);
+    } finally {
+        reply.resolve({ result: response });
+        jest.useRealTimers();
+    }
 });
 test("missing Synapse and catalog mismatches cannot enable lane capture", async () => {
     expect(await prepareReranker("git:test", "s", undefined, null)).toBeNull();

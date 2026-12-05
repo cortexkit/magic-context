@@ -152,7 +152,7 @@ export class V2RevertMessageCleanup {
                 sessionId: sessionID,
                 isInHostStore: (id) => source.sequenceForId(sessionID, id) !== undefined,
                 removedByCommittedRevert: removed,
-                onRetire: () => {
+                onRetire: () => () => {
                     clearRecompStaging(db, sessionID);
                     return undefined;
                 },

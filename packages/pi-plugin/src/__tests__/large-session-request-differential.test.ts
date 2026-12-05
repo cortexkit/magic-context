@@ -13,6 +13,7 @@ import { initializeDatabase } from "@magic-context/core/features/magic-context/s
 import { getNativeReplayState } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { getTagsBySession } from "@magic-context/core/features/magic-context/storage-tags";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { startSqliteRetryClock } from "@magic-context/core/shared/sqlite-busy-test-support";
 import {
 	cleanupTestTempDir,
 	createTestTempDirFromPath,
@@ -23,7 +24,7 @@ import {
 } from "../context-handler";
 import { setPiTransformTimingObserver } from "../context-perf-hooks";
 import { getPiChannel1Baseline } from "../ctx-reduce-nudge-pi";
-import { PI_CONTEXT_BUDGET, PiContextBudget } from "../pi-context-budget";
+import { PiContextBudget } from "../pi-context-budget";
 import { __setPiHarnessKindForTesting } from "../pi-harness-kind";
 import { getPiServedTagNumbers } from "../served-array-ledger";
 import {
@@ -47,6 +48,8 @@ import {
 import { captureProviderRequest } from "./provider-request-capture.fixture";
 
 const diagnosticBaseline = process.env.PI_REQUEST_DIAGNOSTIC_BASELINE === "1";
+const realClock =
+	diagnosticBaseline || process.env.PI_REQUEST_REAL_CLOCK === "1";
 const count = Number(process.env.PI_REQUEST_COUNT ?? 1000);
 const output = process.env.PI_REQUEST_OUTPUT;
 const fullRaw = count === 1000 || process.env.PI_REQUEST_RAW === "1";
@@ -88,7 +91,12 @@ function appendInput(
 	return projectedInput([...input.entries, entry], id);
 }
 
-test("generated Pi passes reach the real provider serializer without changing historical requests", async () => {
+async function runDifferential(
+	count: number,
+	fullRaw: boolean,
+	coldOnly: boolean,
+	output?: string,
+) {
 	const scratch = resolve(import.meta.dir, "../../../../target/scratch");
 	mkdirSync(scratch, { recursive: true });
 	const directory = createTestTempDirFromPath(
@@ -173,10 +181,12 @@ test("generated Pi passes reach the real provider serializer without changing hi
 	const bodies: Record<string, string> = {};
 	const diagnostics: string[] = [];
 	// The old-code oracle needs enough awaited-work time to finish hydration too.
-	// Only this diagnostic clock moves; candidate runs retain the real 25s guard.
 	const clock = diagnosticBaseline
 		? spyOn(PiContextBudget.prototype, "elapsed").mockReturnValue(-600_000)
 		: undefined;
+	// Normal runs wait for worker messages and serializer completion; production
+	// wait timers must not choose a different path on a contended test machine.
+	const frozen = realClock ? undefined : startSqliteRetryClock();
 	const hydration = diagnosticBaseline
 		? spyOn(PiContextBudget.prototype, "hydrationAllowance").mockReturnValue(
 				600_000,
@@ -186,11 +196,14 @@ test("generated Pi passes reach the real provider serializer without changing hi
 	let fake = createFakePi();
 	let protectedTokens = 1536;
 	let blocked = false;
+	let traffic = { workers: 0, packets: 0, bytes: 0 };
 	let stages: Array<{ stage: string; elapsedMs: number }> = [];
-	const restoreTiming = setPiTransformTimingObserver((sample) => {
-		if (sample.sessionId === LARGE_SESSION_ID)
-			stages.push({ stage: sample.stage, elapsedMs: sample.elapsedMs });
-	});
+	const restoreTiming = realClock
+		? setPiTransformTimingObserver((sample) => {
+				if (sample.sessionId === LARGE_SESSION_ID)
+					stages.push({ stage: sample.stage, elapsedMs: sample.elapsedMs });
+			})
+		: undefined;
 	const register = (compactionOff = false) => {
 		fake = createFakePi();
 		Object.assign(fake.pi, {
@@ -200,14 +213,24 @@ test("generated Pi passes reach the real provider serializer without changing hi
 				if (data.message) diagnostics.push(data.message);
 			},
 		});
-		if (diagnosticBaseline)
-			__setPiTagSnapshotWorkerForTests(db, (request, cached) =>
-				startPiTagSnapshotWorker(request, {
-					cached,
-					byteLimit: Infinity,
-					deadlineMs: 600_000,
-				}),
+		__setPiTagSnapshotWorkerForTests(db, (request, cached, cachedFallback) => {
+			const work = traffic;
+			work.workers += 1;
+			const worker = startPiTagSnapshotWorker(
+				request,
+				diagnosticBaseline
+					? { cached, byteLimit: Infinity, deadlineMs: 600_000 }
+					: { cached, cachedFallback },
 			);
+			return {
+				...worker,
+				result: worker.result.then((result) => {
+					work.packets += result.telemetry.packetCount;
+					work.bytes += result.telemetry.packetBytes;
+					return result;
+				}),
+			};
+		});
 		registerPiContextHandler(fake.pi as never, {
 			db,
 			compactionOff,
@@ -223,6 +246,7 @@ test("generated Pi passes reach the real provider serializer without changing hi
 	register();
 	const pass = async (name: string, input: RequestInput) => {
 		stages = [];
+		traffic = { workers: 0, packets: 0, bytes: 0 };
 		blocked = false;
 		const raw = structuredClone(input.messages) as PiMessage[];
 		const ctx = Object.assign(
@@ -272,17 +296,22 @@ test("generated Pi passes reach the real provider serializer without changing hi
 		if (!handler || !fence)
 			throw new Error("real handler/provider fence missing");
 		fake.handlers.get("agent_start")?.({} as never, ctx as never);
-		const started = performance.now();
+		const started = realClock ? performance.now() : undefined;
 		const result = (await handler({ messages: raw } as never, ctx as never)) as
 			| { messages?: PiMessage[] }
 			| undefined;
-		const wholePassMs = performance.now() - started;
+		const wholePassMs =
+			started === undefined ? undefined : performance.now() - started;
 		const served = result?.messages ?? raw;
+		let serialized = 0;
 		const body = await captureProviderRequest({
 			model,
 			systemPrompt,
 			messages: served,
 			tools: tools as never,
+			onSerialized: () => {
+				serialized += 1;
+			},
 			beforeRequest: async (payload) => {
 				const event = { payload };
 				await fence(event as never, ctx as never);
@@ -292,6 +321,7 @@ test("generated Pi passes reach the real provider serializer without changing hi
 		if (blocked)
 			console.error(JSON.stringify({ name, wholePassMs, stages, diagnostics }));
 		expect(blocked, `${name}: ${diagnostics.join("; ")}`).toBe(false);
+		expect(serialized, name).toBe(1);
 		expect(body).toBeDefined();
 		if (body === undefined)
 			throw new Error("provider did not serialize the request");
@@ -301,7 +331,8 @@ test("generated Pi passes reach the real provider serializer without changing hi
 		records.push({
 			name,
 			wholePassMs,
-			stages,
+			stages: realClock ? stages : undefined,
+			hydrationTraffic: traffic,
 			historicalTags: count,
 			branchEntries: input.entries?.length ?? raw.length,
 			projection: input.entries ? "native-session-context" : "full-raw-branch",
@@ -328,12 +359,11 @@ test("generated Pi passes reach the real provider serializer without changing hi
 				...getNativeReplayState(db, LARGE_SESSION_ID).toolInputs,
 			].sort(([a], [b]) => a.localeCompare(b)),
 		});
-		if (!diagnosticBaseline)
-			expect(wholePassMs).toBeLessThan(PI_CONTEXT_BUDGET.outcomeMs);
 		return body;
 	};
 	try {
 		await pass("cold", original);
+		const coldTraffic = traffic;
 		if (!coldOnly) {
 			await pass("warm", original);
 			const append = appendInput(
@@ -479,15 +509,40 @@ test("generated Pi passes reach the real provider serializer without changing hi
 			// Keep the actual serializer bodies, not only hashes, for byte comparisons.
 			writeFileSync(`${output}.requests.gz`, gzipSync(JSON.stringify(bodies)));
 		}
+		return coldTraffic;
 	} finally {
-		restoreTiming();
+		restoreTiming?.();
 		clock?.mockRestore();
 		hydration?.mockRestore();
 		__setPiHarnessKindForTesting(undefined);
 		clearContextHandlerSession(LARGE_SESSION_ID);
 		cancelPiTagSnapshotSession(LARGE_SESSION_ID);
-		await drainPiTagSnapshotSession(LARGE_SESSION_ID);
-		db.close();
-		cleanupTestTempDir(directory);
+		try {
+			await drainPiTagSnapshotSession(LARGE_SESSION_ID);
+		} finally {
+			frozen?.restore();
+			db.close();
+			cleanupTestTempDir(directory);
+		}
+	}
+}
+
+test("generated Pi passes reach the real provider serializer without changing historical requests", async () => {
+	const small = await runDifferential(count, fullRaw, coldOnly, output);
+	if (!diagnosticBaseline && count === 1000) {
+		const largeCount = 4 * count;
+		const large = await runDifferential(largeCount, true, true);
+		expect([small.workers, large.workers]).toEqual([1, 1]);
+		expect(small.packets).toBeGreaterThan(0);
+		expect(small.bytes).toBeGreaterThan(0);
+		expect(large.packets).toBeGreaterThan(small.packets);
+		expect(large.bytes).toBeGreaterThan(small.bytes);
+		if (output) console.log("Cold hydration traffic:", { small, large });
+		// Allow longer IDs and packet boundaries when the history quadruples.
+		expect(large.packets).toBeLessThanOrEqual(4 * small.packets + 4);
+		expect(large.bytes).toBeLessThanOrEqual(4 * small.bytes + 16 * largeCount);
+		// Copying full historical rows also grows linearly but spends more bytes per
+		// tag. Allow a quarter KiB per tag for metadata plus active and fallback rows.
+		expect(large.bytes).toBeLessThanOrEqual(256 * largeCount);
 	}
 }, 1_200_000);

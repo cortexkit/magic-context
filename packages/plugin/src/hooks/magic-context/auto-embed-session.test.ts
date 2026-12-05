@@ -202,11 +202,13 @@ function fixture(count = 27) {
 async function settle(pass: () => void) {
     pass();
     const deadline = performance.now() + 90_000;
-    while (embedRunStateBySession.has(active) && performance.now() < deadline) {
-        pass();
+    while (embedRunStateBySession.has(active)) {
+        if (performance.now() >= deadline)
+            throw new Error(
+                `Timed out waiting for backfill of ${active} to leave the run registry`,
+            );
         await Bun.sleep(5);
     }
-    expect(embedRunStateBySession.has(active)).toBe(false);
 }
 
 afterEach(() => {
@@ -236,36 +238,38 @@ scaleTest(
         calls = 0;
         register("voyage-new");
         setEmbeddingSessionBusy(active, true);
-        let last = performance.now();
-        let maxBlock = 0;
-        let passes = 0;
-        let yieldedDuringBackfill = false;
-        const heartbeat = setInterval(() => {
-            const time = performance.now();
-            maxBlock = Math.max(maxBlock, time - last);
-            last = time;
-            passes++;
-            pass();
-            if (!slow && !yieldedDuringBackfill) {
-                const embedded = coverage();
-                yieldedDuringBackfill = embedded > 0 && embedded < count;
-            }
-        }, 1);
-        try {
-            const start = performance.now();
-            for (let i = 0; i < 40; i++) {
+        const coverageAtBusyGap: number[] = [];
+        const coverageAtYield: number[] = [];
+        const schedule = globalThis.setTimeout;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+            callback: (...args: unknown[]) => void,
+            ms?: number,
+            ...args: unknown[]
+        ) => {
+            if (ms !== 100 && ms !== 15) return schedule(callback, ms, ...args);
+            // Advance only the backfill's pacing timers, leaving real worker I/O alone.
+            // Run a foreground pass while the batch is suspended at each boundary.
+            queueMicrotask(() => {
+                if (ms === 100) coverageAtBusyGap.push(coverage());
+                else coverageAtYield.push(coverage());
                 pass();
-                await Bun.sleep(1);
-            }
+                callback(...args);
+            });
+            return 0;
+        }) as typeof setTimeout);
+        try {
             await settle(pass);
-            const elapsed = performance.now() - start;
             expect(coverage()).toBe(count);
             expect(coverage(inactive)).toBe(0);
             expect(calls).toBe(count / 2);
             expect(maxBatch).toBe(2);
-            expect(passes).toBeGreaterThan(slow ? 100 : 0);
-            if (!slow) expect(yieldedDuringBackfill).toBe(true);
-            if (slow) expect(maxBlock).toBeLessThan(50);
+            const batchBoundaries = Array.from({ length: count / 8 + 1 }, (_, i) => i * 8);
+            expect(coverageAtBusyGap).toEqual(batchBoundaries);
+            // A provider slice yields before each two-vector call; the drain also
+            // yields after every eight-compartment batch has committed.
+            expect(coverageAtYield).toEqual(
+                batchBoundaries.slice(0, -1).flatMap((n) => [n, n + 2, n + 4, n + 6, n + 8]),
+            );
             expect(
                 db
                     .prepare(
@@ -283,11 +287,8 @@ scaleTest(
             expect(logs.filter((line) => line.includes("session backfill complete"))).toHaveLength(
                 1,
             );
-            console.log(
-                `${count}-chunk busy backfill: passes=${passes} calls=${calls} max_event_loop_gap_ms=${maxBlock.toFixed(2)} elapsed_ms=${elapsed.toFixed(0)}`,
-            );
         } finally {
-            clearInterval(heartbeat);
+            timer.mockRestore();
         }
     },
     120_000,

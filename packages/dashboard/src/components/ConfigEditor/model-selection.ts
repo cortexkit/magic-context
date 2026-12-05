@@ -1,5 +1,23 @@
 const INVALID_MODEL_ID_HINT = "Enter a model id in provider/model form";
 
+export function groupModelsByProvider(
+  models: readonly string[],
+  search: string,
+): [string, string[]][] {
+  const query = search.toLowerCase();
+  // Provider IDs come from user configuration, so they can name inherited object properties.
+  const groups = new Map<string, string[]>();
+  for (const model of models) {
+    if (query && !model.toLowerCase().includes(query)) continue;
+    const slash = model.indexOf("/");
+    const provider = slash >= 0 ? model.substring(0, slash) : "other";
+    const group = groups.get(provider);
+    if (group) group.push(model);
+    else groups.set(provider, [model]);
+  }
+  return [...groups].sort(([a], [b]) => a.localeCompare(b));
+}
+
 export function getTypedModelSelection(
   input: string,
   availableModels: readonly string[],

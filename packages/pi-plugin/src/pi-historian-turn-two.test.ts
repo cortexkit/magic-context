@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
 import type * as childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
@@ -676,6 +676,7 @@ describe("Pi historian RPC parity", () => {
 		}
 	});
 	it("suppresses the turn-one drain timer and continues on the same RPC child with a distinct stage key", async () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
 		const f = rpcFixture((prompt) =>
 			prompt.id === "turn-one-key" ? "first reply" : "second reply",
 		);
@@ -694,7 +695,7 @@ describe("Pi historian RPC parity", () => {
 		try {
 			expect(result.ok).toBe(true);
 			expect(child).not.toBeNull();
-			await new Promise<void>((resolve) => setTimeout(resolve, 2_150));
+			jest.advanceTimersByTime(2_150);
 			expect(f.children[0]?.killed).toBe(false);
 			const second = await child?.send("second", "turn-two-key");
 			expect(second).toMatchObject({
@@ -702,7 +703,7 @@ describe("Pi historian RPC parity", () => {
 				assistantText: "second reply",
 				meta: { reportedProvider: "test", reportedModel: "validated-model" },
 			});
-			await new Promise<void>((resolve) => setTimeout(resolve, 1_050));
+			jest.advanceTimersByTime(1_050);
 			expect(f.children[0]?.killed).toBe(false);
 			expect(f.children).toHaveLength(1);
 			expect(f.children[0]?.prompts).toEqual([
@@ -711,6 +712,7 @@ describe("Pi historian RPC parity", () => {
 			]);
 		} finally {
 			await child?.close();
+			jest.useRealTimers();
 		}
 		expect(f.children[0]?.killed).toBe(true);
 	});

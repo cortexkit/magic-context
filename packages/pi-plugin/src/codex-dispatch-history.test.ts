@@ -156,7 +156,7 @@ test("Codex keeps visible native output and refuses a removed row or altered tex
 	payload.input.find((row: any) => row.role === "assistant").content[0].text =
 		"other reply";
 	expect(piPreparedStructureMismatch(payload, plan)).toContain(
-		"comparison=content",
+		"comparison=assistant text",
 	);
 });
 

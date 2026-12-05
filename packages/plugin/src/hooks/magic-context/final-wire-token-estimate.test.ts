@@ -23,6 +23,7 @@ import {
 } from "./final-wire-token-estimate";
 import { estimateTokens } from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
+import * as tokenCount from "./token-count-exact";
 
 const MODEL = { providerID: "test-provider", modelID: "test-model", agentName: "build" };
 
@@ -53,16 +54,24 @@ it("healthy refusal settles over and under byte bounds without token counts", ()
 it("uncertain refusal bounds pathological text without changing shared tokenization", () => {
     const ordinary = estimateTokens("ordinary words");
     recordToolDefinition(MODEL.providerID, MODEL.modelID, MODEL.agentName, "read", "Read", {});
-    const text = "x".repeat(16385);
-    const startedAt = performance.now();
-    const result = estimateOutgoingWireForRefusal(
-        { messages: [toolMessage(text)], systemPromptTokens: 100, ...MODEL },
-        10000,
-    );
-    expect(result.messageTokens.toolCall).toBeGreaterThanOrEqual(Buffer.byteLength(text));
-    expect(result.refusalGrade).toBe(false);
-    expect(performance.now() - startedAt).toBeLessThan(1000);
-    expect(estimateTokens("ordinary words")).toBe(ordinary);
+    const encode = spyOn(tokenCount, "countTokensExactly");
+    try {
+        for (const scale of [1, 4]) {
+            const text = "x".repeat(16_385 * scale);
+            const result = estimateOutgoingWireForRefusal(
+                { messages: [toolMessage(text)], systemPromptTokens: 100, ...MODEL },
+                10_000 * scale,
+            );
+            // Refusal must not send the oversized field through the token encoder.
+            expect(encode.mock.calls.filter(([, input]) => input === text)).toHaveLength(0);
+            expect(result.messageTokens.toolCall).toBeGreaterThanOrEqual(Buffer.byteLength(text));
+            expect(result.refusalGrade).toBe(false);
+        }
+        expect(estimateTokens("ordinary words")).toBe(ordinary);
+        expect(encode).toHaveBeenLastCalledWith(expect.anything(), "ordinary words");
+    } finally {
+        encode.mockRestore();
+    }
 });
 
 it("borrowed tool definitions and family fallback are admission-only even on complete over-limit envelopes", () => {

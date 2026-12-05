@@ -11,6 +11,7 @@ import {
 	isolation,
 	spawnOpencode2,
 	waitForPluginActive,
+	waitForOpenCode2HistorianIdle,
 } from "../../src/opencode2-runner/spawn";
 
 // The history boundary is the end message of the newest compartment. When the
@@ -247,6 +248,7 @@ async function buildSession(label: string): Promise<Scenario> {
 	const before = compartments(host, session.id).length;
 	await client.session.command({ sessionID: session.id, name: "ctx-wrapup", text: "2" });
 	await waitFor(() => compartments(host, session.id), (rows) => rows.length > before, "second wrapup");
+	await waitForOpenCode2HistorianIdle(host, session.id);
 	// Flush makes the next turn a priced pass, which moves the baseline to the
 	// newest compartment end.
 	await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
@@ -261,16 +263,9 @@ async function buildSession(label: string): Promise<Scenario> {
 	)[0]?.count;
 	expect(cuts).toBeGreaterThan(0);
 	await turn(client, session.id, "Turn 25: after the host compaction");
-	// A historian run started by the turns above may still publish; wait until
-	// the compartment count holds, then fold once more so the baseline sits on
-	// the newest compartment end.
-	let count = -1;
-	for (;;) {
-		const next = compartments(host, session.id).length;
-		if (next === count) break;
-		count = next;
-		await Bun.sleep(1_500);
-	}
+	// The completed turn claimed any historian work before it reached the provider.
+	// Flush after that work is published so the baseline sits on the newest end.
+	await waitForOpenCode2HistorianIdle(host, session.id);
 	await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
 	await turn(client, session.id, "Turn 26: settle the baseline after the compaction");
 	const latest = compartments(host, session.id).at(-1);

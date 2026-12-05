@@ -66,6 +66,22 @@ export interface ModelLimit {
     output?: number;
 }
 
+/** A catalog value too low to trust as a scheduling or admission limit. */
+export function belowFloorProducerHint(limit: ModelLimit | undefined): ModelLimit | undefined {
+    if (isSaneLimit(limit?.context) || isSaneLimit(limit?.input)) return undefined;
+    const small = (value: number | undefined): value is number =>
+        value !== undefined && Number.isInteger(value) && value > 0 && value < MIN_SANE_LIMIT;
+    const context = small(limit?.context) ? limit.context : undefined;
+    const input = small(limit?.input) ? limit.input : undefined;
+    if (context === undefined && input === undefined) return undefined;
+    const output = limit?.output;
+    return {
+        context,
+        input,
+        output: output !== undefined && Number.isInteger(output) && output > 0 ? output : undefined,
+    };
+}
+
 interface CachedModelMetadata {
     /** Legacy resolved value, retained so pre-upgrade persisted caches remain readable. */
     limit?: number;
@@ -104,6 +120,10 @@ const reserveClampLogSeen = new Set<string>();
  * through to the file fallback exactly as before.
  */
 let apiCache: Map<string, CachedModelMetadata> | null = null;
+// Live catalog only. Keep an exact row that has no hint so a similarly named
+// model's tagless hint cannot replace its own metadata.
+let producerHints = new Map<string, ModelLimit | null>();
+let producerModeHints = new Map<string, ModelLimit | null>();
 let apiLoadedAt = 0;
 // An OpenCode 2 draft is evidence for that exact model's window, not a new
 // catalog snapshot or evidence about another model's capabilities.
@@ -492,6 +512,8 @@ async function refreshModelLimitsOnce(
         }
 
         const map = new Map<string, CachedModelMetadata>();
+        const hints = new Map<string, ModelLimit | null>();
+        const modeHints = new Map<string, ModelLimit | null>();
         for (const entry of providers) {
             const p = entry as {
                 id?: string;
@@ -505,7 +527,16 @@ async function refreshModelLimitsOnce(
             };
             if (!p?.id || !p.models || typeof p.models !== "object") continue;
             for (const [modelId, model] of Object.entries(p.models)) {
-                setCachedModelMetadata(map, `${p.id}/${modelId}`, model, merge);
+                const key = `${p.id}/${modelId}`;
+                setCachedModelMetadata(map, key, model, merge);
+                if (key === draftOnlyModelKey) continue;
+                const hint = belowFloorProducerHint(model?.limit) ?? null;
+                hints.set(key, hint);
+                const modes = model?.experimental?.modes;
+                if (modes && typeof modes === "object") {
+                    // A derived key cannot replace metadata from an exact catalog row.
+                    for (const mode of Object.keys(modes)) modeHints.set(`${key}-${mode}`, hint);
+                }
             }
         }
 
@@ -515,6 +546,17 @@ async function refreshModelLimitsOnce(
         } else {
             apiCache = map;
             v2DraftModelLimits.clear();
+        }
+        if (merge) {
+            // A merge can keep the earlier trusted window when a new row reports an implausibly low limit.
+            for (const [key, hint] of hints)
+                producerHints.set(key, apiCache?.has(key) ? null : hint);
+            for (const [key, hint] of modeHints) {
+                producerModeHints.set(key, apiCache?.has(key) ? null : hint);
+            }
+        } else {
+            producerHints = hints;
+            producerModeHints = modeHints;
         }
         apiLoadedAt = Date.now();
         // Persist the freshly-resolved (sane-filtered) limits so the next process
@@ -737,6 +779,22 @@ export function getSdkOutputLimit(providerID: string, modelID: string): number |
     return lookupMetadataWithTagFallback(apiCache, providerID, modelID)?.outputLimit;
 }
 
+/** Read a live catalog hint. It is not persisted or used to calculate session pressure or budgets. */
+export function getSdkBelowFloorProducerHint(
+    providerID: string,
+    modelID: string,
+): ModelLimit | undefined {
+    const exact = `${providerID}/${modelID}`;
+    const hintFor = (key: string) =>
+        producerHints.has(key) ? producerHints.get(key) : producerModeHints.get(key);
+    const hint = hintFor(exact);
+    if (hint !== undefined) return hint ?? undefined;
+    const colon = modelID.lastIndexOf(":");
+    return colon > 0
+        ? (hintFor(`${providerID}/${modelID.slice(0, colon)}`) ?? undefined)
+        : undefined;
+}
+
 export function getSdkInputLimit(providerID: string, modelID: string): number | undefined {
     loadPersistedApiCacheOnce();
     if (!apiCache) return undefined;
@@ -778,6 +836,8 @@ function lookupMetadataWithTagFallback(
 /** Clear in-memory caches (for testing and the regression-recovery refetch). */
 export function clearModelsDevCache(): void {
     apiCache = null;
+    producerHints.clear();
+    producerModeHints.clear();
     v2DraftModelLimits.clear();
     apiLoadedAt = 0;
     persistSeedLoaded = false;

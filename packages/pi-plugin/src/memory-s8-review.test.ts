@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, jest } from "bun:test";
 import * as childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -342,7 +342,7 @@ function rpcHarness(holdSecond = false) {
 				};
 				if (!first) secondStartedResolve();
 				if (!first && holdSecond) releaseSecond = emit;
-				else setTimeout(emit, 10);
+				else queueMicrotask(emit);
 			}
 		});
 		return child;
@@ -536,6 +536,7 @@ describe.skipIf(!enabled)("S8 independent review", () => {
 
 	it("own control: an idle retained child gives its next prompt a fresh deadline", async () => {
 		const rpc = rpcHarness();
+		jest.useFakeTimers({ doNotFake: ["setImmediate", "queueMicrotask"] });
 		const reply = await rpc.runner.runRetainedHistorian(
 			{
 				agent: "historian",
@@ -549,13 +550,14 @@ describe.skipIf(!enabled)("S8 independent review", () => {
 		);
 		try {
 			expect(reply.result.ok).toBe(true);
-			await new Promise<void>((resolve) => setTimeout(resolve, 100));
+			jest.advanceTimersByTime(100);
 			const next = await reply.child?.send("second", "second");
 			expect(next?.ok).toBe(true);
 			expect(rpc.prompts).toEqual(["first", "second"]);
 			expect(rpc.kills).toBe(0);
 		} finally {
 			await reply.child?.close();
+			jest.useRealTimers();
 		}
 	});
 
@@ -573,10 +575,7 @@ describe.skipIf(!enabled)("S8 independent review", () => {
 			).run();
 		});
 		try {
-			await Promise.race([
-				task,
-				new Promise<void>((resolve) => setTimeout(resolve, 150)),
-			]);
+			await task;
 			expect(returned).toBe(true);
 			expect(getCompartments(db, "ses-review")).toHaveLength(1);
 			await rpc.secondStarted;

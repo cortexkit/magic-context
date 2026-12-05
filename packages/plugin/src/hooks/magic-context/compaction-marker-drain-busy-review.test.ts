@@ -22,7 +22,6 @@ import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import {
     appendCompartments,
     replaceAllCompartments,
@@ -44,6 +43,7 @@ import { createMessagesTransformHandler } from "../../plugin/messages-transform"
 import * as loggerModule from "../../shared/logger";
 import { SqliteAcquisitionBusyError } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
 import type { MarkerUpdateOutcome } from "./compaction-marker-manager";
 import { injectM0M1 } from "./inject-compartments";
 import { resetLkgSlotsForTest } from "./lkg-slot";
@@ -282,7 +282,7 @@ async function sessionInToolLoop(name: string, thinking: boolean) {
         } finally {
             logs.mockRestore();
             // A healthy pass saves its last-good request from a deferred callback.
-            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+            await drainLastGoodSaves();
         }
     };
 
@@ -498,7 +498,7 @@ async function sessionUnderPressure(name: string, executeThresholdPercentage?: n
             };
         } finally {
             logs.mockRestore();
-            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+            await drainLastGoodSaves();
         }
     };
 

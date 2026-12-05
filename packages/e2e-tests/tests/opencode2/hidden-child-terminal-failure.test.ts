@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
+import { OUTPUT_EVENT_TYPES } from "../../../plugin/src/v2/hidden-model-activity";
+import { USAGE_EVENT_TYPES } from "../../../plugin/src/v2/hooks/context";
+import { DREAM_EVENT_TYPES } from "../../../plugin/src/v2/hooks/dream-trigger";
+import { UPDATE_EVENT_TYPES } from "../../../plugin/src/v2/hooks/update-check";
 import { gaDatabasePath } from "../../../plugin/src/v2/store-reader";
 import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 import { writeJsonAtomically } from "../../src/write-json-atomically";
@@ -63,6 +68,23 @@ interface RunResult {
     error?: string;
     startedAt: number;
     finishedAt: number;
+    progressMarks?: number;
+}
+
+async function assertSubscriptionsMatchHost(version: string): Promise<void> {
+    const external = process.env.MC_E2E_OPENCODE2_AI_ROOT;
+    const aiDirectory = external
+        ? join(external, "node_modules/@opencode/ai")
+        : dirname(Bun.resolveSync(version === "2.1.0" ? "@opencode/ai-2-1/promise" : "@opencode/ai/promise", import.meta.dir));
+    const manifestPath = Bun.resolveSync("@opencode/schema/event-manifest", aiDirectory);
+    const schema = JSON.parse(readFileSync(join(dirname(manifestPath), "../package.json"), "utf8"));
+    expect(schema.version).toBe(version);
+    const { EventManifest } = await import(manifestPath) as { EventManifest: { Server: ReadonlyMap<string, unknown> } };
+    const publicTypes = EventManifest.Server;
+    const listed = [...USAGE_EVENT_TYPES, ...OUTPUT_EVENT_TYPES, ...DREAM_EVENT_TYPES, ...UPDATE_EVENT_TYPES];
+    expect(listed.filter((type) => !publicTypes.has(type))).toEqual([]);
+    const revertTypes = (types: Iterable<string>) => [...types].filter((type) => type.startsWith("session.revert.")).sort();
+    expect(revertTypes(USAGE_EVENT_TYPES)).toEqual(revertTypes(publicTypes.keys()));
 }
 
 // A mock-backed turn takes tens of milliseconds. Five seconds leaves ample room for a loaded
@@ -113,6 +135,14 @@ test("OpenCode 2 hidden historian survives a retried and a terminal provider fai
         });
         await waitForPluginActive(client, host.cwd, "mc-hidden-child-terminal-failure-proof");
         await waitForFile(join(host.cwd, "hidden-child-ready"));
+        await assertSubscriptionsMatchHost(host.version);
+        const databases = execFileSync("lsof", ["-p", String(host.pid), "-Fn"], { encoding: "utf8" })
+            .split("\n")
+            .filter((line) => /^n.*\.db(?:-wal|-shm)?$/.test(line))
+            .map((line) => line.slice(1));
+        expect(databases.length).toBeGreaterThan(0);
+        expect(databases.every((path) => path.startsWith(`${host.root}/`))).toBe(true);
+        console.log(`OpenCode ${host.version} lsof -p ${host.pid}: ${JSON.stringify(databases)}`);
         const user = await client.session.create({
             title: "user session",
             location: { directory: host.cwd },
@@ -146,6 +176,8 @@ test("OpenCode 2 hidden historian survives a retried and a terminal provider fai
 
         const first = await command(1);
         expect(first.ok).toBe(true);
+        // The provider sends the entire first reply as soon as the request arrives.
+        expect(first.progressMarks).toBeGreaterThan(0);
 
         // A retryable provider error on a fresh child: the host retries the step, running
         // the context hook again over the child's whole history, which still starts with the

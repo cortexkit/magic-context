@@ -1,8 +1,15 @@
 /// <reference types="bun-types" />
 
-import { expect, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
+import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { searchMessageHistoryOffThread } from "../../hooks/magic-context/auto-search-worker-client";
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
+import {
+    getMessageSearchWorkerFallbacks,
+    searchMessageHistoryOffThread,
+} from "../../hooks/magic-context/auto-search-worker-client";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import { ensureMessagesIndexed } from "./message-index";
@@ -36,22 +43,43 @@ test("silent worker: the message lane must resolve to fallback within a bounded 
         query: "review-no-reply",
         limit: 10,
     } as MessageHistorySearchRequest;
-    let pending: ReturnType<typeof searchMessageHistoryOffThread> | undefined;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const silentEntry = join(dir, "silent-message-worker.mjs");
+    writeFileSync(
+        silentEntry,
+        `import {parentPort} from 'node:worker_threads';
+        parentPort.on('message', (message) => { if (message.kind === 'close') process.exit(0); });`,
+    );
+    const workers: Worker[] = [];
+    const originalOnce = Worker.prototype.once;
+    const observe = spyOn(Worker.prototype, "once").mockImplementation(function (
+        this: Worker,
+        ...args
+    ) {
+        if (!workers.includes(this)) workers.push(this);
+        return originalOnce.apply(this, args);
+    });
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     try {
         initializeDatabase(db);
-        pending = searchMessageHistoryOffThread(db, request, ENTRY);
-        const outcome = await Promise.race([
-            pending.then(() => "settled"),
-            new Promise<string>((resolve) => {
-                timeout = setTimeout(() => resolve("still pending"), 500);
-            }),
-        ]);
-        expect(outcome).toBe("settled");
+        const previous = getMessageSearchWorkerFallbacks().get("not-accepted") ?? 0;
+        const pending = searchMessageHistoryOffThread(db, request, pathToFileURL(silentEntry));
+        expect(workers).toHaveLength(1);
+        const worker = workers[0]!;
+        const exited = once(worker, "exit");
+        await once(worker, "online");
+
+        const stillWaiting = Symbol("waiting for worker acceptance");
+        const outcome = () => Promise.race([pending, Promise.resolve(stillWaiting)]);
+        jest.advanceTimersByTime(399);
+        expect(await outcome()).toBe(stillWaiting);
+        jest.advanceTimersByTime(1);
+        expect(await outcome()).toBeNull();
+        expect(getMessageSearchWorkerFallbacks().get("not-accepted")).toBe(previous + 1);
+        await exited;
     } finally {
-        clearTimeout(timeout);
-        // Await the fixture's finite exit even when the expected assertion fails.
-        await pending;
+        observe.mockRestore();
+        jest.useRealTimers();
+        await Promise.all(workers.map((worker) => worker.terminate()));
         db.close();
         cleanup();
     }
