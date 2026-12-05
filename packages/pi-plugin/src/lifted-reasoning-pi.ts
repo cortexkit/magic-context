@@ -16,6 +16,9 @@
  * in it. The request check uses it to accept the stored text, and the native
  * replay stage uses the span positions to take an emptied block's reasoning
  * out of the stored item.
+ *
+ * `matchLiftedReplyWithoutText` does the same for a message with no text
+ * block, whose stored item holds nothing but lifted reasoning.
  */
 
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
@@ -343,4 +346,64 @@ export function matchLiftedMessage(
 		return undefined;
 	};
 	return solve(0, sequence.slice(0, firstOf(runs[0])));
+}
+
+/**
+ * Match the stored message item of an assistant message that has no text
+ * block at all: a model that writes its reasoning inline and then calls a tool
+ * with nothing visible in between (`<think>R</think>` + call). Oh My Pi lifts
+ * the reasoning into a thinking block and keeps no text block, yet the stored
+ * reply still holds a message item with the original text, and a warm request
+ * sends it (real hosts 18.2.6 and 19.4.3).
+ *
+ * No block names that item, so `matchLiftedMessage` cannot bind it. The item
+ * is accepted as the message's lifted reasoning only when all of these hold:
+ * the message has no text block; its stored items hold exactly one message
+ * item; that item's text reads, start to end, as spans of the message's
+ * unsigned thinking blocks in order, with no character outside a span
+ * (`matchLiftedItem` given no text entry); and every non-empty unsigned
+ * thinking block took spans. What ties the item to the message is that it is
+ * the one message item of this message's own stored reply, plus exact equality
+ * with the message's own blocks. Once Magic Context empties or changes a block,
+ * the text no longer equals the blocks and the item is not accepted.
+ */
+export function matchLiftedReplyWithoutText(
+	content: readonly unknown[],
+	items: readonly unknown[],
+): LiftedItemMatch | undefined {
+	const entries: Extract<LiftedEntry, { kind: "thinking" }>[] = [];
+	let ordinal = 0;
+	for (const block of content) {
+		if (!isRecord(block)) continue;
+		if (block.type === "text") return undefined;
+		if (block.type !== "thinking") continue;
+		const thinkingOrdinal = ordinal++;
+		if (isUnsignedThinking(block))
+			entries.push({
+				kind: "thinking",
+				text: block.thinking as string,
+				ordinal: thinkingOrdinal,
+			});
+	}
+	let itemIndex: number | undefined;
+	for (let index = 0; index < items.length; index++) {
+		const item = items[index];
+		if (!isRecord(item) || item.type !== "message") continue;
+		if (itemIndex !== undefined) return undefined;
+		itemIndex = index;
+	}
+	if (itemIndex === undefined) return undefined;
+	const item = items[itemIndex] as Record<string, unknown>;
+	if (item.role !== "assistant" || !Array.isArray(item.content))
+		return undefined;
+	const itemText = concatenateOutputText(item.content);
+	// An empty text has no span to read; the host does not replay it anyway.
+	if (itemText === undefined || itemText.length === 0) return undefined;
+	const spans = matchLiftedItem(itemText, entries);
+	if (
+		!spans ||
+		entries.some((entry) => entry.text.length > 0 && !spans.has(entry.ordinal))
+	)
+		return undefined;
+	return { itemIndex, textBlocks: [], spans, itemText };
 }

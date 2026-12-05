@@ -4,8 +4,10 @@ import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
 import {
 	isUnsignedThinking,
+	type LiftedItemMatch,
 	type LiftedSpan,
 	matchLiftedMessage,
+	matchLiftedReplyWithoutText,
 } from "./lifted-reasoning-pi";
 import {
 	concatenateOutputText,
@@ -491,6 +493,16 @@ function replaceNativeItem(
 	envelope.message.providerPayload = envelope.payload;
 }
 
+/** Remove one stored item from the prepared copy of a message's native history. */
+function removeNativeItem(envelope: NativeEnvelope, itemIndex: number): void {
+	// As `replaceNativeItem`: every other item keeps its bytes and relative
+	// order, and the session file is never touched.
+	const items = envelope.items.filter((_, index) => index !== itemIndex);
+	envelope.items = items;
+	envelope.payload = { ...envelope.payload, items };
+	envelope.message.providerPayload = envelope.payload;
+}
+
 /**
  * Mirror prepared text edits without converting or discarding opaque native history.
  *
@@ -633,6 +645,11 @@ export function rewriteNativeAssistantTexts(
 interface LiftedItemRecord {
 	readonly thinking: readonly string[];
 	readonly spans: ReadonlyMap<number, readonly LiftedSpan[]>;
+	/**
+	 * The message had no text block, so the item text was nothing but lifted
+	 * reasoning (`matchLiftedReplyWithoutText`).
+	 */
+	readonly withoutText: boolean;
 }
 
 /**
@@ -656,7 +673,8 @@ function thinkingParts(content: readonly unknown[]): Record<string, unknown>[] {
 /**
  * Record, before any lane of the pass edits the messages, every stored
  * message item whose text holds reasoning Oh My Pi lifted into a thinking
- * block (see `matchLiftedMessage`). Only an assistant message with a
+ * block (see `matchLiftedMessage`, and `matchLiftedReplyWithoutText` for a
+ * message with no text block). Only an assistant message with a
  * Responses history payload and an unsigned thinking block with text is read;
  * every other message costs one scan of its content. Keeps strings and
  * offsets, never a copy of a part.
@@ -685,9 +703,12 @@ export function snapshotLiftedNativeItems(
 		)
 			continue;
 		const matches = matchLiftedMessage(message.content, payload.items);
-		if (!matches) continue;
+		const reply = matches
+			? undefined
+			: matchLiftedReplyWithoutText(message.content, payload.items);
+		if (!matches && !reply) continue;
 		let thinking: string[] | undefined;
-		for (const match of matches) {
+		for (const match of matches ?? [reply as LiftedItemMatch]) {
 			// An item with no span equals its text blocks: nothing to take out.
 			if (match.spans.size === 0) continue;
 			thinking ??= thinkingParts(message.content).map((block) =>
@@ -700,7 +721,9 @@ export function snapshotLiftedNativeItems(
 			snapshot ??= new Map();
 			snapshot.set(
 				key,
-				snapshot.has(key) ? null : { thinking, spans: match.spans },
+				snapshot.has(key)
+					? null
+					: { thinking, spans: match.spans, withoutText: !matches },
 			);
 		}
 	}
@@ -709,7 +732,7 @@ export function snapshotLiftedNativeItems(
 
 /** What `stripEmptiedLiftedSpans` did on one pass. */
 export interface PiLiftedStripOutcome {
-	/** Stored items whose prepared copy lost spans. */
+	/** Stored items whose prepared copy lost spans (or, with nothing left, was removed). */
 	items: number;
 	/** Spans taken out, tags included. */
 	spans: number;
@@ -798,6 +821,20 @@ export function stripEmptiedLiftedSpans(
 				at = end;
 			}
 			next += text.slice(at);
+			if (next.length === 0 && record.withoutText) {
+				// Nothing of a message with no text block is left once its lifted
+				// reasoning is gone. Remove the item instead of writing an empty
+				// text: the host then sends `[reasoning, call]`, which is what it
+				// stores and sends for its own replies that only call a tool, on
+				// every version. Oh My Pi 17.1.7 would send an empty output_text as
+				// an empty assistant message (18.2.1 and later drop it in
+				// `dropEmptyAssistantMessagesForReplay`, pi-ai utils.ts).
+				removeNativeItem(envelope, itemIndex);
+				itemIndex--;
+				outcome.items++;
+				outcome.spans += spans.length;
+				continue;
+			}
 			// Every part is an output_text (concatenateOutputText checked it); the
 			// host joins them without separators, so one part with the joined
 			// text replays the same way.

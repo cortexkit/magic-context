@@ -1,6 +1,7 @@
 import {
 	type LiftedItemMatch,
 	matchLiftedMessage,
+	matchLiftedReplyWithoutText,
 } from "./lifted-reasoning-pi";
 import {
 	hookCleanedTextMatchesBlock,
@@ -269,6 +270,10 @@ export function piResponsesAssistantTexts(
 	// rebuilt forms differ from the native one in their number of rows.
 	let severalBlocks = false;
 	let lifted: readonly LiftedItemMatch[] | undefined | null = null;
+	let liftedReply: LiftedItemMatch | undefined | null = null;
+	// Set when the stored text is read as lifted reasoning of a message with no
+	// text block: only a warm request sends it.
+	let liftedOnly = false;
 	let nativeChoices: Map<number, readonly string[]> | undefined;
 	let rebuiltChoices: Map<number, readonly string[]> | undefined;
 	for (let itemIndex = 0; itemIndex < payload.items.length; itemIndex++) {
@@ -290,6 +295,26 @@ export function piResponsesAssistantTexts(
 		if (!Array.isArray(item.content)) return texts;
 		if (item.content.length === 0) continue;
 		const text = concatenateOutputText(item.content);
+		// A model that writes its reasoning inline and then calls a tool with
+		// nothing visible in between leaves a message with no text block at all,
+		// while the stored reply keeps a message item with the original text
+		// (`<think>R</think>`), which every warm request sends. Accept that text
+		// only as the message's lifted reasoning written back out (see
+		// `matchLiftedReplyWithoutText`). A cold rebuild sends no text for it,
+		// which the fallback plan below keeps.
+		if (blocks.length === 0) {
+			if (!allowUnsigned || text === undefined) return texts;
+			if (liftedReply === null)
+				liftedReply = matchLiftedReplyWithoutText(
+					message.content,
+					payload.items,
+				);
+			if (!liftedReply) return texts;
+			liftedOnly = true;
+			output = true;
+			replay.push(textIdentity(wellFormed(text), phase));
+			continue;
+		}
 		const block = blocks[bound];
 		if (!block || text === undefined) return texts;
 		let signature: Record<string, unknown> | undefined;
@@ -414,8 +439,10 @@ export function piResponsesAssistantTexts(
 	//
 	// A stored item that stands for several text blocks is replayed as one row
 	// but rebuilt as one row per block, which per-row choices cannot express;
-	// it offers the same two whole-request plans.
-	if ((unsigned || severalBlocks) && alternatives) {
+	// it offers the same two whole-request plans. So does a message with no
+	// text block whose stored text is its lifted reasoning: replayed as one
+	// row, rebuilt as none.
+	if ((unsigned || severalBlocks || liftedOnly) && alternatives) {
 		alternatives.fallback = texts;
 		alternatives.cold = piResponsesColdReplayable(payload.items)
 			? replay
