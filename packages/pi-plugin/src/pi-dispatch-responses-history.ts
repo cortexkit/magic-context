@@ -2,6 +2,7 @@ import {
 	type LiftedItemMatch,
 	matchLiftedMessage,
 	matchLiftedReplyWithoutText,
+	matchLiftedSpanAcrossItems,
 } from "./lifted-reasoning-pi";
 import {
 	hookCleanedTextMatchesBlock,
@@ -294,6 +295,36 @@ export function piResponsesAssistantTexts(
 	let blankSkipped = false;
 	let nativeChoices: Map<number, readonly string[]> | undefined;
 	let rebuiltChoices: Map<number, readonly string[]> | undefined;
+	const storedItems: unknown[] = payload.items;
+	// A model that opened an inline reasoning tag in one stored message item
+	// and did not close it there: Oh My Pi keeps the span open into the next
+	// item and may append a provider summary to the open block, so neither
+	// reading above can bind the items (see `matchLiftedSpanAcrossItems`).
+	// Tried only where the loop below gives up on an item, so a reply either
+	// reading accepts never gets here. A warm request sends every stored
+	// message item; a cold one rebuilds the visible blocks only. That is the
+	// same pair of whole-request plans as a reply with no text block.
+	const acrossItems = (): readonly string[] | undefined => {
+		if (!allowUnsigned) return undefined;
+		const reading = matchLiftedSpanAcrossItems(
+			message.content as unknown[],
+			storedItems,
+		);
+		if (!reading) return undefined;
+		const rows: string[] = [];
+		for (const match of reading.matches) {
+			const itemPhase = object(storedItems[match.itemIndex])?.phase;
+			if (!readablePhase(itemPhase)) return undefined;
+			rows.push(textIdentity(wellFormed(match.itemText), itemPhase));
+		}
+		if (alternatives) {
+			alternatives.primaryChoices = undefined;
+			alternatives.rebuiltChoices = typedChoices;
+			alternatives.fallback = texts;
+			alternatives.cold = piResponsesColdReplayable(storedItems) ? rows : texts;
+		}
+		return rows;
+	};
 	for (let itemIndex = 0; itemIndex < payload.items.length; itemIndex++) {
 		const item = object(payload.items[itemIndex]);
 		if (item?.type === "reasoning") continue;
@@ -327,7 +358,7 @@ export function piResponsesAssistantTexts(
 					message.content,
 					payload.items,
 				);
-			if (!liftedReply) return texts;
+			if (!liftedReply) return acrossItems() ?? texts;
 			liftedOnly = true;
 			output = true;
 			replay.push(textIdentity(wellFormed(text), phase));
@@ -398,7 +429,7 @@ export function piResponsesAssistantTexts(
 				(!droppedPlaceholder &&
 					!hookCleanedTextMatchesBlock(text, block.text as string))
 			)
-				return texts;
+				return acrossItems() ?? texts;
 			unsigned = true;
 		}
 		const blockIndex = bound++;

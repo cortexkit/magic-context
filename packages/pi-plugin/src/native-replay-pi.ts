@@ -8,6 +8,8 @@ import {
 	type LiftedSpan,
 	matchLiftedMessage,
 	matchLiftedReplyWithoutText,
+	matchLiftedSpanAcrossItems,
+	mayHoldSpanAcrossItems,
 } from "./lifted-reasoning-pi";
 import {
 	concatenateOutputText,
@@ -650,6 +652,11 @@ interface LiftedItemRecord {
 	 * reasoning (`matchLiftedReplyWithoutText`).
 	 */
 	readonly withoutText: boolean;
+	/**
+	 * Read by `matchLiftedSpanAcrossItems`: the item is removed, not written
+	 * empty, once nothing of its text is left.
+	 */
+	readonly acrossItems?: true;
 }
 
 /**
@@ -673,11 +680,14 @@ function thinkingParts(content: readonly unknown[]): Record<string, unknown>[] {
 /**
  * Record, before any lane of the pass edits the messages, every stored
  * message item whose text holds reasoning Oh My Pi lifted into a thinking
- * block (see `matchLiftedMessage`, and `matchLiftedReplyWithoutText` for a
- * message with no text block). Only an assistant message with a
- * Responses history payload and an unsigned thinking block with text is read;
- * every other message costs one scan of its content. Keeps strings and
- * offsets, never a copy of a part.
+ * block (see `matchLiftedMessage`, `matchLiftedReplyWithoutText` for a
+ * message with no text block, and `matchLiftedSpanAcrossItems` for a span
+ * that runs over item borders, tried only when the first two do not read the
+ * message). Only an assistant message with a Responses history payload and
+ * either an unsigned thinking block with text or stored items the third
+ * reading can read (`mayHoldSpanAcrossItems`) is read; every other message
+ * costs one scan of its content and items. Keeps strings and offsets, never a
+ * copy of a part.
  */
 export function snapshotLiftedNativeItems(
 	messages: readonly unknown[],
@@ -694,21 +704,36 @@ export function snapshotLiftedNativeItems(
 		if (
 			!isRecord(payload) ||
 			payload.type !== "openaiResponsesHistory" ||
-			!Array.isArray(payload.items) ||
-			!message.content.some(
-				(block) =>
-					isUnsignedThinking(block) &&
-					(block as { thinking: string }).thinking.length > 0,
-			)
+			!Array.isArray(payload.items)
 		)
 			continue;
-		const matches = matchLiftedMessage(message.content, payload.items);
+		const unsignedText = message.content.some(
+			(block) =>
+				isUnsignedThinking(block) &&
+				(block as { thinking: string }).thinking.length > 0,
+		);
+		const storedItems: readonly unknown[] = payload.items;
+		const acrossPossible = mayHoldSpanAcrossItems(storedItems);
+		if (!unsignedText && !acrossPossible) continue;
+		const matches = matchLiftedMessage(message.content, storedItems);
 		const reply = matches
 			? undefined
-			: matchLiftedReplyWithoutText(message.content, payload.items);
-		if (!matches && !reply) continue;
+			: matchLiftedReplyWithoutText(message.content, storedItems);
+		// `matchLiftedMessage` binds only the items its text blocks name; a
+		// reply with a message item no text block names is not read by it (the
+		// request check refuses such an item), so the third reading is tried.
+		const unbound =
+			matches !== undefined &&
+			storedItems.filter((item) => isRecord(item) && item.type === "message")
+				.length > matches.length;
+		const across =
+			(matches && !unbound) || reply || !acrossPossible
+				? undefined
+				: matchLiftedSpanAcrossItems(message.content, storedItems);
+		if (!matches && !reply && !across) continue;
 		let thinking: string[] | undefined;
-		for (const match of matches ?? [reply as LiftedItemMatch]) {
+		for (const match of across?.matches ??
+			matches ?? [reply as LiftedItemMatch]) {
 			// An item with no span equals its text blocks: nothing to take out.
 			if (match.spans.size === 0) continue;
 			thinking ??= thinkingParts(message.content).map((block) =>
@@ -723,7 +748,12 @@ export function snapshotLiftedNativeItems(
 				key,
 				snapshot.has(key)
 					? null
-					: { thinking, spans: match.spans, withoutText: !matches },
+					: {
+							thinking,
+							spans: match.spans,
+							withoutText: !matches && !across,
+							...(across ? { acrossItems: true as const } : {}),
+						},
 			);
 		}
 	}
@@ -821,7 +851,7 @@ export function stripEmptiedLiftedSpans(
 				at = end;
 			}
 			next += text.slice(at);
-			if (next.length === 0 && record.withoutText) {
+			if (next.length === 0 && (record.withoutText || record.acrossItems)) {
 				// Nothing of a message with no text block is left once its lifted
 				// reasoning is gone. Remove the item instead of writing an empty
 				// text: the host then sends `[reasoning, call]`, which is what it
@@ -831,11 +861,11 @@ export function stripEmptiedLiftedSpans(
 				// `dropEmptyAssistantMessagesForReplay`, pi-ai utils.ts). Only an empty
 				// remainder removes it: reasoning clearing empties every thinking
 				// block of a message at once (`clearOldReasoningPi`), and a partly
-				// emptied item keeps its other spans through the write below.
+				// emptied item keeps its other spans through the write below. The
+				// same holds for an item that held only pieces of a span running
+				// over item borders.
 				removeNativeItem(envelope, itemIndex);
-				// Step back so the item that moved into this index is read next. A
-				// message read without a text block has exactly one message item,
-				// so in practice only calls and reasoning follow it.
+				// Step back so the item that moved into this index is read next.
 				itemIndex--;
 				outcome.items++;
 				outcome.spans += spans.length;
