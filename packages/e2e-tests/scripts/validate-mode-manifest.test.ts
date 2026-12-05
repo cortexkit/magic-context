@@ -20,7 +20,7 @@ function manifestWith(entries: ModeManifest["entries"]): ModeManifest {
 
 describe("mode manifest validator", () => {
     it("covers every live e2e test exactly once", () => {
-        expect(validation.files.length).toBe(280);
+        expect(validation.files.length).toBe(281);
         expect(validation.manifest.entries).toHaveLength(validation.files.length);
         expect(new Set(validation.manifest.entries.map((entry) => entry.path)).size).toBe(
             validation.files.length,
@@ -31,7 +31,7 @@ describe("mode manifest validator", () => {
     it("derives separate TS and Rust invocation lists", () => {
         const ts = filesForMode(validation, "ts");
         const rust = filesForMode(validation, "rust");
-        expect(ts).toHaveLength(161);
+        expect(ts).toHaveLength(162);
         expect(rust).toHaveLength(60);
         expect(rust).toContain("tests/rust-compaction-marker-catchup.test.ts");
         expect(rust).toContain("tests/rust-tool-attachments.test.ts");
@@ -104,7 +104,8 @@ describe("mode manifest validator", () => {
         }
         // OMP hashes each request into its system header, breaking within-session byte identity
         // in cache-stability and long-running-session; their manifest entries declare the omission.
-        expect(filesForMode(validation, "ts", "omp")).toHaveLength(34);
+        expect(filesForMode(validation, "ts", "omp")).toHaveLength(35);
+        expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-lifted-unsigned-text.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-new-store-beside-live-host.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-mounted-todowrite.test.ts");
         expect(filesForMode(validation, "ts", "omp")).toContain("tests/omp-responses-partial-answer.test.ts");

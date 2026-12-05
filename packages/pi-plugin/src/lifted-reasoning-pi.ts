@@ -15,7 +15,9 @@
  * prepared blocks written back out, and where every thinking block's spans sit
  * in it. The request check uses it to accept the stored text, and the native
  * replay stage uses the span positions to take an emptied block's reasoning
- * out of the stored item.
+ * out of the stored item. A text block without a signature, which Oh My Pi's
+ * assistant-message hook rewrote, is compared through that hook's own cleanup
+ * instead (see `matchLiftedMessage`).
  *
  * `matchLiftedReplyWithoutText` does the same for a message with no text
  * block, whose stored item holds nothing but lifted reasoning.
@@ -24,6 +26,7 @@
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
 import { concatenateOutputText } from "./pi-responses-output-text";
+import { ompHookCleanedText } from "./strip-tag-prefix";
 
 /**
  * The host's inline reasoning forms, in the order its scanner tries them at a
@@ -76,7 +79,17 @@ export function isUnsignedThinking(block: unknown): boolean {
 
 /** One block of an item in content order, as the matcher reads it. */
 export type LiftedEntry =
-	| { readonly kind: "text"; readonly text: string }
+	| {
+			readonly kind: "text";
+			readonly text: string;
+			/**
+			 * Set for a text block that lost its signature to Oh My Pi's
+			 * assistant-message hook: the hook's own cleanup
+			 * (`ompHookCleanedText`). The block's piece of the item text is then
+			 * read as what the hook turned it into (see `matchLiftedMessage`).
+			 */
+			readonly clean?: (piece: string) => string;
+	  }
 	| {
 			readonly kind: "thinking";
 			readonly text: string;
@@ -91,6 +104,65 @@ function openingAt(text: string, position: number) {
 	for (const tag of LIFTED_REASONING_TAGS)
 		if (text.startsWith(tag.open, position)) return tag;
 	return undefined;
+}
+
+/**
+ * Where a thinking entry leaves the reading of `itemText` at `position`: the
+ * spans it takes (none, when the item text here holds no span that begins its
+ * text) and the position after them, or undefined when it begins spans that
+ * cannot be read to the end of its text. The rules are those listed at
+ * `matchLiftedItem`; `sawText` says whether a text entry came before.
+ */
+function takeThinking(
+	itemText: string,
+	position: number,
+	text: string,
+	sawText: boolean,
+): { position: number; taken: LiftedSpan[] } | undefined {
+	if (text.length === 0) return { position, taken: [] };
+	const opening = openingAt(itemText, position);
+	if (opening === undefined) {
+		if (
+			!sawText &&
+			position === 0 &&
+			itemText.startsWith(text + BARE_CLOSE, 0)
+		) {
+			const end = text.length + BARE_CLOSE.length;
+			return { position: end, taken: [[0, end]] };
+		}
+		return { position, taken: [] };
+	}
+	const taken: LiftedSpan[] = [];
+	let joined = "";
+	let tag: typeof opening | undefined = opening;
+	while (tag !== undefined) {
+		const start = position;
+		const contentStart = start + tag.open.length;
+		const close = itemText.indexOf(tag.close, contentStart);
+		const content =
+			close === -1
+				? itemText.slice(contentStart)
+				: itemText.slice(contentStart, close);
+		if (!text.startsWith(joined + content)) {
+			// The first span decides whether this block takes spans at all.
+			if (taken.length === 0) break;
+			return undefined;
+		}
+		joined += content;
+		position = close === -1 ? itemText.length : close + tag.close.length;
+		taken.push([start, position]);
+		if (joined === text) break;
+		tag = openingAt(itemText, position);
+		if (tag === undefined) return undefined;
+	}
+	return { position, taken };
+}
+
+/** `itemText` read as its entries: see `matchLiftedItem`. */
+interface LiftedReading {
+	spans: Map<number, LiftedSpan[]>;
+	/** For each text entry with `clean`, by entry index: its piece of the item text. */
+	pieces: Map<number, LiftedSpan>;
 }
 
 /**
@@ -111,81 +183,122 @@ function openingAt(text: string, position: number) {
  *   start of the item text, may instead be its text followed by `</think>`
  *   with no opening (the host's reading of a bare close as the end of
  *   prefilled reasoning).
+ * - A text block with `clean` (one Oh My Pi's assistant-message hook
+ *   rewrote) takes a piece of the item text whose cleanup by that hook is
+ *   exactly its text (`readWithCleanedText`).
  *
- * At every point there is one way to go on, so the result is deterministic.
+ * Without a `clean` entry there is one way to go on at every point, so the
+ * result is deterministic.
  */
 export function matchLiftedItem(
 	itemText: string,
 	entries: readonly LiftedEntry[],
 ): Map<number, LiftedSpan[]> | undefined {
+	return readLiftedItem(itemText, entries)?.spans;
+}
+
+function readLiftedItem(
+	itemText: string,
+	entries: readonly LiftedEntry[],
+): LiftedReading | undefined {
+	if (entries.some((entry) => entry.kind === "text" && entry.clean))
+		return readWithCleanedText(itemText, entries);
 	const spans = new Map<number, LiftedSpan[]>();
 	let position = 0;
 	let sawText = false;
 	for (const entry of entries) {
 		if (entry.kind === "text") {
 			sawText = true;
-			const text = entry.text;
-			let offset = 0;
-			for (;;) {
-				if (
-					itemText.startsWith(BARE_CLOSE, position) &&
-					!text.startsWith(BARE_CLOSE, offset)
-				) {
-					position += BARE_CLOSE.length;
-					continue;
-				}
-				if (offset === text.length) break;
-				if (
-					position >= itemText.length ||
-					itemText.charCodeAt(position) !== text.charCodeAt(offset)
-				)
-					return undefined;
-				position++;
-				offset++;
-			}
+			const next = consumeVisibleText(itemText, position, entry.text);
+			if (next === undefined) return undefined;
+			position = next;
 			continue;
 		}
-		const text = entry.text;
-		if (text.length === 0) continue;
-		const opening = openingAt(itemText, position);
-		if (opening === undefined) {
-			if (
-				!sawText &&
-				position === 0 &&
-				itemText.startsWith(text + BARE_CLOSE, 0)
-			) {
-				const end = text.length + BARE_CLOSE.length;
-				spans.set(entry.ordinal, [[0, end]]);
-				position = end;
-			}
-			continue;
-		}
-		const taken: LiftedSpan[] = [];
-		let joined = "";
-		let tag: typeof opening | undefined = opening;
-		while (tag !== undefined) {
-			const start = position;
-			const contentStart = start + tag.open.length;
-			const close = itemText.indexOf(tag.close, contentStart);
-			const content =
-				close === -1
-					? itemText.slice(contentStart)
-					: itemText.slice(contentStart, close);
-			if (!text.startsWith(joined + content)) {
-				// The first span decides whether this block takes spans at all.
-				if (taken.length === 0) break;
-				return undefined;
-			}
-			joined += content;
-			position = close === -1 ? itemText.length : close + tag.close.length;
-			taken.push([start, position]);
-			if (joined === text) break;
-			tag = openingAt(itemText, position);
-			if (tag === undefined) return undefined;
-		}
-		if (taken.length > 0) spans.set(entry.ordinal, taken);
+		const step = takeThinking(itemText, position, entry.text, sawText);
+		if (step === undefined) return undefined;
+		if (step.taken.length > 0) spans.set(entry.ordinal, step.taken);
+		position = step.position;
 	}
-	return position === itemText.length ? spans : undefined;
+	return position === itemText.length
+		? { spans, pieces: new Map() }
+		: undefined;
+}
+
+/**
+ * Bound on the pieces `readWithCleanedText` tries for one item. Every real
+ * reply needs a handful; a reply that needs more is refused, so a long text
+ * full of opening tags cannot make the request check slow.
+ */
+const MAX_PIECE_TRIALS = 4096;
+
+/**
+ * Read `itemText` as `entries` when some text entries carry the hook's
+ * cleanup (`clean`). Such an entry takes the piece of the item text from where
+ * the reading stands to some end, and the piece must be either exactly the
+ * block's text or text that the hook's cleanup turns into exactly the block's
+ * text: the model's own echoed tag notation and the white space the hook trims
+ * are the only characters of the piece not compared one by one, because the
+ * hook removed them from the block. Every other entry is read as
+ * `matchLiftedItem` describes.
+ *
+ * A piece may end where the item text continues with a listed opening tag, at
+ * the end of the item text, or right after the block's own text. Several ends
+ * can fit when a piece holds an opening tag as plain text, so every end is
+ * tried: the item is read only when exactly one way through the entries
+ * consumes the whole item text, and refused when none or more than one does,
+ * or when the reading needs more than `MAX_PIECE_TRIALS` tries.
+ */
+function readWithCleanedText(
+	itemText: string,
+	entries: readonly LiftedEntry[],
+): LiftedReading | undefined {
+	const openings: number[] = [];
+	for (let at = 0; at < itemText.length; at++)
+		if (openingAt(itemText, at) !== undefined) openings.push(at);
+	const spans = new Map<number, LiftedSpan[]>();
+	const pieces = new Map<number, LiftedSpan>();
+	let found: LiftedReading | undefined;
+	let readings = 0;
+	let trials = 0;
+	const done = () => readings > 1 || trials > MAX_PIECE_TRIALS;
+	const visit = (index: number, position: number, sawText: boolean) => {
+		if (index === entries.length) {
+			if (position !== itemText.length) return;
+			readings++;
+			found = { spans: new Map(spans), pieces: new Map(pieces) };
+			return;
+		}
+		const entry = entries[index];
+		if (entry.kind === "thinking") {
+			const step = takeThinking(itemText, position, entry.text, sawText);
+			if (step === undefined) return;
+			if (step.taken.length > 0) spans.set(entry.ordinal, step.taken);
+			visit(index + 1, step.position, sawText);
+			spans.delete(entry.ordinal);
+			return;
+		}
+		if (!entry.clean) {
+			const next = consumeVisibleText(itemText, position, entry.text);
+			if (next !== undefined) visit(index + 1, next, true);
+			return;
+		}
+		const ends = new Set<number>();
+		if (itemText.startsWith(entry.text, position))
+			ends.add(position + entry.text.length);
+		for (const at of openings) if (at >= position) ends.add(at);
+		ends.add(itemText.length);
+		for (const end of [...ends].sort((a, b) => a - b)) {
+			if (++trials > MAX_PIECE_TRIALS) return;
+			const piece = itemText.slice(position, end);
+			if (piece !== entry.text && entry.clean(piece) !== entry.text) continue;
+			pieces.set(index, [position, end]);
+			visit(index + 1, end, true);
+			pieces.delete(index);
+			if (done()) return;
+		}
+	};
+	visit(0, 0, false);
+	return readings === 1 && trials <= MAX_PIECE_TRIALS ? found : undefined;
 }
 
 /** A stored message item read as its prepared blocks written back out. */
@@ -198,6 +311,17 @@ export interface LiftedItemMatch {
 	readonly spans: ReadonlyMap<number, readonly LiftedSpan[]>;
 	/** The stored item text the spans index into. */
 	readonly itemText: string;
+	/**
+	 * Set when the message has text blocks without a signature, read by the
+	 * hook's cleanup: for each such block, its content index, its piece of the
+	 * item text, and the text the piece stands for (the block's text without
+	 * the label tagging puts in front).
+	 */
+	readonly pieces?: readonly {
+		readonly contentIndex: number;
+		readonly span: LiftedSpan;
+		readonly text: string;
+	}[];
 }
 
 type TextRun = {
@@ -235,17 +359,33 @@ function signatureIdentity(
  * tried in order and the first one that makes both items match is used. Other
  * blocks (tool calls, signed or redacted thinking) take nothing.
  *
- * Undefined when the message cannot be read this way: a text block without a
- * v1 signature, an id with no single matching item, or an item text that does
- * not match.
+ * Undefined when the message cannot be read this way: a text block whose
+ * signature is not v1 with an id, an id with no single matching item, or an
+ * item text that does not match.
+ *
+ * A text block with no `textSignature` at all is one Oh My Pi's
+ * assistant-message hook rewrote: Magic Context's hook removes the tag notation
+ * the model echoed (`§N§`) and the white space around the text, and Oh My Pi
+ * then drops the block's signature. When the hook rewrote some, but not all,
+ * of the text blocks that came from one stored item, the host cannot copy the
+ * cleaned texts into that item (it pairs text blocks with output_text parts
+ * one to one), so the item keeps the model's text. A message with such a
+ * block is read only when its stored items hold exactly one message item, an
+ * assistant's: every text block and every unsigned thinking block then
+ * belongs to that item, a signed text block must name it by id and phase, and
+ * each unsigned text block takes the piece of the item text that the hook's
+ * own cleanup (`ompHookCleanedText`, with the message's `provider` as the hook
+ * passes it) turns into exactly the block's text (see `readWithCleanedText`).
  */
 export function matchLiftedMessage(
 	content: readonly unknown[],
 	items: readonly unknown[],
+	provider = "unknown",
 ): LiftedItemMatch[] | undefined {
 	type SequenceEntry = { entry: LiftedEntry; contentIndex: number };
 	const sequence: SequenceEntry[] = [];
 	const runs: TextRun[] = [];
+	let unsigned = false;
 	let ordinal = 0;
 	for (let index = 0; index < content.length; index++) {
 		const block = content[index];
@@ -265,6 +405,22 @@ export function matchLiftedMessage(
 		}
 		if (block.type !== "text") continue;
 		if (typeof block.text !== "string") return undefined;
+		if (!("textSignature" in block)) {
+			// The hook never leaves a block with nothing visible in it on these
+			// providers: it keeps the original text when its cleanup would leave
+			// none, and a block it did not change keeps its signature.
+			if (!/\S/u.test(block.text)) return undefined;
+			unsigned = true;
+			sequence.push({
+				entry: {
+					kind: "text",
+					text: block.text.replace(TAG_LABEL, ""),
+					clean: (piece) => ompHookCleanedText(piece, provider),
+				},
+				contentIndex: index,
+			});
+			continue;
+		}
 		const identity = signatureIdentity(block);
 		if (!identity) return undefined;
 		const last = runs.at(-1);
@@ -283,6 +439,10 @@ export function matchLiftedMessage(
 			entry: { kind: "text", text: block.text.replace(TAG_LABEL, "") },
 			contentIndex: index,
 		});
+	}
+	if (unsigned) {
+		const match = matchOneItem(sequence, runs, items);
+		return match && [match];
 	}
 	if (runs.length === 0) return undefined;
 
@@ -346,6 +506,51 @@ export function matchLiftedMessage(
 		return undefined;
 	};
 	return solve(0, sequence.slice(0, firstOf(runs[0])));
+}
+
+/**
+ * The reading of a message with an unsigned text block (see
+ * `matchLiftedMessage`): every entry belongs to the one assistant message item
+ * of the stored reply, which every signed text block must name.
+ */
+function matchOneItem(
+	sequence: readonly { entry: LiftedEntry; contentIndex: number }[],
+	runs: readonly TextRun[],
+	items: readonly unknown[],
+): LiftedItemMatch | undefined {
+	let itemIndex: number | undefined;
+	for (let index = 0; index < items.length; index++) {
+		const item = items[index];
+		if (!isRecord(item) || item.type !== "message") continue;
+		if (itemIndex !== undefined) return undefined;
+		itemIndex = index;
+	}
+	if (itemIndex === undefined) return undefined;
+	const item = items[itemIndex] as Record<string, unknown>;
+	if (item.role !== "assistant" || !Array.isArray(item.content))
+		return undefined;
+	if (runs.some((run) => run.id !== item.id || run.phase !== item.phase))
+		return undefined;
+	const itemText = concatenateOutputText(item.content);
+	if (itemText === undefined) return undefined;
+	const reading = readLiftedItem(
+		itemText,
+		sequence.map((value) => value.entry),
+	);
+	if (!reading) return undefined;
+	return {
+		itemIndex,
+		textBlocks: sequence
+			.filter((value) => value.entry.kind === "text")
+			.map((value) => value.contentIndex),
+		spans: reading.spans,
+		itemText,
+		pieces: [...reading.pieces].map(([index, span]) => ({
+			contentIndex: sequence[index].contentIndex,
+			span,
+			text: sequence[index].entry.text,
+		})),
+	};
 }
 
 /**

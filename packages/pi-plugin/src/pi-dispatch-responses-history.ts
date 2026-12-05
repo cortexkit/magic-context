@@ -392,15 +392,26 @@ export function piResponsesAssistantTexts(
 		// with this item's id. They are always blocks[bound] onward: the match
 		// needs every text block signed and each id and phase to form one
 		// contiguous run naming one item, and every earlier item consumed only
-		// blocks carrying its own id and phase.
+		// blocks carrying its own id and phase. A block with no signature at all
+		// lost it to Oh My Pi's assistant-message hook; when the reading binds
+		// such blocks to the one stored message item, the item stands for all
+		// of them in the same way, and the turn offers the same two
+		// whole-request plans as any unsigned block (the stored item replayed,
+		// or the blocks rebuilt; see the end of this function).
 		let blockCount = 1;
-		if (!signed && identityMatches && allowUnsigned) {
+		const noSignature = !("textSignature" in block);
+		if (!signed && (identityMatches || noSignature) && allowUnsigned) {
 			if (lifted === null)
-				lifted = matchLiftedMessage(message.content, payload.items);
+				lifted = matchLiftedMessage(
+					message.content,
+					payload.items,
+					typeof message.provider === "string" ? message.provider : undefined,
+				);
 			const match = lifted?.find((entry) => entry.itemIndex === itemIndex);
 			if (match) {
 				signed = true;
 				blockCount = match.textBlocks.length;
+				if (match.pieces) unsigned = true;
 			}
 		}
 		if (blockCount > 1) {

@@ -505,6 +505,75 @@ function removeNativeItem(envelope: NativeEnvelope, itemIndex: number): void {
 	envelope.message.providerPayload = envelope.payload;
 }
 
+/** The provider Oh My Pi's assistant-message hook is given for this message. */
+function hookProvider(message: Record<string, unknown>): string {
+	return typeof message.provider === "string" ? message.provider : "unknown";
+}
+
+/**
+ * Mirror text edits into a stored item that stands for several text blocks,
+ * some of which Oh My Pi's assistant-message hook rewrote (read by
+ * `matchLiftedMessage` with `pieces`). The host could not copy the hook's
+ * cleaned texts into such an item, so no single block owns it and the
+ * per-block mirroring below cannot write it. When any of its text blocks
+ * changed in this pass (a drop placeholder, compressed text), the item's text
+ * becomes the blocks' current texts in order, without the label tagging puts
+ * in front. The inline reasoning spans leave with the old text, as they do
+ * when the edit of a single text block replaces its item's whole text.
+ *
+ * Returns the content indices of the item's text blocks, which the caller
+ * then leaves alone, or undefined when the message is not read this way.
+ */
+function rebuildHookRewrittenItem(
+	envelope: NativeEnvelope,
+	previous: readonly unknown[],
+	rewritten: Set<string> | undefined,
+): ReadonlySet<number> | undefined {
+	if (
+		!previous.some(
+			(block) =>
+				isRecord(block) && block.type === "text" && !("textSignature" in block),
+		)
+	)
+		return undefined;
+	const read = matchLiftedMessage(
+		previous,
+		envelope.items,
+		hookProvider(envelope.message),
+	)?.[0];
+	if (!read?.pieces) return undefined;
+	const content = envelope.message.content as unknown[];
+	const texts: string[] = [];
+	let changed = false;
+	for (const index of read.textBlocks) {
+		const part = content[index];
+		const before = previous[index];
+		if (
+			!isRecord(part) ||
+			part.type !== "text" ||
+			typeof part.text !== "string" ||
+			!isRecord(before) ||
+			typeof before.text !== "string"
+		)
+			return undefined;
+		const text = part.text.replace(TAG_LABEL, "");
+		if (text !== before.text.replace(TAG_LABEL, "")) changed = true;
+		texts.push(text);
+	}
+	const handled = new Set(read.textBlocks);
+	if (!changed) return handled;
+	const item = envelope.items[read.itemIndex] as Record<string, unknown>;
+	const first = (item.content as unknown[])[0];
+	if (!isRecord(first)) return undefined;
+	const replacedKey = storedItemKey(item);
+	if (replacedKey !== undefined) rewritten?.add(replacedKey);
+	replaceNativeItem(envelope, read.itemIndex, {
+		...item,
+		content: [{ ...first, text: texts.join("") }],
+	});
+	return handled;
+}
+
 /**
  * Mirror prepared text edits without converting or discarding opaque native history.
  *
@@ -549,7 +618,11 @@ export function rewriteNativeAssistantTexts(
 		omp &&
 		RESPONSES_APIS.has(String(envelope.message.api)) &&
 		envelope.payload.dt === true;
+	const rebuilt = unsignedEdits
+		? rebuildHookRewrittenItem(envelope, previous.content, options.rewritten)
+		: undefined;
 	for (let index = 0; index < content.length; index++) {
+		if (rebuilt?.has(index)) continue;
 		const part = content[index];
 		const before = previous.content[index];
 		if (
@@ -680,6 +753,11 @@ interface LiftedItemRecord {
 		readonly ordinal: number;
 		readonly others: readonly string[];
 	}[];
+	/**
+	 * The pieces of the item text that text blocks without a signature took
+	 * (`LiftedItemMatch.pieces`), each with the text its block held.
+	 */
+	readonly pieces?: LiftedItemMatch["pieces"];
 }
 
 /**
@@ -746,7 +824,11 @@ export function snapshotLiftedNativeItems(
 		const storedItems: readonly unknown[] = payload.items;
 		const acrossPossible = mayHoldSpanAcrossItems(storedItems);
 		if (!unsignedText && !acrossPossible) continue;
-		const matches = matchLiftedMessage(message.content, storedItems);
+		const matches = matchLiftedMessage(
+			message.content,
+			storedItems,
+			hookProvider(message),
+		);
 		const reply = matches
 			? undefined
 			: matchLiftedReplyWithoutText(message.content, storedItems);
@@ -800,6 +882,7 @@ export function snapshotLiftedNativeItems(
 							thinking,
 							spans: match.spans,
 							withoutText: !matches && !across,
+							...(match.pieces ? { pieces: match.pieces } : {}),
 							...(across
 								? {
 										acrossItems: true as const,
@@ -921,14 +1004,27 @@ export function stripEmptiedLiftedSpans(
 				)
 					emptied.push(crossing.ordinal);
 			if (emptied.length === 0) continue;
-			const spans = emptied
-				.flatMap((ordinal) => record.spans.get(ordinal) ?? [])
-				.sort((a, b) => a[0] - b[0]);
+			// What leaves the text: the emptied spans, and for text blocks the
+			// host's hook rewrote, the tag notation and white space the hook took
+			// out of them: each such piece becomes the text its block holds, as
+			// the host itself stores a rewritten reply whose blocks it can pair
+			// with the stored text. Without spans between them, the pieces would
+			// have no boundary the request check could tell.
+			const spanCount = emptied.reduce(
+				(count, ordinal) => count + (record.spans.get(ordinal)?.length ?? 0),
+				0,
+			);
+			const cuts = [
+				...emptied.flatMap((ordinal) =>
+					(record.spans.get(ordinal) ?? []).map((span) => ({ span, text: "" })),
+				),
+				...(record.pieces ?? []),
+			].sort((a, b) => a.span[0] - b.span[0]);
 			let next = "";
 			let at = 0;
-			for (const [start, end] of spans) {
-				next += text.slice(at, start);
-				at = end;
+			for (const { span, text: kept } of cuts) {
+				next += text.slice(at, span[0]) + kept;
+				at = span[1];
 			}
 			next += text.slice(at);
 			if (next.length === 0 && (record.withoutText || record.acrossItems)) {
@@ -948,7 +1044,7 @@ export function stripEmptiedLiftedSpans(
 				// Step back so the item that moved into this index is read next.
 				itemIndex--;
 				outcome.items++;
-				outcome.spans += spans.length;
+				outcome.spans += spanCount;
 				continue;
 			}
 			// Every part is an output_text (concatenateOutputText checked it); the
@@ -960,7 +1056,7 @@ export function stripEmptiedLiftedSpans(
 				content: [{ ...first, text: next }],
 			});
 			outcome.items++;
-			outcome.spans += spans.length;
+			outcome.spans += spanCount;
 		}
 	}
 	return outcome;

@@ -139,6 +139,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-lifted-unsigned-text.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP lifts inline reasoning from a reply whose visible pieces echo tag notation; after Magic Context's assistant_message hook removes it and OMP drops the text signatures, the same-model requests that replay the stored item are sent, with and without a tool call and after a restart. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-codex-leading-skills.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
