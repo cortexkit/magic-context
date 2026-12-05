@@ -1164,6 +1164,7 @@ export function registerPiGuardedContext(
 					fenceEnabled ? ctx.model : undefined,
 					fenceEnabled,
 					ctx.cwd,
+					ompVersion,
 				);
 				if (prepared.messages !== result.messages)
 					result.messages = prepared.messages;
@@ -1173,6 +1174,7 @@ export function registerPiGuardedContext(
 						result.messages,
 						active.managedSignature,
 						ctx.cwd,
+						ompVersion,
 					);
 				active.preparedStructure = prepared.structure;
 				if (active.foreignEvidence)

@@ -369,7 +369,7 @@ for (const host of hosts) {
 			]) {
 				const raw = { role: "user", steering: true, content, timestamp: 1003 };
 				const before = JSON.stringify(raw);
-				expect(piOmpUserHistory(raw)).toEqual(
+				expect(piOmpUserHistory(raw, host.version)).toEqual(
 					host.messages.wrapSteeringForModel([raw])[0],
 				);
 				expect(JSON.stringify(raw)).toBe(before);
@@ -385,7 +385,7 @@ for (const host of hosts) {
 				expect(
 					piPreparedStructureMismatch(
 						full,
-						piPreparedStructure([raw], model, "omp"),
+						piPreparedStructure([raw], model, "omp", host.version),
 					),
 				).toBeUndefined();
 			}
@@ -603,7 +603,7 @@ for (const host of hosts) {
 			const before = JSON.stringify(message);
 			const expected = host.messages.wrapSteeringForModel([message])[0];
 			expect(
-				piOmpUserHistory(message),
+				piOmpUserHistory(message, host.version),
 				`seed=${STEERING_RANDOM_SEED.toString(16)} message=${index} input=${before}`,
 			).toEqual(expected);
 			expect(JSON.stringify(message)).toBe(before);

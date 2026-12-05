@@ -1,10 +1,11 @@
 import {
 	piAgentHistory,
 	piIsDeveloperHistory,
+	piOmpExcludedCustom,
 } from "./pi-dispatch-agent-history";
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
-import { piOmpUserHistory } from "./pi-dispatch-omp-user";
+import { piOmpUserCustomRow, piOmpUserHistory } from "./pi-dispatch-omp-user";
 import { piResponsesReplayedCalls } from "./pi-dispatch-responses-replay";
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
 import { ompVersionBefore } from "./pi-harness-kind";
@@ -197,41 +198,53 @@ export function piEncodeChainTail(
 			)
 		)
 			continue;
-		message = piOmpUserHistory(message);
+		message = piOmpUserHistory(message, ompHostVersion);
 		if (message.role === "custom" || message.role === "hookMessage") {
 			// The context hook sees the persisted custom message, before OMP turns
-			// its text into a developer row. Do not guess rows for user-attributed
-			// messages, which may wrap the text differently, or for
-			// image-bearing messages that expand to more than one provider item.
-			if (
-				typeof message.customType !== "string" ||
-				message.attribution === "user"
-			)
-				return undefined;
-			const converted = piAgentHistory([message], model.api);
-			const developer = object(converted[0]);
-			if (
-				converted.length !== 1 ||
-				!developer ||
-				!piIsDeveloperHistory(developer)
-			)
-				return undefined;
-			// OMP's coding-agent conversion turns an incoming IRC notice into a
-			// user row from 18.18.9 on every Responses provider (messages.ts,
-			// case "custom": ircIncoming). Earlier hosts send it as a generic
-			// custom row, which Codex encodes as developer. Other agent-attributed
-			// custom messages stay developer rows on Codex.
-			const ircIncomingAsUser =
-				message.role === "custom" &&
-				message.customType === "irc:incoming" &&
-				!ompVersionBefore(ompHostVersion, [18, 18, 9]);
-			message = {
-				...developer,
-				role:
-					model.api === "openai-codex-responses" && !ircIncomingAsUser
-						? "developer"
-						: "user",
-			};
+			// it into a provider row. A message the host leaves out has no row.
+			if (piOmpExcludedCustom(message, ompHostVersion)) continue;
+			if (typeof message.customType !== "string") return undefined;
+			if (message.attribution === "user") {
+				// Only the user-attributed kinds whose exact row is modelled; any
+				// other kind may wrap its text differently.
+				const row =
+					message.role === "custom"
+						? piOmpUserCustomRow(message, ompHostVersion)
+						: undefined;
+				if (!row) return undefined;
+				message = row;
+			} else {
+				// Do not guess rows for image-bearing messages that expand to more
+				// than one provider item.
+				const converted = piAgentHistory(
+					[message],
+					model.api,
+					ompHostVersion,
+				);
+				const developer = object(converted[0]);
+				if (
+					converted.length !== 1 ||
+					!developer ||
+					!piIsDeveloperHistory(developer)
+				)
+					return undefined;
+				// OMP's coding-agent conversion turns an incoming IRC notice into a
+				// user row from 18.18.9 on every Responses provider (messages.ts,
+				// case "custom": ircIncoming). Earlier hosts send it as a generic
+				// custom row, which Codex encodes as developer. Other
+				// agent-attributed custom messages stay developer rows on Codex.
+				const ircIncomingAsUser =
+					message.role === "custom" &&
+					message.customType === "irc:incoming" &&
+					!ompVersionBefore(ompHostVersion, [18, 18, 9]);
+				message = {
+					...developer,
+					role:
+						model.api === "openai-codex-responses" && !ircIncomingAsUser
+							? "developer"
+							: "user",
+				};
+			}
 		}
 		const user = message.role === "user" || message.role === "developer";
 		if (!user && message.role !== "toolResult") return undefined;

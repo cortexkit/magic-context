@@ -1,4 +1,5 @@
 import { piOmpUserHistory } from "./pi-dispatch-omp-user";
+import { ompVersionBefore } from "./pi-harness-kind";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -35,15 +36,37 @@ export function piIsDeveloperHistory(
 	);
 }
 
+/**
+ * Whether Oh My Pi sends no row for this message. From 19.0.0 its conversion
+ * drops a custom message marked excludeFromContext (pi-coding-agent
+ * session/messages.ts, convertToLlm case "custom": 19.4.3 :1267); 18.22.2 and
+ * earlier send it like any other custom message. hookMessage has no such test.
+ */
+export function piOmpExcludedCustom(
+	message: Record<string, unknown>,
+	ompHostVersion?: string,
+): boolean {
+	return (
+		message.role === "custom" &&
+		message.excludeFromContext === true &&
+		!ompVersionBefore(ompHostVersion, [19, 0, 0])
+	);
+}
+
 /** Map Oh My Pi custom messages and compaction summaries to their outgoing row shapes. */
 export function piAgentHistory(
 	messages: readonly unknown[],
 	api?: string,
+	ompHostVersion?: string,
 ): unknown[] {
 	return messages.flatMap((value): unknown[] => {
 		const message = object(value);
 		if (!message) return [value];
-		if (message.role === "user") return [piOmpUserHistory(message)];
+		if (message.role === "user")
+			return [piOmpUserHistory(message, ompHostVersion)];
+		// Left out before the host's transform, so it neither takes a position
+		// nor closes a tool-call window.
+		if (piOmpExcludedCustom(message, ompHostVersion)) return [];
 		if (message.role === "fileMention") {
 			if (!api || !CHECKED_FILE_MENTION_APIS.has(api)) return [value];
 			if (!Array.isArray(message.files)) return [value];

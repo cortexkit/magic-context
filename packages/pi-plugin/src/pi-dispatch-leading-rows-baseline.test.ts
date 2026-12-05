@@ -108,11 +108,13 @@ const rows: Row[] = [
 		accepted: true,
 	},
 	{
+		// The host leaves the row out from 19.0.0, and an unreadable version is
+		// a current host, so the prepared side leaves it out too.
 		name: "codex excludeFromContext row at the head, omitted by the host",
 		api: "openai-codex-responses",
 		messages: [custom("hidden", { excludeFromContext: true }), prompt("task")],
 		payload: { input: [dev("base"), user("task")] },
-		accepted: false,
+		accepted: true,
 	},
 	{
 		name: "codex all-developer request with the host's appended user copy",

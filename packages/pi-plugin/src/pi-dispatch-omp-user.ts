@@ -1,5 +1,9 @@
-// Pinned to OMP 18.10.4, 18.12.3 and 18.12.6's prompts/steering/user-interjection.md.
-// The host applies this after the context hook, to every steering user message.
+import { ompVersionBefore } from "./pi-harness-kind";
+
+// Oh My Pi's prompts/steering/user-interjection.md, byte-identical in 18.10.4,
+// 18.12.3, 18.12.6, 19.4.2 and 19.4.3. The host applies it after the context
+// hook to every steering user message, to a collaboration guest's prompt and,
+// from 19.4.2, to a skill prompt sent while the agent works.
 export const PI_OMP_STEERING_TEMPLATE =
 	"<system-notice>\nUser interjection during work: priority; supersedes conflicting prior instructions. Re-read; ensure current work reflects user intent.\n</system-notice>\n{{message}}\n";
 
@@ -9,14 +13,57 @@ function object(value: unknown): Record<string, unknown> | undefined {
 		: undefined;
 }
 
-// OMP's prompt.render runs prompt.format after interpolation, even on user text.
-// Model its default formatting only: trailing whitespace, blank runs, XML closing
-// lines and Markdown tables. Code fences disable the latter three operations.
-function renderSteering(text: string): string {
-	const lines = PI_OMP_STEERING_TEMPLATE.replace(
-		"{{message}}",
-		() => text,
-	).split("\n");
+// Oh My Pi renders its prompt templates with @oh-my-pi/pi-utils prompt.render.
+// Up to 19.3.0 that runs prompt.format over the interpolated text, user text
+// included (formatAfterInterpolation). From 19.4.0 a new template engine lays
+// out the template itself and passes the value through verbatim
+// (interpolateVerbatim). Read from pi-utils 18.12.6 and 19.3.0 (format after
+// render) and 19.4.0, 19.4.2 and 19.4.3 (src/template.ts).
+export function piOmpRenderNotice(
+	template: string,
+	placeholder: string,
+	text: string,
+	ompHostVersion?: string,
+): string {
+	return ompVersionBefore(ompHostVersion, [19, 4, 0])
+		? formatAfterInterpolation(template, placeholder, text)
+		: interpolateVerbatim(template, placeholder, text);
+}
+
+// The 19.4.0 engine (pi-utils 19.4.3 src/template.ts, Writer.block and
+// Writer.finish): a placeholder alone on its line is laid out as a block, so
+// whitespace-only lines at the value's edges are dropped and every other line
+// is kept byte for byte; the template's own final newline after it is
+// dropped. A value with no non-whitespace leaves only the template's lines.
+// Only the notice templates pinned here are passed in: each holds the
+// placeholder alone on its last line, with literal lines the engine keeps as
+// they are.
+function interpolateVerbatim(
+	template: string,
+	placeholder: string,
+	text: string,
+): string {
+	const head = template.slice(0, template.indexOf(placeholder));
+	const lines = text.split("\n");
+	let first = 0;
+	let last = lines.length - 1;
+	while (first <= last && !/\S/.test(lines[first])) first++;
+	while (last >= first && !/\S/.test(lines[last])) last--;
+	return first > last
+		? head.slice(0, -1)
+		: head + lines.slice(first, last + 1).join("\n");
+}
+
+// OMP's prompt.render up to 19.3.0 runs prompt.format after interpolation, even
+// on user text. Model its default formatting only: trailing whitespace, blank
+// runs, XML closing lines and Markdown tables. Code fences disable the latter
+// three operations.
+function formatAfterInterpolation(
+	template: string,
+	placeholder: string,
+	text: string,
+): string {
+	const lines = template.replace(placeholder, () => text).split("\n");
 	const result: string[] = [];
 	let code = false;
 	for (let index = 0; index < lines.length; index++) {
@@ -76,9 +123,70 @@ function renderSteering(text: string): string {
 	return result.join("\n");
 }
 
+/**
+ * The user row Oh My Pi sends for a user-attributed custom message, for the
+ * kinds whose exact bytes are modelled; undefined for any other kind or shape.
+ * pi-coding-agent session/messages.ts, convertToLlm case "custom" (19.4.3
+ * :1266-1298; 18.18.6 :1185-1205):
+ * - "collab-prompt" is a steering user message on every host that can chain
+ *   (the interjection notice since 15.9.1);
+ * - "skill-prompt" is a user row with the message's own content. From 19.4.2
+ *   a skill prompt queued while the agent works carries details.steering
+ *   (agent-session.ts #queueCustomMessage) and gets the interjection notice.
+ *   With details.argsRichText or bodyRichText the host renders rich text the
+ *   plugin cannot reproduce.
+ * Image-bearing content is not modelled: the host moves images behind the
+ * joined text.
+ */
+export function piOmpUserCustomRow(
+	message: Record<string, unknown>,
+	ompHostVersion?: string,
+): Record<string, unknown> | undefined {
+	const content = message.content;
+	if (
+		typeof content !== "string" &&
+		!(
+			Array.isArray(content) &&
+			content.every(
+				(part) =>
+					object(part)?.type === "text" &&
+					typeof object(part)?.text === "string",
+			)
+		)
+	)
+		return undefined;
+	let steering: boolean;
+	if (message.customType === "collab-prompt") steering = true;
+	else if (message.customType === "skill-prompt") {
+		const details =
+			message.details === undefined ? {} : object(message.details);
+		if (
+			!details ||
+			details.argsRichText !== undefined ||
+			details.bodyRichText !== undefined
+		)
+			return undefined;
+		// The host tests the flag for truth; only the values it is given are planned.
+		if (
+			details.steering !== undefined &&
+			details.steering !== true &&
+			details.steering !== false
+		)
+			return undefined;
+		steering =
+			details.steering === true &&
+			!ompVersionBefore(ompHostVersion, [19, 4, 2]);
+	} else return undefined;
+	const row = { role: "user", content, timestamp: message.timestamp };
+	return steering
+		? piOmpUserHistory({ ...row, steering: true }, ompHostVersion)
+		: row;
+}
+
 /** Model OMP's user wrapper for dispatch checks only; never rewrite served history. */
 export function piOmpUserHistory(
 	message: Record<string, unknown>,
+	ompHostVersion?: string,
 ): Record<string, unknown> {
 	if (message.role !== "user" || message.steering !== true) return message;
 	const content = message.content;
@@ -93,7 +201,12 @@ export function piOmpUserHistory(
 				: "";
 	if (!text.length) return message;
 	const { steering: _steering, ...rest } = message;
-	const wrapped = renderSteering(text);
+	const wrapped = piOmpRenderNotice(
+		PI_OMP_STEERING_TEMPLATE,
+		"{{message}}",
+		text,
+		ompHostVersion,
+	);
 	return {
 		...rest,
 		content:

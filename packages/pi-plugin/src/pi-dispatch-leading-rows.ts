@@ -37,19 +37,21 @@ export function piKeepsDeveloperSessionRows(api: string | undefined): boolean {
 
 /**
  * Whether every supported host version sends this prepared row as a leading
- * `developer` item. Oh My Pi 19.4.x leaves out a custom message marked
- * excludeFromContext while older versions send it, and 18.22.0 and later send
- * an "irc:incoming" custom message as `user` (pi-coding-agent
- * session/messages.ts: 19.4.3 :1267 and :1274-1295; 18.22.0 :1230-1239). For
- * those rows the wire role is not certain, so the leading count stops there.
+ * `developer` item. From 18.18.9 Oh My Pi sends an "irc:incoming" custom
+ * message as `user` while older versions send it as a generic custom row
+ * (pi-coding-agent session/messages.ts, convertToLlm case "custom"; 19.4.3
+ * :1274-1297). The role depends on the host version, which is not read here,
+ * so the leading count stops at such a row.
+ *
+ * A custom message marked excludeFromContext is no exception: from 19.0.0 the
+ * host sends no row for it (19.4.3 :1267), and piAgentHistory has already
+ * left it out of the prepared rows for such a host, so a row that reaches this
+ * check comes from an older host, which sends it like any other custom row.
  */
 function certainDeveloperRow(source: unknown): boolean {
 	const row = object(source);
 	return (
-		!!row &&
-		piIsDeveloperHistory(row) &&
-		row.excludeFromContext !== true &&
-		row.customType !== "irc:incoming"
+		!!row && piIsDeveloperHistory(row) && row.customType !== "irc:incoming"
 	);
 }
 

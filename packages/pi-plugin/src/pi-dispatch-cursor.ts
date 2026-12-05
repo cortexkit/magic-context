@@ -121,6 +121,7 @@ export function piCursorManagedRoots(
 	messages: readonly unknown[],
 	signature: string | undefined,
 	cwd?: string,
+	ompHostVersion?: string,
 ): readonly string[] {
 	if (!signature) return [];
 	const roots = new Set<string>();
@@ -133,7 +134,7 @@ export function piCursorManagedRoots(
 		const source = object(value);
 		if (!source || !["user", "developer"].includes(String(source.role)))
 			continue;
-		const message = piOmpUserHistory(source);
+		const message = piOmpUserHistory(source, ompHostVersion);
 		const raw =
 			typeof message.content === "string"
 				? [{ type: "text", text: message.content }]
