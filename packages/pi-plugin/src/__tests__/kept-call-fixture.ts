@@ -129,8 +129,8 @@ export function arc({
 						},
 					}
 				: {}),
-		}) as Message,
-		toolResultMessage(id, output, time + 1) as Message,
+		}) as unknown as Message,
+		toolResultMessage(id, output, time + 1) as unknown as Message,
 	];
 }
 

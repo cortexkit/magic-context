@@ -91,6 +91,13 @@ describe("rich text parts", () => {
 			expect(piPlainRichTextPartText(rendered)).toBeUndefined();
 	});
 
+	test("a model mention without a selector renders as nothing, as the host's plain copy does", () => {
+		expect(
+			piPlainRichTextPartText({ type: "model", selector: "", name: "B" }),
+		).toBe("");
+		expect(piPlainRichTextPartText({ type: "model", name: "B" })).toBe("");
+	});
+
 	test("the host reads the field only when it is truthy", () => {
 		expect(piUserRowFromRichText(user("a", ["a"]))).toBe(true);
 		expect(piUserRowFromRichText(user("a", []))).toBe(true);

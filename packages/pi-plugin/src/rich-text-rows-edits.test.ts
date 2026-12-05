@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
 	getTagsBySession,
+	queuePendingOp,
 	updateSessionMeta,
 	updateTagStatus,
 } from "@magic-context/core/features/magic-context/storage";
@@ -336,5 +337,84 @@ describe("the processed-image strip on a rich user message", () => {
 				clearContextHandlerSession(sessionId);
 				closeQuietly(db);
 			}
+		});
+});
+
+// A drop replaces a user message's text with its placeholder and keeps its
+// image parts (user images have no tag of their own and are not dropped with
+// the text; see createPiUserArrayPart in transcript-pi.ts). A message that
+// carries rich text must come out exactly like the same message without it,
+// every content part compared, not only the text.
+describe("a dropped user message with an image", () => {
+	const withImage = (
+		form: "control" | "plain" | "atom",
+		time: number,
+	): Message => {
+		const base = {
+			role: "user",
+			content: [{ type: "text", text: `LOOK${time} at  please` }, png],
+			timestamp: time,
+		};
+		if (form === "control") return base;
+		return {
+			...base,
+			richText:
+				form === "plain"
+					? [`LOOK${time} at  please`]
+					: [`LOOK${time} at `, imageAtom, " please"],
+		};
+	};
+	const strip = (messages: Message[]) =>
+		messages.map(({ richText: _richText, ...rest }) => rest);
+	const dropFirst = async (
+		session: string,
+		messages: Message[],
+		omp: boolean,
+	) => {
+		const f = fixture(session, messages, codex, {}, omp);
+		await f.pass();
+		for (const tag of getTagsBySession(f.db, session).filter((row) =>
+			row.messageId.startsWith("entry-1:"),
+		))
+			queuePendingOp(f.db, session, tag.tagNumber, "drop");
+		await f.flush();
+		return f.pass(90);
+	};
+	for (const [host, omp] of [
+		["Pi", false],
+		["Oh My Pi", true],
+	] as const)
+		test(`${host}: a message without rich text keeps its image after the drop`, async () => {
+			const out = await dropFirst(
+				`drop-image-${omp}`,
+				[withImage("control", 1), reply(2), userOf("control", "LATEST", 3)],
+				omp,
+			);
+			const first = at(out, 1);
+			expect(first.content).toEqual([
+				{ type: "text", text: expect.stringMatching(/^\[dropped §\d+§\]$/) },
+				png,
+			]);
+		});
+	for (const form of ["plain", "atom"] as const)
+		test(`Oh My Pi: a dropped ${form} rich message equals the same message without rich text, every part`, async () => {
+			const messages = [
+				withImage(form, 1),
+				reply(2),
+				userOf("control", "LATEST", 3),
+			];
+			const rich = await dropFirst(`drop-image-${form}`, messages, true);
+			const control = await dropFirst(
+				`drop-image-${form}-control`,
+				strip(messages),
+				true,
+			);
+			const first = at(rich, 1);
+			expect("richText" in first).toBe(false);
+			expect(first.content).toEqual(at(control, 1).content);
+			expect(first.content).toEqual([
+				{ type: "text", text: expect.stringMatching(/^\[dropped §\d+§\]$/) },
+				png,
+			]);
 		});
 });

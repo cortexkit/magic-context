@@ -4,11 +4,13 @@ import {
 	getTagsBySession,
 	queuePendingOp,
 } from "@magic-context/core/features/magic-context/storage";
+import * as persisted from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import {
 	addMergedReasoningStrippedIds,
 	getMergedReasoningStrippedIds,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import {
+	arc,
 	codex,
 	fixture,
 	type Message,
@@ -16,6 +18,7 @@ import {
 	opus,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import { __test as contextInternals } from "./context-handler";
 import * as recovery from "./provider-error-recovery-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
@@ -69,11 +72,11 @@ const reply = (time: number, model: Model = codex, thinking = false): Message =>
 
 const withoutRichText = (messages: Message[]) =>
 	messages.map(({ richText: _richText, ...rest }) => rest);
+// The pass's own synthetic head rows (project docs, history) start with an
+// element; the rows these tests build never do.
 const users = (messages: Message[]) =>
 	messages.filter(
-		(message) =>
-			message.role === "user" &&
-			!textOf(message).startsWith("<session-history"),
+		(message) => message.role === "user" && !textOf(message).startsWith("<"),
 	);
 const textOf = (message: Message) =>
 	typeof message.content === "string"
@@ -328,6 +331,95 @@ describe("release of thinking produced before rich rows were settled", () => {
 		await f.pass();
 		await f.pass();
 		expect(settledAt(f, "rich-none")).toBeUndefined();
+	});
+
+	test("the release pass lifts the signed-thinking hold in the middle of a turn", async () => {
+		// The turn is still running: its newest step is a tool call made with
+		// heavy signed reasoning, which a pass normally holds.
+		const messages = [
+			plainRich(at(1)),
+			reply(at(2), opus, true),
+			plainRich(at(3)),
+			...arc({ model: opus, time: at(4) }),
+		];
+		const f = fixture("rich-hold", messages, opus, {}, true);
+		const held: boolean[] = [];
+		const restore = contextInternals.setThinkingFitInputObserverForTests(
+			(observation) => {
+				held.push(observation.held);
+			},
+		);
+		try {
+			await f.pass(0, withoutRichText(messages.slice(0, 3)));
+			await f.pass(0, withoutRichText(messages));
+			const out = await f.pass();
+			expect(thinkingOf(out)).toEqual([]);
+			expect(held.slice(-2)).toEqual([true, false]);
+		} finally {
+			restore();
+		}
+	});
+
+	test("a release whose strip cannot be persisted fails the pass and writes no T", async () => {
+		const messages = [
+			plainRich(at(1)),
+			reply(at(2), opus, true),
+			plainRich(at(3)),
+			reply(at(4), opus, true),
+			plainRich(at(5)),
+		];
+		const f = fixture("rich-unpersisted", messages, opus, {}, true);
+		await f.pass(0, withoutRichText(messages.slice(0, 3)));
+		await f.pass(0, withoutRichText(messages));
+		const write = spyOn(
+			persisted,
+			"addMergedReasoningStrippedIds",
+		).mockImplementation(() => false);
+		try {
+			const out = await f.pass().catch(() => undefined);
+			expect(out === undefined || thinkingOf(out).length === 0).toBe(true);
+		} finally {
+			write.mockRestore();
+		}
+		expect(settledAt(f, "rich-unpersisted")).toBeUndefined();
+	});
+
+	test("a pass with compaction off writes no T", async () => {
+		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+		const f = fixture(
+			"rich-compaction-off",
+			messages,
+			codex,
+			{ compactionOff: true },
+			true,
+		);
+		await f.pass();
+		await f.pass();
+		expect(settledAt(f, "rich-compaction-off")).toBeUndefined();
+	});
+
+	test("an Oh My Pi side turn writes no T", async () => {
+		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+		const f = fixture("rich-side-turn", messages, codex, {}, true);
+		await f.pass(0, [
+			...messages,
+			{
+				role: "developer",
+				attribution: "agent",
+				timestamp: at(4),
+				content:
+					"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>",
+			},
+			{
+				role: "user",
+				content: "side q",
+				attribution: "agent",
+				timestamp: at(5),
+			},
+		]);
+		expect(settledAt(f, "rich-side-turn")).toBeUndefined();
+		await f.pass();
+		expect(settledAt(f, "rich-side-turn")).toBeDefined();
 	});
 
 	test("a failed pass does not write T", async () => {
