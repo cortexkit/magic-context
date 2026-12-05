@@ -476,6 +476,10 @@ describe("the release rule", () => {
 	});
 	test("without T every thinking behind a rich row counts", () => {
 		expect(rule([user("a", ["a"]), thinking(50)], undefined)).toBe(true);
+		// Positive infinity too: no stamp is kept while no T is stored.
+		expect(
+			rule([user("a", ["a"]), thinking(Number.POSITIVE_INFINITY)], undefined),
+		).toBe(true);
 	});
 	test("thinking in front of the rich row, or with no rich row, does not count", () => {
 		expect(rule([thinking(5), user("a", ["a"])], 10)).toBe(false);

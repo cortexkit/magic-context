@@ -362,10 +362,12 @@ export function piRichTextRowsNeedRelease(args: {
 		const entryId = args.entryIds[index];
 		if (entryId && args.stripped.has(entryId)) continue;
 		const stamp = asRecord(message)?.timestamp;
-		// Kept only when stamped at or after T; no T, or no number, releases.
+		// Kept only when T is stored and the stamp is a number at or after it.
+		// Without T every stamp releases, positive infinity included.
 		const keptAfterT =
+			args.settledAt !== undefined &&
 			typeof stamp === "number" &&
-			stamp >= (args.settledAt ?? Number.POSITIVE_INFINITY);
+			stamp >= args.settledAt;
 		if (!keptAfterT) return true;
 	}
 	return false;
