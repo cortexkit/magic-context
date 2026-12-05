@@ -92,15 +92,17 @@ test("local full expands CI's matrices, including both slow modes and every Rust
     expect(
         full.filter((lane) => lane.id === "rust-mc-module-lib").map((lane) => lane.matrix.shard),
     ).toEqual([1, 2, 3, 4]);
-    expect(
-        full
-            .filter((lane) => lane.id === "e2e-host-opencode2")
-            .map((lane) => [lane.matrix.shard, lane.matrix.version]),
-    ).toEqual(
+    const opencode2 = full.filter((lane) => lane.id === "e2e-host-opencode2");
+    expect(opencode2.map((lane) => [lane.matrix.shard, lane.matrix.version])).toEqual(
         [0, 1, 2].flatMap((shard) =>
             openCode2Versions.compatibility.map((version) => [shard, version]),
         ),
     );
+    expect(
+        opencode2
+            .filter((lane) => lane.matrix.version === "2.4.5")
+            .map((lane) => lane.matrix.shard),
+    ).toEqual([0, 1, 2]);
     expect(full.some((lane) => lane.id === "rust-raw-replay-review")).toBe(true);
     expect(full.filter((lane) => lane.id === "e2e-host-omp").map((lane) => lane.key)).toEqual([
         "e2e-host-omp-18.2.6",
