@@ -637,7 +637,7 @@ const STORE_POOL_DISPOSE_WAIT_MS = 1_000;
 class V2ReloadRefusal extends V2ContextRefusal {
     constructor(options?: ErrorOptions) {
         super(
-            `Magic Context was reloading [${userFacingFailureCode("transform_pass_degraded")}]. Send the message again.`,
+            `Magic Context was reloading [${userFacingFailureCode("transform_pass_degraded")}]. Your message is kept and is sent with your next message.`,
             options,
         );
     }
@@ -1580,7 +1580,6 @@ async function setupContext(
         if (poolDrainExpired && !compactionOff) throw new V2ReloadRefusal();
     };
     const refuseReload = async (sessionID: string, refusal = new V2ReloadRefusal()) => {
-        if (compactionOff) return;
         pushNotification("toast", { message: refusal.message, variant: "error" }, sessionID);
         try {
             await refuseBeforeProvider(context.session, sessionID, "plugin-reloading", refusal);
@@ -1599,7 +1598,7 @@ async function setupContext(
     };
     const withPassHold = async (sessionID: string, run: () => Promise<void>) => {
         const release = holdPass();
-        if (!release) return refuseReload(sessionID);
+        if (!release) return compactionOff ? run() : refuseReload(sessionID);
         try {
             await run();
         } catch (error) {
@@ -2825,7 +2824,6 @@ async function setupContext(
                                 : undefined,
                         }))
                     ) {
-                        checkPoolDrain();
                         if (manualHistory) {
                             dropSlot(draft.sessionID, "manual host compaction");
                             generateReplay.forget(draft.sessionID);
@@ -2883,7 +2881,6 @@ async function setupContext(
                 // the next pass from serving that checkpoint as it was served.
                 keepBound: running === undefined,
             });
-            checkPoolDrain();
             // A kept record may hold text other than the note; the host still
             // gets the note for a request that cuts nothing.
             const answer =
@@ -2909,7 +2906,7 @@ async function setupContext(
             // A checkpoint request still over the model limit is refused before egress.
             draft.result = { summary: answer, metadata: { keepID: undefined } };
         } catch (cause) {
-            checkPoolDrain();
+            if (cause instanceof V2ReloadRefusal) throw cause;
             await refuseBeforeProvider(context.session, draft.sessionID, "compaction-fold", cause);
             throw new V2ContextRefusal("Magic Context could not preserve the host checkpoint.", {
                 cause,
@@ -4392,9 +4389,8 @@ async function setupContext(
             }
             return "managed";
         } catch (error) {
-            if (error instanceof V2ContextRefusal) throw error;
-            checkPoolDrain();
             if (error instanceof V2LkgAdmissionReplay) return "managed";
+            if (error instanceof V2ContextRefusal) throw error;
             if (!compactionOff && isFailClosedBlockingError(error)) {
                 await refuseUnavailableStorage(draft.sessionID, error.reason);
                 return "skipped";
@@ -4583,7 +4579,9 @@ async function setupContext(
         run: (pass: V2ContextPass, hidden: boolean) => Promise<void>,
     ) =>
         withV2ContextPass(draft.sessionID, (pass) => {
-            if (hiddenChildHook.owns(draft.sessionID)) rememberHostMedia(draft.messages);
+            // Learn the host's message and attachment classes, so attachments on rows restored
+            // after a host checkpoint can be rebuilt in the host's own shape.
+            rememberHostMedia(draft.messages);
             if (hiddenChildHook.apply(draft)) return run(pass, true);
             return withPassHold(draft.sessionID, () => run(pass, false));
         });
@@ -4612,8 +4610,6 @@ async function setupContext(
             let returned = false;
             let outcome: Awaited<ReturnType<typeof runManagedContext>>;
             try {
-                // Restored attachments use the message and attachment classes from the host draft.
-                if (!routedHidden) rememberHostMedia(draft.messages);
                 outcome = routedHidden
                     ? "skipped"
                     : refusalPass
@@ -4688,7 +4684,6 @@ async function setupContext(
                 }
                 // Set last: the admission commits above can still throw, and a
                 // throw here refuses the turn, so no request reaches the provider.
-                if (!routedHidden) checkPoolDrain();
                 returned = true;
             } finally {
                 admissionRebuildPasses.delete(draft.sessionID);

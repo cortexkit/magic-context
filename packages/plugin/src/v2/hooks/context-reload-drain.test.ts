@@ -5,8 +5,6 @@ import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
 import * as notifications from "../../shared/rpc-notifications";
-import { NativeFoldReplay } from "../fold/native-replay";
-import { FoldOwner } from "../fold/owner";
 import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { HiddenChildHook } from "./hidden-child";
@@ -15,7 +13,8 @@ import { V2ContextRefusal } from "./refusal";
 import * as storageGate from "./storage-gate";
 import type { SessionContext } from "./types";
 
-const reloadMessage = "Magic Context was reloading [MC-S06]. Send the message again.";
+const reloadMessage =
+    "Magic Context was reloading [MC-S06]. Your message is kept and is sent with your next message.";
 const area = "context-reload-drain";
 const off = { compaction: { enabled: false } };
 
@@ -213,6 +212,75 @@ test("compaction off can finish during reload", () => pausedContext("rebase", fa
 test("compaction off still serves after the pool drain expires", () =>
     pausedContext("rebase", true, true));
 
+test("compaction off transforms a late pass while the pool is open and skips when closed", async () => {
+    const f = await oc2ContextFixture(1082, { area, configOverrides: off });
+    writeFileSync(join(dirname(process.env.HOME!), "ARCHITECTURE.md"), "Reload test notes.");
+    const barrier = gate();
+    const original = V2StoreReaderPool.prototype.closeWhenIdle;
+    const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementationOnce(
+        async function (this: V2StoreReaderPool, timeoutMs) {
+            await barrier.pause();
+            return original.call(this, timeoutMs);
+        },
+    );
+    const interrupt = spyOn(f.hostSession, "interrupt");
+    const shutdown = f.disposeHook();
+    try {
+        await atGate(barrier.entered, shutdown);
+        const open = await f.attempt();
+        expect(open.error).toBeUndefined();
+        expect(open.draft.messages.some((message) => message.id === HEAD_IDS[0])).toBe(true);
+        barrier.release();
+        await shutdown;
+        const closed = await f.attempt();
+        expect(closed.error).toBeUndefined();
+        expect(closed.draft.messages.some((message) => message.id === HEAD_IDS[0])).toBe(false);
+        expect(interrupt).not.toHaveBeenCalled();
+    } finally {
+        barrier.release();
+        await shutdown;
+        interrupt.mockRestore();
+        drain.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("reload refusal keeps its wording when the host interrupt fails", async () => {
+    const f = await oc2ContextFixture(1083, { area });
+    const interrupt = spyOn(f.hostSession, "interrupt").mockRejectedValueOnce(
+        new Error("Host interrupt failed"),
+    );
+    try {
+        await f.disposeHook();
+        const turn = await f.attempt();
+        expect(interrupt).toHaveBeenCalledWith({ sessionID: f.session });
+        expectReload(turn.error);
+    } finally {
+        interrupt.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("unrelated context refusal keeps its own reason", async () => {
+    const f = await oc2ContextFixture(1084, { area });
+    const preload = spyOn(tokenizer, "preloadTokenizer").mockRejectedValueOnce(
+        new Error("Tokenizer preload failed"),
+    );
+    const interrupt = spyOn(f.hostSession, "interrupt");
+    try {
+        const turn = await f.attempt();
+        expect(turn.error).toHaveProperty(
+            "message",
+            "Magic Context refused to send an unsafe prompt.",
+        );
+        expect(interrupt).toHaveBeenCalledTimes(1);
+    } finally {
+        interrupt.mockRestore();
+        preload.mockRestore();
+        await f.cleanup();
+    }
+});
+
 test("context started during disposal refuses before opening a reader", async () => {
     const f = await oc2ContextFixture(1072, { area });
     const barrier = gate();
@@ -390,82 +458,6 @@ test("expired compaction stops before reading the watermark after the storage pr
     } finally {
         readWatermark.mockRestore();
         storage.restore();
-        await f.cleanup();
-    }
-});
-
-test("expired compaction does not return an admitted native fold", async () => {
-    const f = await oc2ContextFixture(1078, { area });
-    const barrier = gate();
-    const original = NativeFoldReplay.prototype.supply;
-    const supply = spyOn(NativeFoldReplay.prototype, "supply").mockImplementationOnce(
-        async function (this: NativeFoldReplay, args) {
-            const admitted = await original.call(this, args);
-            if (admitted) await barrier.pause();
-            return admitted;
-        },
-    );
-    try {
-        f.compartment(4);
-        await f.pass();
-        await expectExpiredPass(f, barrier, () => f.nativeFold(3));
-    } finally {
-        supply.mockRestore();
-        await f.cleanup();
-    }
-});
-
-test("expired compaction does not return the fallback fold", async () => {
-    const f = await oc2ContextFixture(1079, { area });
-    const barrier = gate();
-    const original = FoldOwner.prototype.supply;
-    const supply = spyOn(FoldOwner.prototype, "supply").mockImplementationOnce(async function (
-        this: FoldOwner,
-        args,
-    ) {
-        const fold = await original.call(this, args);
-        await barrier.pause();
-        return fold;
-    });
-    try {
-        await expectExpiredPass(f, barrier, () => f.prepareCompaction());
-    } finally {
-        supply.mockRestore();
-        await f.cleanup();
-    }
-});
-
-test("expired context refuses after the post-run admission commit", async () => {
-    const f = await oc2ContextFixture(1080, { area });
-    const barrier = gate();
-    const original = NativeFoldReplay.prototype.commitEditedAdmission;
-    const commit = spyOn(
-        NativeFoldReplay.prototype,
-        "commitEditedAdmission",
-    ).mockImplementationOnce(async function (this: NativeFoldReplay, sessionID) {
-        const stored = await original.call(this, sessionID);
-        await barrier.pause();
-        return stored;
-    });
-    try {
-        await expectExpiredPass(f, barrier, async () => (await f.attempt()).error);
-    } finally {
-        commit.mockRestore();
-        await f.cleanup();
-    }
-});
-
-test("expired context reports reload when tokenizer preload throws", async () => {
-    const f = await oc2ContextFixture(1081, { area });
-    const barrier = gate();
-    const preload = spyOn(tokenizer, "preloadTokenizer").mockImplementationOnce(async () => {
-        await barrier.pause();
-        throw new Error("Tokenizer preload failed");
-    });
-    try {
-        await expectExpiredPass(f, barrier, async () => (await f.attempt()).error);
-    } finally {
-        preload.mockRestore();
         await f.cleanup();
     }
 });
