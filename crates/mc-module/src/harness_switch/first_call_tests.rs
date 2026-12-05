@@ -28,6 +28,9 @@ enum Event {
     /// The chat moved and its new chat ran since, so the move's saved
     /// reply is gone.
     DestinationAdvanced,
+    /// Another operation of this module holds the chats (here a hold taken
+    /// as another switch's check takes it).
+    HeldByAnother,
 }
 
 /// What the repeat must answer, or why the pair cannot happen.
@@ -68,6 +71,11 @@ fn expected(op: &str, memory: Memory, event: Event) -> Expect {
         (WRAPUP_START, InFlight, DestinationAdvanced) => CannotHappen(
             "a move of the chat waits for the wrap-up's work in the chat's worker",
         ),
+        (MOVE_CHECK | MOVE_RUN | WRAPUP_START, Answer, HeldByAnother) => Refused(CHAT_HELD),
+        (WRAPUP_START, InFlight, HeldByAnother) => Refused(CHAT_HELD),
+        (MOVE_CHECK | MOVE_RUN, InFlight, HeldByAnother) => CannotHappen(
+            "the work holds both chats, so no other operation can hold them while it runs",
+        ),
         (other, _, _) => panic!(
             "{other} has no row: a new operation must ask first_call_questions before its memory answers, and be added here"
         ),
@@ -97,6 +105,7 @@ async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers(
                 Event::RetireSource,
                 Event::RetireDestination,
                 Event::DestinationAdvanced,
+                Event::HeldByAnother,
             ] {
                 match expected(op, memory, event) {
                     Expect::CannotHappen(why) => cannot.push((op, memory, event, why)),
@@ -107,6 +116,7 @@ async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers(
                         // Memory answers nothing a first call would not.
                         assert_eq!(repeat, first, "{case}");
                         match (memory, event) {
+                            (_, Event::HeldByAnother) => assert_eq!(repeat.detail, None, "{case}"),
                             (Memory::InFlight, _) => assert_eq!(
                                 repeat.detail,
                                 Some(json!({"cause": "retire_deciding"})),
@@ -125,8 +135,8 @@ async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers(
             }
         }
     }
-    assert_eq!(walked.len(), 13, "{walked:?}");
-    assert_eq!(cannot.len(), 5, "{cannot:?}");
+    assert_eq!(walked.len(), 17, "{walked:?}");
+    assert_eq!(cannot.len(), 7, "{cannot:?}");
 }
 
 /// The repeat of `op` after `memory` was made and `event` happened, and
@@ -161,10 +171,12 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
             // A finished move is not remembered; a check and a wrap-up are.
             let remembered = fixture.module.harness_switch().remembers(op);
             assert_eq!(remembered, op != MOVE_RUN, "{op}");
+            let mut _held = None;
             match event {
                 Event::RetireSource | Event::RetireDestination => {
                     fixture.gate().hold_retired(session, Retired::Deleted);
                 }
+                Event::HeldByAnother => _held = Some(hold_both(&fixture)),
                 Event::DestinationAdvanced if op == WRAPUP_START => {
                     // The chat moved away and is served elsewhere now.
                     fixture
@@ -216,10 +228,17 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
                 reached.await.unwrap();
                 (Some(release), first)
             };
-            fixture.gate().hold_retired(session, Retired::Deciding);
+            let held = if event == Event::HeldByAnother {
+                Some(hold_both(&fixture))
+            } else {
+                fixture.gate().hold_retired(session, Retired::Deciding);
+                None
+            };
             let refusal = fixture.call(op, &params).await.unwrap_err();
             let first_refusal = fixture.call(op, &first_call(op)).await.unwrap_err();
-            // The retire leaves the chat; the work goes on to its own end.
+            // The retire or the other hold leaves the chat; the work goes on
+            // to its own end.
+            drop(held);
             fixture.gate().release_retired(session);
             match release {
                 Some(release) => release.send(()).unwrap(),
@@ -231,6 +250,23 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
             (refusal, first_refusal)
         }
     }
+}
+
+/// A hold of both chats by another operation, as another switch's check
+/// takes it.
+fn hold_both(fixture: &Fixture) -> crate::agent_data::gate::SwitchHoldGuard {
+    fixture
+        .module
+        .journal()
+        .hold_for_switch(
+            &[
+                ("opencode2".to_owned(), "oc-synthetic".to_owned()),
+                ("claude-code".to_owned(), "cc-synthetic".to_owned()),
+            ],
+            SwitchKind::Check,
+            &destination(),
+        )
+        .expect("nothing else holds the chats")
 }
 
 /// The same request as the walk's, under a switch id nothing remembers.
