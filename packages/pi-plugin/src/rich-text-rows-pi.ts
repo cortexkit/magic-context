@@ -151,17 +151,21 @@ export function snapshotPiRichTextRows(
 const DROP_PLACEHOLDER = /^\[dropped §\d+§\]/;
 
 /**
- * Where the original text may start in the current first text: after nothing,
- * after the tag label, and after the tag label and a time marker (the two
- * additions the plugin puts in front, in the order it writes them).
+ * Where the original text may start in the current first text: after any
+ * leading run of tag notation (the plugin's label, possibly followed by
+ * notation the user typed), each optionally followed by a time marker, the
+ * two additions the plugin puts in front, in the order it writes them.
  */
 function frontSplits(current: string): number[] {
-	const splits = [0];
-	const afterTag = current.length - stripTagPrefix(current).length;
-	if (afterTag > 0) splits.push(afterTag);
-	const marker = TEMPORAL_MARKER_REPLAY_PATTERN.exec(current.slice(afterTag));
-	if (marker) splits.push(afterTag + marker[0].length);
-	return splits;
+	const afterTags = current.length - stripTagPrefix(current).length;
+	const splits: number[] = [];
+	for (let split = 0; split <= afterTags; split += 1) {
+		if (split > 0 && stripTagPrefix(current.slice(0, split)) !== "") continue;
+		splits.push(split);
+		const marker = TEMPORAL_MARKER_REPLAY_PATTERN.exec(current.slice(split));
+		if (marker) splits.push(split + marker[0].length);
+	}
+	return splits.sort((left, right) => left - right);
 }
 
 type Settled =
