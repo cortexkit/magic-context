@@ -1,0 +1,535 @@
+import { Database as NativeDatabase } from "bun:sqlite";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
+import { loadPersistedLkgSlot } from "@magic-context/core/hooks/magic-context/lkg-persist";
+import { observeSqliteBusy } from "@magic-context/core/shared/sqlite-busy-test-support";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import {
+	codex,
+	fixture,
+	type Message,
+	type Model,
+	opus,
+	runCleanups,
+} from "./__tests__/kept-call-fixture";
+import * as servedIdentities from "./pi-served-identities";
+import * as recovery from "./provider-error-recovery-pi";
+import {
+	forgetPiRichTextSettleStateForTests,
+	piRichTextReplayMarked,
+	piRichTextSettleWriteFailureLine,
+} from "./rich-text-settle-time-pi";
+import { getPiLastServedArray } from "./served-array-ledger";
+import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
+
+// When a pass settles rich-text user rows and the session's settle time T
+// (rich-text-settle-time-pi.ts): T is stored before the first settle, a replay
+// moves it, and the pass that first settles after unsettled requests reports
+// that the bytes it sends changed.
+
+afterEach(runCleanups);
+
+const OLD = Date.now() - 3_600_000;
+const at = (offset: number) => OLD + offset;
+const mention = (n: number) => ({
+	type: "mention",
+	url: `issue://${n}`,
+	category: "vcs",
+	label: `#${n}`,
+});
+const png = { type: "image", mimeType: "image/png", data: "AAAA" };
+const imageAtom = { type: "image", n: 1, ref: 1, dims: { w: 640, h: 480 } };
+const plainRich = (time: number): Message => ({
+	role: "user",
+	content: [{ type: "text", text: `ASK${time} see issue://${time} now` }],
+	richText: [`ASK${time} see `, mention(time), " now"],
+	timestamp: time,
+});
+const reply = (time: number, model: Model = opus, thinking = true): Message =>
+	assistantMessage(`ANSWER${time}`, time, {
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		...(thinking
+			? {
+					usage: heavyReasoningUsage(),
+					content: [
+						{
+							type: "thinking",
+							thinking: `THINK${time}`,
+							thinkingSignature: `sig${time}`,
+						},
+						{ type: "text", text: `ANSWER${time}` },
+					],
+				}
+			: {}),
+	}) as Message;
+const withoutRichText = (messages: Message[]) =>
+	messages.map(({ richText: _richText, ...rest }) => rest);
+const withSideTurn = (messages: Message[], time: number): Message[] => [
+	...messages,
+	{
+		role: "developer",
+		attribution: "agent",
+		timestamp: time,
+		content:
+			"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>",
+	},
+	{
+		role: "user",
+		content: "side q",
+		attribution: "agent",
+		timestamp: time + 1,
+	},
+];
+const rowAt = (messages: Message[], timestamp: number) => {
+	const row = messages.find((message) => message.timestamp === timestamp);
+	if (!row) throw new Error(`missing row ${timestamp}`);
+	return row;
+};
+const textOf = (message: Message) =>
+	typeof message.content === "string"
+		? message.content
+		: (message.content as { type: string; text?: string }[])
+				.filter((part) => part.type === "text")
+				.map((part) => part.text)
+				.join("");
+const thinkingOf = (messages: Message[]) =>
+	messages.flatMap((message) =>
+		message.role === "assistant" && Array.isArray(message.content)
+			? (message.content as { type: string; thinking?: string }[])
+					.filter((part) => part.type === "thinking")
+					.map((part) => part.thinking)
+			: [],
+	);
+const settledAt = (f: ReturnType<typeof fixture>, session: string) =>
+	settledStore.readPiRichTextRowsSettledAt(f.db, session);
+const releases = (order: ReturnType<typeof spyOn>) =>
+	order.mock.calls.map(
+		(call) =>
+			(call[0] as { releasesAllThinking?: boolean }).releasesAllThinking ===
+			true,
+	);
+const bindingRejection = {
+	role: "assistant",
+	provider: opus.provider,
+	model: opus.id,
+	errorMessage:
+		'400 invalid_request_error: messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". Content before this block differs from when it was created, first at `messages.0.content.0`.',
+};
+const isHostForm = (row: Message, time: number) =>
+	JSON.stringify(row.richText) === JSON.stringify(plainRich(time).richText);
+const isSettled = (row: Message) =>
+	!("richText" in row) && /^§\d+§ ASK/.test(textOf(row));
+
+// A session whose T is stored at at(10), with one served turn behind settled
+// rows (its thinking, at(20), is kept), then a pass that fails and serves a
+// replay: the replay's newest row goes out in the host's form, and the turn
+// answered behind it carries thinking stamped at(40), after T.
+async function replayAfterT(session: string) {
+	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
+	expect(
+		settledStore.recordPiRichTextRowsSettledAt(f.db, session, at(10)),
+	).toBe(true);
+	await f.pass(0, [plainRich(at(1))]);
+	let messages = [plainRich(at(1)), reply(at(20)), plainRich(at(21))];
+	const served = await f.pass(0, messages);
+	expect(thinkingOf(served)).toEqual([`THINK${at(20)}`]);
+	expect(isSettled(rowAt(served, at(21)))).toBe(true);
+	messages = [...messages, reply(at(30)), plainRich(at(31))];
+	f.failNextAfterPipeline();
+	const replayed = await f.pass(0, messages);
+	expect(isHostForm(rowAt(replayed, at(31)), at(31))).toBe(true);
+	expect(piRichTextReplayMarked(f.db, session)).toBe(true);
+	messages = [...messages, reply(at(40)), plainRich(at(41))];
+	return { f, messages };
+}
+
+describe("T is stored before the first settle (a failed write settles nothing)", () => {
+	// The main pass's T write fails. The main pass now
+	// leaves every rich row as the host holds it, so the side pass that follows
+	// (no T) sends the same rows and the new signature stands behind the bytes
+	// it was made for.
+	const scenario = async (session: string, restart: boolean) => {
+		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+		const f = fixture(session, messages, opus, {}, true);
+		await f.pass(0, withoutRichText(messages.slice(0, 1)));
+		await f.pass(0, withoutRichText(messages));
+		const write = spyOn(
+			settledStore,
+			"recordPiRichTextRowsSettledAt",
+		).mockImplementation(() => false);
+		try {
+			const main = await f.pass(0, messages);
+			expect(isHostForm(rowAt(main, at(1)), at(1))).toBe(true);
+			expect(settledAt(f, session)).toBeUndefined();
+			const newStamp = Date.now() + 1_000;
+			const next = [...messages, reply(newStamp), plainRich(newStamp + 1)];
+			if (restart) {
+				f.restart();
+				forgetPiRichTextSettleStateForTests(f.db);
+			}
+			const side = await f.pass(0, withSideTurn(next, newStamp + 2));
+			expect(thinkingOf(side)).toContain(`THINK${newStamp}`);
+			expect(rowAt(side, at(1))).toEqual(rowAt(main, at(1)));
+		} finally {
+			write.mockRestore();
+		}
+	};
+
+	test("a side pass after a failed T write does not revert rows in front of new signed thinking", async () => {
+		await scenario("rich-t-fail-side", false);
+	});
+
+	test("the same with a restart between the main and the side pass", async () => {
+		await scenario("rich-t-fail-side-restart", true);
+	});
+
+	test("a store locked by another connection: the pass leaves the rows and releases nothing; the next pass stores T, settles and releases", async () => {
+		const { dir, cleanup } = createTestTempDir("mc-rich-t-lock-");
+		const path = join(dir, "context.db");
+		mkdirSync(dir, { recursive: true });
+		let armed = false;
+		let holder: NativeDatabase | undefined;
+		const busy: string[] = [];
+		// The T write meets a real lock: when it is attempted, another
+		// connection takes the write lock; the write gets SQLITE_BUSY and the
+		// lock is released again.
+		const spy = observeSqliteBusy(
+			(sql, method) =>
+				armed &&
+				method === "run" &&
+				sql.includes("schema_migrations_meta") &&
+				sql.includes("DO NOTHING") &&
+				// Only the settle-time write; other writes of the pass go through.
+				(new Error().stack ?? "").includes("decidePiRichTextSettle"),
+			() => {
+				holder = new NativeDatabase(path);
+				holder.exec("BEGIN IMMEDIATE");
+			},
+			(_timeout, sql) => {
+				busy.push(sql);
+				holder?.exec("ROLLBACK");
+				holder?.close();
+				holder = undefined;
+			},
+		);
+		try {
+			const session = "rich-t-locked";
+			const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+			const f = fixture(session, messages, opus, {}, true, path);
+			await f.pass(0, withoutRichText(messages.slice(0, 1)));
+			expect(thinkingOf(await f.pass(0, withoutRichText(messages)))).toEqual([
+				`THINK${at(2)}`,
+			]);
+			armed = true;
+			const locked = await f.pass(0, messages);
+			armed = false;
+			// The store's writer routing retries a busy write before it gives up,
+			// so the one T write can meet the lock more than once.
+			expect(busy.length).toBeGreaterThanOrEqual(1);
+			expect(settledAt(f, session)).toBeUndefined();
+			// The warning was written for this session (once).
+			expect(piRichTextSettleWriteFailureLine(session, "x")).toBeUndefined();
+			for (const time of [at(1), at(3)])
+				expect(isHostForm(rowAt(locked, time), time)).toBe(true);
+			expect(thinkingOf(locked)).toEqual([`THINK${at(2)}`]);
+			const next = await f.pass(0, messages);
+			expect(settledAt(f, session)).toBeDefined();
+			expect(isSettled(rowAt(next, at(1)))).toBe(true);
+			expect(thinkingOf(next)).toEqual([]);
+		} finally {
+			armed = false;
+			spy.restore();
+			holder?.close();
+			cleanup();
+		}
+	});
+});
+
+describe("a replay moves T", () => {
+	test("the next main pass moves T and releases the replayed turn's thinking; the request check accepts", async () => {
+		const session = "rich-replay-move";
+		const { f, messages } = await replayAfterT(session);
+		const order = spyOn(recovery, "resolvePiBindingStripOrder");
+		try {
+			const next = await f.pass(0, messages);
+			expect(settledAt(f, session)).toBeGreaterThan(at(10));
+			expect(piRichTextReplayMarked(f.db, session)).toBe(false);
+			expect(thinkingOf(next)).toEqual([]);
+			expect(releases(order)).toEqual([true]);
+			expect(isSettled(rowAt(next, at(31)))).toBe(true);
+			expect(await f.check(next)).toBeDefined();
+		} finally {
+			order.mockRestore();
+		}
+	});
+
+	test("a failed move settles and releases as if T were now, writes nothing and keeps the mark; a later move clears it", async () => {
+		const session = "rich-replay-move-fails";
+		const { f, messages } = await replayAfterT(session);
+		const move = spyOn(
+			settledStore,
+			"movePiRichTextRowsSettledAt",
+		).mockImplementation(() => false);
+		let turn = messages;
+		try {
+			for (const offset of [50, 60]) {
+				const out = await f.pass(0, turn);
+				expect(settledAt(f, session)).toBe(at(10));
+				expect(piRichTextReplayMarked(f.db, session)).toBe(true);
+				expect(thinkingOf(out)).toEqual([]);
+				for (const time of [at(1), at(21), at(31), at(41)])
+					expect(isSettled(rowAt(out, time))).toBe(true);
+				expect(await f.check(out)).toBeDefined();
+				turn = [...turn, reply(at(offset)), plainRich(at(offset + 1))];
+			}
+		} finally {
+			move.mockRestore();
+		}
+		await f.pass(0, turn);
+		const moved = settledAt(f, session) as number;
+		expect(moved).toBeGreaterThan(at(10));
+		expect(piRichTextReplayMarked(f.db, session)).toBe(false);
+		const later = moved + 1_000;
+		const after = await f.pass(0, [
+			...turn,
+			reply(later),
+			plainRich(later + 1),
+		]);
+		expect(thinkingOf(after)).toEqual([`THINK${later}`]);
+	});
+
+	test("two replays in a row: each pass that settles moves T again", async () => {
+		const session = "rich-replay-twice";
+		const { f, messages } = await replayAfterT(session);
+		// This pass moves T at its start, then fails and serves another replay.
+		f.failNextAfterPipeline();
+		const second = await f.pass(0, messages);
+		expect(isHostForm(rowAt(second, at(41)), at(41))).toBe(true);
+		const firstMove = settledAt(f, session) as number;
+		expect(firstMove).toBeGreaterThan(at(10));
+		expect(piRichTextReplayMarked(f.db, session)).toBe(true);
+		const next = await f.pass(0, [
+			...messages,
+			reply(at(50)),
+			plainRich(at(51)),
+		]);
+		expect(settledAt(f, session)).toBeGreaterThanOrEqual(firstMove);
+		expect(piRichTextReplayMarked(f.db, session)).toBe(false);
+		expect(thinkingOf(next)).toEqual([]);
+		expect(await f.check(next)).toBeDefined();
+	});
+
+	test("a replay before any T has nothing to move: the first settle writes T", async () => {
+		const session = "rich-replay-before-t";
+		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+		const f = fixture(session, messages, opus, {}, true);
+		const write = spyOn(
+			settledStore,
+			"recordPiRichTextRowsSettledAt",
+		).mockImplementation(() => false);
+		try {
+			await f.pass(0, messages.slice(0, 1));
+			await f.pass(0, messages);
+			f.failNextAfterPipeline();
+			const replayed = await f.pass(0, messages);
+			expect(isHostForm(rowAt(replayed, at(3)), at(3))).toBe(true);
+		} finally {
+			write.mockRestore();
+		}
+		expect(settledAt(f, session)).toBeUndefined();
+		expect(piRichTextReplayMarked(f.db, session)).toBe(true);
+		const move = spyOn(settledStore, "movePiRichTextRowsSettledAt");
+		try {
+			const next = await f.pass(0, messages);
+			expect(move).not.toHaveBeenCalled();
+			expect(settledAt(f, session)).toBeDefined();
+			expect(piRichTextReplayMarked(f.db, session)).toBe(false);
+			expect(isSettled(rowAt(next, at(1)))).toBe(true);
+			expect(thinkingOf(next)).toEqual([]);
+		} finally {
+			move.mockRestore();
+		}
+	});
+
+	test("a side pass with the mark set settles and releases as the move will, writes nothing; the main pass then moves T", async () => {
+		const session = "rich-replay-side";
+		const { f, messages } = await replayAfterT(session);
+		const side = await f.pass(0, withSideTurn(messages, at(42)));
+		expect(settledAt(f, session)).toBe(at(10));
+		expect(piRichTextReplayMarked(f.db, session)).toBe(true);
+		expect(thinkingOf(side)).toEqual([]);
+		for (const time of [at(1), at(21), at(31), at(41)])
+			expect("richText" in rowAt(side, time)).toBe(false);
+		const main = await f.pass(0, messages);
+		expect(settledAt(f, session)).toBeGreaterThan(at(10));
+		expect(piRichTextReplayMarked(f.db, session)).toBe(false);
+		// The thinking produced behind the replay's unsettled row is gone; the
+		// earlier turns' thinking, signed behind rows that stayed settled, may be
+		// sent again as the session last sent it.
+		expect(thinkingOf(main)).not.toContain(`THINK${at(40)}`);
+		expect("richText" in rowAt(main, at(31))).toBe(false);
+		expect(await f.check(main)).toBeDefined();
+	});
+});
+
+// A restart loses the replay mark. In the tested restart (the handler's
+// session state gone, as in a new process) the first main pass after it
+// strips every kept signed block on a prefix-bound model, as the first pass of
+// a session does, so the lost mark leaves no thinking behind the changed row.
+// A side pass does not: if the first pass after the restart is a side pass,
+// it settles the replayed row and keeps the thinking produced behind its host
+// form (the stated limit; the provider can reject that one side request).
+describe("the replay mark across a restart", () => {
+	test("main pass: T is not moved, and the first pass after the restart keeps no old signed thinking", async () => {
+		const session = "rich-replay-restart";
+		const { f, messages } = await replayAfterT(session);
+		f.restart();
+		forgetPiRichTextSettleStateForTests(f.db);
+		const out = await f.pass(0, messages);
+		expect(settledAt(f, session)).toBe(at(10));
+		expect(isSettled(rowAt(out, at(31)))).toBe(true);
+		expect(thinkingOf(out)).toEqual([]);
+		expect(await f.check(out)).toBeDefined();
+	});
+
+	test("stated limit: a side pass first after the restart keeps the replayed turn's thinking behind the settled row; the next main pass removes it", async () => {
+		const session = "rich-replay-restart-side";
+		const { f, messages } = await replayAfterT(session);
+		f.restart();
+		forgetPiRichTextSettleStateForTests(f.db);
+		const side = await f.pass(0, withSideTurn(messages, at(42)));
+		expect(settledAt(f, session)).toBe(at(10));
+		expect("richText" in rowAt(side, at(31))).toBe(false);
+		expect(thinkingOf(side)).toContain(`THINK${at(40)}`);
+		const main = await f.pass(0, messages);
+		expect(thinkingOf(main)).toEqual([]);
+		expect(await f.check(main)).toBeDefined();
+	});
+});
+
+// Two rich rows without an entry id that share one timestamp and rich text
+// but differ in content cannot be told apart, so the pass leaves both as the
+// host made them. When a later pass can tell them apart (their ids align) it
+// settles them in front of thinking produced behind their host form, stamped
+// after T: that thinking is kept, the provider can reject that one request,
+// and the thinking-binding recovery releases it on the next pass.
+test("stated limit: rows left alone for a shared value, settled later, keep the thinking behind them until the provider's rejection", async () => {
+	const session = "rich-shared-value";
+	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
+	expect(
+		settledStore.recordPiRichTextRowsSettledAt(f.db, session, at(10)),
+	).toBe(true);
+	await f.pass(0, [plainRich(at(1))]);
+	const dup = (text: string): Message => ({
+		role: "user",
+		content: [{ type: "text", text }],
+		richText: ["DUP"],
+		timestamp: at(21),
+	});
+	const idOf = (message: Message, index: number) =>
+		message.timestamp === at(21)
+			? `entry-dup-${index}`
+			: `entry-${message.timestamp}`;
+	const first = [plainRich(at(1)), reply(at(20)), dup("DUP"), dup(" DUP")];
+	const left = await f.pass(0, first, opus, undefined, {
+		onBranch: (message) => message.timestamp !== at(21),
+		idOf,
+	});
+	for (const row of left.filter((message) => message.timestamp === at(21)))
+		expect(row.richText).toEqual(["DUP"]);
+	const next = [...first, reply(at(30)), plainRich(at(31))];
+	const kept = await f.pass(0, next, opus, undefined, { idOf });
+	const settledRows = kept.filter((message) => message.timestamp === at(21));
+	expect(settledRows.some((row) => !("richText" in row))).toBe(true);
+	// The stated limit: rows in front of it changed and the thinking is kept.
+	expect(thinkingOf(kept)).toContain(`THINK${at(30)}`);
+	expect(
+		recovery.handlePiProviderFailure({
+			db: f.db,
+			sessionId: session,
+			message: bindingRejection,
+		}),
+	).toEqual({ kind: "thinking_binding", armed: true });
+	expect(
+		thinkingOf(await f.pass(0, next, opus, undefined, { idOf })),
+	).not.toContain(`THINK${at(30)}`);
+});
+
+describe("the side-release end-order record", () => {
+	test("a side pass that releases records the end strip order", async () => {
+		const session = "rich-side-release-order";
+		const f = fixture(session, [plainRich(Date.now())], opus, {}, true);
+		await f.pass();
+		expect(settledAt(f, session)).toBeDefined();
+		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+		const record = spyOn(recovery, "recordPiBindingStripEndOrder");
+		try {
+			const side = await f.pass(0, withSideTurn(messages, at(4)));
+			expect(thinkingOf(side)).toEqual([]);
+			expect(record.mock.calls.map((call) => call[1])).toEqual([session]);
+		} finally {
+			record.mockRestore();
+		}
+	});
+});
+
+describe("compaction off", () => {
+	const imageRich = (time: number): Message => ({
+		role: "user",
+		content: [{ type: "text", text: `LOOK${time} at  please` }, png],
+		richText: [`LOOK${time} at `, imageAtom, " please"],
+		timestamp: time,
+	});
+	const forms = (time: number): Message[] => [
+		plainRich(time),
+		imageRich(time + 1),
+		{
+			role: "user",
+			content: [{ type: "text", text: `PASTE${time} body` }],
+			richText: [
+				`PASTE${time} `,
+				{ type: "paste", ref: 2, wrapped: true, text: "body" },
+			],
+			timestamp: time + 2,
+		},
+		{
+			role: "user",
+			content: [{ type: "text", text: ` MISMATCH${time}` }],
+			richText: `MISMATCH${time}`,
+			timestamp: time + 3,
+			steering: true,
+		},
+		{
+			role: "user",
+			content: [{ type: "text", text: `SECRET${time} name` }],
+			richText: [`SECRET${time} `, { type: "secret", id: "made-up-name" }],
+			timestamp: time + 4,
+		},
+	];
+
+	test("no lane changes a user message: rows go out exactly as the host holds them, main and side, and no T", async () => {
+		const session = "rich-compaction-off-identity";
+		const messages = [
+			...forms(at(1)),
+			reply(at(10), opus, true),
+			...forms(at(20)),
+		];
+		const f = fixture(session, messages, opus, { compactionOff: true }, true);
+		const users = (out: Message[]) =>
+			out.filter(
+				(message) =>
+					message.role === "user" &&
+					messages.some((input) => input.timestamp === message.timestamp),
+			);
+		const inputs = messages.filter((message) => message.role === "user");
+		for (const input of [messages, withSideTurn(messages, at(30)), messages]) {
+			const out = await f.pass(0, input);
+			expect(JSON.stringify(users(out))).toBe(JSON.stringify(inputs));
+		}
+		expect(settledAt(f, session)).toBeUndefined();
+	});
+});

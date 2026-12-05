@@ -1,11 +1,6 @@
-import {
-	readPiRichTextRowsSettledAt,
-	recordPiRichTextRowsSettledAt,
-} from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import type { TagEntry } from "@magic-context/core/features/magic-context/types";
 import { stripTagPrefix } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
 import { TEMPORAL_MARKER_REPLAY_PATTERN } from "@magic-context/core/hooks/magic-context/temporal-awareness";
-import type { Database } from "@magic-context/core/shared/sqlite";
 import {
 	asRecord,
 	flattenPiRichText,
@@ -401,17 +396,18 @@ export function settlePiRichTextRows(args: {
  * Release of kept signed thinking behind rich rows sent in the host's form.
  *
  * Builds before the settle step sent a rich row as the host built it (no tag,
- * dropped text still present). The first pass that settles such a row changes
- * bytes in front of every signed thinking block produced after it, and on a
+ * dropped text still present), and so does a request this build had to replay
+ * (the saved request with the host's newest messages behind it, unsettled).
+ * The first pass that settles such rows changes bytes in front of every signed
+ * thinking block produced while they were sent unsettled, and on a
  * prefix-bound model those blocks are bound to the bytes before them. The
- * moment of the first pass that settled a rich row for the session (T, stored
- * per session by pi-rich-text-settled-at.ts) separates the two kinds of
- * thinking: a block in an assistant message stamped before T was produced
- * while the rows were still sent in the host's form, one stamped at or after T
- * after they were already sent settled. Evaluated on every pass, on whatever
- * branch the pass sees, so a branch reached later releases on its own first
- * pass; after the release the lane's persisted strip removes those blocks for
- * that branch and the condition is false from then on.
+ * session's settle time T (rich-text-settle-time-pi.ts) separates the two
+ * kinds of thinking: a block in an assistant message stamped before T was
+ * produced while rows were still sent in the host's form, one stamped at or
+ * after T after they were already sent settled. Evaluated on every pass, on
+ * whatever branch the pass sees, so a branch reached later releases on its own
+ * first pass; after the release the lane's persisted strip removes those
+ * blocks for that branch and the condition is false from then on.
  *
  * Assumptions, each failing toward releasing:
  * - Assistant messages carry the host's `timestamp` (milliseconds, set when the
@@ -469,39 +465,6 @@ export function piRichTextRowsNeedRelease(args: {
 		if (!keptAfterT) return true;
 	}
 	return false;
-}
-
-// T per database and session, so a rich session reads its key once. Only a
-// stored value is kept; an absent one is read again until it is written.
-const settledAtCache = new WeakMap<Database, Map<string, number>>();
-
-export function piRichTextRowsSettledAt(
-	db: Database,
-	sessionId: string,
-): number | undefined {
-	const known = settledAtCache.get(db)?.get(sessionId);
-	if (known !== undefined) return known;
-	const stored = readPiRichTextRowsSettledAt(db, sessionId);
-	if (stored !== undefined) {
-		let sessions = settledAtCache.get(db);
-		if (!sessions) {
-			sessions = new Map();
-			settledAtCache.set(db, sessions);
-		}
-		sessions.set(sessionId, stored);
-	}
-	return stored;
-}
-
-/** Writes T once, after a pass that settled a rich row was served. */
-export function recordPiRichTextRowsSettledTime(
-	db: Database,
-	sessionId: string,
-	time: number,
-): boolean {
-	if (piRichTextRowsSettledAt(db, sessionId) !== undefined) return true;
-	if (!recordPiRichTextRowsSettledAt(db, sessionId, time)) return false;
-	return piRichTextRowsSettledAt(db, sessionId) !== undefined;
 }
 
 // Sessions that already logged a rich row left as the host made it: the line

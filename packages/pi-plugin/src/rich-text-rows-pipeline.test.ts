@@ -408,7 +408,11 @@ describe("release of thinking produced before rich rows were settled", () => {
 		}
 	});
 
-	test("a release whose strip cannot be persisted fails the pass and writes no T", async () => {
+	test("a release whose strip cannot be persisted fails the pass after T was stored; the next pass settles and releases", async () => {
+		// T is stored before anything is settled, so it is durable before the
+		// strip write fails. The failed pass serves a replay of the last good
+		// request or nothing; the next pass settles the rows and releases the
+		// thinking produced while they were sent in the host's form.
 		const messages = [
 			plainRich(at(1)),
 			reply(at(2), opus, true),
@@ -429,7 +433,12 @@ describe("release of thinking produced before rich rows were settled", () => {
 		} finally {
 			write.mockRestore();
 		}
-		expect(settledAt(f, "rich-unpersisted")).toBeUndefined();
+		expect(settledAt(f, "rich-unpersisted")).toBeDefined();
+		const next = await f.pass();
+		expect(thinkingOf(next)).toEqual([]);
+		const row = next.find((message) => message.timestamp === at(1));
+		expect(row && "richText" in row).toBe(false);
+		expect(textOf(row as Message)).toMatch(/^§\d+§ ASK/);
 	});
 
 	test("a pass with compaction off writes no T", async () => {
@@ -554,13 +563,20 @@ describe("release of thinking produced before rich rows were settled", () => {
 		});
 	});
 
-	test("a failed pass does not write T", async () => {
+	test("a failed pass stored T before it failed; the next pass settles the rows", async () => {
+		// T is stored at the start of the first settling pass, so a failure
+		// later in that pass leaves it stored. The failed pass serves a replay of
+		// the last good request or nothing; the next pass settles.
 		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
 		const f = fixture("rich-failed", messages, codex, {}, true);
 		f.failNextAfterPipeline();
 		await f.pass().catch(() => undefined);
-		expect(settledAt(f, "rich-failed")).toBeUndefined();
-		await f.pass();
+		expect(settledAt(f, "rich-failed")).toBeDefined();
+		const next = await f.pass();
+		for (const row of users(next)) {
+			expect("richText" in row).toBe(false);
+			expect(textOf(row)).toMatch(/^§\d+§ ASK/);
+		}
 		expect(settledAt(f, "rich-failed")).toBeDefined();
 	});
 });

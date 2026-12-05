@@ -593,12 +593,15 @@ import {
 	piRichTextPlainMismatchLine,
 	piRichTextRowLeftLine,
 	piRichTextRowsNeedRelease,
-	piRichTextRowsSettledAt,
-	recordPiRichTextRowsSettledTime,
 	settlePiRichTextRows,
 	snapshotPiRichTextRows,
 	withoutRichTextRenderedTargets,
 } from "./rich-text-rows-pi";
+import {
+	decidePiRichTextSettle,
+	notePiRichTextReplayServed,
+	piRichTextSettleWriteFailureLine,
+} from "./rich-text-settle-time-pi";
 import {
 	capturePiServedArray,
 	clearPiServedArraySession,
@@ -5413,30 +5416,37 @@ export function registerPiContextHandler(
 			// were still sent in the host's form: settling it changes bytes that
 			// thinking is bound to on a prefix-bound model, so this pass releases
 			// the thinking the way a changed tool list does (see
-			// piRichTextRowsNeedRelease for the rule and its assumptions).
-			const richTextPassStartedAt = Date.now();
-			const richTextSettledAt =
+			// piRichTextRowsNeedRelease for the rule and its assumptions). Whether
+			// the pass settles, and the settle time T it compares with, are decided
+			// here, before any stage edits a message: a main pass without T stores
+			// it first, and settles only once it is stored; a side turn settles only
+			// once T exists and never writes it (rich-text-settle-time-pi.ts).
+			const richTextSettle =
 				richTextRows !== undefined
-					? piRichTextRowsSettledAt(options.db, sessionId)
+					? decidePiRichTextSettle({
+							db: options.db,
+							sessionId,
+							sideTurn: budget.sideTurn,
+							compactionOff: options.compactionOff === true,
+							now: Date.now(),
+						})
 					: undefined;
-			// A side turn (a question Oh My Pi asks beside the session) shares the
-			// session's sent bytes and never settles the session. Until a main pass
-			// has settled its rich rows and stored when it did (T, the time the
-			// release rule compares with), a side turn leaves them as the host made
-			// them, so its request carries what the session last sent; once T
-			// exists it settles and releases like a main pass, and never writes T.
-			const richTextRowsSettle =
-				richTextRows !== undefined &&
-				(!budget.sideTurn || richTextSettledAt !== undefined);
+			if (richTextSettle?.writeFailure !== undefined) {
+				const line = piRichTextSettleWriteFailureLine(
+					sessionId,
+					richTextSettle.writeFailure,
+				);
+				if (line) sessionLog(sessionId, line);
+			}
+			const richTextRowsSettle = richTextSettle?.settle === true;
 			const richTextRowsRelease =
 				richTextRowsSettle &&
-				!options.compactionOff &&
 				isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id) &&
 				piRichTextRowsNeedRelease({
 					messages: event.messages as unknown[],
 					entryIds: lkgEntryIds ?? [],
 					stripped: frozenBindingEntryIds(options.db, sessionId),
-					settledAt: richTextSettledAt,
+					settledAt: richTextSettle?.settledAt,
 				});
 			if (richTextRowsRelease)
 				sessionLog(
@@ -8122,27 +8132,12 @@ export function registerPiContextHandler(
 			afterCapture(sessionId, "transform decision record", () =>
 				publishTransformDecision?.(),
 			);
-			// A session with rich-text user rows records, once a pass that settled
-			// them has been served, the moment that pass began (written once); a
-			// release pass also records its end strip order, as a tools release
-			// does. If a write fails, the next pass decides again. Compaction-off
-			// does not settle the session's own request, and a side turn never
-			// writes that moment (it only records the strip order of a release it
-			// made).
-			if (
-				richTextRows &&
-				!options.compactionOff &&
-				(!budget.sideTurn || richTextRowsRelease)
-			)
-				afterCapture(sessionId, "rich text rows settled record", () => {
-					if (richTextRowsRelease)
-						recordPiBindingStripEndOrder(options.db, sessionId);
-					if (!budget.sideTurn)
-						recordPiRichTextRowsSettledTime(
-							options.db,
-							sessionId,
-							richTextPassStartedAt,
-						);
+			// A pass that released kept thinking for rich-text rows (main or side)
+			// records its end strip order once it was served, as a tools release
+			// does. The settle time itself was stored at the start of the pass.
+			if (richTextRowsRelease)
+				afterCapture(sessionId, "rich text rows release record", () => {
+					recordPiBindingStripEndOrder(options.db, sessionId);
 				});
 			// The pass succeeded, and the pipeline persisted the strip a tools
 			// release required (or refused the pass), so the new tool list becomes
@@ -8250,6 +8245,10 @@ export function registerPiContextHandler(
 				budget.recovery = err.recovery;
 				recordServedSystemHash();
 				noteServedReplay(sessionIdForError);
+				// The replay's newest rows go out unsettled; the next settling pass
+				// moves T so thinking produced behind them is released.
+				if (!budget.sideTurn)
+					notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
 				return { messages: err.messages } as {
 					messages: typeof event.messages;
 				};
@@ -8480,6 +8479,10 @@ export function registerPiContextHandler(
 						budget.recovery = "fitting LKG replay";
 						recordServedSystemHash();
 						noteServedReplay(sessionIdForError);
+						// The replay's newest rows go out unsettled; the next settling pass
+						// moves T so thinking produced behind them is released.
+						if (!budget.sideTurn)
+							notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
 						return { messages: replay.messages } as unknown as {
 							messages: typeof event.messages;
 						};

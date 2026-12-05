@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "../../shared/sqlite";
 import { runMigrations } from "./migrations";
 import {
+    movePiRichTextRowsSettledAt,
     piRichTextRowsSettledAtKey,
     readPiRichTextRowsSettledAt,
     recordPiRichTextRowsSettledAt,
@@ -34,6 +35,19 @@ describe("the moment a Pi session's rich-text rows were first settled", () => {
         ).toEqual({ value: "1000" });
         // Never in the thinking-strip ledger.
         expect([...getMergedReasoningStrippedIds(db, "s1")]).toEqual([]);
+    });
+
+    test("a move replaces the stored moment, or writes one where none is stored", () => {
+        const db = setup();
+        expect(movePiRichTextRowsSettledAt(db, "s1", 3_000.7)).toBe(true);
+        expect(readPiRichTextRowsSettledAt(db, "s1")).toBe(3_000);
+        expect(recordPiRichTextRowsSettledAt(db, "s1", 1_000)).toBe(true);
+        expect(readPiRichTextRowsSettledAt(db, "s1")).toBe(3_000);
+        expect(movePiRichTextRowsSettledAt(db, "s1", 5_000)).toBe(true);
+        expect(readPiRichTextRowsSettledAt(db, "s1")).toBe(5_000);
+        expect(movePiRichTextRowsSettledAt(db, "s1", 0)).toBe(false);
+        expect(readPiRichTextRowsSettledAt(db, "s1")).toBe(5_000);
+        expect(readPiRichTextRowsSettledAt(db, "s2")).toBeUndefined();
     });
 
     test("an unreadable value counts as none", () => {

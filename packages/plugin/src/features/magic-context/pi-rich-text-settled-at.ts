@@ -11,7 +11,8 @@ import type { Database } from "../../shared/sqlite";
  * Stored as `pi_rich_text_rows_settled_at:<sessionId>` in the existing
  * schema_migrations_meta key/value table, like `retrospective_activity:<id>`
  * (session-activity.ts), so no migration is needed. The value is milliseconds
- * as a decimal string, written once. Read by exact key only; readers of other
+ * as a decimal string, written before the first pass that settles a rich row,
+ * and moved forward by the first settling pass after a replayed request. Read by exact key only; readers of other
  * key families never see it, and builds without this feature never read it.
  * The session-deletion path removes it. A session moved or re-keyed under
  * another id has no value under the new id, so one more release can happen
@@ -43,6 +44,25 @@ export function recordPiRichTextRowsSettledAt(
         "INSERT INTO schema_migrations_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
     ).run(piRichTextRowsSettledAtKey(sessionId), String(Math.floor(time)));
     return readPiRichTextRowsSettledAt(db, sessionId) !== undefined;
+}
+
+/**
+ * Replaces the stored moment with `time`, written whether or not one exists.
+ * Used when requests were served with rows unsettled after the first settle
+ * (a replayed request), so thinking produced then counts as earlier. True when
+ * exactly that value is stored.
+ */
+export function movePiRichTextRowsSettledAt(
+    db: Database,
+    sessionId: string,
+    time: number,
+): boolean {
+    if (!sessionId || !Number.isFinite(time) || time <= 0) return false;
+    const value = Math.floor(time);
+    db.prepare(
+        "INSERT INTO schema_migrations_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run(piRichTextRowsSettledAtKey(sessionId), String(value));
+    return readPiRichTextRowsSettledAt(db, sessionId) === value;
 }
 
 export function deletePiRichTextRowsSettledAt(db: Database, sessionIds: readonly string[]): void {
