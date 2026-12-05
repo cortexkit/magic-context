@@ -2920,6 +2920,8 @@ async function setupContext(
     };
     await context.session.hook("compaction", async (draft) => {
         // The hidden run already holds the pool. Its marker lets later steps identify its prompt.
+        // With compaction off, the host would make a model call to summarize the child
+        // and lose the marker if this hook gave no result.
         const hiddenSummary = hiddenChildHook.compactionSummary(draft.sessionID, draft.agent);
         if (hiddenSummary !== undefined) {
             draft.result = { summary: hiddenSummary, metadata: { keepID: undefined } };

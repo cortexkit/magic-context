@@ -109,6 +109,21 @@ function expectReload(error: unknown) {
     expect(error).toHaveProperty("message", reloadMessage);
 }
 
+function spyOnNextStep(f: Oc2ContextFixture, window: Window) {
+    switch (window) {
+        case "usage":
+            return spyOn(rebase, "rebaseSessionCoordinatesAsync");
+        case "rebase":
+            return spyOn(systemPrompt, "createSystemPromptHashHandler");
+        case "system prompt":
+            return spyOn(tokenizer, "preloadTokenizer");
+        case "tokenizer":
+            return spyOn(f.hostSession, "get");
+        case "session lookup":
+            return spyOn(V2StoreReaderPool.prototype, "open");
+    }
+}
+
 async function pausedContext(window: Window, expire = false, compactionOff = false) {
     const barrier = gate();
     let pauseUsage = false;
@@ -135,6 +150,7 @@ async function pausedContext(window: Window, expire = false, compactionOff = fal
     });
     let disposed = false;
     let shutdown: Promise<void> | undefined;
+    let nextStep: ReturnType<typeof spyOnNextStep> | undefined;
     try {
         await atGate(barrier.entered, pass);
         shutdown = f.disposeHook().then(() => {
@@ -150,10 +166,12 @@ async function pausedContext(window: Window, expire = false, compactionOff = fal
             expect(disposed).toBe(true);
             expect(passReturned).toBe(false);
         }
+        if (expire && !compactionOff) nextStep = spyOnNextStep(f, window);
         barrier.release();
         const turn = await pass;
         expect(pool.isClosed()).toBe(true);
         if (expire && !compactionOff) {
+            expect(nextStep).not.toHaveBeenCalled();
             expectReload(turn.error);
             expect(interrupt).toHaveBeenCalledWith({ sessionID: f.session });
             expect(notice).toHaveBeenCalledWith(
@@ -176,6 +194,7 @@ async function pausedContext(window: Window, expire = false, compactionOff = fal
         await shutdown;
         jest.useRealTimers();
         notice.mockRestore();
+        nextStep?.mockRestore();
         interrupt.mockRestore();
         drain.restore();
         seam?.mockRestore();
@@ -185,10 +204,9 @@ async function pausedContext(window: Window, expire = false, compactionOff = fal
 
 for (const window of ["usage", "rebase", "system prompt", "tokenizer", "session lookup"] as const) {
     test(`context serves history during reload at ${window}`, () => pausedContext(window));
+    test(`expired context stops before the next step after ${window}`, () =>
+        pausedContext(window, true));
 }
-
-test("context refuses after the one-second pool drain without holding up disposal", () =>
-    pausedContext("rebase", true));
 
 test("compaction off can finish during reload", () => pausedContext("rebase", false, true));
 
@@ -433,6 +451,21 @@ test("expired context refuses after the post-run admission commit", async () => 
         await expectExpiredPass(f, barrier, async () => (await f.attempt()).error);
     } finally {
         commit.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("expired context reports reload when tokenizer preload throws", async () => {
+    const f = await oc2ContextFixture(1081, { area });
+    const barrier = gate();
+    const preload = spyOn(tokenizer, "preloadTokenizer").mockImplementationOnce(async () => {
+        await barrier.pause();
+        throw new Error("Tokenizer preload failed");
+    });
+    try {
+        await expectExpiredPass(f, barrier, async () => (await f.attempt()).error);
+    } finally {
+        preload.mockRestore();
         await f.cleanup();
     }
 });
