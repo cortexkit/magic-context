@@ -72,6 +72,24 @@ const reply = (time: number, model: Model = codex, thinking = false): Message =>
 
 const withoutRichText = (messages: Message[]) =>
 	messages.map(({ richText: _richText, ...rest }) => rest);
+// The messages of an Oh My Pi side turn: the session's messages, then the
+// host's side-channel notice and the side question.
+const withSideTurn = (messages: Message[], time: number): Message[] => [
+	...messages,
+	{
+		role: "developer",
+		attribution: "agent",
+		timestamp: time,
+		content:
+			"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>",
+	},
+	{
+		role: "user",
+		content: "side q",
+		attribution: "agent",
+		timestamp: time + 1,
+	},
+];
 // The pass's own synthetic head rows (project docs, history) start with an
 // element; the rows these tests build never do.
 const users = (messages: Message[]) =>
@@ -401,25 +419,108 @@ describe("release of thinking produced before rich rows were settled", () => {
 	test("an Oh My Pi side turn writes no T", async () => {
 		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
 		const f = fixture("rich-side-turn", messages, codex, {}, true);
-		await f.pass(0, [
-			...messages,
-			{
-				role: "developer",
-				attribution: "agent",
-				timestamp: at(4),
-				content:
-					"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>",
-			},
-			{
-				role: "user",
-				content: "side q",
-				attribution: "agent",
-				timestamp: at(5),
-			},
-		]);
+		await f.pass(0, withSideTurn(messages, at(4)));
 		expect(settledAt(f, "rich-side-turn")).toBeUndefined();
 		await f.pass();
 		expect(settledAt(f, "rich-side-turn")).toBeDefined();
+	});
+
+	test("a side turn before T leaves every rich field as the host holds it and keeps the thinking", async () => {
+		const messages = [
+			plainRich(at(1)),
+			reply(at(2), opus, true),
+			imageRich(at(3)),
+			reply(at(4), opus, true),
+			plainRich(at(5)),
+		];
+		const f = fixture("rich-side-before", messages, opus, {}, true);
+		// An older build served these rows as if they had no rich text.
+		await f.pass(0, withoutRichText(messages.slice(0, 3)));
+		const last = await f.pass(0, withoutRichText(messages));
+		const side = await f.pass(0, withSideTurn(messages, at(6)));
+		for (const time of [at(1), at(3), at(5)]) {
+			const input = messages.find((message) => message.timestamp === time);
+			const output = side.find((message) => message.timestamp === time);
+			expect(JSON.stringify(output?.richText)).toBe(
+				JSON.stringify(input?.richText),
+			);
+		}
+		// Nothing in front of the thinking changed, so the thinking the session
+		// last sent is kept.
+		expect(thinkingOf(last)).toContain(`THINK${at(4)}`);
+		expect(thinkingOf(side)).toEqual(thinkingOf(last));
+		expect(settledAt(f, "rich-side-before")).toBeUndefined();
+	});
+
+	describe("a side turn after T settles and releases like a main pass", () => {
+		// A main pass on another branch has settled a rich row and written T.
+		const withT = async (session: string, model: Model) => {
+			const f = fixture(session, [plainRich(Date.now())], model, {}, true);
+			await f.pass();
+			const time = settledAt(f, session);
+			expect(time).toBeDefined();
+			return { f, time: time as number };
+		};
+
+		test("on a prefix-bound model, thinking stamped before T behind a changed row is released", async () => {
+			const { f, time } = await withT("rich-side-old", opus);
+			const messages = [
+				plainRich(at(1)),
+				reply(at(2), opus, true),
+				plainRich(at(3)),
+			];
+			const order = spyOn(recovery, "resolvePiBindingStripOrder");
+			try {
+				const side = await f.pass(0, withSideTurn(messages, at(4)));
+				expect(thinkingOf(side)).toEqual([]);
+				expect(releases(order)).toEqual([true]);
+				const row = side.find((message) => message.timestamp === at(1));
+				expect(row && "richText" in row).toBe(false);
+				expect(textOf(row as Message)).toMatch(/^§\d+§ ASK/);
+			} finally {
+				order.mockRestore();
+			}
+			expect(settledAt(f, "rich-side-old")).toBe(time);
+		});
+
+		test("on a prefix-bound model, thinking stamped after T is kept", async () => {
+			const { f, time } = await withT("rich-side-new", opus);
+			const later = time + 1_000;
+			const messages = [
+				plainRich(at(1)),
+				reply(later, opus, true),
+				plainRich(later + 1),
+			];
+			const order = spyOn(recovery, "resolvePiBindingStripOrder");
+			try {
+				const side = await f.pass(0, withSideTurn(messages, later + 2));
+				expect(thinkingOf(side)).toEqual([`THINK${later}`]);
+				expect(releases(order)).toEqual([false]);
+				const row = side.find((message) => message.timestamp === at(1));
+				expect(row && "richText" in row).toBe(false);
+			} finally {
+				order.mockRestore();
+			}
+			expect(settledAt(f, "rich-side-new")).toBe(time);
+		});
+
+		test("on a model that is not prefix-bound nothing is released", async () => {
+			const { f, time } = await withT("rich-side-keep", anthropic);
+			const messages = [
+				plainRich(at(1)),
+				reply(at(2), anthropic, true),
+				plainRich(at(3)),
+			];
+			const order = spyOn(recovery, "resolvePiBindingStripOrder");
+			try {
+				const side = await f.pass(0, withSideTurn(messages, at(4)));
+				expect(thinkingOf(side)).toEqual([`THINK${at(2)}`]);
+				expect(releases(order).some(Boolean)).toBe(false);
+			} finally {
+				order.mockRestore();
+			}
+			expect(settledAt(f, "rich-side-keep")).toBe(time);
+		});
 	});
 
 	test("a failed pass does not write T", async () => {

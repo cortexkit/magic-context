@@ -5414,16 +5414,27 @@ export function registerPiContextHandler(
 			// the thinking the way a changed tool list does (see
 			// piRichTextRowsNeedRelease for the rule and its assumptions).
 			const richTextPassStartedAt = Date.now();
-			const richTextRowsRelease =
+			const richTextSettledAt =
+				richTextRows !== undefined
+					? piRichTextRowsSettledAt(options.db, sessionId)
+					: undefined;
+			// A side turn (a question Oh My Pi asks beside the session) shares the
+			// session's sent bytes and never settles the session. Until a main pass
+			// has settled its rich rows (T stored), it leaves them as the host made
+			// them, so its request carries what the session last sent; once T
+			// exists it settles and releases like a main pass, and never writes T.
+			const richTextRowsSettle =
 				richTextRows !== undefined &&
+				(!budget.sideTurn || richTextSettledAt !== undefined);
+			const richTextRowsRelease =
+				richTextRowsSettle &&
 				!options.compactionOff &&
-				!budget.sideTurn &&
 				isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id) &&
 				piRichTextRowsNeedRelease({
 					messages: event.messages as unknown[],
 					entryIds: lkgEntryIds ?? [],
 					stripped: frozenBindingEntryIds(options.db, sessionId),
-					settledAt: piRichTextRowsSettledAt(options.db, sessionId),
+					settledAt: richTextSettledAt,
 				});
 			if (richTextRowsRelease)
 				sessionLog(
@@ -7866,7 +7877,7 @@ export function registerPiContextHandler(
 			// saved request and the request check read the messages after this:
 			// carry the edits of rich-text user messages into the field Oh My Pi
 			// builds their rows from.
-			if (richTextRows)
+			if (richTextRows && richTextRowsSettle)
 				settlePiRichTextRows({
 					messages: outputMessages,
 					entryIds: resolvePiLkgOutputEntryIds(
@@ -8111,17 +8122,23 @@ export function registerPiContextHandler(
 			// A session with rich-text user rows records, once a pass that settled
 			// them has been served, the moment that pass began (written once); a
 			// release pass also records its end strip order, as a tools release
-			// does. If a write fails, the next pass decides again. Side turns and
-			// compaction-off do not settle the session's own request.
-			if (richTextRows && !budget.sideTurn && !options.compactionOff)
+			// does. If a write fails, the next pass decides again. Compaction-off
+			// does not settle the session's own request, and a side turn never
+			// writes T (it only records the strip order of a release it made).
+			if (
+				richTextRows &&
+				!options.compactionOff &&
+				(!budget.sideTurn || richTextRowsRelease)
+			)
 				afterCapture(sessionId, "rich text rows settled record", () => {
 					if (richTextRowsRelease)
 						recordPiBindingStripEndOrder(options.db, sessionId);
-					recordPiRichTextRowsSettledTime(
-						options.db,
-						sessionId,
-						richTextPassStartedAt,
-					);
+					if (!budget.sideTurn)
+						recordPiRichTextRowsSettledTime(
+							options.db,
+							sessionId,
+							richTextPassStartedAt,
+						);
 				});
 			// The pass succeeded, and the pipeline persisted the strip a tools
 			// release required (or refused the pass), so the new tool list becomes
