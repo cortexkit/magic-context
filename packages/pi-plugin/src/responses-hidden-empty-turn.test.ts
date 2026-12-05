@@ -239,3 +239,26 @@ for (const [alias, build] of encoders)
 			expect(piPreparedStructureMismatch({ input }, structure)).toBeUndefined();
 		});
 	});
+
+for (const [alias, build] of encoders)
+	describe(`${alias}: the same turn on azure-openai-responses`, () => {
+		test("a reply that is only a newline produces no row", () => {
+			const azure = { ...modelA, api: "azure-openai-responses" };
+			const message = {
+				...assistant([providerSummary, signed("\n")], "\n"),
+				api: azure.api,
+			};
+			for (const replay of [true, false]) {
+				const { input, structure } = check(
+					build,
+					history(message),
+					azure,
+					replay,
+				);
+				expect(assistantTexts(input)).toEqual([]);
+				expect(
+					piPreparedStructureMismatch({ input }, structure),
+				).toBeUndefined();
+			}
+		});
+	});

@@ -523,6 +523,20 @@ for (const [alias, build] of encoders) {
 			expect(warmWithItem(assistant).mismatch).toBeDefined();
 		});
 	});
+
+	describe(`${alias}: after a restart on Oh My Pi 18.2.6`, () => {
+		test("the provider block, now empty and unsigned, takes no span and the reply is accepted", () => {
+			// 18.2.6 stores the provider's block as `thinking: ""` with a
+			// signature; the session file does not keep the signature, so after a
+			// restart it is an empty unsigned thinking block.
+			const assistant = hostAssistant(SHAPES[0]);
+			assistant.content[0] = { type: "thinking", thinking: "" };
+			const { warm, cold } = allRequests(build, history(assistant));
+			expect(warm.wire).toEqual([SHAPES[0].item]);
+			expect(warm.mismatch).toBeUndefined();
+			expect(cold.mismatch).toBeUndefined();
+		});
+	});
 }
 
 describe("the reading itself", () => {

@@ -13,6 +13,10 @@ import {
 	stripEmptiedLiftedSpans,
 } from "./native-replay-pi";
 import {
+	type PiResponsesTextAlternatives,
+	piResponsesAssistantTexts,
+} from "./pi-dispatch-responses-history";
+import {
 	piPreparedStructureMismatch,
 	preparePiDispatch,
 } from "./pi-dispatch-structure";
@@ -337,4 +341,19 @@ describe("a warm request", () => {
 			).toBeUndefined();
 		});
 	}
+});
+
+describe("outside Oh My Pi's Responses lanes", () => {
+	test("plain Pi gets no extra plan for white space before a call, as before this rule", () => {
+		// The rebuilt plans model Oh My Pi's warm replay dropping the white-space
+		// item; plain Pi keeps the base result: the native replay alone.
+		const message = assistant([providerSummary, signed("\n\n")], "\n\n");
+		const pi: PiResponsesTextAlternatives = {};
+		expect(piResponsesAssistantTexts(message, modelA, "pi", pi)).toEqual([]);
+		expect(pi.fallback).toBeUndefined();
+		expect(pi.cold).toBeUndefined();
+		const omp: PiResponsesTextAlternatives = {};
+		expect(piResponsesAssistantTexts(message, modelA, "omp", omp)).toEqual([]);
+		expect(omp.fallback).toEqual([JSON.stringify(["\n\n", null])]);
+	});
 });
