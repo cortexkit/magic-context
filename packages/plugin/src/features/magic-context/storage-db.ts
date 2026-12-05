@@ -1019,7 +1019,7 @@ export function formatLiveProcessMigrationRefusal(
  *
  * This reads committed state only: a table another connection has created in a
  * write transaction that is still open is not seen. The openers therefore act
- * on it only through `storeIsNewUnderWriteLock`. The Pi and OpenCode doctors use
+ * on it only through `readMigrationGuardState`. The Pi and OpenCode doctors use
  * it directly, read-only; their "New store" line describes committed state.
  */
 export function storeHoldsNoTables(db: Database): boolean {
@@ -1054,74 +1054,115 @@ export function __setNewStoreReadingHookForTests(hook: (() => void) | null): voi
 }
 
 /**
- * Whether this store holds no tables, decided by a reading taken while this
- * connection holds the store's write lock.
+ * What the live-process migration guard must do with this store, read by this
+ * connection:
  *
- * `storeHoldsNoTables` alone sees only committed state. Another connection may
- * already have created tables and written rows in a transaction it has not
- * committed yet; if it commits after an unlocked reading said "no tables", the
- * store would be migrated under that writer with no process check. While this
- * connection holds the write lock no other write transaction is open, so "no
- * tables" then means no connection has any, committed or not. A writer that was
- * mid-transaction makes `BEGIN IMMEDIATE` wait for it; after its commit the
- * reading sees its tables and the store takes the guarded path.
+ * - `current`: the store is at or above this build's version; no guard.
+ * - `new`: the store holds no tables, by a reading taken under the store's
+ *   write lock; it is created without the guard.
+ * - `used`: everything else; the guard checks for live hosts first.
+ */
+export interface MigrationGuardReading {
+    store: "current" | "new" | "used";
+    /** The upstream migration version the guard reports in a refusal. */
+    persistedVersion: number;
+    /**
+     * True when the reading did not stop at committed tables: the unlocked
+     * reading found none, or the store was busy before it could tell. Only such
+     * a reading may stand in for a busy repeated reading (see below); a store
+     * with committed tables keeps exactly the error handling it always had.
+     */
+    reachedNewStoreReading: boolean;
+}
+
+/**
+ * Read whether this store is current, new or used for the live-process
+ * migration guard. Every guard decision of both openers passes through here,
+ * including the asynchronous opener's repeated attempt after its process probe.
+ *
+ * Why a store that holds no tables skips the guard: the guard protects an older
+ * build's open connection from meeting a schema it does not know, and a store
+ * with no table has no schema an older build could be using. Running the guard
+ * there would protect nothing and do harm: the process probe cannot tell
+ * whether a live Pi or OpenCode process uses this store or even loaded Magic
+ * Context, so every unrelated session on the machine would refuse a first
+ * install, and two sessions starting together would refuse each other.
+ *
+ * "No tables" counts only when read while this connection holds the store's
+ * write lock. `storeHoldsNoTables` alone sees committed state, and another
+ * connection may already have created tables and written rows in a transaction
+ * it has not committed yet; if it committed after an unlocked reading said "no
+ * tables", the store would be migrated under that writer with no process check.
+ * While this connection holds the write lock no other write transaction is
+ * open, so "no tables" then means no connection has any, committed or not. A
+ * writer that was mid-transaction makes `BEGIN IMMEDIATE` wait for it; after
+ * its commit the reading sees its tables and the store is used.
  *
  * - The unlocked reading comes first. When it finds tables (every used store),
  *   no lock is taken and nothing else runs, so a used store costs what it did.
  * - The lock wait is the connection's own: the boot busy timeout at startup, or
  *   the shorter budget the SQLite wrapper gives a write inside a transform pass.
- *   When the lock is not obtained in that time, the store is treated as used:
- *   the guarded path runs, exactly as for any store with tables. A busy lock is
- *   never a refusal of its own and never an open without the guard, and it is
- *   not remembered: the next open reads again.
+ * - A busy store anywhere in this reading means "used": a transient SQLite
+ *   error (busy or locked) from the unlocked reading, the lock attempt or the
+ *   reading under the lock, or from the version read of a repeated attempt
+ *   whose earlier reading reached the new-store reading. The guard then decides
+ *   exactly as for any used store, at the version already read. A busy store
+ *   is never a refusal of its own, never an open without the guard, and never
+ *   an error escaping the guard; it is not remembered, so the next open reads
+ *   again. The repeated attempt needs this too: a writer whose commit failed
+ *   while this connection waited for the lock keeps readers out until it
+ *   retries, so the version read after the process probe can be busy as well.
+ * - Any other error is rethrown, so the opener reports the store unavailable
+ *   before any process probe. So is an error from the first version read,
+ *   exactly as before this reading existed.
  * - The transaction ends with ROLLBACK. It wrote nothing, and a COMMIT on a
  *   0-byte file would write the database's first page; ROLLBACK leaves every
- *   file byte-identical.
+ *   file byte-identical. A failed ROLLBACK is never read as a busy store: it
+ *   escapes, so the connection is not used with the lock still held.
  * - The lock covers this reading only and is released before anything is
  *   created. The asynchronous opener reads on its main connection and the
  *   migration worker then creates the store on a connection of its own. That is
  *   intended: the reading proves the same thing whichever connection creates
  *   afterwards. Do not hold this lock across creation or the hand-off to the
  *   worker; the worker would then wait for a lock its own opener holds.
- */
-export function storeIsNewUnderWriteLock(db: Database, dbPath: string): boolean {
-    if (!storeHoldsNoTables(db)) return false;
-    newStoreReadingHookForTests?.();
-    try {
-        db.exec("BEGIN IMMEDIATE");
-    } catch (error) {
-        if (!isTransientSqliteError(error)) throw error;
-        log(
-            `[magic-context] storage: ${dbPath} holds no committed tables but its write lock is busy; checking it as a used store`,
-        );
-        return false;
-    }
-    try {
-        return storeHoldsNoTables(db);
-    } finally {
-        db.exec("ROLLBACK");
-    }
-}
-
-/**
- * Whether opening this store must first check for live hosts that may still
- * run an older build: the store is below this build's version and holds tables.
  *
- * A store that holds no tables skips the guard. Running it there would do harm
- * and protect nothing: the process probe cannot tell whether a live Pi or
- * OpenCode process uses this store or even loaded Magic Context, so every
- * unrelated session on the machine would refuse a first install, and two
- * sessions starting together on a new store would refuse each other.
+ * `earlier` is the asynchronous opener's first reading, passed to its repeated
+ * attempt.
  */
-function migrationGuardApplies(
+export function readMigrationGuardState(
     db: Database,
     dbPath: string,
     latestSupportedVersion: number,
-): boolean {
-    return (
-        getPersistedSchemaVersion(db) < latestSupportedVersion &&
-        !storeIsNewUnderWriteLock(db, dbPath)
-    );
+    earlier?: MigrationGuardReading,
+): MigrationGuardReading {
+    let fallbackVersion = earlier?.reachedNewStoreReading ? earlier.persistedVersion : undefined;
+    let locked = false;
+    try {
+        const persistedVersion = getPersistedSchemaVersion(db);
+        if (persistedVersion >= latestSupportedVersion) {
+            return { store: "current", persistedVersion, reachedNewStoreReading: false };
+        }
+        fallbackVersion = persistedVersion;
+        if (!storeHoldsNoTables(db)) {
+            return { store: "used", persistedVersion, reachedNewStoreReading: false };
+        }
+        newStoreReadingHookForTests?.();
+        db.exec("BEGIN IMMEDIATE");
+        locked = true;
+        return {
+            store: storeHoldsNoTables(db) ? "new" : "used",
+            persistedVersion,
+            reachedNewStoreReading: true,
+        };
+    } catch (error) {
+        if (fallbackVersion === undefined || !isTransientSqliteError(error)) throw error;
+        log(
+            `[magic-context] storage: ${dbPath} was busy while being read as a possibly new store; checking it as a used store`,
+        );
+        return { store: "used", persistedVersion: fallbackVersion, reachedNewStoreReading: true };
+    } finally {
+        if (locked) db.exec("ROLLBACK");
+    }
 }
 
 function enforceMigrationOnOpenGuard(
@@ -1130,13 +1171,15 @@ function enforceMigrationOnOpenGuard(
     dbDir: string,
     latestSupportedVersion: number,
     processes?: AsyncProcessInspection,
+    earlier?: MigrationGuardReading,
 ): boolean {
-    const persistedVersion = getPersistedSchemaVersion(db);
-    if (persistedVersion >= latestSupportedVersion) {
+    const reading = readMigrationGuardState(db, dbPath, latestSupportedVersion, earlier);
+    const persistedVersion = reading.persistedVersion;
+    if (reading.store === "current") {
         lastMigrationOnOpenRefusal = null;
         return true;
     }
-    if (storeIsNewUnderWriteLock(db, dbPath)) {
+    if (reading.store === "new") {
         lastMigrationOnOpenRefusal = null;
         log(
             `[magic-context] storage: ${dbPath} holds no tables; creating it at upstream migration v${latestSupportedVersion} without the live-process migration guard`,
@@ -3066,13 +3109,22 @@ export async function openDatabaseAsync(
                 closeQuietly(db);
                 return null;
             }
-            // Probe processes only when the guard will use them; a store that
-            // holds no tables skips the guard (see migrationGuardApplies).
-            const processes = migrationGuardApplies(db, dbPath, latestSupportedVersion)
-                ? await inspectProcessesAsync()
-                : undefined;
+            // Probe processes only when the guard will use them; a current
+            // store and one that holds no tables skip the guard (see
+            // readMigrationGuardState). The guard reads the store again after
+            // the probe and is given this first reading to fall back on.
+            const firstReading = readMigrationGuardState(db, dbPath, latestSupportedVersion);
+            const processes =
+                firstReading.store === "used" ? await inspectProcessesAsync() : undefined;
             if (
-                !enforceMigrationOnOpenGuard(db, dbPath, dbDir, latestSupportedVersion, processes)
+                !enforceMigrationOnOpenGuard(
+                    db,
+                    dbPath,
+                    dbDir,
+                    latestSupportedVersion,
+                    processes,
+                    firstReading,
+                )
             ) {
                 guardMs = performance.now() - guardStartedAt;
                 closeQuietly(db);

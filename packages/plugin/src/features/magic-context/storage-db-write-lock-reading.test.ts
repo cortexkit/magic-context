@@ -21,7 +21,7 @@
 // result depends on elapsed time. A busy lock is made immediate with a zero
 // lock wait, never waited out.
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { execFileSync } from "node:child_process";
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -40,6 +40,7 @@ import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     __resetRpcDiscoveryFsForTests,
     __resetSchemaFenceStateForTests,
+    __setNewStoreReadingHookForTests,
     closeDatabase,
     getMigrationOnOpenRefusal,
     getPersistedSchemaVersion,
@@ -198,6 +199,7 @@ afterEach(async () => {
         await child.closed;
     }
     await closeDatabase();
+    __setNewStoreReadingHookForTests(null);
     __resetRpcDiscoveryFsForTests();
     __resetSchemaFenceStateForTests();
     __resetRpcIdentityTestHooks();
@@ -353,4 +355,250 @@ describe("a store whose write lock is busy at the reading", () => {
             expect(counts).toEqual({ processList: 0, asyncProcessList: 0 });
         });
     }
+});
+
+// In rollback-journal mode a writer whose COMMIT fails keeps a lock that shuts
+// out new readers until it retries. If that happens while the opener waits for
+// the write lock, the asynchronous opener's repeated reading after its process
+// probe finds the store busy too. That must still give the guarded refusal, not
+// an escaping "database is locked" error. Here a third connection's read makes
+// the writer's COMMIT fail at the point where the opener would take the lock;
+// with a zero lock wait every step is immediate.
+describe("a writer whose commit fails while the opener waits for the write lock", () => {
+    for (const opener of OPENERS) {
+        it(`#given rollback-journal mode, a writer holding uncommitted tables and a live Pi process #when the writer's commit fails before the ${opener} opener takes the lock #then the guarded path refuses, no lock error escapes, and the writer commits afterwards`, async () => {
+            const dbPath = useTempDataHome("storage-failed-commit-");
+            const writer = holdUncommittedTables(dbPath, "DELETE");
+            writer.exec("PRAGMA busy_timeout=0");
+            const reader = new Database(dbPath);
+            let commitError: string | null = null;
+            __setNewStoreReadingHookForTests(() => {
+                if (commitError !== null) return;
+                reader.exec("BEGIN");
+                reader.prepare("SELECT COUNT(*) FROM sqlite_master").get();
+                try {
+                    writer.exec("COMMIT");
+                    commitError = "";
+                } catch (error) {
+                    commitError = error instanceof Error ? error.message : String(error);
+                }
+                reader.exec("COMMIT");
+            });
+            try {
+                const counts = armLivePiProcess();
+                const opened =
+                    opener === "synchronous"
+                        ? openDatabase({ busyTimeoutMs: 0 })
+                        : await openDatabaseAsync({ busyTimeoutMs: 0 });
+                expect(commitError).toMatch(/locked/);
+                expect(opened).toBeNull();
+                expect(getMigrationOnOpenRefusal()).toEqual(PI_REFUSAL_AT_ZERO);
+                expect(counts).toEqual(
+                    opener === "synchronous"
+                        ? { processList: 3, asyncProcessList: 0 }
+                        : { processList: 0, asyncProcessList: 1 },
+                );
+                // The writer's transaction is still open; its retried commit and
+                // its next write to its own tables both work.
+                writer.exec("COMMIT");
+                writer
+                    .prepare(
+                        "INSERT INTO session_notes(session_id, content, created_at) VALUES ('after', 'kept', 2)",
+                    )
+                    .run();
+            } finally {
+                closeQuietly(reader);
+                if (writer.inTransaction) writer.exec("ROLLBACK");
+                closeQuietly(writer);
+            }
+            expect(readOnly(dbPath, getPersistedSchemaVersion)).toBe(0);
+            expect(readOnly(dbPath, tableNames)).toEqual(["session_notes", "smart_notes"]);
+        });
+    }
+});
+
+const OTHER_TABLE_READING =
+    "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name <> 'schema_migrations'";
+const VERSION_READ =
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'";
+
+interface ReadingState {
+    /** `BEGIN IMMEDIATE` attempts so far, failed ones included. */
+    lockAttempts: number;
+    /** Whether the reading currently holds the write lock. */
+    locked: boolean;
+}
+
+/**
+ * Make chosen statements fail while the opener reads the store. `decide` sees
+ * each `BEGIN IMMEDIATE` and each prepared statement's SQL, with the reading's
+ * state, and returns the error to throw instead of running it, or null.
+ */
+function failStatements(decide: (sql: string, state: ReadingState) => Error | null): () => void {
+    const state: ReadingState = { lockAttempts: 0, locked: false };
+    const exec = Database.prototype.exec;
+    const prepare = Database.prototype.prepare;
+    const execSpy = spyOn(Database.prototype, "exec").mockImplementation(function (
+        this: Database,
+        sql: string,
+    ) {
+        if (sql === "BEGIN IMMEDIATE") {
+            state.lockAttempts++;
+            const error = decide(sql, state);
+            if (error) throw error;
+            const result = exec.call(this, sql);
+            state.locked = true;
+            return result;
+        }
+        if (sql === "ROLLBACK") state.locked = false;
+        return exec.call(this, sql);
+    } as typeof exec);
+    const prepareSpy = spyOn(Database.prototype, "prepare").mockImplementation(function (
+        this: Database,
+        sql: string,
+    ) {
+        const error = decide(sql, state);
+        if (error) throw error;
+        return prepare.call(this, sql);
+    } as typeof prepare);
+    return () => {
+        execSpy.mockRestore();
+        prepareSpy.mockRestore();
+    };
+}
+
+function busyError(): Error {
+    return Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+}
+
+async function openWith(opener: (typeof OPENERS)[number]): Promise<Database | null> {
+    // async, so a synchronous opener's throw becomes a rejection like the other's.
+    return opener === "synchronous"
+        ? openDatabase({ busyTimeoutMs: 0 })
+        : await openDatabaseAsync({ busyTimeoutMs: 0 });
+}
+
+describe("a store that is busy anywhere in the guard's reading", () => {
+    for (const opener of OPENERS) {
+        it(`#given a store with no tables and a live Pi process #when the ${opener} opener's unlocked reading finds the store busy #then the guarded path refuses and no error escapes`, async () => {
+            useTempDataHome("storage-busy-unlocked-");
+            const counts = armLivePiProcess();
+            const restore = failStatements((sql, state) =>
+                state.lockAttempts === 0 && sql.startsWith(OTHER_TABLE_READING)
+                    ? busyError()
+                    : null,
+            );
+            try {
+                expect(await openWith(opener)).toBeNull();
+            } finally {
+                restore();
+            }
+            expect(getMigrationOnOpenRefusal()).toEqual(PI_REFUSAL_AT_ZERO);
+            expect(counts).toEqual(
+                opener === "synchronous"
+                    ? { processList: 3, asyncProcessList: 0 }
+                    : { processList: 0, asyncProcessList: 1 },
+            );
+        });
+
+        it(`#given a store with no tables and a live Pi process #when the ${opener} opener's reading under the write lock finds the store busy #then the lock is released, the guarded path refuses and no error escapes`, async () => {
+            const dbPath = useTempDataHome("storage-busy-locked-");
+            const counts = armLivePiProcess();
+            const restore = failStatements((sql, state) =>
+                state.locked && sql.startsWith(OTHER_TABLE_READING) ? busyError() : null,
+            );
+            try {
+                expect(await openWith(opener)).toBeNull();
+            } finally {
+                restore();
+            }
+            expect(getMigrationOnOpenRefusal()).toEqual(PI_REFUSAL_AT_ZERO);
+            expect(counts).toEqual(
+                opener === "synchronous"
+                    ? { processList: 3, asyncProcessList: 0 }
+                    : { processList: 0, asyncProcessList: 1 },
+            );
+            expect(readOnly(dbPath, tableNames)).toEqual([]);
+        });
+    }
+
+    it("#given a store with no tables and a live Pi process #when the asynchronous opener's lock is busy and its repeated version read after the process probe is busy too #then the guarded path refuses at the version first read and no error escapes", async () => {
+        useTempDataHome("storage-busy-reread-");
+        const counts = armLivePiProcess();
+        const restore = failStatements((sql, state) => {
+            if (sql === "BEGIN IMMEDIATE" && state.lockAttempts === 1) return busyError();
+            return state.lockAttempts === 1 && sql.startsWith(VERSION_READ) ? busyError() : null;
+        });
+        try {
+            expect(await openDatabaseAsync({ busyTimeoutMs: 0 })).toBeNull();
+        } finally {
+            restore();
+        }
+        expect(getMigrationOnOpenRefusal()).toEqual(PI_REFUSAL_AT_ZERO);
+        expect(counts).toEqual({ processList: 0, asyncProcessList: 1 });
+    });
+
+    it("#given a writer that commits its tables between the readings and a live Pi process #when the asynchronous opener's repeated version read after the process probe is busy #then the guarded path refuses and no error escapes", async () => {
+        const dbPath = useTempDataHome("storage-busy-reread-committed-");
+        const writer = holdUncommittedTables(dbPath, "WAL");
+        __setNewStoreReadingHookForTests(() => {
+            if (writer.inTransaction) writer.exec("COMMIT");
+        });
+        const counts = armLivePiProcess();
+        const restore = failStatements((sql, state) =>
+            state.lockAttempts === 1 && !state.locked && sql.startsWith(VERSION_READ)
+                ? busyError()
+                : null,
+        );
+        try {
+            expect(await openDatabaseAsync({ busyTimeoutMs: 0 })).toBeNull();
+        } finally {
+            restore();
+            closeQuietly(writer);
+        }
+        expect(getMigrationOnOpenRefusal()).toEqual(PI_REFUSAL_AT_ZERO);
+        expect(counts).toEqual({ processList: 0, asyncProcessList: 1 });
+    });
+
+    // The two version reads below are the ones the openers made before the
+    // new-store reading existed; a busy store there is reported unavailable,
+    // exactly as it always was.
+    it("#given a store with tables and a live Pi process #when the asynchronous opener's repeated version read after the process probe is busy #then the store is reported unavailable as before", async () => {
+        const dbPath = useTempDataHome("storage-busy-reread-used-");
+        const seed = new Database(dbPath);
+        seed.exec(PRE_LEDGER_SQL);
+        closeQuietly(seed);
+        const counts = armLivePiProcess();
+        const restore = failStatements((sql) =>
+            counts.asyncProcessList === 1 && sql.startsWith(VERSION_READ) ? busyError() : null,
+        );
+        try {
+            await expect(openDatabaseAsync({ busyTimeoutMs: 0 })).rejects.toThrow(
+                /storage unavailable: database is locked/,
+            );
+        } finally {
+            restore();
+        }
+        expect(getMigrationOnOpenRefusal()).toBeNull();
+    });
+
+    it("#given a store with no tables and a live Pi process #when the synchronous opener's guard finds its first version read busy #then the store is reported unavailable as before, before any process probe", async () => {
+        useTempDataHome("storage-busy-first-version-");
+        const counts = armLivePiProcess();
+        let versionReads = 0;
+        const restore = failStatements((sql) => {
+            if (!sql.startsWith(VERSION_READ)) return null;
+            versionReads++;
+            // The first version read is the schema fence's; the second is the guard's.
+            return versionReads === 2 ? busyError() : null;
+        });
+        try {
+            expect(() => openDatabase({ busyTimeoutMs: 0 })).toThrow(
+                /storage unavailable: database is locked/,
+            );
+        } finally {
+            restore();
+        }
+        expect(counts).toEqual({ processList: 0, asyncProcessList: 0 });
+    });
 });

@@ -4,7 +4,7 @@
 //
 // - `storeHoldsNoTables` reads the store's own `main` schema: a TEMP table on a
 //   prepared connection must not stand in for the store's ledger or tables.
-// - `storeIsNewUnderWriteLock` takes its second reading inside a write
+// - `readMigrationGuardState` takes its second reading inside a write
 //   transaction that it ends with ROLLBACK. It must leave every file of a store
 //   that holds no tables byte-identical (a COMMIT on a 0-byte file would write
 //   the database's first page), and a used store must not take the lock at all.
@@ -17,7 +17,11 @@ import { join } from "node:path";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { storeHoldsNoTables, storeIsNewUnderWriteLock } from "./storage-db";
+import {
+    LATEST_SUPPORTED_VERSION,
+    readMigrationGuardState,
+    storeHoldsNoTables,
+} from "./storage-db";
 
 const LEDGER_SQL =
     "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at INTEGER NOT NULL)";
@@ -86,7 +90,7 @@ describe("storeHoldsNoTables reads the main schema only", () => {
     });
 });
 
-describe("storeIsNewUnderWriteLock", () => {
+describe("readMigrationGuardState", () => {
     const shapes = [
         { name: "a missing file", seed: (_path: string) => {} },
         { name: "a 0-byte file", seed: (path: string) => writeFileSync(path, new Uint8Array()) },
@@ -120,7 +124,9 @@ describe("storeIsNewUnderWriteLock", () => {
                 // and -shm files.
                 db.prepare("SELECT 1 FROM main.sqlite_master LIMIT 1").all();
                 const before = snapshot(dir);
-                expect(storeIsNewUnderWriteLock(db, path)).toBe(true);
+                expect(readMigrationGuardState(db, path, LATEST_SUPPORTED_VERSION).store).toBe(
+                    "new",
+                );
                 expect(db.inTransaction).toBe(false);
                 expect(snapshot(dir)).toEqual(before);
             } finally {
@@ -144,7 +150,7 @@ describe("storeIsNewUnderWriteLock", () => {
             return exec(sql);
         }) as typeof db.exec;
         try {
-            expect(storeIsNewUnderWriteLock(db, path)).toBe(false);
+            expect(readMigrationGuardState(db, path, LATEST_SUPPORTED_VERSION).store).toBe("used");
             expect(executed).toEqual([]);
         } finally {
             closeQuietly(db);
