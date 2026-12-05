@@ -1099,22 +1099,32 @@ export interface MigrationGuardReading {
  * its commit the reading sees its tables and the store is used.
  *
  * - The unlocked reading comes first. When it finds tables (every used store),
- *   no lock is taken and nothing else runs, so a used store costs what it did.
+ *   no lock is taken and nothing else runs: a store that holds tables takes no
+ *   additional write lock and no lock wait. It does pay the unlocked
+ *   classification read, one catalog query on the synchronous opener and two on
+ *   the asynchronous one, which reads the store once before and once after its
+ *   process probe.
  * - The lock wait is the connection's own: the boot busy timeout at startup, or
  *   the shorter budget the SQLite wrapper gives a write inside a transform pass.
- * - A busy store anywhere in this reading means "used": a transient SQLite
- *   error (busy or locked) from the unlocked reading, the lock attempt or the
- *   reading under the lock, or from the version read of a repeated attempt
- *   whose earlier reading reached the new-store reading. The guard then decides
- *   exactly as for any used store, at the version already read. A busy store
- *   is never a refusal of its own, never an open without the guard, and never
- *   an error escaping the guard; it is not remembered, so the next open reads
- *   again. The repeated attempt needs this too: a writer whose commit failed
- *   while this connection waited for the lock keeps readers out until it
- *   retries, so the version read after the process probe can be busy as well.
- * - Any other error is rethrown, so the opener reports the store unavailable
- *   before any process probe. So is an error from the first version read,
- *   exactly as before this reading existed.
+ * - Once a version has been read, or an eligible earlier reading supplies one,
+ *   a busy store means "used": a transient SQLite error (busy or locked) from
+ *   the unlocked reading, the lock attempt or the reading under the lock, or
+ *   from the version read of a repeated attempt whose earlier reading reached
+ *   the new-store reading. The guard then decides exactly as for any used
+ *   store, at that version. Such a busy store is never a refusal of its own
+ *   and never an open without the guard; it is not remembered, so the next open
+ *   reads again. The repeated attempt needs this too: a writer whose commit
+ *   failed while this connection waited for the lock keeps readers out until
+ *   it retries, so the version read after the process probe can be busy as
+ *   well.
+ * - A first version read that fails is rethrown unchanged, busy or not, exactly
+ *   as before this reading existed; the opener reports the store unavailable.
+ *   So is a repeated attempt's version read when the earlier reading stopped
+ *   at a current version or at committed tables: such a reading is not
+ *   eligible to supply a version.
+ * - Any other error is rethrown. On a first attempt that happens before any
+ *   process probe; the asynchronous opener's repeated attempt runs after its
+ *   probe, so an error there follows the probe.
  * - The transaction ends with ROLLBACK. It wrote nothing, and a COMMIT on a
  *   0-byte file would write the database's first page; ROLLBACK leaves every
  *   file byte-identical. A failed ROLLBACK is never read as a busy store: it
