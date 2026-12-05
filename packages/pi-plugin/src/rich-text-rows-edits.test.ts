@@ -211,6 +211,39 @@ describe("inventory edits on rich user messages, through the pipeline", () => {
 			}
 		});
 
+	test("a bare-string list whose content differs is kept: the reminder inside stays and the tag goes in front", async () => {
+		const reminder = "\n<system-reminder>OLD_REMINDER</system-reminder>";
+		const bare: Message = {
+			role: "user",
+			content: [{ type: "text", text: ` FIRST${reminder}` }],
+			richText: `FIRST${reminder}`,
+			timestamp: 1,
+		};
+		const messages = [
+			bare,
+			reply(2),
+			userOf("control", "SECOND", 3),
+			reply(4),
+			userOf("control", "LATEST", 5),
+		];
+		const session = "rich-reminder-bare";
+		const f = fixture(
+			session,
+			messages,
+			codex,
+			{ heuristics: { keepReasoningTokens: 0 } },
+			true,
+		);
+		await f.pass();
+		signalPiPendingMaterialization(session);
+		const first = at(await f.pass(90), 1);
+		expect(first.richText).toEqual([
+			expect.stringMatching(/^§\d+§ $/),
+			`FIRST${reminder}`,
+		]);
+		expect(texts(first).join("")).toContain("OLD_REMINDER");
+	});
+
 	for (const form of ["control", "plain", "image", "atoms"] as const)
 		test(`${form}: compression of old text skips a message whose body the host renders`, async () => {
 			const long =

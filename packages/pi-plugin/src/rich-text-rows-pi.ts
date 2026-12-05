@@ -144,7 +144,7 @@ export function snapshotPiRichTextRows(
 			// renders from the list: one text part equal to the plain rendering.
 			const rendering = piPlainRichTextRendering(source.richText) ?? "";
 			if (texts?.length !== 1 || texts[0] !== rendering) {
-				markPiRichTextListKept(source.richText);
+				markPiRichTextListKept(source);
 				snapshot.plainMismatches.push({
 					content: (texts ?? []).join("").length,
 					rendering: rendering.length,

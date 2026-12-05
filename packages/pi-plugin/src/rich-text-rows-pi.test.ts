@@ -390,6 +390,45 @@ describe("plain lists whose content is not their rendering (R2a)", () => {
 		expect(reports).toEqual(["the message's original is unknown"]);
 	});
 
+	test("a bare-string list whose content differs is kept in every respect: inner edits skip it", () => {
+		const message: Message = {
+			role: "user",
+			content: [{ type: "text", text: "DIFFERENT" }],
+			richText: "HOST_LIST",
+			timestamp: 1,
+		};
+		const snapshot = snapshotPiRichTextRows([message], ["e0"]);
+		if (!snapshot) throw new Error("no snapshot");
+		expect(snapshot.plainMismatches.length).toBe(1);
+		const targets = new Map([[1, { message: { info: { id: "e0" } } }]]);
+		expect(
+			withoutRichTextRenderedTargets(
+				targets,
+				[{ tagNumber: 1, type: "message" }],
+				[message],
+				() => "e0",
+			).size,
+		).toBe(0);
+		message.content = [{ type: "text", text: "§1§ DIFFERENT" }];
+		settlePiRichTextRows({
+			messages: [message],
+			entryIds: ["e0"],
+			snapshot,
+			report: () => {},
+		});
+		expect(message.richText).toEqual(["§1§ ", "HOST_LIST"]);
+	});
+
+	test("an empty list with content is deleted and content is sent (a named exception: the host would send no row)", () => {
+		const original = user("NONEMPTY", []);
+		const message = structuredClone(original);
+		message.content = [{ type: "text", text: "§1§ NONEMPTY" }];
+		const { result } = settle([message], [original]);
+		expect(result.deleted).toBe(1);
+		expect("richText" in message).toBe(false);
+		expect(message.content).toEqual([{ type: "text", text: "§1§ NONEMPTY" }]);
+	});
+
 	test("the mismatch line names lengths only, once per session", () => {
 		const line = piRichTextPlainMismatchLine("rich-mismatch", [
 			{ content: 19, rendering: 18 },
