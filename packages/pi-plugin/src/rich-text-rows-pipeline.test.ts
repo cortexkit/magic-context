@@ -483,7 +483,8 @@ describe("release of thinking produced before rich rows were settled", () => {
 	});
 
 	describe("a side turn after T settles and releases like a main pass", () => {
-		// A main pass on another branch has settled a rich row and written T.
+		// A main pass, on a branch of its own, has settled a rich row and
+		// written T (the time rich rows were first settled).
 		const withT = async (session: string, model: Model) => {
 			const f = fixture(session, [plainRich(Date.now())], model, {}, true);
 			await f.pass();

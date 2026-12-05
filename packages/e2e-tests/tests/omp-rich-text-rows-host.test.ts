@@ -42,10 +42,11 @@ async function waitForNoOmpDaemon(): Promise<void> {
 // with WebSockets off (every request full) and on (requests continue a stored
 // response). From 19.4.2 a prompt that parses into an atom (an issue mention, a
 // model mention) is stored with `richText`, and the host builds its row from
-// that field. Magic Context's tag must reach the wire for such a message, a
-// dropped one must be sent as its placeholder alone, and a continued request
-// that carries the row must be accepted. On 18.2.6 the same prompts carry no
-// rich text and the same checks hold.
+// that field. Magic Context's tag must reach the wire for such a message, the
+// text of a dropped one must be sent as its placeholder alone (an image
+// attached to it would stay until the old-image lane removes it; these prompts
+// carry none), and a continued request that carries the row must be accepted.
+// On 18.2.6 the same prompts carry no rich text and the same checks hold.
 
 const hostVersion = JSON.parse(
 	readFileSync(resolvePiPackageJson("omp"), "utf8"),

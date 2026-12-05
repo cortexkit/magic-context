@@ -53,8 +53,8 @@ const mention = {
 };
 
 // "atoms": the message's own text stands between two images the host renders,
-// so every lane is checked against the part of a kept list that lies between
-// its first and its last atom.
+// so each edit below is also checked against the part of a kept list that lies
+// between its first and its last atom.
 type Form = "control" | "plain" | "image" | "atoms";
 function userOf(form: Form, body: string, time: number, tail = ""): Message {
 	const text = `${body}${tail}`;

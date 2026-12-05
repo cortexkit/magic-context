@@ -39,8 +39,9 @@ import {
  *   deleting it would change what the model sees for the atom. Text the plugin
  *   put in front of the original text goes in front of the list as a string,
  *   text it put behind goes behind it, and a dropped message loses the field so
- *   the drop placeholder in `content` is sent. Edits inside such a message's
- *   text are not made at all (see withoutRichTextRenderedTargets).
+ *   the drop placeholder in `content` is sent as its text (an image attached to
+ *   it stays until the old-image lane removes it). Edits inside such a
+ *   message's text are not made at all (see withoutRichTextRenderedTargets).
  *
  * Read from pi-wire src/rich-text.ts and pi-coding-agent src/atoms/format.ts
  * and src/session/messages.ts, identical in 19.4.2, 19.4.3 and 19.4.4.
@@ -275,7 +276,8 @@ export function settlePiRichTextRows(args: {
 		const settled = settleRendered(source.content, original.texts);
 		if (settled.kind === "unchanged") continue;
 		if (settled.kind === "drop") {
-			// A dropped message sends only the placeholder in `content`.
+			// A dropped message's text is the placeholder in `content`; its images
+			// stay there until the old-image lane removes them.
 			delete source.richText;
 			result.deleted += 1;
 			continue;
@@ -317,7 +319,11 @@ export function settlePiRichTextRows(args: {
  * - Assistant messages carry the host's `timestamp` (milliseconds, set when the
  *   message is created; Pi and Oh My Pi 18.2.6 to 19.4.4). A message without a
  *   number there counts as earlier than T.
- * - The host and the plugin run in one process and share its clock.
+ * - The host and the plugin run in one process and share its clock. If that
+ *   clock is set back, a block made before T but stamped later is kept (the
+ *   provider's rejection of that request then arms the thinking-binding
+ *   recovery, which releases it on the next pass), and a T later than the
+ *   present releases new thinking on each pass until the stamps pass T.
  * - Any rich user row at the start of a pass counts as one the pass settles.
  *   When the pass adds nothing to it (tagging off) the release is not needed;
  *   it then costs one cache rewrite on that branch.

@@ -5420,7 +5420,8 @@ export function registerPiContextHandler(
 					: undefined;
 			// A side turn (a question Oh My Pi asks beside the session) shares the
 			// session's sent bytes and never settles the session. Until a main pass
-			// has settled its rich rows (T stored), it leaves them as the host made
+			// has settled its rich rows and stored when it did (T, the time the
+			// release rule compares with), a side turn leaves them as the host made
 			// them, so its request carries what the session last sent; once T
 			// exists it settles and releases like a main pass, and never writes T.
 			const richTextRowsSettle =
@@ -8124,7 +8125,8 @@ export function registerPiContextHandler(
 			// release pass also records its end strip order, as a tools release
 			// does. If a write fails, the next pass decides again. Compaction-off
 			// does not settle the session's own request, and a side turn never
-			// writes T (it only records the strip order of a release it made).
+			// writes that moment (it only records the strip order of a release it
+			// made).
 			if (
 				richTextRows &&
 				!options.compactionOff &&
