@@ -1775,11 +1775,13 @@ async fn setup_goes_no_further_when_the_owed_check_after_its_read_is_refused() {
         selects(&client)
     );
     assert!(!session.index_ready);
-    assert_eq!(
-        *client.applied_view_reads.lock().unwrap(),
-        0,
-        "Setup went on to read the runner's view while the check is owed"
+    // The request names no applied view, so going on Setup would take "none"
+    // as the runner's view without a read; it stays unknown instead.
+    assert!(
+        session.latest_unknown,
+        "Setup went on to take the runner's view while the check is owed"
     );
+    assert_eq!(*client.applied_view_reads.lock().unwrap(), 0);
 }
 
 #[tokio::test(start_paused = true)]
