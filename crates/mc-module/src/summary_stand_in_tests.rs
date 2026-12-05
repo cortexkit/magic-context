@@ -1,6 +1,7 @@
 //! A chat whose runner refuses reads of the history before its window: a
-//! reported revert whose check cannot be read, and the saved witness that
-//! lets the summary check be answered from inside the window.
+//! reported revert whose check cannot be read, and the saved witness (the
+//! cut message and the message after it, see `session::stand_in`) that lets
+//! the summary check be answered from inside the window.
 
 use super::runner_read_retry_tests::refusal;
 use super::*;
@@ -512,7 +513,7 @@ async fn another_cut_message_read_after_the_wait_runs_the_check_and_can_hold() {
 
 #[tokio::test(start_paused = true)]
 async fn the_index_read_from_the_cut_message_refused_is_stood_in_when_the_check_answered() {
-    // The 5 December shape: a summary published after the cut, so the check
+    // A summary published after the cut, so the check
     // reads inside the window and answers, while the index read from the cut
     // message is refused.
     let dir = scratch_dir("stand-in-index-read");
