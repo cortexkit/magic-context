@@ -256,9 +256,10 @@ fn expired_decisions_are_deleted_when_the_store_opens_and_at_most_hourly_after()
         .save_app_decisions(&key, &[(DecisionWrite::Offered, &late)])
         .unwrap();
     assert_eq!(versions(&path), [2, 3]);
-    *store.decisions_pruned.lock().unwrap() = std::time::Instant::now()
+    let stale = std::time::Instant::now()
         .checked_sub(VIEW_DECISION_PRUNE_EVERY)
         .unwrap();
+    *store.decisions_pruned.lock().unwrap() = stale;
     let recent = record(4, "offered", 0);
     store
         .save_app_decisions(&key, &[(DecisionWrite::Offered, &recent)])
@@ -268,5 +269,8 @@ fn expired_decisions_are_deleted_when_the_store_opens_and_at_most_hourly_after()
         [2, 4],
         "an hour on, a write deletes them too"
     );
-    assert!(store.decisions_pruned.lock().unwrap().elapsed() < VIEW_DECISION_PRUNE_EVERY);
+    assert!(
+        *store.decisions_pruned.lock().unwrap() > stale,
+        "the successful prune did not reset the cadence marker"
+    );
 }
