@@ -41,6 +41,9 @@ export function piIsDeveloperHistory(
  * drops a custom message marked excludeFromContext (pi-coding-agent
  * session/messages.ts, convertToLlm case "custom": 19.4.3 :1267); 18.22.2 and
  * earlier send it like any other custom message. hookMessage has no such test.
+ * A collaboration guest's prompt is the exception: the host turns it into a
+ * steering user message (wrapSteeringForModel, which sdk.ts runs before
+ * convertToLlm) whatever its flag says, so it is always sent.
  */
 export function piOmpExcludedCustom(
 	message: Record<string, unknown>,
@@ -49,6 +52,9 @@ export function piOmpExcludedCustom(
 	return (
 		message.role === "custom" &&
 		message.excludeFromContext === true &&
+		!(
+			message.customType === "collab-prompt" && message.attribution === "user"
+		) &&
 		!ompVersionBefore(ompHostVersion, [19, 0, 0])
 	);
 }

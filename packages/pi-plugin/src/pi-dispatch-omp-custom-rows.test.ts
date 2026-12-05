@@ -148,6 +148,33 @@ describe("a custom message marked excludeFromContext", () => {
 		).toBeUndefined();
 	});
 
+	test("a collaboration prompt is sent anyway, as the host wraps it before the flag is read", () => {
+		const collab = custom("collab-prompt", "CHECK_COLLAB", {
+			attribution: "user",
+			excludeFromContext: true,
+		});
+		expect(tail(collab, "19.4.3")).toEqual([userRow(`${HEAD}CHECK_COLLAB`)]);
+		const plan = prepare([prompt, collab], "19.4.3");
+		expect(
+			piPreparedStructureMismatch(
+				{ input: [userRow("CHECK_USER"), userRow(`${HEAD}CHECK_COLLAB`)] },
+				plan,
+			),
+		).toBeUndefined();
+		// A skill prompt is not wrapped first, so its flag applies, steered or not.
+		for (const details of [undefined, { steering: true }])
+			expect(
+				tail(
+					custom("skill-prompt", "CHECK_SKILL", {
+						attribution: "user",
+						excludeFromContext: true,
+						...(details ? { details } : {}),
+					}),
+					"19.4.3",
+				),
+			).toEqual([]);
+	});
+
 	test("hookMessage keeps its row: the host has no flag test there", () => {
 		const hook = { ...excluded, role: "hookMessage" };
 		expect(tail(hook, "19.4.3")).toEqual([
