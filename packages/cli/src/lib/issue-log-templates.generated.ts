@@ -1176,6 +1176,7 @@ const TEMPLATE_DATA = [
 "ck-mc move-in: this run replayed older search units without a text-size estimate",
 "ck-mc refused an agent-data route at bind: only reserved:entorhinal may open one",
 "ck-mc: dreamer: skipped the due tasks of a project whose memory pack was refused",
+"ck-mc: harness switch: could not read the move records of a chat it holds closed",
 "ck-mc: session: runner fault: named read left names unanswered after their retry",
 "ctx_reduce served record failed after the request was decided; serving the pass:",
 "final wire usage capture failed after the request was decided; serving the pass:",
