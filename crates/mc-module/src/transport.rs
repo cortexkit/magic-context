@@ -1828,13 +1828,17 @@ mod core_attempt_tests {
     }
 }
 
+/// Every `summarizer.watch` streaming on a harness switch route, by channel
+/// and chat: the id of its registration and the sender that ends it.
+type SwitchWatches = Mutex<HashMap<(u16, String), (u64, tokio::sync::oneshot::Sender<()>)>>;
+
 /// One `summarizer.watch`'s entry in [`Handler`]'s watch map, removed when
 /// this is dropped: the stream's handler holds it for as long as it
 /// streams, so every way the stream ends removes the entry. A newer watch
 /// of the same chat on the same route replaces the entry under another id;
 /// the older registration then leaves the newer entry alone.
 struct SwitchWatchRegistration<'a> {
-    watches: &'a Mutex<HashMap<(u16, String), (u64, tokio::sync::oneshot::Sender<()>)>>,
+    watches: &'a SwitchWatches,
     key: (u16, String),
     id: u64,
 }
@@ -1876,7 +1880,7 @@ pub struct Handler {
     /// stream: however the stream ends, its handler removes it in the same
     /// step ([`SwitchWatchRegistration`]). So the map holds one entry per
     /// live stream, and the daemon's bound on concurrent streams bounds it.
-    switch_watches: Mutex<HashMap<(u16, String), (u64, tokio::sync::oneshot::Sender<()>)>>,
+    switch_watches: SwitchWatches,
     /// Every route the daemon bound under a flow's scope, by channel, with
     /// its stamp. Such a route reaches only the flow operations
     /// ([`crate::docs_proposals::flow`]), whatever surface it targets.
