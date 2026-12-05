@@ -366,8 +366,9 @@ impl Session {
                 walk.failed += 1;
                 continue;
             }
+            let reader = self.read_wait.reader(client);
             let read = crate::reads::named_detail(
-                client,
+                &reader,
                 &self.key,
                 vec![summary.end_message_id.clone()],
                 self.limits,
@@ -375,11 +376,13 @@ impl Session {
                 |mids| Select::Mids { mids },
             )
             .await;
-            self.count_read(read.as_ref().ok().map(Vec::len));
+            if !reader.skipped() {
+                self.count_read(read.as_ref().ok().map(Vec::len));
+            }
             let entries = match read {
                 Ok(entries) => entries,
                 Err(error) => {
-                    if !error.message.starts_with("runner fault:") {
+                    if !reader.wait_logged() && !error.message.starts_with("runner fault:") {
                         tracing::warn!(
                             session = %self.key.session,
                             ?error,

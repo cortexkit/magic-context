@@ -30,6 +30,42 @@ enum TelemetryCase {
 
 const PRIVATE_FIXTURE_TEXT: &str = "history-and-summary-marker🪶";
 
+#[tokio::test(start_paused = true)]
+async fn wrapup_bring_up_reuses_the_workers_transcript_read_wait() {
+    let (mut session, _, _, _, settings) = fixture();
+    let trace = Arc::new(Trace::default());
+    let client = SummaryClient(trace.clone());
+    let error = runner_read_retry_tests::refusal("transient", Some(10_000));
+    trace
+        .runner
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Err(error.clone()));
+    session.restore_for_tools(&client).await;
+    let request = session.summary_lab_input(&settings, 1, 3).request;
+    let error_from_run = crate::summary::run::run(&client, None, &request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_from_run.to_string(),
+        format!("session.read: {error:?}")
+    );
+    assert!(matches!(
+        error_from_run,
+        crate::summary::run::SummaryError::TranscriptReadWait(_)
+    ));
+    assert_eq!(trace.runner.reads.lock().unwrap().len(), 1);
+    assert!(trace.selects.lock().unwrap().is_empty());
+
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    assert!(crate::summary::run::run(&client, None, &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(trace.runner.reads.lock().unwrap().len(), 2);
+}
+
 impl RunnerClient for SummaryClient {
     async fn read(
         &self,

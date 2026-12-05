@@ -6,6 +6,29 @@ use cortexkit_role_compaction::read::{
 
 use crate::client::{ClientError, RunnerClient};
 
+#[path = "reads/retry.rs"]
+mod retry;
+pub(crate) use retry::{ReadWait, ReadWaitHandle};
+
+/// A transcript reader, optionally using the session worker's read wait.
+pub trait EntryReader: Sync {
+    fn read_entries(
+        &self,
+        session: &SessionRef,
+        request: ReadRequest,
+    ) -> impl std::future::Future<Output = Result<ReadPage, ClientError>> + Send;
+}
+
+impl<C: RunnerClient> EntryReader for C {
+    fn read_entries(
+        &self,
+        session: &SessionRef,
+        request: ReadRequest,
+    ) -> impl std::future::Future<Output = Result<ReadPage, ClientError>> + Send {
+        self.read(session, request)
+    }
+}
+
 /// Effective read ceilings and the diagnostic window budget, fixed at Setup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
@@ -68,7 +91,7 @@ pub fn check_page(
 
 /// Read any number of names in full, sequentially, retaining reply order.
 /// A failed request fails the whole read rather than returning partial entries.
-pub async fn named<C: RunnerClient, N: Clone>(
+pub async fn named<C: EntryReader, N: Clone>(
     client: &C,
     session: &SessionRef,
     names: Vec<N>,
@@ -78,7 +101,7 @@ pub async fn named<C: RunnerClient, N: Clone>(
     named_detail(client, session, names, limits, Detail::Full, select).await
 }
 
-pub async fn named_detail<C: RunnerClient, N: Clone>(
+pub async fn named_detail<C: EntryReader, N: Clone>(
     client: &C,
     session: &SessionRef,
     names: Vec<N>,
@@ -99,7 +122,7 @@ pub async fn named_detail<C: RunnerClient, N: Clone>(
         // a session's read alive by repeatedly leaving names unanswered.
         for retry in [false, true] {
             let page = client
-                .read(session, ReadRequest::new(selection.clone(), detail))
+                .read_entries(session, ReadRequest::new(selection.clone(), detail))
                 .await?;
             let unanswered = page.unanswered.unwrap_or_default();
             if unanswered.is_empty() {
@@ -147,7 +170,7 @@ pub async fn named_detail<C: RunnerClient, N: Clone>(
 /// oldest first. `stop` ends the read early once it returns true for the
 /// messages read so far, so a caller with a budget never reads further than
 /// it can use.
-pub async fn full_range<C: RunnerClient>(
+pub async fn full_range<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     from: u64,
@@ -160,7 +183,7 @@ pub async fn full_range<C: RunnerClient>(
     while after.is_none_or(|ordinal| ordinal + 1 < until) {
         let request = limits.after(after, None, Detail::Full);
         let page = client
-            .read(session, request)
+            .read_entries(session, request)
             .await
             .map_err(|error| format!("session.read: {error:?}"))?;
         check_page(session, after, &page).map_err(|error| format!("session.read: {error:?}"))?;
@@ -180,7 +203,7 @@ pub async fn full_range<C: RunnerClient>(
 }
 
 /// The messages holding these tag numbers, in full.
-pub async fn by_tags<C: RunnerClient>(
+pub async fn by_tags<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     tags: Vec<u64>,
@@ -211,7 +234,7 @@ pub enum TagsRead {
 /// number is unknown and names the ones it covers; a refusal that names
 /// none is taken to cover every number its own request asked for, since
 /// nothing narrows it.
-pub async fn by_tags_placed<C: RunnerClient>(
+pub async fn by_tags_placed<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     tags: Vec<u64>,

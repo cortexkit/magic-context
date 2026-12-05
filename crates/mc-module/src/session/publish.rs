@@ -852,18 +852,26 @@ impl Session {
         if self.waiting_for_adoption() {
             return;
         }
-        self.runner_reads
-            .applied_view
-            .fetch_add(1, Ordering::Relaxed);
-        match client.applied_view(&self.key).await {
+        let reader = self.read_wait.reader(client);
+        let answer = reader.applied_view(&self.key).await;
+        if !reader.skipped() {
+            self.runner_reads
+                .applied_view
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        match answer {
             Ok(answer) => {
                 self.install_applied_view(client, answer).await;
             }
             Err(error) => {
-                self.runner_reads
-                    .applied_view_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                self.runner_call_failed("session.applied_view", &error);
+                if !reader.skipped() {
+                    self.runner_reads
+                        .applied_view_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if !reader.wait_logged() {
+                    self.runner_call_failed("session.applied_view", &error);
+                }
                 if self.adoption_retry.is_some() {
                     self.defer_adoption();
                 }

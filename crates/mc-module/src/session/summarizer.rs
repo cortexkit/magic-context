@@ -471,6 +471,7 @@ impl Session {
         let memory_enabled =
             self.memory_admissions(settings) && self.writable_memory_level().is_some();
         run::Request {
+            read_wait: self.read_wait.handle(),
             limits: self.limits,
             session: self.key.clone(),
             trigger: None,
@@ -855,9 +856,10 @@ impl Session {
                     // but the person's stop is not recorded as a summary failure.
                     self.drain.record_failure(self.clock());
                 } else {
-                    let error = error.to_string();
-                    tracing::warn!(session = %self.key.session, %error, "ck-mc: session: summary failed");
-                    self.record_summary_failure(error);
+                    if !matches!(error, run::SummaryError::TranscriptReadWait(_)) {
+                        tracing::warn!(session = %self.key.session, %error, "ck-mc: session: summary failed");
+                    }
+                    self.record_summary_failure(error.to_string());
                 }
                 self.wrapup_without_publication(now_ms, Cause::Failure);
                 return None;
@@ -997,8 +999,9 @@ impl Session {
         }
         // The job that brought an undo or edit may not have updated the
         // index yet. Compare the runner's raw transcript, not just endpoints.
+        let reader = self.read_wait.reader(client);
         crate::reads::full_range(
-            client,
+            &reader,
             &self.key,
             source.from,
             source.until,

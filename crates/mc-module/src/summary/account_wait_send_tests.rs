@@ -340,6 +340,7 @@ impl Router for Client {
 
 pub(crate) fn job() -> Request {
     Request {
+        read_wait: Default::default(),
         trigger: None,
         limits: crate::reads::Limits::default(),
         session: SessionRef::new("runner", "pi", "head"),

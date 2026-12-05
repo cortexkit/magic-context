@@ -705,6 +705,7 @@ async fn audit_q2_older_archive_over_newer_leaves_decided_publications_and_newer
         &session,
         crate::search::background::Mark {
             limits: crate::reads::Limits::default(),
+            read_wait: Default::default(),
             newest,
             from: None,
             reconcile: Some(3),
