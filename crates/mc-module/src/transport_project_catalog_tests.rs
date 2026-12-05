@@ -11,6 +11,12 @@ use tokio::sync::oneshot;
 use tokio::time::{self, timeout, Instant as TestInstant};
 
 const PROJECT: &str = "pj-catalog";
+// Socket handshakes finish before a test pauses the catalog's policy clock.
+// This is failure-only protection for a hung exchange. The filtered 13-test
+// file took 0.07 s on Linux; charging this one limit to that entire run and
+// counting Windows Arm as 25 times Linux gives 1.75 s, whose 50-fold headroom
+// is still below this watchdog.
+const CATALOG_IO: Duration = Duration::from_secs(120);
 
 fn head_catalog() -> Vec<u8> {
     body(json!({"preset":"head","params":{"compacting":true}}))
@@ -51,10 +57,10 @@ async fn next(wire: &mut TcpStream) -> Frame {
     read_frame(wire).await.unwrap().unwrap()
 }
 
-async fn next_with_deadline(wire: &mut TcpStream) -> Frame {
-    timeout(Duration::from_secs(2), next(wire))
+async fn next_with_watchdog(wire: &mut TcpStream) -> Frame {
+    timeout(CATALOG_IO, next(wire))
         .await
-        .expect("module frame deadline")
+        .expect("module frame watchdog")
 }
 
 fn hold_catalog_clock() -> oneshot::Sender<()> {
@@ -155,7 +161,7 @@ async fn catalog_fixture_with_user_settings(
     )
     .await
     .unwrap();
-    let hello = next_with_deadline(&mut wire).await;
+    let hello = next_with_watchdog(&mut wire).await;
     assert_eq!(hello.header.ty, FrameType::Hello);
     let mut capabilities = vec!["config.gate".into()];
     if advertise_projects {
@@ -176,7 +182,7 @@ async fn catalog_fixture_with_user_settings(
     )
     .await;
     let (handle, serve) = register.await.unwrap();
-    let declare = next_with_deadline(&mut wire).await;
+    let declare = next_with_watchdog(&mut wire).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&declare.body).unwrap()["op"],
         "config.declare"
@@ -188,7 +194,7 @@ async fn catalog_fixture_with_user_settings(
         json!({"op":"config.declare"}),
     )
     .await;
-    let user = next_with_deadline(&mut wire).await;
+    let user = next_with_watchdog(&mut wire).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&user.body).unwrap(),
         json!({"op":"config.get"})
