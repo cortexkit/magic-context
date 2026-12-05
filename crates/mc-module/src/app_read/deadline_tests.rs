@@ -208,36 +208,58 @@ async fn app_read_notice_checkpoint_cancels_deadline_and_late_job_writes_nothing
     f.assert_restarted_row("m2").await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn app_read_removed_session_cancels_pending_deadline() {
-    let f = Fixture::new().await;
-    f.change(1).await;
-    f.module.inner.set_up.lock().unwrap().remove(&f.key);
-    let slot = f
-        .module
-        .inner
-        .workers
-        .lock()
-        .unwrap()
-        .remove(&f.key)
-        .unwrap();
-    let Slot::Running(worker) = slot else {
-        panic!("the session's worker runs");
-    };
-    let weak = worker.downgrade();
-    drop(worker);
-    tokio::task::yield_now().await;
-    assert!(weak.upgrade().is_none(), "timer must not retain the worker");
-    tokio::time::advance(Duration::from_secs(120)).await;
-    tokio::task::yield_now().await;
-    assert_eq!(f.writes(), 0);
-    let conn = rusqlite::Connection::open(&f.store().path).unwrap();
-    let count: u64 = conn
-        .query_row("SELECT count(*) FROM app_read_messages", [], |row| {
-            crate::store::read_unsigned(row, 0)
+#[test]
+fn app_read_removed_session_cancels_pending_deadline() {
+    let about_to_park = Arc::new(Mutex::new(None::<oneshot::Sender<()>>));
+    let park_reply = Arc::clone(&about_to_park);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .on_thread_park(move || {
+            if let Some(reply) = park_reply.lock().unwrap().take() {
+                reply.send(()).unwrap();
+            }
         })
+        .build()
         .unwrap();
-    assert_eq!(count, 0, "removed session's pending row must not reappear");
+    runtime.block_on(async {
+        let f = Fixture::new().await;
+        let weak = match &f.module.inner.workers.lock().unwrap()[&f.key] {
+            Slot::Running(worker) => worker.downgrade(),
+            _ => panic!("the session's worker runs"),
+        };
+        let before_change = weak.weak_count();
+        f.change(1).await;
+        assert_eq!(weak.weak_count(), before_change + 1, "the timer is armed");
+        f.module.inner.set_up.lock().unwrap().remove(&f.key);
+        let removed = f.module.inner.workers.lock().unwrap().remove(&f.key);
+        assert!(matches!(removed, Some(Slot::Running(_))));
+        drop(removed);
+        assert!(weak.upgrade().is_none(), "timer must not retain the worker");
+
+        // Dropping the last sender wakes the worker to drop its session. Its
+        // timer is aborted and drops its weak sender before Tokio parks.
+        let removed_at = tokio::time::Instant::now();
+        let (reply, parked) = oneshot::channel();
+        *about_to_park.lock().unwrap() = Some(reply);
+        parked.await.unwrap();
+        assert_eq!(tokio::time::Instant::now(), removed_at);
+        assert_eq!(
+            weak.weak_count(),
+            1,
+            "only the test's weak sender may remain"
+        );
+
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(f.writes(), 0);
+        let conn = rusqlite::Connection::open(&f.store().path).unwrap();
+        let count: u64 = conn
+            .query_row("SELECT count(*) FROM app_read_messages", [], |row| {
+                crate::store::read_unsigned(row, 0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "removed session's pending row must not reappear");
+    });
 }
 
 #[tokio::test(start_paused = true)]
