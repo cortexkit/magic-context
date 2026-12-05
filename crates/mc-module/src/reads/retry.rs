@@ -154,7 +154,7 @@ impl<'a, C> Reader<'a, C> {
                         tracing::warn!(
                             session = %session.session,
                             operation = operation.name(),
-                            %cause,
+                            cause = %log_cause(cause),
                             retry_after_ms,
                             ?retry_at,
                             "ck-mc: session: waiting to retry a runner read"
@@ -166,6 +166,25 @@ impl<'a, C> Reader<'a, C> {
         }
         answer
     }
+}
+
+fn log_cause(cause: &str) -> String {
+    let mut output = String::new();
+    let mut remaining = 64;
+    for (index, ch) in cause.char_indices() {
+        let escaped = ch.escape_debug();
+        let width = escaped.clone().count();
+        // Budget the rendered characters, including the marker, without
+        // cutting an escape sequence in half.
+        let more = index + ch.len_utf8() < cause.len();
+        if width + usize::from(more) > remaining {
+            output.push('…');
+            break;
+        }
+        output.extend(escaped);
+        remaining -= width;
+    }
+    output
 }
 
 fn retry_hint(error: &ClientError) -> Option<(&str, u64)> {
@@ -461,5 +480,46 @@ mod tests {
         assert_eq!(answer, Err(refused()));
         assert!(!background.wait_logged());
         assert_eq!(worker.read(&session, op, async { Ok(2) }).await, Ok(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runner_cause_is_escaped_and_bounded_in_the_wait_log() {
+        let capture = crate::test_log::capture();
+        let state = ReadWait::default();
+        let reader = state.reader(&());
+        let session = SessionRef::new("test", "mock", "one");
+        let cause = format!(
+            "runner-line-one\nRunner index does not match the window.\x1b{}",
+            "x".repeat(16 * 1024)
+        );
+        let mut error = refused();
+        let detail = error.detail.as_mut().unwrap();
+        detail["cause"] = cause.into();
+        detail["runner_private"] = "OTHER_DETAIL_SENTINEL".into();
+        let _ = reader
+            .read::<()>(&session, Operation::Entries, async { Err(error) })
+            .await;
+        let log = capture.text();
+        assert_eq!(log.lines().count(), 1);
+        let field = log.split_once("cause=").unwrap().1;
+        let value = field.split_once(" retry_after_ms=").unwrap().0;
+        assert!(value.starts_with(r"runner-line-one\nRunner index"));
+        assert!(value.contains(r"\u{1b}"));
+        assert!(value.ends_with('…'));
+        assert!(value.chars().count() <= 64);
+        assert!(!log.contains("xxxxxxxx"));
+        assert!(!log.contains("OTHER_DETAIL_SENTINEL"));
+    }
+
+    #[test]
+    fn runner_cause_uses_character_boundaries_and_whole_escapes() {
+        let exact = "界".repeat(64);
+        assert_eq!(log_cause(&exact), exact);
+        assert_eq!(log_cause(&(exact + "界")), format!("{}…", "界".repeat(63)));
+        assert_eq!(
+            log_cause(&format!("{}\n", "a".repeat(63))),
+            format!("{}…", "a".repeat(63))
+        );
+        assert_eq!(log_cause("\r\t\0\u{2028}"), r"\r\t\0\u{2028}");
     }
 }
