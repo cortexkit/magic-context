@@ -311,20 +311,16 @@ export function piResponsesAssistantTexts(
 		// text and a warm request sends it. Accept the stored text when it is
 		// exactly this item's prepared blocks written back out (see
 		// `matchLiftedMessage`); the blocks may be several text blocks signed
-		// with this item's id.
+		// with this item's id. They are always blocks[bound] onward: the match
+		// needs every text block signed and each id and phase to form one
+		// contiguous run naming one item, and every earlier item consumed only
+		// blocks carrying its own id and phase.
 		let blockCount = 1;
 		if (!signed && identityMatches && allowUnsigned) {
 			if (lifted === null)
 				lifted = matchLiftedMessage(message.content, payload.items);
 			const match = lifted?.find((entry) => entry.itemIndex === itemIndex);
-			if (
-				match &&
-				match.textBlocks.every(
-					(contentIndex, offset) =>
-						(message.content as unknown[])[contentIndex] ===
-						blocks[bound + offset],
-				)
-			) {
+			if (match) {
 				signed = true;
 				blockCount = match.textBlocks.length;
 			}
