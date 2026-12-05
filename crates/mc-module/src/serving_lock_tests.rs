@@ -2,33 +2,43 @@
 //! same stores is refused, and a process that starts while the old one is
 //! still ending serves once it is gone.
 
-use std::io::{BufRead, BufReader};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 const LOCK_ENV: &str = "MC_SERVING_LOCK_TEST_DB";
-const HOLD_ENV: &str = "MC_SERVING_LOCK_TEST_HOLD_MS";
+const READY_ENV: &str = "MC_SERVING_LOCK_TEST_READY_ADDR";
 
-/// Run in a child process by the tests below: take the serving lock, say
-/// so, hold it for the time asked, and exit.
+/// A separate process acquires the OS lock, signals readiness over the
+/// test socket, and holds the lock until its parent releases it or dies.
 #[tokio::test]
 #[ignore = "child process of the serving lock tests"]
 async fn serving_lock_holder_child() {
     let Some(db) = std::env::var_os(LOCK_ENV) else {
         return;
     };
-    let hold: u64 = std::env::var(HOLD_ENV).unwrap().parse().unwrap();
     let _lock = super::acquire(std::path::Path::new(&db), Duration::ZERO)
         .await
         .unwrap();
-    println!("held {}", std::process::id());
-    std::thread::sleep(Duration::from_millis(hold));
+    let mut parent = TcpStream::connect(std::env::var(READY_ENV).unwrap()).unwrap();
+    parent.write_all(&[1]).unwrap();
+    let _ = parent.read_exact(&mut [0]);
 }
 
-/// Start a child process that holds the serving lock of `db` for `hold`,
-/// and wait until it holds it. Returns the child and its pid.
-fn holder(db: &std::path::Path, hold: Duration) -> (Child, String) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+struct Holder(Child);
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn holder(db: &std::path::Path) -> (Holder, TcpStream) {
+    let ready = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "serving_lock::tests::serving_lock_holder_child",
@@ -37,32 +47,19 @@ fn holder(db: &std::path::Path, hold: Duration) -> (Child, String) {
             "--test-threads=1",
         ])
         .env(LOCK_ENV, db)
-        .env(HOLD_ENV, hold.as_millis().to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .env(READY_ENV, ready.local_addr().unwrap().to_string())
+        .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-    let mut seen = Vec::new();
-    let pid = loop {
-        let Some(line) = lines.next() else {
-            let mut stderr = String::new();
-            std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
-            panic!("the child ended before holding the lock: {seen:?} {stderr}");
-        };
-        let line = line.unwrap();
-        seen.push(line.clone());
-        // The test harness may print its own text before ours on the line.
-        if let Some((_, pid)) = line.split_once("held ") {
-            break pid.trim().to_owned();
-        }
-    };
-    // Keep reading in the background so the child never blocks on output.
-    std::thread::spawn(move || for _ in lines {});
-    let stderr = child.stderr.take().unwrap();
-    std::thread::spawn(move || std::io::copy(&mut { stderr }, &mut std::io::sink()));
-    (child, pid)
+    let child = Holder(child);
+    let connection = tokio::time::timeout(Duration::from_secs(60), async {
+        let (mut connection, _) = ready.accept().await.unwrap();
+        assert_eq!(connection.read_u8().await.unwrap(), 1);
+        connection.into_std().unwrap()
+    })
+    .await
+    .expect("the child must acquire the serving lock and signal readiness");
+    (child, connection)
 }
 
 /// A second serving process on the same store pair does not serve: past
@@ -72,12 +69,22 @@ fn holder(db: &std::path::Path, hold: Duration) -> (Child, String) {
 async fn a_second_serving_process_on_the_same_stores_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (mut child, pid) = holder(&db, Duration::from_secs(30));
-    let error = super::acquire(&db, Duration::from_millis(600))
+    let (child, _connection) = holder(&db).await;
+    let pid = child.0.id();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let bound = super::RETRY * 3;
+    let acquisition = super::acquire(&db, bound);
+    tokio::pin!(acquisition);
+    assert!(futures_util::poll!(&mut acquisition).is_pending());
+    let error = tokio::time::timeout(bound + super::RETRY * 2, acquisition)
         .await
+        .expect("contender must refuse a lock that remains held at the acquisition deadline")
         .unwrap_err();
-    child.kill().unwrap();
-    child.wait().unwrap();
+    assert!(
+        started.elapsed() >= bound,
+        "contender refused before its deadline"
+    );
     assert!(error.starts_with("serving_lock_held:"), "{error}");
     assert!(
         error.contains(&super::path(&db).unwrap().display().to_string()),
@@ -92,19 +99,24 @@ async fn a_second_serving_process_on_the_same_stores_is_refused() {
 }
 
 /// A process started while the old one is still ending waits for it and
-/// serves once it has exited, well inside the bound.
+/// serves once it has exited, before the acquisition bound.
 #[tokio::test]
 async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (mut child, _) = holder(&db, Duration::from_millis(1500));
-    let started = Instant::now();
-    let lock = super::acquire(&db, super::WAIT_BOUND).await;
-    let waited = started.elapsed();
-    child.wait().unwrap();
+    let (mut child, connection) = holder(&db).await;
+    tokio::time::pause();
+    let acquisition = super::acquire(&db, super::WAIT_BOUND);
+    tokio::pin!(acquisition);
+    assert!(futures_util::poll!(&mut acquisition).is_pending());
+    // EOF lets the child exit. Wait for the OS to release its lock before
+    // the contender's timer can run again.
+    drop(connection);
+    assert!(child.0.wait().unwrap().success());
+    let lock = tokio::time::timeout(super::WAIT_BOUND, acquisition)
+        .await
+        .expect("contender must retry and take the lock after the old holder exits");
     assert!(lock.is_ok(), "{lock:?}");
-    assert!(waited >= Duration::from_millis(500), "{waited:?}");
-    assert!(waited < super::WAIT_BOUND, "{waited:?}");
     // The new holder records its own pid. Windows locks the file's bytes
     // against every other reader, this test's own second handle included,
     // so the pid is read back only elsewhere.
@@ -120,10 +132,10 @@ async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
 async fn a_killed_holder_leaves_no_stale_lock() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (mut child, _) = holder(&db, Duration::from_secs(30));
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let lock = super::acquire(&db, Duration::from_secs(5)).await;
+    let (mut child, _connection) = holder(&db).await;
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+    let lock = super::acquire(&db, Duration::ZERO).await;
     assert!(lock.is_ok(), "{lock:?}");
 }
 
