@@ -411,6 +411,64 @@ describe("the replay mark across a restart", () => {
 	});
 });
 
+describe("a pass that changes only rich rows changes bytes", () => {
+	test("a main pass that changes only rich rows reports a cache bust", async () => {
+		const session = "rich-only-bust";
+		const messages = [plainRich(1), reply(2, codex, false), plainRich(3)];
+		const f = fixture(session, messages, codex, {}, true);
+		await f.pass(0, withSideTurn(messages, 4));
+		expect(settledAt(f, session)).toBeUndefined();
+		const main = await f.pass(0, messages);
+		const result = f.results.at(-1) as unknown as { bustedThisPass: boolean };
+		expect(getPiLastServedArray(session)).toBe(JSON.stringify(main));
+		expect(loadPersistedLkgSlot(f.db, session)?.jsonPrefix).toBe(
+			JSON.stringify(main),
+		);
+		expect(isSettled(rowAt(main, 1))).toBe(true);
+		expect(result.bustedThisPass).toBe(true);
+		// The next pass sends the same settled rows: no change.
+		await f.pass(0, messages);
+		expect(
+			(f.results.at(-1) as unknown as { bustedThisPass: boolean })
+				.bustedThisPass,
+		).toBe(false);
+	});
+
+	test("when the new capture fails after a rich-only change, the older request is not replayed", async () => {
+		const session = "rich-only-capture-fails";
+		const messages = [plainRich(1), reply(2, codex, false), plainRich(3)];
+		const f = fixture(session, messages, codex, {}, true);
+		// A request captured while the rows went out in the host's form (an
+		// older build, which wrote no T).
+		await f.pass(0, withoutRichText(messages.slice(0, 2)));
+		const write = spyOn(
+			settledStore,
+			"recordPiRichTextRowsSettledAt",
+		).mockImplementation(() => false);
+		try {
+			const unsettled = await f.pass(0, messages);
+			expect(isHostForm(rowAt(unsettled, 1), 1)).toBe(true);
+		} finally {
+			write.mockRestore();
+		}
+		const publish = spyOn(
+			servedIdentities,
+			"publishPiServedNumbers",
+		).mockImplementation(() => {
+			throw new Error("capture failed");
+		});
+		try {
+			const main = await f.pass(0, messages).catch(() => undefined);
+			if (main) expect(isSettled(rowAt(main, 1))).toBe(true);
+		} finally {
+			publish.mockRestore();
+		}
+		f.failNextAfterPipeline();
+		const after = await f.pass(0, messages).catch(() => undefined);
+		if (after) expect(isHostForm(rowAt(after, 1), 1)).toBe(false);
+	});
+});
+
 // Two rich rows without an entry id that share one timestamp and rich text
 // but differ in content cannot be told apart, so the pass leaves both as the
 // host made them. When a later pass can tell them apart (their ids align) it

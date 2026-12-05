@@ -748,7 +748,11 @@ function observePipelineResultForTests(
 ): void {
 	pipelineResultObserverForTests?.(sessionId, {
 		prefixBustPermitted: result.prefixBustPermitted,
-		bustedThisPass: result.bustedThisPass,
+		// Read when the test looks: the settle step at the end of the pass can
+		// still set it for a pass that changes only rich-text rows.
+		get bustedThisPass() {
+			return result.bustedThisPass;
+		},
 		identityRebuilt: result.identityRebuilt,
 		signedPrefixRewritten: result.signedPrefixRewritten,
 	});
@@ -6745,8 +6749,13 @@ export function registerPiContextHandler(
 				hasPendingPiSystemPromptHashChange(sessionId)
 					? findNewestPiAssistantEntryId(branchEntries)
 					: undefined;
-			const publishTransformDecision =
-				!budget.sideTurn && piDecisionSnapshotNewestAssistant !== undefined
+			// The decision record of a pass that changed bytes. A pass whose only
+			// change is to rich-text rows learns that at its end, when the settle
+			// step runs, and builds its record there.
+			const transformDecisionPublisher = (
+				newestAssistant: string | null | undefined,
+			) =>
+				!budget.sideTurn && newestAssistant !== undefined
 					? () => {
 							recordPendingPiTransformDecision(
 								sessionId,
@@ -6781,11 +6790,14 @@ export function registerPiContextHandler(
 									bustedThisPass: true,
 									lkgFrozenReleaseReason: result.lkgFrozenReleaseReason,
 								},
-								piDecisionSnapshotNewestAssistant,
+								newestAssistant ?? null,
 								budget.assertDecisionPublication,
 							);
 						}
 					: undefined;
+			let publishTransformDecision = transformDecisionPublisher(
+				piDecisionSnapshotNewestAssistant,
+			);
 			logTransformTiming(
 				sessionId,
 				"transformDecisionAndReuseState",
@@ -7890,23 +7902,45 @@ export function registerPiContextHandler(
 			// saved request and the request check read the messages after this:
 			// carry the edits of rich-text user messages into the field Oh My Pi
 			// builds their rows from.
-			if (richTextRows && richTextRowsSettle)
-				settlePiRichTextRows({
-					messages: outputMessages,
-					entryIds: resolvePiLkgOutputEntryIds(
-						outputMessages,
-						result.syntheticLeadingCount,
-						(message) =>
-							result.postCommitEntryIdByRef.get(message) ??
-							result.lkgEntryIdByRef.get(message) ??
-							bindingEntryIdByRef.get(message),
-					),
-					snapshot: richTextRows,
-					report: (reason) => {
-						const line = piRichTextRowLeftLine(sessionId, reason);
-						if (line) sessionLog(sessionId, line);
-					},
-				});
+			const richTextSettled =
+				richTextRows && richTextRowsSettle
+					? settlePiRichTextRows({
+							messages: outputMessages,
+							entryIds: resolvePiLkgOutputEntryIds(
+								outputMessages,
+								result.syntheticLeadingCount,
+								(message) =>
+									result.postCommitEntryIdByRef.get(message) ??
+									result.lkgEntryIdByRef.get(message) ??
+									bindingEntryIdByRef.get(message),
+							),
+							snapshot: richTextRows,
+							report: (reason) => {
+								const line = piRichTextRowLeftLine(sessionId, reason);
+								if (line) sessionLog(sessionId, line);
+							},
+						})
+					: undefined;
+			// The bytes the session sends changed when this pass is the first main
+			// pass to settle after requests that sent rich rows unsettled (it wrote
+			// or moved T, or released as if it had) and the settle step changed what
+			// the host sends for some row. That
+			// joins the pass's cache-bust result for the final accounting, the
+			// decision record and the saved request, and permits nothing else: every
+			// other lane has already run. It over-reports once for a session whose
+			// first rich row arrives after plain-only passes (that row was never
+			// served in another form); accepted, since the plugin cannot know whether
+			// a row was served unsettled before T was first written.
+			if (
+				richTextSettle?.firstAfterUnsettled === true &&
+				richTextSettled?.changed === true &&
+				!result.bustedThisPass
+			) {
+				result.bustedThisPass = true;
+				publishTransformDecision ??= transformDecisionPublisher(
+					findNewestPiAssistantEntryId(branchEntries),
+				);
+			}
 			publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept

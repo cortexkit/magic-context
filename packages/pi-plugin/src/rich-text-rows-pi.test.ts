@@ -565,6 +565,21 @@ describe("the kept-list answer survives every copy of a message", () => {
 		expect(piRichTextRowKept(snapshot, added, undefined)).toBe(true);
 		expect(piRichTextRowKept(undefined, added, undefined)).toBe(true);
 	});
+
+	test("the settle step says whether the bytes the host sends changed", () => {
+		const plain = user("see issue://42", ["see ", mention]);
+		const untagged = structuredClone(plain);
+		expect(settle([untagged], [plain]).result.changed).toBe(false);
+		const tagged = structuredClone(plain);
+		tagged.content = [{ type: "text", text: "§1§ see issue://42" }];
+		expect(settle([tagged], [plain]).result.changed).toBe(true);
+		const rendered = user("see ", ["see ", image]);
+		const unchanged = structuredClone(rendered);
+		expect(settle([unchanged], [rendered]).result.changed).toBe(false);
+		const listed = structuredClone(rendered);
+		listed.content = [{ type: "text", text: "§2§ see " }];
+		expect(settle([listed], [rendered]).result.changed).toBe(true);
+	});
 });
 
 describe("the release rule", () => {
