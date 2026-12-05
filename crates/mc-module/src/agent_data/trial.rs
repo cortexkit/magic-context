@@ -313,6 +313,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
         use std::time::Duration;
+        // Linux: <0.22 s; Windows Arm estimate at 25x: 5.5 s.
+        const WATCHDOG: Duration = Duration::from_secs(300);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
@@ -326,7 +328,9 @@ mod tests {
         let writer = std::thread::spawn(move || {
             let conn = Connection::open(path).unwrap();
             conn.busy_timeout(Duration::ZERO).unwrap();
-            awaiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            awaiting
+                .recv_timeout(WATCHDOG)
+                .expect("the trial's SQLite progress callback signals the writer");
             let result = conn.execute_batch("BEGIN IMMEDIATE;
                 INSERT INTO context_store_meta(key,value) VALUES ('trial writer witness','committed'); COMMIT;");
             complete.send(result).unwrap();
@@ -339,11 +343,7 @@ mod tests {
             1,
             Some(move || {
                 if signal.swap(false, Ordering::SeqCst) && begin.send(()).is_ok() {
-                    *wrote.lock().unwrap() = completed
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(5))
-                        .ok();
+                    *wrote.lock().unwrap() = completed.lock().unwrap().recv_timeout(WATCHDOG).ok();
                 }
                 false
             }),
@@ -356,10 +356,12 @@ mod tests {
         .unwrap();
         armed.store(true, Ordering::SeqCst);
         run(&tx, &incoming, mode, &plan.steps, true).unwrap();
-        assert!(
-            matches!(witness.lock().unwrap().as_ref(), Some(Ok(()))),
-            "the writer must commit before the paused trial can go on"
-        );
+        witness
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the trial's SQLite progress callback waits for the writer's result")
+            .expect("the writer can commit while the trial holds its read transaction");
         tx.rollback().unwrap();
         writer.join().unwrap();
     }
