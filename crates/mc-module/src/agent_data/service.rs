@@ -862,6 +862,14 @@ pub(crate) fn canonical<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
     serde_jcs::to_vec(value).expect("replies serialize")
 }
 
+#[cfg(test)]
+impl Service {
+    pub(crate) fn observe_cut_mutex(&self, cut: &str) -> std::sync::Weak<tokio::sync::Mutex<()>> {
+        let locks = self.locks.0.lock().expect("agent-data cut locks");
+        Arc::downgrade(locks.get(cut).expect("the first request owns the cut lock"))
+    }
+}
+
 /// One async lock per cut (one move attempt). Ops on one cut run one at a
 /// time, also across their calls to Engram's session door, the daemon's
 /// catalog and Entorhinal; ops on different cuts never wait for each other.

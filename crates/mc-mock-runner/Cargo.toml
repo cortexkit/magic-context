@@ -22,6 +22,9 @@ tokio = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [[bin]]
 name = "ck-mock-runner"
 path = "src/main.rs"

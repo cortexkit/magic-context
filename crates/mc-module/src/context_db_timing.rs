@@ -202,6 +202,8 @@ mod tests {
         assert!(!samples[3].wrote);
     }
 
+    // Both sides of the write sleep because the timing probe has no controlled
+    // clock for checking that its sample covers the full lock hold.
     #[test]
     fn measurement_bounds_work_before_and_after_a_write() {
         let connection = Mutex::new(Connection::open_in_memory().unwrap());

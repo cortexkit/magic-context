@@ -255,22 +255,17 @@ async fn the_marker_watchs_first_report_folds_into_the_start_round() {
     ));
     let listed = std::sync::Arc::new(super::support_tests::Listed::default());
     let retire = crate::retire::Retire::new(std::sync::Arc::clone(&listed), host);
-    let running = tokio::spawn(std::sync::Arc::clone(&retire).run());
-    tokio::task::yield_now().await;
-    // The watch answers a moment after start.
-    tokio::time::advance(std::time::Duration::from_millis(300)).await;
+    // The list and writer in this fixture answer in the caller's poll. The
+    // run can suspend on a marker/wake, but not on external work or budget.
+    let running = tokio::task::unconstrained(std::sync::Arc::clone(&retire).run());
+    tokio::pin!(running);
+    assert!(futures_util::poll!(&mut running).is_pending());
+    assert_eq!(listed.reads(), 0, "the start round waits for the watch");
     retire.marker_changed();
-    for _ in 0..20 {
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-    }
+    assert!(futures_util::poll!(&mut running).is_pending());
     assert_eq!(listed.reads(), 1);
-    // A later change makes one more.
+    // With no work pending, a later change makes exactly one more read.
     retire.marker_changed();
-    for _ in 0..5 {
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-    }
+    assert!(futures_util::poll!(&mut running).is_pending());
     assert_eq!(listed.reads(), 2);
-    running.abort();
 }

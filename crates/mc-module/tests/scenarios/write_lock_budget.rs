@@ -221,6 +221,8 @@ async fn embeddings() -> mc_module::embedding::Provider {
 
 // Run on Linux: cargo test --locked --release -p mc-module --features context-db-timing \
 // --test scenarios write_lock_budget::werni_sized_writes_stay_within_budget -- --ignored --nocapture
+// The budget is checked against real mutex hold time because the probe has no
+// work count that measures the full hold across the large-store operations.
 #[test]
 #[ignore = "release-mode large-store lock measurement; command above"]
 fn werni_sized_writes_stay_within_budget() {

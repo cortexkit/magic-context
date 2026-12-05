@@ -192,7 +192,7 @@ async fn a_run_without_a_store_attributes_nothing() {
     assert!(stored(&db).is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_second_send_to_the_same_child_adds_no_fact_and_keeps_the_first() {
     let (_dir, db) = store();
     let client = Client::new(&db);
@@ -223,10 +223,19 @@ async fn a_second_send_to_the_same_child_adds_no_fact_and_keeps_the_first() {
     send_and_wait(&client, &child, "first", "prompt", &how, &mut None)
         .await
         .unwrap();
+    // Give the first fact a known old timestamp so a rewrite is visible
+    // even if all three sends happen in the same millisecond.
+    assert_eq!(
+        db.with_connection(|conn| conn.execute(
+            "UPDATE attribution_facts SET recorded_at_ms = 1,
+             body = json_set(body, '$.recorded_at_ms', 1, '$.effective_from_ms', 1)",
+            [],
+        ))
+        .unwrap(),
+        1
+    );
     let first = stored(&db);
-    assert_eq!(first.len(), 1);
     // The creating send again, as after a lost answer: same child, same id.
-    tokio::time::sleep(Duration::from_millis(5)).await;
     send_and_wait(&client, &child, "first", "prompt", &how, &mut None)
         .await
         .unwrap();
@@ -237,7 +246,11 @@ async fn a_second_send_to_the_same_child_adds_no_fact_and_keeps_the_first() {
     send_and_wait(&client, &child, "second", "follow-up", &how, &mut None)
         .await
         .unwrap();
-    assert_eq!(client.seen.lock().unwrap().len(), 3);
+    let seen = client.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for (_, fact) in &seen[1..] {
+        assert_eq!(fact.as_ref().unwrap()["recorded_at_ms"], 1);
+    }
     assert_eq!(
         stored(&db),
         first,

@@ -153,6 +153,8 @@ fn setup_again(f: &Fixture, preset: &str, seq: u64) -> SetupRequest {
 /// for the pages of a long transcript; the deadline is the 1.5 s the
 /// compaction contract's ride fixtures use. A second freed session, whose
 /// read is instant, answers with a view: only the read's time differs.
+// The clock is resumed to exercise the ride deadline, but there is no signal
+// that the freed session actually enters the delayed transcript read.
 #[tokio::test(start_paused = true)]
 async fn quiet_review_an_over_limit_ride_after_a_free_gets_the_view_a_kept_session_gets() {
     let kept = Fixture::new("worker", true).await;

@@ -133,15 +133,15 @@ async fn service_tier_applied_is_absent_when_run_status_has_only_served_tier() {
     assert!(run.get("service_tier_served").is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn service_tier_refusal_is_recorded_promptly_without_a_model_call_or_fallback() {
     for reason in ["unsupported_tier", "run_tier_fixed"] {
         let fixture = Fixture::new();
         let mut spec = fixture.spec_value();
         spec["service_tier"] = json!("ultrafast");
-        let client = tokio::time::timeout(
-            Duration::from_secs(10),
-            fixture.run_with(spec, Ends::Reply("must not run"), |client| {
+        let started = tokio::time::Instant::now();
+        let client = fixture
+            .run_with(spec, Ends::Reply("must not run"), |client| {
                 let mut refusal = crate::client::ClientError::refused(
                     "invalid_params",
                     "invalid request parameters",
@@ -153,10 +153,14 @@ async fn service_tier_refusal_is_recorded_promptly_without_a_model_call_or_fallb
                     .lock()
                     .unwrap()
                     .extend([Ok("p/a"), Ok("p/b")]);
-            }),
-        )
-        .await
-        .expect("the refusal ends the lab without waiting for the run deadline");
+            })
+            .await;
+        // The lab joins its blocking work. The paused clock detects a timer
+        // delaying the refusal, not a slow file or database operation.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the refusal ends the lab without waiting for the run deadline"
+        );
         let run = fixture.output("run.json");
         assert_eq!(run["stop"], "refusal");
         assert_eq!(

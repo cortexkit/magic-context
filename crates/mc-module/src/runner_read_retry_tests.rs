@@ -240,3 +240,96 @@ async fn background_search_gap_refusal_holds_the_foreground_and_other_gap_attemp
         3
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn recovery_tools_report_the_remaining_wait_without_sending_held_reads() {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let entries = vec![text(1, "a")];
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+    let features = session.features;
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    assert!(session.index_ready);
+
+    let reduce = serde_json::json!({"drop": "99"});
+    let expand = serde_json::json!({"message": 1});
+    let denied = refusal("transient", Some(120_000));
+    client.pages.lock().unwrap().push_back(Err(denied.clone()));
+    let expected = |delay| {
+        Err(format!(
+            "session.read: {denied:?}\nThe runner cannot serve this read now; try again in about {delay}."
+        ))
+    };
+    assert_eq!(
+        session
+            .tool(&client, &settings, "ctx_reduce", &reduce)
+            .await,
+        expected("2 minutes")
+    );
+    advance(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        session
+            .tool(&client, &settings, "ctx_expand", &expand)
+            .await,
+        expected("119 seconds")
+    );
+    advance(Duration::from_secs(118)).await;
+    assert_eq!(
+        session
+            .tool(&client, &settings, "ctx_reduce", &reduce)
+            .await,
+        expected("1 second")
+    );
+    assert_eq!(client.reads.lock().unwrap().len(), 2);
+
+    advance(Duration::from_millis(500)).await;
+    assert!(session
+        .tool(&client, &settings, "ctx_expand", &expand)
+        .await
+        .is_ok());
+    assert_eq!(client.reads.lock().unwrap().len(), 3);
+
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Err(refusal("transient", Some(3_600_000))));
+    assert!(session
+        .tool(&client, &settings, "ctx_expand", &expand)
+        .await
+        .unwrap_err()
+        .ends_with("The runner cannot serve this read now; try again in about 10 minutes."));
+    assert_eq!(client.reads.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_tools_keep_the_no_hint_error_text() {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let entries = vec![text(1, "a")];
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+    let features = session.features;
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    assert!(session.index_ready);
+
+    let expected = "session.read: ClientError { message: \"the runner cannot number the cut yet\", code: Some(\"transient\") }";
+    for (name, input) in [
+        ("ctx_expand", serde_json::json!({"message": 1})),
+        ("ctx_reduce", serde_json::json!({"drop": "99"})),
+    ] {
+        client
+            .pages
+            .lock()
+            .unwrap()
+            .push_back(Err(refusal("transient", None)));
+        assert_eq!(
+            session.tool(&client, &settings, name, &input).await,
+            Err(expected.to_owned())
+        );
+    }
+    assert_eq!(client.reads.lock().unwrap().len(), 3);
+}

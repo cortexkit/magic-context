@@ -861,7 +861,9 @@ async fn stop_session_does_not_cancel_a_send_whose_run_id_arrives_after_the_budg
     );
     runner.send_release.notify_one();
     runner.read.notified().await;
-    tokio::task::yield_now().await;
+    // Entering the result read proves that the late run ID was recorded. A
+    // stop whose time has passed cannot cancel that run, so the test can
+    // assert at once, without first yielding to let other tasks run.
     assert!(runner.cancels.lock().unwrap().is_empty());
     runner.result_release.notify_one();
     run.await.unwrap();

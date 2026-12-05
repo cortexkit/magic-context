@@ -176,6 +176,8 @@ async fn a_staged_import_makes_the_retire_wait_and_a_later_round_deletes_it() {
 /// the chat and then looks through the journal lock both finish, in the
 /// order that would deadlock if the look held a Gate lock while it waited
 /// for the journal.
+// The edit delays its Gate read so the look can attempt the journal lock, but
+// the look can only signal before the synchronous lock attempt.
 #[test]
 fn the_retires_look_and_a_journal_edit_reading_the_gate_never_deadlock() {
     let journal = Arc::new(Journal::in_memory());
@@ -236,6 +238,8 @@ fn the_retires_look_and_a_journal_edit_reading_the_gate_never_deadlock() {
 /// Gate rebuilt, before the look reads the Gate, so the look sees the move
 /// and the retire waits. Without the lock the look would read the Gate
 /// before the edit's rebuild and see no move.
+// The edit holds the journal open for a fixed time because no signal shows
+// that the look has reached the journal wait while the edit still owns it.
 #[test]
 fn the_retires_look_sees_the_move_an_edit_in_progress_records() {
     let journal = Arc::new(Journal::in_memory());

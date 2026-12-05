@@ -117,7 +117,8 @@ async fn unknown_synapse_route_is_remembered_across_search_sessions() {
         .await
         .unwrap();
     settings.rerank = mc_module::search::rerank::Reranker::local_synapse();
-    let started = Instant::now();
+    // Both calls must finish with the same fallback. The count, not the time
+    // taken by the daemon, distinguishes a cached refusal from a second call.
     let answer = first
         .tool(&client, &settings, "ctx_search", &input)
         .await
@@ -129,7 +130,7 @@ async fn unknown_synapse_route_is_remembered_across_search_sessions() {
         .tool(&client, &settings, "ctx_search", &input)
         .await
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(answer, ordinary);
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*client.refusals.lock().unwrap(), ["unknown_module"]);
 }

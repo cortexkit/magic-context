@@ -18,7 +18,7 @@ use super::tests::FOLDER;
 use super::*;
 use crate::dreamer::lease::Notice;
 use crate::dreamer::lease_double::{notices, yielded, Log, SampleLeases, Step};
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::dreamer::task::{Applied, Batch, Owner, Task, TaskContext};
 use crate::summary::fit::Window;
 
@@ -161,6 +161,8 @@ fn steps(file: &str, role: &str) -> Vec<Step> {
     notices(file, role).into_iter().map(Step::Notice).collect()
 }
 
+// The acknowledgement must arrive while both planners are held, but the
+// dedicated lease runtime's protocol deadline has no test-owned clock.
 #[cfg(feature = "memory-replica")]
 #[test]
 fn lease_ack_survives_two_blocked_classify_planners() {
@@ -221,8 +223,8 @@ fn lease_ack_survives_two_blocked_classify_planners() {
         db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))
             .unwrap();
         let tick = engine.clone();
-        engine
-            .spawn(async move { tick.tick(&db, &replies(0), &settings, 1) })
+        let fence = engine
+            .spawn(async move { DispatchFence::tick(&tick, &db, &replies(0), &settings, 1) })
             .await
             .unwrap();
 
@@ -240,7 +242,7 @@ fn lease_ack_survives_two_blocked_classify_planners() {
         assert!(leases.send(ROLE, Step::Notice(renewal)));
         let ack = acks.recv_timeout(lease::ACK_DEADLINE);
         drop(release);
-        settled(&engine).await;
+        fence.settled(&engine).await;
         assert_eq!(
             ack.ok(),
             Some((ROLE.to_owned(), seq)),
@@ -313,16 +315,6 @@ fn classify(
 
 fn replies(count: usize) -> Arc<Client> {
     Arc::new(Client::new(&["p/a"], &vec![Ends::Reply("ok"); count]))
-}
-
-async fn settled(engine: &Engine) {
-    for _ in 0..500 {
-        if engine.running.lock().unwrap().is_empty() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the run never ended");
 }
 
 /// The newest run's outcome, error and journaled leases.
@@ -401,8 +393,9 @@ async fn a_single_computer_runs_the_dreamer_as_before() {
     let (_, clock) = clock(120_500);
     let engine = classify(&db, 2, no_hook(), &leases, clock);
     let client = replies(2);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 2);
     let (outcome, error, journaled) = last_run(&db);
@@ -485,15 +478,10 @@ async fn a_role_another_computer_holds_skips_the_run_and_is_not_asked_again() {
     let engine = classify(&db, 1, no_hook(), &leases, clock);
     let client = replies(1);
     let now = now_ms();
-    engine.tick(&db, &client, &Settings::default(), now);
     // The run waits out the take deadline on the paused clock.
-    for _ in 0..200 {
-        if engine.running.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now)
+        .settled(&engine)
+        .await;
 
     let (status, error, next) = schedule(&db);
     assert_eq!(status.as_deref(), Some("skipped"));
@@ -512,8 +500,9 @@ async fn a_role_another_computer_holds_skips_the_run_and_is_not_asked_again() {
     // The rounds of the next minute (before the next slot, if that is
     // sooner) find nothing due: no watch is opened again.
     for at in [now + 1, (now + 59_000).min(next - 1)] {
-        engine.tick(&db, &client, &Settings::default(), at);
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), at)
+            .settled(&engine)
+            .await;
     }
     assert_eq!(leases.log().opened, [ROLE]);
     assert_eq!(runs(&db), 0);
@@ -533,8 +522,9 @@ async fn a_window_that_closes_before_a_batch_commits_discards_the_batch_and_stop
     let lapse: Hook = Arc::new(move |_| now.store(140_000, Ordering::SeqCst));
     let engine = classify(&db, 3, lapse, &leases, clock);
     let client = replies(3);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     let (outcome, error, journaled) = last_run(&db);
@@ -592,8 +582,9 @@ async fn a_capped_batch_cannot_commit_skip_bookkeeping_after_lease_loss() {
             &["p/a"],
             &[Ends::StepCapped(1), Ends::Reply("no verdict")],
         ));
-        engine.tick(&db, &client, &Settings::default(), now_ms());
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+            .settled(&engine)
+            .await;
         assert_eq!(client.children().len(), 2, "step cap then finalize");
         let (outcome, _, journaled) = last_run(&db);
         assert_eq!(journaled, Some(json!({ROLE: 4})));
@@ -626,8 +617,9 @@ async fn a_late_notice_grants_less_time() {
     let (_, clock) = clock(136_000);
     let engine = classify(&db, 1, no_hook(), &leases, clock);
     let client = replies(1);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(schedule(&db).0.as_deref(), Some("skipped"));
     assert!(client.sends.lock().unwrap().is_empty());
@@ -698,8 +690,9 @@ async fn restart_waits_out_the_dead_roles_lease_and_a_later_lease_loss_is_not_a_
     held.issued_at_ms = now.load(Ordering::SeqCst);
     held.gen += 1;
     leases.script(ROLE, vec![Step::Notice(held.clone())]);
-    engine.tick(&db, &client, &Settings::default(), retry);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), retry)
+        .settled(&engine)
+        .await;
     assert_eq!(leases.log().opened, [ROLE]);
     assert_eq!(client.children().len(), 1);
     let (outcome, _, journaled) = last_run(&db);
@@ -737,8 +730,9 @@ async fn a_yield_that_hands_the_role_over_stops_the_run_before_its_next_batch() 
     };
     let engine = classify(&db, 3, asked, &leases, clock);
     let client = replies(3);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(epochs(&db), ["project batch 0: 9"]);
@@ -779,8 +773,9 @@ async fn a_withdrawn_yield_lets_the_run_go_on() {
     };
     let engine = classify(&db, 3, asked, &leases, clock);
     let client = replies(3);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 3);
     assert_eq!(last_run(&db).0.as_deref(), Some("applied"));
@@ -809,8 +804,9 @@ async fn an_older_generation_is_refused_by_the_journal() {
     let (_, clock) = clock(100_500);
     let engine = classify(&db, 2, no_hook(), &leases, clock);
     let client = replies(2);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert!(client.sends.lock().unwrap().is_empty());
     let (outcome, error, journaled) = last_run(&db);
@@ -872,8 +868,9 @@ async fn a_lift_holds_both_roles_and_each_change_carries_its_own_roles_generatio
     leases.script(ROLE, vec![Step::Notice(handback_notices().0)]);
     let (_, clock) = clock(100_500);
     let (engine, client) = lift(&db, workspace, 1, no_hook(), &leases, clock);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     let (outcome, _, journaled) = last_run(&db);
@@ -906,8 +903,9 @@ async fn a_lift_stops_when_only_its_workspace_lease_lapses() {
     let (now, clock) = clock(120_500);
     let lapse: Hook = Arc::new(move |_| now.store(140_000, Ordering::SeqCst));
     let (engine, client) = lift(&db, workspace, 3, lapse, &leases, clock);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     let (outcome, error, _) = last_run(&db);
@@ -950,8 +948,9 @@ async fn a_lift_yields_the_one_role_asked_back_and_stops() {
         })
     };
     let (engine, client) = lift(&db, workspace, 3, asked, &leases, clock);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(last_run(&db).0.as_deref(), Some("handed_back"));
@@ -971,8 +970,9 @@ async fn without_memory_replica_a_run_takes_no_lease() {
     let (_, clock) = clock(100_500);
     let engine = classify(&db, 2, no_hook(), &leases, clock);
     let client = replies(2);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(client.sends.lock().unwrap().len(), 2);
     assert_eq!(last_run(&db), (Some("applied".into()), None, None));

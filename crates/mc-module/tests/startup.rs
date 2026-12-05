@@ -164,8 +164,13 @@ async fn manifest_probe_matches_the_registration_hello() {
     use subc_transport::connection_file::{self, ConnectionInfo, Endpoint};
 
     // This peer stops at HELLO, before any daemon settings or routes are
-    // available. Capture the full manifest; the catalog exposes only a subset.
+    // available. Capture the full manifest so the offline probe can be
+    // compared to exactly what leaves the module.
     const HANG_GUARD: Duration = Duration::from_secs(60);
+    let phone_contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../testdata/phone-declaration-magic-context.json"
+    ))
+    .unwrap();
     for (enabled, module_id) in [("0", "manifest-test-module"), ("1", " ")] {
         let root = tempfile::tempdir().unwrap();
         let expected = offline_manifest(
@@ -262,7 +267,17 @@ async fn manifest_probe_matches_the_registration_hello() {
         };
         assert_eq!(frame.header.ty, subc_protocol::FrameType::Hello);
         let mut body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        subc_protocol::manifest::validate_hello_provider_declarations(&body)
+            .expect("the declaration passes the protocol's HELLO checks");
         let mut actual = body["manifest"].take();
+        assert_eq!(
+            actual["provider_declarations"], phone_contract["provider_declarations"],
+            "the wire declaration matches the Connected Devices contract"
+        );
+        assert_eq!(
+            actual["hosts_third_party_code"], phone_contract["hosts_third_party_code"],
+            "the wire manifest explicitly declares that ck-mc does not host third-party code"
+        );
         if let Some(provenance) = actual["provenance"].as_object_mut() {
             assert_eq!(provenance.remove("launch_nonce_source"), Some("env".into()));
         }

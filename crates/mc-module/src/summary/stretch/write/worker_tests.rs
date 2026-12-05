@@ -46,6 +46,8 @@ struct Trace {
     entries: Mutex<Vec<Entry>>,
     offered: Mutex<Vec<(SessionRef, View)>>,
     sends: Mutex<Vec<(SessionRef, Turn, SendRequest)>>,
+    sent: Notify,
+    stretch_updated: Arc<Notify>,
     next_decision: AtomicUsize,
     route_tries: AtomicUsize,
     hold_selection: AtomicBool,
@@ -71,6 +73,8 @@ impl MockRunner {
             entries: Mutex::default(),
             offered: Mutex::default(),
             sends: Mutex::default(),
+            sent: Notify::new(),
+            stretch_updated: Arc::new(Notify::new()),
             next_decision: AtomicUsize::new(0),
             route_tries: AtomicUsize::new(0),
             hold_selection: AtomicBool::new(false),
@@ -115,18 +119,23 @@ impl MockRunner {
     }
 
     async fn wait_for(&self, count: usize) {
-        let limit = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let turns = self.sends();
-            if turns.len() >= count {
-                return;
+        wait_for_event(async {
+            while self.sends().len() < count {
+                self.0.sent.notified().await;
             }
-            assert!(
-                std::time::Instant::now() < limit,
-                "wanted {count} sends, saw {turns:?}"
-            );
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .unwrap_or_else(|| panic!("wanted {count} sends, saw {:?}", self.sends()));
+    }
+
+    async fn wait_for_stretch_update(&self, mut condition: impl FnMut() -> bool) {
+        wait_for_event(async {
+            while !condition() {
+                self.0.stretch_updated.notified().await;
+            }
+        })
+        .await
+        .expect("the stretch store did not reach the expected state");
     }
 }
 
@@ -195,6 +204,7 @@ impl RunnerClient for MockRunner {
             .lock()
             .unwrap()
             .push((child.session.clone(), turn, request));
+        self.0.sent.notify_one();
         if turn == Turn::Stretch
             && *self.0.stretch_read.lock().unwrap() == StretchRead::AccountRefused
         {
@@ -368,16 +378,19 @@ impl Router for MockRunner {
     }
 }
 
-async fn spin_until(mut condition: impl FnMut() -> bool) {
-    // Keep the task runnable while a blocking store job works. In tests with
-    // paused time this prevents the retry clock from ticking on its own.
-    let limit = std::time::Instant::now() + Duration::from_secs(10);
-    while !condition() {
-        assert!(
-            std::time::Instant::now() < limit,
-            "the worker did not reach the expected state"
-        );
-        tokio::task::yield_now().await;
+async fn wait_for_event<T>(event: impl std::future::Future<Output = T>) -> Option<T> {
+    // Keep paused time fixed while the runner or the real store does work.
+    // The blocking task is only a watchdog; it does not drive the event.
+    let (release, waiting) = std::sync::mpsc::channel::<()>();
+    let watchdog =
+        tokio::task::spawn_blocking(move || waiting.recv_timeout(Duration::from_secs(300)));
+    tokio::select! {
+        biased;
+        _ = watchdog => None,
+        value = event => {
+            drop(release);
+            Some(value)
+        }
     }
 }
 
@@ -533,6 +546,18 @@ impl Fixture {
     }
 
     fn module(&self) -> Module<MockRunner> {
+        let db = ContextDb::open(&self.db).unwrap();
+        db.with_connection(|conn| {
+            let updated = Arc::clone(&self.runner.0.stretch_updated);
+            conn.update_hook(Some(
+                move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                    if table == "history_stretches" {
+                        updated.notify_one();
+                    }
+                },
+            ))
+            .unwrap();
+        });
         Module::with_journal(
             self.runner.clone(),
             Settings {
@@ -540,7 +565,7 @@ impl Fixture {
                 memory_enabled: false,
                 ..Settings::default()
             },
-            Some(ContextDb::open(&self.db).unwrap()),
+            Some(db),
             Some(Store::open(&self.state).unwrap()),
             Arc::new(crate::agent_data::Journal::in_memory()),
             true,
@@ -589,12 +614,13 @@ async fn ordinary_publication_closes_one_stretch_and_writer_does_not_publish() {
         2
     );
     f.runner.wait_for(2).await;
-    spin_until(|| {
-        rows(&module, &owner)
-            .first()
-            .is_some_and(HistoryStretch::has_text)
-    })
-    .await;
+    f.runner
+        .wait_for_stretch_update(|| {
+            rows(&module, &owner)
+                .first()
+                .is_some_and(HistoryStretch::has_text)
+        })
+        .await;
     assert_eq!(f.runner.sends(), [Turn::Ordinary, Turn::Stretch]);
     let saved = rows(&module, &owner);
     assert_eq!(saved.len(), 1);
@@ -643,7 +669,9 @@ async fn ordinary_run_starts_and_publishes_while_the_stretch_is_shortening() {
     );
     assert!(!rows(&module, &owner)[0].has_text());
     f.runner.0.release.add_permits(1);
-    spin_until(|| rows(&module, &owner)[0].has_text()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].has_text())
+        .await;
     assert_eq!(
         rows(&module, &owner)[0].forms[0].as_deref(),
         Some("Shortened earlier work.")
@@ -681,12 +709,13 @@ async fn shared_key_and_module_cap_hold_without_blocking_a_foreground_job() {
         assert!(ids[2].starts_with("c:"), "{ids:?}");
     }
     f.runner.0.release.add_permits(2);
-    spin_until(|| {
-        [&a, &b, &c]
-            .into_iter()
-            .all(|owner| rows(&module, owner)[0].has_text())
-    })
-    .await;
+    f.runner
+        .wait_for_stretch_update(|| {
+            [&a, &b, &c]
+                .into_iter()
+                .all(|owner| rows(&module, owner)[0].has_text())
+        })
+        .await;
     assert_eq!(f.runner.sends().len(), 3);
 }
 
@@ -702,8 +731,14 @@ async fn restart_abandons_both_accepted_turns_without_recording_an_attempt() {
         f.runner.wait_for(sent).await;
         assert!(!rows(&module, &owner)[0].has_text());
         let queue = module.inner.stretch_queue.clone();
+        let queue::Admission::Wait(released) = queue.key(&owner) else {
+            panic!("the accepted turn holds the key");
+        };
         drop(module);
-        spin_until(|| !queue.holds(&owner)).await;
+        wait_for_event(released)
+            .await
+            .expect("the old worker did not release its key")
+            .unwrap();
         let module = f.module();
         let before = rows(&module, &owner).remove(0);
         assert!(!before.has_text());
@@ -721,7 +756,9 @@ async fn restart_abandons_both_accepted_turns_without_recording_an_attempt() {
         *f.runner.0.hold.lock().unwrap() = None;
         setup(&module, &owner);
         f.runner.wait_for(2 * sent).await;
-        spin_until(|| rows(&module, &owner)[0].has_text()).await;
+        f.runner
+            .wait_for_stretch_update(|| rows(&module, &owner)[0].has_text())
+            .await;
     }
 }
 
@@ -759,11 +796,12 @@ async fn stop_session_stretch_writer_and_its_rewrite_follow_deadline_bookkeeping
             } else {
                 tokio::time::advance(crate::summary::run::RUN_TIMEOUT).await;
             }
-            spin_until(|| {
-                let row = &rows(&module, &owner)[0];
-                row.has_text() || row.next_attempt_at.is_some()
-            })
-            .await;
+            f.runner
+                .wait_for_stretch_update(|| {
+                    let row = &rows(&module, &owner)[0];
+                    row.has_text() || row.next_attempt_at.is_some()
+                })
+                .await;
             let row = rows(&module, &owner).remove(0);
             assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
             assert_eq!(
@@ -792,7 +830,7 @@ async fn stop_session_stretch_writer_and_its_rewrite_follow_deadline_bookkeeping
                     conn.query_row("SELECT status, failure_reason FROM historian_runs WHERE session_id = ?1 AND run_kind = 'stretch'", [&owner.session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))).optional()
                 }).unwrap()
                 };
-                spin_until(|| report().is_some()).await;
+                drain_historian(&module).await;
                 let expected = if turn == Turn::Stretch {
                     "stopped"
                 } else {
@@ -818,6 +856,14 @@ fn stretch_outcome(db: &ContextDb, owner: &SessionRef) -> Option<(String, Option
     ).optional()).unwrap()
 }
 
+async fn drain_historian(module: &Module<MockRunner>) {
+    assert_eq!(
+        wait_for_event(module.historian_idle()).await,
+        Some(Some(Ok(()))),
+        "historian writes did not drain"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn stop_session_stretch_deadline_is_pinned_without_a_stop() {
     for turn in [Turn::Stretch, Turn::Shorten] {
@@ -831,7 +877,13 @@ async fn stop_session_stretch_deadline_is_pinned_without_a_stop() {
         let first = turn == Turn::Stretch;
         f.runner.wait_for(if first { 1 } else { 2 }).await;
         tokio::time::advance(crate::summary::run::RUN_TIMEOUT).await;
-        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        f.runner
+            .wait_for_stretch_update(|| {
+                let row = &rows(&module, &owner)[0];
+                row.has_text() || row.next_attempt_at.is_some()
+            })
+            .await;
+        drain_historian(&module).await;
         let row = rows(&module, &owner).remove(0);
         assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
         assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
@@ -890,7 +942,10 @@ async fn stop_session_stretch_failure_read_from_runner_keeps_its_label_and_log()
             assert_eq!(reply.items[0].outcome, "already_finished");
             assert_eq!(reply.items[0].id.as_deref(), Some("Stretch"));
         }
-        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        f.runner
+            .wait_for_stretch_update(|| rows(&module, &owner)[0].attempts != 0)
+            .await;
+        drain_historian(&module).await;
         assert_eq!(
             stretch_outcome(db, &owner),
             Some(("failed".into(), Some("send_failed".into())))
@@ -952,7 +1007,13 @@ async fn stop_session_stretch_live_fallback_preserves_the_failed_first_route() {
             f.runner.0.release.add_permits(1);
         }
 
-        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        f.runner
+            .wait_for_stretch_update(|| {
+                let row = &rows(&module, &owner)[0];
+                row.has_text() || row.next_attempt_at.is_some()
+            })
+            .await;
+        drain_historian(&module).await;
         assert_eq!(
             stretch_outcome(db, &owner),
             Some((if stop { "stopped" } else { "success" }.into(), None)),
@@ -1003,7 +1064,7 @@ async fn stop_session_g13_stretch_does_not_reselect_after_account_refusal() {
     seed_history(db, &owner, 1);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    tokio::time::timeout(Duration::from_secs(1), f.runner.0.report_started.notified())
+    wait_for_event(f.runner.0.report_started.notified())
         .await
         .expect("the first route reported its refusal");
     let reply = module
@@ -1017,7 +1078,11 @@ async fn stop_session_g13_stretch_does_not_reselect_after_account_refusal() {
     assert!(reply.items[0].id.is_none());
     assert_eq!(reply.items[0].outcome, "stopped");
     f.runner.0.report_release.add_permits(1);
-    spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].next_attempt_at.is_some())
+        .await;
+    drain_historian(&module).await;
+    assert!(stretch_outcome(db, &owner).is_some());
     assert_eq!(f.runner.sends(), [Turn::Stretch]);
     assert_eq!(
         f.runner.0.route_tries.load(Ordering::SeqCst),
@@ -1126,7 +1191,9 @@ async fn an_active_refused_write_waits_five_minutes_and_retries_oldest_first() {
     f.runner.0.host_refused.store(true, Ordering::SeqCst);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_some()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].next_attempt_at.is_some())
+        .await;
     let saved = rows(&module, &owner);
     assert_eq!(saved[0].attempts, 0);
     assert!(saved[0].next_attempt_at.unwrap() >= module.inner.stretch_clock.now() + 299_900);
@@ -1136,7 +1203,9 @@ async fn an_active_refused_write_waits_five_minutes_and_retries_oldest_first() {
     assert_eq!(f.runner.sends().len(), 1);
     tokio::time::advance(Duration::from_secs(1)).await;
     f.runner.wait_for(2).await;
-    spin_until(|| rows(&module, &owner).iter().all(HistoryStretch::has_text)).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner).iter().all(HistoryStretch::has_text))
+        .await;
     let sends = f.runner.0.sends.lock().unwrap();
     let prompts: Vec<_> = sends
         .iter()
@@ -1147,9 +1216,17 @@ async fn an_active_refused_write_waits_five_minutes_and_retries_oldest_first() {
     assert!(prompts[2].starts_with("## 11-20"));
 }
 
+async fn drain_quiet_prerequisites(module: &Module<MockRunner>, owner: &SessionRef) {
+    wait_for_event(async {
+        module.search_idle(owner).await.unwrap();
+        module.flush_app_snapshots().await;
+    })
+    .await
+    .expect("quiet prerequisites did not drain");
+}
+
 async fn let_go_quiet(module: &Module<MockRunner>, owner: &SessionRef) {
-    module.search_idle(owner).await.unwrap();
-    module.flush_app_snapshots().await;
+    drain_quiet_prerequisites(module, owner).await;
     let running = match module.inner.workers.lock().unwrap().get(owner) {
         Some(Slot::Running(sender)) => Some(sender.clone()),
         Some(Slot::Quiet(_)) => None,
@@ -1183,7 +1260,9 @@ async fn six_hour_backoff_does_not_warm_quiet_or_restarted_sessions() {
         });
         setup(&module, &owner);
         f.runner.wait_for(1).await;
-        spin_until(|| rows(&module, &owner)[0].attempts == 10).await;
+        f.runner
+            .wait_for_stretch_update(|| rows(&module, &owner)[0].attempts == 10)
+            .await;
         let next = rows(&module, &owner)[0].next_attempt_at.unwrap();
         assert!(next >= module.inner.stretch_clock.now() + (6 * 3600 - 1) * 1_000);
         if restart {
@@ -1219,7 +1298,9 @@ async fn six_hour_backoff_does_not_warm_quiet_or_restarted_sessions() {
         f.runner.0.invalid.store(false, Ordering::SeqCst);
         notice(&module, &owner, 4, 1_000);
         f.runner.wait_for(2).await;
-        spin_until(|| rows(&module, &owner)[0].has_text()).await;
+        f.runner
+            .wait_for_stretch_update(|| rows(&module, &owner)[0].has_text())
+            .await;
     }
 }
 
@@ -1237,12 +1318,24 @@ async fn an_owner_refused_by_the_stored_key_checks_on_release_without_publicatio
         panic!("first owner holds the key")
     };
     setup(&module, &b);
-    spin_until(|| module.inner.stretch_queue.key_waiters(&b) == 1).await;
+    wait_for_event(async {
+        while module.inner.stretch_queue.key_waiters(&b) != 1 {
+            assert!(
+                f.runner.sends().is_empty(),
+                "the second owner bypassed the held key"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second owner never joined the held key's queue");
     assert!(f.runner.sends().is_empty());
     assert!(rows(&module, &b).is_empty());
     drop(empty_owner);
     f.runner.wait_for(1).await;
-    spin_until(|| rows(&module, &b)[0].has_text()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &b)[0].has_text())
+        .await;
     assert_eq!(f.runner.0.sends.lock().unwrap()[0].0.runner, b.runner);
     assert!(f.runner.0.offered.lock().unwrap().is_empty());
 }
@@ -1269,7 +1362,9 @@ async fn frozen_stretch(stop: bool) {
     seed_history(db, &owner, 2);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    assert!(module.inner.stretch_queue.holds(&owner));
+    let queue::Admission::Wait(released) = module.inner.stretch_queue.key(&owner) else {
+        panic!("the accepted turn holds the key");
+    };
     assert!(rows(&module, &owner).iter().all(|row| !row.has_text()));
     let prepare = serde_json::json!({
         "method": "agent_data.prepare", "params": {
@@ -1300,7 +1395,10 @@ async fn frozen_stretch(stop: bool) {
     } else {
         f.runner.0.release.add_permits(1);
     }
-    spin_until(|| !module.inner.stretch_queue.holds(&owner)).await;
+    wait_for_event(released)
+        .await
+        .expect("the move did not release its key")
+        .unwrap();
     module.barrier(&owner).unwrap().await.unwrap();
     assert_eq!(f.runner.sends(), [Turn::Stretch]);
     assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
@@ -1364,7 +1462,9 @@ async fn undelivered_retries_do_not_keep_an_idle_session_open() {
     f.runner.0.host_refused.store(true, Ordering::SeqCst);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_some()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].next_attempt_at.is_some())
+        .await;
     module.search_idle(&owner).await.unwrap();
     module.flush_app_snapshots().await;
     // One hour with nothing but the retries.
@@ -1389,7 +1489,9 @@ async fn a_written_session_goes_quiet() {
     seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
     setup(&module, &owner);
     f.runner.wait_for(2).await;
-    spin_until(|| rows(&module, &owner).iter().all(HistoryStretch::has_text)).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner).iter().all(HistoryStretch::has_text))
+        .await;
     module.search_idle(&owner).await.unwrap();
     module.flush_app_snapshots().await;
     tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -1405,7 +1507,9 @@ async fn a_marked_text_does_not_wake_a_quiet_session_and_writes_on_activity() {
     seed_history(db, &owner, 1);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    spin_until(|| rows(&module, &owner)[0].has_text()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].has_text())
+        .await;
     module.search_idle(&owner).await.unwrap();
     module.flush_app_snapshots().await;
     tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -1444,7 +1548,9 @@ async fn a_marked_text_does_not_wake_a_quiet_session_and_writes_on_activity() {
     );
     assert_eq!(capture.count("ck-mc: history stretch text rewritten"), 0);
     f.runner.0.release.add_permits(1);
-    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_none()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].next_attempt_at.is_none())
+        .await;
     assert_eq!(f.runner.0.offered.lock().unwrap().len(), before_count);
     assert_eq!(f.runner.latest_view(&owner), before_view);
     assert_eq!(
@@ -1514,7 +1620,9 @@ async fn a_rewrite_landing_on_an_identical_recut_is_recorded_as_a_first_write() 
     assert_eq!(recut.input_fingerprint, sent.input_fingerprint);
     assert!(!recut.has_text());
     f.runner.0.release.add_permits(1);
-    spin_until(|| rows(&module, &owner)[0].has_text()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].has_text())
+        .await;
     assert_eq!(rows(&module, &owner)[0].forms[3].as_deref(), Some("Work."));
     assert_eq!(module.historian_idle().await, Some(Ok(())));
     assert_eq!(stretch_run_counters(db, &owner).get("rewrite"), None);
@@ -1557,7 +1665,9 @@ async fn giving_up_after_a_failed_rewrite_still_counts_as_a_saved_rewrite() {
     let log = crate::test_log::capture();
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_none()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].next_attempt_at.is_none())
+        .await;
     assert_eq!(rows(&module, &owner), [old]);
     assert_eq!(module.historian_idle().await, Some(Ok(())));
     assert_eq!(stretch_run_counters(db, &owner)["rewrite"], true);
@@ -1587,15 +1697,18 @@ async fn a_write_in_flight_at_the_quiet_time_is_still_stored() {
     seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    module.search_idle(&owner).await.unwrap();
-    module.flush_app_snapshots().await;
+    drain_quiet_prerequisites(&module, &owner).await;
+    let worker = match module.inner.workers.lock().unwrap().get(&owner) {
+        Some(Slot::Running(worker)) => worker.clone(),
+        _ => panic!("the held write keeps its worker"),
+    };
     tokio::time::sleep(QUIET_AFTER + Duration::from_secs(5)).await;
     let freed_mid_write = is_quiet(&module, &owner);
     // The model now answers.
     f.runner.0.release.add_permits(1);
-    for _ in 0..2000 {
-        tokio::task::yield_now().await;
-    }
+    wait_for_event(worker.closed())
+        .await
+        .expect("the worker kept running after the write");
     let stored = rows(&module, &owner)[0].has_text();
     assert!(
         stored,
@@ -1603,7 +1716,7 @@ async fn a_write_in_flight_at_the_quiet_time_is_still_stored() {
         rows(&module, &owner)[0].attempts
     );
     assert!(!freed_mid_write);
-    spin_until(|| is_quiet(&module, &owner)).await;
+    assert!(is_quiet(&module, &owner));
     assert_eq!(f.runner.sends(), [Turn::Stretch]);
     assert!(!rows(&module, &owner)[1].has_text());
 }
@@ -1620,26 +1733,49 @@ async fn a_session_held_past_its_quiet_time_does_not_spin() {
     seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    module.flush_app_snapshots().await;
+    drain_quiet_prerequisites(&module, &owner).await;
     let passes = || module.inner.worker_passes.load(Ordering::Relaxed);
     // A counted run keeps the session from being freed once the write ends.
     let run = module.inner.runs.start(&owner);
     let before = passes();
-    // Advance in steps rather than sleeping: a spinning worker would keep
-    // the paused clock from advancing on its own and hang the test.
-    for _ in 0..15 {
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-    }
+    let mid_write = Duration::from_secs(15 * 60);
+    // Drive the timer explicitly so a spinning worker cannot prevent the
+    // clock from advancing to the next event.
+    tokio::time::advance(mid_write).await;
+    wait_for_event(async {
+        while !module.stretches_quiet_for_test() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the worker did not reach its quiet deadline");
     assert!(is_running(&module, &owner));
     assert_eq!(rows(&module, &owner)[0].attempts, 0);
-    for _ in 0..45 {
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-    }
+    let hour = Duration::from_secs(3600);
+    tokio::time::advance(hour - mid_write).await;
     // The write met its run limit after an accepted send: one failed
     // attempt, stored.
-    spin_until(|| rows(&module, &owner)[0].attempts == 1).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].attempts == 1)
+        .await;
+    // A lab read acknowledges a worker turn without waking stretches or
+    // starting a new quiet period, unlike the usual worker barrier.
+    let (reply, seen) = oneshot::channel();
+    module
+        .send(
+            &owner,
+            Job::SummaryLab {
+                from: 1,
+                until: 1,
+                reply,
+            },
+        )
+        .unwrap();
+    wait_for_event(seen)
+        .await
+        .expect("the counted worker did not answer the read")
+        .unwrap()
+        .unwrap();
     let during = passes() - before;
     assert!(during < 40, "{during} worker loop passes in an idle hour");
     assert_eq!(f.runner.sends(), [Turn::Stretch]);
@@ -1662,7 +1798,9 @@ async fn undelivered_retries_back_off_to_an_hour_and_a_delivered_send_resets_the
     f.runner.0.host_refused.store(true, Ordering::SeqCst);
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_some()).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].next_attempt_at.is_some())
+        .await;
     let first = rows(&module, &owner)[0].next_attempt_at.unwrap();
     assert_eq!(first - module.inner.stretch_clock.now(), 5 * 60_000);
     let mut stored = vec![first];
@@ -1679,7 +1817,9 @@ async fn undelivered_retries_back_off_to_an_hour_and_a_delivered_send_resets_the
             module.barrier(&owner).unwrap().await.unwrap();
         }
         let previous = *stored.last().unwrap();
-        spin_until(|| rows(&module, &owner)[0].next_attempt_at > Some(previous)).await;
+        f.runner
+            .wait_for_stretch_update(|| rows(&module, &owner)[0].next_attempt_at > Some(previous))
+            .await;
         stored.push(rows(&module, &owner)[0].next_attempt_at.unwrap());
     }
     // Each retry runs when the previous wait ends, so the stored times are
@@ -1700,16 +1840,19 @@ async fn a_prompt_over_every_window_is_a_failed_attempt() {
     seed_history(module.inner.db.as_ref().unwrap(), &owner, 1);
     f.runner.0.window.store(2_000, Ordering::SeqCst);
     setup(&module, &owner);
-    spin_until(|| {
-        rows(&module, &owner)
-            .first()
-            .is_some_and(|row| row.attempts == 1)
-    })
-    .await;
+    f.runner
+        .wait_for_stretch_update(|| {
+            rows(&module, &owner)
+                .first()
+                .is_some_and(|row| row.attempts == 1)
+        })
+        .await;
     let first = rows(&module, &owner)[0].next_attempt_at.unwrap();
     assert_eq!(first - module.inner.stretch_clock.now(), 5 * 60_000);
     stay_active(&module, &owner, 6).await;
-    spin_until(|| rows(&module, &owner)[0].attempts == 2).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].attempts == 2)
+        .await;
     let second = rows(&module, &owner)[0].next_attempt_at.unwrap();
     assert_eq!((second - first) / 60_000, 10);
     assert!(f.runner.sends().is_empty());
@@ -1719,24 +1862,31 @@ async fn a_prompt_over_every_window_is_a_failed_attempt() {
 /// asks for nothing at once: the next check comes from the usual triggers.
 #[tokio::test(start_paused = true)]
 async fn a_refused_save_asks_for_no_write_at_once() {
-    let f = Fixture::new(Some(Turn::Stretch));
+    let f = Fixture::new(None);
     let module = f.module();
     let owner = key("runner", "recut");
+    let settings = direct_settings();
+    let mut session = direct_session(&module, &owner, true);
     let db = module.inner.db.as_ref().unwrap();
-    seed_history(db, &owner, 1);
-    setup(&module, &owner);
-    f.runner.wait_for(1).await;
+    let sent = rows(&module, &owner).remove(0);
     // The stretch is cut again over other input while its text is written.
     db.with_connection(|conn| {
         conn.execute(
-            "UPDATE history_stretches SET input_fingerprint = 'changed'",
+            "UPDATE history_stretches SET input_fingerprint = 'changed' WHERE stretch_index = 1",
             [],
         )
         .unwrap()
     });
-    f.runner.0.release.add_permits(1);
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    let lease = ready(module.inner.stretch_queue.key(&owner));
+    let permit = ready(module.inner.stretch_queue.permit());
+    let event = stretch_worker::Event::completed(lease, permit, sent, text());
+    let mut worker = stretch_worker::Worker::default();
+    worker.handle(&module.inner, &mut session, &settings, event);
+    // Poll the worker's next decision, rather than giving another write
+    // time to reach the runner. A requested check is immediately ready.
+    assert_eq!(worker.phase_name(), "idle");
+    let mut next = std::pin::pin!(worker.next());
+    assert!(futures_util::poll!(&mut next).is_pending());
     let row = rows(&module, &owner).remove(0);
     assert!(!row.has_text());
     assert_eq!((row.attempts, row.next_attempt_at), (0, None));
@@ -1759,7 +1909,10 @@ async fn a_row_with_only_a_one_line_form_is_written_once() {
     });
     setup(&module, &owner);
     f.runner.wait_for(1).await;
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    f.runner
+        .wait_for_stretch_update(|| rows(&module, &owner)[0].has_text())
+        .await;
+    let_go_quiet(&module, &owner).await;
     assert_eq!(f.runner.sends(), [Turn::Stretch]);
     let row = rows(&module, &owner).remove(0);
     assert!(row.has_text());

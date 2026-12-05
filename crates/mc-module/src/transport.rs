@@ -36,6 +36,7 @@ use subc_protocol::manifest::{
     CapabilityDeclarations, Concurrency, ExecutionMode, IdentityScope, LaunchNonceSource,
     ModuleManifest, ProviderRole, Tool,
 };
+use subc_protocol::provider_declarations::ProviderDeclarations;
 use subc_protocol::scope::ScopeSelector;
 use subc_protocol::tool_call::ToolCallRequest;
 use subc_protocol::Principal;
@@ -180,8 +181,8 @@ fn build_manifest(
         });
     }
     // Callosum relays only management operations, so the reads used by
-    // remote apps are also declared here as queries. The caller's allowlist
-    // is enforced at dispatch, not by the manifest.
+    // remote apps are also declared here as queries. Dispatch still checks
+    // the caller's allowlist.
     // Basal's flows read docs proposals over the management surface, so the
     // flow operations are declared there too, as queries. Astrocyte reads
     // the attribution facts there ([`crate::attribution::read`]).
@@ -291,7 +292,9 @@ fn build_manifest(
         // channel a daemon hands it at spawn and binds its outbound
         // connections with claims minted on that registration.
         .registration_channel(true)
+        .hosts_third_party_code(false)
         .provides(provides)
+        .provider_declarations(Some(callosum_declarations()))
         // Routing reads the consumers a module owns from its catalog entry,
         // so they stay known while the module is stopped.
         .role_declarations(std::collections::BTreeMap::from([(
@@ -1785,6 +1788,7 @@ pub struct Handler {
     /// its stamp. Such a route reaches only the flow operations
     /// ([`crate::docs_proposals::flow`]), whatever surface it targets.
     flow_bound: Mutex<HashMap<u16, FlowRoute>>,
+    flow_logs: ReadLogWindows,
     answer_routes: Mutex<HashMap<u16, AnswerRoute>>,
 }
 
@@ -1976,19 +1980,97 @@ fn management_app_methods() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
+/// Connected Devices reads this declaration to grant paired phones and desktop
+/// apps access to management operations. Derive it from dispatch's allowlists
+/// so new relayed reads are declared automatically, without advertising any
+/// operation that dispatch would refuse for that audience.
+fn callosum_declarations() -> ProviderDeclarations {
+    let mut names: Vec<_> = management_app_methods().collect();
+    names.sort_unstable();
+    let operations = names
+        .into_iter()
+        .map(|name| {
+            let audience: &[&str] = if PHONE_APP_METHODS.contains(&name) {
+                &["app", "phone"]
+            } else {
+                &["app"]
+            };
+            json!({"surface": "management", "name": name, "audience": audience})
+        })
+        .collect();
+    ProviderDeclarations::from([(
+        "callosum".into(),
+        serde_json::Map::from_iter([
+            ("version".into(), json!(1)),
+            ("phone_operations".into(), Value::Array(operations)),
+        ]),
+    )])
+}
+
 fn app_methods() -> impl Iterator<Item = &'static str> {
     management_app_methods().chain(std::iter::once(crate::app_read::docs::METHOD))
 }
 
-type AppRefusalKey = (&'static str, String, Option<String>);
+/// Unknown names can contain private text and must share one suppression bucket.
+fn flow_log_operation(name: &str) -> &'static str {
+    app_methods()
+        .chain(cortexkit_role_user_commands::MODULE_OPS.iter().copied())
+        .chain(
+            crate::docs_proposals::flow::FLOW_ROUTE_METHODS
+                .iter()
+                .copied(),
+        )
+        .chain(crate::context_read::OPS)
+        .chain(cortexkit_role_agent_data::REQUIRED_OPS.iter().copied())
+        .chain(step::REQUIRED_OPS.iter().copied())
+        .chain([
+            crate::attribution::read::METHOD,
+            ops::COMPACTION_SETUP,
+            ops::COMPACTION_NOTICE,
+            ops::COMPACTION_RIDE,
+            "role.describe",
+            "tool.catalog",
+        ])
+        .find(|candidate| *candidate == name)
+        .or_else(|| {
+            crate::catalog::definition()
+                .tool(name)
+                .map(|tool| tool.name.as_str())
+        })
+        .unwrap_or("unknown")
+}
 
-struct AppRefusalWindow {
+type ReadLogKey = (&'static str, String, Option<String>);
+
+struct ReadLogWindow {
     next_log: tokio::time::Instant,
     suppressed: u64,
 }
 
 #[derive(Default)]
-struct AppRefusalLog(Mutex<HashMap<AppRefusalKey, AppRefusalWindow>>);
+struct ReadLogWindows(Mutex<HashMap<ReadLogKey, ReadLogWindow>>);
+
+impl ReadLogWindows {
+    fn take_suppressed(&self, op: &'static str, code: &str, key: Option<&str>) -> Option<u64> {
+        let mut windows = self.0.lock().expect("read log windows");
+        let now = tokio::time::Instant::now();
+        let window = windows
+            .entry((op, code.to_owned(), key.map(str::to_owned)))
+            .or_insert(ReadLogWindow {
+                next_log: now,
+                suppressed: 0,
+            });
+        if now < window.next_log {
+            window.suppressed = window.suppressed.saturating_add(1);
+            return None;
+        }
+        window.next_log = now + Duration::from_secs(60);
+        Some(std::mem::take(&mut window.suppressed))
+    }
+}
+
+#[derive(Default)]
+struct AppRefusalLog(ReadLogWindows);
 
 impl AppRefusalLog {
     fn record(&self, caller: &AppCaller, method: Option<&str>, refusal: &Refusal) {
@@ -2006,21 +2088,8 @@ impl AppRefusalLog {
             .as_ref()
             .and_then(|detail| detail.get("field"))
             .and_then(Value::as_str);
-        let suppressed = {
-            let mut windows = self.0.lock().expect("app refusal log windows");
-            let now = tokio::time::Instant::now();
-            let window = windows
-                .entry((op, refusal.code.clone(), field.map(str::to_owned)))
-                .or_insert(AppRefusalWindow {
-                    next_log: now,
-                    suppressed: 0,
-                });
-            if now < window.next_log {
-                window.suppressed = window.suppressed.saturating_add(1);
-                return;
-            }
-            window.next_log = now + Duration::from_secs(60);
-            std::mem::take(&mut window.suppressed)
+        let Some(suppressed) = self.0.take_suppressed(op, &refusal.code, field) else {
+            return;
         };
         tracing::info!(
             op,
@@ -2244,6 +2313,7 @@ impl Handler {
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
             flow_bound: Mutex::default(),
+            flow_logs: ReadLogWindows::default(),
             answer_routes: Mutex::default(),
         }
     }
@@ -2274,20 +2344,46 @@ impl Handler {
                 message: error.message,
             },
         };
-        if let Some(refusal) = flow::flow_route_refusal(body) {
-            return Some(error(refusal));
-        }
+        let refuse = |op, refusal: subc_protocol::ErrorBody, safe_message: Option<String>| {
+            if let Some(suppressed) = self.flow_logs.take_suppressed(op, &refusal.code, None) {
+                let reason = safe_message.as_deref().unwrap_or(&refusal.message);
+                tracing::info!(
+                    op,
+                    code = refusal.code.as_str(),
+                    reason = %reason,
+                    suppressed,
+                    "ck-mc: flow read refused"
+                );
+            }
+            Some(error(refusal))
+        };
         let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-        let method = request["method"].as_str().unwrap_or_default();
+        let op = match flow::flow_route_method(&request) {
+            Ok(op) => op,
+            Err(name) => {
+                let op = flow_log_operation(name);
+                let safe_message = (op != name).then(|| flow::flow_route_refusal_message(op));
+                return refuse(op, flow::flow_route_refusal(name), safe_message);
+            }
+        };
         // The caller is judged from the daemon's bind stamp, before any
         // argument is read.
-        if let Err(message) =
-            flow::authorize_caller(method, route.principal.as_ref(), route.scope.as_ref())
+        let flow_id =
+            match flow::authorize_caller(op, route.principal.as_ref(), route.scope.as_ref()) {
+                Ok(flow_id) => flow_id,
+                Err(message) => {
+                    return refuse(
+                        op,
+                        subc_protocol::ErrorBody::new("caller_forbidden", message),
+                        None,
+                    );
+                }
+            };
+        if let Some(suppressed) = self
+            .flow_logs
+            .take_suppressed(op, "admitted", Some(flow_id))
         {
-            return Some(HandlerOutcome::Error {
-                code: "caller_forbidden".into(),
-                message,
-            });
+            tracing::info!(op, flow_id, suppressed, "ck-mc: flow read admitted");
         }
         Some(match flow::handle(self.module.store_db(), &request) {
             Ok(reply) => HandlerOutcome::Response(
@@ -4578,6 +4674,46 @@ mod attribution_read_tests {
 
 #[cfg(test)]
 mod manifest_tests {
+    #[test]
+    fn callosum_declares_only_relayed_management_operations() {
+        let manifest = super::manifest("magic-context");
+        let management = manifest
+            .provides
+            .iter()
+            .find_map(|role| match role {
+                super::ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                _ => None,
+            })
+            .expect("management surface");
+        let declarations = manifest
+            .provider_declarations
+            .expect("provider declarations");
+        let names: Vec<_> = declarations["callosum"]["phone_operations"]
+            .as_array()
+            .expect("Callosum operations")
+            .iter()
+            .map(|operation| operation["name"].as_str().expect("operation name"))
+            .collect();
+        for name in &names {
+            assert!(
+                management.iter().any(|operation| operation.name == *name),
+                "Callosum operation {name} is missing from the management surface"
+            );
+        }
+
+        for &name in crate::docs_proposals::flow::FLOW_ROUTE_METHODS
+            .iter()
+            .chain(cortexkit_role_user_commands::MODULE_OPS)
+            .chain(std::iter::once(&crate::attribution::read::METHOD))
+        {
+            assert!(management.iter().any(|operation| operation.name == name));
+            assert!(!names.contains(&name), "{name} is not a relayed read");
+        }
+        let docs = crate::app_read::docs::METHOD;
+        assert!(super::app_methods().any(|name| name == docs));
+        assert!(!names.contains(&docs), "{docs} is a local read only");
+    }
+
     /// Routing refuses a consumer the calling module's catalog entry doesn't
     /// declare, so the summary consumer and each dreamer task's consumer
     /// must be in the manifest, valid for a routing that reads declarations,
@@ -4797,15 +4933,17 @@ mod flow_tests {
 
     fn flow_scope() -> ScopeStamp {
         let mut scope = ScopeStamp::new(
-            Principal::Reserved {
-                module_id: "prefrontal".into(),
-            },
-            "flow-scope",
+            basal(),
+            "flow/4bc40b73e9a8e55f0cd2c5a3751e27ab/1",
             1,
             ScopeKind::Worker,
         );
         scope.owner_authorized = true;
         scope.attributes.flow_id = Some("flow-docs".into());
+        scope.attributes.flow_version = Some(1);
+        scope.attributes.flow_code_hash = Some("a".repeat(64));
+        scope.attributes.flow_install_id = Some("4bc40b73e9a8e55f0cd2c5a3751e27ab".into());
+        scope.attributes.agent_id = Some("docs-agent".into());
         scope
     }
 
@@ -4959,22 +5097,29 @@ mod flow_tests {
         let mut codemode = flow_scope();
         codemode.attributes.run_id = Some("run-1".into());
         let cases = [
-            (40, Principal::Direct, flow_scope()),
+            (40, Principal::Direct, flow_scope(), "flow carrier"),
             (
                 41,
                 Principal::Reserved {
                     module_id: "callosum".into(),
                 },
                 flow_scope(),
+                "flow carrier",
             ),
-            (42, basal(), unauthorized),
-            (43, basal(), foreign),
-            (44, basal(), codemode),
+            (42, basal(), unauthorized, "owner_authorized"),
+            (43, basal(), foreign, "owned by reserved:basal"),
+            (44, basal(), codemode, "call mode `flow`"),
         ];
-        for (channel, principal, scope) in cases {
+        let body = serde_json::to_vec(&events_get()).unwrap();
+        for (channel, principal, scope, field) in cases {
             bind(&handler, channel, management(), None, principal, scope).await;
-            let (code, _) = call(&handler, channel, events_get()).await;
-            assert_eq!(code, "caller_forbidden", "channel {channel}");
+            match handler.flow_request(channel, &body).await {
+                Some(HandlerOutcome::Error { code, message }) => {
+                    assert_eq!(code, "caller_forbidden", "{field}");
+                    assert!(message.contains(field), "{message}");
+                }
+                other => panic!("{field}: {other:?}"),
+            }
         }
     }
 
@@ -4987,30 +5132,21 @@ mod flow_tests {
         scope
     }
 
-    /// A prefrontal-owned scope reaches both flow operations.
     #[tokio::test]
-    async fn a_flow_scope_owned_by_prefrontal_reaches_the_flow_operations() {
+    async fn a_flow_scope_owned_by_basal_reaches_the_flow_operations() {
         let dir = tempfile::tempdir().unwrap();
         let handler = handler(dir.path());
         let management = || RouteTarget::ManagementSurface {
             module_id: crate::MODULE_ID.into(),
         };
         let state = || json!({"method": "docs_proposals.state", "params": {"proposal_id": 1}});
-        bind(
-            &handler,
-            60,
-            management(),
-            None,
-            basal(),
-            owned_by("prefrontal"),
-        )
-        .await;
+        bind(&handler, 60, management(), None, basal(), owned_by("basal")).await;
         assert_eq!(call(&handler, 60, events_get()).await.0, "ok");
         assert_eq!(call(&handler, 60, state()).await.0, "ok");
     }
 
     /// A flow scope any other module owns is refused, and the refusal names
-    /// prefrontal as the required owner.
+    /// Basal as the required owner.
     #[tokio::test]
     async fn a_flow_scope_owned_by_another_module_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -5019,9 +5155,10 @@ mod flow_tests {
             module_id: crate::MODULE_ID.into(),
         };
         for (channel, owner) in [
-            (61, "prefrontal-core"),
-            (62, "callosum"),
-            (63, "prefrontal-legacy"),
+            (61, "prefrontal"),
+            (62, "prefrontal-core"),
+            (63, "callosum"),
+            (64, "prefrontal-legacy"),
         ] {
             bind(
                 &handler,
@@ -5041,7 +5178,7 @@ mod flow_tests {
                     Some(HandlerOutcome::Error { code, message }) => {
                         assert_eq!(code, "caller_forbidden", "{owner}");
                         assert!(
-                            message.contains("needs a scope owned by reserved:prefrontal, got"),
+                            message.contains("needs a scope owned by reserved:basal, got"),
                             "{message}"
                         );
                     }
@@ -5049,6 +5186,155 @@ mod flow_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_flow_operation_requires_a_flow_id() {
+        use crate::docs_proposals::flow::{authorize_caller, EVENTS_GET};
+
+        let mut scope = flow_scope();
+        scope.attributes.flow_id = None;
+        // A stamp without a flow id is not bound as a flow route, so exercise
+        // the authorization check directly.
+        let message = authorize_caller(EVENTS_GET, Some(&basal()), Some(&scope)).unwrap_err();
+        assert_eq!(message, "events_get needs a scope with `flow_id`");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flow_refusals_log_once_and_suppress_repeats_without_logging_unknown_names() {
+        use crate::test_log::logged_async;
+
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        let management = RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        };
+        bind(
+            &handler,
+            61,
+            management,
+            None,
+            basal(),
+            owned_by("prefrontal"),
+        )
+        .await;
+
+        let event = serde_json::to_vec(&events_get()).unwrap();
+        let (answer, first) = logged_async(handler.flow_request(61, &event)).await;
+        let Some(HandlerOutcome::Error { code, message }) = answer else {
+            panic!("a prefrontal-owned flow scope was admitted: {answer:?}");
+        };
+        assert_eq!(code, "caller_forbidden");
+        assert_eq!(first.lines().count(), 1, "{first}");
+        assert!(
+            first.contains(r#"ck-mc: flow read refused op="events_get" code="caller_forbidden""#),
+            "{first}"
+        );
+        assert!(first.contains(&message), "{first}");
+        assert!(first.trim_end().ends_with(" suppressed=0"), "{first}");
+
+        let (answer, repeated) = logged_async(handler.flow_request(61, &event)).await;
+        assert!(matches!(answer, Some(HandlerOutcome::Error { .. })));
+        assert!(repeated.is_empty(), "{repeated}");
+
+        for (body, label, request_name) in [
+            (
+                br#"{"name":"events_get"}"#.as_slice(),
+                "events_get",
+                "events_get",
+            ),
+            (
+                br#"{"method":"commands.describe"}"#.as_slice(),
+                "commands.describe",
+                "commands.describe",
+            ),
+            (
+                br#"{"name":"private text from caller"}"#.as_slice(),
+                "unknown",
+                "private text from caller",
+            ),
+        ] {
+            let (answer, log) = logged_async(handler.flow_request(61, body)).await;
+            let Some(HandlerOutcome::Error { code, message }) = answer else {
+                panic!("a third operation was admitted: {answer:?}");
+            };
+            assert_eq!(code, "flow_route_not_admitted");
+            assert!(
+                message.ends_with(&format!("not `{request_name}`")),
+                "{message}"
+            );
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(
+                log.contains(&format!(
+                    "ck-mc: flow read refused op={label:?} code=\"flow_route_not_admitted\""
+                )),
+                "{log}"
+            );
+            assert!(log.contains(&format!("not `{label}`")), "{log}");
+            assert!(!log.contains("private text from caller"), "{log}");
+            assert!(log.trim_end().ends_with(" suppressed=0"), "{log}");
+        }
+        let different_unknown = br#"{"kind":"other private text"}"#;
+        let (answer, repeated) = logged_async(handler.flow_request(61, different_unknown)).await;
+        assert!(matches!(answer, Some(HandlerOutcome::Error { .. })));
+        assert!(repeated.is_empty(), "{repeated}");
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        for body in [event.as_slice(), different_unknown.as_slice()] {
+            let (answer, resumed) = logged_async(handler.flow_request(61, body)).await;
+            assert!(matches!(answer, Some(HandlerOutcome::Error { .. })));
+            assert_eq!(resumed.lines().count(), 1, "{resumed}");
+            assert!(resumed.trim_end().ends_with(" suppressed=1"), "{resumed}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flow_admission_logs_once_per_flow_and_operation() {
+        use crate::test_log::logged_async;
+
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        let management = || RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        };
+        bind(&handler, 61, management(), None, basal(), flow_scope()).await;
+        let mut other_flow = flow_scope();
+        other_flow.attributes.flow_id = Some("other-flow".into());
+        bind(&handler, 62, management(), None, basal(), other_flow).await;
+
+        for (channel, body, op, flow_id) in [
+            (61, events_get(), "events_get", "flow-docs"),
+            (62, events_get(), "events_get", "other-flow"),
+            (
+                61,
+                json!({"method": "docs_proposals.state", "params": {"proposal_id": 1}}),
+                "docs_proposals.state",
+                "flow-docs",
+            ),
+        ] {
+            let ((code, _), first) = logged_async(call(&handler, channel, body)).await;
+            assert_eq!(code, "ok");
+            assert_eq!(first.lines().count(), 1, "{first}");
+            assert_eq!(
+                first
+                    .split_once("ck-mc: flow read admitted")
+                    .unwrap()
+                    .1
+                    .trim(),
+                format!("op={op:?} flow_id={flow_id:?} suppressed=0"),
+            );
+            assert!(first.trim_start().starts_with("INFO "), "{first}");
+        }
+
+        let ((code, _), repeated) = logged_async(call(&handler, 61, events_get())).await;
+        assert_eq!(code, "ok");
+        assert!(repeated.is_empty(), "{repeated}");
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let ((code, _), resumed) = logged_async(call(&handler, 61, events_get())).await;
+        assert_eq!(code, "ok");
+        assert_eq!(resumed.lines().count(), 1, "{resumed}");
+        assert!(resumed.trim_end().ends_with(" suppressed=1"), "{resumed}");
     }
 
     #[tokio::test]

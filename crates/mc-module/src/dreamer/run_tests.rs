@@ -21,6 +21,8 @@ use crate::runner_capabilities::SessionRetention;
 use crate::summary::run::{send_and_wait, MAX_RETRIES};
 use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 
+#[path = "dispatch_fence.rs"]
+pub(crate) mod dispatch_fence;
 #[path = "run_error_policy_tests.rs"]
 mod run_error_policy_tests;
 
@@ -47,6 +49,8 @@ pub(crate) enum Ends {
     },
     Active,
     NoResult,
+    #[cfg(unix)]
+    HeldResult(std::sync::Arc<tokio::sync::Notify>),
     /// The runner could not hand the prompt to its host, so no model ran.
     NeverRan,
 }
@@ -428,6 +432,11 @@ impl RunnerClient for Client {
             Ends::Restart { .. } => unreachable!("nested restart"),
             Ends::Active => RunResult::new("run", states::ACTIVE),
             Ends::NoResult => std::future::pending().await,
+            #[cfg(unix)]
+            Ends::HeldResult(entered) => {
+                entered.notify_one();
+                std::future::pending().await
+            }
             Ends::Result(result) => *result,
             Ends::Reply(text) => completed(text, None),
             Ends::Spent(text, tokens) => {

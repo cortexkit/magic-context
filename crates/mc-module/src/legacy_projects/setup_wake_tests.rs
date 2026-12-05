@@ -1,8 +1,6 @@
 //! A Setup that names a project id this process hasn't seen wakes the
 //! rounds that move a 0.49 store's project rows.
 
-use std::time::Duration;
-
 use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
@@ -83,13 +81,12 @@ fn setup(module: &Module<Client>, session: &str, project: &str) {
     module.setup(route, request).unwrap();
 }
 
-async fn woken(module: &Module<Client>) -> bool {
-    tokio::time::timeout(
-        Duration::from_millis(200),
-        module.legacy_wake().notify.notified(),
-    )
-    .await
-    .is_ok()
+async fn take_wake(module: &Module<Client>) -> bool {
+    // Setup calls Wake::saw before returning. Without a mover running, its
+    // notification is a permit only this test can consume.
+    let notified = module.legacy_wake().notify.notified();
+    tokio::pin!(notified);
+    futures_util::poll!(&mut notified).is_ready()
 }
 
 #[tokio::test]
@@ -98,9 +95,9 @@ async fn a_setup_naming_a_new_project_id_wakes_the_rounds() {
     let store = Store::open(&dir.path().join("sessions.db")).unwrap();
     let module = Module::new(Client, Settings::default(), None, Some(store));
     setup(&module, "s1", "pj-first");
-    assert!(woken(&module).await, "a new project id wakes a round");
+    assert!(take_wake(&module).await, "a new project id wakes a round");
     setup(&module, "s2", "pj-first");
-    assert!(!woken(&module).await, "a known project id doesn't");
+    assert!(!take_wake(&module).await, "a known project id doesn't");
     setup(&module, "s3", "pj-second");
-    assert!(woken(&module).await);
+    assert!(take_wake(&module).await);
 }

@@ -10,7 +10,7 @@ use rusqlite::params;
 
 use super::*;
 use crate::dreamer::cron;
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::dreamer::task::{Applied, Batch, Task, TaskContext};
 use crate::memory_context::{ContextAnswer, ProjectContext};
 use crate::memory_profile::MemoryContext;
@@ -135,16 +135,6 @@ fn make_due(db: &ContextDb, level: &str) {
     .unwrap();
 }
 
-async fn settled(engine: &Engine) {
-    for _ in 0..500 {
-        if engine.running.lock().unwrap().is_empty() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the run never ended");
-}
-
 /// Each schedule's level, task, last status, last error and next due time.
 type ScheduleRow = (String, String, Option<String>, Option<String>, Option<i64>);
 
@@ -200,8 +190,9 @@ async fn a_refused_project_runs_no_task_and_its_due_schedule_records_why() {
     make_due(&db, "project");
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
     let now = now_ms();
-    engine.tick(&db, &client, &settings, now);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
 
     assert!(client.children().is_empty());
     assert_eq!(runs(&db), 0);
@@ -250,8 +241,9 @@ async fn a_coding_project_is_scheduled_and_runs_as_before() {
         );
         make_due(&db, "project");
         let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
-        engine.tick(&db, &client, &settings, now_ms());
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+            .settled(&engine)
+            .await;
         assert_eq!(client.children().len(), 1);
         assert!(written(&db).0);
     }
@@ -266,22 +258,25 @@ async fn a_project_whose_pack_arrives_runs_from_its_next_slot() {
     engine.see_project_context(&db, PROJECT, FOLDER, Some(&refused()), &settings, 1);
     make_due(&db, "project");
     let idle = Arc::new(Client::new(&["p/a"], &[]));
-    engine.tick(&db, &idle, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &idle, &settings, now_ms())
+        .settled(&engine)
+        .await;
     let skipped_to = schedules(&db)[0].4;
 
     // The pack arrives: the skipped slot is not made up for at once.
     engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, now_ms());
-    engine.tick(&db, &idle, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &idle, &settings, now_ms())
+        .settled(&engine)
+        .await;
     assert!(idle.children().is_empty());
     assert_eq!(schedules(&db)[0].4, skipped_to);
 
     // Its next slot runs as any project's does.
     make_due(&db, "project");
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(client.children().len(), 1);
     assert_eq!(schedules(&db)[0].2.as_deref(), Some("applied"));
 }
@@ -308,8 +303,9 @@ async fn the_persons_tasks_move_to_a_project_with_a_pack_and_skip_when_none_has_
     engine.see_project_context(&db, "pj-a", &a, Some(&refused()), &settings, 1);
     make_due(&db, "global");
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
     let sends = client.sends.lock().unwrap().clone();
     assert_eq!(sends.len(), 1);
     assert_eq!(sends[0].0.project_root.as_deref(), Some(b.as_str()));
@@ -319,8 +315,9 @@ async fn the_persons_tasks_move_to_a_project_with_a_pack_and_skip_when_none_has_
     make_due(&db, "global");
     let idle = Arc::new(Client::new(&["p/a"], &[]));
     let now = now_ms();
-    engine.tick(&db, &idle, &settings, now);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &idle, &settings, now)
+        .settled(&engine)
+        .await;
     assert!(idle.children().is_empty());
     assert_eq!(runs(&db), 1);
     let global = schedules(&db)
@@ -380,11 +377,11 @@ async fn a_queued_run_whose_project_is_refused_before_it_starts_runs_nothing() {
     engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now);
     make_due(&db, "project");
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
-    engine.tick(&db, &client, &settings, now);
+    let fence = DispatchFence::tick(&engine, &db, &client, &settings, now);
     // Tokio's test runtime runs on one thread, so the queued run has not
     // started yet.
     engine.see_project_context(&db, PROJECT, FOLDER, Some(&refused()), &settings, now);
-    settled(&engine).await;
+    fence.settled(&engine).await;
 
     assert!(client.children().is_empty());
     assert_eq!(runs(&db), 0);
@@ -413,9 +410,9 @@ async fn a_queued_run_of_the_persons_tasks_whose_carrier_is_refused_runs_nothing
     engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, now);
     make_due(&db, "global");
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
-    engine.tick(&db, &client, &settings, now);
+    let fence = DispatchFence::tick(&engine, &db, &client, &settings, now);
     engine.see_project_context(&db, PROJECT, FOLDER, Some(&refused()), &settings, now);
-    settled(&engine).await;
+    fence.settled(&engine).await;
 
     assert!(client.children().is_empty());
     assert_eq!(runs(&db), 0);
@@ -574,8 +571,9 @@ async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
             &["p/a"],
             &[Ends::Reply("ok"), Ends::Reply("ok")],
         ));
-        engine.tick(&db, &client, &settings, now_ms());
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+            .settled(&engine)
+            .await;
 
         assert_eq!(client.children().len(), sent, "{at:?}");
         assert_eq!(applied_batches(&db), [0], "{at:?}");
@@ -622,8 +620,9 @@ async fn a_run_that_ends_after_its_slot_was_skipped_leaves_the_skip() {
     };
     engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, 1);
     make_due(&db, "project");
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
 
     assert_eq!(applied_batches(&db), [0, 1]);
     assert_eq!(run_end(&db).0.as_deref(), Some("applied"));
@@ -721,14 +720,23 @@ async fn a_refusal_learned_before_the_commit_discards_the_answer() {
         let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
         engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
         make_due(&db, "project");
+        let (dispatch, fence) = DispatchFence::observe(&client);
         if run_now {
             engine
-                .run_now(&db, &client, &settings, PROJECT, "classify-memories", None)
+                .run_now(
+                    &db,
+                    &dispatch,
+                    &settings,
+                    PROJECT,
+                    "classify-memories",
+                    None,
+                )
                 .unwrap();
         } else {
-            engine.tick(&db, &client, &settings, now_ms());
+            engine.tick(&db, &dispatch, &settings, now_ms());
         }
-        settled(&engine).await;
+        drop(dispatch);
+        fence.settled(&engine).await;
 
         assert_eq!(client.children().len(), 1, "run_now={run_now}");
         assert_eq!(written(&db), (false, 0), "run_now={run_now}");
@@ -753,8 +761,9 @@ async fn a_refusal_learned_before_the_commit_discards_the_answer() {
         &["p/a"],
         &[Ends::Reply("ok"), Ends::Reply("ok")],
     ));
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(client.children().len(), 1);
     let table: bool = db
         .with_connection(|conn| {
@@ -824,8 +833,9 @@ async fn a_planning_write_is_not_made_once_the_project_is_refused() {
     let client = Arc::new(Client::new(&[], &[]));
     engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
     make_due(&db, "project");
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
 
     assert!(client.children().is_empty());
     assert_eq!(written(&db), (false, 0));
@@ -876,8 +886,9 @@ async fn a_refusal_during_the_role_check_prevents_a_model_free_write() {
     let client = Arc::new(Client::new(&[], &[]));
     engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
     make_due(&db, "project");
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
 
     assert!(fired.load(Ordering::SeqCst), "the role check never ran");
     assert!(client.children().is_empty());
@@ -942,8 +953,9 @@ async fn the_docs_and_reflect_planners_write_nothing_once_the_project_is_refused
         }
         engine.see_project(&db, PROJECT, root, Arc::new(profile), &settings, now);
         make_due(&db, "project");
-        engine.tick(&db, &client, &settings, now);
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &settings, now)
+            .settled(&engine)
+            .await;
 
         assert!(client.children().is_empty(), "{kind}");
         let watermark: Option<String> = db
@@ -1000,8 +1012,9 @@ async fn a_planner_that_writes_while_planning_writes_nothing() {
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
     engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
     make_due(&db, "project");
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
 
     assert!(client.children().is_empty());
     assert_eq!(written(&db), (false, 0));

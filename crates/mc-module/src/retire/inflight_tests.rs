@@ -259,6 +259,9 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
     );
 }
 
+// After the deletion the test waits a short real time for a late summary
+// write. The fixture has no signal that the summary in flight has ended and
+// can no longer write, other than the deletion itself.
 #[tokio::test]
 async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_after() {
     #[derive(Clone, Default)]

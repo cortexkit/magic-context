@@ -2388,19 +2388,28 @@ async fn lab_review_undefined_first_message_name_is_checked_in_an_unrendered_bra
         .contains("undefined_first_message"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lab_review_validation_times_out_while_blocking_work_is_still_stalled() {
+    let limit = Duration::from_millis(20);
+    let (entered, held) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel::<()>();
-    let result = tokio::time::timeout(
-        Duration::from_secs(1),
-        validate_with_limit(Duration::from_millis(20), move |_| {
-            let _ = wait.recv_timeout(Duration::from_secs(2));
-            Ok(())
-        }),
-    )
-    .await;
+    let validation = validate_with_limit(limit, move |_| {
+        entered.send(()).unwrap();
+        let _ = wait.recv();
+        Ok(())
+    });
+    // Both timers measure virtual time. Start them before the worker signals
+    // entry, but advance only after the actual blocking work has started.
+    let bound = tokio::time::timeout(limit * 2, validation);
+    tokio::pin!(bound);
+    tokio::select! {
+        result = &mut bound => panic!("validation ended before the worker was held: {result:?}"),
+        entered = held => entered.unwrap(),
+    }
+    tokio::time::advance(limit * 2).await;
+    let result = bound.await.expect("the validation deadline did not fire");
     drop(release);
-    assert_eq!(result.unwrap(), Err(VALIDATION_TIMEOUT.into()));
+    assert_eq!(result, Err(VALIDATION_TIMEOUT.into()));
 }
 
 #[tokio::test]

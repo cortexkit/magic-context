@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Duration;
 
 #[tokio::test]
 async fn app_read_summary_reduce_publication_and_all_six_methods() {
@@ -84,19 +83,27 @@ async fn app_read_summary_reduce_publication_and_all_six_methods() {
         seen(runner.host(), tag).is_some_and(|text| text.contains("[dropped")),
         "the requested part must actually be dropped"
     );
-    let notice = tokio::time::timeout(Duration::from_secs(5), watch.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(notice["sessions"], json!([key]));
-    let breakdown = app
-        .read(
+    // Playback has waited for the session worker to finish its notice. Its app update
+    // and this read go through the same app reader, which notifies the watch
+    // before answering the later read.
+    let breakdown = tokio::time::timeout(
+        EXCHANGE_WATCHDOG,
+        app.read(
             "session_data.read",
             json!({"session":key,"section":"token_breakdown"}),
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("the app reader did not handle the read after publication")
+    .unwrap();
+    let notice = tokio::task::unconstrained(watch.recv());
+    tokio::pin!(notice);
+    let std::task::Poll::Ready(notice) = poll_once(notice.as_mut()).await else {
+        panic!("the watch did not receive the publication");
+    };
+    let notice = notice.unwrap().unwrap();
+    assert_eq!(notice["kind"], "changes");
+    assert_eq!(notice["sessions"], json!([key]));
     assert_eq!(breakdown["state"], "ready");
     assert_eq!(breakdown["row"]["managed"]["value"], true);
     assert_eq!(breakdown["row"]["total"]["source"], "provider");

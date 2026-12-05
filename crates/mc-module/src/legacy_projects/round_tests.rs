@@ -440,6 +440,8 @@ async fn rounds_stop_once_no_legacy_rows_are_left() {
     assert_eq!(client.calls.load(Ordering::SeqCst), 0);
 }
 
+// The test polls for an idle log before installing a row because the worker
+// that migrates legacy project rows does not signal entry into its install wait.
 #[tokio::test]
 async fn an_install_wakes_the_legacy_mover_after_its_rounds_have_settled() {
     let fixture = Fixture::new();

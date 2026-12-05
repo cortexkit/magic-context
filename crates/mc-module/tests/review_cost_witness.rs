@@ -35,6 +35,10 @@ use tokio::sync::{mpsc, oneshot};
 /// test calls it stuck. Every step here finishes in milliseconds when sound.
 const STEP: Duration = Duration::from_secs(10);
 
+/// Failure-only watchdog for the foreground and indexer to acknowledge idle.
+/// The three cases together took 0.61 s on Linux, or 15.25 s at 25x on Windows Arm.
+const INDEX_WATCHDOG: Duration = Duration::from_secs(900);
+
 fn text_entry(ordinal: u64, mid: &str, text: &str) -> Entry {
     Entry::new(
         ordinal,
@@ -275,6 +279,13 @@ async fn settle(module: &Module<Runner>, key: &SessionRef, what: &str) {
         .unwrap();
 }
 
+async fn settle_index(module: &Module<Runner>, key: &SessionRef, what: &str) {
+    tokio::time::timeout(INDEX_WATCHDOG, module.idle(key))
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the foreground and indexer never acknowledged idle"))
+        .unwrap();
+}
+
 /// Rule: background search indexing never blocks a runner call on a
 /// session's worker, so a ride, the `pre_user` hook or a view handed to the
 /// runner never waits for it. The background indexer runs its batches with
@@ -368,7 +379,7 @@ async fn a_revert_removes_reverted_text_from_search_even_without_a_rowid_map_ent
         "zebra branch that will be reverted",
     )];
     module.notice(&key, first).unwrap();
-    settle(&module, &key, "initial indexing").await;
+    settle_index(&module, &key, "initial indexing").await;
 
     let conn = Connection::open(&path).unwrap();
     let zebra = |conn: &Connection| -> i64 {
@@ -402,7 +413,7 @@ async fn a_revert_removes_reverted_text_from_search_even_without_a_rowid_map_ent
         .push(Event::TranscriptChanged { from_ordinal: 3 });
     revert.entries = vec![replacement];
     module.notice(&key, revert).unwrap();
-    settle(&module, &key, "revert").await;
+    settle_index(&module, &key, "revert").await;
 
     assert_eq!(
         zebra(&conn),
@@ -443,7 +454,7 @@ async fn a_repeated_setup_over_an_unchanged_transcript_rewrites_no_search_rows()
     let mut first = NoticeRequest::new(1, conditions(2)).with_newest(runner.newest().unwrap());
     first.entries = vec![entries.last().unwrap().clone()];
     module.notice(&key, first).unwrap();
-    settle(&module, &key, "initial indexing").await;
+    settle_index(&module, &key, "initial indexing").await;
 
     let conn = Connection::open(&path).unwrap();
     let indexed: i64 = conn
@@ -466,7 +477,7 @@ async fn a_repeated_setup_over_an_unchanged_transcript_rewrites_no_search_rows()
     module
         .setup(route(&key), setup_request(runner.newest()))
         .unwrap();
-    settle(&module, &key, "repeated setup").await;
+    settle_index(&module, &key, "repeated setup").await;
 
     let deleted: i64 = conn
         .query_row("SELECT COUNT(*) FROM witness_deleted", [], |row| row.get(0))

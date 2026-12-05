@@ -461,6 +461,8 @@ fn reconcile_caps_changed_rows_per_transaction() {
     );
 }
 
+// The first row sleeps to exhaust the batch budget because the update hook
+// cannot advance the reconciler's private clock before the next row.
 #[test]
 fn reconcile_rechecks_the_time_budget_between_rows() {
     let store = Store::new();

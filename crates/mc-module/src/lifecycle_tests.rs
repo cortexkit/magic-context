@@ -1113,22 +1113,21 @@ fn lifecycle_context_writes_wait_briefly_for_an_external_writer() {
     let db = ContextDb::create_for_tests(&path).unwrap();
     let blocker = rusqlite::Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let start = std::time::Instant::now();
-    let held = db.with_connection(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
-            .map_err(|error| error.to_string())
+    // Check the busy policy on the same connection that takes the write
+    // below; the scheduler can delay either side of an elapsed-time check.
+    let wait_ms: i64 = db.with_connection(|conn| {
+        conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap()
     });
-    let waited = start.elapsed();
-    assert!(held.is_err(), "a held write lock was not reported");
-    // A collision waits a little, as the plugin's own writes do, instead
-    // of failing at once; a stuck writer stalls the thread only that long.
     assert!(
-        waited >= std::time::Duration::from_millis(200),
-        "gave up after {waited:?}"
+        (200..2_000).contains(&wait_ms),
+        "the shared context writer must use a brief busy retry timeout: {wait_ms} ms"
     );
-    assert!(
-        waited < std::time::Duration::from_secs(2),
-        "a held lock stalled the worker for {waited:?}"
+    let held = db.with_connection(|conn| conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK"));
+    assert_eq!(
+        held.unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy),
+        "a held write lock must be reported as busy"
     );
     blocker.execute_batch("ROLLBACK").unwrap();
     assert!(db

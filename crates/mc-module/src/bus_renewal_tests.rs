@@ -6,9 +6,12 @@ use std::process::{Command, Stdio};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
-// These tests await loopback events. This watchdog is not a grace, retry,
-// or handoff deadline; the policy timers are tested with paused time.
-const NATS_IO: Duration = Duration::from_secs(15);
+// These tests await loopback events. This watchdog only fails a hung exchange;
+// it is not a grace, retry, handoff deadline, or successful quiet window. The
+// 80-test file took 9.35 s on Linux (about 117 ms per test). Counting Windows
+// Arm as 25 times Linux gives about 2.93 s per test, so 180 s retains more than
+// 50 times that slow-machine allowance.
+const NATS_IO: Duration = Duration::from_secs(180);
 
 fn nats_address(ports: &std::path::Path) -> Option<std::net::SocketAddr> {
     let bytes = std::fs::read(ports).ok()?;
@@ -66,20 +69,29 @@ impl LocalNats {
             _dir: dir,
             addr: ([127, 0, 0, 1], 0).into(),
         };
-        server.addr = tokio::time::timeout(NATS_IO, async {
+        // Process startup and filesystem polling are real work. Keep both on a
+        // blocking thread with a real hang guard so a paused policy clock can
+        // neither expire this watchdog nor stand in for the ports-file event.
+        let (mut server, addr) = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + NATS_IO;
             loop {
                 if let Some(addr) = nats_address(&ports) {
-                    break addr;
+                    return (server, addr);
                 }
                 assert!(
                     server.child.try_wait().unwrap().is_none(),
                     "nats-server exited before writing its ports file"
                 );
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "nats-server reported its listening address"
+                );
+                std::thread::sleep(Duration::from_millis(20));
             }
         })
         .await
-        .expect("nats-server reported its listening address");
+        .expect("nats-server startup task panicked");
+        server.addr = addr;
         Some(server)
     }
 }
@@ -3463,7 +3475,9 @@ async fn an_unconfirmed_ack_is_reported_and_the_same_event_is_redelivered() {
             if let Some(delivery) = reader.next().await.unwrap() {
                 break delivery;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            // An empty pull is a completed request, not a delivery event. Start
+            // the next real pull immediately instead of sleeping to guess when
+            // the server might redeliver the unacknowledged message.
         }
     })
     .await

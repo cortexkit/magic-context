@@ -94,6 +94,7 @@ pub(crate) struct Reader<'a, C> {
     foreground: bool,
     inside: bool,
     disposition: AtomicU8,
+    retry_deadline: Mutex<Option<Instant>>,
 }
 
 impl<'a, C> Reader<'a, C> {
@@ -104,6 +105,7 @@ impl<'a, C> Reader<'a, C> {
             foreground,
             inside: false,
             disposition: AtomicU8::new(0),
+            retry_deadline: Mutex::new(None),
         }
     }
 
@@ -115,6 +117,14 @@ impl<'a, C> Reader<'a, C> {
         self.disposition.load(Ordering::Relaxed) == SKIPPED
     }
 
+    /// Time left on the last read's retry instruction, if there was one.
+    pub(crate) fn retry_remaining(&self) -> Option<Duration> {
+        self.retry_deadline
+            .lock()
+            .unwrap()
+            .map(|until| until.saturating_duration_since(Instant::now()))
+    }
+
     async fn read<T>(
         &self,
         session: &SessionRef,
@@ -122,6 +132,7 @@ impl<'a, C> Reader<'a, C> {
         call: impl Future<Output = Result<T, ClientError>>,
     ) -> Result<T, ClientError> {
         self.disposition.store(0, Ordering::Relaxed);
+        *self.retry_deadline.lock().unwrap() = None;
         let Some(state) = self.wait.0.upgrade() else {
             return call.await;
         };
@@ -135,50 +146,76 @@ impl<'a, C> Reader<'a, C> {
             } else if let Some((until, error)) = &slot.wait {
                 if Instant::now() < *until {
                     self.disposition.store(SKIPPED, Ordering::Relaxed);
+                    *self.retry_deadline.lock().unwrap() = Some(*until);
                     return Err(error.clone());
                 }
             }
             slot.generation
         };
-        // Never hold the lock over a runner call. An older in-flight reply
-        // must not replace a wait that was set while that call was outstanding.
+        // Never hold the lock over a runner call. A stale success cannot
+        // clear a newer wait, but a stale error with a retry time can extend it.
         drop(state);
         let answer = call.await;
         if let Some(state) = self.wait.0.upgrade() {
             let slot = &mut state.lock().unwrap().slots[operation as usize];
-            if slot.generation == generation {
-                match &answer {
-                    Ok(_) => slot.wait = None,
-                    Err(error) => {
-                        if let Some((cause, retry_after_ms)) = retry_hint(error) {
-                            let retry_at = Instant::now() + Duration::from_millis(retry_after_ms);
+            match &answer {
+                Ok(_) if slot.generation == generation => slot.wait = None,
+                Err(error) => {
+                    if let Some((cause, retry_after_ms)) = retry_hint(error) {
+                        let retry_at = Instant::now() + Duration::from_millis(retry_after_ms);
+                        if slot.generation == generation {
                             slot.generation += 1;
                             slot.wait = Some((retry_at, error.clone()));
-                            self.disposition.store(LOGGED, Ordering::Relaxed);
-                            tracing::warn!(
-                                session = %session.session,
-                                operation = operation.name(),
-                                %cause,
-                                retry_after_ms,
-                                ?retry_at,
-                                "ck-mc: session: waiting to retry a runner read"
-                            );
+                        } else if let Some((until, held_error)) = &mut slot.wait {
+                            if retry_at > *until {
+                                *until = retry_at;
+                                *held_error = error.clone();
+                                // A read may already have started after the
+                                // previous deadline expired. Its success must
+                                // not clear the extended wait.
+                                slot.generation += 1;
+                            }
+                        } else {
+                            *self.retry_deadline.lock().unwrap() = Some(retry_at);
+                            return answer;
                         }
+                        *self.retry_deadline.lock().unwrap() =
+                            slot.wait.as_ref().map(|wait| wait.0);
+                        self.disposition.store(LOGGED, Ordering::Relaxed);
+                        tracing::warn!(
+                            session = %session.session,
+                            operation = operation.name(),
+                            cause = %log_cause(cause),
+                            retry_after_ms,
+                            ?retry_at,
+                            "ck-mc: session: waiting to retry a runner read"
+                        );
                     }
                 }
-            } else if retry_hint_is_held(&answer, slot) {
-                self.disposition.store(LOGGED, Ordering::Relaxed);
+                _ => {}
             }
         }
         answer
     }
 }
 
-fn retry_hint_is_held<T>(answer: &Result<T, ClientError>, slot: &Slot) -> bool {
-    slot.wait.is_some()
-        && answer
-            .as_ref()
-            .is_err_and(|error| retry_hint(error).is_some())
+fn log_cause(cause: &str) -> String {
+    let mut output = String::new();
+    let mut remaining = 64;
+    for (index, ch) in cause.char_indices() {
+        let escaped = ch.escape_debug();
+        let width = escaped.clone().count();
+        // Budget the rendered characters, including the marker, without
+        // cutting an escape sequence in half.
+        let more = index + ch.len_utf8() < cause.len();
+        if width + usize::from(more) > remaining {
+            output.push('…');
+            break;
+        }
+        output.extend(escaped);
+        remaining -= width;
+    }
+    output
 }
 
 fn retry_hint(error: &ClientError) -> Option<(&str, u64)> {
@@ -341,5 +378,184 @@ mod tests {
                 .await,
             Err(refused())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_refusals_keep_the_later_deadline_in_either_order() {
+        for [first_ms, second_ms] in [[1_000, 10_000], [10_000, 1_000]] {
+            let capture = crate::test_log::capture();
+            let state = ReadWait::default();
+            let first = state.reader(&());
+            let second = state.handle().reader(&());
+            let session = SessionRef::new("test", "mock", "one");
+            let op = Operation::Entries;
+            let now = Instant::now();
+            let timed = |ms| {
+                let mut error = ClientError::refused(codes::TRANSIENT, format!("wait {ms}"));
+                error.detail = Some(serde_json::json!({"retry_after_ms": ms}));
+                error
+            };
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (finish, held) = tokio::sync::oneshot::channel();
+            let (second_answer, ()) = tokio::join!(
+                second.read::<()>(&session, op, async {
+                    started.send(()).unwrap();
+                    held.await.unwrap();
+                    Err(timed(second_ms))
+                }),
+                async {
+                    ready.await.unwrap();
+                    assert_eq!(
+                        first
+                            .read::<()>(&session, op, async { Err(timed(first_ms)) })
+                            .await,
+                        Err(timed(first_ms))
+                    );
+                    finish.send(()).unwrap();
+                },
+            );
+            assert_eq!(second_answer, Err(timed(second_ms)));
+            assert_eq!(
+                state.0.lock().unwrap().slots[op as usize].wait,
+                Some((now + Duration::from_secs(10), timed(10_000))),
+                "response order: {first_ms}, {second_ms}"
+            );
+            assert!(second.wait_logged());
+            let logs = capture.text();
+            assert_eq!(
+                logs.matches("waiting to retry a runner read").count(),
+                2,
+                "{logs}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_success_admitted_at_expiry_cannot_clear_a_concurrent_extension() {
+        let state = ReadWait::default();
+        let older = state.handle().reader(&());
+        let worker = state.reader(&());
+        let session = SessionRef::new("test", "mock", "one");
+        let op = Operation::Entries;
+        let mut long = refused();
+        long.detail.as_mut().unwrap()["retry_after_ms"] = 10_000.into();
+        let (old_started, old_ready) = tokio::sync::oneshot::channel();
+        let (finish_old, hold_old) = tokio::sync::oneshot::channel();
+        let (old_done, merged) = tokio::sync::oneshot::channel();
+        let (new_started, new_ready) = tokio::sync::oneshot::channel();
+        let (finish_new, hold_new) = tokio::sync::oneshot::channel();
+        let (old_answer, new_answer, ()) = tokio::join!(
+            async {
+                let answer = older
+                    .read::<()>(&session, op, async {
+                        old_started.send(()).unwrap();
+                        hold_old.await.unwrap();
+                        Err(long.clone())
+                    })
+                    .await;
+                old_done.send(()).unwrap();
+                answer
+            },
+            async {
+                old_ready.await.unwrap();
+                assert_eq!(
+                    worker
+                        .read::<()>(&session, op, async { Err(refused()) })
+                        .await,
+                    Err(refused())
+                );
+                tokio::time::advance(Duration::from_secs(1)).await;
+                worker
+                    .read(&session, op, async {
+                        new_started.send(()).unwrap();
+                        hold_new.await.unwrap();
+                        Ok(1)
+                    })
+                    .await
+            },
+            async {
+                new_ready.await.unwrap();
+                finish_old.send(()).unwrap();
+                merged.await.unwrap();
+                finish_new.send(()).unwrap();
+            },
+        );
+        assert_eq!(old_answer, Err(long.clone()));
+        assert_eq!(new_answer, Ok(1));
+        assert_eq!(
+            worker
+                .read::<()>(&session, op, async { panic!("the extension was cleared") })
+                .await,
+            Err(long)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_refusal_after_a_successful_setup_cannot_create_a_wait() {
+        let state = ReadWait::default();
+        let worker = state.reader(&());
+        let background = state.handle().reader(&());
+        let session = SessionRef::new("test", "mock", "one");
+        let op = Operation::Entries;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, held) = tokio::sync::oneshot::channel();
+        let (answer, ()) = tokio::join!(
+            background.read::<()>(&session, op, async {
+                started.send(()).unwrap();
+                held.await.unwrap();
+                Err(refused())
+            }),
+            async {
+                ready.await.unwrap();
+                state.begin_setup();
+                assert_eq!(worker.read(&session, op, async { Ok(1) }).await, Ok(1));
+                state.end_setup();
+                finish.send(()).unwrap();
+            },
+        );
+        assert_eq!(answer, Err(refused()));
+        assert!(!background.wait_logged());
+        assert_eq!(worker.read(&session, op, async { Ok(2) }).await, Ok(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runner_cause_is_escaped_and_bounded_in_the_wait_log() {
+        let capture = crate::test_log::capture();
+        let state = ReadWait::default();
+        let reader = state.reader(&());
+        let session = SessionRef::new("test", "mock", "one");
+        let cause = format!(
+            "runner-line-one\nRunner index does not match the window.\x1b{}",
+            "x".repeat(16 * 1024)
+        );
+        let mut error = refused();
+        let detail = error.detail.as_mut().unwrap();
+        detail["cause"] = cause.into();
+        detail["runner_private"] = "OTHER_DETAIL_SENTINEL".into();
+        let _ = reader
+            .read::<()>(&session, Operation::Entries, async { Err(error) })
+            .await;
+        let log = capture.text();
+        assert_eq!(log.lines().count(), 1);
+        let field = log.split_once("cause=").unwrap().1;
+        let value = field.split_once(" retry_after_ms=").unwrap().0;
+        assert!(value.starts_with(r"runner-line-one\nRunner index"));
+        assert!(value.contains(r"\u{1b}"));
+        assert!(value.ends_with('…'));
+        assert!(value.chars().count() <= 64);
+        assert!(!log.contains("xxxxxxxx"));
+        assert!(!log.contains("OTHER_DETAIL_SENTINEL"));
+    }
+
+    #[test]
+    fn runner_cause_uses_character_boundaries_and_whole_escapes() {
+        let exact = "界".repeat(64);
+        assert_eq!(log_cause(&exact), exact);
+        assert_eq!(log_cause(&(exact + "界")), format!("{}…", "界".repeat(63)));
+        assert_eq!(
+            log_cause(&format!("{}\n", "a".repeat(63))),
+            format!("{}…", "a".repeat(63))
+        );
+        assert_eq!(log_cause("\r\t\0\u{2028}"), r"\r\t\0\u{2028}");
     }
 }

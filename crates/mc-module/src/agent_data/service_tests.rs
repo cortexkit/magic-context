@@ -2,9 +2,11 @@
 //! op lock, and the three reads.
 
 use std::collections::{HashMap, HashSet};
+use std::future::{poll_fn, Future};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::Duration;
 
 use contract::busy::BusyReply;
@@ -971,59 +973,44 @@ async fn a_second_request_for_a_cut_waits_then_replays_or_runs_on_the_resulting_
     let prepare = cut_request(Op::Prepare, CUT, &["r1"]);
     let abort = cut_request(Op::Abort, CUT, &["r1"]);
     let elsewhere = cut_request(Op::Abort, OTHER_CUT, &["r1"]);
-    let (started, started_rx) = tokio::sync::watch::channel(false);
-    let wait_started = || {
-        let mut started = started_rx.clone();
-        async move {
-            started.wait_for(|started| *started).await.unwrap();
-        }
-    };
+    let (started, started_rx) = tokio::sync::oneshot::channel();
     let (go, go_rx) = tokio::sync::oneshot::channel::<()>();
-    let repeat_done = AtomicBool::new(false);
-    let abort_done = AtomicBool::new(false);
     let abort_saw = Mutex::new(None);
     let first = service.keyed(&journal, &prepare, |cut| async move {
         assert!(cut.is_none());
-        started.send(true).unwrap();
+        started.send(()).unwrap();
         go_rx.await.unwrap();
         Ok(Done::reply(&json!({"items": [], "external": []})))
     });
-    let repeat = async {
-        wait_started().await;
-        let reply = service
-            .keyed(&journal, &prepare, |_| async {
-                panic!("a repeat never runs the op again")
-            })
-            .await;
-        repeat_done.store(true, Ordering::SeqCst);
-        reply
-    };
-    let later = async {
-        wait_started().await;
-        let reply = service
-            .keyed(&journal, &abort, |cut| async {
-                *abort_saw.lock().unwrap() = cut.map(|cut| cut.step);
-                Ok(Done::reply(&json!({})))
-            })
-            .await;
-        abort_done.store(true, Ordering::SeqCst);
-        reply
-    };
-    let release = async {
-        wait_started().await;
-        // Another cut is not held up by this one.
-        let other = service
-            .keyed(&journal, &elsewhere, |_| async {
-                Ok(Done::reply(&json!({})))
-            })
-            .await;
-        assert_eq!(other.unwrap(), b"{}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!repeat_done.load(Ordering::SeqCst), "the repeat waited");
-        assert!(!abort_done.load(Ordering::SeqCst), "the abort waited");
+    let requests = async {
+        started_rx.await.unwrap();
+        let repeat = service.keyed(&journal, &prepare, |_| async {
+            panic!("a repeat never runs the op again")
+        });
+        let later = service.keyed(&journal, &abort, |cut| async {
+            *abort_saw.lock().unwrap() = cut.map(|cut| cut.step);
+            Ok(Done::reply(&json!({})))
+        });
+        let other = service.keyed(&journal, &elsewhere, |_| async {
+            Ok(Done::reply(&json!({})))
+        });
+        tokio::pin!(repeat, later, other);
+        // All three operation bodies are synchronous, so only a cut lock
+        // can keep one pending while the first prepare holds its lock.
+        poll_fn(|cx| {
+            assert!(repeat.as_mut().poll(cx).is_pending(), "the repeat waited");
+            assert!(later.as_mut().poll(cx).is_pending(), "the abort waited");
+            match other.as_mut().poll(cx) {
+                Poll::Ready(reply) => assert_eq!(reply.unwrap(), b"{}"),
+                Poll::Pending => panic!("another cut must not wait for the first prepare"),
+            }
+            Poll::Ready(())
+        })
+        .await;
         go.send(()).unwrap();
+        tokio::join!(repeat, later)
     };
-    let (first, repeat, later, ()) = tokio::join!(first, repeat, later, release);
+    let (first, (repeat, later)) = tokio::join!(first, requests);
     let first = first.unwrap();
     assert_eq!(first, br#"{"external":[],"items":[]}"#);
     assert_eq!(repeat.unwrap(), first);

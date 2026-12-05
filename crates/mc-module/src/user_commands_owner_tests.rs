@@ -1197,36 +1197,48 @@ fn dreamer_sees_the_project(owner: &Owner) {
         .unwrap();
 }
 
-/// Wait for a dreamer run started in the background to end.
-async fn run_ended(conn: &Connection, run: i64) -> String {
-    for _ in 0..200 {
-        let outcome: Option<String> = conn
-            .query_row(
+fn watch_dreamer_unlock(owner: &Owner) -> tokio::task::JoinHandle<()> {
+    use rusqlite::hooks::Action;
+    let (deleted, release) = std::sync::mpsc::channel();
+    owner
+        .module
+        .context_store()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.update_hook(Some(move |action: Action, _: &str, table: &str, _: i64| {
+                if action == Action::SQLITE_DELETE && table == "dream_locks" {
+                    let _ = deleted.send(());
+                }
+            }))
+            .unwrap();
+        });
+    tokio::task::spawn_blocking(move || {
+        release
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the completed dreamer run must delete its owner's lock");
+    })
+}
+
+async fn run_ended(owner: &Owner, run: i64, unlocked: tokio::task::JoinHandle<()>) -> String {
+    unlocked.await.unwrap();
+    // The hook runs inside the DELETE. Read through the same shared
+    // writer's mutex so its statement finishes before inspecting the rows.
+    owner
+        .module
+        .context_store()
+        .unwrap()
+        .with_connection(|conn| {
+            let held: i64 = conn
+                .query_row("SELECT COUNT(*) FROM dream_locks", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(held, 0, "the completed run's lock was not released");
+            conn.query_row(
                 "SELECT outcome FROM dream_task_runs WHERE id = ?1 AND ended_at IS NOT NULL",
                 [run],
                 |row| row.get(0),
             )
-            .unwrap_or(None);
-        if let Some(outcome) = outcome {
-            return outcome;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("dreamer run {run} did not end");
-}
-
-/// Wait until the project's lock is released.
-async fn unlocked(conn: &Connection) {
-    for _ in 0..200 {
-        let held: i64 = conn
-            .query_row("SELECT COUNT(*) FROM dream_locks", [], |row| row.get(0))
-            .unwrap();
-        if held == 0 {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("the project's lock was not released");
+            .expect("the run outcome must be durable before its owner is unlocked")
+        })
 }
 
 #[tokio::test]
@@ -1267,6 +1279,7 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
         "Runs the task \"Shorten memory cues\" for this project now; it counts as the task's scheduled run.",
         "{shorten}"
     );
+    let unlocked = watch_dreamer_unlock(&owner);
     let (preview, answer) = owner
         .apply("dreamer_run_now", project(), args.clone(), "now-1")
         .await;
@@ -1279,8 +1292,7 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
     let run = answer["facts"][0]["value"].as_f64().unwrap() as i64;
     // No memory needs classifying, so the run has nothing to do; it settles
     // the task's schedule as a scheduled run would.
-    assert_eq!(run_ended(&conn, run).await, "nothing_to_do");
-    unlocked(&conn).await;
+    assert_eq!(run_ended(&owner, run, unlocked).await, "nothing_to_do");
     let (status, last_run_at, failures): (String, Option<i64>, i64) = conn
         .query_row(
             "SELECT last_status, last_run_at, failures FROM dream_schedules
@@ -1359,6 +1371,7 @@ async fn restart_retry_run_now_preview_and_reply_explain_the_remaining_budget() 
         params![prior, journal],
     )
     .unwrap();
+    let unlocked = watch_dreamer_unlock(&owner);
     let (preview, answer) = owner
         .apply("dreamer_run_now", project(), args, "retry-now")
         .await;
@@ -1366,7 +1379,7 @@ async fn restart_retry_run_now_preview_and_reply_explain_the_remaining_budget() 
     assert_eq!(answer["outcome"], "started");
     assert_eq!(answer["facts"][1]["label"], wording);
     let run = answer["facts"][0]["value"].as_f64().unwrap() as i64;
-    assert_eq!(run_ended(&conn, run).await, "nothing_to_do");
+    assert_eq!(run_ended(&owner, run, unlocked).await, "nothing_to_do");
 }
 
 /// The wire bodies apps can build against, from these handlers on a
@@ -1564,12 +1577,12 @@ async fn real_handler_samples() -> BTreeMap<String, String> {
             .unwrap(),
     );
     conn.execute("DELETE FROM dream_locks", []).unwrap();
+    let unlocked = watch_dreamer_unlock(&owner);
     let (preview, answer) = owner
         .apply("dreamer_run_now", project(), task, "sample-dreamer-run-now")
         .await;
     let started = answer["facts"][0]["value"].as_f64().unwrap() as i64;
-    run_ended(&conn, started).await;
-    unlocked(&conn).await;
+    run_ended(&owner, started, unlocked).await;
     samples.insert("dreamer-run-now-preview.json".into(), preview);
     samples.insert("dreamer-run-now-run.json".into(), answer);
     let to_value = |error: wire::ErrorBody| serde_json::to_value(error).unwrap();
