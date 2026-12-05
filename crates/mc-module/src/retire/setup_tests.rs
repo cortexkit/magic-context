@@ -446,3 +446,107 @@ async fn a_setup_for_an_agent_entorhinal_reports_gone_records_no_stamp() {
     assert_eq!(f.client.asked("context.session"), 1);
     assert_eq!(f.rows(), Vec::<(String, String, String)>::new());
 }
+
+/// A first turn an earlier module process sent for a chat that a retire is
+/// deciding at the chat's next Setup is not followed: the gate refuses that
+/// Setup before it is queued (`Module::setup`), and the session worker
+/// checks the gate again before it runs a queued Setup, so the follow that
+/// a loaded chat's Setup starts (after `record_setup`) is never reached, and
+/// the record is left as it was. Once the hold is gone, the same chat's next
+/// Setup follows it, which shows the record is one a Setup would follow.
+#[tokio::test]
+async fn a_chat_a_retire_holds_follows_no_first_turn_at_its_setup() {
+    use crate::retire::Host;
+    use crate::summary::two_pass::turn_one;
+
+    let f = Fixture::new();
+    let mut chat = route("head-1", Some(AGENT));
+    chat.project = Some(crate::route::Project {
+        id: "project-1".into(),
+        root: "/work/project".into(),
+    });
+    let module = f.module();
+    // The chat is loaded: the next Setup reaches the loaded session.
+    module.setup(chat.clone(), request("head")).unwrap();
+    module.idle(&chat.session).await.unwrap();
+
+    // A first turn an earlier process sent and never read, listed as a new
+    // process lists such records when it starts.
+    let db = ContextDb::open(&f.dir.path().join("context.db")).unwrap();
+    let pack = crate::summary::prompts::SummaryPrompts::for_context(
+        f.store().memory_context(&chat.session).as_ref(),
+    )
+    .unwrap()
+    .categories
+    .pack()
+    .map(str::to_owned);
+    let shape = turn_one::Shape {
+        chunk_tokens: 10_000,
+        memory_enabled: true,
+        route_key: "test/model".into(),
+        child_harness: chat.session.harness.clone(),
+        context_window: 400_000,
+        output_tokens: 32_000,
+        memory_pack: pack,
+        source_digest: "digest".into(),
+        ..turn_one::Shape::default()
+    };
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        let send = turn_one::allocate(
+            conn,
+            &turn_one::SendInput {
+                project: "project-1",
+                session: &chat.session.session,
+                harness: &chat.session.harness,
+                carrier: &format!("ck-mc:{}", chat.session.runner),
+                chunk: (1, 4),
+                model: json!({"provider": "test", "model": "model", "variant": null, "decision": "d"}),
+                child: "child",
+                shape: &shape,
+            },
+            crate::summary::run::now_ms(),
+        )?;
+        turn_one::dispatched(
+            conn,
+            &send.stage_key,
+            "child",
+            "run-1",
+            "identity",
+            &turn_one::Sent::default(),
+        )?;
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.moduleRun', 'an earlier process')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    crate::summary::follow::read_at_start(&db);
+    let record = || {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT state, json_extract(request_json, '$.recoveryVisits') FROM memory_stage_attempts WHERE stage = 'turn_one'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+        })
+        .unwrap()
+    };
+
+    // A retire decides the chat: its Setup is refused, and the record is
+    // not touched.
+    let retire = module.retire().unwrap();
+    assert!(retire.host.hold_deciding(&chat.session.session));
+    let refused = module.setup(chat.clone(), request("head")).unwrap_err();
+    assert!(
+        matches!(refused, crate::module::ModuleError::Gated(_)),
+        "{refused:?}"
+    );
+    assert_eq!(record(), ("dispatched".into(), None));
+
+    // The retire leaves the chat stored: its next Setup follows the record.
+    retire.host.release(&chat.session.session);
+    module.setup(chat.clone(), request("head")).unwrap();
+    module.idle(&chat.session).await.unwrap();
+    assert_eq!(record().1, Some(1), "the Setup followed the record");
+}
