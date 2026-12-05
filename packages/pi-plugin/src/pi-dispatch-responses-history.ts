@@ -211,13 +211,28 @@ export function piResponsesAssistantTexts(
 		!Array.isArray(payload.items)
 	)
 		return texts;
-	// Codex rejects hidden-only native replay, then sanitizes its block fallback
-	// too. Empty output_text parts need not bind one-to-one to prepared blocks:
+	// Oh My Pi never replays a turn whose stored items hold no visible output
+	// (only reasoning and white-space messages), whether the request replays
+	// stored items (warm) or rebuilds turns from their blocks (cold): its replay
+	// sanitizer returns nothing for such a hidden-empty turn, and the turn is
+	// rebuilt from its blocks through a fallback sanitizer that drops every
+	// message without visible text. Codex does the same. The rule is the same
+	// in every version read: pi-ai utils.ts
+	// sanitizeOpenAIResponsesAssistantHistoryItemsForReplay and
+	// sanitizeOpenAIResponsesAssistantFallbackItemsForReplay, used by
+	// buildResponsesInput in openai-shared.ts (17.1.7 :1679-1740, 18.2.6
+	// :2058-2128, 18.19.0 :2370-2475, 19.4.3 :2502-2609). Another model
+	// receives the rebuilt white-space message and never reaches this point.
+	// Empty output_text parts need not bind one-to-one to prepared blocks:
 	// neither representation produces a visible row. Include demoted thinking in
 	// the visible check so reasoning converted into text is not treated as blank.
 	if (
 		host === "omp" &&
-		model.api === "openai-codex-responses" &&
+		[
+			"openai-responses",
+			"azure-openai-responses",
+			"openai-codex-responses",
+		].includes(model.api ?? "") &&
 		texts.every((text) => !/\S/u.test(JSON.parse(text)[0])) &&
 		payload.items.every((value) => {
 			const item = object(value);
