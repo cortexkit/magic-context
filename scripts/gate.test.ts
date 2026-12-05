@@ -325,7 +325,10 @@ test("shared Bun checks select exact package paths rather than archived scratch 
     expect(compiled).toContain("bun test ./scripts/ci-dists.test.ts");
     expect(pins).toContain("cd packages/e2e-tests");
     expect(pins).toContain("bun test ./tests/opencode2/pins.test.ts");
-    expect(layout).toContain("bun test scripts/audit-packed-packages.test.ts");
+    // Both run from the repository root, where a plain argument is a filter
+    // that would also run copies of these files under target/.
+    expect(layout).toContain("bun test ./scripts/audit-packed-packages.test.ts");
+    expect(layout).toContain("bun test ./scripts/ci-artifact-workflow.test.ts");
 });
 
 async function scratch<T>(body: (path: string) => Promise<T>): Promise<T> {
