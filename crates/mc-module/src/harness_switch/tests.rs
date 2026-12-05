@@ -85,6 +85,9 @@ struct Lists {
     sends: AtomicUsize,
     /// How many summary models were asked for: one per summary run started.
     selects: AtomicUsize,
+    /// Whether the summary model question answers now; while false the run
+    /// that asked waits, in flight.
+    selects_open: watch::Sender<bool>,
 }
 
 impl Default for Lists {
@@ -104,6 +107,7 @@ impl Default for Lists {
             applied_reads: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
             selects: AtomicUsize::new(0),
+            selects_open: watch::channel(true).0,
         }
     }
 }
@@ -215,6 +219,8 @@ impl Router for Runner {
     ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
         // No summary model: a summary run a wrap-up starts ends at once.
         self.0.selects.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.0.selects_open.subscribe();
+        let _ = open.wait_for(|open| *open).await;
         Err(crate::routing::RouteError {
             code: "routing_unavailable".into(),
             message: "the test runner routes nothing".into(),

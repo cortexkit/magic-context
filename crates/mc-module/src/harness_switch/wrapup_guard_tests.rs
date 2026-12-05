@@ -109,25 +109,32 @@ async fn a_repeat_on_a_chat_brought_up_already_reads_nothing() {
     assert_eq!(fixture.lists.applied_reads.load(Ordering::SeqCst), applied);
 }
 
-/// Only a freshly accepted target starts a summary run at once. After a
-/// restart the same target is found saved: it keeps its own retry schedule
-/// and no run starts on the call.
+/// Only a freshly accepted target starts a summary run at once. Here the
+/// first run is still in flight when the module restarts, so the saved
+/// target has no failed attempt and no retry yet: the same target found
+/// saved after the restart is not fresh, and the call starts no run (the
+/// chat's own timers take it from there).
 #[tokio::test]
 async fn a_saved_target_found_after_a_restart_starts_no_run() {
     let _serial = SERIAL.lock().await;
     let mut fixture = cold_chat().await;
+    fixture.lists.selects_open.send_replace(false);
     assert_eq!(
         settle_wrapup(&fixture, "w1").await.unwrap()["outcome"],
         "scheduled"
     );
-    fixture.module.idle(&source()).await.unwrap();
-    let runs = fixture.lists.selects.load(Ordering::SeqCst);
-    assert!(runs > 0, "the accepted target started its run");
+    // The accepted target's run has asked for its model and waits.
+    while fixture.lists.selects.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
     fixture.restart();
     assert_eq!(
         settle_wrapup(&fixture, "w2").await.unwrap()["outcome"],
         "scheduled"
     );
-    fixture.module.idle(&source()).await.unwrap();
-    assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), runs);
+    // A run the call started would ask for its model on its own task.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 1);
 }
