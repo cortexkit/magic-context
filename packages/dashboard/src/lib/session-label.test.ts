@@ -32,6 +32,11 @@ describe("runNameLabel", () => {
       expect(runNameLabel(raw)).toEqual({ name: raw, owner: null, id: null, tooltip: raw });
     }
   });
+
+  test("an inherited object property is not a recognized run kind", () => {
+    const raw = "alfonso:constructor-session";
+    expect(runNameLabel(raw)).toEqual({ name: raw, owner: null, id: null, tooltip: raw });
+  });
 });
 
 describe("sessionLabel", () => {

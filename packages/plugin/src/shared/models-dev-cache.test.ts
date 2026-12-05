@@ -14,6 +14,7 @@ import * as harnessState from "./harness";
 import {
     clearModelsDevCache,
     getModelsDevCacheState,
+    getSdkBelowFloorProducerHint,
     getSdkContextLimit,
     getSdkInputLimit,
     getSdkWindowGeometry,
@@ -407,6 +408,141 @@ describe("models-dev-cache (SDK-only)", () => {
         expect(getSdkContextLimit("ollama-cloud", "gemma3:27b")).toBe(131072);
         // Unknown tagged model with no tag-less base stays undefined.
         expect(getSdkContextLimit("ollama-cloud", "nonexistent:cloud")).toBeUndefined();
+    });
+
+    test("keeps below-floor producer hints out of session geometry and persisted limits", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([
+                {
+                    id: "local",
+                    models: {
+                        small: { limit: { context: 16_384, input: 12_000, output: 2_048 } },
+                        tiny: { limit: { input: 1 } },
+                    },
+                },
+            ]),
+        );
+        expect(getSdkBelowFloorProducerHint("local", "small:latest")).toEqual({
+            context: 16_384,
+            input: 12_000,
+            output: 2_048,
+        });
+        expect(getSdkBelowFloorProducerHint("local", "tiny")?.input).toBe(1);
+        expect(getSdkContextLimit("local", "small")).toBeUndefined();
+        expect(getSdkInputLimit("local", "small")).toBeUndefined();
+        expect(getSdkWindowGeometry("local", "small")).toBeUndefined();
+        expect(resolveHistorianProducerLimits("local/small")).toEqual({});
+        clearModelsDevCache();
+        expect(getSdkBelowFloorProducerHint("local", "small")).toBeUndefined();
+    });
+
+    test("only positive integer context or input values form a below-floor hint", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([
+                {
+                    id: "local",
+                    models: {
+                        invalid: { limit: { context: 0, input: -1, output: 2_048 } },
+                        fractional: { limit: { context: 16_384.5 } },
+                        outputOnly: { limit: { output: 2_048 } },
+                        "small:exact": { limit: { context: 100_000 } },
+                        small: { limit: { context: 16_384 } },
+                    },
+                },
+            ]),
+        );
+        for (const id of ["invalid", "fractional", "outputOnly", "small:exact"]) {
+            expect(getSdkBelowFloorProducerHint("local", id)).toBeUndefined();
+        }
+    });
+
+    test("latest catalog row replaces a hint without changing sane merge behavior", async () => {
+        const publish = (context: number, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(
+                makeClient([
+                    { id: "local", models: { model: { limit: { context, output: 2_048 } } } },
+                ]),
+                { mode },
+            );
+        await publish(16_384, "replace");
+        expect(getSdkBelowFloorProducerHint("local", "model")?.context).toBe(16_384);
+        await publish(100_000, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model")).toBeUndefined();
+        const geometry = getSdkWindowGeometry("local", "model");
+        expect(geometry?.derivation.window).toBe(100_000);
+        await publish(6_748, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model")).toBeUndefined();
+        expect(getSdkWindowGeometry("local", "model")).toEqual(geometry);
+        await publish(0, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model")).toBeUndefined();
+        expect(getSdkWindowGeometry("local", "model")).toEqual(geometry);
+    });
+
+    test("an exact catalog row owns its key even when a parent declares a mode with that name", async () => {
+        const parent = {
+            limit: { context: 8_192 },
+            experimental: { modes: { fast: {}, slow: {} } },
+        };
+        const exact = { limit: { context: 9_000 } };
+        const publish = (models: Record<string, unknown>, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(makeClient([{ id: "local", models }]), { mode });
+        // The parent arrives after the exact model, both in the same response and on a merge.
+        await publish({ "model-fast": exact, model: parent }, "replace");
+        expect(getSdkBelowFloorProducerHint("local", "model-fast")?.context).toBe(9_000);
+        expect(getSdkBelowFloorProducerHint("local", "model-slow")?.context).toBe(8_192);
+        await publish({ model: { ...parent, limit: { context: 7_000 } } }, "merge");
+        expect(getSdkBelowFloorProducerHint("local", "model-fast")?.context).toBe(9_000);
+        expect(getSdkBelowFloorProducerHint("local", "model-slow")?.context).toBe(7_000);
+    });
+
+    test("keeps a sane cached mode when a merge reports its parent below the floor", async () => {
+        const publish = (context: number, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(
+                makeClient([
+                    {
+                        id: "local",
+                        models: {
+                            model: { limit: { context }, experimental: { modes: { fast: {} } } },
+                        },
+                    },
+                ]),
+                { mode },
+            );
+        await publish(64_000, "replace");
+        await publish(8_192, "merge");
+        expect(getSdkWindowGeometry("local", "model-fast")?.derivation.window).toBe(64_000);
+        expect(getSdkBelowFloorProducerHint("local", "model-fast")).toBeUndefined();
+    });
+
+    test("a full refresh removes unlisted exact and mode hints", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([
+                {
+                    id: "local",
+                    models: {
+                        small: {
+                            limit: { context: 16_384 },
+                            experimental: { modes: { fast: {} } },
+                        },
+                    },
+                },
+            ]),
+        );
+        for (const id of ["small", "small-fast"])
+            expect(getSdkBelowFloorProducerHint("local", id)?.context).toBe(16_384);
+        await refreshModelLimitsFromApi(
+            makeClient([{ id: "local", models: { different: { limit: { context: 48_000 } } } }]),
+        );
+        for (const id of ["small", "small-fast"])
+            expect(getSdkBelowFloorProducerHint("local", id)).toBeUndefined();
+    });
+
+    test("a synthesized draft row is not a host catalog hint", async () => {
+        await refreshModelLimitsFromApi(
+            makeClient([{ id: "local", models: { small: { limit: { context: 16_384 } } } }]),
+            { mode: "merge", draftOnlyModelKey: "local/small" },
+        );
+        expect(getSdkBelowFloorProducerHint("local", "small")).toBeUndefined();
     });
 
     describe("sanity bounds [20k, 3M]", () => {

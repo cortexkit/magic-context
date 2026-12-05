@@ -1,176 +1,258 @@
-/**
- * Per-subcommand `--help` / `-h` text for the CLI.
- *
- * `main()` checks for a help flag before it runs a command, so asking for help
- * never starts the doctor, the setup wizard, or a database operation. The
- * doctor subcommands whose runners already print their own help (`migrate`,
- * `migrate-session`, `repair-db`) are left to those runners.
- */
+import { HARNESS_NAMES } from "../adapters/types";
 
-const HELP_FLAGS = new Set(["--help", "-h"]);
-
-export function hasHelpFlag(args: readonly string[]): boolean {
-    return args.some((arg) => HELP_FLAGS.has(arg));
+interface CommandHelp {
+    description: string;
+    writes?: string;
+    details?: string;
+    options?: Record<string, string>;
+    required?: string;
+    positionals?: number;
 }
 
-/** Doctor subcommands whose own runner handles `--help`. */
-export const DOCTOR_SUBCOMMANDS_WITH_OWN_HELP: ReadonlySet<string> = new Set([
-    "migrate",
-    "migrate-session",
-    "repair-db",
-    "git-fts-map",
-]);
+const harnessOption = `--harness <${Object.keys(HARNESS_NAMES).join("|")}>`;
+const selectHarness = "Target OpenCode (1 or 2), Pi, or Oh My Pi. Omit to detect installed hosts.";
 
-const HARNESS_LINES = [
-    "  Harness selection:",
-    "    --harness opencode    Target OpenCode only",
-    "    --harness pi          Target Pi only",
-    "    --harness omp         Target Oh My Pi (OMP) only",
-    "    (default: auto-detect, prompt if multiple installed)",
-];
+const mergeIdentityHelp: CommandHelp = {
+    description:
+        "List split project identities, or preview a merge from one identity into another.",
+    writes: "An applied merge backs up context.db and the project identity files, then updates them. Close all hosts first.",
+    options: {
+        "--from <identity-or-folder>":
+            "Choose the source identity or the folder it used to identify.",
+        "--to <identity>": "Choose the receiving identity. Use with --from.",
+        "--apply": "Perform the merge instead of just previewing it.",
+        "--force": "Allow a target that cannot be found on this machine.",
+        "--verbose": "List every missing source folder and orphaned identity file.",
+        "--db <path>": "Use this context.db instead of the shared one.",
+        "--host-db <path>": "Read session directories from this OpenCode database.",
+        "--backup-root <dir>": "Put the backup under this directory.",
+        "--dry-run": "Preview without writing (the default with --from and --to).",
+        "--yes": "Same as --apply.",
+    },
+};
 
-export const SETUP_HELP = [
-    "",
-    "  Usage: magic-context setup [--harness opencode|pi|omp] [--dry-run] [--dashboard|--no-dashboard]",
-    "",
-    "  Interactive setup wizard: registers the Magic Context plugin with the",
-    "  selected harness and writes its Magic Context config. Afterwards it offers",
-    "  to install the Magic Context Dashboard desktop app (interactive runs only).",
-    "",
-    "  Options:",
-    "    --dry-run             Preview the wizard without writing any files",
-    "    --dashboard           Install or update the dashboard without asking",
-    "    --no-dashboard        Skip the dashboard offer",
-    ...HARNESS_LINES,
-    "",
-].join("\n");
+export const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
+    "": {
+        description:
+            "Set up and maintain Magic Context. Run with npx @cortexkit/magic-context@latest. Add --help to any command to see its options.",
+        details: "With no command (or with help), show this overview.",
+        options: { "--version, -v": "Print the CLI version and exit." },
+    },
+    setup: {
+        description: "Set up Magic Context for OpenCode, Pi, or Oh My Pi.",
+        writes: "Registers the plugin, updates host and Magic Context settings, creates context.db if needed, and offers to install the Dashboard app.",
+        options: {
+            [harnessOption]: selectHarness,
+            "--dry-run": "Preview setup without writing files.",
+            "--dashboard": "Install or update the Dashboard without asking.",
+            "--no-dashboard": "Skip the Dashboard offer.",
+        },
+    },
+    doctor: {
+        description: "Check installed hosts and fix configuration issues.",
+        writes: "Can update host and Magic Context settings, clear plugin caches, and finish interrupted session migrations in context.db and session files.",
+        options: {
+            [harnessOption]: selectHarness,
+            "--fix":
+                "Repair supported store or config issues on OpenCode 1 and 2 and Pi, and clear stale plugin caches on OpenCode 2 and Pi. Oh My Pi repairs need --force.",
+            "--force":
+                "Clear plugin caches even when current on OpenCode 1 and 2; on Pi, repair settings and force cache cleanup; on Oh My Pi, repair host and Magic Context settings.",
+            "--clear":
+                "Choose which installed hosts’ plugin caches to delete, then confirm (all hosts).",
+            "--verbose": "Print long listings in full (OpenCode 1 and 2).",
+            "--issue": "Collect diagnostics and open a GitHub issue (all hosts).",
+            "--report <path>":
+                "Write diagnostic files to this path without prompting, instead of opening an issue (all hosts; implies --issue).",
+            "--check-v22-backfill":
+                "Show the status of the shared memory database upgrade (all hosts).",
+            "--retry-v22-backfill": "Retry failed memory upgrade rows in context.db (all hosts).",
+            "--rekey-v22-dir-identity <path>":
+                "Update old folder-based project keys in context.db (all hosts).",
+        },
+    },
+    "doctor store": { description: "Manage the shared Magic Context database." },
+    "doctor store init": {
+        description:
+            "Create the shared Magic Context database without a host. Existing databases are reported without changes. Respects XDG_DATA_HOME and MAGIC_CONTEXT_STORAGE_DIR.",
+        writes: "Creates context.db and its parent directory if they do not exist.",
+    },
+    "doctor single-store": {
+        description:
+            "Move data into the shared database or restore missing session history after the move.",
+    },
+    "doctor single-store migrate": {
+        description:
+            "Move Rust mode data from store.db to context.db. Quit all hosts and stop the Magic Context service first (`ck stop magic-context`).",
+        writes: "Backs up both databases, merges data into context.db, and removes the moved data from store.db.",
+        options: {
+            "--ck-mc <path>": "Use this Magic Context engine executable.",
+            "--backup-root <dir>":
+                "Put the backup under this directory (default: backups under the data directory).",
+            "--dry-run": "Check the migration on scratch copies without changing either database.",
+            "--skip-foreign": "Leave rows from another context database only in the backup.",
+            "--prefer <project>=store|context":
+                "Choose which database wins for a disputed project (repeatable).",
+            "--prefer-history <session>=store|context":
+                "Choose which copy of a session’s history to keep (repeatable).",
+            "--accept-id-change": "Allow memory IDs in Claude Code sessions to change.",
+        },
+    },
+    "doctor single-store repair-history": {
+        description:
+            "Preview recovery of missing session history from a single-store migration backup.",
+        writes: "With --apply, backs up the current databases and restores history in context.db.",
+        required: "--from-backup <dir>",
+        options: {
+            "--from-backup <dir>": "Read from this migration backup (required).",
+            "--session <id>": "Limit recovery to this session (repeatable).",
+            "--ck-mc <path>": "Use this Magic Context engine executable.",
+            "--backup-root <dir>": "Put the new backup under this directory.",
+            "--apply": "Restore the history instead of only previewing the changes.",
+            "--live":
+                "Allow repair even if hosts hold the databases; requires --apply and at least one --session.",
+        },
+    },
+    "doctor merge-identities": mergeIdentityHelp,
+    "doctor merge-identity": {
+        ...mergeIdentityHelp,
+        description: `Alias for doctor merge-identities. ${mergeIdentityHelp.description}`,
+    },
+    "doctor project-ids": { description: "Plan or apply registered project identity cutover." },
+    "doctor project-ids plan": {
+        description:
+            "Plan registered project identity cutover online without changing either store.",
+        options: {
+            "--db <path>": "Use this context.db instead of the shared one.",
+            "--host-db <path>": "Read session directories from this OpenCode database.",
+        },
+    },
+    "doctor project-ids apply": {
+        description: "Apply an offline project identity cutover plan.",
+        required: "[--check] <plan>",
+        positionals: 1,
+        options: {
+            "--check": "Check cutover preconditions without writing.",
+            "--db <path>": "Use this context.db instead of the shared one.",
+            "--host-db <path>": "Use this OpenCode database.",
+        },
+    },
+    "doctor history": { description: "Inspect and repair OpenCode 1 session history." },
+    "doctor history heal": { description: "Plan or apply a standalone history repair." },
+    "doctor history heal plan": {
+        description: "Plan standalone OpenCode 1 history repairs without changing the stores.",
+        required: "--host-db <path>",
+        options: {
+            "--host-db <path>": "Read this OpenCode 1 database (required).",
+            "--db <path>": "Use this context.db instead of the shared one.",
+            "--session <id>": "Limit the plan to this session (repeatable).",
+        },
+    },
+    "doctor history heal apply": {
+        description: "Apply a checked OpenCode 1 history repair plan.",
+        writes: "Stop the hosts, ck-mc and dashboard first. Backs up both stores before repairing them.",
+        details:
+            "Reapplying an unchanged completed plan is a no-op. Gap repairs queue partial recomp work for the next historian run.",
+        required: "[--check] <plan>",
+        positionals: 1,
+        options: { "--check": "Re-plan and check without writing." },
+    },
+    "doctor migrate": {
+        description: "Copy an OpenCode 1 session into a new Pi or Oh My Pi session.",
+        writes: "Creates a session JSONL file and copies Magic Context summaries and facts into context.db under the new session ID.",
+        details:
+            "Keeps text, reasoning text, tool calls and results, and token counts. It omits file contents and reasoning signatures. If interrupted, the next migration or plain doctor run resumes or cleans up the incomplete copy.",
+        required: "--from opencode --to <pi|omp> --session <id>",
+        options: {
+            "--from opencode": "Use OpenCode as the source (required).",
+            "--to <pi|omp>": "Choose Pi or Oh My Pi as the destination (required).",
+            "--session <id>": "Copy this OpenCode session (required).",
+            "--max-messages <n>":
+                "Copy at most this many of the most recent source messages (a positive whole number).",
+            "--dry-run": "Preview the migration without writing files or database rows.",
+        },
+    },
+    "doctor migrate-session": {
+        description: "Move an OpenCode 1 session to another working directory or project.",
+        writes: "Backs up and updates opencode.db and context.db. Quit OpenCode before moving the session.",
+        required: "--session <id> --to <dir>",
+        options: {
+            "--session <id>": "Move this OpenCode session (required).",
+            "--to <dir>": "Use this existing directory as the destination (required).",
+            "--memories <action>":
+                "Skip the memory prompt: move-all, move-originated, copy-all, copy-originated, or leave.",
+            "--dry-run": "Show the move plan without writing anything.",
+            "--yes": "Skip the confirmations, including the check that OpenCode is stopped.",
+        },
+    },
+    "doctor repair-db": {
+        description:
+            "Back up and salvage a corrupted shared database. Salvage requires a sqlite3 shell with recovery support.",
+        writes: "Backs up context.db and replaces it with the recovered database or, only after separate confirmation, an empty database.",
+    },
+    "doctor git-fts-map": {
+        description:
+            "Check the index used to search Git commits. Read-only unless you request repair.",
+        writes: "With --repair, backs up context.db and store.db and repairs the Git commit search map. Stop all hosts first.",
+        options: {
+            "--repair": "Repair the map instead of just reporting on it.",
+            "--backup-root <dir>": "Put the repair backup under this directory.",
+        },
+    },
+    "doctor list-hidden-sessions": {
+        description:
+            "List the hidden OpenCode 2 sessions Magic Context reuses for summaries and background work. Read-only.",
+    },
+    "doctor --prune-discovery": {
+        description:
+            "Remove stale connection records and ask before removing records whose owners cannot be verified. Close all hosts before removing unverified records.",
+        writes: "Deletes connection records and empty connection-record directories under the Magic Context data directory.",
+        options: { "--yes, -y": "Remove unverified records without asking." },
+    },
+};
 
-export const DOCTOR_HELP = [
-    "",
-    "  Usage: magic-context doctor [options]",
-    "         magic-context doctor <subcommand> [options]",
-    "",
-    "  Check the installed harnesses and fix configuration issues.",
-    "",
-    "  Options:",
-    "    --fix                               Repair safe issues and clear outdated OpenCode 2 or Pi plugin caches",
-    "    --force                             Clear plugin caches even if current; repair Oh My Pi config",
-    "    --clear                             Interactive cache cleanup picker",
-    "    --verbose                           Print long listings in full instead of a capped summary",
-    "    --prune-discovery [--yes]           List RPC discovery records that block offline maintenance, then remove them after confirmation",
-    "    --issue                             Collect diagnostics and open a GitHub issue",
-    "    --report <path>                     Write the issue diagnostics to <path> without prompting",
-    "    --check-v22-backfill                Show v22 memory backfill status",
-    "    --retry-v22-backfill                Retry failed v22 memory backfill rows",
-    "    --rekey-v22-dir-identity <path>     Re-key legacy dir identity rows",
-    ...HARNESS_LINES,
-    "",
-    "  Subcommands (each accepts --help):",
-    "    store init                  Provision context.db without a host",
-    "    single-store migrate        Move Rust domain rows into context.db offline",
-    "    migrate                     Migrate an OpenCode session to Pi or OMP JSONL",
-    "    migrate-session             Re-home an OpenCode session to another directory",
-    "    merge-identities            Preview or explicitly merge split identities",
-    "    project-ids plan            Plan registered project identity cutover online",
-    "    project-ids apply --check   Check cutover preconditions offline (no writes)",
-    "    history heal plan          Plan standalone OpenCode 1 history repairs (read-only)",
-    "    history heal apply         Apply a checked plan with hosts stopped and paired backups",
-    "    repair-db                   Back up and salvage a corrupted shared database",
-    "    git-fts-map                 Diagnose git FTS inventory; --repair backs up both stores offline",
-    "    list-hidden-sessions        List Magic Context OpenCode 2 roots",
-    "",
-].join("\n");
+export const HELP_OPTION = "--help, -h";
 
-export const SINGLE_STORE_HELP = [
-    "",
-    "  Usage: magic-context doctor single-store migrate [options]",
-    "",
-    "  Quit OpenCode, Pi and ck-mc (`ck stop magic-context`) before migrating every project.",
-    "  --ck-mc <path>          Override the installed engine executable",
-    "  --backup-root <dir>     Backup parent directory (default: <data>/backups)",
-    "  --dry-run              Verify, then roll back the engine transaction",
-    "  --skip-foreign         Leave foreign-context store rows only in the backup",
-    "  --prefer <project>=store|context  Resolve an ambiguous project (repeatable)",
-    "  --accept-id-change     Accept changed memory IDs in Claude Code sessions",
-    "",
-].join("\n");
+export function hasHelpFlag(args: readonly string[]): boolean {
+    return args.includes("--help") || args.includes("-h");
+}
 
-export const MERGE_IDENTITY_HELP = [
-    "",
-    "  Usage: magic-context doctor merge-identities [--from <identity-or-folder> --to <identity>] [--apply] [--force] [--verbose] [--db <path>] [--backup-root <dir>]",
-    "",
-    "  Merge every project-scoped row from one project identity into another.",
-    "",
-    "  Options:",
-    "    --from <identity-or-folder>  Source key, or a folder path naming its old dir: key",
-    "    --to <identity>     Identity that receives them",
-    "    (no flags)          List splits; --from/--to previews without writing",
-    "    --apply             Confirm the reviewed preview; hosts must be closed",
-    "    --force             Permit a target not resolving on this machine",
-    "    --verbose           List every missing source-only folder and orphaned sidecar",
-    "    --db <path>         Use this context.db instead of the shared one",
-    "    --host-db <path>    Read session directories from this host database",
-    "    --backup-root <dir> Store the backup under this directory",
-    "    Legacy alias: doctor merge-identity; --dry-run previews, --yes applies",
-    "",
-].join("\n");
+export function childCommands(path: string): string[] {
+    const prefix = path ? `${path} ` : "";
+    return Object.keys(COMMAND_HELP).filter(
+        (key) =>
+            key.startsWith(prefix) &&
+            key.length > prefix.length &&
+            !key.slice(prefix.length).includes(" "),
+    );
+}
 
-export const LIST_HIDDEN_SESSIONS_HELP = [
-    "",
-    "  Usage: magic-context doctor list-hidden-sessions",
-    "",
-    "  List the hidden OpenCode 2 root sessions Magic Context reuses for its",
-    "  historian and dreamer runs. Read-only.",
-    "",
-].join("\n");
+export function renderHelp(path: string): string {
+    const command = COMMAND_HELP[path];
+    if (!command) throw new Error(`Missing help for command: ${path}`);
+    const children = childCommands(path);
+    const invocation = path ? `magic-context ${path}` : "magic-context";
+    const usage = [invocation, command.required, "[options]"].filter(Boolean).join(" ");
+    const lines = [`Usage: ${usage}`];
+    if (children.length) lines.push(`       ${invocation} <command> [options]`);
+    lines.push("", command.description);
+    if (command.writes) lines.push("", command.writes);
+    if (command.details) lines.push("", command.details);
+    lines.push("", "Options:");
+    for (const [option, description] of Object.entries(command.options ?? {})) {
+        lines.push(`  ${option}  ${description}`);
+    }
+    lines.push(`  ${HELP_OPTION}  Show this help and exit.`);
+    if (children.length) {
+        lines.push("", "Commands:");
+        for (const child of children) {
+            lines.push(
+                `  ${child.slice(path ? path.length + 1 : 0)}  ${COMMAND_HELP[child]?.description}`,
+            );
+        }
+    }
+    return lines.join("\n");
+}
 
-export const PROJECT_IDS_HELP = [
-    "",
-    "  Usage: magic-context doctor project-ids plan [--db <path>] [--host-db <path>]",
-    "         magic-context doctor project-ids apply [--check] <plan> [--db <path>] [--host-db <path>]",
-    "",
-    "  Resolve recorded folders through Entorhinal without changing the database or pins.",
-    "  Hosts may remain running. Writes only <storageDir>/project-id-plan-<ISO>.json.",
-    "  Apply: stop hosts, ck-mc and the dashboard. Backs up once, then merges and pins in plan order.",
-    "  Add --check to check offline without writes. Rerun the plan to resume interrupted pairs.",
-    "  For apply, --host-db defaults to the plan's hostDbPath.",
-    "",
-    "  --db <path>         Use this context.db instead of the shared one",
-    "  --host-db <path>    Read session directories from this host database (read-only)",
-    "",
-].join("\n");
-
-export const HISTORY_HEAL_HELP = [
-    "",
-    "  Usage: magic-context doctor history heal plan [--session id]... [--db context.db] --host-db opencode.db",
-    "         magic-context doctor history heal apply [--check] <plan>",
-    "",
-    "  Repair standalone OpenCode 1 history; never relaxes ck-mc move admission.",
-    "  Plan writes a JSON manifest beside context.db, with before/after values and named refusals.",
-    "  Apply requires closed hosts, ck-mc and dashboard, and backs up BOTH stores first.",
-    "  --check re-plans without writes. Reapplying an unchanged completed plan is a no-op.",
-    "  Gap repairs queue partial recomp work for the next normal historian run.",
-    "",
-].join("\n");
-
-/**
- * The help text for `argv` when it asks for help, or null when it does not or
- * when the named subcommand prints its own help.
- */
-export function subcommandHelp(argv: readonly string[]): string | null {
-    const [command, ...rest] = argv;
-    if (!hasHelpFlag(rest)) return null;
-    if (command === "setup") return SETUP_HELP;
-    if (command !== "doctor") return null;
-    const subcommand = rest[0];
-    if (subcommand === "store")
-        return "Usage: magic-context doctor store init\n\nCreate context.db at the current schema fence. Existing stores are reported without changes.\nHonours XDG_DATA_HOME and MAGIC_CONTEXT_STORAGE_DIR; no harness is required.";
-    if (subcommand === "single-store") return SINGLE_STORE_HELP;
-    if (subcommand === "project-ids") return PROJECT_IDS_HELP;
-    if (subcommand === "history") return HISTORY_HEAL_HELP;
-    if (subcommand === "merge-identity" || subcommand === "merge-identities")
-        return MERGE_IDENTITY_HELP;
-    if (subcommand === "list-hidden-sessions") return LIST_HIDDEN_SESSIONS_HELP;
-    if (subcommand !== undefined && DOCTOR_SUBCOMMANDS_WITH_OWN_HELP.has(subcommand)) return null;
-    return DOCTOR_HELP;
+export function helpHint(path: string): string {
+    return `Run \`${["magic-context", path, "--help"].filter(Boolean).join(" ")}\` for usage.`;
 }

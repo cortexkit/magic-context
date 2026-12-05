@@ -21,6 +21,7 @@ import {
 	clearSessionMetaFixtureFault,
 	rejectSessionMetaCollectionWrites,
 } from "../../plugin/src/features/magic-context/__tests__/session-meta-faults";
+import { startGatedSqliteWriteLocker } from "../../plugin/src/shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import { authorizePiToolRemoval } from "./native-replay-state-pi";
 import {
@@ -151,12 +152,11 @@ it("Pi content marker contention declines only the new decision and retries afte
 	}
 });
 
-it("Node Pi bootstrap retains its timeout and async admission waits out a short pending-op writer", async () => {
+it("Node Pi bootstrap retains its timeout and async admission retries a real BUSY after the writer exits", async () => {
 	const dir = createTestTempDirFromPath(join(tmpdir(), "pi-node-admission-"));
 	const path = join(dir, "context.db");
 	const db = createTestDb(path);
-	const blocker = new Database(path);
-	let child: ReturnType<typeof Bun.spawn> | undefined;
+	let child: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
 	try {
 		insertTag(db, "node-wait", "message", "message", 3, 1);
 		queuePendingOp(db, "node-wait", 1, "drop");
@@ -169,22 +169,54 @@ it("Node Pi bootstrap retains its timeout and async admission waits out a short 
 			import.meta.url,
 		).pathname;
 		const entry = join(dir, "entry.ts");
+		const probe = new URL("./pi-node-sqlite-test-support.ts", import.meta.url)
+			.pathname;
 		writeFileSync(
 			entry,
 			`
+import { createInterface } from "node:readline";
+import { mock } from "node:test";
+import { observeNodeSqliteAdmission } from ${JSON.stringify(probe)};
 import { openDatabase } from ${JSON.stringify(storage)};
 import { applyPendingOperations } from ${JSON.stringify(operations)};
 import { withAsyncPrivilegedWriter } from ${JSON.stringify(new URL("../../plugin/src/shared/sqlite.ts", import.meta.url).pathname)};
+const probe = observeNodeSqliteAdmission();
 const db = openDatabase(${JSON.stringify(path)});
-process.stdout.write('READY ' + db.prepare('PRAGMA busy_timeout').get().timeout + '\\n');
-await new Promise(resolve => process.stdin.once('data', resolve));
-process.stdout.write('ADMITTING\\n');
-const start = performance.now();
-await withAsyncPrivilegedWriter(db, () => undefined);
-const changed = applyPendingOperations('node-wait', db, new Map([[1, { setContent: () => true }]]), new Set());
-process.stdout.write(JSON.stringify({ changed, elapsed: performance.now() - start }) + '\\n');
-db.close();
-process.stdin.destroy();
+const stdin = createInterface({ input: process.stdin });
+const commands = stdin[Symbol.asyncIterator]();
+const report = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+try {
+  report({ ready: db.prepare('PRAGMA busy_timeout').get().timeout });
+  if ((await commands.next()).value !== 'start') throw new Error('admission start missing');
+  probe.attempts.length = 0;
+  let now = 0;
+  mock.method(performance, 'now', () => now);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let admitted = 0;
+  const pending = withAsyncPrivilegedWriter(db, () => { admitted++; });
+  void pending.catch(() => {});
+  await Promise.resolve();
+  now += 499;
+  mock.timers.tick(499);
+  await Promise.resolve();
+  report({ admitted, attempts: probe.attempts, pendingOps: db.prepare('SELECT count(*) AS n FROM pending_ops').get().n });
+  if ((await commands.next()).value !== 'retry') throw new Error('retry signal missing');
+  now++;
+  mock.timers.tick(1);
+  await Promise.resolve();
+  report({ admitted, attempts: probe.attempts, timeout: db.prepare('PRAGMA busy_timeout').get().timeout });
+  if (admitted === 1) {
+    await pending;
+    const changed = applyPendingOperations('node-wait', db, new Map([[1, { setContent: () => true }]]), new Set());
+    report({ changed });
+  }
+} finally {
+  mock.timers.reset();
+  mock.restoreAll();
+  stdin.close();
+  db.close();
+  probe.restore();
+}
 `,
 		);
 		const built = await Bun.build({
@@ -202,39 +234,51 @@ process.stdin.destroy();
 			stderr: "pipe",
 			windowsHide: true,
 		});
-		const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
-		const decoder = new TextDecoder();
-		const ready = decoder.decode((await reader.read()).value);
-		expect(
-			ready,
-			ready ? undefined : await new Response(child.stderr).text(),
-		).toContain("READY 5000");
-		blocker.exec("BEGIN IMMEDIATE");
-		(child.stdin as { write(data: string): unknown }).write("go\n");
-		expect(decoder.decode((await reader.read()).value)).toContain("ADMITTING");
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		blocker.exec("ROLLBACK");
+		const reader = child.stdout
+			.pipeThrough(new TextDecoderStream())
+			.getReader();
+		const stderr = new Response(child.stderr).text();
 		let output = "";
-		for (;;) {
-			const part = await reader.read();
-			if (part.done) break;
-			output += decoder.decode(part.value);
+		const receive = async (): Promise<unknown> => {
+			let newline = output.indexOf("\n");
+			while (newline < 0) {
+				const part = await reader.read();
+				if (part.done)
+					throw new Error(`Node witness exited early: ${await stderr}`);
+				output += part.value;
+				newline = output.indexOf("\n");
+			}
+			const line = output.slice(0, newline);
+			output = output.slice(newline + 1);
+			return JSON.parse(line);
+		};
+		expect(await receive()).toEqual({ ready: 5000 });
+		const locker = await startGatedSqliteWriteLocker(path);
+		const busy = { timeout: 25, errcode: 5 };
+		try {
+			child.stdin.write("start\n");
+			expect(await receive()).toEqual({
+				admitted: 0,
+				attempts: [busy],
+				pendingOps: 1,
+			});
+		} finally {
+			locker.release();
+			expect(await locker.exited).toBe(0);
 		}
-		const exit = await child.exited;
-		const stderr = await new Response(
-			child.stderr as ReadableStream<Uint8Array>,
-		).text();
-		expect({ exit, output: exit === 0 ? "" : stderr }).toEqual({
-			exit: 0,
-			output: "",
+		child.stdin.write("retry\n");
+		child.stdin.end();
+		expect(await receive()).toEqual({
+			admitted: 1,
+			attempts: [busy, { timeout: 25, errcode: null }],
+			timeout: 5000,
 		});
-		const result = JSON.parse(output.trim());
-		expect(result.changed).toBe(true);
-		expect(result.elapsed).toBeGreaterThanOrEqual(80);
+		expect(await receive()).toEqual({ changed: true });
+		expect(await child.exited, await stderr).toBe(0);
 		expect(getPendingOps(db, "node-wait")).toHaveLength(0);
 	} finally {
 		child?.kill();
-		blocker.close();
+		await child?.exited;
 		db.close();
 		rmSync(dir, { recursive: true, force: true });
 	}

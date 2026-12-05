@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { runMigrations } from "../../features/magic-context/migrations";
 import { createScheduler } from "../../features/magic-context/scheduler";
-import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
+import * as storage from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { createTagger } from "../../features/magic-context/tagger";
 import { Database } from "../../shared/sqlite";
@@ -19,8 +19,9 @@ test("a transform pass waits for the canonical ordinal warm-up before its stages
     initializeDatabase(db);
     runMigrations(db);
     const sessionId = "ses-warmup-transform";
-    getOrCreateSessionMeta(db, sessionId);
-    let release: (ready: boolean) => void = () => {};
+    storage.getOrCreateSessionMeta(db, sessionId);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<boolean>();
     const prepared: string[] = [];
     const transform = createTransform({
         db,
@@ -33,11 +34,11 @@ test("a transform pass waits for the canonical ordinal warm-up before its stages
         lastHeuristicsTurnId: new Map(),
         hostPrepareRawOrdinals: (session) => {
             prepared.push(session);
-            return new Promise<boolean>((resolve) => {
-                release = resolve;
-            });
+            entered.resolve();
+            return release.promise;
         },
     });
+    const readMeta = spyOn(storage, "getOrCreateSessionMeta");
     const stages = spyOn(postprocess, "runPostTransformPhase");
     try {
         const messages: MessageLike[] = [
@@ -47,15 +48,23 @@ test("a transform pass waits for the canonical ordinal warm-up before its stages
             },
         ];
         const pass = transform({}, { messages });
-        await Bun.sleep(50);
-        expect(prepared).toEqual([sessionId]);
-        expect(stages).not.toHaveBeenCalled();
-        // A failed warm-up still serves the pass.
-        release(false);
-        await pass;
+        try {
+            // Check the first synchronous stage as well as postprocess: a later
+            // await inside the pass must not hide a missing wait for preparation.
+            await entered.promise;
+            expect(prepared).toEqual([sessionId]);
+            expect(readMeta).not.toHaveBeenCalled();
+            expect(stages).not.toHaveBeenCalled();
+        } finally {
+            // A failed warm-up must not prevent the transform from completing.
+            release.resolve(false);
+            await pass;
+        }
+        expect(readMeta).toHaveBeenCalledWith(db, sessionId);
         expect(stages).toHaveBeenCalledTimes(1);
     } finally {
         stages.mockRestore();
+        readMeta.mockRestore();
         closeQuietly(db);
     }
 });

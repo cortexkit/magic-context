@@ -1,12 +1,15 @@
 /// <reference types="bun-types" />
 
 import { Database as UnwrappedDatabase } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { OPENCODE1_MESSAGE_PART_SCHEMA } from "../../features/magic-context/__tests__/opencode1-query-fixture";
-import { scheduleIncrementalIndex } from "../../features/magic-context/message-index-async";
+import {
+    __resetMessageIndexAsyncForTests,
+    scheduleIncrementalIndex,
+} from "../../features/magic-context/message-index-async";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import { getWorkerShutdownStats } from "../../shared/worker-shutdown";
@@ -261,15 +264,33 @@ describe("canonical ordinal warm-up", () => {
                 "./raw-ordinal-warmup-silent-worker.fixture.ts",
                 import.meta.url,
             );
-            const pending = prewarmRawSessionOrdinalsForDb(reader, SESSION, {
-                entry: silent,
-                inThreadMaxRows: 10,
-                resultMs: 60_000,
-            });
-            await Bun.sleep(200);
-            stopRawSessionOrdinalWarmups();
-            expect(await pending).toBe("failed");
-            expect(getRawOrdinalWarmupFailures().get("stopped")).toBe(1);
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const resultMs = 60_000;
+            const accepted = Promise.withResolvers<void>();
+            const schedule = globalThis.setTimeout;
+            const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+                ...args: Parameters<typeof setTimeout>
+            ) => {
+                // The manager arms the result timer only after receiving the worker's reply.
+                if (args[1] === resultMs) accepted.resolve();
+                return schedule(...args);
+            }) as typeof setTimeout);
+            try {
+                const pending = prewarmRawSessionOrdinalsForDb(reader, SESSION, {
+                    entry: silent,
+                    inThreadMaxRows: 10,
+                    resultMs,
+                });
+                await accepted.promise;
+                stopRawSessionOrdinalWarmups();
+                // This worker ignores the shutdown message; drive forced termination.
+                jest.advanceTimersByTime(2_000);
+                expect(await pending).toBe("failed");
+                expect(getRawOrdinalWarmupFailures().get("stopped")).toBe(1);
+            } finally {
+                timers.mockRestore();
+                jest.useRealTimers();
+            }
         }),
     );
 
@@ -300,11 +321,16 @@ describe("message indexing waits for the warm-up", () => {
                 },
             },
         );
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         try {
             scheduleIncrementalIndex(db, "ses-deferred", "msg-1", source);
-            await Bun.sleep(300);
+            jest.advanceTimersByTime(100);
+            // Flush the prepare promise's continuations; retry time does not advance.
+            await new Promise<void>((resolve) => setImmediate(resolve));
             expect({ prepares, reads }).toEqual({ prepares: 1, reads: 0 });
         } finally {
+            __resetMessageIndexAsyncForTests();
+            jest.useRealTimers();
             db.close();
         }
     });

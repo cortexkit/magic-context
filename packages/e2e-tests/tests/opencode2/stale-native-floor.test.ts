@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { estimateTokens } from "../../../plugin/src/hooks/magic-context/read-session-formatting";
 import { MockProvider } from "../../src/mock-provider/server";
+import { isolation, spawnOpencode2, waitForOpenCode2HistorianIdle, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { openTestDb } from "../../src/test-db";
 import { isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 import { sessionMetaFieldValueSql } from "../../src/session-meta-fields";
 import {
@@ -76,20 +78,14 @@ async function withSession(label: string, testScenario: (s: Session, controls: {
                 const count = state(s).summaries.length;
                 await client.session.command({ sessionID: session.id, name: "ctx-wrapup", text: "2" });
                 await waitFor(() => state(s).summaries.length, size => size > count, "wrapup publication");
+                await waitForOpenCode2HistorianIdle(host, session.id);
             }
         }
         await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
         await turn(s, "Turn 24: settle the baseline");
         await compact(s);
         await turn(s, "Turn 25: after the host compaction");
-        // Let any background publisher settle before the explicit rebuild.
-        let count = -1;
-        for (;;) {
-            const next = state(s).summaries.length;
-            if (next === count) break;
-            count = next;
-            await Bun.sleep(1_500);
-        }
+        await waitForOpenCode2HistorianIdle(host, session.id);
         await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
         await turn(s, "Turn 26: settle the baseline after the compaction");
         const restart = async () => { host = await boot(); return host; };
@@ -207,10 +203,26 @@ test(padded
             const mark = readMark();
             expect(mark?.id).toEqual(expect.any(String));
             expect(mark?.checkedAt).toEqual(expect.any(Number));
-            for (let index = 0; index < 14; index++) await turn(s, `Turn P${index}: ${"ordinary follow-up work ".repeat(260)}`);
+            const setCheckedAt = (checkedAt: number) => {
+                const db = openTestDb(join(s.host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"));
+                try {
+                    db.exec("PRAGMA busy_timeout = 5000");
+                    expect(db.query(`UPDATE session_meta SET deferred_execute_state = json_set(
+                        deferred_execute_state, '$.historyGapRecovery.checkedAt', ?)
+                        WHERE session_id = ? AND json_extract(deferred_execute_state, '$.historyGapRecovery.id') = ?`)
+                        .run(checkedAt, s.sessionId, mark!.id).changes).toBe(1);
+                } finally { db.close(true); }
+            };
+            for (let index = 0; index < 14; index++) {
+                // Keep the check fresh while ordinary turns are added.
+                setCheckedAt(Date.now());
+                await turn(s, `Turn P${index}: ${"ordinary follow-up work ".repeat(260)}`);
+            }
             expect(log(s).slice(from)).not.toContain("compartment trigger: firing");
             expect(readMark()?.id).toBe(mark!.id);
-            await Bun.sleep(Math.max(0, mark!.checkedAt! + 60_100 - Date.now()));
+            // Age only the saved check past the retry interval, leaving the gap
+            // and the history grown by the ordinary turns intact.
+            setCheckedAt(Date.now() - 61_000);
             await probe(s, "grown-revert-gap-waiting");
         }
         expect(log(s).slice(from)).toContain("compartment trigger: firing (reason=history_gap)");

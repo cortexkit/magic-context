@@ -6,12 +6,6 @@ import {
     startBootDeadline,
 } from "./off-thread-migration-clock";
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function expiredWithin(promise: Promise<void>, ms: number): Promise<boolean> {
-    return Promise.race([promise.then(() => true), sleep(ms).then(() => false)]);
-}
-
 function createFakeClock() {
     let now = 0;
     let nextTimerId = 0;
@@ -20,6 +14,7 @@ function createFakeClock() {
 
     return {
         now: () => now,
+        timerCount: () => timers.size,
         setTimeout: (callback: () => void, delayMs: number) => {
             const id = ++nextTimerId;
             timers.set(id, { at: now + Math.max(0, delayMs), callback });
@@ -52,15 +47,25 @@ function createFakeClock() {
 }
 
 async function isSettled(promise: Promise<void>): Promise<boolean> {
-    return Promise.race([promise.then(() => true), Promise.resolve(false)]);
+    let settled = false;
+    void promise.then(() => {
+        settled = true;
+    });
+    await Promise.resolve();
+    return settled;
 }
 
 describe("boot deadline that excludes off-thread migration time", () => {
     afterEach(() => __resetOffThreadMigrationClockForTests());
 
     test("expires on time when no migration runs", async () => {
+        const clock = createFakeClock();
+        __setOffThreadMigrationClockForTests(clock);
         const deadline = startBootDeadline(30);
-        expect(await expiredWithin(deadline.expired, 500)).toBe(true);
+        clock.advanceBy(29);
+        expect(await isSettled(deadline.expired)).toBe(false);
+        clock.advanceBy(1);
+        expect(await isSettled(deadline.expired)).toBe(true);
     });
 
     test("does not count migration time and resumes with only the pre-migration time spent", async () => {
@@ -118,8 +123,13 @@ describe("boot deadline that excludes off-thread migration time", () => {
     });
 
     test("a cancelled deadline never expires", async () => {
+        const clock = createFakeClock();
+        __setOffThreadMigrationClockForTests(clock);
         const deadline = startBootDeadline(20);
+        expect(clock.timerCount()).toBe(1);
         deadline.cancel();
-        expect(await expiredWithin(deadline.expired, 100)).toBe(false);
+        expect(clock.timerCount()).toBe(0);
+        clock.advanceBy(21);
+        expect(await isSettled(deadline.expired)).toBe(false);
     });
 });

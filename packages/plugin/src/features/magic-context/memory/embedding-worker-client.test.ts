@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +18,7 @@ import {
     resolveLocalEmbeddingWorkerRuntime,
 } from "./embedding-local";
 import { EmbeddingWorkerClient, type EmbeddingWorkerReply } from "./embedding-worker-client";
+import { hostTurn, observeEmbeddingOwners, track } from "./embedding-worker-observer.fixture";
 
 afterEach(() => {
     __resetLocalEmbeddingForTests();
@@ -78,10 +79,16 @@ function providerWithScriptedWorker(onEmbed: (reject: (reason: string) => void) 
     };
 }
 
-async function waitForIdle(client: EmbeddingWorkerClient): Promise<void> {
-    const deadline = Date.now() + 3000;
-    while (client.isRunning() && Date.now() < deadline) await Bun.sleep(10);
-    expect(client.isRunning()).toBe(false);
+async function cleanupObservedClient(
+    client: EmbeddingWorkerClient,
+    owners: ReturnType<typeof observeEmbeddingOwners>,
+) {
+    try {
+        await owners.cleanup();
+        await client.dispose();
+    } finally {
+        jest.useRealTimers();
+    }
 }
 
 describe("embedding worker transport", () => {
@@ -113,17 +120,20 @@ describe("embedding worker transport", () => {
         });
 
         test(`${transport} idle shutdown releases the owner and restarts with identical vector bytes`, async () => {
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const owners = observeEmbeddingOwners();
             const client = new EmbeddingWorkerClient({}, entry, undefined, inProcess, 80);
             try {
                 const before = await client.request(["special-floats", "hello", "pid"]);
                 const pid = before.vectors![2]![0]!;
-                await waitForIdle(client);
-                if (transport === "child") {
-                    const deadline = Date.now() + 3000;
-                    while (existsSync(`/proc/${pid}`) && Date.now() < deadline) await Bun.sleep(10);
-                    expect(existsSync(`/proc/${pid}`)).toBe(false);
-                }
+                const original = owners.owner();
+                jest.advanceTimersByTime(79);
+                expect(client.isRunning()).toBe(true);
+                jest.advanceTimersByTime(1);
+                expect(client.isRunning()).toBe(false);
+                await original.exit;
                 const after = await client.request(["special-floats", "hello", "pid"]);
+                expect(owners.owner(1).handle).not.toBe(original.handle);
                 expect(after.loaded).toBe(true);
                 for (const index of [0, 1]) {
                     expect(Buffer.from(after.vectors![index]!.buffer)).toEqual(
@@ -132,22 +142,43 @@ describe("embedding worker transport", () => {
                 }
                 if (transport === "child") expect(after.vectors![2]![0]).not.toBe(pid);
             } finally {
-                await client.dispose();
+                await cleanupObservedClient(client, owners);
             }
         });
 
         test(`${transport} requests racing idle shutdown complete on either owner`, async () => {
-            const client = new EmbeddingWorkerClient({}, entry, undefined, inProcess, 80);
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const owners = observeEmbeddingOwners();
+            const client = new EmbeddingWorkerClient(
+                { holdExit: true },
+                entry,
+                undefined,
+                inProcess,
+                80,
+            );
             try {
                 await client.request();
-                await Bun.sleep(40);
-                // This batch outlasts the old idle deadline, but must not be interrupted.
-                expect((await client.request(["before deadline"])).vectors?.[0]?.[0]).toBe(15);
-                // The idle callback and a new sender become runnable at the same deadline.
-                await Bun.sleep(80);
+                const original = owners.owner();
+                jest.advanceTimersByTime(79);
+                const before = track(client.request(["hold-inference"]));
+                await original.waitFor("inference-entered");
+                // Sender wins: crossing the old deadline cannot stop the busy owner.
+                jest.advanceTimersByTime(1);
+                expect(client.isRunning()).toBe(true);
+                original.release("finish-inference");
+                expect((await before.promise).vectors?.[0]?.[0]).toBe("hold-inference".length);
+                // Idle callback wins: a request can run on a new owner while
+                // the previous owner is still completing teardown.
+                jest.advanceTimersByTime(80);
+                expect(client.isRunning()).toBe(false);
+                await original.waitFor("stopped");
                 expect((await client.request(["at deadline"])).vectors?.[0]?.[0]).toBe(11);
+                expect(original.exited()).toBe(false);
+                expect(owners.owner(1).handle).not.toBe(original.handle);
+                original.release("exit");
+                await original.exit;
             } finally {
-                await client.dispose();
+                await cleanupObservedClient(client, owners);
             }
         });
     }
@@ -318,25 +349,43 @@ describe("embedding worker transport", () => {
         ).toBe("native");
     });
     test("host timers remain responsive during a synchronous large batch", async () => {
-        const client = new EmbeddingWorkerClient({}, entry);
-        const lags: number[] = [];
-        let last = performance.now();
-        const timer = setInterval(() => {
-            const now = performance.now();
-            lags.push(Math.max(0, now - last - 50));
-            last = now;
-        }, 50);
+        const blockedCall = new Int32Array(new SharedArrayBuffer(4));
+        const release = () => {
+            Atomics.store(blockedCall, 0, 1);
+            Atomics.notify(blockedCall, 0);
+        };
+        const owners = observeEmbeddingOwners();
+        const client = new EmbeddingWorkerClient(
+            { blockedCall },
+            entry,
+            undefined,
+            async () => true,
+        );
         try {
-            const result = await client.request(
-                Array.from({ length: 128 }, () => "embedding input"),
-            );
-            expect(result.vectors).toHaveLength(128);
-            expect(lags.length).toBeGreaterThanOrEqual(4);
-            const sorted = lags.sort((a, b) => a - b);
-            expect(sorted[Math.ceil(sorted.length * 0.99) - 1]).toBeLessThan(100);
+            await client.request();
+            const batch = [
+                "block-inference",
+                ...Array.from({ length: 127 }, () => "embedding input"),
+            ];
+            const request = track(client.request(batch));
+            const entered = await Promise.race([
+                owners
+                    .owner()
+                    .waitFor("inference-entered")
+                    .then(() => true),
+                request.promise.then(() => false),
+            ]);
+            expect(entered).toBe(true);
+            // Only the host can release the synchronous call. A host turn before
+            // doing so shows that inference did not block the caller's event loop.
+            await hostTurn();
+            expect(request.settled()).toBe(false);
+            release();
+            expect((await request.promise).vectors).toHaveLength(128);
         } finally {
-            clearInterval(timer);
+            release();
             await client.dispose();
+            await owners.cleanup();
         }
     });
 
@@ -390,21 +439,44 @@ describe("embedding worker transport", () => {
     });
 
     test("unresponsive worker times out all pending callers and restarts on the next request", async () => {
-        // The hung worker never finishes its request, so its stop ends by termination;
-        // a short bound keeps the test fast.
-        const client = new EmbeddingWorkerClient({}, entry, 1000, undefined, undefined, {
-            stopGraceMs: 200,
-            log: () => {},
-        });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const owners = observeEmbeddingOwners();
+        const client = new EmbeddingWorkerClient(
+            { observeRequests: true },
+            entry,
+            1000,
+            async () => true,
+            undefined,
+            {
+                stopGraceMs: 200,
+                log: () => {},
+            },
+        );
         try {
             await client.request();
-            await Promise.all([
-                expect(client.request(["hang-a"])).rejects.toThrow("timed out"),
-                expect(client.request(["hang-b"])).rejects.toThrow("timed out"),
-            ]);
+            const original = owners.owner();
+            const requests = track(
+                Promise.allSettled([client.request(["hang-a"]), client.request(["hang-b"])]),
+            );
+            await Promise.all([original.waitFor("hang-a"), original.waitFor("received:hang-b")]);
+            jest.advanceTimersByTime(999);
+            expect(client.isRunning()).toBe(true);
+            jest.advanceTimersByTime(1);
+            await hostTurn();
+            expect(requests.settled()).toBe(true);
+            for (const result of await requests.promise) {
+                expect(result).toEqual({
+                    status: "rejected",
+                    reason: new Error("embedding worker request timed out"),
+                });
+            }
+            await original.waitFor("stopping");
+            jest.advanceTimersByTime(200);
+            await original.exit;
             expect((await client.request(["recovered"])).vectors?.[0]?.[0]).toBe(9);
+            expect(owners.owner(1).handle).not.toBe(original.handle);
         } finally {
-            await client.dispose();
+            await cleanupObservedClient(client, owners);
         }
     });
 
@@ -422,18 +494,28 @@ describe("embedding worker transport", () => {
 
     test("idle worker does not prevent clean process exit", async () => {
         const script = `import { EmbeddingWorkerClient } from ${JSON.stringify(new URL("./embedding-worker-client.ts", import.meta.url).pathname)};
-            const client = new EmbeddingWorkerClient({}, new URL(${JSON.stringify(entry.href)}));
-            await client.request(["exit"]);`;
+            const client = new EmbeddingWorkerClient({}, new URL(${JSON.stringify(entry.href)}), undefined, async () => true);
+            await client.request(["exit"]);
+            console.log("request completed");`;
         const child = Bun.spawn([process.execPath, "-e", script], {
             stdout: "pipe",
             stderr: "pipe",
             windowsHide: true,
         });
-        const timeout = setTimeout(() => child.kill(), 5000);
+        const timeout = setTimeout(() => child.kill("SIGKILL"), 20_000);
         try {
-            expect(await child.exited).toBe(0);
+            const [stdout, stderr, status] = await Promise.all([
+                new Response(child.stdout).text(),
+                new Response(child.stderr).text(),
+                child.exited,
+            ]);
+            expect(stdout.trim()).toBe("request completed");
+            expect(
+                status,
+                `child did not exit cleanly (idle worker may still be ref'd): ${stderr}`,
+            ).toBe(0);
         } finally {
             clearTimeout(timeout);
         }
-    });
+    }, 30_000);
 });

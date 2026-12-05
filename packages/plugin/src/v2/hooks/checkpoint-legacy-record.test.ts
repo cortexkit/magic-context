@@ -26,6 +26,9 @@ import {
     writeLegacyRecords,
 } from "./__tests__/legacy-record.fixture";
 import {
+    capturedLastGoodDigest,
+    drainLastGoodSaves,
+    durableLastGoodDigest,
     installBusyAdmission,
     installTransientFailure,
     instructionTexts,
@@ -1094,7 +1097,13 @@ test.skipIf(!realOldRelease)(
             expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
 
             for (const restart of [false, true]) {
-                if (restart) await f.restart();
+                if (restart) {
+                    // The fallback rebuilt the head. Compare cold bytes only
+                    // after the saved request describes that head.
+                    await drainLastGoodSaves();
+                    expect(durableLastGoodDigest(f)).toBe(capturedLastGoodDigest(f));
+                    await f.restart();
+                }
                 const held = await pass();
                 permitted(held, false);
                 keptThinking(held);

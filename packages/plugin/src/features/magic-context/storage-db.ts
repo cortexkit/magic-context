@@ -54,6 +54,7 @@ import {
 } from "../../shared/storage-permissions";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 
+import { tryInstallChunkScopeRepairTriggers } from "./chunk-scope-repair-revision";
 import { ensureContextStoreUuid } from "./context-store-uuid";
 import {
     attachFailClosedBlockingProcessEvidence,
@@ -1147,6 +1148,7 @@ function finishDatabaseOpen(
         closeQuietly(db);
         return null;
     }
+    tryInstallChunkScopeRepairTriggers(db);
     // Recover any Channel-2 ceiling-nudge lease left at `claimed` by a crash
     // mid-delivery (see healWedgedChannel2Claims). Fresh opens and later
     // cached-handle reuses both run this TTL-scoped heal so long-lived

@@ -5,7 +5,6 @@ import { once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -19,6 +18,7 @@ import { OMP_CHILD_TOOL_CONFIG } from "../../pi-plugin/src/subagent-tool-boundar
 import { MockProvider } from "../src/mock-provider/server";
 import { prepareContextDatabase } from "../src/prepare-context-db";
 import { forEachHost } from "../src/scenario-hosts";
+import { cleanupE2ETempDir, createE2ETempDir } from "../src/temp-dir";
 
 const zeroToolAgents = [
 	"magic-context-historian",
@@ -52,13 +52,7 @@ forEachHost(import.meta.url, null, (host) => {
 		const runScenario = async (failure?: "extension" | "storage") => {
 			const brokenExtension = failure === "extension";
 			const storageFailure = failure === "storage";
-			const scratch = resolve(
-				import.meta.dir,
-				"../../..",
-				"target/scratch/child-tool-boundary",
-			);
-			mkdirSync(scratch, { recursive: true });
-			const root = mkdtempSync(join(scratch, `${alias}-`));
+			const root = createE2ETempDir(`${alias}-`);
 			const agentDir = join(root, "agent");
 			const workdir = join(root, "work");
 			mkdirSync(join(agentDir, "extensions"), { recursive: true });
@@ -152,6 +146,7 @@ export default function(pi) {
 				XDG_CACHE_HOME: join(root, "cache"),
 				XDG_STATE_HOME: join(root, "state"),
 				XDG_RUNTIME_DIR: join(root, "runtime"),
+				OPENCODE_DB: join(root, "data", "opencode", "opencode.db"),
 				PI_CODING_AGENT_DIR: agentDir,
 				MAGIC_CONTEXT_STORAGE_DIR: join(root, "data/cortexkit/magic-context"),
 				MAGIC_CONTEXT_LOG_PATH: logPath,
@@ -234,12 +229,13 @@ export default function(pi) {
 						}
 						return null;
 					});
+					const userMessage = "Tool boundary probe";
 					const args = buildArgs(
 						{
 							agent,
 							model: "mock/mock-model",
 							systemPrompt: "Reply once.",
-							userMessage: "Tool boundary probe",
+							userMessage,
 						},
 						{
 							targetHarness: host,
@@ -255,6 +251,7 @@ export default function(pi) {
 					const child = Bun.spawn([process.execPath, cli, ...args], {
 						cwd: workdir,
 						env,
+						stdin: new Blob([userMessage]),
 						stdout: "pipe",
 						stderr: "pipe",
 						timeout: 30000,
@@ -343,7 +340,7 @@ export default function(pi) {
 								agent,
 								model: "mock/mock-model",
 								systemPrompt: "Reply once.",
-								userMessage: "Tool boundary probe",
+								userMessage,
 								cwd: workdir,
 								timeoutMs: 30000,
 							});
@@ -414,7 +411,7 @@ export default function(pi) {
 				}
 			} finally {
 				await mock.stop();
-				rmSync(root, { recursive: true, force: true });
+				cleanupE2ETempDir(root);
 			}
 		};
 		if (version !== "18.18.6")

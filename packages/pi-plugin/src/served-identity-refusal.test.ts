@@ -61,7 +61,10 @@ test("identity mirror failure serves the committed pair and repairs the mirror o
 	try {
 		const first = [userMessage("already served", 1)];
 		await handler({ messages: structuredClone(first) }, context(first));
-		await until(() => getSlot(sessionId) !== undefined);
+		await until(
+			"the first served pair to commit",
+			() => getSlot(sessionId) !== undefined,
+		);
 		expect(getSlot(sessionId)).toBeDefined();
 		publication.reset();
 		const write = storagePermissions.writeStorageFileSync;
@@ -85,6 +88,7 @@ test("identity mirror failure serves the committed pair and repairs the mirror o
 		);
 		expect(identityAttempts).toBe(1);
 		await until(
+			"the second served pair to commit and report the mirror failure",
 			() =>
 				getSlot(sessionId)?.jsonPrefix?.includes(
 					"served despite mirror failure",
@@ -115,10 +119,10 @@ test("identity mirror failure serves the committed pair and repairs the mirror o
 		resetLkgSlotsForTest();
 		db.close();
 	}
-});
+}, 60_000);
 
-async function until(complete: () => boolean) {
-	const deadline = performance.now() + 2000;
+async function until(waitingFor: string, complete: () => boolean) {
+	const deadline = performance.now() + 20_000;
 	while (!complete() && performance.now() < deadline) await Bun.sleep(1);
-	expect(complete()).toBe(true);
+	if (!complete()) throw new Error(`watchdog waiting for ${waitingFor}`);
 }

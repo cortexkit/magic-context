@@ -127,34 +127,54 @@ test("newest tool window uses the chronological index without sorting session hi
 	}
 });
 
-const scaleTest = process.env.PI_LONG_SCALE_TEST === "1" ? test : test.skip;
-scaleTest(
-	"long-session tool window stays below 20ms at 200k historical tags",
-	() => {
-		const db = createTestDb();
+test("long-session tool window stops its ordered index walk at the limit with 200k historical tags", () => {
+	const db = createTestDb();
+	try {
+		const insert = db.prepare(
+			"INSERT INTO tags(session_id,tag_number,message_id,type,status,byte_size) VALUES('s',?,?,'tool','compacted',4000)",
+		);
+		db.transaction(() => {
+			for (let n = 1; n <= 200_000; n++) insert.run(n, `historical-call-${n}`);
+		}).immediate();
+		const prepare = db.prepare.bind(db);
+		let plan: { detail: string }[] = [];
+		let instructions: { addr: number; opcode: string; p2: number }[] = [];
+		const statements = spyOn(db, "prepare").mockImplementation((sql) => {
+			if (sql.includes("ORDER BY tag_number DESC")) {
+				plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all("s", 20) as typeof plan;
+				instructions = prepare(`EXPLAIN ${sql}`).all(
+					"s",
+					20,
+				) as typeof instructions;
+			}
+			return prepare(sql);
+		});
 		try {
-			const insert = db.prepare(
-				"INSERT INTO tags(session_id,tag_number,message_id,type,status,byte_size) VALUES('s',?,?,'tool','compacted',4000)",
-			);
-			db.transaction(() => {
-				for (let n = 1; n <= 200_000; n++)
-					insert.run(n, `historical-call-${n}`);
-			}).immediate();
-			const start = performance.now();
 			expect(getNewestToolTagNumbers(db, "s", 20)).toEqual(
 				Array.from({ length: 20 }, (_, i) => 200_000 - i),
 			);
-			const elapsed = performance.now() - start;
-			console.log(
-				`200k-tag newest-tool window: ${elapsed.toFixed(3)}ms (budget 20ms)`,
+			expect(plan.map(({ detail }) => detail).join("\n")).toMatch(
+				/^SEARCH tags USING INDEX sqlite_autoindex_tags_\d+ \(session_id=\?\)$/,
 			);
-			expect(elapsed).toBeLessThan(20);
+			// After emitting a row, LIMIT can jump past the backwards scan, not
+			// just truncate rows after a scan and sort have already run.
+			const output = instructions.find(({ opcode }) => opcode === "ResultRow");
+			const limit = instructions.find(
+				({ opcode }) => opcode === "DecrJumpZero",
+			);
+			const back = instructions.find(({ opcode }) => opcode === "Prev");
+			expect([limit?.addr, back?.addr, limit?.p2]).toEqual([
+				(output?.addr ?? -10) + 1,
+				(output?.addr ?? -10) + 2,
+				(output?.addr ?? -10) + 3,
+			]);
 		} finally {
-			db.close();
+			statements.mockRestore();
 		}
-	},
-	30_000,
-);
+	} finally {
+		db.close();
+	}
+}, 30_000);
 
 test("randomized Pi differential records 320 passes with restart and LKG replay", async () => {
 	const warmOnly = process.env.PI_LONG_WARM_ONLY === "1";

@@ -540,6 +540,12 @@ export async function getModelCatalogs(): Promise<ModelCatalogs> {
   return invoke("get_model_catalogs");
 }
 
+export async function getOpencodeEnrichment(
+  requestId: string,
+): Promise<import("./types").OpencodeEnrichment | null> {
+  return invoke("get_opencode_enrichment", { requestId });
+}
+
 // ── User Memory API ─────────────────────────────────────────
 
 export async function getUserMemories(status?: string): Promise<UserMemory[]> {

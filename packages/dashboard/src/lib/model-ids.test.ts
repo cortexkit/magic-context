@@ -28,4 +28,11 @@ describe("shared-config model IDs", () => {
     expect(canonicalModelIdToPi("custom/model")).toBe("custom/model");
     expect(piModelIdToCanonical("gpt-5")).toBe("gpt-5");
   });
+
+  it("passes through provider prefixes matching inherited object properties", () => {
+    expect(piModelIdToCanonical("constructor/model")).toBe("constructor/model");
+    expect(canonicalModelIdToPi("toString/model")).toBe("toString/model");
+    expect(ompModelIdToCanonical("__proto__/model")).toBe("__proto__/model");
+    expect(canonicalModelIdToOmp("hasOwnProperty/model")).toBe("hasOwnProperty/model");
+  });
 });

@@ -50,6 +50,10 @@
  */
 
 import { afterAll, beforeAll, expect, it } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { PLUGIN_ENTRY } from "../src/opencode-runner/spawn";
+import { createE2ETempDir, cleanupE2ETempDir } from "../src/temp-dir";
 import {
     createFreshSession,
     createScenarioHarness,
@@ -59,6 +63,38 @@ import {
 import { buildMockHistorianPayload } from "../src/mock-historian";
 
 const HISTORIAN_MARKER = "the hippocampus of a long-running coding agent";
+const AUTH_MARKER = "Test provider rejected the API key";
+
+/**
+ * Record each provider error the host delivers (as a `session.error` or a
+ * `message.updated` event) after the plugin's own event handler returns.
+ */
+function observeOpenCodeErrors(root: string) {
+    const trace = join(root, "events.ndjson");
+    const wrapper = join(root, "observe-errors.ts");
+    writeFileSync(trace, "");
+    writeFileSync(wrapper, `
+import plugin from ${JSON.stringify(process.env.MC_E2E_PLUGIN_ENTRY ?? PLUGIN_ENTRY)};
+import { appendFileSync } from "node:fs";
+export default async (ctx) => {
+    const hooks = await (typeof plugin === "function" ? plugin : plugin.server)(ctx);
+    return { ...hooks, event: async (input) => {
+        await hooks.event(input);
+        const { type, properties } = input.event;
+        const error = type === "session.error" ? properties.error
+            : type === "message.updated" ? properties.info?.error : undefined;
+        if (error?.data?.message?.includes(${JSON.stringify(AUTH_MARKER)})) {
+            const session = properties.sessionID ?? properties.info?.sessionID;
+            appendFileSync(${JSON.stringify(trace)}, JSON.stringify([session, type]) + "\\n");
+        }
+    } };
+};`);
+    return {
+        plugin: [`file://${wrapper}`],
+        events: () => readFileSync(trace, "utf8").split("\n").filter(Boolean)
+            .map((line) => JSON.parse(line) as [string, string]),
+    };
+}
 
 function isHistorian(body: Record<string, unknown>): boolean {
     const sys = body.system;
@@ -74,11 +110,18 @@ interface SessionMetaRow {
 
 forEachHost(import.meta.url, "context overflow recovery", (host) => {
     let h: ScenarioHarness;
+    let traceRoot: string | undefined;
+    let observer: ReturnType<typeof observeOpenCodeErrors> | undefined;
 
     beforeAll(async () => {
+        if (host === "opencode") {
+            traceRoot = createE2ETempDir("oc1-provider-errors-");
+            observer = observeOpenCodeErrors(traceRoot);
+        }
         // The host starts with 128K, then the mock reports the smaller real
         // provider limit through the overflow response.
         h = await createScenarioHarness(host, {
+            openCodeConfigExtra: observer && { plugin: observer.plugin },
             modelContextLimit: 128_000,
             magicContextConfig: {
                 execute_threshold_percentage: 40,
@@ -87,7 +130,9 @@ forEachHost(import.meta.url, "context overflow recovery", (host) => {
     });
 
     afterAll(async () => {
-        await h.dispose();
+        try { await h?.dispose(); } finally {
+            if (traceRoot) cleanupE2ETempDir(traceRoot);
+        }
     });
     it(
         "detects provider overflow, persists real limit, triggers emergency recovery, clears flag on historian success",
@@ -319,8 +364,44 @@ forEachHost(import.meta.url, "context overflow recovery", (host) => {
         180_000,
     );
 
-    it(
-        "ignores non-overflow errors (rate limits, auth)",
+    it.skipIf(host !== "opencode")(
+        "OpenCode 1 terminal authentication errors never arm overflow recovery",
+        async () => {
+            h.mock.reset();
+            h.mock.setDefault({
+                error: {
+                    status: 401,
+                    type: "authentication_error",
+                    message: AUTH_MARKER,
+                },
+            });
+            const sessionId = await createFreshSession(h);
+            await expect(h.sendPrompt(sessionId, "This request uses the rejected credential.", {
+                timeoutMs: 60_000,
+            })).rejects.toThrow(AUTH_MARKER);
+
+            // The host reports a terminal error through `session.error` and through
+            // `message.updated`, and the plugin classifies both. A retry status is
+            // not one of them: the host does not surface a retried 429 here.
+            await h.waitFor(() => {
+                const types = observer!.events().filter(([session]) => session === sessionId)
+                    .map(([, type]) => type);
+                return types.includes("session.error") && types.includes("message.updated");
+            }, { timeoutMs: 60_000, label: "plugin processed both OpenCode authentication error carriers" })
+                .catch((error: unknown) => {
+                    throw new Error(`Watchdog waiting for authentication error handlers\n${h.diagnostics().slice(-8000)}`, { cause: error });
+                });
+            const row = h.contextDb().prepare(
+                "SELECT needs_emergency_recovery, detected_context_limit FROM session_meta WHERE session_id = ?",
+            ).get(sessionId) as SessionMetaRow;
+            expect(row.needs_emergency_recovery).toBe(0);
+            expect(row.detected_context_limit ?? 0).toBe(0);
+        },
+        150_000,
+    );
+
+    it.skipIf(host === "opencode")(
+        "ignores rate-limit errors",
         async () => {
             h.mock.reset();
 

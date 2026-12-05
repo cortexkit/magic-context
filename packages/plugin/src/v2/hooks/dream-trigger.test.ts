@@ -10,7 +10,9 @@ import {
 } from "../../features/magic-context/dreamer/storage-task-schedule";
 import { insertMemory } from "../../features/magic-context/memory/storage-memory";
 import { openDatabase } from "../../features/magic-context/storage";
+import { aborted } from "../event-subscription.fixture";
 import { startDreamTrigger } from "./dream-trigger";
+import type { V2Context } from "./types";
 
 /**
  * A context whose event stream delivers one finished session execution.
@@ -34,14 +36,47 @@ function contextWithOneExecution(
                 (async function* () {
                     yield { type: "session.execution.succeeded", data: { sessionID: "ses-v2" } };
                     markHandled();
-                    await new Promise<void>((resolve) =>
-                        signal.addEventListener("abort", () => resolve(), { once: true }),
-                    );
+                    await aborted(signal);
                 })(),
         },
     } as never;
     return { context, handled };
 }
+
+test("OpenCode 2 dream trigger drops unwanted events when the host ignores its subscription filter", async () => {
+    const delivered = Promise.withResolvers<void>();
+    let types: readonly string[] | undefined;
+    let sessionReads = 0;
+    const context = {
+        location: { directory: "/tmp/v2-project" },
+        session: {
+            async get() {
+                sessionReads++;
+                return {};
+            },
+        },
+        event: {
+            async *subscribe(options: Parameters<V2Context["event"]["subscribe"]>[0]) {
+                types = options.types;
+                yield { type: "session.step.ended", data: { sessionID: "ses-v2" } };
+                delivered.resolve();
+                await aborted(options.signal);
+            },
+        },
+    };
+    const trigger = startDreamTrigger(context as unknown as V2Context, {
+        config: DreamerConfigSchema.parse({}),
+        executor: { capabilities: { tools: false } } as never,
+        projectIdentity: () => "git:never-reached",
+    });
+    try {
+        await delivered.promise;
+        expect(types).toEqual(["session.execution.succeeded"]);
+        expect(sessionReads).toBe(0);
+    } finally {
+        await trigger.dispose();
+    }
+});
 
 // Every production call into the scheduled pass must say whether the project's
 // memory is on; a call that leaves it out schedules a memory-disabled project.

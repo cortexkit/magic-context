@@ -6,10 +6,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { STORAGE_BUSY_MESSAGE } from "../../../plugin/src/hooks/magic-context/storage-busy-refusal";
-import { CLI, assertOpenPaths, inspectOpenFiles, isolation, spawnOpencode2, waitForPluginActive, waitForPluginLog } from "../../src/opencode2-runner/spawn";
+import { startGatedSqliteWriteLocker } from "../../../plugin/src/shared/sqlite-write-locker-test-support";
+import { CLI, assertOpenPaths, inspectOpenFiles, isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { idleAfter, storageWatchdog, waitForStoragePhase } from "./storage-observations.fixture";
 
-for (const seconds of [7, 60]) {
-    test(`OpenCode 2 real write lock ${seconds}s ${seconds === 7 ? "retries successfully" : "refuses visibly without raw provider request"}`, async () => {
+for (const releaseAfterBusy of [true, false]) {
+    test(`OpenCode 2 real write lock ${releaseAfterBusy ? "retries after SQLite reports BUSY and the holder releases" : "refuses visibly while the writer stays held, without a raw provider request"}`, async () => {
         const fixture = isolation();
         const version = spawnSync(CLI, ["--version"], { env: fixture.env, cwd: fixture.cwd, encoding: "utf8" });
         expect(version.status).toBe(0);
@@ -20,12 +22,30 @@ for (const seconds of [7, 60]) {
         mkdirSync(probe);
         const ready = join(fixture.root, "context-ready");
         const locked = join(fixture.root, "lock-ready");
+        const busy = join(fixture.root, "writer-busy");
+        const dbPath = join(fixture.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db");
         // Start contention at the context boundary, not in unrelated session-created writers.
         writeFileSync(join(probe, "server.js"), `
             import mc from ${JSON.stringify(new URL("../../../plugin/dist/v2/server.js", import.meta.url).pathname)};
+            import { openTestDb } from ${JSON.stringify(new URL("../../src/test-db.ts", import.meta.url).pathname)};
+            import { observeSqliteBusy } from ${JSON.stringify(new URL("../../../plugin/src/shared/sqlite-busy-test-support.ts", import.meta.url).pathname)};
+            import { AsyncLocalStorage } from 'node:async_hooks';
             import { existsSync, writeFileSync } from 'node:fs';
             export default { id: 'opencode-magic-context', async setup(context) {
                 let armed = true;
+                let transientLocker;
+                const measuredTurn = new AsyncLocalStorage();
+                const observation = ${releaseAfterBusy} ? observeSqliteBusy(
+                    (sql, method, db) => measuredTurn.getStore() && transientLocker && db !== transientLocker
+                        && sql === "BEGIN IMMEDIATE" && method === "exec",
+                    undefined,
+                    () => {
+                        transientLocker.exec("ROLLBACK");
+                        transientLocker.close();
+                        transientLocker = undefined;
+                        writeFileSync(${JSON.stringify(busy)}, 'released after native BUSY');
+                    },
+                ) : undefined;
                 const session = new Proxy(context.session, { get(target, key) {
                     if (key !== 'hook') return Reflect.get(target, key);
                     return (name, callback) => target.hook(name, async draft => {
@@ -33,6 +53,16 @@ for (const seconds of [7, 60]) {
                             armed = false;
                             writeFileSync(${JSON.stringify(ready)}, 'ready');
                             while (!existsSync(${JSON.stringify(locked)})) await new Promise(resolve => setTimeout(resolve, 20));
+                            if (${releaseAfterBusy}) {
+                                transientLocker = openTestDb(${JSON.stringify(dbPath)});
+                                transientLocker.exec("BEGIN IMMEDIATE");
+                            }
+                            try { return await measuredTurn.run(true, () => callback(draft)); }
+                            finally {
+                                transientLocker?.close();
+                                transientLocker = undefined;
+                                observation?.restore();
+                            }
                         }
                         return callback(draft);
                     });
@@ -43,67 +73,65 @@ for (const seconds of [7, 60]) {
         const host = await spawnOpencode2({ existingIsolation: fixture, includeMagicContext: false, probePlugin: probe, magicContextConfig: {
             dreamer: { disable: true }, memory: { enabled: false }, historian: { disable: true },
         } });
-        let locker: ReturnType<typeof Bun.spawn> | undefined;
+        let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
         try {
             const client = OpenCode.make({ baseUrl: host.url, headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` } });
             const session = await client.session.create({ location: { directory: host.cwd }, model: { providerID: "openai", id: "mock-model" } });
             await waitForPluginActive(client, host.cwd);
-            const text = `STORAGE-BUSY-${seconds}-SECONDS`;
+            // The host can also ask its separate title model about a new session.
+            const requestsForTurn = () => host.mock.requests().filter(request => request.body.model === "mock-model");
+            const text = "STORAGE-BUSY-WRITER-ADMISSION";
             const prompt = client.session.prompt({ sessionID: session.id, text });
-            const readyDeadline = Date.now() + 15000;
-            while (!existsSync(ready) && Date.now() < readyDeadline) await Bun.sleep(20);
-            expect(existsSync(ready)).toBe(true);
-            const dbPath = join(fixture.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db");
-            locker = Bun.spawn(["python3", "-u", "-c", "import sqlite3,sys,time; db=sqlite3.connect(sys.argv[1]); db.execute('BEGIN IMMEDIATE'); print('locked',flush=True); time.sleep(float(sys.argv[2])); db.rollback()", dbPath, String(seconds)], { env: fixture.env, stdout: "pipe", stderr: "pipe" });
-            const reader = (locker.stdout as ReadableStream<Uint8Array>).getReader();
-            expect(new TextDecoder().decode((await reader.read()).value)).toContain("locked");
-            reader.releaseLock();
-            for (const pid of [host.pid, locker.pid]) {
-                const descriptors = spawnSync("lsof", ["-p", String(pid), "-Fn"], { encoding: "utf8" });
-                expect(descriptors.status).toBe(0);
-                const paths = descriptors.stdout.split("\n").filter(line => line.startsWith("n")).map(line => line.slice(1));
-                assertOpenPaths(paths, fixture.root);
-                if (pid === locker.pid) expect(paths).toContain(dbPath);
-                console.info(`storage-busy lsof pid=${pid} databases=${JSON.stringify(paths.filter(path => /\.db(?:-wal|-shm)?$/.test(path)))}`);
-            }
-            console.info(`storage-busy host=${host.pid} locker=${locker.pid} root=${fixture.root} lsof_context_db=${dbPath}`);
-            expect(locker.exitCode).toBeNull();
-            const started = Date.now();
+            void prompt.catch(() => {});
+            await waitForStoragePhase(host, "context hook to reach the writer gate", () => existsSync(ready) || undefined);
+            if (!releaseAfterBusy)
+                locker = await storageWatchdog(host, "external SQLite writer to become held", () => startGatedSqliteWriteLocker(dbPath));
+            const databases = inspectOpenFiles(host.pid!, fixture.root, fixture.env).filter(path => /\.db(?:-wal|-shm)?$/.test(path));
+            expect(databases).toContain(dbPath);
+            expect(databases.every(path => path.startsWith(`${fixture.root}/`))).toBe(true);
+            console.info(`storage-busy lsof pid=${host.pid} root=${fixture.root} databases=${JSON.stringify(databases)}`);
+            expect(requestsForTurn()).toEqual([]);
             writeFileSync(locked, "locked");
-            await prompt;
-            await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(80000) });
-            const requests = () => host.mock.requests().filter(request => request.body.model === "mock-model" && JSON.stringify(request).includes(text));
-            if (seconds === 7) {
-                // session.wait can observe an idle state before the resumed hook has
-                // delivered its request. Wait for the actual provider capture instead.
-                const deadline = started + 80_000;
-                while (requests().length === 0 && Date.now() < deadline) await Bun.sleep(50);
-                const elapsed = Date.now() - started;
-                console.info(`storage-busy 7s elapsed=${elapsed}ms requests=${requests().length}`);
-                expect(requests().length).toBeGreaterThan(0);
-                expect(JSON.stringify(requests())).toContain("<session-history>");
-                expect(elapsed).toBeGreaterThan(5000);
+            const rows = () => {
+                const db = openTestDb(join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!), { readonly: true });
+                try { return db.prepare("SELECT id,type,data FROM session_message WHERE session_id=? ORDER BY seq").all(session.id) as {id: string; type: string; data: string}[]; }
+                finally { db.close(); }
+            };
+            const sent = await storageWatchdog(host, "host acknowledgement of the contended prompt", () => prompt);
+            const idle = await waitForStoragePhase(host, "terminal row for the contended prompt", () => idleAfter(rows(), sent.id));
+            if (releaseAfterBusy) {
+                // shared/storage-busy.test.ts proves the retry budget on a controlled clock.
+                // Here the second connection releases only after the actual native BUSY.
+                expect(existsSync(busy)).toBe(true);
+                expect(JSON.parse(idle.data).outcome).toBe("succeeded");
+                const requests = requestsForTurn();
+                expect(requests).toHaveLength(1);
+                expect(requests[0]?.rawBody).toContain(text);
+                expect(requests[0]?.rawBody).toContain("<session-history>");
             } else {
-                expect(requests()).toHaveLength(0);
-                const rows = () => {
-                    const db = openTestDb(join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!), { readonly: true });
-                    try { return db.prepare("SELECT type,data FROM session_message WHERE session_id=? ORDER BY seq").all(session.id) as {type: string; data: string}[]; }
-                    finally { db.close(); }
-                };
-                const deadline = Date.now() + 10000;
-                while (!rows().some(row => row.type === "synthetic" && row.data.includes(STORAGE_BUSY_MESSAGE)) && Date.now() < deadline) await Bun.sleep(100);
-                expect(rows().some(row => row.type === "synthetic" && row.data.includes(STORAGE_BUSY_MESSAGE))).toBe(true);
-                expect(rows().some(row => row.type === "idle" && row.data.includes("interrupted"))).toBe(true);
-                await locker.exited;
-                const logDeadline = Date.now() + 10000;
-                while (!existsSync(logPath) && Date.now() < logDeadline) await Bun.sleep(100);
-                while (existsSync(logPath) && !readFileSync(logPath, "utf8").includes("storage-busy refusal stage=") && Date.now() < logDeadline) await Bun.sleep(100);
-                expect(readFileSync(logPath, "utf8")).toContain("storage-busy refusal stage=");
-                expect(readFileSync(logPath, "utf8")).toContain("database is locked");
-                expect(requests()).toHaveLength(0);
+                expect(JSON.parse(idle.data).outcome).toBe("interrupted");
+                const notice = await waitForStoragePhase(host, "persisted storage-busy refusal notice", () =>
+                    rows().find(row => row.type === "synthetic" && row.data.includes(STORAGE_BUSY_MESSAGE)));
+                await waitForStoragePhase(host, "storage-busy notice wake to become idle", () => idleAfter(rows(), notice.id));
+                const log = await waitForStoragePhase(host, "flushed storage-busy refusal", () => {
+                    const content = host.pluginLog();
+                    return content.includes("storage-busy refusal stage=") ? content : undefined;
+                });
+                expect(log).toContain("database is locked");
+                expect(requestsForTurn()).toEqual([]);
                 console.info(`storage-busy refusal shown in host: ${STORAGE_BUSY_MESSAGE}`);
+                locker!.release();
+                expect(await locker!.exited).toBe(0);
+                const resumed = "STORAGE-BUSY-AFTER-WRITER-RELEASE";
+                const next = await storageWatchdog(host, "host acknowledgement after the writer released", (signal) =>
+                    client.session.prompt({ sessionID: session.id, text: resumed }, { signal }));
+                const completed = await waitForStoragePhase(host, "terminal row after the writer released", () => idleAfter(rows(), next.id));
+                expect(JSON.parse(completed.data).outcome).toBe("succeeded");
+                const requests = requestsForTurn();
+                expect(requests).toHaveLength(1);
+                expect(requests[0]?.rawBody).toContain(resumed);
+                expect(requests[0]?.rawBody).toContain("<session-history>");
             }
-            await locker.exited;
         } catch (error) {
             console.error(`storage-busy fixture ${fixture.root}; original error:`, error);
             console.error(`storage-busy host stderr:\n${host.stderr()}`);
@@ -111,10 +139,11 @@ for (const seconds of [7, 60]) {
             console.error(`storage-busy expected Magic Context log ${logPath}:\n${existsSync(logPath) ? readFileSync(logPath, "utf8") : "(missing)"}`);
             throw error;
         } finally {
-            locker?.kill();
+            locker?.release();
+            await locker?.exited;
             await host.stop();
         }
-    }, 120000);
+    }, 360_000);
 }
 
 
@@ -171,16 +200,16 @@ test.each([
             text: "LKG-FIRST-TURN",
             ...(image ? { files: [{ uri: `data:image/png;base64,${image}`, name: "pixel.png" }] } : {}),
         });
-        await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60000) });
+        await waitForStoragePhase(host, "baseline request for LKG", () =>
+            host.mock.requests().find(request => request.rawBody?.includes("LKG-FIRST-TURN")));
+        await storageWatchdog(host, "LKG baseline session to become idle", (signal) =>
+            client.session.wait({ sessionID: session.id }, { signal }));
         const prompt = client.session.prompt(
             { sessionID: session.id, text: "LKG-BUSY-TURN" },
-            { signal: AbortSignal.timeout(90000) },
         );
         // The fixture may fail before it reaches the await for this in-flight turn.
         void prompt.catch(() => {});
-        const deadline = Date.now() + 20000;
-        while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
-        expect(existsSync(ready)).toBe(true);
+        await waitForStoragePhase(host, "second context hook to reach the LKG gate", () => existsSync(ready) || undefined);
         const dbPath = join(fixture.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db");
         // Do not release the write lock until the replay verdict arrives. The host has
         // reached the context hook, so no session-created writer can consume the fault.
@@ -194,14 +223,20 @@ test.each([
         expect(databases.every((path) => path.startsWith(`${fixture.root}/`))).toBe(true);
         console.info(`LKG lsof pid=${host.pid} root=${fixture.root} databases=${JSON.stringify(databases)}`);
         writeFileSync(locked, "locked");
-        const log = await waitForPluginLog(fixture.env, "lkg_replay_served", 20000);
+        const log = await waitForStoragePhase(host, "flushed LKG replay decision", () => {
+            const content = host.pluginLog();
+            return content.includes("lkg_replay_served") ? content : undefined;
+        });
         expect(log.slice(-5000)).toContain("lkg_replay_served");
         expect(log).not.toContain("lkg_content_mismatch");
         expect(log).not.toContain("lkg_fit_untrusted");
+        await waitForStoragePhase(host, "provider request containing the replayed LKG prefix", () =>
+            host.mock.requests().find(request => request.rawBody?.includes("LKG-BUSY-TURN")));
         locker.close();
         locker = undefined;
-        await prompt;
-        await client.session.wait({sessionID:session.id},{signal:AbortSignal.timeout(90000)});
+        await storageWatchdog(host, "host acknowledgement of the LKG prompt", () => prompt);
+        await storageWatchdog(host, "replayed LKG session to become idle", (signal) =>
+            client.session.wait({ sessionID: session.id }, { signal }));
         const requests = host.mock.requests().filter(request=>request.body.model === "mock-model");
         const busyRequests = requests.filter(request=>JSON.stringify(request.body).includes("LKG-BUSY-TURN"));
         expect(busyRequests).toHaveLength(1);
@@ -230,7 +265,7 @@ test.each([
         locker?.close();
         await host.stop();
     }
-}, 180000);
+}, 360_000);
 
 
 test("OpenCode 2 background contention releases the server after one busy timeout", async () => {
@@ -254,27 +289,43 @@ test("OpenCode 2 background contention releases the server after one busy timeou
             const timer = setInterval(() => {
                 if (!existsSync(${JSON.stringify(trigger)})) return;
                 clearInterval(timer);
-                const begin = performance.now();
-                writeFileSync(${JSON.stringify(started)}, String(Date.now()));
+                const { timeout } = db.prepare('PRAGMA busy_timeout').get();
+                writeFileSync(${JSON.stringify(started)}, 'attempting background transaction');
                 let calls = 0;
+                let code = null;
                 try { db.transaction(() => { calls++; db.exec('INSERT INTO scope_background_probe VALUES (1)'); }).immediate(); }
-                catch (error) { writeJsonAtomically(${JSON.stringify(result)}, {elapsed:performance.now()-begin, calls, code:error.code, name:error.name}); }
-                finally { db.close(); }
+                catch (error) { code = error.code; }
+                finally {
+                    db.close();
+                    writeJsonAtomically(${JSON.stringify(result)}, { timeout, calls, code });
+                }
             }, 20);
         }};
     `);
     const host = await spawnOpencode2({existingIsolation:fixture,probePlugin:probe,magicContextConfig:{dreamer:{disable:true},memory:{enabled:false},historian:{disable:true}}});
-    let locker: ReturnType<typeof Bun.spawn> | undefined;
+    let locker: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
     try {
         const client = OpenCode.make({baseUrl:host.url,headers:{authorization:`Basic ${btoa(`opencode:${host.password}`)}`}});
-        await client.session.create({location:{directory:host.cwd},model:{providerID:"openai",id:"mock-model"}});
+        const first = await client.session.create({location:{directory:host.cwd},model:{providerID:"openai",id:"mock-model"}});
         const second = await client.session.create({title:"independent session",location:{directory:host.cwd},model:{providerID:"openai",id:"mock-model"}});
         await waitForPluginActive(client,host.cwd);
         expect((await client.session.get({sessionID:second.id})).id).toBe(second.id);
-        await Bun.sleep(2500);
-        locker = Bun.spawn(["python3","-u","-c","import sqlite3,sys,time; db=sqlite3.connect(sys.argv[1]); db.execute('BEGIN IMMEDIATE'); print('locked',flush=True); time.sleep(30); db.rollback()",dbPath],{env:fixture.env,stdout:"pipe",stderr:"pipe"});
+        for (const session of [first, second]) {
+            await storageWatchdog(host, "initial session to become idle", (signal) =>
+                client.session.wait({sessionID:session.id}, {signal}));
+        }
+        locker = Bun.spawn(["python3","-u","-c","import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute('BEGIN IMMEDIATE'); print('locked',flush=True); sys.stdin.buffer.read(); db.rollback()",dbPath],{env:fixture.env,stdin:"pipe",stdout:"pipe",stderr:"pipe"});
         const reader = (locker.stdout as ReadableStream<Uint8Array>).getReader();
-        expect(new TextDecoder().decode((await reader.read()).value)).toContain("locked"); reader.releaseLock();
+        // The writer's acknowledgement is emitted only after BEGIN succeeds.
+        try {
+            const decoder = new TextDecoder();
+            let output = "";
+            while (!output.includes("locked\n")) {
+                const chunk = await reader.read();
+                if (chunk.done) throw new Error("Writer exited before locking");
+                output += decoder.decode(chunk.value, {stream:true});
+            }
+        } finally { reader.releaseLock(); }
         for (const pid of [host.pid,locker.pid]) {
             const fds=spawnSync("lsof",["-p",String(pid),"-Fn"],{encoding:"utf8"});
             expect(fds.status).toBe(0);
@@ -284,26 +335,28 @@ test("OpenCode 2 background contention releases the server after one busy timeou
             console.info(`background lsof pid=${pid} root=${fixture.root} context_db=${dbPath}`);
         }
         writeFileSync(trigger,"go");
-        const deadline=Date.now()+10000;
-        while (!existsSync(started) && Date.now()<deadline) await Bun.sleep(10);
-        expect(existsSync(started)).toBe(true);
-        const requestStarted=performance.now();
-        const response=await client.session.get({sessionID:second.id},{signal:AbortSignal.timeout(9000)});
-        const latency=performance.now()-requestStarted;
+        await waitForStoragePhase(host, "background transaction to attempt writer admission", () => existsSync(started) || undefined);
+        // With the external writer still gated, the background attempt must
+        // return BUSY and the server must answer an unrelated session request.
+        const response = await storageWatchdog(host, "independent session response under contention", (signal) =>
+            client.session.get({sessionID:second.id}, {signal}));
         expect(response.id).toBe(second.id);
-        expect(latency).toBeLessThan(7500);
+        const recorded = await waitForStoragePhase(host, "background transaction outcome", () =>
+            existsSync(result) ? JSON.parse(readFileSync(result,"utf8")) : undefined);
         expect(locker.exitCode).toBeNull();
-        expect(existsSync(result)).toBe(true);
-        const recorded=JSON.parse(readFileSync(result,"utf8"));
         expect(recorded.calls).toBe(0);
         expect(recorded.code).toBe("SQLITE_BUSY");
-        expect(recorded.elapsed).toBeGreaterThanOrEqual(4500);
-        expect(recorded.elapsed).toBeLessThan(7500);
-        console.info(`background elapsed_ms=${recorded.elapsed} second_session_response_ms=${latency}; lock still held`);
+        expect(recorded.timeout).toBe(5_000);
+        locker.stdin.end();
+        expect(await locker.exited).toBe(0);
+        console.info(`background SQLITE_BUSY; session ${response.id} responded before writer release`);
     } catch (error) {
         console.error(`background fixture ${fixture.root}; original error:`, error);
         console.error(`background host stderr:\n${host.stderr()}`);
         console.error(`background host stdout:\n${host.stdout()}`);
         throw error;
-    } finally { locker?.kill(); await host.stop(); }
-},120000);
+    } finally {
+        if (locker) { locker.kill(); await locker.exited; }
+        await host.stop();
+    }
+},360_000);

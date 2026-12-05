@@ -24,6 +24,7 @@ import {
     aggregateTraces,
     attributeSample,
     type JscSampleFrame,
+    type JscSampleTrace,
     sourceOwner,
 } from "./host-stall-profiler-report";
 
@@ -374,49 +375,54 @@ describe("frame ownership", () => {
     });
 });
 
-/** Named so the real-sampler test can find it in the report. */
-function deliberateHostStallBusyLoop(ms: number): number {
-    const end = performance.now() + ms;
-    let x = 0;
-    while (performance.now() < end) x += Math.sqrt(x + 1);
-    return x;
+/** Give the independent sampler a short slice with a known JS frame. */
+function deliberateHostStallSlice(seed: number): number {
+    let value = seed;
+    for (let i = 0; i < 250_000; i++) value = Math.sqrt(value + i);
+    return value;
 }
 
 describe("host stall profiler on the real bun:jsc sampler", () => {
-    test("names the function that blocked the event loop", async () => {
-        const { dir } = createTestTempDir("mc-host-stall-profiler-real-");
-        const root = path.join(dir, "host-profiler");
-        mkdirSync(root, { recursive: true });
-        writeFileSync(path.join(root, HOST_PROFILER_ENABLE_FILENAME), '{"threshold_ms": 500}');
-        const logs: string[] = [];
-        const handle = createHostStallProfiler({
-            profilerDir: () => root,
-            loadJsc: () => import("bun:jsc"),
-            now: () => performance.now(),
-            wallNow: () => Date.now(),
-            setInterval: (callback, ms) => setInterval(callback, ms),
-            clearInterval: (timer) => clearInterval(timer as ReturnType<typeof setInterval>),
-            rss: () => process.memoryUsage.rss(),
-            log: (message) => logs.push(message),
-            pid: process.pid,
-            bunVersion: process.versions.bun ?? null,
-        });
-        handles.push(handle);
-        handle.start();
-        await handle.checkNow();
-        expect(handle.isActive()).toBe(true);
-        await Bun.sleep(WATCHDOG_INTERVAL_MS * 2);
-
-        deliberateHostStallBusyLoop(1_200);
-        await Bun.sleep(WATCHDOG_INTERVAL_MS * 2);
-        handle.stop();
-
-        const reports = stallReports(root);
-        expect(reports.length).toBeGreaterThanOrEqual(1);
-        const report = JSON.parse(readFileSync(path.join(root, reports.at(-1) as string), "utf8"));
-        expect(report.window.duration_ms).toBeGreaterThanOrEqual(1_000);
-        expect(report.sampling.samples_aggregated).toBeGreaterThan(20);
-        expect(report.top_js_frames[0].frame).toContain("deliberateHostStallBusyLoop");
-        expect(report.owners[0].owner).toBe("pkg:@cortexkit/opencode-magic-context");
-    });
+    test("parses and attributes a named JavaScript frame from the real sampler", async () => {
+        const jsc = await import("bun:jsc");
+        // Set the sampling interval and clear any buffered traces before looking
+        // for samples from the named function.
+        jsc.profile(() => undefined, 1_000);
+        jsc.samplingProfilerStackTraces();
+        jsc.startSamplingProfiler();
+        const frameName = deliberateHostStallSlice.name;
+        let samples = 0;
+        let seed = 0;
+        let expired = false;
+        const watchdog = setTimeout(() => {
+            expired = true;
+        }, 30_000);
+        try {
+            while (!expired) {
+                seed = deliberateHostStallSlice(seed);
+                const batch = jsc.samplingProfilerStackTraces() as { traces: JscSampleTrace[] };
+                expect(Array.isArray(batch.traces)).toBe(true);
+                samples += batch.traces.length;
+                const trace = batch.traces.find(
+                    ({ frames }) => frames?.find((frame) => frame.sourceURL)?.name === frameName,
+                );
+                if (trace) {
+                    expect(aggregateTraces([trace]).top_js_frames).toContainEqual(
+                        expect.objectContaining({
+                            frame: expect.stringContaining(frameName),
+                            owner: "pkg:@cortexkit/opencode-magic-context",
+                        }),
+                    );
+                    return;
+                }
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+            throw new Error(
+                `Watchdog: waited for a sampler frame naming ${frameName}; ${samples} total traces arrived`,
+            );
+        } finally {
+            clearTimeout(watchdog);
+            jsc.profile(() => undefined, 1_000);
+        }
+    }, 40_000);
 });

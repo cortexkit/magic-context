@@ -205,7 +205,6 @@ forEachHost(import.meta.url, null, (host) => {
 
 			const sessionId = await harness.createSession();
 			await harness.sendPrompt(sessionId, `${MARKER} read every file in order`);
-			await harness.waitForMockQuiescence({ label: `${MARKER} settled` });
 
 			const opened = execFileSync(
 				"lsof",
@@ -222,10 +221,11 @@ forEachHost(import.meta.url, null, (host) => {
 			expect(stores.length).toBeGreaterThan(0);
 			expect(stores.every((path) => path.startsWith(`${BASE}/`))).toBe(true);
 
-			const requests = harness.mock
-				.requests()
-				.map((request) => request.body)
-				.filter(isScenarioRequest);
+			// The RPC turn ended after the last scripted reply. Capture only that
+			// tool loop, not unrelated provider work outside this turn.
+			const captured = harness.mock.requests().filter(({ body }) => isScenarioRequest(body));
+			expect(captured.every((request) => request.responseCompletedAt !== undefined)).toBe(true);
+			const requests = captured.map(({ body }) => body);
 			// What the host handed Magic Context: each finished reply, and the
 			// assistant messages of the session's last context pass.
 			const probed = readFileSync(shapesFile, "utf8")

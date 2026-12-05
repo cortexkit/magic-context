@@ -19,6 +19,7 @@ import { StringDecoder } from "node:string_decoder";
 import {
   childEnv,
   createPiIsolatedEnv,
+  piMockModelRef,
   PI_RELOAD_EXTENSION,
   resolvePiHostInvocation,
   type PiIsolatedEnv,
@@ -249,8 +250,13 @@ export class PiRpcClient {
 
       const host = this.options.host ?? "pi";
       const invocation = resolvePiHostInvocation(host);
+      // Skill files a scenario installs must be discovered; otherwise the
+      // host's own skills stay out of every run.
+      const ompSkills = Object.keys(this.options.ompAgentFiles ?? {}).some((path) =>
+        path.startsWith("skills/")
+      );
       const discoveryArgs = host === "omp"
-        ? ["--no-skills", "--no-rules"]
+        ? [...(ompSkills ? [] : ["--no-skills"]), "--no-rules"]
         : ["--no-skills", "--no-prompt-templates", "--no-themes"];
       this.process = spawn(
         invocation.command,
@@ -274,7 +280,7 @@ export class PiRpcClient {
           ...discoveryArgs,
           ...(this.options.hostArgs ?? []),
           "--model",
-          `${host === "omp" ? "mock" : "anthropic"}/${this.options.mockModelID ?? (host === "omp" ? "mock-model" : "claude-haiku-4-5")}`,
+          piMockModelRef(this.options),
           ...(this.options.reasoning ? ["--thinking", "low"] : []),
           "--api-key",
           "test-key-not-real",

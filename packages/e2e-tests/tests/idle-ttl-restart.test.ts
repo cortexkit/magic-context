@@ -35,6 +35,10 @@ import { PLUGIN_ENTRY } from "../src/opencode-runner/spawn";
 import { TestHarness } from "../src/harness";
 import { PiTestHarness } from "../src/pi-harness";
 import { OpenCode } from "@opencode/client";
+import {
+	normalizeOmpAnthropicSystem,
+	normalizeOmpAnthropicUserText,
+} from "../src/cache-analysis";
 
 const IDLE = 16.5 * 60 * 60 * 1000;
 const RUST_MODE = process.env.MC_E2E_MODE === "rust";
@@ -95,9 +99,13 @@ const serialize = (value: unknown) => JSON.stringify(durable(value));
 const hash = (value: string) =>
 	createHash("sha256").update(value).digest("hex");
 
-function prefixComparison(first: CapturedRequest, second: CapturedRequest) {
-	const a = serialize(first.body.messages);
-	const b = serialize(
+function prefixComparison(first: CapturedRequest, second: CapturedRequest, ompAnthropic = false) {
+	const messages = (value: unknown) => JSON.stringify(ompAnthropic && Array.isArray(value)
+		? (durable(value) as unknown[]).map(normalizeOmpAnthropicUserText)
+		: durable(value));
+	const system = (value: unknown) => serialize(ompAnthropic ? normalizeOmpAnthropicSystem(value) : value);
+	const a = messages(first.body.messages);
+	const b = messages(
 		second.body.messages?.slice(0, first.body.messages?.length),
 	);
 	let commonChars = 0;
@@ -109,7 +117,7 @@ function prefixComparison(first: CapturedRequest, second: CapturedRequest) {
 	return {
 		identicalMessages: a === b,
 		identicalSystem:
-			serialize(first.body.system) === serialize(second.body.system),
+			system(first.body.system) === system(second.body.system),
 		identicalTools:
 			serialize(first.body.tools) === serialize(second.body.tools),
 		sharedMessageBytes: Buffer.byteLength(a.slice(0, commonChars)),
@@ -124,29 +132,12 @@ function prefixComparison(first: CapturedRequest, second: CapturedRequest) {
 function assertReplay(
 	first: CapturedRequest,
 	second: CapturedRequest,
-	ompBilling = false,
+	ompAnthropic = false,
 ) {
-	const comparison = prefixComparison(first, second);
+	const comparison = prefixComparison(first, second, ompAnthropic);
 	// This compares the whole previous request, not merely the synthetic head.
 	expect(comparison.identicalMessages).toBe(true);
-	if (ompBilling) {
-		// OMP adds a per-request Claude Code billing checksum outside MC. Keep
-		// that raw difference in the evidence, but compare every instruction.
-		const instructions = (value: unknown) =>
-			Array.isArray(value)
-				? value.filter(
-						(block) =>
-							!String((block as { text?: string }).text ?? "").startsWith(
-								"x-anthropic-billing-header:",
-							),
-					)
-				: value;
-		expect(serialize(instructions(second.body.system))).toBe(
-			serialize(instructions(first.body.system)),
-		);
-	} else {
-		expect(comparison.identicalSystem).toBe(true);
-	}
+	expect(comparison.identicalSystem).toBe(true);
 	expect(comparison.identicalTools).toBe(true);
 }
 
@@ -306,12 +297,14 @@ async function probe(
 	const traceRoot = createE2ETempDir("ttl-trace-");
 	const logPath = join(traceRoot, "pass.log");
 	const systemEpochPath = join(traceRoot, "system-epoch.txt");
+	const handledAbortPath = join(traceRoot, "handled-abort.txt");
 	const epochPlugin = join(traceRoot, "system-epoch.js");
 	if (abortAndChange) {
 		writeFileSync(systemEpochPath, "old");
 		writeFileSync(
 			epochPlugin,
-			`import plugin from ${JSON.stringify(process.env.MC_E2E_PLUGIN_ENTRY ?? PLUGIN_ENTRY)};
+			`import { appendFileSync } from "node:fs";
+import plugin from ${JSON.stringify(process.env.MC_E2E_PLUGIN_ENTRY ?? PLUGIN_ENTRY)};
 export default async (ctx) => {
     const hooks = await (typeof plugin === "function" ? plugin : plugin.server)(ctx);
     const system = hooks["experimental.chat.system.transform"];
@@ -319,6 +312,13 @@ export default async (ctx) => {
     const pending = new Map();
     const transformed = new Set();
     return { ...hooks,
+        event: async (input) => {
+            await hooks.event(input);
+            const info = input.event.type === "message.updated" && input.event.properties.info;
+            if (info?.role === "assistant" && info.error?.name === "MessageAbortedError") {
+                appendFileSync(${JSON.stringify(handledAbortPath)}, info.sessionID + "\\n");
+            }
+        },
         "experimental.chat.system.transform": async (input, output) => {
             if (!input.sessionID || output.system.join("\\n").includes("You are a title generator")) return system(input, output);
             const stage = await Bun.file(${JSON.stringify(systemEpochPath)}).text();
@@ -383,6 +383,11 @@ export default async (ctx) => {
 		});
 		const harness = h;
 		const session = await createFreshSession(h);
+		const responseClock = () => (
+			harness.contextDb().prepare(
+				"SELECT last_response_time FROM session_meta WHERE session_id = ? AND harness = ?",
+			).get(session, harness.harnessId) as { last_response_time: number }
+		).last_response_time;
 		const turns: Turn[] = [];
 		const inventories: unknown[] = [];
 		const logs = () =>
@@ -398,7 +403,18 @@ export default async (ctx) => {
 				? await piAssistantEntryIds(harness) : undefined;
 			const start = Date.now();
 			const count = harness.requests().length;
-			await harness.sendPrompt(session, text, { timeoutMs: 90_000 });
+			const reply = await harness.sendPrompt(session, text, { timeoutMs: 90_000 });
+			if (abortAndChange) {
+				const assistant = (reply as { data: { info: { id: string; time: { completed: number } } } }).data.info;
+				expect(assistant.time.completed).toBeGreaterThan(0);
+				// The terminal assistant event can arrive after the HTTP reply. Fence
+				// its clock write so it cannot overwrite the fixture's aged reading.
+				await harness.waitFor(() => responseClock() === assistant.time.completed,
+					{ timeoutMs: 60_000, label: `${assistant.id} completion clock` },
+				).catch((error: unknown) => {
+					throw new Error(`Watchdog waiting for ${assistant.id} completion clock\n${logs().slice(-8000)}`, { cause: error });
+				});
+			}
 			await harness.waitForMockQuiescence();
 			// Host title generation has no context transform. Do not count it
 			// as another pass or compare its unrelated prompt with the session.
@@ -498,12 +514,13 @@ export default async (ctx) => {
 			expect(h.dataDir).toBe(dataDir);
 		}
 		inventories.push(assertContained(h));
-		let responseClockAfterAbort: unknown;
+		let responseClockAfterAbort: number | undefined;
 		let preparedModuleMeta: unknown;
 		if (abortAndChange) {
-			// Also cross a real TTL window: the old module's process-local prepare
-			// clock cannot be aged by editing the host's durable completion clock.
-			await Bun.sleep(16_000);
+			// The Rust module also tracks the last prepared request in memory.
+			// Aging the host's saved completion time does not change that clock.
+			if (RUST_MODE) await Bun.sleep(16_000);
+			const expiredClock = responseClock();
 			writeFileSync(systemEpochPath, "aborted");
 			const abortedStart = Date.now();
 			const count = h.requests().length;
@@ -537,6 +554,13 @@ export default async (ctx) => {
 			} finally {
 				releaseReply();
 			}
+			// The HTTP reply can precede the plugin's abort event handler. Inspect
+			// the clock only after that handler had a chance to write it.
+			await harness.waitFor(
+				() => existsSync(handledAbortPath) &&
+					readFileSync(handledAbortPath, "utf8").split("\n").includes(session),
+				{ label: "plugin completed the aborted assistant update" },
+			);
 			turns.push({
 				label: "aborted idle attempt",
 				start: abortedStart,
@@ -550,12 +574,10 @@ export default async (ctx) => {
 					),
 				requests: h.requests().slice(count),
 			});
-			responseClockAfterAbort = h
-				.contextDb()
-				.prepare(
-					"SELECT last_response_time FROM session_meta WHERE session_id = ? AND harness = ?",
-				)
-				.get(session, h.harnessId);
+			responseClockAfterAbort = responseClock();
+			// The aborted attempt was never served, so it leaves the exact aged
+			// reading intact rather than advancing it to any newer timestamp.
+			expect(responseClockAfterAbort).toBe(expiredClock);
 			if (RUST_MODE) preparedModuleMeta = moduleMeta(h, session);
 			const hostMessages = (await (
 				await fetch(`${h.serverUrl}/session/${session}/message`)
@@ -778,11 +800,6 @@ export default async (ctx) => {
 					/system prompt date frozen: real=.*Sat Oct 03 2026.*using=.*Fri Oct 02 2026/.test(line),
 				),
 			).toBe(true);
-			// The aborted attempt served nothing, so the idle clock stayed old.
-			expect(
-				(responseClockAfterAbort as { last_response_time: number })
-					.last_response_time,
-			).toBeLessThan(Date.now() - IDLE + 60_000);
 			expect(
 				idleLog.filter((line) => /reason=system_hash executed=true/.test(line)),
 			).toHaveLength(0);

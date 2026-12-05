@@ -452,6 +452,7 @@ import {
 import {
 	canClearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
+	reconcileLiftedNativeItems,
 } from "./native-replay-pi";
 import {
 	applyNativeReasoningReplayPi,
@@ -5502,6 +5503,10 @@ export function registerPiContextHandler(
 					})()
 				: undefined;
 			const requestToolsChange = requestToolsRelease?.change ?? null;
+			const reconcileLifted = reconcileLiftedNativeItems(
+				event.messages,
+				sessionId,
+			);
 			// Binding-mismatch strips normally run on the final array at the end of
 			// the pass, so every stage sees the same thinking on every pass. A
 			// session whose strips predate that order keeps stripping here, before
@@ -7947,6 +7952,7 @@ export function registerPiContextHandler(
 					clearPiChannel1State(sessionId);
 				}
 			} else finishPrefix(false);
+			reconcileLifted(outputMessages);
 			publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
@@ -9078,6 +9084,11 @@ function spawnPiHistorianRun(args: {
 						? boundarySnapshot()
 						: boundarySnapshot;
 				if (!runBoundary) return;
+				const findHostModel = (key: string) => {
+					const slash = key.indexOf("/");
+					if (slash < 1) return undefined;
+					return ctx.modelRegistry?.find(key.slice(0, slash), key.slice(slash + 1));
+				};
 				await runPiHistorian({
 					db,
 					// OMP's RPC UI adapter reports hasUI=true even without a TUI.
@@ -9097,23 +9108,8 @@ function spawnPiHistorianRun(args: {
 					fallbackModelId,
 					historianChunkTokens: historian.historianChunkTokens,
 					historianContextLimit: historian.historianContextLimit,
-					resolveHostOutputLimit: (model) => {
-						const slash = model.indexOf("/");
-						if (slash < 1) return undefined;
-						return ctx.modelRegistry?.find(
-							model.slice(0, slash),
-							model.slice(slash + 1),
-						)?.maxTokens;
-					},
-					resolveHostContextLimit: (model) => {
-						const slash = model.indexOf("/");
-						if (slash < 1) return undefined;
-						const window = ctx.modelRegistry?.find(
-							model.slice(0, slash),
-							model.slice(slash + 1),
-						)?.contextWindow;
-						return isSaneLimit(window) ? window : undefined;
-					},
+					resolveHostOutputLimit: (model) => findHostModel(model)?.maxTokens,
+					resolveHostContextLimit: (model) => findHostModel(model)?.contextWindow,
 					boundarySnapshot: runBoundary,
 					providerRecovery,
 					reportDrainSkip,

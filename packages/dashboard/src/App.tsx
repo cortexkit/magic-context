@@ -9,8 +9,18 @@ import ProjectsGrid from "./components/Projects/ProjectsGrid";
 import Icon from "./components/shared/Icon";
 import UserMemories from "./components/UserMemories/UserMemories";
 import WorkspacesPanel from "./components/WorkspacesPanel/WorkspacesPanel";
-import { getDbHealth, getModelCatalogs, getOpencodeInstallState } from "./lib/api";
-import { loadCachedModelCatalogs, retainLoadedCatalogs } from "./lib/model-catalog-cache";
+import {
+  getDbHealth,
+  getModelCatalogs,
+  getOpencodeEnrichment,
+  getOpencodeInstallState,
+} from "./lib/api";
+import {
+  applyOpencodeEnrichment,
+  createCatalogGeneration,
+  loadCachedModelCatalogs,
+  retainLoadedCatalogs,
+} from "./lib/model-catalog-cache";
 import { initServeToken, listen } from "./lib/platform";
 import { createThemeController } from "./lib/theme";
 import type { ModelCatalogs, NavSection, OpencodeInstallState, ProjectCard } from "./lib/types";
@@ -43,24 +53,44 @@ export default function App() {
   const [updateDismissed, setUpdateDismissed] = createSignal(false);
 
   let catalogRetry: ReturnType<typeof setTimeout> | undefined;
+  const startCatalogGeneration = createCatalogGeneration();
   const refreshCatalogs = async (retry = false) => {
+    const ifCurrent = startCatalogGeneration();
     setCatalogLoading(true);
     try {
       const fresh = await getModelCatalogs();
-      setModelCatalogs((previous) => retainLoadedCatalogs(previous, fresh, localStorage));
-      setCatalogError(
-        fresh.opencodeError ?? (fresh.opencode.length ? null : "OpenCode returned no models"),
-      );
-      if (!retry && !fresh.opencode.length) {
-        catalogRetry = setTimeout(() => void refreshCatalogs(true), 5000);
-      }
+      ifCurrent(() => {
+        setModelCatalogs((previous) => retainLoadedCatalogs(previous, fresh, localStorage));
+      }, fresh.opencode.length > 0);
+      ifCurrent(() => {
+        setCatalogError(
+          fresh.opencodeError ?? (fresh.opencode.length ? null : "OpenCode returned no models"),
+        );
+        if (!retry && !fresh.opencode.length) {
+          catalogRetry = setTimeout(() => void refreshCatalogs(true), 5000);
+        }
+        if (fresh.opencodeEnrichment) {
+          void getOpencodeEnrichment(fresh.opencodeEnrichment)
+            .then((enrichment) => {
+              if (enrichment) {
+                ifCurrent(() => {
+                  setModelCatalogs((current) =>
+                    applyOpencodeEnrichment(current, enrichment, localStorage),
+                  );
+                });
+              }
+            })
+            .catch(() => {});
+        }
+      });
     } catch (error) {
-      setCatalogError(`Couldn't load models from OpenCode: ${String(error)}`);
+      ifCurrent(() => setCatalogError(`Couldn't load models from OpenCode: ${String(error)}`));
     } finally {
-      setCatalogLoading(false);
+      ifCurrent(() => setCatalogLoading(false));
     }
   };
   onCleanup(() => {
+    startCatalogGeneration()(() => {}, true);
     if (catalogRetry) clearTimeout(catalogRetry);
   });
 

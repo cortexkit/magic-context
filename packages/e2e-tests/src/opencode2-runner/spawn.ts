@@ -19,6 +19,7 @@ import { hostExtractCache } from '../host-extract-cache';
 import { pinMockAgents } from "../mock-routing";
 import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
+import { openTestDb } from "../test-db";
 import { pinnedOpenCode2Version, resolveOpenCode2CLI, sharedOpenCode2Root } from "./cli-resolution";
 import { isolateStoreDirectories } from "./store-directories";
 import { assertWriteFenceUnchanged, snapshotWriteFence } from "./write-fence";
@@ -149,6 +150,42 @@ export async function waitForPluginLog(
 		if (content.includes(text) || Date.now() >= deadline) return content;
 		await new Promise((resolveWait) => setTimeout(resolveWait, 100));
 	}
+}
+
+/** Use the deadline only when the expected host or store observation is missing. */
+export async function waitForOpenCode2Observation<T>(
+	host: Pick<Awaited<ReturnType<typeof spawnOpencode2>>, "stderr" | "pluginLog">,
+	label: string,
+	read: () => T | undefined | Promise<T | undefined>,
+	timeoutMs = 60_000,
+): Promise<T> {
+	const deadline = performance.now() + timeoutMs;
+	for (;;) {
+		const result = await read();
+		if (result !== undefined) return result;
+		if (performance.now() >= deadline) {
+			throw new Error(`waiting for ${label}\n${host.stderr().slice(-8000)}\n${host.pluginLog().slice(-8000)}`);
+		}
+		await Bun.sleep(50);
+	}
+}
+
+/** Call after the serving turn or the requested wrapup's first publication. */
+export async function waitForOpenCode2HistorianIdle(
+	host: Awaited<ReturnType<typeof spawnOpencode2>>,
+	sessionID: string,
+): Promise<void> {
+	const path = join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db");
+	await waitForOpenCode2Observation(host, `historian completion for ${sessionID}`, () => {
+		const db = openTestDb(path, { readonly: true });
+		try {
+			const row = db.query(`SELECT 1 FROM session_meta WHERE session_id = ? AND harness = 'opencode2'
+				AND COALESCE(compartment_in_progress, 0) = 0 AND wrapup_in_progress_state IS NULL`).get(sessionID);
+			return row ?? undefined;
+		} finally {
+			db.close(true);
+		}
+	});
 }
 export function assertIsolation(root: string, env: NodeJS.ProcessEnv): void {
 	if (!OPENCODE2_NO_BACKGROUND_SERVICE_FLAG.trim())
@@ -292,6 +329,8 @@ export interface OpenCode2SpawnOptions {
 	 * ahead of it would. */
 	prePlugin?: string;
 	providerID?: string;
+	/** Custom provider catalog bound to this fixture's loopback mock. */
+	providerCatalog?: (baseURL: string) => Record<string, unknown>;
 	probeStandalone?: boolean;
 	defaultModelID?: string;
     visionModel?: boolean;
@@ -458,7 +497,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 				],
 				model: `${providerID}/${defaultModelID}`,
 				compaction: options.compactionConfig ?? { auto: options.compactionAuto ?? true, background: false, buffer: 1024, keep: { tokens: 1024 } },
-				providers: {
+				providers: options.providerCatalog?.(provider.baseURL) ?? {
 					[providerID]: {
 						settings: openCode2ProviderSettings(options, provider.baseURL),
 						models: Object.fromEntries(

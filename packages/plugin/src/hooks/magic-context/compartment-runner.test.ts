@@ -51,8 +51,9 @@ import { rebaseSessionCoordinates } from "../../features/magic-context/store-gen
 import { createTagger } from "../../features/magic-context/tagger";
 import type { PluginContext } from "../../plugin/types";
 import * as shared from "../../shared";
+import { hiddenModelCooldowns } from "../../shared/hidden-model-cooldown";
 import * as logger from "../../shared/logger";
-import { resolveHistorianModel } from "../../shared/model-resolution";
+import { type ModelInput, resolveHistorianModel } from "../../shared/model-resolution";
 import { refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { Database, withPrivilegedWriter, withSqliteTransformPass } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -2233,6 +2234,14 @@ describe("runCompartmentAgent", () => {
         const db = openDatabase();
         const projectDirectory = "/tmp/post-commit-registration";
         const onPublished = mock(() => undefined);
+        const registrationFailed = Promise.withResolvers<void>();
+        const sessionLog = spyOn(logger, "sessionLog").mockImplementation((sid, message) => {
+            if (
+                sid === "ses-post-commit-registration" &&
+                message === "project registration after publish failed:"
+            )
+                registrationFailed.resolve();
+        });
         const ensureProjectRegistered = mock(async () => {
             throw new Error("embedding provider unavailable");
         });
@@ -2259,16 +2268,20 @@ describe("runCompartmentAgent", () => {
             },
         } as unknown as PluginContext["client"];
 
-        await runCompartmentAgentWithLease({
-            client,
-            db,
-            sessionId: "ses-post-commit-registration",
-            historianChunkTokens: 10_000,
-            directory: "/tmp",
-            ensureProjectRegistered,
-            onCompartmentStatePublished: onPublished,
-        });
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        try {
+            await runCompartmentAgentWithLease({
+                client,
+                db,
+                sessionId: "ses-post-commit-registration",
+                historianChunkTokens: 10_000,
+                directory: "/tmp",
+                ensureProjectRegistered,
+                onCompartmentStatePublished: onPublished,
+            });
+            await registrationFailed.promise;
+        } finally {
+            sessionLog.mockRestore();
+        }
 
         expect(getCompartments(db, "ses-post-commit-registration")).toHaveLength(1);
         expect(loadProtectedTailMeta(db, "ses-post-commit-registration").priorBoundaryOrdinal).toBe(
@@ -3643,6 +3656,9 @@ describe("runCompartmentAgent", () => {
             { id: "m-2", role: "assistant", text: `eligible head two ${"detail ".repeat(150)}` },
             { id: "m-3", role: "user", text: `tail ${"context ".repeat(3000)}` },
         ]);
+        // The transform prepares ordinal ranks before triggering the historian.
+        // This direct runner call needs the same prerequisite to test the stale boundary.
+        await warmRecompFixtureOrdinals("ses-stale-tail");
         const db = openDatabase();
 
         // Tag the eligible head so a successful publish also queues drop ops —
@@ -3727,6 +3743,131 @@ describe("runCompartmentAgent", () => {
         // accumulated pending ops can finally drain (no starvation).
         expect(getPendingOps(db, "ses-stale-tail").length).toBeGreaterThan(0);
         expect(getOrCreateSessionMeta(db, "ses-stale-tail").compartmentInProgress).toBe(false);
+    });
+
+    it("defers a cold ordinal warm-up and summarizes on the next eligible run", async () => {
+        useTempDataHome("compartment-runner-cold-ordinals-");
+        const sessionId = "ses-historian-cold-ordinals";
+        createOpenCodeDb(sessionId, [
+            { id: "m-1", role: "user", text: `eligible request ${"detail ".repeat(150)}` },
+            { id: "m-2", role: "assistant", text: `eligible response ${"detail ".repeat(150)}` },
+            { id: "m-3", role: "user", text: `current request ${"context ".repeat(3000)}` },
+        ]);
+        const db = openDatabase();
+        const get = mock(async () => ({ data: { directory: "/tmp/cold-ordinals" } }));
+        const create = mock(async () => ({ data: { id: "ses-agent-cold-ordinals" } }));
+        const prompt = mock(async () => ({}));
+        const messages = mock(async () => ({
+            data: [
+                {
+                    info: { role: "assistant", time: { created: 1 } },
+                    parts: [
+                        {
+                            type: "text",
+                            text: '<compartment start="1" end="2" title="Eligible head"><p1>Head summary</p1></compartment>',
+                        },
+                    ],
+                },
+            ],
+        }));
+        const client = {
+            session: { get, create, prompt, messages, delete: mock(async () => ({})) },
+        } as unknown as PluginContext["client"];
+        const runAtTrigger = () => {
+            const boundarySnapshot = resolveOpenCodeProtectedTailBoundary({
+                db,
+                sessionId,
+                mode: "trigger",
+                contextLimit: 8_000,
+                executeThresholdPercentage: 65,
+                usage: { percentage: 95, inputTokens: 7_600 },
+                usageSource: "live",
+            });
+            expect(hasRunnableCompartmentWindow(boundarySnapshot)).toBe(true);
+            return runCompartmentAgentWithLease({
+                client,
+                db,
+                sessionId,
+                directory: "/tmp",
+                historianChunkTokens: 10_000,
+                boundarySnapshot,
+            });
+        };
+
+        const enteredWarmup = Promise.withResolvers<void>();
+        const releaseWarmup = Promise.withResolvers<void>();
+        const prepare = rawOrdinalWarmup.prewarmRawSessionOrdinalsForDb;
+        const warming = releaseWarmup.promise.then(() =>
+            withReadOnlySessionDb((reader) => prepare(reader, sessionId)),
+        );
+        const warmup = spyOn(rawOrdinalWarmup, "prewarmRawSessionOrdinalsForDb").mockImplementation(
+            () => {
+                enteredWarmup.resolve();
+                return warming;
+            },
+        );
+        // Fire only the ordinal preparation deadline while its result is held.
+        const deadline: { fire?: () => void } = {};
+        const schedule = globalThis.setTimeout;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+            callback: (...args: unknown[]) => void,
+            delay?: number,
+            ...args: unknown[]
+        ) => {
+            if (delay !== 250) return schedule(callback, delay, ...args);
+            const handle = schedule(() => {}, 0);
+            clearTimeout(handle);
+            deadline.fire = () => callback(...args);
+            return handle;
+        }) as typeof setTimeout);
+        const log = spyOn(logger, "sessionLog");
+        const runs = db.prepare(
+            `SELECT status, failure_reason, compartments_produced FROM historian_runs
+             WHERE session_id = ? ORDER BY id`,
+        );
+        let run: Promise<void> | undefined;
+        try {
+            run = runAtTrigger();
+            await Promise.race([enteredWarmup.promise, run]);
+            expect(deadline.fire).toBeDefined();
+            deadline.fire?.();
+            await run;
+
+            expect(runs.all(sessionId)).toEqual([
+                {
+                    status: "noop",
+                    failure_reason: "ordinals_not_ready: ordinal warm-up still running",
+                    compartments_produced: 0,
+                },
+            ]);
+            expect(log).toHaveBeenCalledWith(
+                sessionId,
+                expect.stringContaining("historian deferred: exact ordinals not ready"),
+            );
+            expect(get).not.toHaveBeenCalled();
+            expect(create).not.toHaveBeenCalled();
+            expect(prompt).not.toHaveBeenCalled();
+            expect(messages).not.toHaveBeenCalled();
+            expect(getCompartments(db, sessionId)).toHaveLength(0);
+            expect(getHistorianFailureState(db, sessionId).failureCount).toBe(0);
+            expect(getOrCreateSessionMeta(db, sessionId).compartmentInProgress).toBe(false);
+        } finally {
+            log.mockRestore();
+            timer.mockRestore();
+            warmup.mockRestore();
+            releaseWarmup.resolve();
+            try {
+                expect(await warming).toBe("warm");
+            } finally {
+                await run;
+            }
+        }
+
+        await runAtTrigger();
+        expect(messages).toHaveBeenCalledTimes(1);
+        expect(getCompartments(db, sessionId)).toMatchObject([
+            { startMessage: 1, endMessage: 2, title: "Eligible head" },
+        ]);
     });
 
     // Regression: a synchronous runner no-op (stale/empty snapshot, nothing to
@@ -3818,18 +3959,16 @@ describe("registerActiveCompartmentRun", () => {
             resolveCompressor = resolve;
         });
 
-        registerActiveCompartmentRun(sessionId, pending);
+        const active = registerActiveCompartmentRun(sessionId, pending);
 
         // While the compressor is still running, a later historian-start check
         // must see the active run and know to bail out. This is the whole
         // point of the race fix — without registration, historian could start
         // on top of the compressor and both would write compartments.
-        expect(getActiveCompartmentRun(sessionId)).toBeDefined();
+        expect(getActiveCompartmentRun(sessionId)).toBe(active);
 
         resolveCompressor?.();
-        await pending;
-        // Give the .finally() callback a tick to run.
-        await new Promise((r) => setTimeout(r, 0));
+        await active.promise;
 
         expect(getActiveCompartmentRun(sessionId)).toBeUndefined();
     });
@@ -3848,12 +3987,11 @@ describe("registerActiveCompartmentRun", () => {
             // Simulate the caller-side swallow (matches real compressor dispatch).
         });
 
-        registerActiveCompartmentRun(sessionId, pending);
-        expect(getActiveCompartmentRun(sessionId)).toBeDefined();
+        const active = registerActiveCompartmentRun(sessionId, pending);
+        expect(getActiveCompartmentRun(sessionId)).toBe(active);
 
         rejectCompressor?.(new Error("simulated compressor failure"));
-        await getActiveCompartmentRun(sessionId);
-        await new Promise((r) => setTimeout(r, 0));
+        await active.promise;
 
         expect(getActiveCompartmentRun(sessionId)).toBeUndefined();
     });
@@ -3869,21 +4007,20 @@ describe("registerActiveCompartmentRun", () => {
         const first = new Promise<void>((resolve) => {
             resolveFirst = resolve;
         });
-        registerActiveCompartmentRun(sessionId, first);
+        const original = registerActiveCompartmentRun(sessionId, first);
 
         const second = new Promise<void>((resolve) => {
             // Never resolve during test
             void resolve;
         });
-        registerActiveCompartmentRun(sessionId, second);
+        const replacement = registerActiveCompartmentRun(sessionId, second);
 
         resolveFirst?.();
-        await first;
-        await new Promise((r) => setTimeout(r, 0));
+        await original.promise;
 
         // The second registration must still be surfaced — the first's
         // finally must not have stomped it.
-        expect(getActiveCompartmentRun(sessionId)).toBeDefined();
+        expect(getActiveCompartmentRun(sessionId)).toBe(replacement);
     });
 });
 
@@ -4294,7 +4431,7 @@ describe("historian prompt sized to the producer window", () => {
         '<compartment start="1" end="2" title="Sized"><p1>Summary of both messages.</p1></compartment>';
 
     function sizedClient(label: string) {
-        const prompt = mock(async () => ({}));
+        const prompt = mock(async (_request?: { body?: { model?: { modelID: string } } }) => ({}));
         const create = mock(async () => ({ data: { id: `ses-agent-${label}` } }));
         const client = {
             session: {
@@ -4314,6 +4451,571 @@ describe("historian prompt sized to the producer window", () => {
         } as unknown as PluginContext["client"];
         return { client, prompt, create };
     }
+
+    async function runCatalogChain(args: {
+        limits: Record<string, { context: number; output: number }>;
+        modes?: Record<string, Record<string, unknown>>;
+        refresh?: Record<string, { context: number; output: number }>;
+        sourceRepetitions?: number;
+        source?: string;
+        chunkTokens?: number;
+        providerId?: string;
+        sessionId?: string;
+        primary?: ModelInput;
+        fallbacks?: ModelInput[];
+        fallbackModelId?: string;
+        refuseFirstRequest?: boolean;
+        failing?: string[];
+        cooldown?: Record<string, number>;
+        beforeDispatch?: () => void;
+    }) {
+        useTempDataHome("compartment-runner-catalog-chain-");
+        const sessionId = args.sessionId ?? "ses-catalog-chain";
+        clearHistorianAlertState(sessionId);
+        __resetNotificationStateForTests();
+        createOpenCodeDb(
+            sessionId,
+            sevenMessages(
+                "m",
+                args.source ??
+                    `${"eligible source ".repeat(args.sourceRepetitions ?? 1200)}SOURCE_END`,
+            ),
+        );
+        const db = openDatabase();
+        const { client, prompt, create } = sizedClient("catalog");
+        if (args.failing) {
+            prompt.mockImplementation(async (request) => {
+                if (args.failing?.includes(request?.body?.model?.modelID ?? ""))
+                    throw new Error("context_length_exceeded: provider refused");
+                return {};
+            });
+        }
+        if (args.beforeDispatch) {
+            const get = client.session.get as unknown as ReturnType<typeof mock>;
+            get.mockImplementationOnce(async () => {
+                args.beforeDispatch?.();
+                return { data: { directory: "/tmp/catalog" } };
+            });
+        }
+        if (args.refuseFirstRequest) {
+            prompt.mockImplementationOnce(async () => {
+                throw new Error("context_length_exceeded");
+            });
+        }
+        const publish = (limits: typeof args.limits, mode: "merge" | "replace") =>
+            refreshModelLimitsFromApi(
+                {
+                    config: {
+                        providers: async () => ({
+                            data: {
+                                providers: [
+                                    {
+                                        id: args.providerId ?? "issue-window",
+                                        models: Object.fromEntries(
+                                            Object.entries(limits).map(([id, limit]) => [
+                                                id,
+                                                {
+                                                    limit,
+                                                    experimental: { modes: args.modes?.[id] },
+                                                },
+                                            ]),
+                                        ),
+                                    },
+                                ],
+                            },
+                        }),
+                    },
+                },
+                { mode },
+            );
+        await publish(args.limits, "replace");
+        if (args.refresh) await publish(args.refresh, "merge");
+        const holderId = "catalog-chain-holder";
+        expect(acquireCompartmentLease(db, sessionId, holderId)).not.toBeNull();
+        const clock = args.cooldown && spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+        let started = 0;
+        try {
+            for (const [model, retryAfterMs] of Object.entries(args.cooldown ?? {})) {
+                hiddenModelCooldowns.record(model, { status: 429, retryAfterMs });
+                expect(hiddenModelCooldowns.live().map((entry) => entry.model)).toContain(model);
+            }
+            await runCompartmentAgentImpl({
+                client,
+                db,
+                sessionId,
+                historianChunkTokens: args.chunkTokens ?? 10_000,
+                model: args.primary,
+                fallbackModels: args.fallbacks,
+                fallbackModelId: args.fallbackModelId,
+                directory: "/tmp",
+                memoryEnabled: false,
+                onHistorianRunStarted: () => {
+                    started++;
+                },
+                compartmentLeaseHolderId: holderId,
+            });
+            const requests = prompt.mock.calls
+                .map(
+                    (call) =>
+                        call[0] as {
+                            body: {
+                                noReply?: boolean;
+                                model?: { modelID: string };
+                                variant?: string;
+                                parts?: { text: string }[];
+                            };
+                        },
+                )
+                .filter(({ body }) => !body.noReply)
+                .map(({ body }) => body);
+            const result = {
+                requests,
+                models: requests.map((body) => body.model?.modelID),
+                children: create.mock.calls.length,
+                started,
+                compartments: getCompartments(db, sessionId).map((row) => [
+                    row.startMessage,
+                    row.endMessage,
+                ]),
+                failure: getHistorianFailureState(db, sessionId),
+                notices: getRpcNotificationTexts(prompt),
+            };
+            if (process.env.MC_1068_WIRE_REPORT === "1") {
+                const digest = new Bun.CryptoHasher("sha256")
+                    .update(JSON.stringify(requests))
+                    .digest("hex");
+                const { children, started, compartments, failure, notices } = result;
+                const accounting = db
+                    .prepare(
+                        `SELECT harness, subagent, task, provider_id, model_id, status, input_tokens,
+                            output_tokens, cache_read_tokens, cache_write_tokens, error, parent_invocation_id
+                     FROM subagent_invocations WHERE session_id = ? ORDER BY id`,
+                    )
+                    .all(sessionId);
+                const runs = db
+                    .prepare(
+                        `SELECT status, failure_reason, compartments_produced FROM historian_runs
+                     WHERE session_id = ? ORDER BY id`,
+                    )
+                    .all(sessionId);
+                console.log(`historian wire digest ${digest}`);
+                console.log(
+                    `historian outcome ${JSON.stringify({
+                        children,
+                        started,
+                        compartments,
+                        failureCount: failure.failureCount,
+                        lastError: failure.lastError,
+                        notices,
+                        accounting,
+                        runs,
+                    })}`,
+                );
+            }
+            return result;
+        } finally {
+            for (const model of Object.keys(args.cooldown ?? {}))
+                hiddenModelCooldowns.succeeded(model);
+            clock?.mockRestore();
+            releaseCompartmentLease(db, sessionId, holderId);
+            closeReadOnlySessionDb();
+            closeDatabase();
+        }
+    }
+
+    const hint = { context: 16_384, output: 2_048 };
+    const large = { context: 120_000, output: 16_384 };
+    const knownSmall = { context: 32_000, output: 2_048 };
+
+    async function observeSelectionLog(args: Parameters<typeof runCatalogChain>[0]) {
+        const log = spyOn(logger, "sessionLog");
+        try {
+            const run = await runCatalogChain(args);
+            const notes = log.mock.calls
+                .map(([, message]) => message)
+                .filter((message) =>
+                    /^(skipping .*: provider said to retry later|historian: skipping |historian: trying )/.test(
+                        message,
+                    ),
+                );
+            return { ...run, notes };
+        } finally {
+            log.mockRestore();
+        }
+    }
+
+    for (const shape of ["FFS", "HFS"]) {
+        it(`explains the ${shape} cooldown reselection without discarding its window diagnosis`, async () => {
+            const provider = `case-${shape.toLowerCase()}`;
+            const c0 = `c0${shape[0]}`;
+            const run = await observeSelectionLog({
+                providerId: provider,
+                primary: `${provider}/${c0}`,
+                fallbacks: [`${provider}/c1F`, `${provider}/c2S`],
+                limits: { [c0]: shape === "FFS" ? large : hint, c1F: large, c2S: knownSmall },
+                cooldown: { [`${provider}/${c0}`]: 120_000, [`${provider}/c1F`]: 90_000 },
+                failing: shape === "FFS" ? ["c1F"] : [],
+            });
+            expect(run.models).toEqual(["c1F"]);
+            expect(run.failure.failureCount).toBe(shape === "FFS" ? 1 : 0);
+            expect(run.notes).toEqual([
+                `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30574 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
+                `skipping ${provider}/${c0} until 2027-01-15T08:02:00.000Z: provider said to retry later`,
+                `historian: trying ${provider}/c1F during retry-after until 2027-01-15T08:01:30.000Z: no other usable model is ready`,
+            ]);
+        });
+    }
+
+    it("keeps the original retry-after log when the selected suffix does not need reselection", async () => {
+        const run = await observeSelectionLog({
+            primary: "issue-window/cooling",
+            fallbacks: ["issue-window/large"],
+            limits: { cooling: large, large },
+            cooldown: { "issue-window/cooling": 120_000 },
+        });
+        expect(run.models).toEqual(["large"]);
+        expect(run.notes).toEqual([
+            "skipping issue-window/cooling until 2027-01-15T08:02:00.000Z: provider said to retry later",
+        ]);
+    });
+
+    it("does not log a cooling model as skipped when a later variant can still be tried", async () => {
+        const provider = "case-variants";
+        const variantModel = `${provider}/c0F`;
+        const run = await observeSelectionLog({
+            providerId: provider,
+            primary: { model: variantModel, qualifier: "low" },
+            fallbacks: [
+                `${provider}/c1F`,
+                { model: variantModel, qualifier: "high" },
+                `${provider}/c2S`,
+            ],
+            limits: { c0F: large, c1F: large, c2S: knownSmall },
+            cooldown: { [variantModel]: 120_000, [`${provider}/c1F`]: 90_000 },
+            failing: ["c1F"],
+        });
+        expect(run.models).toEqual(["c1F", "c0F"]);
+        expect(run.requests[1]?.variant).toBe("high");
+        expect(run.notes).toEqual([
+            `historian: skipping ${provider}/c2S: producer_prompt_unfit model=${provider}/c2S limit=29053 fixed_tokens=30574 min_chunk_tokens=1000; published context=32000 input=unknown output=2048; using ${provider}/c1F`,
+            `historian: trying ${provider}/c1F during retry-after until 2027-01-15T08:01:30.000Z: no other usable model is ready`,
+        ]);
+    });
+
+    it("keeps the configured prompt fit when dispatch starts on a fallback in cooldown selection", async () => {
+        const run = await runCatalogChain({
+            providerId: "p",
+            sessionId: "ses-review1068",
+            primary: "p/mid",
+            fallbacks: ["p/large"],
+            limits: { mid: { context: 48_000, output: 2_048 }, large },
+            chunkTokens: 30_000,
+            source: `${"eligible source alpha beta gamma delta ".repeat(6_000)}SOURCE_END`,
+            cooldown: { "p/mid": 600_000 },
+        });
+        const bytes = JSON.stringify(run.requests[0]);
+        expect(run.models[0]).toBe("large");
+        // The serialized-body witness uses string length, not UTF-8 length.
+        expect(bytes.length).toBe(45_572);
+        expect(new Bun.CryptoHasher("sha256").update(bytes).digest("hex").slice(0, 12)).toBe(
+            "c2ed53cb92f8",
+        );
+    });
+
+    it("selects the initial model after the chunk has been read", async () => {
+        const args = {
+            primary: "issue-window/mid",
+            fallbacks: ["issue-window/large"],
+            limits: { mid: { context: 48_000, output: 2_048 }, large },
+        };
+        const baseline = await runCatalogChain(args);
+        const run = await runCatalogChain({
+            ...args,
+            cooldown: { "issue-window/mid": 600_000 },
+            beforeDispatch: () => hiddenModelCooldowns.succeeded("issue-window/mid"),
+        });
+        expect(run.models).toEqual(["mid"]);
+        expect(JSON.stringify(run.requests)).toBe(JSON.stringify(baseline.requests));
+    });
+
+    it("keeps a hinted primary when its only fallback is cooling", async () => {
+        const args = {
+            primary: "issue-window/hinted",
+            fallbacks: ["issue-window/large"],
+            cooldown: { "issue-window/large": 600_000 },
+            failing: ["hinted"],
+        };
+        const baseline = await runCatalogChain({ ...args, limits: { large } });
+        const run = await runCatalogChain({ ...args, limits: { hinted: hint, large } });
+        expect(run.models).toEqual(["hinted", "large"]);
+        expect(run.requests).toEqual(baseline.requests);
+    });
+
+    it("an invalid model does not let a hint defer to a cooling fallback", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/hinted",
+            fallbacks: ["no-provider", "issue-window/large"],
+            cooldown: { "issue-window/large": 600_000 },
+            limits: { hinted: hint, large },
+        });
+        expect(run.models).toEqual(["hinted"]);
+    });
+
+    it("keeps the first variant when the only alternative is the same hinted model", async () => {
+        const model = "issue-window/two-variants";
+        const args = {
+            primary: { model, qualifier: "low" },
+            fallbacks: [{ model, qualifier: "high" }],
+        };
+        const baseline = await runCatalogChain({ ...args, limits: {} });
+        const run = await runCatalogChain({ ...args, limits: { "two-variants": hint } });
+        expect(run.requests[0]?.variant).toBe("low");
+        expect(run.requests).toEqual(baseline.requests);
+    });
+
+    it("keeps the implicit-primary prompt-fit refusal when the session model is known unfit", async () => {
+        const run = await runCatalogChain({
+            fallbackModelId: "issue-window/session",
+            fallbacks: ["issue-window/large"],
+            limits: { session: knownSmall, large },
+        });
+        expect(run.requests).toEqual([]);
+        expect(run.failure.failureCount).toBe(1);
+        expect(run.notices[0]).toContain("MC-H05");
+    });
+
+    it("reselects eligible attempts when the cooldown suffix has only a known-unfit model", async () => {
+        const args = {
+            primary: "issue-window/hinted",
+            fallbacks: ["issue-window/large", "issue-window/tiny"],
+            limits: { hinted: hint, large, tiny: knownSmall },
+            sourceRepetitions: 250,
+            cooldown: { "issue-window/hinted": 90_000, "issue-window/large": 120_000 },
+        };
+        const run = await runCatalogChain(args);
+        const control = await runCatalogChain({
+            ...args,
+            limits: { large },
+            fallbacks: ["issue-window/large"],
+        });
+        // The tiny noncooling model can't run. Among the remaining cooling
+        // models the hinted primary has the earlier retry-after deadline.
+        expect(run.models).toEqual(["hinted"]);
+        expect(run.requests).toEqual(control.requests);
+        expect(run.failure.lastError).toEqual(control.failure.lastError);
+    });
+
+    it("a known-unfit skip preserves fallback order even when the next fallback is cooling", async () => {
+        const args = {
+            primary: "issue-window/tiny",
+            fallbacks: ["issue-window/large", "issue-window/unknown"],
+            cooldown: { "issue-window/large": 600_000 },
+            failing: ["tiny", "large"],
+        };
+        const baseline = await runCatalogChain({ ...args, limits: { large } });
+        const run = await runCatalogChain({ ...args, limits: { tiny: knownSmall, large } });
+        expect(run.models).toEqual(["large", "unknown"]);
+        expect(run.requests).toEqual(baseline.requests.slice(1));
+    });
+
+    it("keeps sane sizing and failure notices after a torn merge or a mode collision", async () => {
+        for (const context of [34_000, 40_000, 48_000, 64_000]) {
+            for (const fallbacks of [[], ["issue-window/large"]]) {
+                const known = { context, output: 4_096 };
+                const torn = { context: 6_748, output: 4_096 };
+                const capture = async (args: Parameters<typeof runCatalogChain>[0]) => {
+                    const run = await runCatalogChain(args);
+                    return {
+                        bytes: JSON.stringify(run.requests),
+                        models: run.models,
+                        notices: run.notices,
+                        failures: run.failure.failureCount,
+                        reason: run.failure.lastError,
+                    };
+                };
+                const merge = {
+                    primary: "issue-window/mid",
+                    fallbacks,
+                    limits: { mid: known, large },
+                    sourceRepetitions: 250,
+                };
+                const exact = {
+                    primary: "issue-window/mid-fast",
+                    fallbacks,
+                    limits: { "mid-fast": known, large },
+                    sourceRepetitions: 250,
+                };
+                const baseline = await capture(merge);
+                if (context === 34_000 && fallbacks.length === 0) {
+                    expect(baseline.failures).toBe(1);
+                    expect(baseline.notices[0]).toContain("MC-H05");
+                } else {
+                    expect(baseline.models).toEqual([context === 34_000 ? "large" : "mid"]);
+                    expect(baseline.failures).toBe(0);
+                }
+                expect(await capture({ ...merge, refresh: { mid: torn } })).toEqual(baseline);
+                expect(
+                    await capture({
+                        ...exact,
+                        limits: { ...exact.limits, mid: { context: 8_192, output: 2_048 } },
+                        modes: { mid: { fast: {} } },
+                    }),
+                ).toEqual(await capture(exact));
+            }
+        }
+    }, 30_000);
+
+    it("skips a below-floor hint for a fitting fallback without charging a failure", async () => {
+        const args = {
+            primary: "issue-window/small",
+            fallbacks: ["issue-window/large"],
+            limits: { small: hint, large },
+        };
+        const log = spyOn(logger, "sessionLog");
+        try {
+            const run = await runCatalogChain(args);
+            const repeated = await runCatalogChain(args);
+            expect(run).toEqual(repeated);
+            expect(run.models).toEqual(["large"]);
+            expect(run.children).toBe(1);
+            expect(run.requests[0].parts?.[0].text).toContain("SOURCE_END");
+            expect(run.compartments).toEqual([[1, 2]]);
+            expect(run.failure.failureCount).toBe(0);
+            expect(run.notices).toEqual([]);
+            const skips = log.mock.calls
+                .map(([, message]) => message)
+                .filter((message) => message.startsWith("historian: skipping issue-window/small:"));
+            expect(skips).toHaveLength(1);
+            expect(skips[0]).toMatch(
+                /limit=13905 fixed_tokens=\d+.*published context=16384.*below the plausibility floor and treated as a hint; using issue-window\/large/,
+            );
+        } finally {
+            log.mockRestore();
+        }
+    });
+
+    it("skips a below-floor hint for an unknown fallback", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/small-unknown",
+            fallbacks: ["issue-window/missing"],
+            limits: { "small-unknown": hint },
+        });
+        expect(run.models).toEqual(["missing"]);
+        expect(run.compartments).toEqual([[1, 2]]);
+        expect(run.failure.failureCount).toBe(0);
+    });
+
+    it("keeps the last below-floor candidate when two models are hinted", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/first-hint",
+            fallbacks: ["issue-window/last-hint"],
+            limits: { "first-hint": hint, "last-hint": hint },
+        });
+        expect(run.models).toEqual(["last-hint"]);
+        expect(run.compartments).toEqual([[1, 2]]);
+        expect(run.notices).toEqual([]);
+    });
+
+    it("does not skip a primary hint in favor of a known unfit fallback", async () => {
+        const run = await runCatalogChain({
+            primary: "issue-window/kept-hint",
+            fallbacks: ["issue-window/known-too-small"],
+            limits: { "kept-hint": hint, "known-too-small": knownSmall },
+        });
+        expect(run.models).toEqual(["kept-hint"]);
+        expect(run.compartments).toEqual([[1, 2]]);
+        expect(run.notices).toEqual([]);
+    });
+
+    it("bypasses undersized fallback attempts before opening a child", async () => {
+        const args = {
+            primary: "issue-window/refused-primary",
+            fallbacks: ["issue-window/bypassed-fallback", "issue-window/large"],
+            limits: { "bypassed-fallback": hint, large },
+            refuseFirstRequest: true,
+        };
+        const run = await runCatalogChain(args);
+        expect(run.models).toEqual(["refused-primary", "large"]);
+        expect(run.children).toBe(2);
+        expect(run.compartments).toEqual([[1, 2]]);
+    });
+
+    it.each([
+        16_384, 6_748,
+    ])("sends a lone %i-token hint exactly like an unknown window", async (context) => {
+        const primary = "issue-window/lone";
+        const base = await runCatalogChain({ primary, limits: {} });
+        const hinted = await runCatalogChain({
+            primary,
+            limits: { lone: { context, output: 2_048 } },
+        });
+        expect(base.models).toEqual(["lone"]);
+        expect(hinted).toEqual(base);
+        expect(hinted.compartments).toEqual([[1, 2]]);
+        expect(hinted.notices).toEqual([]);
+    });
+
+    it("skips a known 32000-token window at ratio two for a fitting fallback", async () => {
+        const log = spyOn(logger, "sessionLog");
+        try {
+            const run = await runCatalogChain({
+                primary: "issue-window/known-small",
+                fallbacks: ["issue-window/large"],
+                limits: { "known-small": knownSmall, large },
+            });
+            expect(run.models).toEqual(["large"]);
+            expect(run.compartments).toEqual([[1, 2]]);
+            expect(run.failure.failureCount).toBe(0);
+            const skip = log.mock.calls
+                .map(([, message]) => message)
+                .find((message) =>
+                    message.startsWith("historian: skipping issue-window/known-small:"),
+                );
+            expect(skip ?? "").toContain(
+                "published context=32000 input=unknown output=2048; using issue-window/large",
+            );
+        } finally {
+            log.mockRestore();
+        }
+    });
+
+    it("counts one MC-H05 when every configured window is known and too small", async () => {
+        for (const fallbacks of [[], ["issue-window/also-small"]]) {
+            const run = await runCatalogChain({
+                primary: "issue-window/known-small",
+                fallbacks,
+                limits: { "known-small": knownSmall, "also-small": knownSmall },
+            });
+            expect(run.models).toEqual([]);
+            expect(run.children).toBe(0);
+            expect(run.started).toBe(0);
+            expect(run.failure.failureCount).toBe(1);
+            expect(run.notices.filter((text) => text.includes("(MC-H05)"))).toHaveLength(1);
+        }
+    });
+
+    it("leaves requests unchanged when the first model fits", async () => {
+        const args = {
+            primary: "issue-window/large",
+            fallbacks: ["issue-window/last"],
+            limits: { large },
+        };
+        const base = await runCatalogChain(args);
+        const withHint = await runCatalogChain({ ...args, limits: { ...args.limits, last: hint } });
+        expect(base.models).toEqual(["large"]);
+        expect(JSON.stringify(withHint.requests)).toBe(JSON.stringify(base.requests));
+    });
+
+    it("leaves implicit-primary requests unchanged with a hinted fallback", async () => {
+        const args = {
+            fallbacks: ["issue-window/implicit-fallback", "issue-window/unknown-last"],
+            refuseFirstRequest: true,
+        };
+        const base = await runCatalogChain({ ...args, limits: {} });
+        const hinted = await runCatalogChain({ ...args, limits: { "implicit-fallback": hint } });
+        expect(base.models).toEqual([undefined, "implicit-fallback"]);
+        expect(hinted).toEqual(base);
+    });
 
     it("counts a window too small for the fixed prompt as one failure and backs off until the window changes", async () => {
         useTempDataHome("compartment-runner-prompt-unfit-backoff-");

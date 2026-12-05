@@ -81,12 +81,9 @@ forEachHost(import.meta.url, "conflict detection", (host) => {
                 return;
             }
 
-            // Give any async init a beat; 500ms is plenty because the
-            // disabled path never awaits any DB creation.
-            await Bun.sleep(500);
-
-            // Invariant: context.db was never created. The plugin bailed out
-            // before tagger/scheduler setup.
+            // OpenCode 1 readiness observed the conflict verdict. Pi and Oh My Pi
+            // finished loading extensions and completed the RPC turn. A disabled
+            // plugin must have returned before registering storage work.
             expect(h.hasContextDb()).toBe(false);
         },
         60_000,

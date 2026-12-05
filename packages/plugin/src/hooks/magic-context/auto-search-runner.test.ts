@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import {
     clearSessionMetaFixtureFault,
     rejectSessionMetaCollectionWrites,
@@ -524,15 +524,14 @@ describe("auto-search-runner", () => {
     });
 
     test("cold preparation is deferred and its late continuation never searches the skipped turn", async () => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         snapshotSpy.mockReturnValue(null);
         const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(async () => []);
-        let release: (() => void) | undefined;
-        const preparation = new Promise<void>((resolve) => {
-            release = resolve;
-        });
+        const preparation = Promise.withResolvers<void>();
+        const register = mock(() => preparation.promise);
         const messages = [makeUserMsg("u1", "What's the current status ?")];
         const before = JSON.stringify(messages);
-        let watchdog: ReturnType<typeof setTimeout> | undefined;
+        let outcome: unknown;
         const pass = runAutoSearchHint({
             sessionId: "s1",
             db,
@@ -540,29 +539,31 @@ describe("auto-search-runner", () => {
             options: {
                 ...baseOptions,
                 directory: "/copied-project",
-                ensureProjectRegistered: () => preparation,
+                ensureProjectRegistered: register,
             },
+        }).then((result) => {
+            outcome = result;
         });
         try {
-            const outcome = await Promise.race([
-                pass,
-                new Promise<string>((resolve) => {
-                    watchdog = setTimeout(() => resolve("watchdog"), 3500);
-                }),
-            ]);
+            // The pass must return without running the virtual registration timer.
+            await new Promise<void>((resolve) => setImmediate(resolve));
             expect(outcome).toEqual({ ok: true });
+            expect(register).not.toHaveBeenCalled();
             expect(JSON.stringify(messages)).toBe(before);
-            release?.();
-            await pass;
-            await new Promise((resolve) => setTimeout(resolve, 0));
+            jest.advanceTimersByTime(0);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(register).toHaveBeenCalledTimes(1);
+            preparation.resolve();
+            // Drain the registration's promise continuation without advancing the fake timers.
+            await new Promise<void>((resolve) => setImmediate(resolve));
             expect(spy).toHaveBeenCalledTimes(0);
+            expect(JSON.stringify(messages)).toBe(before);
         } finally {
-            release?.();
-            await pass;
-            if (watchdog) clearTimeout(watchdog);
+            preparation.resolve();
+            await Promise.allSettled([pass]);
             spy.mockRestore();
         }
-    }, 6000);
+    });
 
     test("excludes Primers from transform-time auto-search hints", async () => {
         const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(async () => []);
@@ -975,10 +976,15 @@ describe("auto-search-runner", () => {
     });
 
     test("timeout triggers AbortSignal so underlying search can cancel in-flight work", async () => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const epoch = Date.now();
+        const clock = spyOn(performance, "now").mockImplementation(() => Date.now() - epoch);
+        const entered = Promise.withResolvers<void>();
         let capturedSignal: AbortSignal | undefined;
         const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(
             (_db, _s, _p, _prompt, options) => {
                 capturedSignal = (options as { signal?: AbortSignal } | undefined)?.signal;
+                entered.resolve();
                 // Hang forever — simulates a stuck embedding fetch.
                 return new Promise(() => {}) as unknown as ReturnType<
                     typeof searchModule.searchAutoHint
@@ -990,20 +996,24 @@ describe("auto-search-runner", () => {
                 makeUserMsg("u1", "a long enough prompt to pass the minPromptChars gate"),
             ];
 
-            await runAutoSearchHint({
+            const pass = runAutoSearchHint({
                 sessionId: "s1",
                 db,
                 messages,
                 options: baseOptions,
             });
 
-            expect(capturedSignal).toBeDefined();
-            // After the 3s timeout fires, the controller is aborted.
+            await entered.promise;
+            jest.advanceTimersByTime(999);
+            expect(capturedSignal?.aborted).toBe(false);
+            jest.advanceTimersByTime(1);
             expect(capturedSignal?.aborted).toBe(true);
+            await pass;
         } finally {
             spy.mockRestore();
+            clock.mockRestore();
         }
-    }, 10_000);
+    });
 
     test("caches skip when prompt is shorter than minPromptChars", async () => {
         const spy = spyOn(searchModule, "searchAutoHint").mockImplementation(async () => []);

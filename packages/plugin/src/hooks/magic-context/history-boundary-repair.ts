@@ -94,6 +94,7 @@ interface BaselineRow {
 
 type HistoryBoundary = Pick<Compartment, "sequence" | "endMessageId">;
 type HistoryAnchor = HistoryBoundary & Pick<Compartment, "endMessage">;
+type ApplyHistoryRetirement = () => true | undefined;
 
 /** Keep getCompartments' row validation without transferring the summary bodies. */
 function readStoreBoundaries(db: Database, sessionId: string): HistoryBoundary[] {
@@ -164,7 +165,7 @@ function dropCompartmentsAfter(
     anchor: HistoryAnchor | null,
     holderId: string,
     activeBranch = false,
-    onRetire?: () => true | undefined,
+    applyRetirement?: ApplyHistoryRetirement,
 ): number[] | null {
     db.exec("BEGIN IMMEDIATE");
     let finished = false;
@@ -181,7 +182,7 @@ function dropCompartmentsAfter(
             )
             .all(sessionId, anchor?.sequence ?? -1) as Array<{ id: number; sequence: number }>;
         const previousCoverage = readSummaryCoverage(db, sessionId);
-        const hostQueuedRecovery = onRetire?.() === true;
+        const hostQueuedRecovery = applyRetirement?.() === true;
         const deleteEmbeddings = db.prepare(
             "DELETE FROM compartment_chunk_embeddings WHERE compartment_id = ?",
         );
@@ -236,11 +237,15 @@ export function repairMissingHistoryBoundary(args: {
     isInHostStore: HostMessagePresence;
     /** `active-branch` requires a complete host ancestry lookup, never a request window. */
     scope?: "store" | "active-branch";
-    /** Return true if the host queued its own historian recovery in the retirement transaction. */
+    /**
+     * Read host state before the write lock; return a function that only changes the store.
+     * The function runs in the retirement transaction. If it tells the historian what to
+     * recover, it returns true so the repair does not also queue recovery from lost coverage.
+     */
     onRetire?: (
         retired: readonly HistoryBoundary[],
         anchor: HistoryBoundary | null,
-    ) => true | undefined;
+    ) => ApplyHistoryRetirement | undefined;
     /** Exact host row IDs that a committed revert proved it removed. */
     removedByCommittedRevert?: ReadonlySet<string>;
 }): HistoryBoundaryRepair {
@@ -277,7 +282,12 @@ export function repairMissingHistoryBoundary(args: {
                 // ID is unavailable. Keep them and retire from the first match.
                 anchor = { ...previous, endMessage: row.endMessage };
             }
-            const dropped = dropCompartmentsAfter(db, sessionId, anchor, holderId, false, () =>
+            const dropped = dropCompartmentsAfter(
+                db,
+                sessionId,
+                anchor,
+                holderId,
+                false,
                 args.onRetire?.(boundaries.slice(first), anchor),
             );
             if (dropped === null) return busy;
@@ -374,7 +384,7 @@ export function repairMissingHistoryBoundary(args: {
                 anchorForDrop,
                 holderId,
                 scope === "active-branch",
-                () => args.onRetire?.(compartments.slice(latestIndex), anchor),
+                args.onRetire?.(compartments.slice(latestIndex), anchor),
             );
         } finally {
             releaseCompartmentLeaseBestEffort(db, sessionId, holderId);

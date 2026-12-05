@@ -65,6 +65,8 @@ interface MinimalRequest {
     body: { system?: unknown; messages?: unknown; [k: string]: unknown };
 }
 
+type CacheAnalysisOptions = { ompAnthropic?: boolean };
+
 function sha(s: string): string {
     return createHash("sha256").update(s).digest("hex").slice(0, 12);
 }
@@ -98,6 +100,33 @@ function normalizeSystemText(text: string): string {
     return text.replace(/cch=[^;]*;/g, "cch=<NONCE>;");
 }
 
+function normalizeOmpBillingHeader(text: string): string {
+    if (!text.startsWith("x-anthropic-billing-header:")) return text;
+    // Keep the billing header and its stable fields; mask only per-request identifiers.
+    return text.replace(/(?<=[;:])([ \t]*)(cch|cc_prompt_id|cc_prompt_index|cc_turn_index)=[^;\n]*(?=;|$)/g, "$1$2=<NONCE>");
+}
+
+export function normalizeOmpAnthropicSystem(system: unknown): unknown {
+    if (typeof system === "string") return normalizeOmpBillingHeader(system);
+    if (!Array.isArray(system)) return system;
+    return system.map((block) => typeof block?.text === "string"
+        ? { ...block, text: normalizeOmpBillingHeader(block.text) }
+        : block);
+}
+
+/** Canonicalize a user text wrapper after cache_control has been handled separately. */
+export function normalizeOmpAnthropicUserText(message: unknown): unknown {
+    if (!message || typeof message !== "object") return message;
+    const row = message as Json;
+    if (row.role !== "user") return message;
+    const { content } = row;
+    if (typeof content === "string") return { ...row, content: [{ type: "text", text: content }] };
+    if (!Array.isArray(content) || content.length !== 1) return message;
+    const [block] = content;
+    if (block?.type !== "text" || typeof block.text !== "string" || Object.keys(block).length !== 2) return message;
+    return { ...row, content: [{ type: "text", text: block.text }] };
+}
+
 function blockText(block: unknown): string {
     if (block && typeof block === "object" && typeof (block as Json).text === "string") {
         return (block as Json).text as string;
@@ -106,7 +135,7 @@ function blockText(block: unknown): string {
 }
 
 /** Build the wire-order segment list: system blocks first, then every message. */
-export function buildSegments(body: MinimalRequest["body"]): WireSegment[] {
+export function buildSegments(body: MinimalRequest["body"], { ompAnthropic = false }: CacheAnalysisOptions = {}): WireSegment[] {
     const segs: WireSegment[] = [];
     const system = body.system;
     const sysBlocks = Array.isArray(system) ? system : system != null ? [system] : [];
@@ -114,14 +143,15 @@ export function buildSegments(body: MinimalRequest["body"]): WireSegment[] {
         const raw = blockText(b);
         segs.push({
             id: `system[${i}]`,
-            hash: sha(normalizeSystemText(raw)),
+            hash: sha(ompAnthropic ? normalizeOmpBillingHeader(raw) : normalizeSystemText(raw)),
             bytes: Buffer.byteLength(raw),
             breakpoint: hasCacheControl(b),
         });
     });
     const messages = Array.isArray(body.messages) ? (body.messages as Json[]) : [];
     messages.forEach((m, i) => {
-        const norm = JSON.stringify({ role: m.role, content: stripCacheControl(m.content) });
+        const row = { role: m.role, content: stripCacheControl(m.content) };
+        const norm = JSON.stringify(ompAnthropic ? normalizeOmpAnthropicUserText(row) : row);
         segs.push({
             id: `message[${i}](${String(m.role)})`,
             hash: sha(norm),
@@ -178,9 +208,9 @@ function rawSegmentText(body: MinimalRequest["body"], idx: number): string | nul
  * Compare each consecutive pair of requests and verdict every transition.
  * `requests` should already be filtered to the main-agent requests in order.
  */
-export function analyzePasses(requests: MinimalRequest[]): PassComparison[] {
+export function analyzePasses(requests: MinimalRequest[], options?: CacheAnalysisOptions): PassComparison[] {
     const out: PassComparison[] = [];
-    const snaps = requests.map((r) => buildSegments(r.body));
+    const snaps = requests.map((r) => buildSegments(r.body, options));
     for (let k = 0; k < snaps.length; k += 1) {
         if (k === 0) {
             out.push({
@@ -246,8 +276,8 @@ export function analyzePasses(requests: MinimalRequest[]): PassComparison[] {
 }
 
 /** All comparisons that the oracle classifies as a real cache bust. */
-export function findBusts(requests: MinimalRequest[]): PassComparison[] {
-    return analyzePasses(requests).filter((c) => c.verdict === "BUST");
+export function findBusts(requests: MinimalRequest[], options?: CacheAnalysisOptions): PassComparison[] {
+    return analyzePasses(requests, options).filter((c) => c.verdict === "BUST");
 }
 
 /** Filter to main-agent requests (those carrying the Magic Context system block). */

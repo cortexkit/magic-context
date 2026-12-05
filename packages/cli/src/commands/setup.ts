@@ -8,6 +8,7 @@
  * installation and native context/memory conflict handling.
  */
 import type { HarnessAdapter } from "../adapters/types";
+import { commandTokens, findOption } from "../lib/cli-options";
 import { offerDashboardInstall } from "../lib/dashboard-install";
 import { resolveAdaptersForCommand } from "../lib/harness-select";
 import { intro, log, note, outro } from "../lib/prompts";
@@ -17,7 +18,8 @@ import { runSetup as runOpenCodeSetup } from "./setup-opencode";
 import { runSetup as runPiSetup } from "./setup-pi";
 
 export async function runSetup(argv: string[]): Promise<number> {
-    const dryRun = argv.includes("--dry-run");
+    const options = commandTokens("setup", argv);
+    const dryRun = Boolean(findOption(options, "--dry-run"));
     intro(dryRun ? "Magic Context setup (dry run)" : "Magic Context setup");
 
     let adapters: HarnessAdapter[];

@@ -122,11 +122,21 @@ describe("watchTuiPreferences", () => {
         emitWatchEvent("rename", basename(file));
         resolveInitialRead(next);
 
-        const result = await Promise.race([
-            observed,
-            new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 300)),
-        ]);
-        expect(result).toEqual({ memory: false });
+        let watchdog: ReturnType<typeof setTimeout> | undefined;
+        try {
+            const result = await Promise.race([
+                observed,
+                new Promise<never>((_, reject) => {
+                    watchdog = setTimeout(
+                        () => reject(new Error("Watchdog: waiting for the replaced preferences")),
+                        300,
+                    );
+                }),
+            ]);
+            expect(result).toEqual({ memory: false });
+        } finally {
+            clearTimeout(watchdog);
+        }
     });
 });
 

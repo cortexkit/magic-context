@@ -1,5 +1,6 @@
 import { parse, stringify } from "comment-json";
 import { applyEdits, createScanner, findNodeAtLocation, modify, parseTree } from "jsonc-parser";
+import { ownRecordValue } from "./own-record-value";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -117,7 +118,7 @@ export function patchConfigJsonc(text: string, next: Record<string, unknown>): s
     if (sameJsonValue(before, after)) return;
     if (isRecord(before) && isRecord(after)) {
       for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
-        update(before[key], after[key], [...path, key]);
+        update(ownRecordValue(before, key), ownRecordValue(after, key), [...path, key]);
       }
       return;
     }

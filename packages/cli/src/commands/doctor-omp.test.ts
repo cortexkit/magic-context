@@ -92,11 +92,11 @@ function healthyOmpFixture() {
     // make integrity_check reach the user's real context.db.
     process.env.XDG_DATA_HOME = join(root, ".local", "share");
 
-    const options = (version: string): RunOmpDoctorOptions => ({
+    const options = (version: string, ompVersion = "17.1.7"): RunOmpDoctorOptions => ({
         cwd: root,
         deps: {
             detectOmpBinary: () => ({ path: "/fake/omp", source: "path" }),
-            getOmpVersion: () => "17.1.7",
+            getOmpVersion: () => ompVersion,
             listOmpPlugins: () => [
                 { name: "@cortexkit/pi-magic-context", version, enabled: true, path: pluginDir },
             ],
@@ -129,6 +129,26 @@ describe("OMP plugin version comparison", () => {
 });
 
 describe("OMP doctor", () => {
+    it("warns without failing for Codex WebSocket follow-ups on Oh My Pi 17.1.7 through 18.4.3", async () => {
+        const { options } = healthyOmpFixture();
+        for (const version of ["17.1.7", "18.4.3"]) {
+            const prompts = new MockPrompts();
+            expect(await runDoctor({ ...options(cliVersion, version), prompts })).toBe(0);
+            expect(prompts.messages).toContain(
+                `warn:WARN Oh My Pi ${version}: Magic Context refuses ChatGPT (Codex) WebSocket follow-ups on this version. Run \`omp update\` or turn off WebSockets with \`omp config set providers.openaiWebsockets off\`.`,
+            );
+        }
+    });
+
+    it("does not warn about Codex WebSocket follow-ups on Oh My Pi 18.4.4 and newer", async () => {
+        const { options } = healthyOmpFixture();
+        for (const version of ["18.4.4", "19.4.3"]) {
+            const prompts = new MockPrompts();
+            expect(await runDoctor({ ...options(cliVersion, version), prompts })).toBe(0);
+            expect(prompts.messages.join("\n")).not.toContain("Codex) WebSocket follow-ups");
+        }
+    });
+
     it.each([
         true,
         false,
@@ -373,6 +393,7 @@ describe("OMP doctor", () => {
         expect(prompts.messages.join("\n")).toContain(
             "OMP 17.0.0 is older than tested minimum 17.1.7",
         );
+        expect(prompts.messages.join("\n")).not.toContain("Codex) WebSocket follow-ups");
     });
 
     /**

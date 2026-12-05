@@ -11,11 +11,13 @@ import {
 	getNativeReplayState,
 } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { setHarness } from "@magic-context/core/shared/harness";
-import {
-	Database,
-	withSqliteTransformPass,
-} from "@magic-context/core/shared/sqlite";
+import { withSqliteTransformPass } from "@magic-context/core/shared/sqlite";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import {
+	observeSqliteBusy,
+	startSqliteRetryClock,
+} from "../../plugin/src/shared/sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "../../plugin/src/shared/sqlite-write-locker-test-support";
 import {
 	clearOldReasoningPi,
 	piMessageStableId,
@@ -194,36 +196,46 @@ test("large Pi reasoning cleanup clears 113 steps and replays identical bytes", 
 	}
 });
 
-test("Pi watermark persistence under a second writer uses the bounded pass timeout", () => {
+test("Pi watermark persistence under a second writer uses the bounded pass timeout", async () => {
 	const temp = createTestTempDir("pi-reasoning-replay-");
 	const path = join(temp.dir, "context.db");
+	const probe = observeSqliteBusy(
+		(sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+	);
 	const db = openDatabase(path);
-	const blocker = new Database(path);
 	try {
 		getOrCreateSessionMeta(db, "locked-fixture");
 		db.exec("PRAGMA busy_timeout=5000");
-		blocker.exec("BEGIN IMMEDIATE");
-		const start = performance.now();
-		expect(() =>
+		const persist = () =>
 			withSqliteTransformPass(() =>
 				updateSessionMeta(db, "locked-fixture", {
 					clearedReasoningThroughTag: 58245,
 				}),
-			),
-		).toThrow("busy");
-		const elapsed = performance.now() - start;
-		expect(elapsed).toBeGreaterThanOrEqual(1900);
-		expect(elapsed).toBeLessThan(2600);
-		expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+			);
+		const locker = await startGatedSqliteWriteLocker(path);
+		const clock = startSqliteRetryClock();
+		probe.timeouts.length = 0;
+		try {
+			expect(persist).toThrow("busy");
+			expect(probe.timeouts).toEqual([2000]);
+			expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({
+				timeout: 5000,
+			});
+			expect(
+				getOrCreateSessionMeta(db, "locked-fixture").clearedReasoningThroughTag,
+			).toBe(0);
+		} finally {
+			clock.restore();
+			locker.release();
+			expect(await locker.exited).toBe(0);
+		}
+		persist();
 		expect(
 			getOrCreateSessionMeta(db, "locked-fixture").clearedReasoningThroughTag,
-		).toBe(0);
-		if (process.env.PI_REASONING_PROFILE === "1")
-			console.info("Pi watermark blocked writer (ms):", elapsed);
+		).toBe(58245);
 	} finally {
-		blocker.exec("ROLLBACK");
-		blocker.close();
 		db.close();
+		probe.restore();
 		temp.cleanup();
 	}
 });

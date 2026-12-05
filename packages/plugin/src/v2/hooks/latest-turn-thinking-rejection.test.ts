@@ -4,19 +4,24 @@ import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import type { SessionContext } from "./types";
 
 // OpenCode 2 reports a provider failure on its event stream, as a failed step
-// and as a session error. A refusal of the latest assistant turn's thinking
+// and as a failed execution. A refusal of the latest assistant turn's thinking
 // arms the latest-turn recovery from either, and the next prompt goes out with
 // that turn's thinking removed, even though a new user message followed the
 // turn: the provider checks the last assistant turn regardless.
 
 const THINKING = "SIGNED_BY_TWO_MODELS";
+const PROVIDER_MESSAGE =
+    "messages.89.content.10: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.";
+// OpenCode 2.4.3 reports this shape on both failure events for an Anthropic 400.
 const LATEST_TURN_ERROR = {
-    name: "APIError",
-    data: {
-        message:
-            "messages.89.content.10: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
-        statusCode: 400,
-        isRetryable: false,
+    type: "provider.invalid-request",
+    message: PROVIDER_MESSAGE,
+    status: 400,
+    response: {
+        body: JSON.stringify({
+            type: "error",
+            error: { type: "invalid_request_error", message: PROVIDER_MESSAGE },
+        }),
     },
 };
 
@@ -52,10 +57,31 @@ function eventBus() {
     };
 }
 
-for (const source of ["session.step.failed", "session.error"] as const) {
+test("OpenCode 2 usage drops an unwanted event before reading its data", async () => {
+    const events = eventBus();
+    const f = await oc2ContextFixture(52103, {
+        area: "unwanted-usage-event",
+        eventStream: events.stream,
+    });
+    let dataReads = 0;
+    try {
+        await events.emit({
+            type: "session.text.delta",
+            get data() {
+                dataReads++;
+                return { sessionID: f.session, delta: "not for the usage loop" };
+            },
+        });
+        expect(dataReads).toBe(0);
+    } finally {
+        await f.cleanup();
+    }
+});
+
+for (const source of ["session.step.failed", "session.execution.failed"] as const) {
     test(`OpenCode 2: a ${source} refusing the latest turn's thinking removes it from the retry`, async () => {
         const events = eventBus();
-        const f = await oc2ContextFixture(source === "session.error" ? 52101 : 52102, {
+        const f = await oc2ContextFixture(source === "session.execution.failed" ? 52101 : 52102, {
             area: "latest-turn-thinking-rejection",
             instructions: false,
             temporal: false,
@@ -84,7 +110,13 @@ for (const source of ["session.step.failed", "session.error"] as const) {
             expect(rejected.bytes).toContain(THINKING);
             await events.emit({
                 type: source,
-                data: { sessionID: f.session, error: LATEST_TURN_ERROR },
+                data: {
+                    sessionID: f.session,
+                    ...(source === "session.step.failed"
+                        ? { assistantMessageID: "failed-step" }
+                        : {}),
+                    error: LATEST_TURN_ERROR,
+                },
             });
             expect(getThinkingBindingRecoveryTarget(f.db, f.session) ?? "").toStartWith(
                 "latest_thinking_original_turn:",

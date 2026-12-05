@@ -1,5 +1,6 @@
 import piLevels from "../../generated/pi-thinking-levels.json";
 import { canonicalModelIdToPi } from "../../lib/model-ids";
+import { ownRecordValue } from "../../lib/own-record-value";
 import type { Harness } from "./harness-model-data";
 
 const PI_LEVELS: Record<string, string[]> = Object.fromEntries(
@@ -17,9 +18,10 @@ export function qualifierOptions(
 ): { values: string[]; known: boolean } {
   const exact = model
     ? harness === "opencode"
-      ? variants?.[model]
+      ? ownRecordValue(variants, model)
       : harness === "pi"
-        ? (PI_LEVELS[canonicalModelIdToPi(model)] ?? PI_LEVELS[model])
+        ? (ownRecordValue(PI_LEVELS, canonicalModelIdToPi(model)) ??
+          ownRecordValue(PI_LEVELS, model))
         : undefined
     : undefined;
   // Pi and OpenCode have different contracts. Never apply Pi's thinking map to OpenCode or OMP.

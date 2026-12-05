@@ -106,7 +106,6 @@ A deletion that also needs the Rust module to delete its rows is recorded in `pe
 
 Timestamp columns are epoch milliseconds. Most are written by TypeScript `Date.now()`; the schema comment `-- epoch ms (Date.now())` marks only columns where that is actually the writer. The exceptions to know:
 
-- `memories.created_at` and `updated_at` have a second writer: rows created by the Rust-module mirror are first inserted with `0` and then given the module snapshot's own epoch-ms stamps.
 - `workspaces` is written by the dashboard's Rust backend (`chrono` `timestamp_millis`).
 - Some writers accept a caller-supplied time (primers, primer candidates, compartment-chunk embeddings).
 - Clones copy `created_at` verbatim from the source rows rather than re-stamping.
