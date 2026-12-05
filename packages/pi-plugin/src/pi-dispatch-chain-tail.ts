@@ -7,8 +7,13 @@ import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piOmpUserCustomRow, piOmpUserHistory } from "./pi-dispatch-omp-user";
 import { piResponsesReplayedCalls } from "./pi-dispatch-responses-replay";
+import {
+	PiRichTextRowText,
+	piRichTextRowPattern,
+} from "./pi-dispatch-rich-text-row";
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
 import { ompVersionBefore } from "./pi-harness-kind";
+import { piUserRowFromRichText } from "./rich-text-parts-pi";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -198,6 +203,37 @@ export function piEncodeChainTail(
 			)
 		)
 			continue;
+		// Oh My Pi builds this row from `richText`, not from `content`: its text
+		// is matched by the list's exact strings around the atoms it renders.
+		if (piUserRowFromRichText(message)) {
+			const pattern = harmony ? undefined : piRichTextRowPattern(message);
+			if (!pattern || "refusal" in pattern) return undefined;
+			const input: unknown[] = [
+				{
+					type: "input_text",
+					text: new PiRichTextRowText(
+						pattern.tokens.map((token) =>
+							"exact" in token ? { exact: text(token.exact) } : token,
+						),
+					),
+				},
+			];
+			const images: unknown[] = [];
+			for (const part of Array.isArray(message.content)
+				? message.content
+				: []) {
+				const block = object(part);
+				if (block?.type !== "image") continue;
+				const encoded = image(block);
+				if (!encoded) return undefined;
+				images.push(encoded);
+			}
+			if (supportsImages) input.push(...images);
+			else if (images.length)
+				input.push({ type: "input_text", text: OMITTED_IMAGE });
+			items.push({ role: "user", content: input });
+			continue;
+		}
 		message = piOmpUserHistory(message, ompHostVersion);
 		if (message.role === "custom" || message.role === "hookMessage") {
 			// The context hook sees the persisted custom message, before OMP turns

@@ -7,6 +7,10 @@ import {
 import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
+import {
+	piChainDeltaMismatch,
+	piRichTextTailRefusal,
+} from "./pi-dispatch-rich-text-row";
 import { piDeduplicatedToolCallIds } from "./pi-dispatch-structure";
 import { piProviderInput } from "./pi-provider-input";
 
@@ -40,6 +44,8 @@ export interface PiPreparedHistory {
 		responseItems: readonly unknown[];
 		delta: readonly unknown[];
 	};
+	/** Why the tail could not be encoded, when a rich-text user row is the cause. */
+	continuationRefusal?: string;
 }
 
 /** An admitted managed request: the full input it carried and the pass that prepared it. */
@@ -161,13 +167,21 @@ export function piPreparedHistory(
 		// where the tail starts.
 		const voiced = piOmpVoiceRows(renamed, ompHostVersion);
 		const start = voiced === renamed ? index : voiced.indexOf(renamed[index]);
-		const delta = piEncodeChainTail(
-			voiced.slice(start + 1),
-			object(renamed[index]) ?? assistant,
-			response.responseItems,
-			model,
-			ompHostVersion,
+		const tail = voiced.slice(start + 1);
+		const richRefusal = piRichTextTailRefusal(
+			tail,
+			object((model as { identity?: unknown }).identity)?.class === "gpt-oss",
 		);
+		if (richRefusal) prepared.continuationRefusal = richRefusal;
+		const delta = richRefusal
+			? undefined
+			: piEncodeChainTail(
+					tail,
+					object(renamed[index]) ?? assistant,
+					response.responseItems,
+					model,
+					ompHostVersion,
+				);
 		if (delta) prepared.continuation = { index, ...response, delta };
 	}
 	return prepared;
@@ -276,6 +290,8 @@ export function piExpandChainedRequest(
 				"prepared history does not continue from the previous managed response",
 		};
 	const continuation = prepared.continuation;
+	if (!continuation && prepared.continuationRefusal)
+		return { refusal: prepared.continuationRefusal };
 	if (
 		!continuation ||
 		continuation.index !== carried ||
@@ -285,8 +301,8 @@ export function piExpandChainedRequest(
 			refusal:
 				"prepared response or tail encoding cannot continue the recorded response",
 		};
-	if (!isDeepStrictEqual(continuation.delta, chained.delta))
-		return { refusal: "delta differs from the prepared provider input tail" };
+	const mismatch = piChainDeltaMismatch(continuation.delta, chained.delta);
+	if (mismatch) return { refusal: mismatch };
 	const input = [...anchor.input, ...anchor.responseItems, ...chained.delta];
 	const { previous_response_id: _previous, ...rest } = payload;
 	return { payload: { ...rest, input }, input };

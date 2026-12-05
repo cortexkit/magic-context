@@ -589,6 +589,14 @@ import {
 } from "./reasoning-replay-pi";
 import { replayPiReminderStrips } from "./reminder-strip-pi";
 import {
+	piRichTextRowLeftLine,
+	piRichTextRowsSettled,
+	recordPiRichTextRowsSettled,
+	settlePiRichTextRows,
+	snapshotPiRichTextRows,
+	withoutRichTextRenderedTargets,
+} from "./rich-text-rows-pi";
+import {
 	capturePiServedArray,
 	clearPiServedArraySession,
 	getPiLastServedArray,
@@ -5387,6 +5395,28 @@ export function registerPiContextHandler(
 			// them over, before the start-order strip below or any pipeline stage
 			// edits them; the end of the pass compares the final blocks with this.
 			const liftedReasoning = snapshotLiftedNativeItems(event.messages);
+			// Oh My Pi user messages carrying rich text, as the host handed them
+			// over, for the step that settles them at the end of the pass
+			// (rich-text-rows-pi.ts).
+			const richTextRows = snapshotPiRichTextRows(
+				event.messages,
+				lkgEntryIds ?? [],
+			);
+			// Builds before that step sent rich rows without Magic Context's edits.
+			// The first pass that settles a rich row sent in front of kept signed
+			// thinking changes bytes that thinking is bound to on a prefix-bound
+			// model, so it releases the thinking the way a changed tool list does.
+			const richTextRowsRelease =
+				richTextRows?.beforeThinking === true &&
+				!options.compactionOff &&
+				!budget.sideTurn &&
+				isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id) &&
+				!piRichTextRowsSettled(options.db, sessionId);
+			if (richTextRowsRelease)
+				sessionLog(
+					sessionId,
+					"rich text rows: first pass that settles rich user rows already sent; releasing kept signed thinking",
+				);
 			// Binding-mismatch strips normally run on the final array at the end of
 			// the pass, so every stage sees the same thinking on every pass. A
 			// session whose strips predate that order keeps stripping here, before
@@ -5397,7 +5427,7 @@ export function registerPiContextHandler(
 				messages: event.messages as unknown[],
 				entryIds: lkgEntryIds ?? [],
 				bustPermittedAtStart: hasPendingMaterialization(sessionId),
-				releasesAllThinking: requestToolsChange !== null,
+				releasesAllThinking: requestToolsChange !== null || richTextRowsRelease,
 			});
 			const startOfPassBindingRecovery =
 				bindingStripOrder === "start"
@@ -6418,6 +6448,7 @@ export function registerPiContextHandler(
 				forceMaterializationPercentage,
 				signedThinkingHold:
 					requestToolsChange === null &&
+					!richTextRowsRelease &&
 					// A change of the tool list invalidates signed thinking like any
 					// other tools change, so it is never held.
 					ctxReduceCallable === servedCtxReduceCallable &&
@@ -6444,6 +6475,7 @@ export function registerPiContextHandler(
 							}),
 					}),
 				requestToolsChange,
+				richTextRowsRelease,
 				contextUsage: {
 					percentage: usagePercentage,
 					inputTokens: usageInputTokens,
@@ -7817,6 +7849,27 @@ export function registerPiContextHandler(
 					sessionId,
 					`lifted reasoning spans removed from stored items: items=${liftedStrip.items} spans=${liftedStrip.spans} skipped=${liftedStrip.skipped}`,
 				);
+			// Every edit of a user message has been made, and the accounting, the
+			// saved request and the request check read the messages after this:
+			// carry the edits of rich-text user messages into the field Oh My Pi
+			// builds their rows from.
+			if (richTextRows)
+				settlePiRichTextRows({
+					messages: outputMessages,
+					entryIds: resolvePiLkgOutputEntryIds(
+						outputMessages,
+						result.syntheticLeadingCount,
+						(message) =>
+							result.postCommitEntryIdByRef.get(message) ??
+							result.lkgEntryIdByRef.get(message) ??
+							bindingEntryIdByRef.get(message),
+					),
+					snapshot: richTextRows,
+					report: (reason) => {
+						const line = piRichTextRowLeftLine(sessionId, reason);
+						if (line) sessionLog(sessionId, line);
+					},
+				});
 			publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
@@ -8042,6 +8095,19 @@ export function registerPiContextHandler(
 			afterCapture(sessionId, "transform decision record", () =>
 				publishTransformDecision?.(),
 			);
+			// A session with rich-text user rows records, once a pass that settled
+			// them has been served, that its rows are settled; a release pass also
+			// records its end strip order first, as a tools release does. If either
+			// write fails, the next pass releases again. Side turns and
+			// compaction-off do not settle the session's own request.
+			if (richTextRows && !budget.sideTurn && !options.compactionOff)
+				afterCapture(sessionId, "rich text rows settled record", () => {
+					if (
+						!richTextRowsRelease ||
+						recordPiBindingStripEndOrder(options.db, sessionId)
+					)
+						recordPiRichTextRowsSettled(options.db, sessionId);
+				});
 			// The pass succeeded, and the pipeline persisted the strip a tools
 			// release required (or refused the pass), so the new tool list becomes
 			// the one later passes compare with. A release pass is served in the end
@@ -9644,6 +9710,12 @@ interface RunPipelineArgs {
 	 */
 	requestToolsChange?: RequestToolsChange | null;
 	/**
+	 * The first pass that settles Oh My Pi rich-text user rows a build before
+	 * that step sent (rich-text-rows-pi.ts) rewrites bytes in front of kept
+	 * signed thinking: strip every signed block, as for a changed tool list.
+	 */
+	richTextRowsRelease?: boolean;
+	/**
 	 * The session can call ctx_reduce on this request: compaction is on and the
 	 * request's tool list carries the tool. Decides the tag prefixes and the
 	 * reminder baseline; queued drops and automatic reductions run either way.
@@ -10431,7 +10503,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// ledger write refuses the pass instead of serving thinking bound to
 			// the old list and recording the new one.
 			requirePersistence:
-				!!args.recoveryRebuildReason || !!args.requestToolsChange,
+				!!args.recoveryRebuildReason ||
+				!!args.requestToolsChange ||
+				args.richTextRowsRelease === true,
 		});
 		if (activeThinkingTurn && isCacheBustingPass && !result)
 			throw new Error(
@@ -10448,10 +10522,15 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	)
 		stripForPrefixRewrite(isCacheBustingPass);
 	// The request's tools changed (the caller logged what changed and passed
-	// no hold). Tools come first in the request, so this pass already loses the
-	// whole provider cache: strip every signed block, completed turns included,
-	// and let queued work ride the rewrite. The m[0] fold decision is unaffected.
-	if (args.requestToolsChange && !rewritingSignedPrefix)
+	// no hold), or rich-text user rows sent by an older build are settled for
+	// the first time. Either way bytes in front of the kept thinking change
+	// and this pass rewrites the provider cache from there: strip every signed
+	// block, completed turns included, and let queued work ride the rewrite.
+	// The m[0] fold decision is unaffected.
+	if (
+		(args.requestToolsChange || args.richTextRowsRelease === true) &&
+		!rewritingSignedPrefix
+	)
 		stripForPrefixRewrite();
 	// An unheld bust invalidates the signed thinking still kept in the turn.
 	// Strip every block before any lane edits, so latest-turn protection is
@@ -12255,7 +12334,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			const replayed = replayCavemanCompression(
 				args.sessionId,
 				args.db,
-				targets,
+				withoutRichTextRenderedTargets(
+					targets,
+					tags,
+					args.messages,
+					stableIdResolver,
+				),
 				tags,
 			);
 			if (replayed > 0) {
@@ -12927,7 +13011,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		db: args.db,
 		sessionId: args.sessionId,
 		activeTags,
-		targets,
+		// A user message whose rich text holds an atom the host renders keeps its
+		// text as the host made it (rich-text-rows-pi.ts).
+		targets: withoutRichTextRenderedTargets(
+			targets,
+			activeTags,
+			args.messages,
+			stableIdResolver,
+		),
 		legacyReminderTagNumbers: textIdentityPlan.legacyReminderTagNumbers,
 		cacheBusting: isCacheBustingPass,
 	});

@@ -66,6 +66,7 @@ import type { TagTarget } from "@magic-context/core/hooks/magic-context/tag-mess
 import { stripTagPrefix } from "@magic-context/core/hooks/magic-context/tag-part-guards";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { TranscriptPart } from "@magic-context/core/shared/transcript";
+import { withoutRichTextRenderedTargets } from "./rich-text-rows-pi";
 
 /**
  * Same DEDUP_SAFE_TOOLS list OpenCode uses. Read-only tools whose
@@ -715,6 +716,12 @@ export function applyPiHeuristicCleanup(
 	}
 
 	// ── Pass 2: strip system injections from message tags ─────────────
+	// Passes 2 and 4 change text inside a message, which a user message whose
+	// rich text holds an atom the host renders cannot carry (see
+	// rich-text-rows-pi.ts), so they skip such a message.
+	const innerEditTargets = routine
+		? withoutRichTextRenderedTargets(targets, tags, piMessages, resolveStableId)
+		: targets;
 	if (routine) {
 		db.transaction(() => {
 			for (const tag of tags) {
@@ -722,7 +729,7 @@ export function applyPiHeuristicCleanup(
 				if (tag.tagNumber > protectedCutoff) continue;
 				if (tag.type !== "message") continue;
 
-				const target = targets.get(tag.tagNumber);
+				const target = innerEditTargets.get(tag.tagNumber);
 				if (!target) continue;
 
 				const content = target.getContent?.();
@@ -859,7 +866,7 @@ export function applyPiHeuristicCleanup(
 		const cavemanResult = applyCavemanCleanup(
 			sessionId,
 			db,
-			targets,
+			innerEditTargets,
 			cavemanTags,
 			{
 				enabled: true,
