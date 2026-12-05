@@ -511,6 +511,45 @@ describe.if(richHost)(`Oh My Pi ${hostVersion} rich-text user rows`, () => {
 		expect(accepted).toEqual([]);
 	});
 
+	test("a steered row with blank lines or spaces at its edges matches the host's notice", () => {
+		let cases = 0;
+		for (const atom of [RENDERED.image, RENDERED["wrapped paste"]])
+			for (const front of ["", "§9§ "])
+				for (const list of [
+					["\n\nhead ", atom, " tail"],
+					["head ", atom, " tail\n \n"],
+					["head ", atom, " tail "],
+					["\n \nhead ", atom, " tail\n\n "],
+					["\n", atom, "\n \n"],
+					["  head", atom],
+				]) {
+					const message = {
+						role: "user",
+						content: [{ type: "text", text: "unused" }, png],
+						richText: front ? [front, ...list] : list,
+						steering: true,
+						timestamp: 1,
+					};
+					const expected = piEncodeChainTail(
+						[message],
+						{ role: "assistant", content: [] },
+						[],
+						MODELS["openai-codex-responses"],
+						hostVersion,
+					);
+					if (!expected)
+						throw new Error(`no expected tail for ${JSON.stringify(list)}`);
+					const actual = hostRows(
+						[message],
+						"openai-codex-responses",
+						undefined,
+					);
+					expect(piChainDeltaMismatch(expected, actual)).toBeUndefined();
+					cases += 1;
+				}
+		console.info(`steered edge cases matched on ${hostVersion}: ${cases}`);
+	});
+
 	test("every form the host sends a stored rich message in is recognised as session content", () => {
 		let forms = 0;
 		const missed: string[] = [];

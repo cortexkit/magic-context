@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import { PI_OMP_STEERING_TEMPLATE } from "./pi-dispatch-omp-user";
+import {
+	PI_OMP_STEERING_TEMPLATE,
+	piOmpRenderNotice,
+} from "./pi-dispatch-omp-user";
 import { ompVersionBefore } from "./pi-harness-kind";
 import {
 	flattenPiRichText,
@@ -104,23 +107,62 @@ export function piRichTextRowPattern(
 		}
 	}
 	if (tokens.length === 0) return { refusal: "its text is empty" };
-	if (message.steering === true) {
-		const first = tokens[0];
-		const last = tokens[tokens.length - 1];
-		// The notice template drops whitespace-only edge lines of the text. An
-		// element always starts and ends a line with a character, an exact string
-		// must too.
-		if (
-			("exact" in first && !/\S/.test(first.exact.split("\n")[0])) ||
-			("exact" in last && !/\S/.test(last.exact.split("\n").at(-1) ?? ""))
-		)
-			return {
-				refusal: "it is steered and a blank line stands at an edge of its text",
-			};
-		if ("exact" in first) tokens[0] = { exact: STEERING_HEAD + first.exact };
-		else tokens.unshift({ exact: STEERING_HEAD });
-	}
+	if (message.steering === true) return { tokens: steered(tokens) };
 	return { tokens };
+}
+
+/*
+ * A steered row: Oh My Pi wraps the rendered text of the whole list
+ * (richTextToLlmText, after every atom is rendered) in the interjection notice
+ * (pi-coding-agent session/messages.ts, convertOne case "user":
+ * renderSteeringEnvelope(projected); byte-identical in 19.4.2 to 19.4.4). Its
+ * template engine drops whitespace-only lines at the edges of that text and
+ * keeps every other line byte for byte (piOmpRenderNotice). Every line that
+ * holds part of an atom's element also holds its non-blank `<` or `>` edge, so
+ * only lines inside the exact strings at the two ends can be dropped: the
+ * first string loses its leading blank lines and the last its trailing ones.
+ */
+function steered(tokens: Token[]): Token[] {
+	const only = tokens.length === 1 ? tokens[0] : undefined;
+	if (only && "exact" in only)
+		return [
+			{
+				exact: piOmpRenderNotice(
+					PI_OMP_STEERING_TEMPLATE,
+					"{{message}}",
+					only.exact,
+				),
+			},
+		];
+	const result = [...tokens];
+	const first = result[0];
+	if ("exact" in first) {
+		let text = first.exact;
+		for (
+			let cut = text.indexOf("\n");
+			cut >= 0 && !/\S/.test(text.slice(0, cut));
+			cut = text.indexOf("\n")
+		)
+			text = text.slice(cut + 1);
+		result[0] = { exact: text };
+	}
+	const lastIndex = result.length - 1;
+	const last = result[lastIndex];
+	if ("exact" in last) {
+		let text = last.exact;
+		for (
+			let cut = text.lastIndexOf("\n");
+			cut >= 0 && !/\S/.test(text.slice(cut + 1));
+			cut = text.lastIndexOf("\n")
+		)
+			text = text.slice(0, cut);
+		result[lastIndex] = { exact: text };
+	}
+	const kept = result.filter((token) => !("exact" in token) || token.exact);
+	const head = kept[0];
+	if (head && "exact" in head) kept[0] = { exact: STEERING_HEAD + head.exact };
+	else kept.unshift({ exact: STEERING_HEAD });
+	return kept;
 }
 
 /*

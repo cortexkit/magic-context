@@ -8,6 +8,7 @@ import {
 	PiRichTextRowText,
 	piChainDeltaMismatch,
 	piRichTextRowPattern,
+	piRichTextTailRefusal,
 } from "./pi-dispatch-rich-text-row";
 import {
 	settlePiRichTextRows,
@@ -71,14 +72,21 @@ describe("rich row pattern", () => {
 		expect(tokens([image], { steering: true })[0]).toEqual({ exact: head });
 	});
 
-	test("a steered row with a blank edge line has no plan", () => {
-		for (const list of [
-			["\n a", image, "b"],
-			["a", image, "b\n "],
-		])
-			expect(
-				"refusal" in piRichTextRowPattern(user(list, { steering: true })),
-			).toBe(true);
+	test("a steered row loses blank lines at the edges of its text, as the host's notice template drops them", () => {
+		expect(tokens(["\n a", image, "b"], { steering: true })[0]).toEqual({
+			exact: `${head} a`,
+		});
+		expect(tokens(["a", image, "b\n "], { steering: true }).at(-1)).toEqual({
+			exact: "b",
+		});
+		expect(tokens([" \n\n", image, "\n \n"], { steering: true })).toEqual([
+			{ exact: head },
+			{ open: '<IMG id="1"', selfClosing: true },
+		]);
+		// A blank-looking start that is not a whole line stays.
+		expect(tokens(["  ", image], { steering: true })[0]).toEqual({
+			exact: `${head}  `,
+		});
 	});
 });
 
@@ -201,6 +209,29 @@ describe("a wrapped paste's body, the only free text", () => {
 		expect(matchPiRichTextRow(three, nested)).toContain(
 			"more than 4096 matching steps",
 		);
+	});
+});
+
+describe("a model whose escaping a gap could split", () => {
+	test("a rich row in a gpt-oss tail has no plan", () => {
+		const row = user(["see ", image, " now"]);
+		expect(piRichTextTailRefusal([row], true, "19.4.3")).toContain("escaping");
+		expect(piRichTextTailRefusal([row], false, "19.4.3")).toBeUndefined();
+		expect(
+			piEncodeChainTail(
+				[row],
+				{ role: "assistant", content: [] },
+				[],
+				{
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					id: "gpt-oss",
+					identity: { class: "gpt-oss" },
+					input: ["text"],
+				} as never,
+				"19.4.3",
+			),
+		).toBeUndefined();
 	});
 });
 
