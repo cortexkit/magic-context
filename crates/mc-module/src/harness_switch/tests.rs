@@ -2421,3 +2421,31 @@ async fn a_stale_record_beside_a_hand_move_is_not_this_services() {
     let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
 }
+
+/// The durable move reply is dropped when the destination first saves because
+/// its initial view is then stale. The in-memory remembered answer must have
+/// the same lifetime; a restart must not be what makes this rule effective.
+#[tokio::test]
+async fn independent_move_reply_expires_when_destination_runs_without_restart() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    assert_eq!(
+        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        "done"
+    );
+    fixture
+        .module
+        .setup(route(destination()), setup_request())
+        .unwrap();
+    fixture.module.idle(&destination()).await.unwrap();
+    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"moved_to": destination_chat()}))
+    );
+}

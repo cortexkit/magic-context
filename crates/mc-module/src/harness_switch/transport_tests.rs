@@ -344,3 +344,44 @@ async fn every_way_a_summarizer_watch_ends_removes_its_entry() {
     drop(newer);
     assert_eq!(entries(), 0);
 }
+
+/// Two distinct chats whose colon-joined names are identical must not end
+/// one another's watches. The map key has to retain the three fields, not
+/// just their ambiguous concatenation.
+#[test]
+fn independent_distinct_chats_with_ambiguous_colons_keep_independent_watches() {
+    let handler = handler();
+    let first = crate::harness_switch::Chat {
+        runner: "runner:part".into(),
+        harness: "harness".into(),
+        session: "chat".into(),
+    };
+    let second = crate::harness_switch::Chat {
+        runner: "runner".into(),
+        harness: "part:harness".into(),
+        session: "chat".into(),
+    };
+    assert_eq!(
+        Handler::switch_watch_name(&first),
+        Handler::switch_watch_name(&second),
+        "the fixture must exercise the ambiguous encoding"
+    );
+    let (mut first_stopped, _first_registration) = handler.switch_watch_register(5, &first);
+    let (mut second_stopped, _second_registration) = handler.switch_watch_register(5, &second);
+    assert_eq!(
+        first_stopped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+        "watching the second chat ended the first chat's watch"
+    );
+    assert_eq!(
+        second_stopped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    assert_eq!(handler.switch_watches.lock().unwrap().len(), 2);
+    assert!(handler.switch_unwatch(5, &first));
+    assert_eq!(
+        second_stopped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+        "unwatching the first chat ended the second chat's watch"
+    );
+}

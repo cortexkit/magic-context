@@ -302,3 +302,56 @@ async fn a_lone_service_record_survives_a_retire_and_is_counted() {
         [(crate::harness_switch::RECORD_PREFIX, 1)]
     );
 }
+
+/// A successful wrap-up answer must not bypass a later retire merely because
+/// the in-memory work map still holds that answer. Otherwise the same call
+/// says "scheduled" after the chat's rows have been deleted.
+#[tokio::test]
+async fn independent_a_remembered_wrapup_answer_does_not_outlive_retire() {
+    let _serial = SERIAL.lock().await;
+    let fixture = super::wrapup_service_tests::cold_chat().await;
+    let params = wrapup_params("retire-after-wrapup");
+    let answer = fixture.call(WRAPUP_START, &params).await.unwrap();
+    assert_eq!(answer["outcome"], "scheduled", "{answer}");
+    let retire = crate::retire::Retire::new(
+        crate::retire::tests::support_tests::nothing_listed(),
+        fixture.module.retire_host().unwrap(),
+    );
+    let named = std::collections::BTreeSet::from([AGENT.to_owned()]);
+    assert_eq!(
+        retire.delete_chat(AGENT, "oc-synthetic", &named).await,
+        Ok(crate::retire::Done::Deleted)
+    );
+    let repeated = fixture.call(WRAPUP_START, &params).await;
+    assert_eq!(
+        repeated.unwrap_err().code,
+        SESSION_RETIRED,
+        "a remembered answer replayed after the chat was deleted"
+    );
+}
+
+/// A successful check answer must not bypass a later retire either. The
+/// identical check has to see the newly closed source before claiming that a
+/// move can run.
+#[tokio::test]
+async fn independent_a_remembered_check_answer_does_not_outlive_retire() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    let params = forward("retire-after-check");
+    assert_eq!(fixture.call(MOVE_CHECK, &params).await, Ok(ok_check()));
+    let retire = crate::retire::Retire::new(
+        crate::retire::tests::support_tests::nothing_listed(),
+        fixture.module.retire_host().unwrap(),
+    );
+    let named = std::collections::BTreeSet::from([AGENT.to_owned()]);
+    assert_eq!(
+        retire.delete_chat(AGENT, "oc-synthetic", &named).await,
+        Ok(crate::retire::Done::Deleted)
+    );
+    let repeated = fixture.call(MOVE_CHECK, &params).await;
+    assert_eq!(
+        repeated.unwrap_err().code,
+        SESSION_RETIRED,
+        "a remembered check replayed after the chat was deleted"
+    );
+}
