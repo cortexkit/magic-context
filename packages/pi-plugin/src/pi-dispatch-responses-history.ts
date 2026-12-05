@@ -365,7 +365,10 @@ export function piResponsesAssistantTexts(
 			continue;
 		}
 		const block = blocks[bound];
-		if (!block || text === undefined) return texts;
+		// No text block left for this item: an earlier item took them all, as
+		// when visible text and an open span share the first item and the
+		// next item holds nothing but the rest of the span.
+		if (!block || text === undefined) return acrossItems() ?? texts;
 		let signature: Record<string, unknown> | undefined;
 		try {
 			if (typeof block.textSignature === "string")

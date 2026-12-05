@@ -247,6 +247,13 @@ const SHAPES: Shape[] = [
 		mode: "full",
 	},
 	{
+		// The summary arrives only in the done item, so the provider's reasoning
+		// block stands apart and the second item holds only the rest of the span.
+		name: "visible-first-done",
+		items: [{ msg: `${V}<thinking>${A}` }, { rs: [S] }, { msg: B }],
+		mode: "done",
+	},
+	{
 		name: "middle-visible",
 		items: [
 			{ msg: `<thinking>${A}` },
@@ -506,6 +513,51 @@ const warmRefused = (host: OmpHost, message: any) =>
 
 const summaryHost = hosts[hosts.length - 1];
 const plainHost = hosts[1];
+
+// Visible text before a span left open in the first item, a provider
+// reasoning item whose summary arrives only in its done item (so the host
+// keeps the provider's block apart), the rest of the span in the second
+// item, then a tool call. The first reading binds the first item by its
+// text block, which leaves the second item with no text block of its own;
+// the request check must also try `matchLiftedSpanAcrossItems` there.
+describe("visible text first, the summary only in the done item", () => {
+	const VD = "Visible before the open span.";
+	const AD = "Reasoning opened in the first item.";
+	const BD = "Reasoning continued in the second item.";
+	const SD = "Summary present only in the done item.";
+	for (const host of [plainHost, summaryHost])
+		for (const form of FORMS)
+			test(`${host.name}, ${form}: read exactly and sent warm`, async () => {
+				const live = await hostReply(
+					host,
+					[
+						messageItem("defect_msg_0", `${VD}<thinking>${AD}`),
+						reasoningItem("defect_rs", [SD]),
+						messageItem("defect_msg_1", BD),
+						callItem(0),
+					],
+					"done",
+				);
+				const message = form === "live" ? live : diskForm(live);
+				const items = message.providerPayload.items;
+				// `matchLiftedMessage` binds only the first item.
+				expect(
+					matchLiftedMessage(message.content, items)?.map(
+						(match) => match.itemIndex,
+					),
+				).toEqual([0]);
+				const reading = matchLiftedSpanAcrossItems(message.content, items);
+				expect(reading?.matches.map((match) => match.itemText)).toEqual([
+					`${VD}<thinking>${AD}`,
+					BD,
+				]);
+				const requests = allRequests(host, history(message));
+				expect(requests.warm.wire).toEqual([`${VD}<thinking>${AD}`, BD]);
+				expect(requests.warm.mismatch).toBeUndefined();
+				expect(requests.cold.mismatch).toBeUndefined();
+				expect(requests.switched.mismatch).toBeUndefined();
+			});
+});
 
 describe("what the reading refuses", () => {
 	for (const host of [plainHost, summaryHost])
@@ -1063,3 +1115,4 @@ describe("drops", () => {
 		}
 	});
 });
+
