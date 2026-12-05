@@ -559,16 +559,33 @@ async fn failed_summary_publication_is_not_counted_until_the_result_is_given_up(
 
 #[tokio::test(start_paused = true)]
 async fn a_brief_publication_failure_recovers_in_the_same_job() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     let (mut session, client, settings) = ready();
     let (_dir, db) = block_summary_store();
     session.db = Some(db.clone());
-    *client.entries.lock().unwrap() = session.index.entries().to_vec();
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        unblock_summary_store(&db);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    db.with_connection(|conn| {
+        let attempts = Arc::clone(&attempts);
+        conn.update_hook(Some(
+            move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                if table == "blocked_summary_attempt" {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        ))
+        .unwrap();
     });
-    publish(&mut session, &client, &settings, 1, 5).await;
-    release.await.unwrap();
+    {
+        let mut job = std::pin::pin!(publish(&mut session, &client, &settings, 1, 5));
+        assert!(futures_util::poll!(&mut job).is_pending());
+        // The trigger reports the insert before SQLite rolls it back. Keep
+        // the failure armed until the same job has reached its retry timer.
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        unblock_summary_store(&db);
+        job.await;
+    }
     assert!(!session.has_pending_publication());
     assert_eq!(session.app.failures, 0);
     assert_eq!(session.summaries.len(), 1);
@@ -581,8 +598,12 @@ fn block_summary_store() -> (tempfile::TempDir, std::sync::Arc<ContextDb>) {
         std::sync::Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     db.with_connection(|conn| {
         conn.execute_batch(
-            "CREATE TEMP TRIGGER block_summary BEFORE INSERT ON compartments
-         BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+            "CREATE TEMP TABLE blocked_summary_attempt (seen INTEGER);
+             CREATE TEMP TRIGGER block_summary BEFORE INSERT ON compartments
+             BEGIN
+                 INSERT INTO blocked_summary_attempt VALUES (1);
+                 SELECT RAISE(ABORT, 'injected storage failure');
+             END;",
         )
     })
     .unwrap();
