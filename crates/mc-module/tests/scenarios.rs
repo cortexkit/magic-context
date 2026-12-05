@@ -5,6 +5,7 @@
 //! daemon, the module bus that routes calls between module processes; here each notice is handled before the runner's next step, which
 //! keeps the assertions exact.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::notice::{NoticeAnswer, NoticeRequest};
@@ -50,6 +51,31 @@ mod size_refusal;
 #[path = "scenarios/write_lock_budget.rs"]
 mod write_lock_budget;
 
+// Failure-only watchdog for exchanges with real work on other threads.
+// The eight scenarios together took 1.93 s on Linux, or 48.25 s at 25x on Windows Arm.
+const EXCHANGE_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(3_000);
+
+async fn poll_once<F: std::future::Future>(
+    mut future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+// Poll first so the caller's timer is registered before moving virtual time.
+async fn answer_at_deadline<F: std::future::Future>(
+    answer: F,
+    budget: std::time::Duration,
+) -> F::Output {
+    use std::time::Duration;
+    tokio::pin!(answer);
+    assert!(poll_once(answer.as_mut()).await.is_pending());
+    tokio::time::advance(budget - Duration::from_millis(1)).await;
+    assert!(poll_once(answer.as_mut()).await.is_pending());
+    tokio::time::timeout(Duration::from_millis(2), answer)
+        .await
+        .expect("the request did not answer at its deadline")
+}
+
 /// ck-mc's calls back into the mock runner. The runner exists only after its
 /// Setup call, so the host is attached right after it starts.
 /// A catch-up read: the ordinal it read after, and how many entries it got.
@@ -65,6 +91,15 @@ struct ReminderAttempt {
     id: String,
     send_id: String,
     refused: bool,
+}
+
+// Let the test distinguish a still-held result from a request that timed out.
+struct HeldChild<'a>(&'a AtomicUsize);
+
+impl Drop for HeldChild<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +136,7 @@ struct HostClient {
     read_started: Arc<tokio::sync::Notify>,
     pause_children: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     child_started: Arc<tokio::sync::Notify>,
+    held_children: Arc<AtomicUsize>,
     /// Optional per-notice observations; a tool step delivers more than one notice.
     notice_log: Arc<Mutex<Option<Vec<NoticeTrace>>>>,
     /// When the long-head scenario opts in, timestamp its notice processing.
@@ -390,6 +426,8 @@ impl RunnerClient for HostClient {
             .push(("result".into(), child.session.harness.clone()));
         let pause = self.pause_children.lock().unwrap().clone();
         if let Some(pause) = pause {
+            self.held_children.fetch_add(1, Ordering::SeqCst);
+            let _held = HeldChild(&self.held_children);
             self.child_started.notify_one();
             pause.acquire().await.unwrap().forget();
         }
@@ -2145,22 +2183,6 @@ async fn caveman_compresses_older_long_text_by_age_when_turned_on() {
     assert_ne!(shown(1), format!("§1§ {}", long(1)));
 }
 
-/// A responder that answers like the scripted summarizer, except for runs
-/// whose child name ends with `failing`: those get `reply`.
-fn summarizer_failing(
-    failing: &'static str,
-    reply: mc_mock_runner::child::Reply,
-) -> mc_mock_runner::child::Responder {
-    let summarizer = mc_mock_runner::child::scripted_summarizer();
-    std::sync::Arc::new(move |settings, prompt| {
-        if settings.child.ends_with(failing) {
-            reply.clone()
-        } else {
-            summarizer(settings, prompt)
-        }
-    })
-}
-
 #[tokio::test]
 async fn large_tool_output_alone_does_not_start_a_summary_at_low_usage() {
     // Two turns of four 4,000-token shell outputs, then a short exchange:
@@ -2646,44 +2668,53 @@ async fn with_no_route_no_summary_runs_and_ck_mc_picks_no_model_itself() {
     assert!(runner.host().child_runs().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_transient_provider_error_retries_the_summary_after_a_pause() {
     let mut runner = start(config("head", Kind::OpenAi, free())).await;
-    runner.host().set_responder(summarizer_failing(
-        ":turn-one",
-        mc_mock_runner::child::Reply {
-            error: Some(
-                RunError::new("transient", "503 Service Unavailable: overloaded", "mock").into(),
-            ),
-            ..Default::default()
-        },
-    ));
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let observed = attempts.clone();
+    let summarizer = mc_mock_runner::child::scripted_summarizer();
+    runner
+        .host()
+        .set_responder(Arc::new(move |settings, prompt| {
+            observed
+                .lock()
+                .unwrap()
+                .push((settings.child.clone(), tokio::time::Instant::now()));
+            if settings.child.ends_with(":turn-one") {
+                mc_mock_runner::child::Reply {
+                    error: Some(
+                        RunError::new("transient", "503 Service Unavailable: overloaded", "mock")
+                            .into(),
+                    ),
+                    ..Default::default()
+                }
+            } else {
+                summarizer(settings, prompt)
+            }
+        }));
     let mut steps = Vec::new();
     for prompt in ["Look at a.rs.", "Now b.rs.", "And c.rs."] {
         steps.extend(turn(prompt));
     }
+    // The in-process notice waits for the worker and any summary it started.
+    // The responder makes its result available inline. The gap between the
+    // two child sends is measured on the paused clock, not on the host's clock.
     runner.play(&steps).await;
-    // The retry waits two to three seconds before it runs.
-    for _ in 0..40 {
-        if runner
-            .host()
-            .child_runs()
-            .iter()
-            .any(|run| run.child.ends_with(":retry1"))
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let observed = attempts.lock().unwrap();
+        let [(first, failed_at), (retry, retried_at), ..] = observed.as_slice() else {
+            panic!("the first attempt and its retry were not both sent: {observed:?}");
+        };
+        assert!(first.ends_with(":turn-one"), "{observed:?}");
+        assert_eq!(retry, &format!("{first}:retry1"));
+        assert!(
+            *retried_at - *failed_at >= std::time::Duration::from_secs(2),
+            "the transient response did not back off before retrying: {observed:?}"
+        );
     }
     runner.play(&[user("Go on."), answer()]).await;
     assert_clean(&runner);
-    let runs = runner.host().child_runs();
-    assert!(
-        runs.iter()
-            .any(|run| run.child.ends_with(":turn-one:retry1")),
-        "{:?}",
-        runs.iter().map(|run| run.child.clone()).collect::<Vec<_>>()
-    );
     let (m0, m1) = head_texts(runner.host());
     assert!(
         m0.contains("<session-history>\n") || m1.contains("<new-compartments>"),
@@ -4149,8 +4180,10 @@ async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool) {
 
 /// A runner that never answers any call about the session named `stuck`,
 /// and answers the others with an empty transcript.
-#[derive(Clone)]
-struct StuckClient;
+#[derive(Clone, Default)]
+struct StuckClient {
+    read_started: Arc<tokio::sync::Notify>,
+}
 
 impl StuckClient {
     async fn answer<T>(session: &SessionRef, value: T) -> Result<T, ClientError> {
@@ -4176,6 +4209,9 @@ impl Router for StuckClient {
 
 impl RunnerClient for StuckClient {
     async fn read(&self, session: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+        if session.session == "stuck" {
+            self.read_started.notify_one();
+        }
         let page = ReadPage::new(Vec::new(), cortexkit_role_compaction::read::Head::new());
         Self::answer(session, page).await
     }
@@ -4212,7 +4248,8 @@ impl RunnerClient for StuckClient {
 
 #[tokio::test]
 async fn a_session_whose_runner_never_answers_holds_up_no_other_session() {
-    let module = Module::new(StuckClient, Settings::default(), None, None);
+    let client = StuckClient::default();
+    let module = Module::new(client.clone(), Settings::default(), None, None);
     let session = |name: &str| SessionRef::new("mock-runner", "mock", name);
     let model = ModelRef::new("test", "test-model");
     let cursor = cortexkit_role_compaction::read::Cursor::new(1, "m0", "d");
@@ -4240,6 +4277,9 @@ async fn a_session_whose_runner_never_answers_holds_up_no_other_session() {
     module
         .setup(route("stuck"), setup(Some(cursor.clone())))
         .unwrap();
+    tokio::time::timeout(EXCHANGE_WATCHDOG, client.read_started.notified())
+        .await
+        .expect("the stuck session entered its transcript read");
     module.setup(route("free"), setup(None)).unwrap();
     let conditions =
         cortexkit_role_compaction::notice::Conditions::new(model.clone(), 40_000, 4_000, free())
@@ -4255,21 +4295,13 @@ async fn a_session_whose_runner_never_answers_holds_up_no_other_session() {
         module.notice(&session("free"), notice()),
         Ok(NoticeAnswer::Received)
     );
-    let limit = std::time::Duration::from_secs(5);
-    tokio::time::timeout(limit, module.idle(&session("free")))
+    tokio::time::timeout(EXCHANGE_WATCHDOG, module.idle(&session("free")))
         .await
         .expect("the free session finished its notice")
         .unwrap();
-    // A ride on the stuck session answers within its deadline, with nothing.
-    let ride = RideRequest::new(vec![RideCause::SurfaceChange], 200, conditions);
-    let answer = tokio::time::timeout(limit, module.ride(&session("stuck"), ride))
-        .await
-        .expect("the ride kept its deadline")
-        .unwrap();
-    assert_eq!(answer, RideAnswer::Nothing);
-    // And the free session still answers tools while the stuck one waits.
+    // The free session answers tools while the stuck one waits.
     let reply = tokio::time::timeout(
-        limit,
+        EXCHANGE_WATCHDOG,
         module.tool(&route("free"), "ctx_reduce", json!({"drop": "1"})),
     )
     .await
@@ -4278,6 +4310,13 @@ async fn a_session_whose_runner_never_answers_holds_up_no_other_session() {
         reply,
         Ok("Error: Unknown tag(s) §1§. Check available tags in conversation.".into())
     );
+    // Only the stuck caller's deadline uses virtual time; the other
+    // session already finished its work while the transcript was held.
+    tokio::time::pause();
+    let ride = RideRequest::new(vec![RideCause::SurfaceChange], 200, conditions);
+    let budget = std::time::Duration::from_millis(ride.deadline_ms);
+    let answer = answer_at_deadline(module.ride(&session("stuck"), ride), budget).await;
+    assert_eq!(answer.unwrap(), RideAnswer::Nothing);
 }
 
 #[tokio::test]
@@ -4687,7 +4726,7 @@ async fn a_session_with_no_setup_gets_its_tools_but_none_that_act_on_a_transcrip
     let dir = scratch("tools-only");
     ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
     let module = Module::new(
-        StuckClient,
+        StuckClient::default(),
         Settings::default(),
         Some(ContextDb::open(&dir.join("context.db")).unwrap()),
         None,
