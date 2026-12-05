@@ -1014,7 +1014,8 @@ export function formatLiveProcessMigrationRefusal(
  * of those holds tables, so it stays guarded.
  *
  * Every query names the `main` schema, so a TEMP table on a prepared connection
- * cannot stand in for the store's own ledger or tables.
+ * cannot stand in for the store's own ledger or tables. Only the ledger-row
+ * query depends on it; in the two catalog queries it states intent.
  *
  * This reads committed state only: a table another connection has created in a
  * write transaction that is still open is not seen. The openers therefore act
@@ -1022,18 +1023,23 @@ export function formatLiveProcessMigrationRefusal(
  * it directly, read-only; their "New store" line describes committed state.
  */
 export function storeHoldsNoTables(db: Database): boolean {
+    // `main.` states intent here: SQLite resolves an unqualified `sqlite_master`
+    // to the same catalog (TEMP's catalog is `sqlite_temp_master`).
     const otherTable = db
         .prepare(
             "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name <> 'schema_migrations' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' LIMIT 1",
         )
         .get();
     if (otherTable) return false;
+    // As above, `main.` states intent and names the same catalog.
     const hasLedger = db
         .prepare(
             "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
         )
         .get();
     if (!hasLedger) return true;
+    // Here `main.` matters: an unqualified name would find a TEMP table called
+    // schema_migrations before the store's own ledger.
     return db.prepare("SELECT 1 FROM main.schema_migrations LIMIT 1").get() == null;
 }
 
