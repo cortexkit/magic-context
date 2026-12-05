@@ -1013,21 +1013,88 @@ export function formatLiveProcessMigrationRefusal(
  * and above), or one whose ledger an outside tool emptied or dropped. Every one
  * of those holds tables, so it stays guarded.
  *
- * Read on the connection the opener is about to migrate, before anything of
- * ours creates a table. The Pi and OpenCode doctors use the same function.
+ * Every query names the `main` schema, so a TEMP table on a prepared connection
+ * cannot stand in for the store's own ledger or tables.
+ *
+ * This reads committed state only: a table another connection has created in a
+ * write transaction that is still open is not seen. The openers therefore act
+ * on it only through `storeIsNewUnderWriteLock`. The Pi and OpenCode doctors use
+ * it directly, read-only; their "New store" line describes committed state.
  */
 export function storeHoldsNoTables(db: Database): boolean {
     const otherTable = db
         .prepare(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name <> 'schema_migrations' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' LIMIT 1",
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name <> 'schema_migrations' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' LIMIT 1",
         )
         .get();
     if (otherTable) return false;
     const hasLedger = db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
+        .prepare(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        )
         .get();
     if (!hasLedger) return true;
-    return db.prepare("SELECT 1 FROM schema_migrations LIMIT 1").get() == null;
+    return db.prepare("SELECT 1 FROM main.schema_migrations LIMIT 1").get() == null;
+}
+
+let newStoreReadingHookForTests: (() => void) | null = null;
+
+/**
+ * Run `hook` between the unlocked "no tables" reading and the reading under the
+ * write lock, so a test can commit another connection's write in that gap.
+ */
+export function __setNewStoreReadingHookForTests(hook: (() => void) | null): void {
+    newStoreReadingHookForTests = hook;
+}
+
+/**
+ * Whether this store holds no tables, decided by a reading taken while this
+ * connection holds the store's write lock.
+ *
+ * `storeHoldsNoTables` alone sees only committed state. Another connection may
+ * already have created tables and written rows in a transaction it has not
+ * committed yet; if it commits after an unlocked reading said "no tables", the
+ * store would be migrated under that writer with no process check. While this
+ * connection holds the write lock no other write transaction is open, so "no
+ * tables" then means no connection has any, committed or not. A writer that was
+ * mid-transaction makes `BEGIN IMMEDIATE` wait for it; after its commit the
+ * reading sees its tables and the store takes the guarded path.
+ *
+ * - The unlocked reading comes first. When it finds tables (every used store),
+ *   no lock is taken and nothing else runs, so a used store costs what it did.
+ * - The lock wait is the connection's own: the boot busy timeout at startup, or
+ *   the shorter budget the SQLite wrapper gives a write inside a transform pass.
+ *   When the lock is not obtained in that time, the store is treated as used:
+ *   the guarded path runs, exactly as for any store with tables. A busy lock is
+ *   never a refusal of its own and never an open without the guard, and it is
+ *   not remembered: the next open reads again.
+ * - The transaction ends with ROLLBACK. It wrote nothing, and a COMMIT on a
+ *   0-byte file would write the database's first page; ROLLBACK leaves every
+ *   file byte-identical.
+ * - The lock covers this reading only and is released before anything is
+ *   created. The asynchronous opener reads on its main connection and the
+ *   migration worker then creates the store on a connection of its own. That is
+ *   intended: the reading proves the same thing whichever connection creates
+ *   afterwards. Do not hold this lock across creation or the hand-off to the
+ *   worker; the worker would then wait for a lock its own opener holds.
+ */
+export function storeIsNewUnderWriteLock(db: Database, dbPath: string): boolean {
+    if (!storeHoldsNoTables(db)) return false;
+    newStoreReadingHookForTests?.();
+    try {
+        db.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+        if (!isTransientSqliteError(error)) throw error;
+        log(
+            `[magic-context] storage: ${dbPath} holds no committed tables but its write lock is busy; checking it as a used store`,
+        );
+        return false;
+    }
+    try {
+        return storeHoldsNoTables(db);
+    } finally {
+        db.exec("ROLLBACK");
+    }
 }
 
 /**
@@ -1040,8 +1107,15 @@ export function storeHoldsNoTables(db: Database): boolean {
  * unrelated session on the machine would refuse a first install, and two
  * sessions starting together on a new store would refuse each other.
  */
-function migrationGuardApplies(db: Database, latestSupportedVersion: number): boolean {
-    return getPersistedSchemaVersion(db) < latestSupportedVersion && !storeHoldsNoTables(db);
+function migrationGuardApplies(
+    db: Database,
+    dbPath: string,
+    latestSupportedVersion: number,
+): boolean {
+    return (
+        getPersistedSchemaVersion(db) < latestSupportedVersion &&
+        !storeIsNewUnderWriteLock(db, dbPath)
+    );
 }
 
 function enforceMigrationOnOpenGuard(
@@ -1056,7 +1130,7 @@ function enforceMigrationOnOpenGuard(
         lastMigrationOnOpenRefusal = null;
         return true;
     }
-    if (storeHoldsNoTables(db)) {
+    if (storeIsNewUnderWriteLock(db, dbPath)) {
         lastMigrationOnOpenRefusal = null;
         log(
             `[magic-context] storage: ${dbPath} holds no tables; creating it at upstream migration v${latestSupportedVersion} without the live-process migration guard`,
@@ -2988,7 +3062,7 @@ export async function openDatabaseAsync(
             }
             // Probe processes only when the guard will use them; a store that
             // holds no tables skips the guard (see migrationGuardApplies).
-            const processes = migrationGuardApplies(db, latestSupportedVersion)
+            const processes = migrationGuardApplies(db, dbPath, latestSupportedVersion)
                 ? await inspectProcessesAsync()
                 : undefined;
             if (

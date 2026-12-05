@@ -1025,8 +1025,9 @@ describe("storage-db", () => {
             const dbPath = join(isolatedRoot, "profile", "context.db");
             const portDir = join(dirname(dbPath), "rpc", "test-project");
             mkdirSync(portDir, { recursive: true });
-            // A store an older build has used. A store at version 0 has nothing to
-            // protect and opens without the guard (storage-db-new-store-guard.test.ts).
+            // A store an older build has used: it holds a ledger with a row. Only a
+            // store that holds no tables, read under its write lock, opens without
+            // the guard (storage-db-new-store-guard.test.ts).
             const used = new Database(dbPath);
             used.exec(`
                 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);

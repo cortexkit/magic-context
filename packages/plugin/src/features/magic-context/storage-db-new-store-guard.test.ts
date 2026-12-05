@@ -392,6 +392,39 @@ describe("a file whose only table is an empty ledger or one of SQLite's own hold
             });
         }
     }
+
+    for (const opener of ["synchronous", "asynchronous"] as const) {
+        it(`#given a file holding only a view and a confirmed Pi process #when the ${opener} opener opens it #then it holds no tables, opens without probing and keeps the view`, async () => {
+            const dbPath = useTempDataHome("storage-view-only-");
+            runSql(dbPath, "CREATE VIEW only_view AS SELECT 1 AS one");
+            expect(tableNames(dbPath)).toEqual([]);
+            const counts = armProbes(dbPath, { pi: true, openCodeServer: true });
+
+            const db = opener === "synchronous" ? openDatabase() : await openDatabaseAsync();
+
+            expect(db).not.toBeNull();
+            expect(readPersistedVersion(dbPath)).toBe(LATEST_SUPPORTED_VERSION);
+            expect(counts).toEqual(NO_PROBES);
+            expect(db?.prepare("SELECT one FROM only_view").get()).toEqual({ one: 1 });
+        });
+
+        // The ledger is a table. A view that merely carries its name is not a
+        // ledger, so the file holds no tables and no probe runs; creating the
+        // store then fails loudly, because the ledger's name is taken.
+        it(`#given a file whose only object is a view named schema_migrations, with a row #when the ${opener} opener opens it #then no probe runs and creation fails on the taken name`, async () => {
+            const dbPath = useTempDataHome("storage-ledger-named-view-");
+            runSql(dbPath, "CREATE VIEW schema_migrations AS SELECT 94 AS version");
+            expect(tableNames(dbPath)).toEqual([]);
+            const counts = armProbes(dbPath, { pi: true, openCodeServer: true });
+
+            const open = async () =>
+                opener === "synchronous" ? openDatabase() : await openDatabaseAsync();
+
+            await expect(open()).rejects.toThrow("storage unavailable");
+            expect(getMigrationOnOpenRefusal()).toBeNull();
+            expect(counts).toEqual(NO_PROBES);
+        });
+    }
 });
 
 // Each of these stores reads as upstream version 0 but holds tables, so an

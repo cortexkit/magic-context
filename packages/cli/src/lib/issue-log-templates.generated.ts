@@ -549,6 +549,7 @@ const TEMPLATE_DATA = [
 "clone-inheritance: skipped source=unknown dest=unknown stage=destination-guard reason=destination-not-empty",
 "historian deferred: exact ordinals not ready (boundary validation unreadable); a later pass starts it again",
 "[dreamer] \x01: skipped (no session in this directory to hold the run's child session; it runs once one exists)",
+"[magic-context] storage: \x01 holds no committed tables but its write lock is busy; checking it as a used store\x020p",
 "compaction-marker: no user boundary found at or before endMessageId \x01 (ordinal \x01); preserving existing marker\x020i",
 "compaction-marker: no user boundary found at or before endMessageId \x01 (ordinal \x01); preserving existing marker",
 "prefix trim: boundary \x01; pass=defer; no in-pass trim applied (boundary \x01 appears \x01 times in the live messages)",
