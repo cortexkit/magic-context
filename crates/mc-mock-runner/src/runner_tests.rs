@@ -503,7 +503,7 @@ async fn contract_update_newer_signed_reply_strips_only_with_claude_policy() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn await_notices_waits_for_the_session_tool_reply_without_advancing_time() {
     use std::future::Future;
     use std::task::Poll;
@@ -532,7 +532,7 @@ async fn await_notices_waits_for_the_session_tool_reply_without_advancing_time()
     assert_eq!(runner.host().entries()[0].written_at, before);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn await_notices_reports_a_failed_fence_and_stops_the_script() {
     let mut runner = start(config(Kind::OpenAi, free(), 40_000)).await;
     let (reply, answer) = tokio::sync::oneshot::channel();
@@ -554,7 +554,7 @@ async fn await_notices_reports_a_failed_fence_and_stops_the_script() {
     assert!(runner.host().entries().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn await_child_runs_keeps_play_pending_until_a_child_arrives() {
     use std::future::Future;
     use std::task::Poll;
@@ -582,23 +582,36 @@ async fn await_child_runs_keeps_play_pending_until_a_child_arrives() {
     .unwrap()
     .clone();
     host.send("s1:mc-summary:1", request).unwrap();
+    tokio::time::advance(std::time::Duration::from_millis(5)).await;
     play.await;
     assert!(runner.report.call_errors.is_empty());
     assert_eq!(host.child_runs().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn await_child_runs_times_out_with_the_condition_and_observation() {
+    use std::future::Future;
+    use std::task::Poll;
+    use std::time::Duration;
+
     let mut runner = start(config(Kind::OpenAi, free(), 40_000)).await;
-    runner
-        .play(&[
-            Step::Await {
-                condition: AwaitCondition::ChildRuns { count: 1 },
-                timeout_ms: 1,
-            },
-            user("must not run"),
-        ])
-        .await;
+    let steps = [
+        Step::Await {
+            condition: AwaitCondition::ChildRuns { count: 1 },
+            timeout_ms: 1,
+        },
+        user("must not run"),
+    ];
+    let mut play = Box::pin(runner.play(&steps));
+    std::future::poll_fn(|cx| {
+        assert!(play.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::time::timeout(Duration::from_millis(2), play)
+        .await
+        .expect("playback must stop when the child-run wait expires");
     assert_eq!(runner.report.call_errors.len(), 1);
     let message = &runner.report.call_errors[0].message;
     assert!(message.contains("ChildRuns { count: 1 }"), "{message}");
