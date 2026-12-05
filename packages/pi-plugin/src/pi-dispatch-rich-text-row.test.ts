@@ -123,6 +123,87 @@ describe("rich row matching", () => {
 	});
 });
 
+describe("a wrapped paste's body, the only free text", () => {
+	const paste = (n: number) => ({
+		type: "paste",
+		n,
+		ref: n,
+		wrapped: true,
+		content: "x",
+	});
+	test("a body that contains its own closing line still matches", () => {
+		const pattern = tokens(["§3§ see ", paste(1), " end"]);
+		expect(
+			matchPiRichTextRow(
+				pattern,
+				'§3§ see <ATT id="1">\nline\n</ATT>\nmore\n</ATT> end',
+			),
+		).toBeUndefined();
+	});
+	test("ambiguous: a body holding a whole fake closer and the following string is accepted, since the paste body is the only free text", () => {
+		const pattern = tokens(["a ", paste(1), " end"]);
+		expect(
+			matchPiRichTextRow(
+				pattern,
+				'a <ATT id="1">\nbody\n</ATT> end and more\n</ATT> end',
+			),
+		).toBeUndefined();
+		expect(
+			matchPiRichTextRow(
+				pattern,
+				'a <ATT id="1">\nbody\n</ATT> end and more\n</ATT> END',
+			),
+		).toBeDefined();
+	});
+	test("two pastes each find their own closer", () => {
+		const pattern = tokens(["a ", paste(1), " mid ", paste(2), " end"]);
+		expect(
+			matchPiRichTextRow(
+				pattern,
+				'a <ATT id="1">\none\n</ATT> x\n</ATT> mid <ATT id="2">\ntwo\n</ATT> mid \n</ATT> end',
+			),
+		).toBeUndefined();
+		expect(
+			matchPiRichTextRow(
+				pattern,
+				'a <ATT id="1">\none\n</ATT> mid <ATT id="3">\ntwo\n</ATT> end',
+			),
+		).toContain("part 4 of 5");
+	});
+	test("over the bound the row has no plan, and a 1 MB paste with 1,000 closing lines is decided in milliseconds", () => {
+		const pattern = tokens(["a ", paste(1), " end"]);
+		const closers = (count: number) =>
+			Array.from({ length: count }, () => "\n</ATT>").join("");
+		expect(
+			matchPiRichTextRow(pattern, `a <ATT id="1">\n${closers(63)}\n</ATT> end`),
+		).toBeUndefined();
+		expect(
+			matchPiRichTextRow(pattern, `a <ATT id="1">\n${closers(64)}\n</ATT> end`),
+		).toContain("more than 64 closing candidates");
+		const body = Array.from(
+			{ length: 1000 },
+			(_, line) => `${"p".repeat(1040)}${line}\n</ATT>`,
+		).join("\n");
+		const text = `a <ATT id="1">\n${body}\n</ATT> end`;
+		expect(text.length).toBeGreaterThan(1_000_000);
+		const started = performance.now();
+		expect(matchPiRichTextRow(pattern, text)).toContain("exceeds its bound");
+		const elapsed = performance.now() - started;
+		console.info(
+			`1 MB paste with 1,000 closing lines: ${elapsed.toFixed(2)} ms`,
+		);
+		// Three pastes, each with 16 closers that lead on to the next one and a
+		// text that fails at its very end: 16 x 16 x 16 readings exceed the steps.
+		const three = tokens([paste(1), " ", paste(2), " ", paste(3)]);
+		const repeat = (part: string) =>
+			Array.from({ length: 16 }, () => part).join("");
+		const nested = `<ATT id="1">\n${repeat('\n</ATT> <ATT id="2">\n')}${repeat('\n</ATT> <ATT id="3">\n')}${repeat("\n</ATT>")}!`;
+		expect(matchPiRichTextRow(three, nested)).toContain(
+			"more than 4096 matching steps",
+		);
+	});
+});
+
 describe("a self-closing element", () => {
 	test("must end with /> at its first >", () => {
 		const pattern = tokens(["a ", image, " b"]);

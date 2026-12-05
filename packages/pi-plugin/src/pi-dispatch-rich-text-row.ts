@@ -123,39 +123,92 @@ export function piRichTextRowPattern(
 	return { tokens };
 }
 
-/** Undefined when `text` is the reading of `tokens`; otherwise where it fails. */
+/*
+ * A row matches when some reading of its text follows the tokens. Exact strings
+ * and self-closing elements have one possible position each. Only a wrapped
+ * paste's body is free text (the user's paste, which the plugin never edits),
+ * so only a paste's closing delimiter can stand at more than one place: the
+ * body may itself contain "\n</ATT>". Each candidate closer is tried in order
+ * and the rest of the pattern is read after it. The work is bounded: at most
+ * PI_RICH_TEXT_MAX_PASTE_CLOSERS candidates per paste and
+ * PI_RICH_TEXT_MAX_MATCH_STEPS steps per row; over either bound the row has
+ * no plan and the continued request is stopped.
+ */
+export const PI_RICH_TEXT_MAX_PASTE_CLOSERS = 64;
+export const PI_RICH_TEXT_MAX_MATCH_STEPS = 4096;
+
+/**
+ * Undefined when `text` is a reading of `tokens`; otherwise where it fails.
+ * With `prefix`, text after the last token is allowed (the session-content
+ * test, where a copy may carry additions behind the message).
+ */
 export function matchPiRichTextRow(
 	tokens: readonly Token[],
 	text: string,
+	options: { prefix?: boolean } = {},
 ): string | undefined {
-	let position = 0;
-	for (let index = 0; index < tokens.length; index += 1) {
-		const token = tokens[index];
-		const where = `part ${index + 1} of ${tokens.length}`;
-		if ("exact" in token) {
-			if (!text.startsWith(token.exact, position))
-				return `${where} (a string of length ${token.exact.length}) does not match at offset ${position} of a text of length ${text.length}`;
-			position += token.exact.length;
-			continue;
+	let steps = 0;
+	let bound: string | undefined;
+	let failure: string | undefined;
+	const fail = (message: string) => {
+		failure ??= message;
+		return false;
+	};
+	const read = (from: number, at: number): boolean => {
+		if (++steps > PI_RICH_TEXT_MAX_MATCH_STEPS) {
+			bound = `more than ${PI_RICH_TEXT_MAX_MATCH_STEPS} matching steps`;
+			return false;
 		}
-		if (!text.startsWith(token.open, position))
-			return `${where} (an atom's element) does not open at offset ${position} of a text of length ${text.length}`;
-		const start = position + token.open.length;
-		if ("selfClosing" in token) {
-			const end = text.indexOf(">", start);
-			if (end < start + 1 || text[end - 1] !== "/")
-				return `${where} (an atom's element) does not close after offset ${start} of a text of length ${text.length}`;
-			position = end + 1;
-		} else {
-			const end = text.indexOf(token.close, start);
-			if (end < 0)
-				return `${where} (an atom's element) does not close after offset ${start} of a text of length ${text.length}`;
-			position = end + token.close.length;
+		let position = at;
+		for (let index = from; index < tokens.length; index += 1) {
+			const token = tokens[index];
+			const where = `part ${index + 1} of ${tokens.length}`;
+			if ("exact" in token) {
+				if (!text.startsWith(token.exact, position))
+					return fail(
+						`${where} (a string of length ${token.exact.length}) does not match at offset ${position} of a text of length ${text.length}`,
+					);
+				position += token.exact.length;
+				continue;
+			}
+			if (!text.startsWith(token.open, position))
+				return fail(
+					`${where} (an atom's element) does not open at offset ${position} of a text of length ${text.length}`,
+				);
+			const start = position + token.open.length;
+			if ("selfClosing" in token) {
+				const end = text.indexOf(">", start);
+				if (end < start + 1 || text[end - 1] !== "/")
+					return fail(
+						`${where} (an atom's element) does not close after offset ${start} of a text of length ${text.length}`,
+					);
+				position = end + 1;
+				continue;
+			}
+			// A paste body is free: try each closer in order.
+			let search = start;
+			for (let tried = 0; ; tried += 1) {
+				const end = text.indexOf(token.close, search);
+				if (end < 0)
+					return fail(
+						`${where} (an atom's element) does not close after offset ${start} of a text of length ${text.length}`,
+					);
+				if (tried === PI_RICH_TEXT_MAX_PASTE_CLOSERS) {
+					bound = `more than ${PI_RICH_TEXT_MAX_PASTE_CLOSERS} closing candidates for a paste`;
+					return false;
+				}
+				if (read(index + 1, end + token.close.length)) return true;
+				if (bound) return false;
+				search = end + 1;
+			}
 		}
-	}
-	return position === text.length
-		? undefined
-		: `the text continues past its last part at offset ${position} of length ${text.length}`;
+		if (options.prefix || position === text.length) return true;
+		return fail(
+			`the text continues past its last part at offset ${position} of length ${text.length}`,
+		);
+	};
+	if (read(0, 0)) return undefined;
+	return bound ? `matching exceeds its bound (${bound})` : failure;
 }
 
 /** The first Oh My Pi version that builds user rows from `richText`. */
