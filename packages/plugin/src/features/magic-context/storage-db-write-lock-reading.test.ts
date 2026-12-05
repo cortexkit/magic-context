@@ -520,6 +520,27 @@ describe("a store that is busy anywhere in the guard's reading", () => {
             );
             expect(readOnly(dbPath, tableNames)).toEqual([]);
         });
+
+        it(`#given a store with no tables and a live Pi process #when the ${opener} opener's lock attempt fails with an error that is not a busy lock #then the store is reported unavailable before any process probe`, async () => {
+            useTempDataHome("storage-lock-io-error-");
+            const counts = armLivePiProcess();
+            const restore = failStatements((sql) =>
+                sql === "BEGIN IMMEDIATE"
+                    ? Object.assign(new Error("injected disk I/O error"), {
+                          code: "SQLITE_IOERR",
+                      })
+                    : null,
+            );
+            try {
+                await expect(openWith(opener)).rejects.toThrow(
+                    /storage unavailable: injected disk I\/O error/,
+                );
+            } finally {
+                restore();
+            }
+            expect(getMigrationOnOpenRefusal()).toBeNull();
+            expect(counts).toEqual({ processList: 0, asyncProcessList: 0 });
+        });
     }
 
     it("#given a store with no tables and a live Pi process #when the asynchronous opener's lock is busy and its repeated version read after the process probe is busy too #then the guarded path refuses at the version first read and no error escapes", async () => {
