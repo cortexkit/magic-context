@@ -2,6 +2,7 @@
 import { expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PiSubagentRunner } from "../../pi-plugin/src/subagent-runner";
@@ -37,14 +38,18 @@ async function inThrowawayRoot(run: (root: string) => Promise<void>): Promise<vo
 forEachHost(import.meta.url, "historian extension runtime", (host) => {
     if (host === "omp") it("OMP RPC completes legacy turn one and publishes without a detached turn two", () => inThrowawayRoot(async (root) => {
         const previousPackage = process.env.MC_E2E_OMP_PACKAGE_JSON;
-        delete process.env.MC_E2E_OMP_PACKAGE_JSON;
-        const legacyInvocation = resolvePiHostInvocation("omp");
-        // Exercise both sides of the capability boundary: v2 framing alone is
-        // not prompt completion, and an RPC UI adapter is not a persistent TUI.
-        expect(JSON.parse(readFileSync(legacyInvocation.packageJson, "utf8")).version).toBe("18.2.6");
-        process.env.MC_E2E_OMP_PACKAGE_JSON = join(import.meta.dir, "../../pi-plugin/node_modules/omp-coding-agent-18126/package.json");
         let h: PiTestHarness | undefined;
         try {
+            // These workspace pins exercise two specific historical capabilities,
+            // independently of the host chosen to run the rest of the matrix lane.
+            process.env.MC_E2E_OMP_PACKAGE_JSON = createRequire(import.meta.url).resolve(
+                "@oh-my-pi/pi-coding-agent/package.json",
+            );
+            const legacyInvocation = resolvePiHostInvocation("omp");
+            // RPC framing alone does not prove prompt completion. The RPC UI flag
+            // also does not imply a persistent terminal session for follow-up turns.
+            expect(JSON.parse(readFileSync(legacyInvocation.packageJson, "utf8")).version).toBe("18.2.6");
+            process.env.MC_E2E_OMP_PACKAGE_JSON = join(import.meta.dir, "../../pi-plugin/node_modules/omp-coding-agent-18126/package.json");
             const fixture = createE2ETempDir("rpc-historian-");
             const contextPath = join(fixture, "context.json");
             const extension = join(fixture, "context.mjs");
