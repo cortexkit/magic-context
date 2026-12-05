@@ -228,11 +228,23 @@ async fn the_record_keeps_when_it_was_first_seen_and_a_complete_read_removes_it(
     ]);
     let retire = Retire::new(script, Arc::clone(&host));
     retire.check().await;
-    let (path, since) = recorded(&host).unwrap();
+    let (path, _) = recorded(&host).unwrap();
     assert_eq!(path, "result.generation");
-    // The same member seen later is not written again: the time it was first
-    // seen stays.
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    // Give the existing record a date a fresh write can't reproduce, even
+    // when the next listing is processed in the same clock tick.
+    let since = 1_i64;
+    assert_eq!(
+        host.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE schema_migrations_meta SET value = json_set(value, '$.since_ms', ?1)
+                 WHERE key = ?2",
+                rusqlite::params![since, rows::UNKNOWN_MEMBER_KEY],
+            )
+            .unwrap(),
+        1
+    );
     retire.check().await;
     assert_eq!(recorded(&host), Some((path.clone(), since)));
     retire.check().await;
