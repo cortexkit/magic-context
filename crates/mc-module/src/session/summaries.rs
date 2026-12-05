@@ -293,18 +293,36 @@ impl Session {
     /// saw the replacement branch, so the summary endpoints are validated
     /// against the current transcript rather than deleted by a stale event.
     /// Every summary from `from` on whose last message is gone is forgotten.
+    ///
+    /// When the walk cannot read the transcript, every summary that ends at
+    /// or after `from` is forgotten without reading. The runner reports a
+    /// revert once, so waiting for a later read would lose it: the summaries
+    /// would stay while the index and the search rows move on to the new
+    /// branch. A summary the walk would have kept is written again by the
+    /// summarizer.
     pub(super) async fn reconcile_reverted_summaries<C: RunnerClient>(
         &mut self,
         client: &C,
         from: u64,
-    ) -> bool {
+    ) {
         let Some(walk) = self.walk_summaries(client, from, true, None).await else {
-            return false;
+            let reached = self
+                .summaries
+                .iter()
+                .filter(|summary| summary.end_message as u64 >= from)
+                .count();
+            tracing::warn!(
+                session = %self.key.session,
+                from_ordinal = from,
+                forgotten_count = reached,
+                "ck-mc: session: a reported revert could not be checked against the transcript; the summaries ending at or after its ordinal are forgotten"
+            );
+            self.invalidate_transcript_from(from);
+            return;
         };
         if let Some(ordinal) = walk.invalid_from {
             self.invalidate_transcript_from(ordinal);
         }
-        true
     }
 
     /// The check made when no revert was reported: at Setup, and before each

@@ -159,13 +159,8 @@ impl Session {
                         self.search_dirty_from
                             .map_or(*from_ordinal, |old| old.min(*from_ordinal)),
                     );
-                    if !self
-                        .reconcile_reverted_summaries(client, *from_ordinal)
-                        .await
-                    {
-                        self.index_ready = false;
-                        return None;
-                    }
+                    self.reconcile_reverted_summaries(client, *from_ordinal)
+                        .await;
                     if self
                         .summaries
                         .last()
