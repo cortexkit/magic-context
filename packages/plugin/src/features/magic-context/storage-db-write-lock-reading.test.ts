@@ -622,4 +622,35 @@ describe("a store that is busy anywhere in the guard's reading", () => {
         }
         expect(counts).toEqual({ processList: 0, asyncProcessList: 0 });
     });
+
+    // Only an earlier reading that reached the new-store reading may supply the
+    // version for a busy repeated read. A current store's first reading must not:
+    // falling back from it would turn a lock error the opener has always
+    // reported into a guard decision, with a process probe it never needed.
+    it("a current first reading does not permit fallback when its repeated version read is busy", async () => {
+        const dbPath = useTempDataHome("storage-busy-reread-current-");
+        expect(openDatabase({ busyTimeoutMs: 0 })).not.toBeNull();
+        await closeDatabase();
+        const counts = armLivePiProcess();
+        let versionReads = 0;
+        const restore = failStatements((sql) => {
+            if (!sql.startsWith(VERSION_READ)) return null;
+            versionReads++;
+            // The schema fence's read, the guard's first reading, then the
+            // guard's repeated reading (a current store gets no process probe
+            // in between).
+            return versionReads === 3 ? busyError() : null;
+        });
+        try {
+            await expect(openDatabaseAsync({ busyTimeoutMs: 0 })).rejects.toThrow(
+                /storage unavailable: database is locked/,
+            );
+        } finally {
+            restore();
+        }
+        expect(versionReads).toBe(3);
+        expect(getMigrationOnOpenRefusal()).toBeNull();
+        expect(counts).toEqual({ processList: 0, asyncProcessList: 0 });
+        expect(readOnly(dbPath, getPersistedSchemaVersion)).toBe(LATEST_SUPPORTED_VERSION);
+    });
 });
