@@ -32,10 +32,11 @@ pub(crate) fn retire_seen(seen: bool) {
 /// the fence stands (its trigger on the search rowid map exists) and whether
 /// the store has the retire's record at all (a store of an older schema,
 /// which tests open, has none and closes nothing).
-const RETIRE_IN_STORE: &str = "SELECT
-     EXISTS (SELECT 1 FROM sqlite_schema
-              WHERE type = 'trigger' AND name = 'retire_fence_message_fts_rowid_map'),
-     EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')";
+const RETIRE_IN_STORE: &str =
+    "SELECT coalesce(max(type = 'trigger'), 0), coalesce(max(type = 'table'), 0)
+       FROM (SELECT type FROM sqlite_schema
+              WHERE (type = 'trigger' AND name = 'retire_fence_message_fts_rowid_map')
+                 OR (type = 'table' AND name = 'retire_chats'))";
 
 fn retire_in_store(conn: &Connection) -> rusqlite::Result<(bool, bool)> {
     conn.prepare_cached(RETIRE_IN_STORE)?
