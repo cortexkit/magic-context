@@ -72,7 +72,11 @@ import {
 	type PiPreparedStructure,
 	preparePiDispatch,
 } from "./pi-dispatch-structure";
-import { resolveOmpHostVersion, resolvePiHarnessKind } from "./pi-harness-kind";
+import {
+	ompVersionBefore,
+	resolveOmpHostVersion,
+	resolvePiHarnessKind,
+} from "./pi-harness-kind";
 import { PiDegradedPassError } from "./pi-raw-fallback";
 import { legacyTui } from "./pi-tui-compat";
 
@@ -525,12 +529,8 @@ export function registerPiGuardedContext(
 	};
 	const fenceEnabled = resolvePiHarnessKind() === "omp";
 	const ompVersion = fenceEnabled ? resolveOmpHostVersion() : undefined;
-	const [ompMajor, ompMinor, ompPatch] =
-		ompVersion?.split(".").map(Number) ?? [];
 	// Oh My Pi 18.4.4 first emits the completed assistant event needed to check a follow-up.
-	const beforeAssistantMessage =
-		ompMajor < 18 ||
-		(ompMajor === 18 && (ompMinor < 4 || (ompMinor === 4 && ompPatch < 4)));
+	const beforeAssistantMessage = ompVersionBefore(ompVersion, [18, 4, 4]);
 	// When this hook throws, OMP retains its original message array rather than
 	// a newer pass's prepared messages. Mark that unprepared array so it cannot
 	// use the newer pass's completion record. Each session retains its newest
@@ -1190,6 +1190,7 @@ export function registerPiGuardedContext(
 					active.preparedHistory = piPreparedHistory(
 						result.messages,
 						ctx.model,
+						ompVersion,
 					);
 				budget.completed = true;
 				active.ready = true;

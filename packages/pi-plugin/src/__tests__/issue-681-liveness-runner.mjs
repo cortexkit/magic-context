@@ -41,6 +41,7 @@ const sandbox = {
 	clearTimeout,
 	resolvePiHarnessKind: () => (omp ? "omp" : "pi"),
 	resolveOmpHostVersion: () => undefined,
+	ompVersionBefore: () => false,
 	isOmpDumpContext: () => false,
 	withSqliteTransformPass: (callback) => callback(),
 	guardSqliteTransformPass() {},
