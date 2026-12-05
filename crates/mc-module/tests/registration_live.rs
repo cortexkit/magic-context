@@ -429,7 +429,11 @@ impl Fixture {
 
     /// Wait until the daemon lists ck-mc, then check which path it used.
     async fn await_registration(&self, registration_channel: bool) {
-        timeout(HANG_GUARD, async {
+        let phone_contract: Value = serde_json::from_str(include_str!(
+            "../testdata/phone-declaration-magic-context.json"
+        ))
+        .unwrap();
+        let entry = timeout(HANG_GUARD, async {
             loop {
                 let mut probe = connect(&self.connection).await;
                 let catalog = client_request(
@@ -440,14 +444,29 @@ impl Fixture {
                     },
                 )
                 .await;
-                if String::from_utf8_lossy(&catalog.body).contains(&format!("\"{PROVIDER}\"")) {
-                    break;
+                let body: Value = serde_json::from_slice(&catalog.body).unwrap();
+                if let Some(entry) = body["modules"].as_array().and_then(|modules| {
+                    modules
+                        .iter()
+                        .find(|module| module["module_id"] == PROVIDER)
+                }) {
+                    break entry.clone();
                 }
                 sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("supervised ck-mc registers");
+        assert_eq!(
+            entry["hosts_third_party_code"], phone_contract["hosts_third_party_code"],
+            "the daemon recorded the module's third-party-code flag"
+        );
+        for field in ["requested_declarations", "effective_declarations"] {
+            assert_eq!(
+                entry[field], phone_contract["provider_declarations"],
+                "the supervised module's declaration appears in catalog.list as {field}"
+            );
+        }
         let mut probe = connect(&self.connection).await;
         let provenance = client_request(
             &mut probe,

@@ -36,6 +36,7 @@ use subc_protocol::manifest::{
     CapabilityDeclarations, Concurrency, ExecutionMode, IdentityScope, LaunchNonceSource,
     ModuleManifest, ProviderRole, Tool,
 };
+use subc_protocol::provider_declarations::ProviderDeclarations;
 use subc_protocol::scope::ScopeSelector;
 use subc_protocol::tool_call::ToolCallRequest;
 use subc_protocol::Principal;
@@ -180,8 +181,8 @@ fn build_manifest(
         });
     }
     // Callosum relays only management operations, so the reads used by
-    // remote apps are also declared here as queries. The caller's allowlist
-    // is enforced at dispatch, not by the manifest.
+    // remote apps are also declared here as queries. Dispatch still checks
+    // the caller's allowlist.
     // Basal's flows read docs proposals over the management surface, so the
     // flow operations are declared there too, as queries. Astrocyte reads
     // the attribution facts there ([`crate::attribution::read`]).
@@ -291,7 +292,9 @@ fn build_manifest(
         // channel a daemon hands it at spawn and binds its outbound
         // connections with claims minted on that registration.
         .registration_channel(true)
+        .hosts_third_party_code(false)
         .provides(provides)
+        .provider_declarations(Some(callosum_declarations()))
         // Routing reads the consumers a module owns from its catalog entry,
         // so they stay known while the module is stopped.
         .role_declarations(std::collections::BTreeMap::from([(
@@ -1975,6 +1978,33 @@ fn management_app_methods() -> impl Iterator<Item = &'static str> {
         .iter()
         .chain(DESKTOP_ONLY_RELAYED_APP_METHODS)
         .copied()
+}
+
+/// Connected Devices reads this declaration to grant paired phones and desktop
+/// apps access to management operations. Derive it from dispatch's allowlists
+/// so new relayed reads are declared automatically, without advertising any
+/// operation that dispatch would refuse for that audience.
+fn callosum_declarations() -> ProviderDeclarations {
+    let mut names: Vec<_> = management_app_methods().collect();
+    names.sort_unstable();
+    let operations = names
+        .into_iter()
+        .map(|name| {
+            let audience: &[&str] = if PHONE_APP_METHODS.contains(&name) {
+                &["app", "phone"]
+            } else {
+                &["app"]
+            };
+            json!({"surface": "management", "name": name, "audience": audience})
+        })
+        .collect();
+    ProviderDeclarations::from([(
+        "callosum".into(),
+        serde_json::Map::from_iter([
+            ("version".into(), json!(1)),
+            ("phone_operations".into(), Value::Array(operations)),
+        ]),
+    )])
 }
 
 fn app_methods() -> impl Iterator<Item = &'static str> {
@@ -4644,6 +4674,46 @@ mod attribution_read_tests {
 
 #[cfg(test)]
 mod manifest_tests {
+    #[test]
+    fn callosum_declares_only_relayed_management_operations() {
+        let manifest = super::manifest("magic-context");
+        let management = manifest
+            .provides
+            .iter()
+            .find_map(|role| match role {
+                super::ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                _ => None,
+            })
+            .expect("management surface");
+        let declarations = manifest
+            .provider_declarations
+            .expect("provider declarations");
+        let names: Vec<_> = declarations["callosum"]["phone_operations"]
+            .as_array()
+            .expect("Callosum operations")
+            .iter()
+            .map(|operation| operation["name"].as_str().expect("operation name"))
+            .collect();
+        for name in &names {
+            assert!(
+                management.iter().any(|operation| operation.name == *name),
+                "Callosum operation {name} is missing from the management surface"
+            );
+        }
+
+        for &name in crate::docs_proposals::flow::FLOW_ROUTE_METHODS
+            .iter()
+            .chain(cortexkit_role_user_commands::MODULE_OPS)
+            .chain(std::iter::once(&crate::attribution::read::METHOD))
+        {
+            assert!(management.iter().any(|operation| operation.name == name));
+            assert!(!names.contains(&name), "{name} is not a relayed read");
+        }
+        let docs = crate::app_read::docs::METHOD;
+        assert!(super::app_methods().any(|name| name == docs));
+        assert!(!names.contains(&docs), "{docs} is a local read only");
+    }
+
     /// Routing refuses a consumer the calling module's catalog entry doesn't
     /// declare, so the summary consumer and each dreamer task's consumer
     /// must be in the manifest, valid for a routing that reads declarations,
