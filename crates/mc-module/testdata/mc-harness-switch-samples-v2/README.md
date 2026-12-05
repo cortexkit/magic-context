@@ -14,6 +14,7 @@ Each file holds the request as core sends it (`{method, params}`) and either the
 - `refusal-session-unknown.json`: Magic Context holds no saved state of the chat.
 - `refusal-session-moving.json`, `refusal-session-moved.json`: the chat's own harness move has started but not finished, or has finished.
 - `refusal-chat-held.json`: another operation of Magic Context holds the chat: a harness switch's check or move, or a move to another computer (both give exactly this answer). Ask again later.
+- `refusal-chat-held-retire-deciding.json`: `cause: retire_deciding`: the chat's agent was retired and Magic Context is deciding whether to delete the chat's data. This ends within a minute or so; ask again. `move.check` and `move.run` give the same answer. Once the chat is being deleted, has been deleted, or its delete was set aside, all three operations answer `session_retired`, the word the operator's `ck-mc move-in` gets.
 - `refusal-summarizer-off-never-set-up.json`: the chat only ever used Magic Context's tools; it was never set up with a summarizer.
 - `refusal-summarizer-off-no-summarizer.json`: the chat's preset has no summarizer.
 - `refusal-summarizer-off-runner-refused.json`: the runner refused Magic Context as the chat's summarizer (`compaction_not_permitted`); `detail.reason` is the runner's own word (`session_not_held`, `no_compaction_item` or `provider_mismatch`). Not worth repeating until the chat is set up again.

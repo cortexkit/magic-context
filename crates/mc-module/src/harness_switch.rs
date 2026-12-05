@@ -49,7 +49,7 @@ use sha2::{Digest, Sha256};
 use subc_protocol::Principal;
 use tokio::sync::watch;
 
-use crate::agent_data::gate::SwitchKind;
+use crate::agent_data::gate::{Retired, SwitchKind};
 use crate::client::RunnerClient;
 use crate::module::Module;
 use crate::move_in::MoveRequest;
@@ -795,6 +795,7 @@ pub(crate) async fn hold<C>(
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
+    refuse_retired(module, &params.names()).await?;
     settle_sticky(module, &params.names()).await?;
     module
         .journal()
@@ -806,6 +807,74 @@ where
                 None,
             )
         })
+}
+
+/// The refusal for a chat id a retire of its agent closed: the word an
+/// operator's `ck-mc move-in` gets for it.
+pub const SESSION_RETIRED: &str = "session_retired";
+
+/// Refuse, before any hold is taken or anything written, a chat whose id a
+/// retire of its agent holds: `session_retired` once the retire is deleting
+/// it, deleted it or parked its delete, as this process's gate knows it or
+/// as the store records it (a retire of an earlier process); `chat_held`
+/// (`retire_deciding`) while a retire decides, which ends within its round.
+/// A retire that starts after this look is ordered against the hold itself
+/// ([`crate::agent_data::Journal::hold_for_switch`]).
+pub(crate) async fn refuse_retired<C>(
+    module: &Module<C>,
+    names: &[(String, String)],
+) -> Result<(), Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let gate = module.journal().gate();
+    for (_, session) in names {
+        if let Some(state) = gate.retired(session) {
+            return Err(retire_refusal(session, state));
+        }
+    }
+    // A module without stores keeps no retire record either.
+    let Some((context_db, _)) = module.store_paths() else {
+        return Ok(());
+    };
+    let ids: Vec<String> = names.iter().map(|(_, session)| session.clone()).collect();
+    let closed = tokio::task::spawn_blocking(move || {
+        let conn = read_only(&context_db)?;
+        for id in ids {
+            if crate::retire::rows::closed_chat(&conn, &id)
+                .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error.to_string(), None))?
+            {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(stopped)??;
+    match closed {
+        Some(session) => Err(retired(&session)),
+        None => Ok(()),
+    }
+}
+
+/// The answer for chat id `session` while a retire holds it as `state`.
+pub(crate) fn retire_refusal(session: &str, state: Retired) -> Refusal {
+    match state {
+        Retired::Deciding => Refusal::new(
+            CHAT_HELD,
+            "A retire of this chat's agent is deciding whether to delete it; retry shortly.",
+            Some(json!({"cause": "retire_deciding"})),
+        ),
+        Retired::Deleting | Retired::Deleted => retired(session),
+    }
+}
+
+fn retired(session: &str) -> Refusal {
+    Refusal::new(
+        SESSION_RETIRED,
+        format!("Chat {session} was closed by a retire of its agent on this computer."),
+        None,
+    )
 }
 
 /// End every sticky hold on `names` the only way one may end: read the

@@ -28,4 +28,16 @@ fn every_reason_has_its_wire_word() {
         };
         assert_eq!((refusal.code.as_str(), refusal.detail), expected, "{why:?}");
     }
+    // A retire of the chat's agent, for every switch operation: closed is
+    // the operator mover's word; deciding ends within the retire's round,
+    // so a repeat helps.
+    use crate::agent_data::gate::Retired;
+    for state in [Retired::Deciding, Retired::Deleting, Retired::Deleted] {
+        let refusal = super::super::retire_refusal("oc-synthetic", state);
+        let expected = match state {
+            Retired::Deciding => (CHAT_HELD, Some(json!({"cause": "retire_deciding"}))),
+            Retired::Deleting | Retired::Deleted => (super::super::SESSION_RETIRED, None),
+        };
+        assert_eq!((refusal.code.as_str(), refusal.detail), expected, "{state:?}");
+    }
 }

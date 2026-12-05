@@ -236,6 +236,18 @@ async fn the_recorded_step_2_samples_are_what_the_code_answers() {
         .unwrap();
     let install_refusal = installing.call(WRAPUP_START, &params).await.unwrap_err();
     assert_eq!(install_refusal, refusal);
+    // A retire of the chat's agent is deciding whether to delete the chat:
+    // held, and the hold ends within the retire's round.
+    let deciding = Fixture::new();
+    deciding
+        .gate()
+        .hold_retired("oc-synthetic", crate::agent_data::gate::Retired::Deciding);
+    let refusal = deciding.call(WRAPUP_START, &params).await.unwrap_err();
+    assert_eq!(refusal.detail, Some(json!({"cause": "retire_deciding"})));
+    samples.push((
+        "refusal-chat-held-retire-deciding.json",
+        refused(WRAPUP_START, &params, &refusal),
+    ));
 
     // The chat's own harness move started and did not finish, then
     // finished.

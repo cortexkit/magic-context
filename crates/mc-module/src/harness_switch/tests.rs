@@ -28,6 +28,8 @@ mod broca_tests;
 mod cold_wrapup_command_tests;
 #[path = "holds_and_cleanup_tests.rs"]
 mod holds_and_cleanup_tests;
+#[path = "retire_tests.rs"]
+mod retire_tests;
 #[path = "setup_tests.rs"]
 mod setup_tests;
 #[path = "thalamus_tests.rs"]

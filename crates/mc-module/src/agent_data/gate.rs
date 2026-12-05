@@ -851,12 +851,34 @@ impl Gate {
             .contains_key(&fence_key(harness, session))
     }
 
+    /// Whether a harness switch in this process holds chat id `session`
+    /// under any harness, for a check or a move: a retire leaves such a chat
+    /// stored this round, as it does a chat any other move holds.
+    pub(crate) fn switch_holds_chat_id(&self, session: &str) -> bool {
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        self.index
+            .read()
+            .expect("agent-data gate")
+            .switch
+            .keys()
+            .filter_map(|key| chat_name(key))
+            .any(|(_, id)| id == session)
+    }
+
     /// Hold every name in `names` for one switch operation, or none of them
     /// when a switch already holds any, a sticky hold included: a sticky
     /// hold ends only through a successful read of the mover's records
     /// ([`Gate::sticky_moves`], [`Gate::unstick`]). Called by
     /// [`super::Journal::hold_for_switch`] under the journal lock, after it
     /// checked that no agent-data move holds them.
+    ///
+    /// A chat id a retire holds in any state is refused too. The retire sets
+    /// its hold before it looks, under the same journal lock, whether a move
+    /// holds the chat ([`Self::switch_holds_chat_id`]), so either this hold
+    /// is seen there and the retire waits for a later round, or the retire's
+    /// hold is seen here and the switch is refused: never both.
     pub(super) fn hold_switch(
         &self,
         names: &[(String, String)],
@@ -864,6 +886,12 @@ impl Gate {
         to: &SessionRef,
         token: u64,
     ) -> bool {
+        if names
+            .iter()
+            .any(|(_, session)| self.retired(session).is_some())
+        {
+            return false;
+        }
         let mut index = self.index.write().expect("agent-data gate");
         if names
             .iter()
