@@ -235,6 +235,11 @@ pub struct Session {
     baseline: Option<Arc<Baseline>>,
     /// A summarizer run is in progress.
     summarizing: bool,
+    /// The run in progress sends nothing: it follows a first turn an earlier
+    /// module process sent ([`Session::restart_follow`]). Until it ends, the
+    /// chat's state is as the restart left it, so a follow that gives its
+    /// run up leaves the chat so.
+    following_restart: Option<FollowStart>,
     /// Set by a full history fold or summary publication, then consumed by
     /// the session worker to queue a stretch check outside the request pass.
     stretch_check_pending: bool,
@@ -612,7 +617,7 @@ struct LostViewOffer {
 /// log what it read ([`Session::setup`]) without any work of its own.
 /// Atomic only because some reads go through a shared borrow of the
 /// session; a session's jobs still run one at a time.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RunnerReads {
     /// Transcript reads ck-mc started, failed ones included. A read of
     /// messages by id that the `reads` helpers split into several requests
@@ -715,7 +720,7 @@ enum SummaryCheck {
 }
 
 /// What a summary run changed when it started ([`Session::summary_due`]).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct RunStart {
     /// The floor lift the run spent, if it spent one.
     lift: Option<SpentLift>,
@@ -723,13 +728,43 @@ struct RunStart {
     emergency: bool,
 }
 
+/// A followed run in flight ([`Session::restart_follow`]): only what the run
+/// itself carries, never a copy of the chat's state, since the follow
+/// changes nothing in the chat until it ends with its answer or a stop.
+#[derive(Clone, Debug)]
+struct FollowStart {
+    /// The run was sent as a "Summarize history" attempt, and no new
+    /// wrap-up was asked for since it began.
+    wrapup: bool,
+}
+
 /// A floor lift a summary run spent when it started.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct SpentLift {
     /// The floor mark the run took.
     mark: Option<(u64, String)>,
     /// The prompt the floor was lifted for before the run.
     lifted_before: Option<String>,
+}
+
+// The same lift as a first turn's send record keeps it, so a later module
+// process can give it back.
+impl From<crate::summary::two_pass::turn_one::FloorLift> for SpentLift {
+    fn from(lift: crate::summary::two_pass::turn_one::FloorLift) -> Self {
+        Self {
+            mark: lift.mark,
+            lifted_before: lift.lifted_before,
+        }
+    }
+}
+
+impl From<SpentLift> for crate::summary::two_pass::turn_one::FloorLift {
+    fn from(lift: SpentLift) -> Self {
+        Self {
+            mark: lift.mark,
+            lifted_before: lift.lifted_before,
+        }
+    }
 }
 
 /// How the account wait lets a summary run start

@@ -42,6 +42,17 @@ struct Slot {
 #[derive(Clone, Default)]
 pub(crate) struct ReadWait(Arc<Mutex<State>>);
 
+/// Prints the waits themselves, so a test that compares a chat's whole state
+/// before and after an operation also sees a retry wait that changed.
+impl std::fmt::Debug for ReadWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.lock() {
+            Ok(state) => std::fmt::Debug::fmt(&*state, f),
+            Err(poisoned) => std::fmt::Debug::fmt(&**poisoned.get_ref(), f),
+        }
+    }
+}
+
 /// Background reads use the same wait without keeping it alive after eviction.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadWaitHandle(Weak<Mutex<State>>);

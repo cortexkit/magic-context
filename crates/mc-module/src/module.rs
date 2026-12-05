@@ -415,6 +415,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             if let Err(error) = db.with_connection(|conn| journal.gate().load_local_moves(conn)) {
                 tracing::warn!(%error, "ck-mc: could not read local move fences at startup");
             }
+            // Which chats an earlier module process left a first turn in
+            // flight for, read once before any session is set up, so a
+            // Setup only looks its own chat up.
+            crate::summary::follow::read_at_start(db);
         }
         let client = Arc::new(client);
         // Every embedding provider these settings resolve to calls Synapse
@@ -2323,7 +2327,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if let Job::Tool { timing, .. } = &mut job {
                     timing.mark_at("queue", taken);
                 }
-                let mut job = match inner.journal.gate().check(&held_key) {
+                #[cfg(test)]
+                worker_gate_for_test::before_check(&held_key).await;
+                let worker_gate = inner.journal.gate().check(&held_key);
+                #[cfg(test)]
+                worker_gate_for_test::decided(&held_key, worker_gate.is_err());
+                let mut job = match worker_gate {
                     Err(_) if matches!(&job, Job::Stretch(_) | Job::StretchOrdinaryEnded) => {
                         stretches.pause_for_move();
                         continue;
@@ -2716,6 +2725,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 &route,
                                 existing,
                             );
+                            // A session a tool call or app read restored before
+                            // its first Setup in this process follows an earlier
+                            // process's first turn too. One this process set up
+                            // before finds none: its own records are never
+                            // followed.
+                            if let Some(request) =
+                                existing.restart_follow(settings, &inner.stop_sessions)
+                            {
+                                start_summary(&inner, own.clone(), request, &held_key);
+                            }
                         }
                         _ => {
                             let mut fresh =
@@ -2747,6 +2766,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             );
                             if fresh.supports_stretch_writes() {
                                 stretches.request();
+                            }
+                            // A first turn an earlier module process sent for
+                            // this session is followed now, before any pass
+                            // could send its chunk again.
+                            if let Some(request) =
+                                fresh.restart_follow(settings, &inner.stop_sessions)
+                            {
+                                start_summary(&inner, own.clone(), request, &held_key);
                             }
                             session = Some(fresh);
                         }
@@ -3938,3 +3965,81 @@ mod config_tests {
 #[cfg(test)]
 #[path = "quiet_session_tests.rs"]
 mod quiet_session_tests;
+
+/// Test-only, one-shot gate immediately before a session worker's move/retire
+/// check. It proves the order: public Setup admission, retire hold, worker check.
+#[cfg(test)]
+pub(crate) mod worker_gate_for_test {
+    use cortexkit_role_compaction::read::SessionRef;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    pub(crate) struct Gate {
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        decided: tokio::sync::Notify,
+        held: Mutex<Option<bool>>,
+    }
+
+    /// The session whose worker is held, and its gate.
+    type Slot = Mutex<Option<(SessionRef, Arc<Gate>)>>;
+
+    fn slot() -> &'static Slot {
+        static SLOT: OnceLock<Slot> = OnceLock::new();
+        SLOT.get_or_init(Mutex::default)
+    }
+
+    pub(crate) fn install(key: SessionRef) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            armed: std::sync::atomic::AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            decided: tokio::sync::Notify::new(),
+            held: Mutex::new(None),
+        });
+        *slot().lock().unwrap() = Some((key, gate.clone()));
+        gate
+    }
+
+    fn get(key: &SessionRef) -> Option<Arc<Gate>> {
+        slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(owner, _)| owner == key)
+            .map(|(_, gate)| gate.clone())
+    }
+
+    pub(crate) async fn before_check(key: &SessionRef) {
+        let Some(gate) = get(key) else { return };
+        if !gate.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+
+    pub(crate) fn decided(key: &SessionRef, held: bool) {
+        let Some(gate) = get(key) else { return };
+        if gate.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        *gate.held.lock().unwrap() = Some(held);
+        gate.decided.notify_one();
+    }
+
+    impl Gate {
+        pub(crate) async fn entered(&self) {
+            self.entered.notified().await;
+        }
+
+        pub(crate) fn release(&self) {
+            self.release.notify_one();
+        }
+
+        pub(crate) async fn decided(&self) -> bool {
+            self.decided.notified().await;
+            self.held.lock().unwrap().expect("worker decided")
+        }
+    }
+}

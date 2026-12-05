@@ -1160,6 +1160,18 @@ impl<P: Provider> Runner<P> {
                     }
                     true
                 }
+                Step::HoldChildRuns => {
+                    self.host.lock().runs.hold();
+                    true
+                }
+                Step::ReleaseChildRuns => {
+                    self.host.lock().runs.release();
+                    true
+                }
+                Step::SetupAgain { timeout_ms } => self.setup_again(*timeout_ms).await,
+                Step::AwaitSignal { name, timeout_ms } => {
+                    self.await_signal(name, *timeout_ms).await
+                }
             };
             if !keep_going {
                 return;
@@ -1168,6 +1180,48 @@ impl<P: Provider> Runner<P> {
         if self.host.lock().notice_owed {
             self.notice().await;
         }
+    }
+
+    /// Setup until the provider answers one, as a runner sets a session up
+    /// again once its provider is back. Each refused or failed try is retried
+    /// after a short pause; only the last error is reported, at the timeout.
+    async fn setup_again(&mut self, timeout_ms: u64) -> bool {
+        use std::time::Duration;
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            match self.setup().await {
+                Ok(_) => return true,
+                Err(error) if Instant::now() >= deadline => {
+                    self.report.call_errors.push(CallError::new(format!(
+                        "Setup again timed out after {timeout_ms} ms: {}",
+                        error.message
+                    )));
+                    return false;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
+    async fn await_signal(&mut self, name: &str, timeout_ms: u64) -> bool {
+        use std::time::Duration;
+
+        let wait = async {
+            while !crate::script::signalled(name) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_millis(timeout_ms), wait)
+            .await
+            .is_err()
+        {
+            self.report.call_errors.push(CallError::new(format!(
+                "await signal {name} timed out after {timeout_ms} ms"
+            )));
+            return false;
+        }
+        true
     }
 
     async fn settle_omitted(&mut self, call_id: &str) -> bool {

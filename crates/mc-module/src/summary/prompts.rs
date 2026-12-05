@@ -119,6 +119,8 @@ impl StretchPrompts {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+// Tests change a copy of the texts to show what a changed text changes.
+#[cfg_attr(test, derive(Clone))]
 pub struct SummaryPrompts {
     /// The profile digest the texts were rendered from.
     pub digest: String,

@@ -193,6 +193,7 @@ async fn turn_one_call_sets_creating_send_label() {
         model: ModelRef::new("provider", "model"),
         decision_id: "decision".into(),
         output_tokens: 1000,
+        route_key: "provider/model".into(),
     };
     let window = fit::Window {
         context_window: 100_000,

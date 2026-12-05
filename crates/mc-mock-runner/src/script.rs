@@ -55,6 +55,19 @@ pub enum Step {
     /// The runner restarts: it keeps its stored transcript and view, forgets
     /// when it last sent, and calls Setup again.
     RestartRunner,
+    /// Runs started in child sessions from here on stay `active` when read,
+    /// until [`Step::ReleaseChildRuns`]: a provider that stops while one is
+    /// in flight can be started again before the run ends.
+    HoldChildRuns,
+    /// Held child runs end as they would have, and are read so from now on.
+    ReleaseChildRuns,
+    /// Call Setup again until the provider answers, or the timeout passes:
+    /// the session is set up in a provider process that was started again.
+    SetupAgain { timeout_ms: u64 },
+    /// Wait until the test raises the signal `name` through the runner's
+    /// `mock.signal` op, for a step the test takes outside the runner, such
+    /// as stopping and starting the provider's process.
+    AwaitSignal { name: String, timeout_ms: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +77,24 @@ pub enum AwaitCondition {
     NoticesProcessed,
     /// The runner has received at least this many child-session sends.
     ChildRuns { count: usize },
+}
+
+/// The signals a test raised through the runner's `mock.signal` op, which
+/// [`Step::AwaitSignal`] waits for. One set per runner process.
+fn signals() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
+    static SIGNALS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    SIGNALS.get_or_init(Default::default)
+}
+
+/// Raise the signal `name`.
+pub fn signal(name: &str) {
+    signals().lock().expect("signals").insert(name.to_owned());
+}
+
+/// Whether the signal `name` was raised.
+pub fn signalled(name: &str) -> bool {
+    signals().lock().expect("signals").contains(name)
 }
 
 /// The model's reply to one request.

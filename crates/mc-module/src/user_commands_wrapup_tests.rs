@@ -404,6 +404,7 @@ async fn fresh_publication_checks_the_runner_before_storing_coverage() {
                         chunk: (1, 4),
                         model: json!({}),
                         child: "child",
+                        shape: &crate::summary::two_pass::turn_one::Shape::default(),
                     },
                     1,
                 )

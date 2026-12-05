@@ -687,3 +687,88 @@ async fn a_sent_reply_with_no_summaries_fails_and_keeps_the_reservation() {
     assert_eq!(session.drain.spent, spent);
     assert_eq!(session.app.failures, 1);
 }
+
+/// A lifted run that a later module process follows and gives up gives the
+/// lift back: the run's request carries the lift it spent, the chat goes
+/// through the store as a restart takes it, and the ordinary planner then
+/// asks the same lifted question once. A record the later process gives up
+/// when the chat is set up gives the lift back too.
+#[tokio::test(start_paused = true)]
+async fn a_lifted_run_given_up_after_a_restart_gives_the_lift_back_to_the_planner() {
+    use crate::session::summarizer::restart_follow_tests::keep_dispatched_as;
+
+    for at_setup in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut old, client, settings) = turn();
+        old.db = Some(std::sync::Arc::new(
+            crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
+        ));
+        old.project = Some(crate::route::Project {
+            id: "own".into(),
+            root: dir.path().to_string_lossy().into(),
+        });
+        old.floor_lifted_for = Some("previous-prompt".into());
+        let request = start_lift(&mut old, &settings);
+        let lift = request
+            .floor_lift
+            .clone()
+            .expect("the run's request carries the lift it spent");
+        assert_eq!(lift.mark, Some((1, "m1".into())));
+        assert_eq!(lift.lifted_before.as_deref(), Some("previous-prompt"));
+
+        // The process stops; a new one restores what it saved.
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.save(&old.key, &old.durable()).unwrap();
+        let (mut new, _, _) = turn();
+        new.db.clone_from(&old.db);
+        new.project.clone_from(&old.project);
+        new.restore(store.load(&old.key).expect("saved"));
+        // Setup reads the transcript again after the restore.
+        let transcript = old.index.entries().to_vec();
+        new.index.extend(transcript);
+        new.index_ready = true;
+        assert!(new.floor_pending_for.is_none(), "saved as spent");
+        keep_dispatched_as(&new, false, Some(lift.clone()));
+        if at_setup {
+            // Past its visits: given up when the chat is set up.
+            new.db
+                .as_ref()
+                .unwrap()
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.recoveryVisits', 3)",
+                        [],
+                    )
+                })
+                .unwrap();
+            assert!(new
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .is_none());
+        } else {
+            let _follow = new
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
+            new.summary_finished(&client, &settings, Ok(None), now_ms())
+                .await;
+        }
+        assert_eq!(new.floor_pending_for, lift.mark, "at_setup {at_setup}");
+        assert_eq!(
+            new.floor_lifted_for, lift.lifted_before,
+            "at_setup {at_setup}"
+        );
+        // The earlier run's share of the drain stays spent; once its window
+        // has passed, the planner asks the same question.
+        expire_drain_window(&mut new);
+        let log = crate::test_log::capture();
+        let pass = new.decide_notice(&settings);
+        let again = pass.summary.unwrap_or_else(|| {
+            panic!(
+                "the same lifted question is asked again (at_setup {at_setup}): {}",
+                log.text()
+            )
+        });
+        assert_same_range(&request, &again);
+        assert_eq!(again.floor_lift, Some(lift.clone()), "at_setup {at_setup}");
+        assert!(new.floor_pending_for.is_none(), "once");
+    }
+}

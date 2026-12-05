@@ -259,6 +259,22 @@ pub trait Router: Send + Sync + 'static {
     /// `route.report`. A failed report is logged and dropped: routing does
     /// not block the next select on a missing one.
     fn report(&self, request: ReportRequest) -> impl Future<Output = ()> + Send;
+    /// `route.report`, with routing's refusal when it refused the report.
+    /// Routing counts a report once per decision and delivery key (the
+    /// usage's run id, else its usage, else its outcome): an identical
+    /// repeat is answered as a duplicate and counts nothing again, a
+    /// different body under the same key is refused `report_conflict`, and
+    /// a decision routing no longer keeps is refused `unknown_decision`. The
+    /// default sends through [`Router::report`] and sees no refusal.
+    fn report_answer(
+        &self,
+        request: ReportRequest,
+    ) -> impl Future<Output = Result<(), RouteError>> + Send {
+        async move {
+            self.report(request).await;
+            Ok(())
+        }
+    }
 }
 
 type Declaration = (u64, Arc<OnceCell<bool>>);
@@ -360,6 +376,22 @@ pub fn report(
     request
 }
 
+/// The reports [`report_runs`] sends for a decision: one per distinct run
+/// with its usage, or one with the outcome alone when no run reported usage.
+pub fn run_reports(
+    decision_id: &str,
+    outcome: Outcome,
+    runs: &[(String, StepUsage)],
+) -> Vec<ReportRequest> {
+    if runs.is_empty() {
+        vec![report(decision_id, outcome, None)]
+    } else {
+        runs.iter()
+            .map(|(id, usage)| report(decision_id, outcome.clone(), Some((id, usage))))
+            .collect()
+    }
+}
+
 /// Settle the decision with the final outcome and the usage of each distinct
 /// run. The first report settles health; subsequent ids only add usage.
 pub async fn report_runs<C: Router>(
@@ -368,14 +400,8 @@ pub async fn report_runs<C: Router>(
     outcome: Outcome,
     runs: &[(String, StepUsage)],
 ) {
-    if runs.is_empty() {
-        client.report(report(decision_id, outcome, None)).await;
-    } else {
-        for (id, usage) in runs {
-            client
-                .report(report(decision_id, outcome.clone(), Some((id, usage))))
-                .await;
-        }
+    for request in run_reports(decision_id, outcome, runs) {
+        client.report(request).await;
     }
 }
 

@@ -291,6 +291,18 @@ impl Record {
         });
     }
 
+    /// The run read the answer of a first turn an earlier module process
+    /// sent, instead of sending one ([`super::follow`]).
+    pub(crate) fn followed(&self) {
+        self.update(|run| run.recovered = true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_recovered(&self) -> bool {
+        let pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        pending.run.as_ref().is_some_and(|run| run.recovered)
+    }
+
     #[allow(dead_code)] // Used by the background stretch writer.
     pub(crate) fn stretch_ended(&self, attempted: bool, reason: &'static str) {
         self.update(|run| {

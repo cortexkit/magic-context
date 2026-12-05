@@ -103,6 +103,10 @@ pub struct ChildRun {
 pub struct Runs {
     by_send_id: HashMap<String, String>,
     runs: Vec<ChildRun>,
+    /// New runs are held `active` ([`Runs::hold`]).
+    holding: bool,
+    /// The runs read as `active` until [`Runs::release`].
+    held: std::collections::BTreeSet<String>,
 }
 
 impl Runs {
@@ -166,6 +170,9 @@ impl Runs {
             }
         };
         result.finish = reply.finish.as_deref().map(Finish::parse);
+        if self.holding {
+            self.held.insert(run_id.clone());
+        }
         self.runs.push(ChildRun {
             child: child.to_owned(),
             prompt,
@@ -177,10 +184,26 @@ impl Runs {
     }
 
     pub fn result(&self, run_id: &str) -> Option<RunResult> {
-        self.runs
+        let result = self
+            .runs
             .iter()
             .find(|run| run.result.run_id == run_id)
-            .map(|run| run.result.clone())
+            .map(|run| run.result.clone())?;
+        if self.held.contains(run_id) {
+            return Some(RunResult::new(run_id, states::ACTIVE));
+        }
+        Some(result)
+    }
+
+    /// Hold every run started from now on `active` when read.
+    pub fn hold(&mut self) {
+        self.holding = true;
+    }
+
+    /// Let every held run end as it would have, and start runs unheld again.
+    pub fn release(&mut self) {
+        self.holding = false;
+        self.held.clear();
     }
 
     pub fn all(&self) -> &[ChildRun] {

@@ -9,7 +9,7 @@ const FALLBACK_INTERVAL: Duration = Duration::from_secs(3_600);
 
 /// A runner's plan can outlive a module build, but Setup can also replace it.
 /// Keep the observation in memory, separate from the durable reminder cadence.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct ReduceReminderPlan {
     v1_until: Option<Instant>,
     last_logged: Option<Instant>,

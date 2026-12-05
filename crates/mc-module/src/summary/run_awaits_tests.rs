@@ -1096,6 +1096,7 @@ async fn attempt_on(
         model: ModelRef::new("test", "model"),
         decision_id: "decision".into(),
         output_tokens: 1000,
+        route_key: "test/model".into(),
     };
     let call_on = Call {
         prompts: &crate::summary::prompts::SummaryPrompts::bundled(),
@@ -1118,6 +1119,7 @@ async fn attempt_on(
         "prompt",
         &call_on,
         &mut Vec::new(),
+        None,
         None,
     )
     .await
