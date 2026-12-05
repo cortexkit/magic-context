@@ -424,6 +424,27 @@ impl Replica {
         changed
     }
 
+    pub(super) fn cold_summarizer_stopped(&mut self, key: SessionRef, mut projection: Projection) {
+        let now = status_now();
+        let cached = self.summarizers.cold.remove(&key);
+        let prior = self.summarizers.entries.get(&key);
+        // The saved stop disarms retries, not the wait the replica is showing.
+        if let Some(kept) = prior.filter(|kept| !kept.active) {
+            projection.wait = kept
+                .projection
+                .wait(now)
+                .filter(|(party, _)| *party != Party::Person);
+        }
+        let before = prior.map(|kept| &kept.projection).or(cached.as_ref());
+        let changed =
+            projection.watch_row(now) != before.unwrap_or(&Projection::default()).watch_row(now);
+        self.summarizers
+            .install(key.clone(), projection, false, now);
+        if changed {
+            self.watches.changed(key);
+        }
+    }
+
     pub(super) fn read_summarizer(
         &mut self,
         key: &SessionRef,

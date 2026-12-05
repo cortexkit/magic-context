@@ -2515,7 +2515,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         if let Some(session) = &mut session {
                             session.stop_wrapup_retry();
                         } else if let Some(store) = &inner.store {
-                            stop_saved_wrapup(store, &inner.app_read, &held_key);
+                            stop_saved_wrapup(store, &held_key);
                         }
                         wrapup_stop_reply = Some((mark, reply));
                     }
@@ -2897,7 +2897,7 @@ fn retry_checkpoint(
     }
 }
 
-fn stop_saved_wrapup(store: &Store, app: &crate::app_read::AppRead, key: &SessionRef) {
+fn stop_saved_wrapup(store: &Store, key: &SessionRef) {
     let Some(mut saved) = store
         .load(key)
         .filter(|saved| saved.wrapup_target.is_some())
@@ -2910,18 +2910,11 @@ fn stop_saved_wrapup(store: &Store, app: &crate::app_read::AppRead, key: &Sessio
         .as_ref()
         .and_then(crate::session::wrapup_retry::Retry::waiting)
         .is_some_and(|(party, _)| party == crate::summary::account_wait::Party::Person);
-    // Saving invalidates the cached read. If the chat still needs sign-in,
-    // don't publish a temporary paused row or hint at a change that didn't happen.
-    if store.save(key, &saved).is_ok() && !keeps_asking_for_sign_in {
-        app.summarizer_changed(
-            key,
-            crate::app_read::summarizer::Projection {
-                saved: saved.summarizer_status.unwrap_or_default(),
-                retry: saved.wrapup_retry,
-                ..Default::default()
-            },
-        );
-        app.release(key);
+    // The saved sign-in is already visible without a replica update.
+    if keeps_asking_for_sign_in {
+        let _ = store.save(key, &saved);
+    } else {
+        let _ = store.save_cold_stop(key, &saved);
     }
 }
 

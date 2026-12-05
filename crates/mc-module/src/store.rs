@@ -894,7 +894,11 @@ impl Store {
     }
 
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
-        self.save_state(key, state, None).map(|_| ())
+        self.save_state(key, state, None, false).map(|_| ())
+    }
+
+    pub(crate) fn save_cold_stop(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.save_state(key, state, None, true).map(|_| ())
     }
 
     /// False means the stored row no longer carries this move's receipt.
@@ -904,7 +908,7 @@ impl Store {
             .move_reply
             .as_ref()
             .expect("name-changing moves save a receipt");
-        self.save_state(key, state, Some(&receipt.checksum))
+        self.save_state(key, state, Some(&receipt.checksum), false)
     }
 
     fn save_state(
@@ -912,6 +916,7 @@ impl Store {
         key: &SessionRef,
         state: &Durable,
         move_checksum: Option<&str>,
+        cold_stop: bool,
     ) -> Result<bool, String> {
         let _timing = crate::notice_cost_timing::span("store.save");
         let mut saved = self.last_saved.lock().expect("last saved session state");
@@ -1023,7 +1028,18 @@ impl Store {
             *saved = Some((key.clone(), state.clone()));
             *cached = next_cache;
             if let Some(app) = &self.app_read {
-                app.summarizer_saved(key);
+                if cold_stop {
+                    app.cold_summarizer_stopped(
+                        key,
+                        crate::app_read::summarizer::Projection {
+                            saved: state.summarizer_status.clone().unwrap_or_default(),
+                            retry: state.wrapup_retry.clone(),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    app.summarizer_saved(key);
+                }
             }
         }
         result.map(|_| true)

@@ -417,6 +417,8 @@ enum Command {
     LoadGate(mpsc::Sender<()>, mpsc::Receiver<()>),
     #[cfg(test)]
     ThreadGate(oneshot::Sender<()>, mpsc::Receiver<()>),
+    #[cfg(test)]
+    SummarizerReadAt(SessionRef, i64, oneshot::Sender<Result<Value, Refusal>>),
     ObserveExit(mpsc::Sender<()>),
     Activate(SessionRef, oneshot::Sender<()>),
     #[cfg(test)]
@@ -424,6 +426,7 @@ enum Command {
     Update(Update, Option<summarizer::Projection>),
     Summarizer(SessionRef, summarizer::Projection),
     SummarizerSaved(SessionRef),
+    ColdSummarizerStopped(SessionRef, summarizer::Projection),
     ForgetSession(SessionRef, ForgetScope),
     /// The session's worker saved its projection and stopped: see
     /// [`Replica::release`].
@@ -608,6 +611,11 @@ impl AppRead {
                             let _ = started.send(());
                             let _ = resume.recv();
                         }
+                        #[cfg(test)]
+                        Command::SummarizerReadAt(key, now, reply) => {
+                            replica.summarizers.expire(now, &mut replica.watches);
+                            let _ = reply.send(replica.read_summarizer(&key, &Map::new(), now));
+                        }
                         Command::ObserveExit(waiter) => exit_waiters.push(waiter),
                         Command::Activate(key, reply) => {
                             replica.activate(&key);
@@ -625,6 +633,9 @@ impl AppRead {
                             }
                         }
                         Command::SummarizerSaved(key) => replica.summarizers.invalidate_saved(&key),
+                        Command::ColdSummarizerStopped(key, projection) => {
+                            replica.cold_summarizer_stopped(key, projection);
+                        }
                         Command::ForgetSession(key, scope) => replica.forget_session(&key, scope),
                         Command::Release(key) => replica.release(&key),
                         Command::Read(method, params, reply) => {
@@ -694,6 +705,25 @@ impl AppRead {
 
     pub(crate) fn summarizer_saved(&self, key: &SessionRef) {
         let _ = self.tx.send(Command::SummarizerSaved(key.clone()));
+    }
+
+    pub(crate) fn cold_summarizer_stopped(
+        &self,
+        key: &SessionRef,
+        projection: summarizer::Projection,
+    ) {
+        let _ = self
+            .tx
+            .send(Command::ColdSummarizerStopped(key.clone(), projection));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn summarizer_read_at(&self, key: &SessionRef, now: i64) -> Value {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Command::SummarizerReadAt(key.clone(), now, reply))
+            .unwrap();
+        answer.await.unwrap().unwrap()["row"]["summarizer"].clone()
     }
 
     pub(crate) fn observe_exit(&self) -> mpsc::Receiver<()> {
