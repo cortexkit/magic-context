@@ -163,9 +163,10 @@ const DROP_PLACEHOLDER = /^\[dropped §\d+§\]/;
 
 /**
  * Where the original text may start in the current first text: after any
- * leading run of tag notation (the plugin's label, possibly followed by
- * notation the user typed), each optionally followed by a time marker, the
- * two additions the plugin puts in front, in the order it writes them.
+ * leading run of tag notation (the plugin's tag label, possibly followed by
+ * notation the user typed), each optionally followed by a time marker. The tag
+ * label and the time marker are the two additions the plugin puts in front of
+ * a message's text, in that order.
  */
 function frontSplits(current: string): number[] {
 	const afterTags = current.length - stripTagPrefix(current).length;

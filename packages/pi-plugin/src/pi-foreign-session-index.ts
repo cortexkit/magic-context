@@ -167,9 +167,11 @@ export interface PiForeignEvidence {
  * the row is built from the list, not from `content`, so its text can hold an
  * element the content does not (`<ATT ...>` for a wrapped paste, `<MDL .../>`
  * for a bound model mention). `tokens` is the list's continued-request model
- * (exact strings and element outlines); `strings` are the list's exact
- * strings in order, for a list holding an atom without an outline (a secret
- * mention, an unknown kind).
+ * (pi-dispatch-rich-text-row.ts): its exact strings, and for each rendered
+ * atom the outline of the element the host renders, that is the element's
+ * fixed opening with the atom's id and its fixed closing. `strings` are the
+ * list's exact strings in order, for a list holding an atom the host renders
+ * in a way that has no such outline (a secret mention, an unknown kind).
  */
 type PiRichSessionForm =
 	| { tokens: Parameters<typeof matchPiRichTextRow>[0] }
