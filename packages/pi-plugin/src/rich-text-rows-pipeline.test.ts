@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
 	getTagsBySession,
 	queuePendingOp,
@@ -12,6 +12,7 @@ import {
 	opus,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import * as recovery from "./provider-error-recovery-pi";
 import { PI_RICH_TEXT_ROWS_SETTLED_MARKER } from "./rich-text-rows-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
@@ -160,7 +161,12 @@ describe("the first pass that settles rich rows already sent", () => {
 		expect(thinkingOf(await f.pass(0, withoutRichText(messages)))).toEqual([
 			"THINK4",
 		]);
+		// The release pass also serves a session whose strips predate the end
+		// order in the end order, as a tools release does.
+		const order = spyOn(recovery, "resolvePiBindingStripOrder");
 		const first = await f.pass();
+		expect(order.mock.calls.at(-1)?.[0].releasesAllThinking).toBe(true);
+		order.mockRestore();
 		expect(thinkingOf(first)).toEqual([]);
 		expect(
 			ledger(f, "rich-release").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER),

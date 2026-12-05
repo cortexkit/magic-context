@@ -10,8 +10,9 @@ import {
 /*
  * The expected text of a user row that Oh My Pi builds from `richText` in a
  * continued request (`previous_response_id`). After the settle step
- * (rich-text-rows-pi.ts) only a list holding a rendered atom is still sent this
- * way. The host's text for a list is the list's strings verbatim and in order,
+ * (rich-text-rows-pi.ts) only a kept list (one holding a rendered atom, or a
+ * plain list whose `content` was not its rendering) is still sent this way.
+ * The host's text for a list is the list's strings verbatim and in order,
  * with each atom's rendering between them (richTextToLlmText, pi-coding-agent
  * src/atoms/format.ts). The plugin returned the list, so it knows every string
  * exactly (its own tag label, markers, hints and reminders, and the host's

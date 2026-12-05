@@ -1,0 +1,340 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+	getTagsBySession,
+	updateSessionMeta,
+	updateTagStatus,
+} from "@magic-context/core/features/magic-context/storage";
+import {
+	appendAutoSearchHintDecision,
+	appendNoteNudgeAnchor,
+} from "@magic-context/core/features/magic-context/storage-meta-persisted";
+import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
+import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import {
+	codex,
+	fixture,
+	type Message,
+	runCleanups,
+} from "./__tests__/kept-call-fixture";
+import {
+	clearContextHandlerSession,
+	registerPiContextHandler,
+	signalPiPendingMaterialization,
+} from "./context-handler";
+import {
+	assistantMessage,
+	assistantToolCall,
+	createFakePi,
+	createTestDb,
+	fakeContext,
+	type PiMessage,
+	toolResultMessage,
+	userMessage,
+} from "./test-utils.test";
+
+// Each edit Magic Context makes inside or around a user message, run through
+// the real Pi context handler on three forms of the same message: one that
+// never had rich text (the control), one whose rich text holds only plain parts
+// (the field is deleted, so the host sends content), and one whose rich text
+// holds an image the host renders (the list is kept and the plugin's additions
+// go around it; edits inside its text are not made).
+
+afterEach(runCleanups);
+
+const png = { type: "image", mimeType: "image/png", data: "AAAA" };
+const imageAtom = { type: "image", n: 1, ref: 1, dims: { w: 1, h: 1 } };
+const mention = {
+	type: "mention",
+	url: "issue://9",
+	category: "vcs",
+	label: "#9",
+};
+
+type Form = "control" | "plain" | "image";
+function userOf(form: Form, body: string, time: number, tail = ""): Message {
+	const text = `${body}${tail}`;
+	if (form === "control")
+		return { role: "user", content: [{ type: "text", text }], timestamp: time };
+	if (form === "plain")
+		return {
+			role: "user",
+			content: [{ type: "text", text: `${body} issue://9${tail}` }],
+			richText: tail ? [`${body} `, mention, tail] : [`${body} `, mention],
+			timestamp: time,
+		};
+	return {
+		role: "user",
+		content: [{ type: "text", text: `${body} ${tail}` }, png],
+		richText: tail ? [`${body} `, imageAtom, tail] : [`${body} `, imageAtom],
+		timestamp: time,
+	};
+}
+const reply = (time: number, text = `ANSWER${time}`): Message => ({
+	role: "assistant",
+	content: [{ type: "text", text }],
+	api: codex.api,
+	provider: codex.provider,
+	model: codex.id,
+	usage: {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+	stopReason: "stop",
+	timestamp: time,
+});
+const at = (messages: Message[], time: number) =>
+	messages.find((message) => message.timestamp === time) as Message;
+const texts = (message: Message) =>
+	(message.content as { type: string; text?: string }[])
+		.filter((part) => part.type === "text")
+		.map((part) => part.text ?? "");
+
+describe("inventory edits on rich user messages, through the pipeline", () => {
+	for (const form of ["control", "plain", "image"] as const)
+		test(`${form}: an appended note nudge and search hint reach the field the host reads`, async () => {
+			const messages = [
+				userOf(form, "FIRST", 1),
+				reply(2),
+				userOf(form, "LATEST", 3),
+			];
+			const session = `rich-append-${form}`;
+			const f = fixture(session, messages, codex, {}, true);
+			await f.pass();
+			const nudge =
+				'\n\n<instruction name="deferred_notes">NUDGE</instruction>';
+			const hint = "\n\n<ctx-search-hint>\nHINT\n</ctx-search-hint>";
+			expect(appendNoteNudgeAnchor(f.db, session, "entry-3", nudge)).toBe(true);
+			appendAutoSearchHintDecision(f.db, session, {
+				messageId: "entry-1",
+				decision: "hint",
+				text: hint,
+			} as never);
+			const out = await f.pass();
+			const latest = at(out, 3);
+			const first = at(out, 1);
+			if (form === "image") {
+				expect(latest.richText).toEqual([
+					expect.stringMatching(/^§\d+§ $/),
+					"LATEST ",
+					imageAtom,
+					nudge,
+				]);
+				expect(first.richText).toEqual([
+					expect.stringMatching(/^§\d+§ $/),
+					"FIRST ",
+					imageAtom,
+					hint,
+				]);
+			} else {
+				expect("richText" in latest).toBe(false);
+				expect(texts(latest).join("")).toMatch(
+					/^§\d+§ LATEST.*NUDGE<\/instruction>$/s,
+				);
+				expect(texts(first).join("")).toContain("HINT");
+			}
+		});
+
+	for (const form of ["control", "plain", "image"] as const)
+		test(`${form}: a reminder inside old text is removed, except where the host renders the body`, async () => {
+			const reminder = "\n<system-reminder>OLD_REMINDER</system-reminder>";
+			const messages = [
+				userOf(form, "FIRST", 1, reminder),
+				reply(2),
+				userOf(form, "SECOND", 3),
+				reply(4),
+				userOf(form, "LATEST", 5),
+			];
+			const session = `rich-reminder-${form}`;
+			const f = fixture(
+				session,
+				messages,
+				codex,
+				{ heuristics: { keepReasoningTokens: 0 } },
+				true,
+			);
+			await f.pass();
+			signalPiPendingMaterialization(session);
+			const out = await f.pass(90);
+			const first = at(out, 1);
+			if (form === "image") {
+				expect(texts(first).join("")).toContain("OLD_REMINDER");
+				expect(first.richText).toEqual([
+					expect.stringMatching(/^§\d+§ $/),
+					"FIRST ",
+					imageAtom,
+					reminder,
+				]);
+			} else {
+				expect(texts(first).join("")).not.toContain("OLD_REMINDER");
+				expect("richText" in first).toBe(false);
+			}
+		});
+
+	for (const form of ["control", "plain", "image"] as const)
+		test(`${form}: compression of old text skips a message whose body the host renders`, async () => {
+			const long =
+				"This is a fairly long old user request that the compressor should shorten considerably";
+			const turns: Message[] = [
+				userOf(form, long, 1),
+				reply(
+					2,
+					"the old answer, also long enough to be compressed by caveman",
+				),
+			];
+			for (let time = 3; time < 40; time += 2)
+				turns.push(
+					userOf("control", `turn ${time} asks something else entirely`, time),
+					reply(time + 1),
+				);
+			const session = `rich-caveman-${form}`;
+			const f = fixture(
+				session,
+				turns,
+				codex,
+				{ heuristics: { caveman: { enabled: true, minChars: 20 } } },
+				true,
+			);
+			await f.pass();
+			signalPiPendingMaterialization(session);
+			const out = await f.pass(90);
+			const first = at(out, 1);
+			const tag = getTagsBySession(f.db, session).find(
+				(row) => row.type === "message" && row.messageId.startsWith("entry-1"),
+			);
+			if (form === "image") {
+				expect(tag?.cavemanDepth ?? 0).toBe(0);
+				expect(first.richText).toEqual([
+					expect.stringMatching(/^§\d+§ $/),
+					`${long} `,
+					imageAtom,
+				]);
+			} else {
+				expect(tag?.cavemanDepth ?? 0).toBeGreaterThan(0);
+				expect(texts(first).join("")).not.toContain(long);
+				expect("richText" in first).toBe(false);
+			}
+		});
+});
+
+// The processed-image strip, set up as context-handler-processed-images.test.ts
+// does: later tool output pushes the old screenshot message out of the
+// protected window and a drop advances the watermark past it.
+describe("the processed-image strip on a rich user message", () => {
+	const shot = () => ({
+		type: "image" as const,
+		mimeType: "image/png",
+		data: "a".repeat(240),
+	});
+	const payload = (() => {
+		let text = "";
+		for (let i = 0; estimateTokens(text) < 1_600; i++) text += `token_${i} `;
+		return text;
+	})();
+	for (const form of ["control", "plain", "image"] as const)
+		test(`${form}: the image leaves and the strip mark reaches the model`, async () => {
+			const db = createTestDb();
+			const sessionId = `rich-image-strip-${form}`;
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, {
+				db,
+				protectedTags: 0,
+				protectedTokens: 4000,
+				heuristics: { clearReasoningAge: 999 },
+			});
+			const handler = fake.handlers.get("context") as (
+				event: unknown,
+				ctx: never,
+			) => Promise<{ messages: PiMessage[] }>;
+			const first: PiMessage =
+				form === "control"
+					? userMessage([{ type: "text", text: "old screenshot" }, shot()], 1)
+					: ({
+							...userMessage(
+								[
+									{
+										type: "text",
+										text:
+											form === "image"
+												? "old screenshot "
+												: "old screenshot issue://9",
+									},
+									shot(),
+								],
+								1,
+							),
+							richText:
+								form === "image"
+									? ["old screenshot ", imageAtom]
+									: ["old screenshot ", mention],
+						} as PiMessage);
+			const build = () => [
+				first,
+				assistantToolCall("shot", "screenshot", {}, 2),
+				{ ...toolResultMessage("shot", "", 3), content: [shot()] } as PiMessage,
+				assistantMessage("answered images", 4),
+				...Array.from({ length: 3 }, (_, i) => [
+					assistantToolCall(
+						`later-${i}`,
+						"screenshot",
+						{ page: i },
+						10 + i * 2,
+					),
+					toolResultMessage(`later-${i}`, payload, 11 + i * 2),
+				]).flat(),
+				userMessage([{ type: "text", text: "latest" }], 20),
+			];
+			const pass = async () => {
+				const messages = structuredClone(build());
+				const result = await handler({ messages }, {
+					...fakeContext(
+						sessionId,
+						process.cwd(),
+						messages.map((_, i) => `entry-${i}`),
+						messages,
+					),
+					model: {
+						provider: "opencode-zen",
+						id: "gpt-5",
+						api: "openai-responses",
+						contextWindow: 100_000,
+					},
+				} as never);
+				return result.messages;
+			};
+			try {
+				await pass();
+				updateSessionMeta(db, sessionId, {
+					lastResponseTime: Date.now(),
+					cacheTtl: "59m",
+					lastContextPercentage: 1,
+					lastInputTokens: 1_000,
+				});
+				const watermark = Math.max(
+					...getTagsBySession(db, sessionId)
+						.filter((tag) => tag.messageId.startsWith("entry-3"))
+						.map((tag) => tag.tagNumber),
+				);
+				updateTagStatus(db, sessionId, watermark, "dropped");
+				signalPiPendingMaterialization(sessionId);
+				const out = await pass();
+				const message = out.find((entry) => entry.timestamp === 1) as Message;
+				expect(JSON.stringify(message.content)).not.toContain("a".repeat(240));
+				expect(texts(message).at(-1)).toBe("[image stripped]");
+				if (form === "image")
+					expect(message.richText).toEqual([
+						expect.stringMatching(/^§\d+§ $/),
+						"old screenshot ",
+						imageAtom,
+						"\n[image stripped]",
+					]);
+				else expect("richText" in message).toBe(false);
+			} finally {
+				clearContextHandlerSession(sessionId);
+				closeQuietly(db);
+			}
+		});
+});

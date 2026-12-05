@@ -150,7 +150,7 @@ describe("settling rich user rows", () => {
 			"see ",
 			image,
 			" now",
-			"\n\n<ctx-search-hint>H</ctx-search-hint>[image stripped]",
+			"\n\n<ctx-search-hint>H</ctx-search-hint>\n[image stripped]",
 		]);
 	});
 

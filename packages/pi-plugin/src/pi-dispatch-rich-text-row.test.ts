@@ -123,6 +123,21 @@ describe("rich row matching", () => {
 	});
 });
 
+describe("a self-closing element", () => {
+	test("must end with /> at its first >", () => {
+		const pattern = tokens(["a ", image, " b"]);
+		expect(
+			matchPiRichTextRow(pattern, 'a <IMG id="1" size="1x1"/> b'),
+		).toBeUndefined();
+		expect(matchPiRichTextRow(pattern, 'a <IMG id="1"> b')).toContain(
+			"does not close",
+		);
+		expect(matchPiRichTextRow(pattern, 'a <IMG id="1" x="y>z"/> b')).toContain(
+			"does not close",
+		);
+	});
+});
+
 describe("continued request comparison", () => {
 	test("a tail without rich rows is compared exactly as before", () => {
 		const delta = [
@@ -344,6 +359,55 @@ describe("continued requests after the settle step", () => {
 		expect(
 			piChainDeltaMismatch(expected, wire('look <IMG id="1" size="640x480"/>')),
 		).toContain("part 1 of 2");
+	});
+
+	test("an image-strip mark added as its own part follows a line break, in the list and in the tail model", () => {
+		const png = { type: "image", mimeType: "image/png", data: "AAAA" };
+		const original = {
+			role: "user",
+			content: [{ type: "text", text: "look  please" }, png],
+			richText: ["look ", image, " please"],
+		};
+		const message = settled(
+			{
+				...original,
+				content: [
+					{ type: "text", text: "§1§ look  please" },
+					{ type: "text", text: "[image stripped]" },
+				],
+			},
+			original,
+		);
+		expect(message.richText).toEqual([
+			"§1§ ",
+			"look ",
+			image,
+			" please",
+			"\n[image stripped]",
+		]);
+		const expected = piEncodeChainTail(
+			[message],
+			assistant,
+			[],
+			model,
+			"19.4.3",
+		);
+		if (!expected) throw new Error("no tail");
+		const wire = (text: string) => [
+			{ role: "user", content: [{ type: "input_text", text }] },
+		];
+		expect(
+			piChainDeltaMismatch(
+				expected,
+				wire('§1§ look <IMG id="1" size="640x480"/> please\n[image stripped]'),
+			),
+		).toBeUndefined();
+		expect(
+			piChainDeltaMismatch(
+				expected,
+				wire('§1§ look <IMG id="1" size="640x480"/> please[image stripped]'),
+			),
+		).toBeDefined();
 	});
 
 	test("a message with a secret mention has no plan in a continued request", () => {

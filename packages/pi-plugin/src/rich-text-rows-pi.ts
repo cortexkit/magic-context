@@ -224,9 +224,15 @@ function settleRendered(
 	for (const split of [...splits].reverse()) {
 		if (!laterUnchanged || !first.startsWith(original[0], split)) continue;
 		const front = first.slice(0, split);
+		// A text part the pass added after the first one is its own block on the
+		// `content` path; in the list it follows a line break, so it does not run
+		// into the user's last word.
 		const back =
 			first.slice(split + original[0].length) +
-			rest.slice(kept.length).join("");
+			rest
+				.slice(kept.length)
+				.map((text) => `\n${text}`)
+				.join("");
 		return front || back
 			? { kind: "list", front, back }
 			: { kind: "unchanged" };
