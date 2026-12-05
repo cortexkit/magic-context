@@ -9087,7 +9087,10 @@ function spawnPiHistorianRun(args: {
 				const findHostModel = (key: string) => {
 					const slash = key.indexOf("/");
 					if (slash < 1) return undefined;
-					return ctx.modelRegistry?.find(key.slice(0, slash), key.slice(slash + 1));
+					return ctx.modelRegistry?.find(
+						key.slice(0, slash),
+						key.slice(slash + 1),
+					);
 				};
 				await runPiHistorian({
 					db,
@@ -9109,7 +9112,8 @@ function spawnPiHistorianRun(args: {
 					historianChunkTokens: historian.historianChunkTokens,
 					historianContextLimit: historian.historianContextLimit,
 					resolveHostOutputLimit: (model) => findHostModel(model)?.maxTokens,
-					resolveHostContextLimit: (model) => findHostModel(model)?.contextWindow,
+					resolveHostContextLimit: (model) =>
+						findHostModel(model)?.contextWindow,
 					boundarySnapshot: runBoundary,
 					providerRecovery,
 					reportDrainSkip,

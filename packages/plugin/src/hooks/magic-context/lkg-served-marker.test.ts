@@ -764,6 +764,33 @@ describe("served certificates are bound to their bytes", () => {
         }
     });
 
+    test("an equal certificate bound by another connection cannot authorize a shutdown save", () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "served-marker-foreign-bound-"));
+        const db = fixture(join(root, "context.db"));
+        const sibling = new Database(join(root, "context.db"));
+        databases.push(sibling);
+        try {
+            const first = slot(recordServedCapture(sibling, "s", true));
+            expect(saveLkgSlotToDb(sibling, "s", first)).toBe(true);
+            const newer = { ...first, capturedAt: first.capturedAt + 1 };
+            const before = loadPersistedLkgSlot(db, "s");
+            const markerBefore = readServedMarker(db, "s");
+            expect(() => saveLkgSlotToDb(db, "s", newer, undefined, { onlyIfNewer: true })).toThrow(
+                "LKG shutdown capture is not owned by this writer",
+            );
+            expect(loadPersistedLkgSlot(db, "s")).toEqual(before);
+            expect(readServedMarker(db, "s")).toEqual(markerBefore);
+            expect(saveLkgSlotToDb(sibling, "s", newer, undefined, { onlyIfNewer: true })).toBe(
+                true,
+            );
+            expect(loadPersistedLkgSlot(db, "s")?.capturedAt).toBe(newer.capturedAt);
+            expect(readServedMarker(db, "s")).toEqual(markerBefore);
+        } finally {
+            for (const connection of databases.splice(0)) connection.close();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     test("an older deferred save racing a newer serve by the same process leaves the sibling's bytes", () => {
         const root = createTestTempDirFromPath(join(tmpdir(), "served-marker-race-"));
         const db = fixture(join(root, "context.db"));

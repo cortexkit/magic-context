@@ -630,6 +630,18 @@ function persistLkgSlot(
                             // save from the older serve must not displace the newer one.
                             if (!ownsServedMarkerAllocation(db, sessionId, marker))
                                 throw new Error("LKG capture id was allocated by another writer");
+                            if (onlyIfNewer && marker.pendingToken === null) {
+                                // An open process may see an equal bound id after another
+                                // writer replaces the row. Shutdown must prove who bound it.
+                                const bound = boundLkgCertificate(db, sessionId);
+                                if (
+                                    bound?.servedCaptureId !== slot.servedCaptureId ||
+                                    bound.digest !== marker.servedDigest
+                                )
+                                    throw new Error(
+                                        "LKG shutdown capture is not owned by this writer",
+                                    );
+                            }
                             // Once a save has bound an id to bytes, no other bytes may claim that
                             // id.
                             if (
