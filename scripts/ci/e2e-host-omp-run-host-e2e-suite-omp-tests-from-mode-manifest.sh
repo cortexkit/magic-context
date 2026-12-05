@@ -6,8 +6,8 @@ root=$(mktemp -d "${TMPDIR:-/tmp}/magic-context/omp-host.XXXXXXXX")
 finished=0
 cleanup() {
     status=$?
-    if [[ "$status" -eq 0 && "$finished" -ne 1 ]]; then
-        echo 'Oh My Pi host tests exited before finishing' >&2
+    if [ "$status" -eq 0 ] && [ "${finished:-0}" != 1 ]; then
+        echo "$0: exited before successful completion" >&2
         status=1
     fi
     rm -rf -- "$root" || true

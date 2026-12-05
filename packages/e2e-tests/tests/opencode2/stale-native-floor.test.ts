@@ -3,9 +3,8 @@ import { join } from "node:path";
 import { estimateTokens } from "../../../plugin/src/hooks/magic-context/read-session-formatting";
 import { MockProvider } from "../../src/mock-provider/server";
 import { isolation, spawnOpencode2, waitForOpenCode2HistorianIdle, waitForPluginActive } from "../../src/opencode2-runner/spawn";
-import { openTestDb } from "../../src/test-db";
-import { isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 import { sessionMetaFieldValueSql } from "../../src/session-meta-fields";
+import { openTestDb } from "../../src/test-db";
 import {
     assertStoreIsolation, clientFor, expectRestoredHistory, expectUnchangedPrefix, probe,
     log, readRows, recomp, requestTokens, revert, seedLegacyPartialRebuild, seedUnprovedRevert,

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import * as sqlite from "@magic-context/core/shared/sqlite";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { sessionMetaFixtureRow } from "../../plugin/src/features/magic-context/__tests__/session-meta-fixture";
+import * as identities from "../../plugin/src/features/magic-context/memory/session-identity-decision";
 import {
 	observeSqliteBusy,
 	startSqliteRetryClock,
@@ -20,7 +21,10 @@ import {
 } from "./context-handler";
 import { PI_CONTEXT_BUDGET, PiContextBudget } from "./pi-context-budget";
 import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
-import { ensurePiTagSnapshotReady } from "./tag-snapshot-pi";
+import {
+	createPiTagSnapshotReader,
+	ensurePiTagSnapshotReady,
+} from "./tag-snapshot-pi";
 import {
 	createFakePi,
 	createTestDb,
@@ -115,6 +119,12 @@ for (const warmSnapshot of [true, false]) {
 			try {
 				db.exec("PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=5000");
 				const handler = install(db);
+				createPiTagSnapshotReader(db);
+				const identity = await identities.awaitSessionIdentityDecision(
+					"waiter",
+					dir,
+					{ db },
+				);
 				if (warmSnapshot) {
 					await ensurePiTagSnapshotReady(
 						db,
@@ -126,6 +136,12 @@ for (const warmSnapshot of [true, false]) {
 				const raw = [userMessage("late native read", 1)];
 				const holder = await startGatedSqliteLocker(path, "exclusive");
 				const clock = startSqliteRetryClock();
+				// The module line looks up the served owner before it reads tag revisions.
+				// Supply the resolved owner so the exclusive lock reaches the read under test.
+				const readIdentity = spyOn(
+					identities,
+					"awaitSessionIdentityDecision",
+				).mockResolvedValue(identity);
 				busyTimeouts.length = 0;
 				let aborted = false;
 				try {
@@ -161,6 +177,7 @@ for (const warmSnapshot of [true, false]) {
 					expect(aborted).toBe(true);
 					expect(JSON.stringify(result ?? raw)).not.toContain("§");
 				} finally {
+					readIdentity.mockRestore();
 					clock.restore();
 					holder.release();
 					expect(await holder.exited).toBe(0);
