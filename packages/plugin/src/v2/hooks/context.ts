@@ -634,6 +634,15 @@ const HIDDEN_SESSION_ERROR_GRACE_MS = 50;
  */
 const STORE_POOL_DISPOSE_WAIT_MS = 1_000;
 
+class V2ReloadRefusal extends V2ContextRefusal {
+    constructor(options?: ErrorOptions) {
+        super(
+            `Magic Context was reloading [${userFacingFailureCode("transform_pass_degraded")}]. Your message is kept and is sent with your next message.`,
+            options,
+        );
+    }
+}
+
 export function isBlockingV2TransformError(error: unknown): boolean {
     return (
         error instanceof EmergencyFailClosedError ||
@@ -1291,7 +1300,7 @@ async function setupContext(
     nativeRemove: NonNullable<ReturnType<typeof nativeSessionRemove>>,
     compactionOff: boolean,
     cleanup: ContextCleanup,
-    isHistorianInstanceDisposed: () => boolean,
+    isDisposed: () => boolean,
 ) {
     const directory = context.location.directory;
     const liveConfigReader = pluginConfigReader(directory, config);
@@ -1559,13 +1568,45 @@ async function setupContext(
     });
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
+    let poolDrainExpired = false;
     cleanup.readerPool = async () => {
-        // A cancelled run still holds the pool until its caller closes it. Wait
-        // briefly, then let the last holder close it without delaying reload.
-        if (!(await readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS)))
+        poolDrainExpired = !(await readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS));
+        if (poolDrainExpired)
             log(
-                `[magic-context] v2 store reader pool still held by ${readerPool.holdCount()} hidden run(s) at dispose; it closes when they finish`,
+                `[magic-context] v2 store reader pool still has ${readerPool.holdCount()} hold(s) at dispose; it closes after the last release`,
             );
+    };
+    const checkPoolDrain = () => {
+        if (poolDrainExpired && !compactionOff) throw new V2ReloadRefusal();
+    };
+    const refuseReload = async (sessionID: string, refusal = new V2ReloadRefusal()) => {
+        pushNotification("toast", { message: refusal.message, variant: "error" }, sessionID);
+        try {
+            await refuseBeforeProvider(context.session, sessionID, "plugin-reloading", refusal);
+        } catch (cause) {
+            throw new V2ReloadRefusal({ cause });
+        }
+        throw refusal;
+    };
+    const holdPass = (): (() => void) | undefined => {
+        if (isDisposed()) return undefined;
+        try {
+            return readerPool.hold();
+        } catch {
+            return undefined;
+        }
+    };
+    const withPassHold = async (sessionID: string, run: () => Promise<void>) => {
+        const release = holdPass();
+        if (!release) return compactionOff ? run() : refuseReload(sessionID);
+        try {
+            await run();
+        } catch (error) {
+            if (!(error instanceof V2ReloadRefusal)) throw error;
+            await refuseReload(sessionID, error);
+        } finally {
+            release();
+        }
     };
     cleanup.synthetic = () => clearSyntheticCandidates(context);
     const messageTimesCache = new V2MessageTimesCache();
@@ -2661,34 +2702,15 @@ async function setupContext(
         const state = readSessionMeta(store, draft.sessionID);
         return materializeM0(m0RenderOptions(draft, store, state), { persist: false }).m0Text;
     };
-    await context.session.hook("compaction", async (draft) => {
-        // A hidden child is compacted by the host like any session once its own
-        // sizing (its system prompt, instructions and tools, never the calibrated
-        // prompt that replaces them) crosses the model's limit. Its history is not
-        // a user conversation, so it never gets this session's history and memory
-        // fold: it gets the marker of the run in flight, which keeps the
-        // checkpoint recognizable to the hidden-child guard. This holds even with
-        // Magic Context's compaction off, where the host would otherwise summarize
-        // the child with a model call and lose the marker.
-        const hiddenSummary = hiddenChildHook.compactionSummary(draft.sessionID, draft.agent);
-        if (hiddenSummary !== undefined) {
-            draft.result = { summary: hiddenSummary, metadata: { keepID: undefined } };
-            return;
-        }
-        // Leaving `result` unset hands the request back to the host, exactly as if
-        // no hook were registered.
-        if (compactionOff) {
-            // Native compaction bypasses the ordinary context hook. Preserve the
-            // legacy list tool on this request but do not offer Curate's tool.
-            removeDreamerOnlyTools(draft, [CTX_MEMORY_CURATE_TOOL_NAME]);
-            return;
-        }
+    const runCompaction = async (draft: SessionContext) => {
         if (nativeFoldReplay) rememberHostMedia(draft.messages);
-        const reader = openStoreReader();
+        let openedReader: V2StoreReader | undefined;
         try {
+            const reader = (openedReader = openStoreReader());
             // Compaction may precede the first context callback. Wait for the pending
             // database open instead of refusing while its asynchronous probe is running.
             await storage.probe();
+            checkPoolDrain();
             const watermark = reader.latestSequenceForIds(
                 draft.sessionID,
                 draft.messages.flatMap((message) => (message.id ? [message.id] : [])),
@@ -2884,13 +2906,33 @@ async function setupContext(
             // A checkpoint request still over the model limit is refused before egress.
             draft.result = { summary: answer, metadata: { keepID: undefined } };
         } catch (cause) {
+            if (cause instanceof V2ReloadRefusal) throw cause;
             await refuseBeforeProvider(context.session, draft.sessionID, "compaction-fold", cause);
             throw new V2ContextRefusal("Magic Context could not preserve the host checkpoint.", {
                 cause,
             });
         } finally {
-            reader.close();
+            openedReader?.close();
         }
+    };
+    await context.session.hook("compaction", async (draft) => {
+        // The hidden run already holds the pool. Its marker lets later steps identify its prompt.
+        // With compaction off, the host would make a model call to summarize the child
+        // and lose the marker if this hook gave no result.
+        const hiddenSummary = hiddenChildHook.compactionSummary(draft.sessionID, draft.agent);
+        if (hiddenSummary !== undefined) {
+            draft.result = { summary: hiddenSummary, metadata: { keepID: undefined } };
+            return;
+        }
+        // Leaving `result` unset hands the request back to the host, exactly as if
+        // no hook were registered.
+        if (compactionOff) {
+            // Native compaction bypasses the ordinary context hook. Preserve the
+            // legacy list tool on this request but do not offer Curate's tool.
+            removeDreamerOnlyTools(draft, [CTX_MEMORY_CURATE_TOOL_NAME]);
+            return;
+        }
+        await withPassHold(draft.sessionID, () => runCompaction(draft));
     });
     // Which stored message times a pass reads. With temporal awareness on, every
     // message carries its time, as before: temporal markers render from them.
@@ -3248,7 +3290,7 @@ async function setupContext(
                 embeddings.ensureRegistered,
             ),
             hiddenCompletionExecutor,
-            isHistorianInstanceDisposed,
+            isHistorianInstanceDisposed: isDisposed,
             historianRunnable:
                 !compactionOff &&
                 hiddenCompletionExecutor !== undefined &&
@@ -3311,10 +3353,6 @@ async function setupContext(
         previousRecovery: RecoveredInstructions | undefined,
         refusalPass?: ProviderRefusalPass,
     ): Promise<"managed" | "skipped"> => {
-        // Learn the host's message and attachment classes, so attachments on rows restored
-        // after a host checkpoint can be rebuilt in the host's own shape.
-        rememberHostMedia(draft.messages);
-        if (hiddenChildHook.apply(draft)) return "skipped";
         // A dreamer that was off at boot and has since been turned on in the
         // config starts here; startDreamer stays a no-op while it is off.
         if (dreamTrigger === undefined && hiddenCompletionExecutor !== undefined)
@@ -3670,7 +3708,9 @@ async function setupContext(
             // left to the transform below: its force band and emergency path are what
             // reduce an over-limit session, and refusing ahead of them would refuse
             // the same stored reading again on every later turn.
-            if ((await recordUsage(draft, true)) && !compactionOff) {
+            const unsafeUsage = await recordUsage(draft, true);
+            checkPoolDrain();
+            if (unsafeUsage && !compactionOff) {
                 const storageReason = storage.current() ? null : storage.reason();
                 if (storageReason) {
                     if (failClosedBlockingEnabled && !storageExempt())
@@ -3718,6 +3758,7 @@ async function setupContext(
                     error,
                 );
             }
+            checkPoolDrain();
             systemPrompt ??= createSystemPromptHashHandler({
                 db,
                 dreamerEnabled: config.dreamer !== undefined && !config.dreamer.disable,
@@ -3757,7 +3798,9 @@ async function setupContext(
                 responseAfterSequence,
             );
             await applyV2SystemPrompt(systemPrompt, draft);
+            checkPoolDrain();
             await preloadTokenizer();
+            checkPoolDrain();
             passDuties ??= createChatMessageHook({
                 db,
                 liveModelBySession: liveModels,
@@ -3776,6 +3819,7 @@ async function setupContext(
                 model: { providerID: draft.model.providerID, modelID: draft.model.id },
             });
             await cacheV2SessionDirectory(context.session, draft.sessionID, sessionDirectories);
+            checkPoolDrain();
             // Background historian reads outlive the context callback. Keep its source
             // registered until plugin disposal, rather than falling back to the v1 store.
             prepareHistorySession(draft.sessionID);
@@ -4530,8 +4574,19 @@ async function setupContext(
         await refuseBeforeProvider(context.session, draft.sessionID, "checkpoint-over-window");
         throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
     };
+    const withContextHold = (
+        draft: SessionContext,
+        run: (pass: V2ContextPass, hidden: boolean) => Promise<void>,
+    ) =>
+        withV2ContextPass(draft.sessionID, (pass) => {
+            // Learn the host's message and attachment classes, so attachments on rows restored
+            // after a host checkpoint can be rebuilt in the host's own shape.
+            rememberHostMedia(draft.messages);
+            if (hiddenChildHook.apply(draft)) return run(pass, true);
+            return withPassHold(draft.sessionID, () => run(pass, false));
+        });
     await context.session.hook("context", (draft) =>
-        withV2ContextPass(draft.sessionID, async (pass) => {
+        withContextHold(draft, async (pass, routedHidden) => {
             hostFoldIdle?.active(draft.sessionID);
             const previousRecovery = recoveredInstructions.peek(draft.sessionID);
             recoveredInstructions.delete(draft.sessionID);
@@ -4555,11 +4610,13 @@ async function setupContext(
             let returned = false;
             let outcome: Awaited<ReturnType<typeof runManagedContext>>;
             try {
-                outcome = refusalPass
-                    ? await withProviderRefusalPass(draft.sessionID, refusalPass, () =>
-                          runManagedContext(draft, pass, previousRecovery, refusalPass),
-                      )
-                    : await runManagedContext(draft, pass, previousRecovery);
+                outcome = routedHidden
+                    ? "skipped"
+                    : refusalPass
+                      ? await withProviderRefusalPass(draft.sessionID, refusalPass, () =>
+                            runManagedContext(draft, pass, previousRecovery, refusalPass),
+                        )
+                      : await runManagedContext(draft, pass, previousRecovery);
                 // Restoring a host checkpoint can replace a user-shaped tail with the last reply.
                 if (
                     !pass.refused &&
