@@ -210,6 +210,10 @@ for (const api of ["google-generative-ai", "anthropic-messages"] as const)
 					rendered,
 					`<!-- +2h -->\n${rendered}`,
 					`${rendered}\n\n<ctx-search-hint>H</ctx-search-hint>`,
+					// A tag label the session does not hold, alone and before a
+					// time marker, is read off as the plugin's own would be.
+					`§77§ ${rendered}`,
+					`§77§ <!-- +2h -->\n${rendered}`,
 				]) {
 					const result = s.check(s.settled, `§3§ ${rendered}`, copy);
 					expect(result.mismatch).toBeDefined();

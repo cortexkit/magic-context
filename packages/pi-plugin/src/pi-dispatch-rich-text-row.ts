@@ -248,6 +248,7 @@ export function matchPiRichTextRow(
 					return false;
 				}
 				if (read(index + 1, end + token.close.length)) return true;
+				// Over a bound the row has no plan, even if a later reading would match.
 				if (bound) return false;
 				search = end + 1;
 			}

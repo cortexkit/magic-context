@@ -390,6 +390,16 @@ describe("plain lists whose content is not their rendering (R2a)", () => {
 		expect(reports).toEqual(["the message's original is unknown"]);
 	});
 
+	test("only a non-empty list of plain parts is counted for the mismatch line", () => {
+		// A rendered list and an empty list are not plain lists whose content
+		// differed (the first is kept anyway, the second always deleted).
+		const snapshot = snapshotPiRichTextRows(
+			[user("other", ["see ", image]), user("other", [])],
+			["e0", "e1"],
+		);
+		expect(snapshot?.plainMismatches).toEqual([]);
+	});
+
 	test("a bare-string list whose content differs is kept in every respect: inner edits skip it", () => {
 		const message: Message = {
 			role: "user",

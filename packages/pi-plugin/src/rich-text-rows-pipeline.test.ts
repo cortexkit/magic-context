@@ -254,6 +254,33 @@ describe("release of thinking produced before rich rows were settled", () => {
 		expect(settledAt(f, "rich-ledger")).toBeDefined();
 	});
 
+	test("a release pass records the end strip order once it was served; a pass that does not release does not", async () => {
+		// The strip a release persists normally writes the end-order marker
+		// itself; this record covers a release whose strip froze no new block
+		// (its thinking already left the request), so a session that still
+		// strips at the start of the pass switches with the release.
+		const messages = [
+			plainRich(at(1)),
+			reply(at(2), opus, true),
+			plainRich(at(3)),
+			reply(at(4), opus, true),
+			plainRich(at(5)),
+		];
+		const session = "rich-order";
+		const f = fixture(session, messages, opus, {}, true);
+		await f.pass(0, withoutRichText(messages.slice(0, 3)));
+		await f.pass(0, withoutRichText(messages));
+		const record = spyOn(recovery, "recordPiBindingStripEndOrder");
+		try {
+			expect(thinkingOf(await f.pass())).toEqual([]);
+			expect(record.mock.calls.map((call) => call[1])).toEqual([session]);
+			await f.pass();
+			expect(record.mock.calls.length).toBe(1);
+		} finally {
+			record.mockRestore();
+		}
+	});
+
 	test("two branches each release once, on their own first pass", async () => {
 		const root = plainRich(at(1));
 		const branchA = [root, reply(at(2), opus, true), plainRich(at(3))];

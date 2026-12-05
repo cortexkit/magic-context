@@ -261,13 +261,13 @@ export function settlePiRichTextRows(args: {
 		const empty = flattenPiRichText(richText).length === 0;
 		if (
 			empty ||
-			(!piRichTextRendersAtom(message) &&
-				original.texts.length === 1 &&
+			(original.texts.length === 1 &&
 				original.texts[0] === piPlainRichTextRendering(richText))
 		) {
 			// The host builds the row from this field and ignores the text of
-			// `content`. Here `content` was exactly the list's rendering, so with the
-			// field gone the host sends `content`, the pass's edits included.
+			// `content`. Here `content` was exactly the list's rendering (a list
+			// with a rendered atom has none), so with the field gone the host sends
+			// `content`, the pass's edits included.
 			delete source.richText;
 			result.deleted += 1;
 			continue;
@@ -358,9 +358,8 @@ export function piRichTextRowsNeedRelease(args: {
 		const stamp = asRecord(message)?.timestamp;
 		// Kept only when stamped at or after T; no T, or no number, releases.
 		const keptAfterT =
-			args.settledAt !== undefined &&
 			typeof stamp === "number" &&
-			stamp >= args.settledAt;
+			stamp >= (args.settledAt ?? Number.POSITIVE_INFINITY);
 		if (!keptAfterT) return true;
 	}
 	return false;

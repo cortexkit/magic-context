@@ -226,6 +226,13 @@ describe("a wrapped paste's body, the only free text", () => {
 		expect(matchPiRichTextRow(three, nested)).toContain(
 			"more than 4096 matching steps",
 		);
+		// A bound reached on one reading stops the row, even though another
+		// reading (the first paste closing one line later) would match.
+		const two = tokens([paste(1), " mid ", paste(2), " end"]);
+		const late = `<ATT id="1">\nA\n</ATT> mid <ATT id="2">\nB\n</ATT> mid <ATT id="2">\n${closers(64)} end`;
+		expect(matchPiRichTextRow(two, late)).toContain(
+			"more than 64 closing candidates",
+		);
 	});
 });
 
