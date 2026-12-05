@@ -1725,6 +1725,7 @@ export function registerRpcHandlers(
             autoPromote: runConfig.memory?.auto_promote ?? true,
             historianModel: historianModel.primary,
             fallbackModels: historianModel.fallbacks,
+            language: runConfig.language,
             userMemoriesEnabled: userObservationCollectionEnabled(runConfig.dreamer),
             userObservationsRequested: userObservationsRequested(runConfig.dreamer),
             historianTwoPass: runConfig.historian?.two_pass === true,

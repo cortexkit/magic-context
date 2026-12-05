@@ -3257,6 +3257,7 @@ async function setupContext(
             historianContextLimit: sampleHistorian().contextLimit,
             fallbackModels: historianModels.fallbacks,
             resolveHistorianRun: sampleHistorian,
+            language: config.language,
             historianTimeoutMs: config.historian_timeout_ms,
             // Raw config on purpose: absent means the user configured no
             // output cap, and the hidden carrier only puts a cap on the wire
