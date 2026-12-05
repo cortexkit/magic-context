@@ -315,6 +315,38 @@ describe.if(richHost)(`Oh My Pi ${hostVersion} rich-text user rows`, () => {
 			);
 		});
 
+	test("a plain list whose content is not its rendering keeps the list: tag + the host's rendering + back", () => {
+		let cases = 0;
+		for (let seed = 1; seed <= 100; seed += 1) {
+			const list = plainList(seed, false);
+			const rendering = fmt.richTextToLlmText(list) as string;
+			for (const content of [
+				[{ type: "text", text: ` ${rendering}` }],
+				[{ type: "text", text: `${rendering} ` }],
+				[{ type: "text", text: `${rendering}x` }],
+				[{ type: "text", text: rendering }, { type: "text", text: "EXTRA" }],
+			]) {
+				const host = { role: "user", content, richText: list, attribution: "user", timestamp: 1 };
+				const message = structuredClone(host) as Record<string, unknown>;
+				message.richText = host.richText;
+				const texts = content.map((part) => part.text);
+				message.content = [
+					{ type: "text", text: `§9§ ${texts[0]}\n\n<ctx-search-hint>H</ctx-search-hint>` },
+					...texts.slice(1).map((text) => ({ type: "text", text })),
+				];
+				const snapshot = snapshotPiRichTextRows([host], ["entry-0"]);
+				if (!snapshot) throw new Error("no snapshot");
+				settlePiRichTextRows({ messages: [message], entryIds: ["entry-0"], snapshot, report: () => {} });
+				expect(Array.isArray(message.richText)).toBe(true);
+				expect(rowText(hostRows([message], "openai-codex-responses", undefined)[0])).toBe(
+					`§9§ ${rendering}\n\n<ctx-search-hint>H</ctx-search-hint>`,
+				);
+				cases += 1;
+			}
+		}
+		console.info(`plain lists with a differing content kept on ${hostVersion}: ${cases}`);
+	});
+
 	test("returned lists match the continued-request model; any change outside a paste body fails it", () => {
 		let matched = 0;
 		let failed = 0;

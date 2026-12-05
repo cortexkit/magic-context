@@ -42,6 +42,8 @@ async function withHost(
 		contexts: () => { role?: string; content?: unknown; richText?: unknown; steering?: boolean }[][];
 	}) => Promise<void>,
 ): Promise<{ received: Body[]; refusals: string[] }> {
+	// Every stored rich message of these runs has content equal to its list's
+	// rendering, so the plugin may delete the field: no mismatch line is logged.
 	const base = join(realpathSync(process.env.TMPDIR ?? "/tmp"), "magic-context", "omp-rich-text-rows-host");
 	mkdirSync(base, { recursive: true });
 	const root = mkdtempSync(join(base, `${name}-`));
@@ -163,7 +165,9 @@ export default function(pi) {
 	const logs = existsSync(log) ? readFileSync(log, "utf8") : "";
 	return {
 		received: mock.requests().map((request) => request.body as Body),
-		refusals: logs.split("\n").filter((line) => line.includes("CONTEXT REFUSED")),
+		refusals: logs
+			.split("\n")
+			.filter((line) => line.includes("CONTEXT REFUSED") || line.includes("differed from the list's rendering")),
 	};
 }
 

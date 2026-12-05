@@ -78,3 +78,44 @@ export function piRichTextRendersAtom(message: unknown): boolean {
 		(part) => piPlainRichTextPartText(part) === undefined,
 	);
 }
+
+/**
+ * The host's model text for a list of plain parts (each part's text joined in
+ * order); undefined when the list holds a rendered atom.
+ */
+export function piPlainRichTextRendering(
+	richText: unknown,
+): string | undefined {
+	let text = "";
+	for (const part of flattenPiRichText(richText)) {
+		const plain = piPlainRichTextPartText(part);
+		if (plain === undefined) return undefined;
+		text += plain;
+	}
+	return text;
+}
+
+// Plain lists whose message's `content`, as the host handed it over, was not
+// the list's rendering. Recorded by the settle step's snapshot at the start of
+// a pass (keyed by the list itself, which the plugin never edits and its copies
+// of a message keep), so every later stage treats them like a list with a
+// rendered atom.
+const keptPlainLists = new WeakSet<object>();
+
+export function markPiRichTextListKept(richText: unknown): void {
+	if (richText && typeof richText === "object") keptPlainLists.add(richText);
+}
+
+/**
+ * A user message whose list the settle step keeps and edits instead of
+ * deleting: it holds a rendered atom, or its `content` was not the list's
+ * rendering. Edits inside the text of such a message are not made.
+ */
+export function piRichTextKeepsList(message: unknown): boolean {
+	if (piRichTextRendersAtom(message)) return true;
+	if (!piUserRowFromRichText(message)) return false;
+	const richText = asRecord(message)?.richText;
+	return (
+		!!richText && typeof richText === "object" && keptPlainLists.has(richText)
+	);
+}

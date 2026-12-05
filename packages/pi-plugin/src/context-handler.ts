@@ -589,6 +589,7 @@ import {
 } from "./reasoning-replay-pi";
 import { replayPiReminderStrips } from "./reminder-strip-pi";
 import {
+	piRichTextPlainMismatchLine,
 	piRichTextRowLeftLine,
 	piRichTextRowsSettled,
 	recordPiRichTextRowsSettled,
@@ -5402,6 +5403,10 @@ export function registerPiContextHandler(
 				event.messages,
 				lkgEntryIds ?? [],
 			);
+			const richTextMismatchLine =
+				richTextRows &&
+				piRichTextPlainMismatchLine(sessionId, richTextRows.plainMismatches);
+			if (richTextMismatchLine) sessionLog(sessionId, richTextMismatchLine);
 			// Builds before that step sent rich rows without Magic Context's edits.
 			// The first pass that settles a rich row sent in front of kept signed
 			// thinking changes bytes that thinking is bound to on a prefix-bound

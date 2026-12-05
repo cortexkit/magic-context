@@ -8,6 +8,10 @@ import { TEMPORAL_MARKER_REPLAY_PATTERN } from "@magic-context/core/hooks/magic-
 import type { Database } from "@magic-context/core/shared/sqlite";
 import {
 	asRecord,
+	flattenPiRichText,
+	markPiRichTextListKept,
+	piPlainRichTextRendering,
+	piRichTextKeepsList,
 	piRichTextRendersAtom,
 	piUserRowFromRichText,
 } from "./rich-text-parts-pi";
@@ -24,8 +28,11 @@ import {
  * end of the context pass settles every such message:
  *
  * - A list of plain parts only (parts whose model text equals their plain copy)
- *   loses the field. `content` is then exactly what the host would have sent,
- *   plus Magic Context's edits, and the host falls back to `content`.
+ *   loses the field when the message's `content`, as the host handed it over,
+ *   was exactly the list's rendering. `content` is then what the host would
+ *   have sent, plus Magic Context's edits, and the host falls back to it. A
+ *   plain list whose `content` differed is kept and edited like the next case,
+ *   so the user's text to the model never changes silently.
  * - A list with a rendered atom (one the host turns into something else for the
  *   model: an image or video reference, a paste, a secret, a model mention bound
  *   to an agent, or a kind this code does not know) keeps the field, because
@@ -41,11 +48,13 @@ import {
 
 /**
  * The targets an edit inside a message's text may change, without the text
- * targets of user messages whose list holds a rendered atom: the host renders
- * such a message's body itself, so compression and reminder strips leave it
- * alone (the settle step can only carry additions in front and behind into
- * the list). Tool output folded into the same transcript message keeps its
- * targets. Returns `targets` itself when no message is affected.
+ * targets of user messages whose list the settle step keeps (one holding a
+ * rendered atom, or one whose content was not the list's rendering): the host
+ * renders such a message's body from the list, so compression and reminder
+ * strips leave it alone (the settle step can only carry additions in front
+ * and behind into the list). Tool output folded into the same transcript
+ * message keeps its targets. Returns `targets` itself when no message is
+ * affected.
  */
 export function withoutRichTextRenderedTargets<
 	T extends { message?: { info?: { id?: string } } },
@@ -57,7 +66,7 @@ export function withoutRichTextRenderedTargets<
 ): Map<number, T> {
 	let rendered: Set<string> | undefined;
 	for (let index = 0; index < messages.length; index += 1) {
-		if (!piRichTextRendersAtom(messages[index])) continue;
+		if (!piRichTextKeepsList(messages[index])) continue;
 		const id = resolveId(messages[index], index);
 		if (!id) continue;
 		rendered ??= new Set();
@@ -75,8 +84,8 @@ export function withoutRichTextRenderedTargets<
 }
 
 interface PiRichTextOriginal {
-	/** Text of the message's only text part (or its string content). */
-	text: string | undefined;
+	/** The text parts of `content` as the host handed it over. */
+	texts: string[] | undefined;
 	richTextJson: string;
 }
 
@@ -91,6 +100,11 @@ export interface PiRichTextRowsSnapshot {
 	byValue: Map<unknown, PiRichTextOriginal>;
 	/** A rich user message comes before an assistant message with thinking. */
 	beforeThinking: boolean;
+	/**
+	 * Plain lists whose rendering is not the message's `content` text (lengths
+	 * only). Such a list is kept and edited like one with a rendered atom.
+	 */
+	plainMismatches: { content: number; rendering: number }[];
 }
 
 function textParts(content: unknown): string[] | undefined {
@@ -133,13 +147,29 @@ export function snapshotPiRichTextRows(
 			byEntryId: new Map(),
 			byValue: new Map(),
 			beforeThinking: false,
+			plainMismatches: [],
 		};
 		const source = asRecord(message) as Record<string, unknown>;
 		const texts = textParts(source.content);
 		const original: PiRichTextOriginal = {
-			text: texts?.length === 1 ? texts[0] : undefined,
+			texts,
 			richTextJson: JSON.stringify(source.richText),
 		};
+		if (
+			!piRichTextRendersAtom(message) &&
+			flattenPiRichText(source.richText).length > 0
+		) {
+			// The field may be deleted only when `content` is exactly what the host
+			// renders from the list: one text part equal to the plain rendering.
+			const rendering = piPlainRichTextRendering(source.richText) ?? "";
+			if (texts?.length !== 1 || texts[0] !== rendering) {
+				markPiRichTextListKept(source.richText);
+				snapshot.plainMismatches.push({
+					content: (texts ?? []).join("").length,
+					rendering: rendering.length,
+				});
+			}
+		}
 		const id = entryIds[index];
 		if (id) snapshot.byEntryId.set(id, original);
 		if (typeof source.richText === "object")
@@ -174,17 +204,29 @@ type Settled =
 	| { kind: "list"; front: string; back: string }
 	| { kind: "inner" };
 
-function settleRendered(content: unknown, original: string): Settled {
+function settleRendered(
+	content: unknown,
+	original: readonly string[],
+): Settled {
 	const texts = textParts(content);
-	if (!texts || texts.length === 0) return { kind: "inner" };
+	if (!texts || texts.length === 0 || original.length === 0)
+		return { kind: "inner" };
 	const [first, ...rest] = texts;
 	const splits = frontSplits(first);
+	// Text parts after the first that the host handed over must be unchanged;
+	// parts beyond them were added by the pass and go behind the list.
+	const kept = original.slice(1);
+	const laterUnchanged =
+		rest.length >= kept.length &&
+		kept.every((text, index) => rest[index] === text);
 	// The largest split wins, so text the user typed that looks like a tag stays
 	// part of the original when the plugin's own label sits in front of it.
 	for (const split of [...splits].reverse()) {
-		if (!first.startsWith(original, split)) continue;
+		if (!laterUnchanged || !first.startsWith(original[0], split)) continue;
 		const front = first.slice(0, split);
-		const back = first.slice(split + original.length) + rest.join("");
+		const back =
+			first.slice(split + original[0].length) +
+			rest.slice(kept.length).join("");
 		return front || back
 			? { kind: "list", front, back }
 			: { kind: "unchanged" };
@@ -197,7 +239,7 @@ function settleRendered(content: unknown, original: string): Settled {
 /**
  * Settle every user message the pass returns that carries `richText`. Messages
  * are edited in place so the maps the pass keeps by message object still find
- * them. `report` is called for a message with a rendered atom whose text the
+ * them. `report` is called for a message whose list is kept and whose text the
  * pass changed inside, or whose original is unknown: its list is left as the
  * host made it, so it behaves as before this step existed.
  */
@@ -213,13 +255,6 @@ export function settlePiRichTextRows(args: {
 		if (!piUserRowFromRichText(message)) continue;
 		const source = asRecord(message) as Record<string, unknown>;
 		const richText = source.richText;
-		if (!piRichTextRendersAtom(message)) {
-			// The host builds the row from this field and ignores `content`; with
-			// only plain parts `content` is what it would send, edits included.
-			delete source.richText;
-			result.deleted += 1;
-			continue;
-		}
 		const id = args.entryIds[index];
 		const original =
 			(id ? args.snapshot.byEntryId.get(id) : undefined) ??
@@ -228,16 +263,28 @@ export function settlePiRichTextRows(args: {
 		// request this pass restored), so it is served as saved.
 		if (original && original.richTextJson !== JSON.stringify(richText))
 			continue;
-		if (original?.text === undefined) {
+		if (!original?.texts) {
 			result.left += 1;
-			args.report(
-				original
-					? "the host's content does not hold exactly one text part"
-					: "the message's original is unknown",
-			);
+			args.report("the message's original is unknown");
 			continue;
 		}
-		const settled = settleRendered(source.content, original.text);
+		// An empty list would make the host send no row at all, so it is
+		// deleted whatever `content` holds: never an empty list.
+		const empty = flattenPiRichText(richText).length === 0;
+		if (
+			empty ||
+			(!piRichTextRendersAtom(message) &&
+				original.texts.length === 1 &&
+				original.texts[0] === piPlainRichTextRendering(richText))
+		) {
+			// The host builds the row from this field and ignores the text of
+			// `content`. Here `content` was exactly the list's rendering, so with the
+			// field gone the host sends `content`, the pass's edits included.
+			delete source.richText;
+			result.deleted += 1;
+			continue;
+		}
+		const settled = settleRendered(source.content, original.texts);
 		if (settled.kind === "unchanged") continue;
 		if (settled.kind === "drop") {
 			// A dropped message sends only the placeholder in `content`.
@@ -250,7 +297,8 @@ export function settlePiRichTextRows(args: {
 			args.report("its text was changed inside");
 			continue;
 		}
-		// The list keeps the rendered atom; the plugin's additions go around it.
+		// The list is kept (an atom the host renders, or `content` that was not
+		// the list's rendering); the plugin's additions go around it.
 		source.richText = [
 			...(settled.front ? [settled.front] : []),
 			...(Array.isArray(richText) ? richText : [richText]),
@@ -326,4 +374,25 @@ export function piRichTextRowLeftLine(
 	if (reportedSessions.has(sessionId)) return undefined;
 	reportedSessions.add(sessionId);
 	return `rich text rows: a user message with an atom the host renders was left as the host made it (${reason}); Magic Context's edits to it do not reach the model`;
+}
+
+// Sessions that already logged a plain list whose content was not its
+// rendering: once per session.
+const mismatchReportedSessions = new Set<string>();
+
+/** The log line for plain lists kept because `content` differed, once per session. */
+export function piRichTextPlainMismatchLine(
+	sessionId: string,
+	mismatches: readonly { content: number; rendering: number }[],
+): string | undefined {
+	if (mismatches.length === 0 || mismatchReportedSessions.has(sessionId))
+		return undefined;
+	mismatchReportedSessions.add(sessionId);
+	const lengths = mismatches
+		.slice(0, 5)
+		.map(
+			({ content, rendering }) => `content=${content} rendering=${rendering}`,
+		)
+		.join(", ");
+	return `rich text rows: ${mismatches.length} plain rich-text user message(s) whose content differed from the list's rendering kept their list (${lengths})`;
 }

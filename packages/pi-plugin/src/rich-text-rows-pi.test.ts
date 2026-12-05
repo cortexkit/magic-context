@@ -8,6 +8,7 @@ import {
 } from "./rich-text-parts-pi";
 import {
 	PI_RICH_TEXT_ROWS_SETTLED_MARKER,
+	piRichTextPlainMismatchLine,
 	piRichTextRowLeftLine,
 	piRichTextRowsSettled,
 	recordPiRichTextRowsSettled,
@@ -306,6 +307,111 @@ describe("inner edits skip rendered rich messages", () => {
 				() => "m0",
 			),
 		).toBe(targets);
+	});
+});
+
+describe("plain lists whose content is not their rendering (R2a)", () => {
+	const list = [
+		"see ",
+		{ type: "mention", url: "issue://42", category: "vcs", label: "#42" },
+		" now",
+	];
+	const rendering = "see issue://42 now";
+	const variants: [string, unknown[]][] = [
+		["leading white space", [{ type: "text", text: ` ${rendering}` }]],
+		["trailing white space", [{ type: "text", text: `${rendering}\n` }]],
+		[
+			"one character inside",
+			[{ type: "text", text: rendering.replace("42", "43") }],
+		],
+		[
+			"an extra text part",
+			[
+				{ type: "text", text: rendering },
+				{ type: "text", text: "EXTRA" },
+			],
+		],
+	];
+	for (const [name, content] of variants)
+		test(`${name}: the list is kept, the tag goes in front, inner edits skip it`, () => {
+			const original = { role: "user", content, richText: list, timestamp: 1 };
+			const snapshot = snapshotPiRichTextRows([original], ["e0"]);
+			if (!snapshot) throw new Error("no snapshot");
+			expect(snapshot.plainMismatches.length).toBe(1);
+			const message = structuredClone(original) as Message;
+			message.richText = original.richText;
+			const texts = (content as { text: string }[]).map((part) => part.text);
+			message.content = [
+				{ type: "text", text: `§3§ ${texts[0]}` },
+				...texts.slice(1).map((text) => ({ type: "text", text })),
+			];
+			const targets = new Map([[1, { message: { info: { id: "m0" } } }]]);
+			expect(
+				withoutRichTextRenderedTargets(
+					targets,
+					[{ tagNumber: 1, type: "message" }],
+					[message],
+					() => "m0",
+				).size,
+			).toBe(0);
+			settlePiRichTextRows({
+				messages: [message],
+				entryIds: ["e0"],
+				snapshot,
+				report: () => {},
+			});
+			expect(message.richText).toEqual(["§3§ ", ...list]);
+		});
+
+	test("equal content stays on the delete path and leaves no mismatch", () => {
+		const original = {
+			role: "user",
+			content: [{ type: "text", text: rendering }],
+			richText: list,
+			timestamp: 1,
+		};
+		const snapshot = snapshotPiRichTextRows([original], ["e0"]);
+		if (!snapshot) throw new Error("no snapshot");
+		expect(snapshot.plainMismatches).toEqual([]);
+		const message = {
+			...structuredClone(original),
+			richText: original.richText,
+			content: [{ type: "text", text: `§3§ ${rendering}` }],
+		};
+		settlePiRichTextRows({
+			messages: [message],
+			entryIds: ["e0"],
+			snapshot,
+			report: () => {},
+		});
+		expect("richText" in message).toBe(false);
+	});
+
+	test("a plain list without a known original is left as the host made it", () => {
+		const message = user("§1§ a", ["a"]);
+		const snapshot = snapshotPiRichTextRows([user("b", ["b"])], ["other"]);
+		if (!snapshot) throw new Error("no snapshot");
+		const reports: string[] = [];
+		settlePiRichTextRows({
+			messages: [message],
+			entryIds: ["e9"],
+			snapshot,
+			report: (r) => reports.push(r),
+		});
+		expect(message.richText).toEqual(["a"]);
+		expect(reports).toEqual(["the message's original is unknown"]);
+	});
+
+	test("the mismatch line names lengths only, once per session", () => {
+		const line = piRichTextPlainMismatchLine("rich-mismatch", [
+			{ content: 19, rendering: 18 },
+		]);
+		expect(line).toContain("content=19 rendering=18");
+		expect(
+			piRichTextPlainMismatchLine("rich-mismatch", [
+				{ content: 19, rendering: 18 },
+			]),
+		).toBeUndefined();
 	});
 });
 
