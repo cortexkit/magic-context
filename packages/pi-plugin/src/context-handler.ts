@@ -591,8 +591,9 @@ import { replayPiReminderStrips } from "./reminder-strip-pi";
 import {
 	piRichTextPlainMismatchLine,
 	piRichTextRowLeftLine,
-	piRichTextRowsSettled,
-	recordPiRichTextRowsSettled,
+	piRichTextRowsNeedRelease,
+	piRichTextRowsSettledAt,
+	recordPiRichTextRowsSettledTime,
 	settlePiRichTextRows,
 	snapshotPiRichTextRows,
 	withoutRichTextRenderedTargets,
@@ -5407,20 +5408,27 @@ export function registerPiContextHandler(
 				richTextRows &&
 				piRichTextPlainMismatchLine(sessionId, richTextRows.plainMismatches);
 			if (richTextMismatchLine) sessionLog(sessionId, richTextMismatchLine);
-			// Builds before that step sent rich rows without Magic Context's edits.
-			// The first pass that settles a rich row sent in front of kept signed
-			// thinking changes bytes that thinking is bound to on a prefix-bound
-			// model, so it releases the thinking the way a changed tool list does.
+			// A rich row in front of signed thinking produced while such rows
+			// were still sent in the host's form: settling it changes bytes that
+			// thinking is bound to on a prefix-bound model, so this pass releases
+			// the thinking the way a changed tool list does (see
+			// piRichTextRowsNeedRelease for the rule and its assumptions).
+			const richTextPassStartedAt = Date.now();
 			const richTextRowsRelease =
-				richTextRows?.beforeThinking === true &&
+				richTextRows !== undefined &&
 				!options.compactionOff &&
 				!budget.sideTurn &&
 				isPrefixBoundThinkingModel(ctx.model?.provider, ctx.model?.id) &&
-				!piRichTextRowsSettled(options.db, sessionId);
+				piRichTextRowsNeedRelease({
+					messages: event.messages as unknown[],
+					entryIds: lkgEntryIds ?? [],
+					stripped: frozenBindingEntryIds(options.db, sessionId),
+					settledAt: piRichTextRowsSettledAt(options.db, sessionId),
+				});
 			if (richTextRowsRelease)
 				sessionLog(
 					sessionId,
-					"rich text rows: first pass that settles rich user rows already sent; releasing kept signed thinking",
+					"rich text rows: a rich user row stands in front of signed thinking produced before its rows were settled; releasing kept signed thinking",
 				);
 			// Binding-mismatch strips normally run on the final array at the end of
 			// the pass, so every stage sees the same thinking on every pass. A
@@ -8101,17 +8109,19 @@ export function registerPiContextHandler(
 				publishTransformDecision?.(),
 			);
 			// A session with rich-text user rows records, once a pass that settled
-			// them has been served, that its rows are settled; a release pass also
-			// records its end strip order first, as a tools release does. If either
-			// write fails, the next pass releases again. Side turns and
+			// them has been served, the moment that pass began (written once); a
+			// release pass also records its end strip order, as a tools release
+			// does. If a write fails, the next pass decides again. Side turns and
 			// compaction-off do not settle the session's own request.
 			if (richTextRows && !budget.sideTurn && !options.compactionOff)
 				afterCapture(sessionId, "rich text rows settled record", () => {
-					if (
-						!richTextRowsRelease ||
-						recordPiBindingStripEndOrder(options.db, sessionId)
-					)
-						recordPiRichTextRowsSettled(options.db, sessionId);
+					if (richTextRowsRelease)
+						recordPiBindingStripEndOrder(options.db, sessionId);
+					recordPiRichTextRowsSettledTime(
+						options.db,
+						sessionId,
+						richTextPassStartedAt,
+					);
 				});
 			// The pass succeeded, and the pipeline persisted the strip a tools
 			// release required (or refused the pass), so the new tool list becomes

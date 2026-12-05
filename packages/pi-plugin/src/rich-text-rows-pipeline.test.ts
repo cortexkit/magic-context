@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { readPiRichTextRowsSettledAt } from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import {
 	getTagsBySession,
 	queuePendingOp,
 } from "@magic-context/core/features/magic-context/storage";
-import { getMergedReasoningStrippedIds } from "@magic-context/core/features/magic-context/storage-meta-persisted";
+import {
+	addMergedReasoningStrippedIds,
+	getMergedReasoningStrippedIds,
+} from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import {
 	codex,
 	fixture,
@@ -13,7 +17,6 @@ import {
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
 import * as recovery from "./provider-error-recovery-pi";
-import { PI_RICH_TEXT_ROWS_SETTLED_MARKER } from "./rich-text-rows-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
 // Oh My Pi 19.4.2 and later builds a user row from `richText` when the field
@@ -142,83 +145,198 @@ describe("rich-text user rows through the Pi pipeline", () => {
 	});
 });
 
-describe("the first pass that settles rich rows already sent", () => {
+describe("release of thinking produced before rich rows were settled", () => {
 	const anthropic: Model = { ...opus, id: "claude-opus-4-6" };
-	const ledger = (f: ReturnType<typeof fixture>, session: string) =>
-		getMergedReasoningStrippedIds(f.db, session);
+	// Realistic host timestamps: the rule compares them with the moment (T) the
+	// first pass that settled a rich row began.
+	const OLD = Date.now() - 3_600_000;
+	const at = (offset: number) => OLD + offset;
+	const settledAt = (f: ReturnType<typeof fixture>, session: string) =>
+		readPiRichTextRowsSettledAt(f.db, session);
+	const releases = (order: ReturnType<typeof spyOn>) =>
+		order.mock.calls.map(
+			(call) =>
+				(call[0] as { releasesAllThinking?: boolean }).releasesAllThinking ===
+				true,
+		);
+	const plain = (time: number): Message => ({
+		role: "user",
+		content: [{ type: "text", text: `PLAIN${time}` }],
+		timestamp: time,
+	});
 
-	test("releases kept signed thinking on a prefix-bound model, once", async () => {
+	test("a session begun under an older build releases once, and keeps thinking produced after T", async () => {
 		const messages = [
-			plainRich(1),
-			reply(2, opus, true),
-			plainRich(3),
-			reply(4, opus, true),
-			plainRich(5),
+			plainRich(at(1)),
+			reply(at(2), opus, true),
+			plainRich(at(3)),
+			reply(at(4), opus, true),
+			plainRich(at(5)),
 		];
 		const f = fixture("rich-release", messages, opus, {}, true);
 		// An older build served these rows as if they had no rich text.
 		await f.pass(0, withoutRichText(messages.slice(0, 3)));
 		expect(thinkingOf(await f.pass(0, withoutRichText(messages)))).toEqual([
-			"THINK4",
+			`THINK${at(4)}`,
 		]);
-		// The release pass also serves a session whose strips predate the end
-		// order in the end order, as a tools release does.
 		const order = spyOn(recovery, "resolvePiBindingStripOrder");
-		const first = await f.pass();
-		expect(order.mock.calls.at(-1)?.[0].releasesAllThinking).toBe(true);
-		order.mockRestore();
-		expect(thinkingOf(first)).toEqual([]);
+		try {
+			const first = await f.pass();
+			expect(thinkingOf(first)).toEqual([]);
+			const time = settledAt(f, "rich-release");
+			expect(time).toBeDefined();
+			const later = Date.now() + 1_000;
+			const next = [
+				...messages,
+				reply(later, opus, true),
+				plainRich(later + 1),
+			];
+			expect(thinkingOf(await f.pass(0, next))).toEqual([`THINK${later}`]);
+			expect(releases(order)).toEqual([true, false]);
+			expect(settledAt(f, "rich-release")).toBe(time);
+		} finally {
+			order.mockRestore();
+		}
+		// The feature never writes to the thinking-strip ledger beyond the strip itself.
 		expect(
-			ledger(f, "rich-release").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER),
+			[...getMergedReasoningStrippedIds(f.db, "rich-release")].every((id) =>
+				id.startsWith("binding_mismatch"),
+			),
 		).toBe(true);
-		const later = [...messages, reply(6, opus, true), plainRich(7)];
-		const second = await f.pass(0, later);
-		expect(thinkingOf(second)).toEqual(["THINK6"]);
 	});
 
-	test("keeps thinking on a model whose thinking is not bound to the bytes before it", async () => {
-		const messages = [plainRich(1), reply(2, anthropic, true), plainRich(3)];
-		const f = fixture("rich-keep", messages, anthropic, {}, true);
-		await f.pass(0, withoutRichText(messages));
-		expect(thinkingOf(await f.pass())).toEqual(["THINK2"]);
-		expect(ledger(f, "rich-keep").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(
-			true,
-		);
-	});
-
-	test("a session that begins with the step strips nothing", async () => {
-		const plain = (time: number): Message => ({
-			role: "user",
-			content: [{ type: "text", text: `PLAIN${time}` }],
-			timestamp: time,
-		});
+	test("an existing strip decision plus the first settled pass: nothing throws and the pass is served", async () => {
 		const messages = [
-			plain(1),
-			reply(2, opus, true),
-			plain(3),
-			reply(4, opus, true),
-			plainRich(5),
+			plainRich(at(1)),
+			reply(at(2), opus, true),
+			plainRich(at(3)),
+			reply(at(4), opus, true),
+			plainRich(at(5)),
+		];
+		const f = fixture("rich-ledger", messages, opus, {}, true);
+		await f.pass(0, withoutRichText(messages));
+		addMergedReasoningStrippedIds(f.db, "rich-ledger", [
+			`binding_mismatch:entry-${at(2)}`,
+		]);
+		const out = await f.pass();
+		// An entry of this feature in that ledger would read as a strip decision
+		// for a message that does not exist and block the latest-turn restore.
+		expect(
+			[...getMergedReasoningStrippedIds(f.db, "rich-ledger")].filter(
+				(id) => !/^binding_mismatch(?:_order)?:/.test(id),
+			),
+		).toEqual([]);
+		expect(users(out).length).toBeGreaterThan(0);
+		expect(settledAt(f, "rich-ledger")).toBeDefined();
+	});
+
+	test("two branches each release once, on their own first pass", async () => {
+		const root = plainRich(at(1));
+		const branchA = [root, reply(at(2), opus, true), plainRich(at(3))];
+		const branchB = [root, reply(at(4), opus, true), plainRich(at(5))];
+		const f = fixture("rich-branches", branchA, opus, {}, true);
+		// An older build served both branches with their thinking (the first
+		// render holds no thinking yet).
+		await f.pass(0, withoutRichText([root]));
+		expect(thinkingOf(await f.pass(0, withoutRichText(branchA)))).toEqual([
+			`THINK${at(2)}`,
+		]);
+		expect(thinkingOf(await f.pass(0, withoutRichText(branchB)))).toEqual([
+			`THINK${at(4)}`,
+		]);
+		const order = spyOn(recovery, "resolvePiBindingStripOrder");
+		try {
+			expect(thinkingOf(await f.pass(0, branchA))).toEqual([]);
+			expect(thinkingOf(await f.pass(0, branchB))).toEqual([]);
+			expect(thinkingOf(await f.pass(0, branchA))).toEqual([]);
+			expect(thinkingOf(await f.pass(0, branchB))).toEqual([]);
+			expect(releases(order)).toEqual([true, true, false, false]);
+		} finally {
+			order.mockRestore();
+		}
+	});
+
+	test("a session begun under this build releases nothing", async () => {
+		const start = Date.now();
+		const messages = [
+			plain(start),
+			reply(start + 1, opus, true),
+			plain(start + 2),
+			reply(start + 3, opus, true),
+			plainRich(start + 4),
 		];
 		const f = fixture("rich-new", messages, opus, {}, true);
 		await f.pass(0, messages.slice(0, 3));
-		const out = await f.pass();
-		expect(thinkingOf(out)).toEqual(["THINK4"]);
-		expect(ledger(f, "rich-new").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(
-			true,
-		);
+		expect(thinkingOf(await f.pass())).toEqual([`THINK${start + 3}`]);
+		expect(settledAt(f, "rich-new")).toBeDefined();
+		const later = Date.now() + 1_000;
+		const next = [...messages, reply(later, opus, true), plainRich(later + 1)];
+		expect(thinkingOf(await f.pass(0, next))).toEqual([
+			`THINK${start + 3}`,
+			`THINK${later}`,
+		]);
 	});
 
-	test("a session without rich text gets no mark", async () => {
+	test("an assistant message without a timestamp counts as earlier than T", async () => {
+		const start = Date.now();
+		const f = fixture("rich-no-stamp", [plainRich(start)], opus, {}, true);
+		await f.pass();
+		expect(settledAt(f, "rich-no-stamp")).toBeDefined();
+		const unstamped = {
+			...reply(start + 5_000, opus, true),
+			timestamp: undefined,
+		};
+		const order = spyOn(recovery, "resolvePiBindingStripOrder");
+		try {
+			await f.pass(0, [plainRich(start), unstamped, plainRich(start + 6_000)]);
+			await f.pass(0, [
+				plainRich(start),
+				reply(start + 5_000, opus, true),
+				plainRich(start + 6_000),
+			]);
+			expect(releases(order)).toEqual([true, false]);
+		} finally {
+			order.mockRestore();
+		}
+	});
+
+	test("keeps thinking on a model whose thinking is not bound to the bytes before it", async () => {
+		const messages = [
+			plainRich(at(1)),
+			reply(at(2), anthropic, true),
+			plainRich(at(3)),
+		];
+		const f = fixture("rich-keep", messages, anthropic, {}, true);
+		await f.pass(0, withoutRichText(messages));
+		const order = spyOn(recovery, "resolvePiBindingStripOrder");
+		try {
+			expect(thinkingOf(await f.pass())).toEqual([`THINK${at(2)}`]);
+			expect(releases(order).some(Boolean)).toBe(false);
+		} finally {
+			order.mockRestore();
+		}
+		expect(settledAt(f, "rich-keep")).toBeDefined();
+	});
+
+	test("a session without rich text gets no T", async () => {
 		const messages = withoutRichText([
-			plainRich(1),
-			reply(2, opus, true),
-			plainRich(3),
+			plainRich(at(1)),
+			reply(at(2), opus, true),
+			plainRich(at(3)),
 		]);
 		const f = fixture("rich-none", messages, opus, {}, true);
 		await f.pass();
 		await f.pass();
-		expect(ledger(f, "rich-none").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(
-			false,
-		);
+		expect(settledAt(f, "rich-none")).toBeUndefined();
+	});
+
+	test("a failed pass does not write T", async () => {
+		const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+		const f = fixture("rich-failed", messages, codex, {}, true);
+		f.failNextAfterPipeline();
+		await f.pass().catch(() => undefined);
+		expect(settledAt(f, "rich-failed")).toBeUndefined();
+		await f.pass();
+		expect(settledAt(f, "rich-failed")).toBeDefined();
 	});
 });

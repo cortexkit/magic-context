@@ -4,6 +4,7 @@ import { type Database, prepareCachedStatement, type Statement } from "../../sha
 import { deleteChunkEmbedBackoffForSession } from "./compartment-chunk-embedding";
 import { deleteUnmappedMessageFtsRows } from "./message-fts-rowid-map";
 import { piIdentityFoldGuardKey } from "./pi-identity-fold-guards";
+import { deletePiRichTextRowsSettledAt } from "./pi-rich-text-settled-at";
 import { deleteSessionActivity } from "./session-activity";
 import {
     tagIdentityRevisionKey,
@@ -202,6 +203,9 @@ export function deleteSessionScopedRows(
     // Activity is session-owned but stored as keys in the existing KV table,
     // so it cannot appear in the schema-derived SESSION_SCOPED_TABLES list.
     deleteSessionActivity(db, deletableSessionIds);
+    // The moment Pi first settled the session's rich-text rows is a key in the
+    // same table (pi-rich-text-settled-at.ts).
+    deletePiRichTextRowsSettledAt(db, deletableSessionIds);
     // Pi's identity fold guards live in their own schema_migrations_meta row,
     // apart from the session's session_meta row; remove them once that row is gone.
     const deleteFoldGuards = cleanupStatement(

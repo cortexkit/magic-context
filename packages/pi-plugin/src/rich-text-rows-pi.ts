@@ -1,7 +1,7 @@
 import {
-	addMergedReasoningStrippedIds,
-	getMergedReasoningStrippedIds,
-} from "@magic-context/core/features/magic-context/storage-meta-persisted";
+	readPiRichTextRowsSettledAt,
+	recordPiRichTextRowsSettledAt,
+} from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import type { TagEntry } from "@magic-context/core/features/magic-context/types";
 import { stripTagPrefix } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
 import { TEMPORAL_MARKER_REPLAY_PATTERN } from "@magic-context/core/hooks/magic-context/temporal-awareness";
@@ -98,8 +98,6 @@ interface PiRichTextOriginal {
 export interface PiRichTextRowsSnapshot {
 	byEntryId: Map<string, PiRichTextOriginal>;
 	byValue: Map<unknown, PiRichTextOriginal>;
-	/** A rich user message comes before an assistant message with thinking. */
-	beforeThinking: boolean;
 	/**
 	 * Plain lists whose rendering is not the message's `content` text (lengths
 	 * only). Such a list is kept and edited like one with a rendered atom.
@@ -118,35 +116,18 @@ function textParts(content: unknown): string[] | undefined {
 	});
 }
 
-function carriesThinking(message: unknown): boolean {
-	const source = asRecord(message);
-	return (
-		source?.role === "assistant" &&
-		Array.isArray(source.content) &&
-		source.content.some((part) => {
-			const type = asRecord(part)?.type;
-			return type === "thinking" || type === "redacted_thinking";
-		})
-	);
-}
-
 /** Undefined when no message carries `richText`: nothing is recorded then. */
 export function snapshotPiRichTextRows(
 	messages: readonly unknown[],
 	entryIds: readonly (string | null | undefined)[],
 ): PiRichTextRowsSnapshot | undefined {
 	let snapshot: PiRichTextRowsSnapshot | undefined;
-	let richSeen = false;
 	for (let index = 0; index < messages.length; index += 1) {
 		const message = messages[index];
-		if (richSeen && snapshot && carriesThinking(message))
-			snapshot.beforeThinking = true;
 		if (!piUserRowFromRichText(message)) continue;
-		richSeen = true;
 		snapshot ??= {
 			byEntryId: new Map(),
 			byValue: new Map(),
-			beforeThinking: false,
 			plainMismatches: [],
 		};
 		const source = asRecord(message) as Record<string, unknown>;
@@ -315,57 +296,106 @@ export function settlePiRichTextRows(args: {
 	return result;
 }
 
-/**
- * Ledger control entry (not a message id) recording that this session's rich
- * user rows have been settled by the step above at least once. It lives in the
- * thinking-strip ledger because that is existing per-session state that holds
- * such control entries (see THINKING_BINDING_STRIP_ORDER_END_MARKER), so no
- * schema change is needed. Builds before the step sent rich rows without the
- * plugin's edits; the first pass with the step changes those rows, and on a
- * prefix-bound model that pass must release the signed thinking kept behind
- * them. Written only for sessions that have a rich user message.
+/*
+ * Release of kept signed thinking behind rich rows sent in the host's form.
+ *
+ * Builds before the settle step sent a rich row as the host built it (no tag,
+ * dropped text still present). The first pass that settles such a row changes
+ * bytes in front of every signed thinking block produced after it, and on a
+ * prefix-bound model those blocks are bound to the bytes before them. The
+ * moment of the first pass that settled a rich row for the session (T, stored
+ * per session by pi-rich-text-settled-at.ts) separates the two kinds of
+ * thinking: a block in an assistant message stamped before T was produced
+ * while the rows were still sent in the host's form, one stamped at or after T
+ * after they were already sent settled. Evaluated on every pass, on whatever
+ * branch the pass sees, so a branch reached later releases on its own first
+ * pass; after the release the lane's persisted strip removes those blocks for
+ * that branch and the condition is false from then on.
+ *
+ * Assumptions, each failing toward releasing:
+ * - Assistant messages carry the host's `timestamp` (milliseconds, set when the
+ *   message is created; Pi and Oh My Pi 18.2.6 to 19.4.4). A message without a
+ *   number there counts as earlier than T.
+ * - The host and the plugin run in one process and share its clock.
+ * - Any rich user row at the start of a pass counts as one the pass settles.
+ *   When the pass adds nothing to it (tagging off) the release is not needed;
+ *   it then costs one cache rewrite on that branch.
  */
-export const PI_RICH_TEXT_ROWS_SETTLED_MARKER = "rich_text_rows:settled";
-
-// Sessions whose entry this process has read or written, per database, so a
-// rich session does not parse the ledger again on every pass. The entry is
-// never removed while the session exists.
-const settledSessions = new WeakMap<Database, Set<string>>();
-
-function knownSettled(db: Database): Set<string> {
-	let known = settledSessions.get(db);
-	if (!known) {
-		known = new Set();
-		settledSessions.set(db, known);
-	}
-	return known;
-}
-
-export function piRichTextRowsSettled(
-	db: Database,
-	sessionId: string,
-): boolean {
-	const known = knownSettled(db);
-	if (known.has(sessionId)) return true;
-	const settled = getMergedReasoningStrippedIds(db, sessionId).has(
-		PI_RICH_TEXT_ROWS_SETTLED_MARKER,
+function carriesThinking(message: unknown): boolean {
+	const source = asRecord(message);
+	return (
+		source?.role === "assistant" &&
+		Array.isArray(source.content) &&
+		source.content.some((part) => {
+			const type = asRecord(part)?.type;
+			return type === "thinking" || type === "redacted_thinking";
+		})
 	);
-	if (settled) known.add(sessionId);
-	return settled;
 }
 
-/** True once the entry is stored; false when the write failed. */
-export function recordPiRichTextRowsSettled(
+/**
+ * True when a rich user row stands in front of kept signed thinking (not
+ * stripped by a persisted decision, `stripped` holds those entry ids) in an
+ * assistant message stamped before `settledAt`, or when nothing is stored yet.
+ */
+export function piRichTextRowsNeedRelease(args: {
+	messages: readonly unknown[];
+	entryIds: readonly (string | null | undefined)[];
+	stripped: ReadonlySet<string>;
+	settledAt: number | undefined;
+}): boolean {
+	let rich = false;
+	for (let index = 0; index < args.messages.length; index += 1) {
+		const message = args.messages[index];
+		if (piUserRowFromRichText(message)) {
+			rich = true;
+			continue;
+		}
+		if (!rich || !carriesThinking(message)) continue;
+		const entryId = args.entryIds[index];
+		if (entryId && args.stripped.has(entryId)) continue;
+		const stamp = asRecord(message)?.timestamp;
+		// Kept only when stamped at or after T; no T, or no number, releases.
+		const keptAfterT =
+			args.settledAt !== undefined &&
+			typeof stamp === "number" &&
+			stamp >= args.settledAt;
+		if (!keptAfterT) return true;
+	}
+	return false;
+}
+
+// T per database and session, so a rich session reads its key once. Only a
+// stored value is kept; an absent one is read again until it is written.
+const settledAtCache = new WeakMap<Database, Map<string, number>>();
+
+export function piRichTextRowsSettledAt(
 	db: Database,
 	sessionId: string,
+): number | undefined {
+	const known = settledAtCache.get(db)?.get(sessionId);
+	if (known !== undefined) return known;
+	const stored = readPiRichTextRowsSettledAt(db, sessionId);
+	if (stored !== undefined) {
+		let sessions = settledAtCache.get(db);
+		if (!sessions) {
+			sessions = new Map();
+			settledAtCache.set(db, sessions);
+		}
+		sessions.set(sessionId, stored);
+	}
+	return stored;
+}
+
+/** Writes T once, after a pass that settled a rich row was served. */
+export function recordPiRichTextRowsSettledTime(
+	db: Database,
+	sessionId: string,
+	time: number,
 ): boolean {
-	const known = knownSettled(db);
-	if (known.has(sessionId)) return true;
-	const written = addMergedReasoningStrippedIds(db, sessionId, [
-		PI_RICH_TEXT_ROWS_SETTLED_MARKER,
-	]);
-	if (written) known.add(sessionId);
-	return written;
+	if (piRichTextRowsSettledAt(db, sessionId) !== undefined) return true;
+	if (!recordPiRichTextRowsSettledAt(db, sessionId, time)) return false;
+	return piRichTextRowsSettledAt(db, sessionId) !== undefined;
 }
 
 // Sessions that already logged a rich row left as the host made it: the line

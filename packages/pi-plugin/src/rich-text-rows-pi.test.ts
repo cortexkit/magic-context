@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { getMergedReasoningStrippedIds } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import {
 	flattenPiRichText,
 	piPlainRichTextPartText,
@@ -7,16 +6,13 @@ import {
 	piUserRowFromRichText,
 } from "./rich-text-parts-pi";
 import {
-	PI_RICH_TEXT_ROWS_SETTLED_MARKER,
 	piRichTextPlainMismatchLine,
 	piRichTextRowLeftLine,
-	piRichTextRowsSettled,
-	recordPiRichTextRowsSettled,
+	piRichTextRowsNeedRelease,
 	settlePiRichTextRows,
 	snapshotPiRichTextRows,
 	withoutRichTextRenderedTargets,
 } from "./rich-text-rows-pi";
-import { createTestDb } from "./test-utils.test";
 
 const mention = {
 	type: "mention",
@@ -252,21 +248,6 @@ describe("settling rich user rows", () => {
 		expect(snapshotPiRichTextRows([plain], ["entry-0"])).toBeUndefined();
 	});
 
-	test("the snapshot notes a rich row in front of thinking", () => {
-		const thinking = {
-			role: "assistant",
-			content: [{ type: "thinking", thinking: "t" }],
-		};
-		expect(
-			snapshotPiRichTextRows([user("a", ["a"]), thinking], ["e0", "e1"])
-				?.beforeThinking,
-		).toBe(true);
-		expect(
-			snapshotPiRichTextRows([thinking, user("a", ["a"])], ["e0", "e1"])
-				?.beforeThinking,
-		).toBe(false);
-	});
-
 	test("the left-alone line is written once per session", () => {
 		expect(piRichTextRowLeftLine("rich-once", "r")).toContain(
 			"left as the host made it",
@@ -415,20 +396,46 @@ describe("plain lists whose content is not their rendering (R2a)", () => {
 	});
 });
 
-describe("the settled mark", () => {
-	test("is a control entry in the session's thinking-strip ledger", () => {
-		const db = createTestDb();
-		try {
-			expect(piRichTextRowsSettled(db, "rich-mark")).toBe(false);
-			expect(recordPiRichTextRowsSettled(db, "rich-mark")).toBe(true);
-			expect(
-				getMergedReasoningStrippedIds(db, "rich-mark").has(
-					PI_RICH_TEXT_ROWS_SETTLED_MARKER,
-				),
-			).toBe(true);
-			expect(piRichTextRowsSettled(db, "rich-mark")).toBe(true);
-		} finally {
-			db.close();
-		}
+describe("the release rule", () => {
+	const thinking = (timestamp?: number) => ({
+		role: "assistant",
+		content: [{ type: "thinking", thinking: "t" }],
+		...(timestamp === undefined ? {} : { timestamp }),
+	});
+	const rule = (
+		messages: unknown[],
+		settledAt: number | undefined,
+		stripped: string[] = [],
+	) =>
+		piRichTextRowsNeedRelease({
+			messages,
+			entryIds: messages.map((_, index) => `e${index}`),
+			stripped: new Set(stripped),
+			settledAt,
+		});
+	test("a rich row in front of thinking stamped before T releases; at or after T it does not", () => {
+		expect(rule([user("a", ["a"]), thinking(5)], 10)).toBe(true);
+		expect(rule([user("a", ["a"]), thinking(10)], 10)).toBe(false);
+		expect(rule([user("a", ["a"]), thinking(11)], 10)).toBe(false);
+	});
+	test("without T every thinking behind a rich row counts", () => {
+		expect(rule([user("a", ["a"]), thinking(50)], undefined)).toBe(true);
+	});
+	test("thinking in front of the rich row, or with no rich row, does not count", () => {
+		expect(rule([thinking(5), user("a", ["a"])], 10)).toBe(false);
+		expect(rule([{ role: "user", content: "a" }, thinking(5)], 10)).toBe(false);
+	});
+	test("thinking a persisted strip already removed does not count", () => {
+		expect(rule([user("a", ["a"]), thinking(5)], 10, ["e1"])).toBe(false);
+	});
+	test("a message without a timestamp counts as earlier than T", () => {
+		expect(rule([user("a", ["a"]), thinking()], 10)).toBe(true);
+		// Only a number counts as a stamp: a numeric string does not.
+		expect(
+			rule(
+				[user("a", ["a"]), { ...thinking(), timestamp: "99999999999999" }],
+				10,
+			),
+		).toBe(true);
 	});
 });
