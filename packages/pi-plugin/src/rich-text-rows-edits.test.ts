@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
 	getTagsBySession,
 	queuePendingOp,
@@ -22,6 +22,7 @@ import {
 	registerPiContextHandler,
 	signalPiPendingMaterialization,
 } from "./context-handler";
+import * as richRows from "./rich-text-rows-pi";
 import {
 	assistantMessage,
 	assistantToolCall,
@@ -41,6 +42,40 @@ import {
 // go around it; edits inside its text are not made).
 
 afterEach(runCleanups);
+
+// The kept-list answer for a row without an entry id is read by the row's
+// own `timestamp` and `richText`, which rests on no lane writing either field
+// of a user message before the settle step. Every pass of every test in this
+// file (each edit lane on rich rows) checks that at the settle step: each row
+// the pass began with still has the value it had then.
+const realSettle = richRows.settlePiRichTextRows;
+const premiseViolations: string[] = [];
+let settledRows = 0;
+let settleSpy: ReturnType<typeof spyOn> | undefined;
+beforeEach(() => {
+	settleSpy = spyOn(richRows, "settlePiRichTextRows").mockImplementation(
+		(args) => {
+			args.messages.forEach((message, index) => {
+				const id = args.entryIds[index];
+				const original = id ? args.snapshot.byEntryId.get(id) : undefined;
+				if (!original) return;
+				settledRows += 1;
+				const row = message as Record<string, unknown>;
+				const value = JSON.stringify([
+					row.timestamp ?? null,
+					row.richText ?? null,
+				]);
+				if (value !== original.valueKey)
+					premiseViolations.push(`${id}: ${original.valueKey} -> ${value}`);
+			});
+			return realSettle(args);
+		},
+	);
+});
+afterEach(() => {
+	settleSpy?.mockRestore();
+	expect(premiseViolations.splice(0)).toEqual([]);
+});
 
 const png = { type: "image", mimeType: "image/png", data: "AAAA" };
 const imageAtom = { type: "image", n: 1, ref: 1, dims: { w: 1, h: 1 } };
@@ -531,4 +566,8 @@ describe("a dropped user message with an image", () => {
 				png,
 			]);
 		});
+});
+
+test("the settle-step value check above ran on rich rows of these passes", () => {
+	expect(settledRows).toBeGreaterThan(20);
 });

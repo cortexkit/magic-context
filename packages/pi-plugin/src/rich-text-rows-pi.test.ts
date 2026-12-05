@@ -6,7 +6,9 @@ import {
 	piUserRowFromRichText,
 } from "./rich-text-parts-pi";
 import {
+	PI_RICH_TEXT_LEFT_REASONS,
 	piRichTextPlainMismatchLine,
+	piRichTextRowKept,
 	piRichTextRowLeftLine,
 	piRichTextRowsNeedRelease,
 	settlePiRichTextRows,
@@ -200,7 +202,7 @@ describe("settling rich user rows", () => {
 		expect(message.richText).toBe(before);
 	});
 
-	test("a message without an entry id is found by its list", () => {
+	test("a message without an entry id is found by its timestamp and list", () => {
 		const original = user("see ", ["see ", image]);
 		const snapshot = snapshotPiRichTextRows([original], [undefined]);
 		if (!snapshot) throw new Error("no snapshot");
@@ -242,7 +244,7 @@ describe("settling rich user rows", () => {
 			snapshot,
 			report: (r) => reports.push(r),
 		});
-		expect(reports).toEqual(["the message's original is unknown"]);
+		expect(reports).toEqual([PI_RICH_TEXT_LEFT_REASONS.unknown]);
 		expect(message.richText).toEqual(["see ", image]);
 	});
 
@@ -267,6 +269,7 @@ describe("inner edits skip rendered rich messages", () => {
 	const target = (id: string) => ({ message: { info: { id } } });
 	test("only message tags of rendered rich user messages are removed", () => {
 		const messages = [user("a ", ["a ", image]), user("b", ["b"])];
+		const snapshot = snapshotPiRichTextRows(messages, ["m0", "m1"]);
 		const targets = new Map([
 			[1, target("m0")],
 			[2, target("m0")],
@@ -281,6 +284,7 @@ describe("inner edits skip rendered rich messages", () => {
 			],
 			messages,
 			(_, index) => `m${index}`,
+			snapshot,
 		);
 		expect([...filtered.keys()]).toEqual([2, 3]);
 	});
@@ -293,6 +297,7 @@ describe("inner edits skip rendered rich messages", () => {
 				[{ tagNumber: 1, type: "message" }],
 				[user("b", ["b"])],
 				() => "m0",
+				snapshotPiRichTextRows([user("b", ["b"])], ["m0"]),
 			),
 		).toBe(targets);
 	});
@@ -340,6 +345,7 @@ describe("plain lists whose content is not their rendering (R2a)", () => {
 					[{ tagNumber: 1, type: "message" }],
 					[message],
 					() => "m0",
+					snapshot,
 				).size,
 			).toBe(0);
 			settlePiRichTextRows({
@@ -387,7 +393,7 @@ describe("plain lists whose content is not their rendering (R2a)", () => {
 			report: (r) => reports.push(r),
 		});
 		expect(message.richText).toEqual(["a"]);
-		expect(reports).toEqual(["the message's original is unknown"]);
+		expect(reports).toEqual([PI_RICH_TEXT_LEFT_REASONS.unknown]);
 	});
 
 	test("only a non-empty list of plain parts is counted for the mismatch line", () => {
@@ -417,6 +423,7 @@ describe("plain lists whose content is not their rendering (R2a)", () => {
 				[{ tagNumber: 1, type: "message" }],
 				[message],
 				() => "e0",
+				snapshot,
 			).size,
 		).toBe(0);
 		message.content = [{ type: "text", text: "§1§ DIFFERENT" }];
@@ -449,6 +456,114 @@ describe("plain lists whose content is not their rendering (R2a)", () => {
 				{ content: 19, rendering: 18 },
 			]),
 		).toBeUndefined();
+	});
+});
+
+describe("the kept-list answer survives every copy of a message", () => {
+	const remaining = (
+		message: Message,
+		snapshot: ReturnType<typeof snapshotPiRichTextRows>,
+		id: string | undefined,
+	) => {
+		// A row without an entry id is tagged under a fallback id of its own.
+		const stableId = id ?? "pi-fallback-0";
+		return withoutRichTextRenderedTargets(
+			new Map([[1, { message: { info: { id: stableId } } }]]),
+			[{ tagNumber: 1, type: "message" }],
+			[message],
+			() => stableId,
+			snapshot,
+		).size;
+	};
+	for (const form of ["array", "bare"] as const)
+		test(`${form}: a shallow copy, a deep copy and a JSON copy are kept, by id and by value`, () => {
+			const original: Message = {
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: " DIFFERENT\n<system-reminder>OLD</system-reminder>",
+					},
+				],
+				richText:
+					form === "bare"
+						? "HOST\n<system-reminder>OLD</system-reminder>"
+						: ["HOST"],
+				timestamp: 1,
+			};
+			const snapshot = snapshotPiRichTextRows([original], ["entry-1"]);
+			const copies = [
+				original,
+				{ ...original },
+				structuredClone(original),
+				JSON.parse(JSON.stringify(original)) as Message,
+			];
+			for (const copy of copies)
+				for (const id of ["entry-1", undefined, "entry-9"]) {
+					expect(piRichTextRowKept(snapshot, copy, id)).toBe(true);
+					expect(remaining(copy, snapshot, id)).toBe(0);
+				}
+		});
+
+	test("a plain list whose content is its rendering is not kept, on any copy", () => {
+		const original = user("see issue://42", ["see ", mention]);
+		const snapshot = snapshotPiRichTextRows([original], ["entry-1"]);
+		for (const copy of [original, structuredClone(original)]) {
+			expect(piRichTextRowKept(snapshot, copy, "entry-1")).toBe(false);
+			expect(piRichTextRowKept(snapshot, copy, undefined)).toBe(false);
+			expect(remaining(copy, snapshot, "entry-1")).toBe(1);
+		}
+	});
+
+	test("an id that names another row is not trusted: the row's own value decides", () => {
+		const kept = user(" DIFFERENT", ["DIFFERENT"], { timestamp: 2 });
+		const plain = user("see issue://42", ["see ", mention], { timestamp: 3 });
+		const snapshot = snapshotPiRichTextRows(
+			[kept, plain],
+			["e-kept", "e-plain"],
+		);
+		// A shifted array hands each row the other's id.
+		expect(piRichTextRowKept(snapshot, structuredClone(plain), "e-kept")).toBe(
+			false,
+		);
+		expect(piRichTextRowKept(snapshot, structuredClone(kept), "e-plain")).toBe(
+			true,
+		);
+	});
+
+	test("two id-less rows with one value and different originals are left wholly alone", () => {
+		const a = user("same", ["same"]);
+		const b = user(" same", ["same"]);
+		const snapshot = snapshotPiRichTextRows([a, b], [undefined, undefined]);
+		if (!snapshot) throw new Error("no snapshot");
+		const messages = [structuredClone(a), structuredClone(b)].map(
+			(message) => ({
+				...message,
+				content: [{ type: "text", text: "§1§ same" }],
+			}),
+		);
+		for (const message of messages)
+			expect(piRichTextRowKept(snapshot, message, undefined)).toBe(true);
+		const reports: string[] = [];
+		const result = settlePiRichTextRows({
+			messages,
+			entryIds: [undefined, undefined],
+			snapshot,
+			report: (reason) => reports.push(reason),
+		});
+		expect(result.left).toBe(2);
+		expect(reports).toEqual([
+			PI_RICH_TEXT_LEFT_REASONS.sharedValue,
+			PI_RICH_TEXT_LEFT_REASONS.sharedValue,
+		]);
+		for (const message of messages) expect(message.richText).toEqual(["same"]);
+	});
+
+	test("a rich row the pass did not begin with is left wholly alone", () => {
+		const snapshot = snapshotPiRichTextRows([user("a", ["a"])], ["e0"]);
+		const added = user("b", ["b"], { timestamp: 99 });
+		expect(piRichTextRowKept(snapshot, added, undefined)).toBe(true);
+		expect(piRichTextRowKept(undefined, added, undefined)).toBe(true);
 	});
 });
 

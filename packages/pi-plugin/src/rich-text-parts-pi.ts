@@ -95,34 +95,4 @@ export function piPlainRichTextRendering(
 	return text;
 }
 
-// User messages whose `content`, as the host handed it over, was not their
-// plain list's rendering. Recorded by the settle step's snapshot at the start
-// of a pass so every later stage treats them like a list with a rendered atom.
-// Keyed by the message, so a list that is a bare string counts as well, and,
-// for a list that is an object, by the list too: the plugin never edits that
-// value and a copy of the message made during the pass carries it along.
-const keptPlainLists = new WeakSet<object>();
-
-export function markPiRichTextListKept(message: unknown): void {
-	const source = asRecord(message);
-	if (!source) return;
-	keptPlainLists.add(source);
-	if (source.richText && typeof source.richText === "object")
-		keptPlainLists.add(source.richText);
-}
-
-/**
- * A user message whose list the settle step keeps and edits instead of
- * deleting: it holds a rendered atom, or its `content` was not the list's
- * rendering. Edits inside the text of such a message are not made.
- */
-export function piRichTextKeepsList(message: unknown): boolean {
-	if (piRichTextRendersAtom(message)) return true;
-	if (!piUserRowFromRichText(message)) return false;
-	const source = asRecord(message) as Record<string, unknown>;
-	if (keptPlainLists.has(source)) return true;
-	const richText = source.richText;
-	return (
-		!!richText && typeof richText === "object" && keptPlainLists.has(richText)
-	);
-}
+/** The host builds the row from `richText` exactly when the field is truthy. */

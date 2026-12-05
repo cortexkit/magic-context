@@ -9,9 +9,7 @@ import type { Database } from "@magic-context/core/shared/sqlite";
 import {
 	asRecord,
 	flattenPiRichText,
-	markPiRichTextListKept,
 	piPlainRichTextRendering,
-	piRichTextKeepsList,
 	piRichTextRendersAtom,
 	piUserRowFromRichText,
 } from "./rich-text-parts-pi";
@@ -50,12 +48,14 @@ import {
 /**
  * The targets an edit inside a message's text may change, without the text
  * targets of user messages whose list the settle step keeps (one holding a
- * rendered atom, or one whose content was not the list's rendering): the host
- * renders such a message's body from the list, so compression and reminder
- * strips leave it alone (the settle step can only carry additions in front
- * and behind into the list). Tool output folded into the same transcript
- * message keeps its targets. Returns `targets` itself when no message is
- * affected.
+ * rendered atom, or one whose content was not the list's rendering) or whose
+ * row the pass leaves alone: the host renders such a message's body from the
+ * list, so compression and reminder strips leave it alone (the settle step can
+ * only carry additions in front and behind into the list). Whether a list is
+ * kept was decided once, at the start of the pass, in `snapshot`, and is read
+ * from there for every copy of the message (see piRichTextRowKept). Tool
+ * output folded into the same transcript message keeps its targets. Returns
+ * `targets` itself when no message is affected.
  */
 export function withoutRichTextRenderedTargets<
 	T extends { message?: { info?: { id?: string } } },
@@ -64,12 +64,13 @@ export function withoutRichTextRenderedTargets<
 	tags: readonly Pick<TagEntry, "tagNumber" | "type">[],
 	messages: readonly unknown[],
 	resolveId: (message: unknown, index: number) => string | undefined,
+	snapshot: PiRichTextRowsSnapshot | undefined,
 ): Map<number, T> {
 	let rendered: Set<string> | undefined;
 	for (let index = 0; index < messages.length; index += 1) {
-		if (!piRichTextKeepsList(messages[index])) continue;
+		if (!piUserRowFromRichText(messages[index])) continue;
 		const id = resolveId(messages[index], index);
-		if (!id) continue;
+		if (!id || !piRichTextRowKept(snapshot, messages[index], id)) continue;
 		rendered ??= new Set();
 		rendered.add(id);
 	}
@@ -88,17 +89,30 @@ interface PiRichTextOriginal {
 	/** The text parts of `content` as the host handed it over. */
 	texts: string[] | undefined;
 	richTextJson: string;
+	/** The row's own value: its `timestamp` and `richText` (piRichTextValueKey). */
+	valueKey: string;
+	/**
+	 * The settle step keeps this row's list and puts the pass's additions around
+	 * it (a rendered atom, or `content` that was not the list's rendering);
+	 * edits inside the row's text are not made.
+	 */
+	kept: boolean;
 }
 
 /**
  * The user messages carrying `richText` as the host handed them over, before
- * any stage of the pass edited them: keyed by host entry id, and by the
- * `richText` value itself for a message the host has not given an id yet (the
- * plugin never edits that value, and its copies of a message keep it).
+ * any stage of the pass edited them. Read by host entry id. A row the pass
+ * cannot give an entry id (no branch projection, a message the id lanes left
+ * unresolved, a row another extension added) is read by its own value instead:
+ * no stage writes a user message's `timestamp` or `richText` before the settle
+ * step, so the value survives every copy the pass makes of its messages (the
+ * fit retries' deep copies, a request rebuilt from the saved one). Answers are
+ * never kept on a message object, which a copy would lose.
  */
 export interface PiRichTextRowsSnapshot {
 	byEntryId: Map<string, PiRichTextOriginal>;
-	byValue: Map<unknown, PiRichTextOriginal>;
+	/** Null where two rows share one value but differ: neither can be told apart. */
+	byValue: Map<string, PiRichTextOriginal | null>;
 	/**
 	 * Plain lists whose rendering is not the message's `content` text (lengths
 	 * only). Such a list is kept and edited like one with a rendered atom.
@@ -117,6 +131,10 @@ function textParts(content: unknown): string[] | undefined {
 	});
 }
 
+function piRichTextValueKey(source: Record<string, unknown>): string {
+	return JSON.stringify([source.timestamp ?? null, source.richText ?? null]);
+}
+
 /** Undefined when no message carries `richText`: nothing is recorded then. */
 export function snapshotPiRichTextRows(
 	messages: readonly unknown[],
@@ -133,31 +151,101 @@ export function snapshotPiRichTextRows(
 		};
 		const source = asRecord(message) as Record<string, unknown>;
 		const texts = textParts(source.content);
-		const original: PiRichTextOriginal = {
-			texts,
-			richTextJson: JSON.stringify(source.richText),
-		};
-		if (
-			!piRichTextRendersAtom(message) &&
-			flattenPiRichText(source.richText).length > 0
-		) {
+		const empty = flattenPiRichText(source.richText).length === 0;
+		let kept = !empty && piRichTextRendersAtom(message);
+		if (!empty && !kept) {
 			// The field may be deleted only when `content` is exactly what the host
 			// renders from the list: one text part equal to the plain rendering.
 			const rendering = piPlainRichTextRendering(source.richText) ?? "";
 			if (texts?.length !== 1 || texts[0] !== rendering) {
-				markPiRichTextListKept(source);
+				kept = true;
 				snapshot.plainMismatches.push({
 					content: (texts ?? []).join("").length,
 					rendering: rendering.length,
 				});
 			}
 		}
+		const original: PiRichTextOriginal = {
+			texts,
+			richTextJson: JSON.stringify(source.richText),
+			valueKey: piRichTextValueKey(source),
+			kept,
+		};
 		const id = entryIds[index];
 		if (id) snapshot.byEntryId.set(id, original);
-		if (typeof source.richText === "object")
-			snapshot.byValue.set(source.richText, original);
+		const same = snapshot.byValue.get(original.valueKey);
+		snapshot.byValue.set(
+			original.valueKey,
+			same === undefined ||
+				(same !== null &&
+					same.kept === kept &&
+					JSON.stringify(same.texts) === JSON.stringify(texts))
+				? original
+				: null,
+		);
 	}
 	return snapshot;
+}
+
+/** Why the settle step leaves a rich row as the host made it. */
+export const PI_RICH_TEXT_LEFT_REASONS = {
+	sharedValue:
+		"two rows without an entry id share one timestamp and rich text but differ",
+	unknown: "the row was not among the messages the pass began with",
+	inner: "its text was changed inside",
+} as const;
+
+type PiRichTextLookup =
+	| { kind: "original"; original: PiRichTextOriginal }
+	// A list that is not the host's own any more was settled before (a saved
+	// request this pass restored), so it is served as saved.
+	| { kind: "saved" }
+	| { kind: "left"; reason: string };
+
+function lookupPiRichTextRow(
+	snapshot: PiRichTextRowsSnapshot,
+	source: Record<string, unknown>,
+	entryId: string | null | undefined,
+): PiRichTextLookup {
+	const key = piRichTextValueKey(source);
+	const byId = entryId ? snapshot.byEntryId.get(entryId) : undefined;
+	// The id names the row only when the row still has that row's value: a
+	// shifted array cannot give one row another's answer.
+	if (byId && byId.valueKey === key)
+		return { kind: "original", original: byId };
+	const byValue = snapshot.byValue.get(key);
+	if (byValue) return { kind: "original", original: byValue };
+	if (byId && byId.richTextJson !== JSON.stringify(source.richText))
+		return { kind: "saved" };
+	return {
+		kind: "left",
+		reason:
+			byValue === null
+				? PI_RICH_TEXT_LEFT_REASONS.sharedValue
+				: PI_RICH_TEXT_LEFT_REASONS.unknown,
+	};
+}
+
+/**
+ * The one answer to "does the pass leave the text of this rich user row
+ * alone": true for a list the settle step keeps (decided at the start of the
+ * pass) and for a row it cannot find in `snapshot`, which it leaves wholly as
+ * the host made it. `entryId` is the row's host entry id when the caller has
+ * one; any other id simply misses and the row's own value is read.
+ */
+export function piRichTextRowKept(
+	snapshot: PiRichTextRowsSnapshot | undefined,
+	message: unknown,
+	entryId: string | null | undefined,
+): boolean {
+	if (!piUserRowFromRichText(message)) return false;
+	if (!snapshot) return true;
+	const found = lookupPiRichTextRow(
+		snapshot,
+		asRecord(message) as Record<string, unknown>,
+		entryId,
+	);
+	return found.kind !== "original" || found.original.kept;
 }
 
 const DROP_PLACEHOLDER = /^\[dropped §\d+§\]/;
@@ -228,49 +316,57 @@ function settleRendered(
 /**
  * Settle every user message the pass returns that carries `richText`. Messages
  * are edited in place so the maps the pass keeps by message object still find
- * them. `report` is called for a message whose list is kept and whose text the
- * pass changed inside, or whose original is unknown: its list is left as the
- * host made it, so it behaves as before this step existed.
+ * them. `report` is called with the reason for a message the step leaves as
+ * the host made it (PI_RICH_TEXT_LEFT_REASONS): it then behaves as before this
+ * step existed. `changed` says whether the bytes the host sends for some row
+ * now differ from the row it would build from the message it handed over.
  */
 export function settlePiRichTextRows(args: {
 	messages: readonly unknown[];
 	entryIds: readonly (string | null | undefined)[];
 	snapshot: PiRichTextRowsSnapshot;
 	report: (reason: string) => void;
-}): { deleted: number; listed: number; left: number } {
-	const result = { deleted: 0, listed: 0, left: 0 };
+}): { deleted: number; listed: number; left: number; changed: boolean } {
+	const result = { deleted: 0, listed: 0, left: 0, changed: false };
 	for (let index = 0; index < args.messages.length; index += 1) {
 		const message = args.messages[index];
 		if (!piUserRowFromRichText(message)) continue;
 		const source = asRecord(message) as Record<string, unknown>;
 		const richText = source.richText;
-		const id = args.entryIds[index];
-		const original =
-			(id ? args.snapshot.byEntryId.get(id) : undefined) ??
-			args.snapshot.byValue.get(richText);
-		// A list that is not the host's own any more was settled before (a saved
-		// request this pass restored), so it is served as saved.
-		if (original && original.richTextJson !== JSON.stringify(richText))
-			continue;
-		if (!original?.texts) {
+		const found = lookupPiRichTextRow(
+			args.snapshot,
+			source,
+			args.entryIds[index],
+		);
+		if (found.kind === "saved") continue;
+		if (found.kind === "left") {
 			result.left += 1;
-			args.report("the message's original is unknown");
+			args.report(found.reason);
 			continue;
 		}
+		const { original } = found;
+		if (!original.texts) {
+			result.left += 1;
+			args.report("its content held no text the step can read");
+			continue;
+		}
+		const texts = textParts(source.content) ?? [];
 		// An empty list would make the host send no row at all, so it is
 		// deleted whatever `content` holds: never an empty list.
-		const empty = flattenPiRichText(richText).length === 0;
-		if (
-			empty ||
-			(original.texts.length === 1 &&
-				original.texts[0] === piPlainRichTextRendering(richText))
-		) {
-			// The host builds the row from this field and ignores the text of
-			// `content`. Here `content` was exactly the list's rendering (a list
-			// with a rendered atom has none), so with the field gone the host sends
-			// `content`, the pass's edits included.
+		if (flattenPiRichText(richText).length === 0) {
 			delete source.richText;
 			result.deleted += 1;
+			if (texts.join("") !== "") result.changed = true;
+			continue;
+		}
+		if (!original.kept) {
+			// The host builds the row from this field and ignores the text of
+			// `content`. Here `content` was exactly the list's rendering, so with the
+			// field gone the host sends `content`, the pass's edits included.
+			delete source.richText;
+			result.deleted += 1;
+			if (JSON.stringify(texts) !== JSON.stringify(original.texts))
+				result.changed = true;
 			continue;
 		}
 		const settled = settleRendered(source.content, original.texts);
@@ -280,11 +376,12 @@ export function settlePiRichTextRows(args: {
 			// stay there until the old-image lane removes them.
 			delete source.richText;
 			result.deleted += 1;
+			result.changed = true;
 			continue;
 		}
 		if (settled.kind === "inner") {
 			result.left += 1;
-			args.report("its text was changed inside");
+			args.report(PI_RICH_TEXT_LEFT_REASONS.inner);
 			continue;
 		}
 		// The list is kept (an atom the host renders, or `content` that was not
@@ -295,6 +392,7 @@ export function settlePiRichTextRows(args: {
 			...(settled.back ? [settled.back] : []),
 		];
 		result.listed += 1;
+		result.changed = true;
 	}
 	return result;
 }
@@ -417,7 +515,7 @@ export function piRichTextRowLeftLine(
 ): string | undefined {
 	if (reportedSessions.has(sessionId)) return undefined;
 	reportedSessions.add(sessionId);
-	return `rich text rows: a user message with an atom the host renders was left as the host made it (${reason}); Magic Context's edits to it do not reach the model`;
+	return `rich text rows: a rich-text user message was left as the host made it (${reason}); Magic Context's edits to it do not reach the model`;
 }
 
 // Sessions that already logged a plain list whose content was not its

@@ -589,6 +589,7 @@ import {
 } from "./reasoning-replay-pi";
 import { replayPiReminderStrips } from "./reminder-strip-pi";
 import {
+	type PiRichTextRowsSnapshot,
 	piRichTextPlainMismatchLine,
 	piRichTextRowLeftLine,
 	piRichTextRowsNeedRelease,
@@ -6420,6 +6421,7 @@ export function registerPiContextHandler(
 				sessionMeta,
 				effectiveSystemHash: systemHashForPass,
 				messages: event.messages,
+				richTextRows,
 				lkgEntryIds: event.messages.map((message) =>
 					lkgInputIdByRef.get(message),
 				),
@@ -9780,6 +9782,12 @@ interface RunPipelineArgs {
 	effectiveSystemHash?: string;
 	messages: Parameters<typeof createPiTranscript>[0];
 	lkgEntryIds?: readonly (string | undefined)[];
+	/**
+	 * Rich-text user rows as the host handed them over (rich-text-rows-pi.ts):
+	 * the lanes that edit inside a message's text read from it which rows they
+	 * must leave alone, for every copy of the messages a retry runs on.
+	 */
+	richTextRows?: PiRichTextRowsSnapshot;
 	/** Smart-drops (experimental, default off): also reclaim tool output that a
 	 *  later call supersedes, on top of the age-based auto-drop. Off → messages
 	 *  sent to the model are byte-identical to the age-based-only behavior. */
@@ -12373,6 +12381,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					tags,
 					args.messages,
 					stableIdResolver,
+					args.richTextRows,
 				),
 				tags,
 			);
@@ -12575,6 +12584,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 									}
 								: undefined,
 						caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
+						richTextRows: args.richTextRows,
 					},
 					activeTags,
 					stableIdResolver,
@@ -12600,6 +12610,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 							staleReduceStripEnabled: true,
 							onStaleReduceEdit: recordStaleReduceEdit,
 							caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
+							richTextRows: args.richTextRows,
 						},
 						getActiveTagsBySession(args.db, args.sessionId),
 						stableIdResolver,
@@ -13045,13 +13056,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		db: args.db,
 		sessionId: args.sessionId,
 		activeTags,
-		// A user message whose rich text holds an atom the host renders keeps its
-		// text as the host made it (rich-text-rows-pi.ts).
+		// A rich-text user message whose list the settle step keeps, or which it
+		// leaves alone, keeps its text as the host made it (rich-text-rows-pi.ts).
 		targets: withoutRichTextRenderedTargets(
 			targets,
 			activeTags,
 			args.messages,
 			stableIdResolver,
+			args.richTextRows,
 		),
 		legacyReminderTagNumbers: textIdentityPlan.legacyReminderTagNumbers,
 		cacheBusting: isCacheBustingPass,
