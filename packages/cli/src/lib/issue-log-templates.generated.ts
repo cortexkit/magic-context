@@ -3420,6 +3420,7 @@ const SOURCE_FILE_DATA = [
 "o:ost-overflow-check-pi.ts",
 "n:index.ts",
 "p:ject-compartments-pi.ts",
+"n:lifted-reasoning-pi.ts",
 "n:message-end-index-pi.ts",
 "n:native-replay-pi.ts",
 "11:state-pi.ts",
