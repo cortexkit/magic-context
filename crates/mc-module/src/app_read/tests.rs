@@ -3,6 +3,7 @@ use cortexkit_role_compaction::{
     part::{Part, PartBody},
     read::{Entry, Role},
 };
+use futures_util::FutureExt;
 use std::collections::BTreeSet;
 
 pub(super) fn key() -> SessionRef {
@@ -659,6 +660,8 @@ async fn a_watch_follows_sessions_ck_mc_does_not_hold_yet() {
 
 #[tokio::test]
 async fn published_replica_survives_restart_and_does_not_take_the_session_store_lock() {
+    // Hang guard for a test that took <320 ms on Linux (8 s at 25× for Windows Arm).
+    let watchdog = std::time::Duration::from_secs(600);
     let dir = tempfile::tempdir().unwrap();
     let store =
         std::sync::Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
@@ -695,23 +698,30 @@ async fn published_replica_survives_restart_and_does_not_take_the_session_store_
         )
         .unwrap();
     let (held, locked) = oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
     let writer = store.clone();
     let thread = std::thread::spawn(move || {
         writer.with_connection_held(|| {
-            held.send(()).unwrap();
-            released.recv().unwrap();
+            let _ = held.send(());
+            let _ = released.recv();
         })
     });
-    locked.await.unwrap();
-    let read = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        reader.read("session_data.read", request(json!({"section":"meta"}))),
-    )
+    let read = tokio::time::timeout(watchdog, async {
+        locked
+            .await
+            .expect("writer signalled while holding the store lock");
+        reader
+            .read("session_data.read", request(json!({"section":"meta"})))
+            .await
+    })
     .await;
-    release.send(()).unwrap();
+    // Release on failure too, so a reader that tried to take the lock can exit.
+    drop(release);
+    let read = read
+        .expect("the replica must answer while the writer still holds the store lock")
+        .unwrap();
     thread.join().unwrap();
-    assert_eq!(read.unwrap().unwrap()["row"]["compartment_count"], 1);
+    assert_eq!(read["row"]["compartment_count"], 1);
 }
 
 #[test]
@@ -1629,14 +1639,17 @@ async fn watch_enforces_global_tracking_limits_expired_cursors_and_clean_end() {
     app.publish(fixture());
     let mut sub = app.watch("direct".into(), params).await.unwrap();
     sub.recv().await.unwrap().unwrap();
+    let exit = app.observe_exit();
     drop(app);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
+    // Hang guard for a test that took <30 ms on Linux (750 ms at 25× for Windows Arm).
+    exit.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("dropping the last app reader handle must shut down its thread");
+    assert!(sub
+        .recv()
+        .now_or_never()
+        .expect("the watch must be closed once its owner has exited")
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

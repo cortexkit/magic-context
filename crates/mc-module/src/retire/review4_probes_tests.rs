@@ -7,8 +7,6 @@
 //! reviewer's fixtures, adapted only where they called removed code.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,36 +49,21 @@ async fn review4_serving_lock_blocks_second_process_through_symlinked_context_db
     let link_db = link_dir.path().join("context.db");
     std::os::unix::fs::symlink(&real_db, &link_db).unwrap();
 
-    // A real child process holds the serving lock on `real_db`.
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "serving_lock::tests::serving_lock_holder_child",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("MC_SERVING_LOCK_TEST_DB", &real_db)
-        .env("MC_SERVING_LOCK_TEST_HOLD_MS", "30000")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-    while let Some(Ok(line)) = lines.next() {
-        if line.contains("held ") {
-            break;
-        }
-    }
-    std::thread::spawn(move || for _ in lines {});
-
-    let second = crate::serving_lock::acquire(&link_db, Duration::from_millis(600)).await;
-    let _ = child.kill();
-    let _ = child.wait();
+    let (child, _connection) = crate::serving_lock::tests::start_holder(&real_db).await;
+    // The child has the OS lock. Only the contender's retry timer uses
+    // virtual time; the socket keeps the child holding until the assertion.
+    tokio::time::pause();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::serving_lock::acquire(&link_db, Duration::from_millis(600)),
+    )
+    .await
+    .expect("the contender must finish even while the child holds the lock")
+    .expect_err("a second process took the serving lock through a symlinked context.db");
     assert!(
-        second.is_err(),
-        "a second process took the serving lock through a symlinked context.db"
+        error.starts_with("serving_lock_held:")
+            && error.contains(&format!("(pid {})", child.pid())),
+        "expected refusal naming the child: {error}"
     );
 }
 

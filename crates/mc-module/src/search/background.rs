@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
+use crate::reads::EntryReader;
 
 const PAGE_ENTRIES: u64 = 200;
 const PAGE_BYTES: u64 = 64 * 1024;
@@ -30,6 +31,7 @@ enum Progress<T> {
 #[derive(Clone)]
 pub(crate) struct Mark {
     pub limits: crate::reads::Limits,
+    pub read_wait: crate::reads::ReadWaitHandle,
     pub newest: Option<Cursor>,
     pub from: Option<u64>,
     pub reconcile: Option<u64>,
@@ -293,13 +295,14 @@ impl Background {
                     }
                     // Open independently: a slow reader or SQLite commit must not
                     // own the foreground ContextDb mutex or a Tokio executor thread.
+                    let reader = mark.read_wait.reader(client.as_ref());
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if db.is_none() {
                             db = Some(ContextDb::open_background(&path)?);
                         }
                         db.as_ref().unwrap().with_connection(|conn| {
                             runtime.block_on(batch(
-                                client.as_ref(),
+                                &reader,
                                 conn,
                                 &index,
                                 &key,
@@ -362,7 +365,7 @@ impl Background {
                         }
                         Err(error) => {
                             let non_wal = error.contains("context_wal_required:");
-                            if !non_wal || !pending.warned_non_wal {
+                            if !reader.wait_logged() && (!non_wal || !pending.warned_non_wal) {
                                 tracing::warn!(
                                     session = %key.session,
                                     %error,
@@ -498,6 +501,7 @@ fn merge(held: &mut Option<Mark>, next: Mark) {
         old.base = next.base;
         old.entries = next.entries;
         old.is_subagent = next.is_subagent;
+        old.read_wait = next.read_wait;
     } else {
         *held = Some(next);
     }
@@ -513,7 +517,7 @@ impl Drop for SessionGuard<'_> {
     }
 }
 
-async fn batch<C: RunnerClient>(
+async fn batch<C: EntryReader>(
     client: &C,
     conn: &mut Connection,
     index: &super::messages::IndexGeneration,
@@ -542,7 +546,7 @@ async fn batch<C: RunnerClient>(
     Ok(progress)
 }
 
-async fn index_batch<C: RunnerClient>(
+async fn index_batch<C: EntryReader>(
     client: &C,
     conn: &mut Connection,
     index: &super::messages::IndexGeneration,
@@ -646,10 +650,11 @@ async fn index_batch<C: RunnerClient>(
                 Detail::Compact,
             );
             request.max_bytes = Some(request.max_bytes.unwrap_or(PAGE_BYTES).min(PAGE_BYTES));
-            let page = tokio::time::timeout(Duration::from_secs(10), client.read(key, request))
-                .await
-                .map_err(|_| "search gap read timed out".to_owned())?
-                .map_err(|e| e.to_string())?;
+            let page =
+                tokio::time::timeout(Duration::from_secs(10), client.read_entries(key, request))
+                    .await
+                    .map_err(|_| "search gap read timed out".to_owned())?
+                    .map_err(|e| e.to_string())?;
             crate::reads::check_page(key, (watermark > 0).then_some(watermark), &page)
                 .map_err(|e| e.to_string())?;
             let actual_newest = page.head.newest.as_ref().map_or(0, |cursor| cursor.ordinal);

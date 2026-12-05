@@ -1,9 +1,9 @@
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::context_db::{ContextDb, CONTEXT_BUSY_TIMEOUT};
+use crate::context_db::ContextDb;
 use crate::summary::validate::ValidatedCompartment;
 
 use super::cut::cut_with;
@@ -252,6 +252,10 @@ fn lighter_input_uses_legacy_renderer_and_skips_no_content() {
 
 #[test]
 fn concurrent_append_does_not_wait_for_the_first_cut_to_count() {
+    // The full fixture, including a deliberately blocked SQLite append,
+    // took 0.77 s on Linux (19.25 s at 25× on Windows Arm). This limit only
+    // breaks a hang; success requires the commit before the cutter resumes.
+    const HANG_GUARD: Duration = Duration::from_secs(1200);
     let (_temp, db) = store();
     let rows: Vec<_> = (1..=4_000).map(|i| row(i, "generated history")).collect();
     append(&db, &rows);
@@ -265,25 +269,25 @@ fn concurrent_append_does_not_wait_for_the_first_cut_to_count() {
             cut_with(db, HARNESS, SESSION, 200, 2, |input| {
                 if std::mem::take(&mut first) {
                     counting.send(()).unwrap();
-                    resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                    resumed.recv().unwrap();
                 }
                 input.len() as u64
             })
             .unwrap();
         });
-        counting_started
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        scope.spawn(move || {
-            let start = Instant::now();
-            let result = db.append_compartments(HARNESS, SESSION, &[row(4_001, "new")], 3);
-            let _ = finished.send((result, start.elapsed()));
+        let result = counting_started.recv_timeout(HANG_GUARD).map(|()| {
+            scope.spawn(move || {
+                let result = db.append_compartments(HARNESS, SESSION, &[row(4_001, "new")], 3);
+                let _ = finished.send(result);
+            });
+            appended.recv_timeout(HANG_GUARD)
         });
-        let result = appended.recv_timeout(CONTEXT_BUSY_TIMEOUT);
-        resume.send(()).unwrap();
-        let (ok, elapsed) = result.expect("append waited for the cutter's counter");
-        ok.unwrap();
-        assert!(elapsed < CONTEXT_BUSY_TIMEOUT);
+        // Release the cutter even on failure, so both threads can be joined.
+        let _ = resume.send(());
+        result
+            .expect("the cutter never entered the counter")
+            .expect("append waited for the cutter's counter")
+            .expect("append failed while the counter was held");
         cutter.join().unwrap();
     });
     assert_eq!(db.compartments(HARNESS, SESSION).unwrap().len(), 4_001);

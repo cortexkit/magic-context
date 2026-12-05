@@ -220,7 +220,8 @@ async fn run_case<C: RunnerClient + Router>(
             .filter(|row| u64::try_from(row.end_message).is_ok_and(|end| end < case.from))
             .collect(),
     );
-    let entries = match tokio::time::timeout(LOOKUP_TIMEOUT, read_range(client, job)).await {
+    let reader = job.read_wait.reader(client);
+    let entries = match tokio::time::timeout(LOOKUP_TIMEOUT, read_range(&reader, job)).await {
         Ok(Ok(entries)) => entries,
         Ok(Err(reason)) => return Ok(json!({"outcome":"skipped","reason":reason})),
         Err(_) => return Ok(json!({"outcome":"skipped","reason":"transcript read timed out"})),

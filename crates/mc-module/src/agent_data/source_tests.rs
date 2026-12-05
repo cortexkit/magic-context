@@ -1103,13 +1103,10 @@ async fn release_tombstones_the_session_and_keeps_its_facts_reserved() {
     f.export(CUT, &["s1"]).await.unwrap();
     f.queue("s1", 2);
     f.module.idle(&key("s1")).await.unwrap();
-    assert!(f
-        .module
-        .inner
-        .workers
-        .lock()
-        .unwrap()
-        .contains_key(&key("s1")));
+    let worker = match f.module.inner.workers.lock().unwrap().get(&key("s1")) {
+        Some(Slot::Running(worker)) => worker.clone(),
+        _ => panic!("the running worker holds the frozen notice"),
+    };
 
     let reply = f.release(CUT, &["s1"], "mac-b", Some(BOX)).await.unwrap();
     assert_eq!(reply, json!({"enforced": true}));
@@ -1124,16 +1121,15 @@ async fn release_tombstones_the_session_and_keeps_its_facts_reserved() {
             archive: None,
         })
     );
-    // The worker discards what it held once it gets to its last job.
+    // The worker accounts for its held jobs before dropping the receiver.
+    // Keeping a sender means removing the slot cannot close the queue.
+    // Linux: <0.57 s; Windows Arm estimate at 25x: 14.25 s.
+    tokio::time::timeout(Duration::from_secs(750), worker.closed())
+        .await
+        .expect("release sends Discard, which drops the worker's job receiver");
     let discarded = format!(
         "session: discarding Setup, notice and summary jobs held during an agent-data cut runner=thalamus-harness harness=pi session=s1 state=was released from this machine cut={CUT} job_count=1"
     );
-    for _ in 0..100 {
-        if log.text().contains(&discarded) {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
     let logged = log.text();
     assert!(logged.contains(&discarded), "{logged}");
     assert!(!f

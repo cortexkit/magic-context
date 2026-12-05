@@ -11,13 +11,16 @@ fn guidance_review_refuses_a_fifo_without_waiting_for_a_writer() {
     nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let user_file = dir.path().join("settings.jsonc");
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let review = std::thread::spawn(move || {
         let settings = json!({"prompt_surface":{"guidance_override_path":"guidance.md"}});
-        let _ = tx.send(review::checks(&settings, &user_file));
+        tx.send(review::checks(&settings, &user_file)).unwrap();
     });
+    // No writer is started. Only a completed review can satisfy the test.
+    // Hang guard for a test that took <10 ms on Linux (250 ms at 25× for Windows Arm).
     let errors = rx
-        .recv_timeout(std::time::Duration::from_secs(1))
-        .expect("review must not block opening a FIFO");
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("review must refuse the FIFO without a writer opening it");
+    review.join().unwrap();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].0, "/prompt_surface/guidance_override_path");
     assert!(errors[0].1.contains("not a file"), "{errors:?}");

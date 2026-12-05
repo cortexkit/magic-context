@@ -11,7 +11,12 @@ use subc_protocol::Principal;
 
 use super::*;
 use crate::bus::tests::TestBus;
-use crate::bus::AttributionEvents;
+use crate::bus::{
+    AttributionEvents, Bus, BusSession, EventPublisher, PayloadPublisher, SessionFactory,
+    SocketProbe,
+};
+use cortexkit_bus_naming::AccountNames;
+use cortexkit_bus_trait::{ContentDigest, Headers, PublishReceipt};
 
 pub(crate) fn store() -> (tempfile::TempDir, ContextDb) {
     let dir = tempfile::tempdir().unwrap();
@@ -292,23 +297,81 @@ fn only_reserved_astrocyte_is_admitted_to_the_read() {
     assert!(!read::requested(b"not json"));
 }
 
-/// Wait until `done` holds, yielding to the publisher meanwhile.
-async fn until(done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+struct FactBus {
+    last: tokio::sync::mpsc::UnboundedSender<(String, Headers, Vec<u8>)>,
+    refuse: String,
+}
+
+#[async_trait::async_trait]
+impl SessionFactory for Arc<FactBus> {
+    async fn open(&self) -> Result<BusSession, String> {
+        Ok(BusSession::fixed(
+            AccountNames::derive("box_test").unwrap(),
+            Box::new(self.clone()),
+        )
+        .with_payloads(Box::new(self.clone())))
+    }
+
+    async fn replace(&self, _: &mut BusSession, _: SocketProbe) -> Result<bool, String> {
+        unreachable!("the fact bus never renews its fixed session")
+    }
+}
+
+#[async_trait::async_trait]
+impl EventPublisher for Arc<FactBus> {
+    async fn publish(
+        &self,
+        _: &str,
+        _: &str,
+        _: ContentDigest,
+        _: Headers,
+    ) -> Result<PublishReceipt, String> {
+        unreachable!("the fact bus publishes only events with bodies")
+    }
+}
+
+#[async_trait::async_trait]
+impl PayloadPublisher for Arc<FactBus> {
+    async fn publish(&self, subject: &str, headers: &Headers, body: &[u8]) -> Result<bool, String> {
+        self.last
+            .send((subject.into(), headers.clone(), body.into()))
+            .unwrap();
+        if headers.get("Nats-Msg-Id") == Some(&self.refuse) {
+            Err("nats_publish_unacknowledged".into())
+        } else {
+            Ok(false)
         }
+    }
+}
+
+async fn handled_fact(
+    bus: &Bus,
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Headers, Vec<u8>)>,
+) -> (String, Headers, Vec<u8>) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let payload = attempts
+            .recv()
+            .await
+            .expect("the committed fact must reach the bus");
+        // The publish and its sent stamp run under the session guard. The
+        // fixture reports an attempt before returning its scripted answer.
+        drop(bus.session().await.unwrap());
+        payload
     })
     .await
-    .expect("in time");
+    .expect("the committed fact must be attempted and its answer handled")
 }
 
 #[tokio::test]
 async fn a_fact_goes_on_the_bus_with_its_body_right_after_its_commit() {
     let (_dir, db) = store();
     let db = Arc::new(db);
-    let test_bus = TestBus::new();
-    let events = Arc::new(AttributionEvents::over(test_bus.bus()));
+    let (last, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let bus = Arc::new(Bus::with_factory(Arc::new(Arc::new(FactBus {
+        last,
+        refuse: fact_id(&child("b")),
+    }))));
+    let events = Arc::new(AttributionEvents::over(bus.clone()));
     let wake = Arc::new(tokio::sync::Notify::new());
     db.wake_on_attribution_facts(Arc::clone(&wake));
     let publisher = tokio::spawn(crate::bus::run_attribution_events(
@@ -322,18 +385,20 @@ async fn a_fact_goes_on_the_bus_with_its_body_right_after_its_commit() {
         purpose: &purpose,
     };
     attribution.record(&child("a"));
-    until(|| rows(&db)[0].2.is_some()).await;
-    let sent = test_bus.payloads.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1);
-    let (subject, headers, body, duplicate) = &sent[0];
-    let stored = &rows(&db)[0].1;
+    let (subject, headers, body) = handled_fact(&bus, &mut attempts).await;
+    let first = rows(&db);
+    let stored = &first[0].1;
+    assert!(
+        first[0].2.is_some(),
+        "an acknowledged fact must be stamped sent"
+    );
     assert_eq!(
         subject,
         "ck.box_test.event.magic-context.attribution_fact.v1"
     );
     assert_eq!(body, stored.as_bytes(), "the payload is the stored fact");
     assert_eq!(
-        *headers,
+        headers,
         std::collections::BTreeMap::from([
             ("Nats-Msg-Id".to_owned(), fact_id(&child("a"))),
             (
@@ -342,16 +407,19 @@ async fn a_fact_goes_on_the_bus_with_its_body_right_after_its_commit() {
             ),
         ])
     );
-    assert!(!duplicate);
     assert!(body.len() < MAX_BODY_BYTES);
 
-    // A stream that never acknowledges leaves the next fact unsent.
-    test_bus.refuse_payloads.store(true, Ordering::Relaxed);
+    // The stream sees the next fact and withholds its acknowledgement.
     attribution.record(&child("b"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, refused, _) = handled_fact(&bus, &mut attempts).await;
+    assert_eq!(refused["Nats-Msg-Id"], fact_id(&child("b")));
     assert_eq!(rows(&db)[1].2, None, "unacknowledged, so still unsent");
-    assert_eq!(test_bus.payloads.lock().unwrap().len(), 1);
+    assert!(
+        attempts.try_recv().is_err(),
+        "one publish attempt per commit wake"
+    );
     publisher.abort();
+    assert!(publisher.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]

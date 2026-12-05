@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::*;
 use crate::dreamer::cron;
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::dreamer::task::{Applied, Batch, Task, TaskContext};
 use crate::summary::fit::Window;
 
@@ -101,16 +101,6 @@ fn make_due(db: &ContextDb) {
         .unwrap();
 }
 
-async fn settled(engine: &Engine) {
-    for _ in 0..500 {
-        if engine.running.lock().unwrap().is_empty() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the run never ended");
-}
-
 fn schedule(db: &ContextDb) -> (String, Option<String>, Option<String>, Option<i64>) {
     db.with_connection(|conn| {
         conn.query_row(
@@ -198,8 +188,9 @@ async fn compress_cues_sends_work_only_when_the_projects_mural_is_enabled() {
         let settings = Settings::default();
         engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
         make_due(&db);
-        engine.tick(&db, &client, &settings, now_ms());
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+            .settled(&engine)
+            .await;
 
         assert_eq!(client.children().len(), usize::from(enabled));
         if !enabled {
@@ -229,8 +220,9 @@ async fn a_due_task_sends_each_batch_and_applies_each_accepted_reply() {
     engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
     make_due(&db);
 
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     // Each batch had a child of its own, named after the run and the batch.
     assert_eq!(client.children(), ["mc-dream:1.0:0.0", "mc-dream:1.1:0.0"]);
@@ -322,8 +314,9 @@ async fn an_applied_memory_task_wakes_its_project() {
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
     engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
     make_due(&db);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(runs(&db)[0].1.as_deref(), Some("applied"));
     let sent = publisher.round(&db, wakes.take()).await;
     assert_eq!(sent.len(), 1, "{sent:?}");
@@ -347,8 +340,9 @@ async fn an_unseen_project_or_one_already_running_starts_nothing() {
     make_due(&db);
     // A due task of a project no session has set up in this process waits.
     engine.projects.lock().unwrap().clear();
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert!(client.sends.lock().unwrap().is_empty());
     assert_eq!(schedule(&db).1, None);
 }
@@ -372,8 +366,9 @@ async fn another_writers_lock_skips_the_run_without_a_record() {
     })
     .unwrap();
 
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
 
     assert!(client.sends.lock().unwrap().is_empty());
     assert!(runs(&db).is_empty());
@@ -395,8 +390,9 @@ async fn a_spent_budget_stops_the_run_before_its_next_batch() {
     };
     engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
     make_due(&db);
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
     assert!(client.sends.lock().unwrap().is_empty());
     assert_eq!(runs(&db)[0].1.as_deref(), Some("budget_stopped"));
     assert_eq!(schedule(&db).1.as_deref(), Some("budget_stopped"));
@@ -416,8 +412,9 @@ async fn a_settled_attempt_that_spends_the_budget_cannot_send_a_fallback() {
         &["p/a", "p/b"],
         &[Ends::Spent("no", 70_000), Ends::Spent("ok", 30_000)],
     ));
-    engine.tick(&db, &client, &settings, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(client.children().len(), 1);
     let (outcome, input): (String, u64) = db
         .with_connection(|conn| {
@@ -459,8 +456,9 @@ async fn fallback_and_unsuccessful_batches_count_in_the_run_total() {
         engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
         make_due(&db);
         let client = Arc::new(Client::new(&["p/a", "p/b"], &ends));
-        engine.tick(&db, &client, &settings, now_ms());
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+            .settled(&engine)
+            .await;
         let (outcome, input): (String, u64) = db
             .with_connection(|conn| {
                 conn.query_row(
@@ -512,8 +510,9 @@ async fn account_waits_share_the_scheduled_occurrences_token_budget() {
         &["p/a"],
         &[Ends::SpentFull(reset as u64, 12_000_000)],
     ));
-    engine.tick(&db, &client, &settings, now);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
     assert_eq!(spent(), [("waiting".into(), 12_000_000)]);
     assert_eq!(schedule(&db).3, Some(reset));
 
@@ -525,8 +524,9 @@ async fn account_waits_share_the_scheduled_occurrences_token_budget() {
             Ends::Spent("ok", 8_000_000),
         ],
     ));
-    engine.tick(&db, &client, &settings, schedule(&db).3.unwrap());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, schedule(&db).3.unwrap())
+        .settled(&engine)
+        .await;
     let expected = [
         ("waiting".into(), 12_000_000),
         ("budget_stopped".into(), 8_000_000),
@@ -568,15 +568,18 @@ async fn account_reroute_waits_until_routing_reset_then_selects_again() {
         }),
         Ok("p/b"),
     ]);
-    engine.tick(&db, &client, &settings, now);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
     assert_eq!(schedule(&db).3, Some(reset));
     assert_eq!(client.selects.lock().unwrap().len(), 2);
-    engine.tick(&db, &client, &settings, reset - 1);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, reset - 1)
+        .settled(&engine)
+        .await;
     assert_eq!(client.selects.lock().unwrap().len(), 2);
-    engine.tick(&db, &client, &settings, reset);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, reset)
+        .settled(&engine)
+        .await;
     assert_eq!(client.selects.lock().unwrap().len(), 3);
     assert_eq!(
         *client.reports.lock().unwrap(),
@@ -635,8 +638,9 @@ async fn a_curate_run_stopped_by_its_budget_resumes_at_its_next_part() {
             150,
         )],
     ));
-    engine.tick(&db, &client, &spent, now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &spent, now_ms())
+        .settled(&engine)
+        .await;
 
     // The first part was sent and applied; the tokens it used stop the run
     // before the second.
@@ -678,8 +682,9 @@ async fn a_curate_run_stopped_by_its_budget_resumes_at_its_next_part() {
             Ends::Reply("<curate></curate>"),
         ],
     ));
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     let prompts: Vec<String> = client
         .sends
         .lock()
@@ -715,8 +720,9 @@ async fn an_account_wait_ends_the_run_as_a_wait_due_when_it_ends() {
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
     make_due(&db);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(runs(&db)[0].1.as_deref(), Some("waiting"));
     let (_, status, _, due) = schedule(&db);
     assert_eq!(status.as_deref(), Some("waiting"));
@@ -745,8 +751,9 @@ async fn a_never_run_send_waits_until_its_deadline_without_counting_a_failure() 
         db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET failures = 2", []))
             .unwrap();
         let before = now_ms();
-        engine.tick(&db, &client, &Settings::default(), before);
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), before)
+            .settled(&engine)
+            .await;
         let after = now_ms();
         let (outcome, failure_class, batches): (String, Option<String>, String) = db
             .with_connection(|conn| {
@@ -790,8 +797,9 @@ async fn a_failed_model_counts_a_failure_and_releases_the_lock() {
     ));
     engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
     make_due(&db);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(runs(&db)[0].1.as_deref(), Some("failed"));
     let failures: i64 = db
         .with_connection(|conn| {
@@ -823,8 +831,9 @@ async fn routing_not_ready_parks_a_nightly_task_without_spending_an_attempt_or_b
         .unwrap();
 
     let before = now_ms();
-    engine.tick(&db, &client, &settings, before);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, before)
+        .settled(&engine)
+        .await;
     let after = now_ms();
     let (outcome, failure_class, input, output, batches) = db
         .with_connection(|conn| {
@@ -870,8 +879,9 @@ async fn routing_not_ready_parks_a_nightly_task_without_spending_an_attempt_or_b
     let slot = cron::next_due(default_schedule("classify-memories"), after).unwrap();
     let next = next.unwrap();
     assert_eq!(next, slot.min(deadline));
-    engine.tick(&db, &client, &settings, next - 1);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, next - 1)
+        .settled(&engine)
+        .await;
     assert_eq!(client.selects.lock().unwrap().len(), 1);
     assert_eq!(runs(&db).len(), 1);
 
@@ -879,8 +889,9 @@ async fn routing_not_ready_parks_a_nightly_task_without_spending_an_attempt_or_b
     // that tick without sleeping for a minute or overriding the schedule.
     let next_tick = after + TICK.as_millis() as i64;
     assert!(next_tick >= deadline);
-    engine.tick(&db, &client, &settings, next_tick);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, next_tick)
+        .settled(&engine)
+        .await;
     assert_eq!(client.selects.lock().unwrap().len(), 2);
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
@@ -903,8 +914,9 @@ async fn the_tenth_consecutive_nightly_routing_refusal_fails_until_the_next_slot
 
     let mut tick = now_ms();
     for refusal in 1..=10 {
-        engine.tick(&db, &client, &settings, tick);
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &settings, tick)
+            .settled(&engine)
+            .await;
         let expected = if refusal == 10 { "failed" } else { "waiting" };
         let runs = runs(&db);
         assert_eq!(runs.len(), refusal);
@@ -935,13 +947,15 @@ async fn the_tenth_consecutive_nightly_routing_refusal_fails_until_the_next_slot
         next,
         cron::next_due(default_schedule("classify-memories"), after).unwrap()
     );
-    engine.tick(&db, &client, &settings, next - 1);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, next - 1)
+        .settled(&engine)
+        .await;
     assert_eq!(client.selects.lock().unwrap().len(), 10);
     assert!(client.sends.lock().unwrap().is_empty());
 
-    engine.tick(&db, &client, &settings, next);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, next)
+        .settled(&engine)
+        .await;
     assert_eq!(client.selects.lock().unwrap().len(), 11);
     assert_eq!(runs(&db)[10].1.as_deref(), Some("waiting"));
 }
@@ -1052,8 +1066,9 @@ async fn a_full_capacity_refusal_ends_the_run_as_a_wait_with_no_failure_counted(
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
     make_due(&db);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert_eq!(runs(&db)[0].1.as_deref(), Some("waiting"));
     let (_, status, _, due) = schedule(&db);
     assert_eq!(status.as_deref(), Some("waiting"));
@@ -1153,8 +1168,9 @@ async fn a_project_whose_folder_is_gone_skips_every_task_and_sends_nothing() {
     let root = gone.to_str().unwrap();
     engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
     make_due(&db);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     assert!(client.sends.lock().unwrap().is_empty());
     assert!(runs(&db).is_empty());
     let (task, status, error, _) = schedule(&db);
@@ -1207,8 +1223,9 @@ async fn a_project_seen_again_in_another_folder_runs_there_on_the_same_schedule(
     );
     assert_eq!(schedule(&db).3, due);
     make_due(&db);
-    engine.tick(&db, &client, &Settings::default(), now_ms());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
     let sends = client.sends.lock().unwrap();
     assert_eq!(sends.len(), 1);
     assert_eq!(sends[0].0.project_root.as_deref(), Some(new_root));
@@ -1275,8 +1292,9 @@ async fn without_a_tool_provider_that_reads_code_map_and_verify_are_skipped_and_
     make_due(&db);
     // One run of a project at a time: a round per task.
     for _ in 0..3 {
-        engine.tick(&db, &client, &Settings::default(), now_ms());
-        settled(&engine).await;
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+            .settled(&engine)
+            .await;
     }
     assert_eq!(
         schedules(&db),
@@ -1319,11 +1337,20 @@ async fn a_code_reading_run_reads_with_the_tool_provider_that_reads_code_whateve
     client.catalog = Ok(vec![("cat", &["code.read/v1"][..])]);
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
+    let (dispatch, fence) = DispatchFence::observe(&client);
     let (task, _) = engine
-        .run_now(&db, &client, &Settings::default(), PROJECT, "verify", None)
+        .run_now(
+            &db,
+            &dispatch,
+            &Settings::default(),
+            PROJECT,
+            "verify",
+            None,
+        )
         .unwrap();
+    drop(dispatch);
     assert_eq!(task, "swe:verify");
-    settled(&engine).await;
+    fence.settled(&engine).await;
     let sends = client.sends.lock().unwrap();
     assert_eq!(sends.len(), 1);
     let plan = sends[0].1.plan.as_ref().expect("a plan");
@@ -1348,17 +1375,19 @@ async fn a_started_run_without_a_reader_ends_as_skipped_not_failed() {
     client.providers = Vec::new();
     let client = Arc::new(client);
     engine.see_project(&db, PROJECT, root, profile(), &Settings::default(), 1);
+    let (dispatch, fence) = DispatchFence::observe(&client);
     engine
         .run_now(
             &db,
-            &client,
+            &dispatch,
             &Settings::default(),
             PROJECT,
             "map-memories",
             None,
         )
         .unwrap();
-    settled(&engine).await;
+    drop(dispatch);
+    fence.settled(&engine).await;
     let run: (String, Option<String>, Option<String>, Option<String>) = db
         .with_connection(|conn| {
             conn.query_row(
@@ -1506,11 +1535,13 @@ async fn a_coding_projects_schedule_and_run_keep_their_vector() {
             cron::next_due(default_schedule("classify-memories"), now)
         )
     );
-    engine.tick(&db, &client, &settings, now);
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
     assert!(client.children().is_empty());
-    engine.tick(&db, &client, &settings, first.3.unwrap());
-    settled(&engine).await;
+    DispatchFence::tick(&engine, &db, &client, &settings, first.3.unwrap())
+        .settled(&engine)
+        .await;
     assert_eq!(client.children().len(), 1);
     assert_eq!(
         runs(&db),

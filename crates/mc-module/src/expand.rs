@@ -15,8 +15,7 @@ use cortexkit_role_compaction::read::{Entry, Role, SessionRef};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::client::RunnerClient;
-use crate::reads;
+use crate::reads::{self, EntryReader};
 use crate::summary::chunk;
 
 /// The most a range answer shows, in tokens.
@@ -305,7 +304,7 @@ fn verbose_label(entry: &Entry) -> String {
 /// session's summaries cover: messages after it are still in view, so a
 /// range never shows them again. A tag call naming a number in
 /// `numbers_unknown` is answered without asking the runner again.
-pub async fn run<C: RunnerClient>(
+pub async fn run<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     limits: reads::Limits,
@@ -348,7 +347,7 @@ pub struct NumbersUnknown<'a> {
     pub summarized: bool,
 }
 
-async fn by_tag<C: RunnerClient>(
+async fn by_tag<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     limits: reads::Limits,
@@ -378,7 +377,7 @@ async fn by_tag<C: RunnerClient>(
     })
 }
 
-async fn by_message<C: RunnerClient>(
+async fn by_message<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     limits: reads::Limits,
@@ -408,7 +407,7 @@ async fn by_message<C: RunnerClient>(
     Ok(lines.join("\n"))
 }
 
-async fn range<C: RunnerClient>(
+async fn range<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     limits: reads::Limits,
@@ -484,7 +483,7 @@ async fn range<C: RunnerClient>(
     Ok(out.join("\n"))
 }
 
-async fn verbose_range<C: RunnerClient>(
+async fn verbose_range<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     limits: reads::Limits,

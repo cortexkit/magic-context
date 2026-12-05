@@ -211,8 +211,9 @@ impl Session {
                 // the same refusal for those tags with or without the record,
                 // and keeping it honours the compaction contract's rule that
                 // ck-mc never asks the runner for those tags again.
+                let reader = self.read_wait.reader(client);
                 crate::expand::run(
-                    client,
+                    &reader,
                     &self.key,
                     self.limits,
                     input,
@@ -224,6 +225,7 @@ impl Session {
                     },
                 )
                 .await
+                .map_err(|error| tool_read_failure(error, reader.retry_remaining()))
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -623,7 +625,8 @@ impl Session {
         let archived = if missing.is_empty() {
             Vec::new()
         } else {
-            match crate::reads::by_tags_placed(client, &self.key, missing, self.limits).await {
+            let reader = self.read_wait.reader(client);
+            match crate::reads::by_tags_placed(&reader, &self.key, missing, self.limits).await {
                 Ok(entries) => entries,
                 Err(crate::reads::TagsRead::NumbersUnknown(refused)) => {
                     self.numbers_unknown_tags.extend(refused.iter().copied());
@@ -632,7 +635,9 @@ impl Session {
                         self.summaries_cover_numbers(),
                     ));
                 }
-                Err(crate::reads::TagsRead::Failed(error)) => return Err(error),
+                Err(crate::reads::TagsRead::Failed(error)) => {
+                    return Err(tool_read_failure(error, reader.retry_remaining()));
+                }
             }
         };
         let find = |tag: u64| {
@@ -729,4 +734,21 @@ impl Session {
         // the work land now rather than hold it for a run that cannot start.
         self.features.summarizer && (self.summarizing || self.floor_lift_ready(settings))
     }
+}
+
+fn tool_read_failure(mut error: String, remaining: Option<std::time::Duration>) -> String {
+    if let Some(wait) = remaining {
+        // Round up so the suggested call does not land before the deadline.
+        let (unit, label) = if wait.as_secs() < 120 {
+            (1, "second")
+        } else {
+            (60, "minute")
+        };
+        let amount = wait.as_nanos().div_ceil(unit * 1_000_000_000);
+        let plural = if amount == 1 { "" } else { "s" };
+        error.push_str(&format!(
+            "\nThe runner cannot serve this read now; try again in about {amount} {label}{plural}."
+        ));
+    }
+    error
 }

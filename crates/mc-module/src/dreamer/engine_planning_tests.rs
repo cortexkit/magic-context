@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rusqlite::params;
 
 use super::*;
-use crate::dreamer::run::tests::reading_client;
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, reading_client};
 use crate::dreamer::task::Task;
 
 const PROJECT: &str = "pj-planning";
@@ -65,13 +65,9 @@ async fn run_once(
     db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))
         .unwrap();
     let client = Arc::new(reading_client(&["p/a"], &[]));
-    engine.tick(db, &client, &settings, now);
-    for _ in 0..500 {
-        if engine.is_idle_for_tests() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    DispatchFence::tick(&engine, db, &client, &settings, now)
+        .settled(&engine)
+        .await;
     assert!(client.children().is_empty(), "{kind}");
     db.with_connection(|conn| {
         conn.query_row(

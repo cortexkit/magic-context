@@ -4,7 +4,7 @@
 
 use super::*;
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const PROJECT: &str = "dir:search-reader-test";
 
@@ -68,65 +68,60 @@ fn held_search(
     (search, pause)
 }
 
+async fn while_search_is_held<T>(
+    db: &Arc<ContextDb>,
+    root: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let (search, crate::context_db::SearchPause { reached, release }) = held_search(db, root);
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (finished, completion) = std::sync::mpsc::channel();
+    // A runtime thread might itself get stuck in the search. An independent
+    // watchdog then drops `release` to unblock it, but the test still fails.
+    let watchdog = std::thread::spawn(move || {
+        reached
+            .recv_timeout(Duration::from_secs(60))
+            .expect("search must reach its held SQLite read");
+        entered.send(()).unwrap();
+        completion
+            .recv_timeout(Duration::from_secs(60))
+            .expect("foreground work must complete while the search read is held");
+        release.send(()).unwrap();
+    });
+    waiting.await.expect("search never entered its held read");
+    let result = work.await;
+    let _ = finished.send(());
+    watchdog.join().unwrap();
+    assert!(search.await.unwrap().is_ok());
+    result
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_sessions_memory_read_answers_while_a_search_reads() {
     let (_dir, db, root, memory) = store();
-    let (search, crate::context_db::SearchPause { reached, release }) = held_search(&db, &root);
-    let reached =
-        tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(10)))
-            .await
-            .unwrap();
-    assert!(reached.is_ok(), "the search never read");
-    // Let the search go on after three seconds, whatever happens here, so a
-    // read that waits for it still finishes.
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
-        let _ = release.send(());
-    });
     let mut asking = Session::tools_only(&route("asking", &root), Some(db.clone()));
-    let asked = Instant::now();
-    let answer = asking
-        .tool(
-            &Client::default(),
-            &Settings::default(),
-            "ctx_memory",
-            &json!({"action": "get", "ids": [memory]}),
-        )
-        .await
-        .unwrap();
-    let waited = asked.elapsed();
+    let answer = while_search_is_held(&db, &root, async {
+        asking
+            .tool(
+                &Client::default(),
+                &Settings::default(),
+                "ctx_memory",
+                &json!({"action": "get", "ids": [memory]}),
+            )
+            .await
+            .unwrap()
+    })
+    .await;
     assert!(answer.contains("one row per memory"), "{answer}");
-    assert!(waited < Duration::from_secs(2), "waited {waited:?}");
-    releaser.join().unwrap();
-    assert!(search.await.unwrap().is_ok());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_search_waiting_for_the_store_leaves_the_runtime_free() {
     let (_dir, db, root, _) = store();
-    let (search, crate::context_db::SearchPause { reached, release }) = held_search(&db, &root);
-    let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Hold the search's read for three seconds after it starts.
-    let releaser = {
-        let paused = Arc::clone(&paused);
-        std::thread::spawn(move || {
-            if reached.recv_timeout(Duration::from_secs(10)).is_ok() {
-                paused.store(true, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(Duration::from_secs(3));
-            }
-            let _ = release.send(());
-        })
-    };
-    // This runtime has one thread. While the test sleeps, the search starts
-    // and waits on its read; the sleep still ends on time.
-    let asked = Instant::now();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let slept = asked.elapsed();
-    assert!(
-        paused.load(std::sync::atomic::Ordering::SeqCst),
-        "the search was not waiting during the sleep"
-    );
-    assert!(slept < Duration::from_secs(1), "slept {slept:?}");
-    assert!(search.await.unwrap().is_ok());
-    releaser.join().unwrap();
+    // The test and a separately scheduled task must both get the only
+    // runtime thread before the search is released.
+    while_search_is_held(&db, &root, async {
+        tokio::spawn(async {}).await.unwrap();
+    })
+    .await;
 }

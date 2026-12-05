@@ -503,8 +503,9 @@ async fn r3_a_join_does_not_wait_for_or_read_the_move_journal() {
                 done.send(()).unwrap();
             });
             finished
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("the join finished while a journal change was open");
+                // Linux: <0.48 s; Windows Arm estimate at 25x: 12 s.
+                .recv_timeout(std::time::Duration::from_secs(600))
+                .expect("the join must commit without acquiring the held journal lock");
         })
         .unwrap();
     // A corrupt journal file: the next join still moves every row.

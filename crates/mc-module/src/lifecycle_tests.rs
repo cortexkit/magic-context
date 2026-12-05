@@ -135,6 +135,9 @@ mod transcript_behind_tests;
 #[path = "session_named_read_tests.rs"]
 mod named_read_tests;
 
+#[path = "runner_read_retry_tests.rs"]
+mod runner_read_retry_tests;
+
 #[path = "compaction_limits_tests.rs"]
 mod compaction_limits_tests;
 
@@ -214,6 +217,8 @@ struct Client {
     /// `session.applied_view` fails as a call does when the connection to
     /// the runner drops.
     fail_applied_view: Mutex<bool>,
+    applied_view_reads: Mutex<usize>,
+    applied_view_errors: Mutex<VecDeque<crate::client::ClientError>>,
     capabilities: crate::runner_capabilities::RunnerCapabilities,
     descriptions: Mutex<VecDeque<Result<Value, crate::client::ClientError>>>,
     /// Every `session.send` on the session's own route, in order.
@@ -329,6 +334,10 @@ impl RunnerClient for Client {
         &self,
         _: &SessionRef,
     ) -> Result<AppliedViewAnswer, crate::client::ClientError> {
+        *self.applied_view_reads.lock().unwrap() += 1;
+        if let Some(error) = self.applied_view_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         if *self.fail_applied_view.lock().unwrap() {
             return Err(crate::client::ClientError::new("connection lost"));
         }
@@ -1101,22 +1110,21 @@ fn lifecycle_context_writes_wait_briefly_for_an_external_writer() {
     let db = ContextDb::create_for_tests(&path).unwrap();
     let blocker = rusqlite::Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let start = std::time::Instant::now();
-    let held = db.with_connection(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
-            .map_err(|error| error.to_string())
+    // Check the busy policy on the same connection that takes the write
+    // below; the scheduler can delay either side of an elapsed-time check.
+    let wait_ms: i64 = db.with_connection(|conn| {
+        conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap()
     });
-    let waited = start.elapsed();
-    assert!(held.is_err(), "a held write lock was not reported");
-    // A collision waits a little, as the plugin's own writes do, instead
-    // of failing at once; a stuck writer stalls the thread only that long.
     assert!(
-        waited >= std::time::Duration::from_millis(200),
-        "gave up after {waited:?}"
+        (200..2_000).contains(&wait_ms),
+        "the shared context writer must use a brief busy retry timeout: {wait_ms} ms"
     );
-    assert!(
-        waited < std::time::Duration::from_secs(2),
-        "a held lock stalled the worker for {waited:?}"
+    let held = db.with_connection(|conn| conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK"));
+    assert_eq!(
+        held.unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy),
+        "a held write lock must be reported as busy"
     );
     blocker.execute_batch("ROLLBACK").unwrap();
     assert!(db
@@ -1186,7 +1194,23 @@ async fn lifecycle_revert_removes_summary_rows_and_raw_search_rows() {
     with_summary(&mut session, dir.path(), "removed");
     session.index.extend(vec![text(1, "a"), text(2, "removed")]);
     session.db.as_ref().unwrap().with_connection(|conn| {
-        crate::search::messages::index(conn, "mock", "s1", session.index.entries()).unwrap()
+        crate::search::messages::index(conn, "mock", "s1", session.index.entries()).unwrap();
+        // Count writes on both connections, not just the final state: an
+        // unchanged final row would not reveal a redundant write.
+        conn.execute_batch("CREATE TABLE write_tally (operation TEXT NOT NULL)")
+            .unwrap();
+        for (table, name) in [
+            ("compartments", "summary"),
+            ("message_history_source", "message"),
+        ] {
+            for operation in ["INSERT", "UPDATE", "DELETE"] {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER count_{name}_{operation} AFTER {operation} ON {table} \
+                     BEGIN INSERT INTO write_tally VALUES ('{name}:{operation}'); END;"
+                ))
+                .unwrap();
+            }
+        }
     });
     *client.entries.lock().unwrap() = vec![text(1, "a")];
     let mut request = notice(&session, 1, Some(cursor(&text(1, "a"))));
@@ -1196,8 +1220,9 @@ async fn lifecycle_revert_removes_summary_rows_and_raw_search_rows() {
     session.notice(&client, &settings, request).await;
     // Notice invalidates summary state immediately; raw search cleanup now
     // runs on the independent indexer and is fenced only for this assertion.
+    let client = Arc::new(client);
     let search = crate::search::background::Background::new(
-        Arc::new(client),
+        client.clone(),
         dir.path().join("context.db"),
         session.db.as_ref().unwrap().message_index.clone(),
     );
@@ -1208,6 +1233,31 @@ async fn lifecycle_revert_removes_summary_rows_and_raw_search_rows() {
     assert!(db.compartments("mock", "s1").unwrap().is_empty());
     let removed: u64 = db.with_connection(|conn| conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE session_id = 's1' AND message_id = 'removed'", [], |row| crate::store::read_unsigned(row, 0))).unwrap();
     assert_eq!(removed, 0);
+    let writes = db.with_connection(|conn| {
+        let mut query = conn
+            .prepare("SELECT operation FROM write_tally ORDER BY operation")
+            .unwrap();
+        query
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    });
+    assert_eq!(
+        writes,
+        [
+            "message:DELETE",
+            "message:DELETE",
+            "message:INSERT",
+            "summary:DELETE"
+        ]
+    );
+    let reads = client.reads.lock().unwrap();
+    assert_eq!(reads.len(), 2);
+    assert!(matches!(reads[0].select, Select::Mids { .. }));
+    assert!(matches!(reads[1].select, Select::After { .. }));
+    assert_eq!(*client.applied_view_reads.lock().unwrap(), 0);
+    assert!(client.offered.lock().unwrap().is_empty());
 }
 
 #[test]

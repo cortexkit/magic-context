@@ -47,6 +47,7 @@ impl Session {
             render_failed: Default::default(),
             conditions: conditions_of(request),
             limits: crate::reads::Limits::from_setup(request.limits.as_ref()),
+            read_wait: Default::default(),
             window_over_budget: false,
             warned_no_prompt: false,
             notes: Default::default(),
@@ -603,8 +604,10 @@ impl Session {
         self.log_pack_at_setup(route);
         let before = self.runner_reads.counts();
         let late = std::mem::take(&mut self.late_statements);
+        self.read_wait.begin_setup();
         self.set_up(client, settings, route, request, features)
             .await;
+        self.read_wait.end_setup();
         if !self.summaries_unread {
             self.wrapup_timer_ready = true;
             self.restore_wrapup_progress(crate::summary::account_wait::now_ms());

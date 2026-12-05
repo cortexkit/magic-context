@@ -125,6 +125,14 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
     use subc_transport::{authenticate_server, read_frame, write_frame, ConnectionInfo, Endpoint};
     use tokio::net::TcpListener;
 
+    const RETRY_DEADLINE: Duration = Duration::from_secs(2);
+    // This only guards the accepted loopback socket's authentication, which
+    // does real socket work and takes about 0.01 s on Linux. It is separate
+    // from the retry deadline, which runs on paused Tokio time. The limit is
+    // generous because it can only end a test that would hang, and the slowest
+    // CI machine (emulated Windows Arm) runs about 25 times slower than Linux.
+    const AUTH_WATCHDOG: Duration = Duration::from_secs(120);
+
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("connection.json");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -150,7 +158,7 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
                 &info.key,
                 &info.daemon_id,
                 &info.daemon_ver,
-                Duration::from_secs(2),
+                AUTH_WATCHDOG,
             )
             .await
             .unwrap();
@@ -159,6 +167,9 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
     );
     let consumer = consumer.unwrap();
     let mut wire = wire;
+    // Connection and authentication above are real socket work. Only the
+    // route retry/deadline timers below use the paused clock.
+    tokio::time::pause();
     for expected_back in [Some(false), None] {
         let mut opens = 0;
         let start = tokio::time::Instant::now();
@@ -169,34 +180,91 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
             BindIdentity::new("test", "core"),
             br#"{"method":"persona.workspace_document"}"#.to_vec(),
             CallOptions {
-                route_retry_deadline: Duration::from_secs(2),
+                route_retry_deadline: RETRY_DEADLINE,
                 ..CallOptions::default()
             },
         );
         tokio::pin!(call);
+        let route_retry = CallOptions::default().route_retry;
         let result = loop {
-            tokio::select! {
-                result = &mut call => break result,
-                frame = read_frame(&mut wire) => {
-                    let request = frame.unwrap().unwrap();
-                    let body: Value = serde_json::from_slice(&request.body).unwrap();
-                    let (ty, reply) = match body["op"].as_str() {
-                        Some("server.describe") => (FrameType::Response, json!({"op":"server.describe", "protocol_ver":PROTOCOL_VERSION, "subc_ops":[], "capabilities":[], "connected_clients":1})),
-                        Some("route.open") => {
-                            opens += 1;
-                            let mut refusal = json!({"code":"target_unavailable", "message":"core is disabled"});
-                            if let Some(expected) = expected_back {
-                                refusal["detail"] = json!({"expected_back":expected});
-                            }
-                            (FrameType::Error, refusal)
-                        }
-                        _ => panic!("unexpected request: {body}"),
-                    };
-                    let flags = Flags::new(false, Priority::Interactive, false).with_daemon_origin();
-                    let reply = Frame::build(ty, flags, 0, 0, request.header.corr, serde_json::to_vec(&reply).unwrap()).unwrap();
-                    write_frame(&mut wire, &reply).await.unwrap();
+            // Hold automatic advancement throughout real socket work. A fresh
+            // waker observes each reply's arrival, after which the test alone
+            // advances the retry timer that the call has just registered.
+            let hold_clock = hold_outcome_clock();
+            let request = tokio::select! {
+                biased;
+                result = &mut call => {
+                    drop(hold_clock);
+                    break result;
+                }
+                frame = read_frame(&mut wire) => frame.unwrap().unwrap(),
+            };
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let mut terminal_open = false;
+            let mut transient_open = false;
+            let (ty, reply) = match body["op"].as_str() {
+                Some("server.describe") => (
+                    FrameType::Response,
+                    json!({"op":"server.describe", "protocol_ver":PROTOCOL_VERSION, "subc_ops":[], "capabilities":[], "connected_clients":1}),
+                ),
+                Some("route.open") => {
+                    opens += 1;
+                    terminal_open = expected_back.is_some();
+                    transient_open = expected_back.is_none();
+                    let mut refusal =
+                        json!({"code":"target_unavailable", "message":"core is disabled"});
+                    if let Some(expected) = expected_back {
+                        refusal["detail"] = json!({"expected_back":expected});
+                    }
+                    (FrameType::Error, refusal)
+                }
+                _ => panic!("unexpected request: {body}"),
+            };
+            let flags = Flags::new(false, Priority::Interactive, false).with_daemon_origin();
+            let reply = Frame::build(
+                ty,
+                flags,
+                0,
+                0,
+                request.header.corr,
+                serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+            let response_wake = Arc::new(OutcomeWake::default());
+            if let std::task::Poll::Ready(result) = poll_outcome_call(call.as_mut(), &response_wake)
+            {
+                drop(hold_clock);
+                break result;
+            }
+            write_frame(&mut wire, &reply).await.unwrap();
+            response_wake.0.notified().await;
+            if let std::task::Poll::Ready(result) = poll_outcome_call(call.as_mut(), &response_wake)
+            {
+                drop(hold_clock);
+                break result;
+            }
+            assert!(
+                !terminal_open,
+                "terminal route-open remained pending after its refusal"
+            );
+            if transient_open {
+                let advance = if opens == 1 {
+                    // Jitter keeps the first retry between half the base and
+                    // the base, so this reaches it without waiting on the OS.
+                    route_retry.base
+                } else {
+                    RETRY_DEADLINE.saturating_sub(start.elapsed())
+                };
+                tokio::time::advance(advance).await;
+                response_wake.0.notified().await;
+                if let std::task::Poll::Ready(result) =
+                    poll_outcome_call(call.as_mut(), &response_wake)
+                {
+                    drop(hold_clock);
+                    break result;
                 }
             }
+            drop(hold_clock);
         };
         let error = result.unwrap_err();
         assert_eq!(
@@ -216,14 +284,47 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
         }
         if expected_back.is_some() {
             assert_eq!(opens, 1);
-            assert!(
-                start.elapsed() < Duration::from_secs(1),
-                "took {:?}",
-                start.elapsed()
-            );
+            assert_eq!(start.elapsed(), Duration::ZERO);
         } else {
             assert!(opens > 1);
-            assert!(start.elapsed() >= Duration::from_secs(2));
+            // The paused clock can observe the one-millisecond timer tick that
+            // follows the deadline; no physical elapsed time is involved.
+            assert!(
+                (RETRY_DEADLINE..=RETRY_DEADLINE + Duration::from_millis(1))
+                    .contains(&start.elapsed()),
+                "retry deadline took {:?}",
+                start.elapsed()
+            );
         }
     }
+}
+
+#[derive(Default)]
+struct OutcomeWake(tokio::sync::Notify);
+
+impl std::task::Wake for OutcomeWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+fn poll_outcome_call<F: std::future::Future>(
+    call: std::pin::Pin<&mut F>,
+    wake: &Arc<OutcomeWake>,
+) -> std::task::Poll<F::Output> {
+    let waker = std::task::Waker::from(wake.clone());
+    let mut context = std::task::Context::from_waker(&waker);
+    call.poll(&mut context)
+}
+
+fn hold_outcome_clock() -> tokio::sync::oneshot::Sender<()> {
+    let (release, hold) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = hold.blocking_recv();
+    });
+    release
 }

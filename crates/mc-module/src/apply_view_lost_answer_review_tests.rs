@@ -5,14 +5,6 @@
 use super::*;
 use crate::test_log::capture;
 
-/// Milliseconds since the Unix epoch, by the wall clock.
-fn wall_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
 /// The acceptance sentence and view fields recorded for `view`.
 fn accepted_line(view: &View) -> String {
     let cut = view
@@ -221,8 +213,12 @@ async fn lost_answer_review_a_view_confirmed_after_a_restart_logs_its_acceptance
 async fn lost_answer_review_a_view_first_taken_when_offered_again_is_not_dated_before_that() {
     let mut logs = capture();
     let (mut session, client, settings, view) = handed_without_answer().await;
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    let offered_again = wall_ms();
+    // Make the recorded first handover distinguishable from the reoffer,
+    // even if the runner takes the reoffer in the same wall-clock tick.
+    let first_handover = 1;
+    assert!(session.unconfirmed[0].handed_over_ms.is_some());
+    session.unconfirmed[0].handed_over_ms = Some(first_handover);
+    let offered_again = crate::session::user_commands::wall_now();
     notice_reporting(&mut session, &client, &settings, 1, None).await;
     assert_eq!(offers_of(&client, view.version), 2, "offered again");
     assert!(

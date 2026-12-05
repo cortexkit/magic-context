@@ -109,6 +109,109 @@ class TimingPatterns(unittest.TestCase):
         self.assert_matches(ELAPSED.rstrip() + ' // see "timing-ok: not a directive"', [(2, "elapsed-bound")])
 
 
+class RustTimingPatterns(unittest.TestCase):
+    def assert_rust(self, body, expected, *, attr="#[tokio::test]", imports=""):
+        source = f"{imports}\n{attr}\nasync fn example() {{\n{body}\n}}\n"
+        hits, errors = GUARD["scan_rust"](source)
+        self.assertEqual(errors, [])
+        self.assertEqual([(hit.line - 3, hit.kind) for hit in hits], expected)
+
+    def test_rust_elapsed_bounds(self):
+        for body in (
+            "let started = Instant::now();\nassert!(started.elapsed() < Duration::from_secs(2));",
+            "let started = SystemTime::now();\nassert!(SystemTime::now().duration_since(started).unwrap() < budget);",
+            "let started = Instant::now();\nassert!(Instant::now() - started < budget);",
+            "let started = Instant::now();\nlet cost = started.elapsed();\nassert_eq!(cost, cap);",
+        ):
+            with self.subTest(body=body):
+                self.assert_rust(body, [(body.count("\n") + 1, "elapsed-bound")])
+
+    def test_rust_elapsed_logging_and_clock_fixtures_are_not_bounds(self):
+        self.assert_rust("let started = Instant::now();\nlet cost = started.elapsed();\n"
+                         'assert!(rows < 10, "took {cost:?}");\nassert_eq!(count(cost), 2);', [])
+        self.assert_rust("let start = Instant::now();\nassert_eq!(ready_at(start + budget - slack), false);", [])
+        self.assert_rust("let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();\n"
+                         "assert_eq!(render(epoch), expected);", [])
+
+    def test_rust_sleep_before_assertion(self):
+        for sleep, imports in (
+            ("std::thread::sleep(delay);", ""),
+            ("tokio::time::sleep(\n    delay,\n).await;", ""),
+            ("sleep(delay).await;", "use tokio::time::{sleep, timeout};"),
+        ):
+            with self.subTest(sleep=sleep):
+                self.assert_rust(sleep + "\nassert_eq!(count(), 0);", [(1, "sleep-before-assert")], imports=imports)
+
+    def test_rust_sleep_without_a_later_assertion_or_with_a_readiness_signal(self):
+        for body in (
+            "assert!(ready());\nstd::thread::sleep(delay);",
+            "while !ready() { tokio::time::sleep(delay).await; }\nassert!(ready());",
+            "tokio::time::sleep(delay).await;\n" + "action();\n" * 8 + "assert!(ready());",
+            "tokio::time::sleep(delay).await;\ntokio::time::timeout(limit, ready()).await.unwrap();\nassert!(got_it());",
+        ):
+            with self.subTest(body=body):
+                self.assert_rust(body, [])
+
+    def test_rust_timeout_expiry_is_the_result(self):
+        for body in (
+            "assert!(tokio::time::timeout(delay, ready()).await.is_err());",
+            "assert!(matches!(rx.recv_timeout(delay), Err(_)));",
+            "tokio::time::timeout(delay, ready()).await.unwrap_err();",
+            "tokio::time::timeout(delay, std::future::pending::<()>()).await.unwrap_err();",
+            "assert!(tokio::time::timeout(delay, ready()).await.ok().is_none());",
+            "let result = tokio::time::timeout(delay, ready()).await;\nassert!(result.is_err());",
+            "let early = tokio::time::timeout(delay, ready()).await.is_ok();\nassert!(!early);",
+            "let error = rx.recv_timeout(delay).is_err();\nassert!(error);",
+            'match rx.recv_timeout(delay) { Err(_) => (), Ok(_) => panic!("arrived early"), }',
+        ):
+            with self.subTest(body=body):
+                self.assert_rust(body, [(1, "timed-negative")])
+
+    def test_rust_watchdogs_and_inner_errors_do_not_match(self):
+        for body in (
+            'let got = tokio::time::timeout(limit, ready()).await.expect("ready");\nassert!(got.is_none());',
+            "tokio::time::timeout(limit, fallible()).await.unwrap().unwrap_err();",
+            "assert!(!tokio::time::timeout(limit, ready()).await.is_err());",
+            "assert!(!matches!(rx.recv_timeout(delay), Err(_)));",
+            "assert_eq!(rx.recv_timeout(limit).is_err(), false);",
+            "let result = rx.recv_timeout(limit);\nassert!(!result.is_err());",
+            "if let Err(_) = rx.recv_timeout(limit) { panic!() }",
+            'match rx.recv_timeout(limit) { Ok(_) => (), Err(_) => panic!("never arrived"), }',
+        ):
+            with self.subTest(body=body):
+                self.assert_rust(body, [])
+        timer = "async fn timer() { tokio::time::timeout(limit, std::future::pending::<()>()).await.unwrap_err(); }"
+        self.assertEqual(GUARD["scan_rust"](timer, whole_file=True), ([], []))
+
+    def test_rust_paused_clock_is_local_and_can_resume(self):
+        waits = ("let started = tokio::time::Instant::now();\n"
+                 "tokio::time::sleep(delay).await;\nassert!(started.elapsed() < cap);\n"
+                 "assert!(tokio::time::timeout(delay, ready()).await.is_err());")
+        self.assert_rust(waits, [], attr="#[tokio::test(start_paused = true)]")
+        self.assert_rust("tokio::time::pause();\n" + waits, [])
+        self.assert_rust("tokio::time::resume();\n" + waits, [(3, "sleep-before-assert"), (4, "elapsed-bound"),
+                         (5, "timed-negative")], attr="#[tokio::test(start_paused = true)]")
+        self.assert_rust(waits + "\ntokio::time::pause();", [(2, "sleep-before-assert"), (3, "elapsed-bound"),
+                         (4, "timed-negative")])
+        self.assert_rust("let runtime = tokio::runtime::Builder::new_current_thread().start_paused(true).build().unwrap();\n"
+                         "runtime.block_on(async {\n" + waits + "\n});", [])
+
+    def test_rust_tokio_pause_does_not_control_os_clocks(self):
+        self.assert_rust("let start = std::time::Instant::now();\nstd::thread::sleep(delay);\n"
+                         "assert!(start.elapsed() >= delay);\nassert!(rx.recv_timeout(delay).is_err());",
+                         [(2, "sleep-before-assert"), (3, "elapsed-bound"), (4, "timed-negative")],
+                         attr="#[tokio::test(start_paused = true)]")
+
+    def test_rust_literals_and_exemptions(self):
+        self.assert_rust('let example = r#" } tokio::time::sleep(delay).await; assert!(ready()) "#;\n'
+                         '/* /* nested comment */ std::thread::sleep(delay); */\n'
+                         "let c = '}'; // std::thread::sleep(delay);\nassert!(ready());\n"
+                         "std::thread::sleep(delay); // timing-ok: The fixture needs a native clock.\n"
+                         "assert!(ready());", [])
+        _, errors = GUARD["scan_rust"]("#[test] fn sample() { rx.recv_timeout(delay); // timing-ok:\n}")
+        self.assertEqual(errors, [1])
+
+
 class TimingRatchet(unittest.TestCase):
     path = "packages/plugin/src/new.test.tsx"
 
@@ -183,6 +286,26 @@ class TimingRatchet(unittest.TestCase):
         result = self.check({})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"{path}:1: time.sleep(1)", result.stderr)
+
+    def test_rust_test_sources_are_scanned_but_not_production_and_other_crates(self):
+        cases = {
+            "crates/demo/src/lib.rs": "fn production() { std::thread::sleep(delay); assert!(ready()); }\n"
+                                      "#[cfg(test)] mod inline {\nfn helper() { std::thread::sleep(delay); assert!(ready()); }\n}\n"
+                                      '#[cfg(test)]\n#[path = "fixtures.rs"]\nmod fixture;\n',
+            "crates/demo/src/fixtures.rs": "fn helper() { std::thread::sleep(delay); assert!(ready()); }",
+            "crates/demo/src/writer_tests.rs": "fn helper() { std::thread::sleep(delay); assert!(ready()); }",
+            "crates/demo/tests/scenario.rs": "#[test] fn test() { std::thread::sleep(delay); assert!(ready()); }",
+            "crates_old/demo/tests/old.rs": "#[test] fn test() { std::thread::sleep(delay); assert!(ready()); }",
+        }
+        for path, source in cases.items():
+            self.write(path, source)
+        result = self.check({})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        for path in list(cases)[1:-1]:
+            self.assertIn(f"{path}:1:", result.stderr)
+        self.assertIn("crates/demo/src/lib.rs:3:", result.stderr)
+        self.assertNotIn("crates/demo/src/lib.rs:1:", result.stderr)
+        self.assertNotIn("old.rs", result.stderr)
 
 
 if __name__ == "__main__":

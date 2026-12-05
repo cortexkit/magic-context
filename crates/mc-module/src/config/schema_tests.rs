@@ -1,7 +1,7 @@
 //! `assets/settings-schema.json` against the daemon's rules, the keys today's
 //! readers take, and the settings documented on the module page.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 use subc_client_rs::config::{Layer, LayerValue, ValidationContext};
@@ -497,6 +497,56 @@ fn model_maps_take_the_model_keys_todays_lookup_matches() {
             "{pointer}"
         );
     }
+}
+
+#[test]
+fn only_model_keyed_maps_declare_the_model_ref_key_kind() {
+    #[cfg(feature = "managed-settings")]
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(feature = "managed-settings")]
+    let declaration = super::Loader::with_user_path(temp.path().join("magic-context.jsonc"))
+        .managed(temp.path())
+        .config_declaration()
+        .unwrap();
+    #[cfg(feature = "managed-settings")]
+    let schema = &declaration.schema;
+    #[cfg(not(feature = "managed-settings"))]
+    let schema = schema_value();
+
+    let mut nodes = Vec::new();
+    walk(schema, String::new(), &mut nodes);
+    let key_kinds: BTreeMap<_, _> = nodes
+        .iter()
+        .filter_map(|(path, node)| node.get("x-ck-key-kind").map(|kind| (path.as_str(), kind)))
+        .collect();
+    println!(
+        "Schema x-ck-key-kind by settings path: {}",
+        json!(key_kinds)
+    );
+    let model_ref = json!("model_ref");
+    assert_eq!(
+        key_kinds,
+        BTreeMap::from([
+            ("/execute_threshold_percentage", &model_ref),
+            ("/execute_threshold_tokens", &model_ref),
+            ("/keep_reasoning_tokens", &model_ref),
+            ("/prompt_surface/models", &model_ref),
+        ])
+    );
+}
+
+#[test]
+fn model_key_kind_keeps_provider_wildcards_in_settings() {
+    let view = review(json!({
+        "keep_reasoning_tokens": {"openai/*": 3000},
+        "prompt_surface": {"models": {"openai/*": "light"}}
+    }))
+    .expect("the daemon's schema rules accept provider wildcard keys");
+    assert_eq!(view.effective["keep_reasoning_tokens"]["openai/*"], 3000);
+    assert_eq!(
+        view.effective["prompt_surface"]["models"]["openai/*"],
+        "light"
+    );
 }
 
 #[test]

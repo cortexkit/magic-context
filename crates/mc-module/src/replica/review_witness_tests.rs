@@ -121,6 +121,8 @@ fn gives_up_once(attempts: i32) -> bool {
 /// lock for a moment while a message arrives. The message is good; the
 /// store was only busy. It must apply once the store is free, not be
 /// recorded as rejected and skipped for good.
+// The test retries on a real interval because the fixture cannot hold the
+// independent writer through stream setup until replica apply hits the lock.
 #[tokio::test]
 async fn a_store_busy_for_a_moment_never_skips_a_good_message() {
     let hub = InMemoryHub::new();

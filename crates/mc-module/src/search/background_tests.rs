@@ -56,6 +56,7 @@ impl Fake {
     fn mark(&self, from: Option<u64>) -> Mark {
         Mark {
             limits: crate::reads::Limits::default(),
+            read_wait: Default::default(),
             newest: self.cursor(),
             from,
             reconcile: None,

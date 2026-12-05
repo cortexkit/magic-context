@@ -25,6 +25,7 @@ pub(super) struct Script {
     at: Instant,
     sends: Mutex<Vec<i64>>,
     empty_reads: Mutex<Vec<i64>>,
+    empty_read: tokio::sync::Notify,
     waits: Mutex<Vec<i64>>,
     result_entered: tokio::sync::Notify,
     result_release: tokio::sync::Semaphore,
@@ -47,6 +48,7 @@ impl Script {
 
     pub(super) fn record_empty(&self) {
         self.empty_reads.lock().unwrap().push(self.at_ms());
+        self.empty_read.notify_one();
     }
 
     pub(super) async fn finish_child(&self) {
@@ -120,6 +122,7 @@ impl Fixture {
             at: Instant::now(),
             sends: Mutex::default(),
             empty_reads: Mutex::default(),
+            empty_read: Default::default(),
             waits: Mutex::default(),
             result_entered: Default::default(),
             result_release: tokio::sync::Semaphore::new(0),
@@ -252,6 +255,22 @@ impl Fixture {
             &key.session,
         );
         module.stop_session(key, "stop-wrapup".into()).await;
+    }
+}
+
+async fn hang_guard<T>(message: &str, work: impl std::future::Future<Output = T>) -> T {
+    // The test clock is held at the scenario's deadline. A separate
+    // watchdog fails a stuck exchange without advancing any product timer.
+    let (release, waiting) = std::sync::mpsc::channel::<()>();
+    let watchdog =
+        tokio::task::spawn_blocking(move || waiting.recv_timeout(Duration::from_secs(300)));
+    tokio::select! {
+        biased;
+        _ = watchdog => panic!("{message}"),
+        result = work => {
+            drop(release);
+            result
+        }
     }
 }
 
@@ -404,34 +423,31 @@ async fn quiet_wrapup_timer_allows_stretch_rest_and_only_the_result_wakes_it() {
     f.command(&module).await;
     f.mode(Mode::BlockedResult);
     tokio::time::advance(Duration::from_secs(10 * 60)).await;
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-        if module.stretches_quiet_for_test() {
-            break;
+    hang_guard("the armed deadline keeps only the session live", async {
+        // A worker barrier is itself activity and would wake the writer.
+        while !module.stretches_quiet_for_test() {
+            tokio::task::yield_now().await;
         }
-    }
-    assert!(
-        module.stretches_quiet_for_test(),
-        "the armed deadline keeps only the session live"
-    );
+    })
+    .await;
     tokio::time::advance(Duration::from_secs(2 * 60)).await;
-    f.script.result_entered.notified().await;
+    hang_guard(
+        "the retry did not reach its held result",
+        f.script.result_entered.notified(),
+    )
+    .await;
     assert!(
         module.stretches_quiet_for_test(),
         "dispatch is not chat activity"
     );
     f.mode(Mode::Publish);
     f.script.result_release.add_permits(1);
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-        if !module.stretches_quiet_for_test() {
-            break;
+    hang_guard("a finished run must wake the writer", async {
+        while module.stretches_quiet_for_test() {
+            tokio::task::yield_now().await;
         }
-    }
-    assert!(
-        !module.stretches_quiet_for_test(),
-        "a finished run still wakes the writer"
-    );
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -651,7 +667,6 @@ async fn quiet_wrapup_stop_answers_before_a_parked_worker_can_checkpoint() {
     use crate::agent_data::journal::{Cut, Moving, MovingState};
     use crate::agent_data::{Host, Park};
     use cortexkit_role_agent_data::step::Step;
-    use futures_util::FutureExt;
 
     let f = Fixture::new(Mode::Empty).await;
     let module = f.start().await;
@@ -678,19 +693,11 @@ async fn quiet_wrapup_stop_answers_before_a_parked_worker_can_checkpoint() {
             });
         })
         .unwrap();
-    let mut stop = std::pin::pin!(f.stop(&module));
-    let mut answered = false;
-    for _ in 0..32 {
-        if stop.as_mut().now_or_never().is_some() {
-            answered = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        answered,
-        "the worker has not checkpointed or exited its move park"
-    );
+    hang_guard(
+        "stop waited for the parked worker to checkpoint",
+        f.stop(&module),
+    )
+    .await;
     assert!(!f.saved().wrapup_retry.unwrap().stopped());
     module
         .journal()
@@ -772,7 +779,6 @@ async fn quiet_wrapup_cold_stop_checks_only_the_saved_target() {
 async fn quiet_wrapup_stop_for_a_cold_moving_chat_answers_and_applies_on_abort() {
     use crate::agent_data::journal::{Cut, Moving, MovingState};
     use cortexkit_role_agent_data::step::Step;
-    use futures_util::FutureExt;
 
     let f = Fixture::new(Mode::Empty).await;
     let module = f.start().await;
@@ -800,19 +806,7 @@ async fn quiet_wrapup_stop_for_a_cold_moving_chat_answers_and_applies_on_abort()
             });
         })
         .unwrap();
-    let mut stop = std::pin::pin!(next.stop(&cold));
-    let mut answered = false;
-    for _ in 0..32 {
-        if stop.as_mut().now_or_never().is_some() {
-            answered = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        answered,
-        "the answer must not wait for the move or a clock deadline"
-    );
+    hang_guard("stop waited for the cold move to finish", next.stop(&cold)).await;
     assert!(
         !next.saved().wrapup_retry.unwrap().stopped(),
         "no state writes under the hold"
@@ -918,11 +912,15 @@ async fn quiet_wrapup_restart_keeps_saved_try_and_fires_past_deadline_once() {
         if pause == 0 {
             next.at(&restarted, 6 * MS_PER_MINUTE - 1).await;
             assert!(next.script.empty_reads.lock().unwrap().is_empty());
-            next.at(&restarted, 6 * MS_PER_MINUTE).await;
-        } else {
-            tokio::task::yield_now().await;
-            next.idle(&restarted).await;
+            tokio::time::advance(Duration::from_millis(1)).await;
         }
+        hang_guard("the restored retry did not finish", async {
+            next.script.empty_read.notified().await;
+            // The read marks dispatch, not completion. The run stays
+            // counted until the worker handles its result.
+            while restarted.retry_test_barrier(next.key()).await {}
+        })
+        .await;
         assert_eq!(
             *next.script.empty_reads.lock().unwrap(),
             [pause.max(6 * MS_PER_MINUTE)]

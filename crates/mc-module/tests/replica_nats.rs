@@ -8,11 +8,11 @@
 //! A local run may skip if `nats-server` is not on PATH. CI sets
 //! `MC_REQUIRE_NATS_SERVER`, which makes a missing server an error.
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_nats::jetstream;
 use async_trait::async_trait;
@@ -24,6 +24,10 @@ use mc_module::replica::nats::{Fault, HubStream, JetStream, NatsHub, STREAM_FULL
 use mc_module::replica::seal::{OpenInput, Opened, SealError, SealInput, Sealed, Sealer};
 use mc_module::replica::wire::{decode, encode};
 use mc_module::replica::Replica;
+
+// Failure-only watchdog. Both NATS cases together took 4.25 s on Linux;
+// at 25x on Windows Arm that is 106.25 s, including the server restart.
+const WATCHDOG: Duration = Duration::from_secs(6_000);
 
 /// The `nats-server` on PATH, if there is one.
 fn nats_server() -> Option<PathBuf> {
@@ -73,7 +77,7 @@ impl Server {
         server
     }
 
-    /// Start the process and wait until it takes connections.
+    /// Start the process. The NATS client's first flush confirms it is ready.
     fn run(&mut self) {
         let child = Command::new(&self.binary)
             .arg("-c")
@@ -83,11 +87,6 @@ impl Server {
             .spawn()
             .unwrap();
         self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            assert!(Instant::now() < deadline, "nats-server never listened");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     fn stop(&mut self) {
@@ -105,12 +104,17 @@ impl Server {
     /// that reconnects for as long as it is needed.
     async fn hub(&self) -> jetstream::Context {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = async_nats::ConnectOptions::new()
-            .retry_on_initial_connect()
-            .connect(self.url())
-            .await
-            .unwrap();
-        jetstream::with_domain(client, "hub")
+        tokio::time::timeout(WATCHDOG, async {
+            let client = async_nats::ConnectOptions::new()
+                .retry_on_initial_connect()
+                .connect(self.url())
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            jetstream::with_domain(client, "hub")
+        })
+        .await
+        .expect("nats-server never completed its first flush")
     }
 }
 
@@ -183,6 +187,7 @@ impl Sealer for Plain {
 /// One computer: its store, and its engine on the live hub.
 struct Computer {
     db: Arc<ContextDb>,
+    hub: Arc<NatsHub>,
     replica: Replica,
     _dir: tempfile::TempDir,
 }
@@ -191,15 +196,16 @@ impl Computer {
     async fn new(server: &Server, n: u8) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(ContextDb::create(&dir.path().join("context.db")).unwrap());
-        let hub = NatsHub::new(Arc::new(JetStream::new(server.hub().await)));
+        let hub = Arc::new(NatsHub::new(Arc::new(JetStream::new(server.hub().await))));
         let replica = Replica::new(
             Arc::clone(&db),
-            Arc::new(hub),
+            hub.clone(),
             Arc::new(Plain),
             format!("{n:x}").repeat(32),
         );
         Self {
             db,
+            hub,
             replica,
             _dir: dir,
         }
@@ -261,30 +267,44 @@ impl MoveStatus for Installed {
     }
 }
 
-/// Run both computers' rounds until `done` holds, for at most a minute. A
-/// round may fail meanwhile (the server restarting, a consumer made again);
-/// the last failure of each is shown if `done` never holds.
-async fn exchange(computers: [&Computer; 2], done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut failures: [Option<String>; 2] = [None, None];
+/// Publish one local change, then consume through that position. The round
+/// returns after applying the delivered messages, not just seeing them on NATS.
+async fn exchange(source: &Computer, destination: &Computer, seq: u64, contents: &[&str]) {
     let gate = HubGate::new(Arc::new(Installed));
-    loop {
-        for (computer, failure) in computers.iter().zip(failures.iter_mut()) {
-            if let Err(error) = computer.replica.round(&gate, Some(TEST_HUB)).await {
-                *failure = Some(error);
+    let mut failures: [Option<String>; 2] = [None, None];
+    let transfer = tokio::time::timeout(WATCHDOG, async {
+        loop {
+            match source.replica.round(&gate, Some(TEST_HUB)).await {
+                Ok(Some(_)) => break,
+                Ok(None) => panic!("the installed hub refused the round"),
+                Err(error) => failures[0] = Some(error),
             }
         }
-        if done() {
-            return;
+        assert_eq!(source.hub.info().await.unwrap().last_seq, seq);
+        while destination.replica.position().unwrap() < seq {
+            // Wait for delivery on an existing consumer. A lost consumer also
+            // wakes arrival; the next round starts another at the stored position.
+            if !destination
+                .hub
+                .starts_consumer(destination.replica.position().unwrap())
+                .await
+            {
+                destination.hub.arrival().await;
+            }
+            match destination.replica.round(&gate, Some(TEST_HUB)).await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the installed hub refused the round"),
+                Err(error) => failures[1] = Some(error),
+            }
         }
-        assert!(
-            Instant::now() < deadline,
-            "the computers never agreed: {:?} / {:?}; last failures {failures:?}",
-            computers[0].contents(),
-            computers[1].contents()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    })
+    .await;
+    assert!(
+        transfer.is_ok(),
+        "never exchanged message {seq}: {failures:?}"
+    );
+    assert_eq!(destination.replica.position().unwrap(), seq);
+    assert_eq!(destination.contents(), contents);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -304,35 +324,26 @@ async fn two_stores_share_a_create_an_edit_and_a_delete_and_go_on_after_a_restar
     let b = Computer::new(&server, 2).await;
 
     a.remember("The parser rejects empty input.");
-    exchange([&a, &b], || {
-        b.contents() == ["The parser rejects empty input."]
-    })
-    .await;
+    exchange(&a, &b, 1, &["The parser rejects empty input."]).await;
 
     b.edit(
         "The parser rejects empty input.",
         "The parser rejects empty and blank input.",
     );
-    exchange([&a, &b], || {
-        a.contents() == ["The parser rejects empty and blank input."]
-    })
-    .await;
+    exchange(&b, &a, 2, &["The parser rejects empty and blank input."]).await;
 
     a.forget("The parser rejects empty and blank input.");
-    exchange([&a, &b], || b.contents().is_empty()).await;
+    exchange(&a, &b, 3, &[]).await;
 
     server.stop();
     server.run();
     b.remember("Releases need one reviewer.");
-    exchange([&a, &b], || a.contents() == ["Releases need one reviewer."]).await;
+    exchange(&b, &a, 4, &["Releases need one reviewer."]).await;
     a.edit(
         "Releases need one reviewer.",
         "Releases need two reviewers.",
     );
-    exchange([&a, &b], || {
-        b.contents() == ["Releases need two reviewers."]
-    })
-    .await;
+    exchange(&a, &b, 5, &["Releases need two reviewers."]).await;
     assert_eq!(a.contents(), b.contents());
 }
 

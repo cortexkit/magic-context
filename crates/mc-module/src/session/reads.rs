@@ -1,6 +1,7 @@
 //! Transcript reads from the runner and the index they keep current.
 
 use super::*;
+use crate::reads::EntryReader;
 
 impl Session {
     /// Log a failed call to the runner's compaction ops. A
@@ -94,12 +95,17 @@ impl Session {
                 return true;
             }
             let request = self.limits.after(after, None, Detail::Compact);
-            let page = client.read(&self.key, request).await;
-            self.count_read(page.as_ref().ok().map(|page| page.entries.len()));
+            let reader = self.read_wait.reader(client);
+            let page = reader.read_entries(&self.key, request).await;
+            if !reader.skipped() {
+                self.count_read(page.as_ref().ok().map(|page| page.entries.len()));
+            }
             let page = match page {
                 Ok(page) => page,
                 Err(error) => {
-                    self.runner_call_failed("session.entries", &error);
+                    if !reader.wait_logged() {
+                        self.runner_call_failed("session.entries", &error);
+                    }
                     return false;
                 }
             };
@@ -200,6 +206,7 @@ impl Session {
     pub(crate) fn search_mark(&mut self) -> crate::search::background::Mark {
         crate::search::background::Mark {
             limits: self.limits,
+            read_wait: self.read_wait.handle(),
             newest: self.index.cursor(),
             from: self.search_dirty_from.take(),
             reconcile: self.search_reconcile_from.take(),
@@ -322,11 +329,14 @@ impl Session {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let read = crate::reads::named(client, &self.key, mids, self.limits, |mids| {
+            let reader = self.read_wait.reader(client);
+            let read = crate::reads::named(&reader, &self.key, mids, self.limits, |mids| {
                 Select::Mids { mids }
             })
             .await;
-            self.count_read(read.as_ref().ok().map(Vec::len));
+            if !reader.skipped() {
+                self.count_read(read.as_ref().ok().map(Vec::len));
+            }
             match read {
                 Ok(entries) => {
                     for entry in entries {
@@ -348,7 +358,8 @@ impl Session {
                     }
                 }
                 // The reader already logged a runner fault once for this read.
-                Err(error) if error.message.starts_with("runner fault:") => {}
+                Err(error)
+                    if reader.wait_logged() || error.message.starts_with("runner fault:") => {}
                 Err(error) => tracing::warn!(
                     session = %self.key.session,
                     ?error,
