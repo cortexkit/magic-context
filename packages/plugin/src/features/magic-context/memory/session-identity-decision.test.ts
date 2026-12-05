@@ -198,6 +198,7 @@ async function fakeEndpoint(directory: string) {
         reply: registeredReply(directory),
         calls: [] as Record<string, unknown>[],
         onRoute: (_route: Record<string, unknown>) => {},
+        beforeReply: undefined as (() => Promise<void>) | undefined,
     };
     function send(socket: Socket, request: EnvelopeHeader, body: unknown) {
         socket.write(
@@ -256,6 +257,7 @@ async function fakeEndpoint(directory: string) {
                     return;
                 }
                 const reply = structuredClone(fake.reply);
+                if (fake.beforeReply) await fake.beforeReply();
                 if (fake.delay)
                     await new Promise<void>((resolve) => {
                         const timer = setTimeout(() => {
@@ -434,12 +436,21 @@ describe("session identity decisions", () => {
             b = folder("b");
         rememberPinnedProjectIdentity(b, "pj-B");
         const fake = await fakeEndpoint(a);
-        fake.delay = 100;
+        const observed = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        fake.beforeReply = () => {
+            observed.resolve();
+            return release.promise;
+        };
         const pending = awaitSessionIdentityDecision("pending", a, {
             connectionFile: fake.connectionFile,
         });
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        expect(readSessionIdentityDecision("pending", b)?.identity).toBe("pj-B");
+        await Promise.race([observed.promise, pending]);
+        try {
+            expect(readSessionIdentityDecision("pending", b)?.identity).toBe("pj-B");
+        } finally {
+            release.resolve();
+        }
         expect((await pending).identity).toBe("pj-B");
         expect(readRememberedProjectIdentity(a)?.identity).toBe(registeredProjectId);
         expect(readSessionIdentityDecision("pending", b)?.identity).toBe("pj-B");

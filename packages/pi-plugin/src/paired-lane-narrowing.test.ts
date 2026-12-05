@@ -5,6 +5,7 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { getMergedReasoningStrippedIds } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { pairedThinkingEdit } from "@magic-context/core/hooks/magic-context/paired-thinking-edit";
+import { isKnownAutocommit } from "@magic-context/core/shared/sqlite-helpers";
 import * as writeTiming from "@magic-context/core/shared/write-transaction-timing";
 import {
 	sessionMetaCollectionSelect,
@@ -100,29 +101,28 @@ async function fixture(sessionId: string) {
 it("turn-start pairing excludes session-wide tagging work from the write hold", async () => {
 	const f = await fixture("narrow-hold");
 	const holds: number[] = [];
+	let now = 0;
+	const clock = spyOn(performance, "now").mockImplementation(() => now);
 	const timing = spyOn(
 		writeTiming,
 		"logSlowWriteTransaction",
 	).mockImplementation((site, from) => {
 		if (site === "paired_thinking_edit") holds.push(performance.now() - from);
 	});
-	let delayed = false;
+	const adoptedOutsideWriter: boolean[] = [];
 	const restore = __test.setAfterFallbackAdoptionForTests(() => {
-		// Make session-wide preparation observably slower than the lock budget.
-		// It must still run, but never while a companion writer is held.
-		const until = performance.now() + 75;
-		while (performance.now() < until) {
-			/* synchronous preparation */
-		}
-		delayed = true;
+		// This preparation must not spend any of the paired writer's budget.
+		adoptedOutsideWriter.push(isKnownAutocommit(f.db));
+		now += 75;
 	});
 	try {
 		await f.pass();
-		expect(delayed).toBe(true);
+		expect(adoptedOutsideWriter).toEqual([true]);
 		expect(holds.length).toBeGreaterThan(0);
 		expect(Math.max(...holds)).toBeLessThan(50);
 	} finally {
 		restore();
+		clock.mockRestore();
 		timing.mockRestore();
 		f.close();
 	}

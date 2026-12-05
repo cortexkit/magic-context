@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations } from "../../features/magic-context/migrations";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { Database } from "../../shared/sqlite";
+import { observeSqliteBusy } from "../../shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     clearPersistedLkgSlotStrict,
@@ -187,6 +188,7 @@ describe("served marker durability", () => {
         let draining: string[] = [];
         let polls = 0;
         const errors: unknown[] = [];
+        jest.useFakeTimers();
         const stop = startLkgDurabilityPoll(
             db,
             () => {
@@ -202,7 +204,7 @@ describe("served marker durability", () => {
                 certified: false,
             });
             draining = ["s"];
-            await new Promise((resolve) => setTimeout(resolve, 1100));
+            jest.advanceTimersByTime(1000);
             expect(polls).toBe(1);
             expect(errors).toEqual([]);
             expect(checkLkgDurability(db, "s")).toEqual({ durable: true, servedCaptureId: 1 });
@@ -217,6 +219,7 @@ describe("served marker durability", () => {
             });
         } finally {
             stop();
+            jest.useRealTimers();
         }
     });
 
@@ -275,18 +278,23 @@ describe("served marker durability", () => {
 
     test("bounded busy acquisition loses certification without refusing the capture", () => {
         const root = createTestTempDirFromPath(join(tmpdir(), "served-marker-busy-"));
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+        );
         const db = fixture(join(root, "context.db"));
         const blocker = new Database(join(root, "context.db"));
         try {
             blocker.exec("BEGIN IMMEDIATE");
-            const started = performance.now();
+            probe.timeouts.length = 0;
             expect(recordServedCapture(db, "s", true)).toBeUndefined();
-            expect(performance.now() - started).toBeLessThan(2000);
+            expect(probe.timeouts).toEqual([25]);
+            expect(probe.errors).toEqual([expect.objectContaining({ code: "SQLITE_BUSY" })]);
             expect(readServedMarker(db, "s")).toBeUndefined();
         } finally {
             blocker.exec("ROLLBACK");
             blocker.close();
             for (const connection of databases.splice(0)) connection.close();
+            probe.restore();
             rmSync(root, { recursive: true, force: true });
         }
     });
@@ -405,13 +413,14 @@ describe("served marker durability", () => {
         });
         db.exec("DROP TRIGGER fail_marker");
         const errors: unknown[] = [];
+        jest.useFakeTimers();
         const stop = startLkgDurabilityPoll(
             db,
             () => ["s"],
             (error) => errors.push(error),
         );
         try {
-            await new Promise((resolve) => setTimeout(resolve, 1100));
+            jest.advanceTimersByTime(1000);
             expect(errors).toEqual([]);
             expect(checkLkgDurability(db, "s")).toEqual({ durable: true, servedCaptureId: 1 });
             expect(getSlot("s")?.servedCaptureId).toBe(1);
@@ -422,6 +431,7 @@ describe("served marker durability", () => {
             expect(db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
         } finally {
             stop();
+            jest.useRealTimers();
         }
     });
 
