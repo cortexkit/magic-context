@@ -10,7 +10,7 @@ use cortexkit_role_llm_runner::send::SendReply;
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const AWAITS: &str = "run-awaits-1112";
 const CODES: &str = "run-provider-code-1113";
@@ -246,13 +246,14 @@ fn waited_run(paid: bool, code: &str) -> RunResult {
     result
 }
 
-async fn observe_wait_run(client: Runner) -> (Result<bool, SummaryError>, serde_json::Value) {
+async fn observe_wait_run(
+    client: impl Into<Arc<Runner>>,
+) -> (Result<bool, SummaryError>, serde_json::Value) {
     use crate::summary::account_wait::TEST_NOW_MS;
     use serde_json::json;
-    use std::sync::Arc;
 
     let job = account_wait_send_tests::job();
-    let client = Arc::new(client);
+    let client = client.into();
     let temp = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&temp.path().join("context.db")).unwrap();
     let writer = crate::search::background::Background::new(
@@ -289,12 +290,15 @@ async fn observe_wait_run(client: Runner) -> (Result<bool, SummaryError>, serde_
     (result, observed)
 }
 
-async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
-    let (result, observed) = observe_wait_run(Runner {
+fn same_send_wait_runner(paid: bool) -> Runner {
+    Runner {
         selection_limit: 1,
         ..Runner::ended(waited_run(paid, "account_limit_exhausted"))
-    })
-    .await;
+    }
+}
+
+async fn same_send_wait(paid: bool) -> (SummaryError, serde_json::Value) {
+    let (result, observed) = observe_wait_run(same_send_wait_runner(paid)).await;
     (result.unwrap_err(), observed)
 }
 
@@ -303,8 +307,11 @@ async fn same_send_paid_wait_reaches_the_session_without_losing_the_account_hold
     use crate::summary::account_wait::Party;
 
     for paid in [false, true] {
-        let (error, _) = same_send_wait(paid).await;
-        let wait = match (paid, error) {
+        let client = Arc::new(same_send_wait_runner(paid));
+        let (result, _) = observe_wait_run(Arc::clone(&client)).await;
+        assert_eq!(*client.sends.lock().unwrap(), 1);
+        assert_eq!(*client.reports.lock().unwrap(), [Outcome::Cancelled]);
+        let wait = match (paid, result.unwrap_err()) {
             (false, SummaryError::AccountWait(wait))
             | (true, SummaryError::PaidThenWait { wait, .. }) => wait,
             (_, other) => panic!("wrong session result for paid={paid}: {other:?}"),
