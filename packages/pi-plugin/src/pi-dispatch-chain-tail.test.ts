@@ -85,7 +85,10 @@ test("chain tail encoding: non-vision results use the exact omitted-image separa
 			[{ ...result, content: [...result.content, image] }],
 			assistant,
 			[call],
-			{ ...model, input: ["text"] },
+			{
+				...model,
+				input: ["text"],
+			},
 		),
 	).toEqual([
 		{
@@ -161,5 +164,83 @@ test("chain tail encoding: hidden custom notices retain each Responses provider'
 			[],
 			model,
 		),
+	).toBeUndefined();
+});
+
+const ircNotice = {
+	role: "custom",
+	customType: "irc:incoming",
+	display: false,
+	attribution: "agent",
+	content: "<irc>\nIncoming IRC message from agent `peer`:\n\nstatus\n</irc>",
+};
+
+for (const api of [
+	"openai-codex-responses",
+	"openai-responses",
+	"azure-openai-responses",
+]) {
+	for (const [version, role] of [
+		["18.18.8", api === "openai-codex-responses" ? "developer" : "user"],
+		["18.18.9", "user"],
+		[undefined, "user"],
+	] as const) {
+		test(`chain tail encoding: an incoming IRC notice is ${role} on ${api} at ${version ?? "an unreadable version"}`, () => {
+			expect(
+				piEncodeChainTail(
+					[ircNotice],
+					assistant,
+					[],
+					{ ...model, api },
+					version,
+				),
+			).toEqual([
+				{
+					role,
+					content: [{ type: "input_text", text: ircNotice.content }],
+				},
+			]);
+		});
+	}
+}
+
+test("chain tail encoding: an interrupted empty assistant is skipped like the host", () => {
+	const interrupted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		errorMessage: "Interrupted by user",
+	};
+	expect(
+		piEncodeChainTail(
+			[result, interrupted, ircNotice],
+			assistant,
+			[call],
+			model,
+			"19.4.3",
+		),
+	).toEqual([
+		{
+			type: "function_call_output",
+			call_id: "call_1",
+			output: "first\nsecond",
+		},
+		{
+			role: "user",
+			content: [{ type: "input_text", text: ircNotice.content }],
+		},
+	]);
+});
+
+test("chain tail encoding: an interrupted assistant with request controls is kept", () => {
+	const interrupted = {
+		role: "assistant",
+		content: [],
+		stopReason: "aborted",
+		errorMessage: "Interrupted by user",
+		requestControls: { tool_removal: [] },
+	};
+	expect(
+		piEncodeChainTail([interrupted], assistant, [], model, "19.4.3"),
 	).toBeUndefined();
 });

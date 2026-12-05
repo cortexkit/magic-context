@@ -116,6 +116,7 @@ function injectedHeadIndex(messages: readonly unknown[]): number {
 export function piPreparedHistory(
 	messages: readonly unknown[],
 	model?: PiChatHistoryModel,
+	ompHostVersion?: string,
 ): PiPreparedHistory | undefined {
 	const snapshots: LkgInputSnapshot[] = [];
 	const responseIds: (string | undefined)[] = [];
@@ -159,6 +160,7 @@ export function piPreparedHistory(
 			object(renamed[index]) ?? assistant,
 			response.responseItems,
 			model,
+			ompHostVersion,
 		);
 		if (delta) prepared.continuation = { index, ...response, delta };
 	}
