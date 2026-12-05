@@ -480,6 +480,26 @@ impl Journal {
             .then(|| super::gate::SwitchHoldGuard::new(Arc::clone(&self.gate), token))
     }
 
+    /// Whether [`Self::hold_for_switch`] would refuse `names` now, without
+    /// taking a hold: an agent-data move in flight on any runner of a name,
+    /// a switch operation holding one, or a journal that can't be read. A
+    /// switch operation that takes no hold of its own (`wrapup.start`) asks
+    /// this, so it refuses `chat_held` exactly where `move.check` would.
+    pub(crate) fn held_against_switch(&self, names: &[(String, String)]) -> bool {
+        let current = self.contents.lock().expect("agent-data journal");
+        let Some(contents) = current.as_ref() else {
+            return true;
+        };
+        contents.sessions.iter().any(|entry| {
+            entry.moving.is_some()
+                && names.iter().any(|(harness, session)| {
+                    &entry.harness == harness && &entry.session == session
+                })
+        }) || names
+            .iter()
+            .any(|(harness, session)| self.gate.switch_held(harness, session))
+    }
+
     /// Turn a switch operation's holds into run holds, under the journal
     /// lock, so no agent-data step sees the names between the two kinds.
     pub(crate) fn upgrade_switch(&self, guard: &super::gate::SwitchHoldGuard) {

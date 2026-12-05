@@ -1,0 +1,22 @@
+{
+  "note": "recorded from wrapup_refusal, which maps every reason to its answer: the runner's transcript no longer holds the summarized history",
+  "refusal": {
+    "code": "not_ready",
+    "detail": {
+      "cause": "transcript_behind",
+      "retry": false
+    },
+    "message": "This chat has to run once before its history can be summarized."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

@@ -121,13 +121,31 @@ impl Session {
                 });
             }
         }
-        let total_messages = self
-            .accept_wrapup(settings, 0, None)
-            .map_err(|_| SwitchWrapupRefusal::SaveFailed)?;
+        let total_messages = self.accept_wrapup(settings, 0, None).map_err(|error| {
+            // Answered `not_ready` with `retry: true`; a store that keeps
+            // failing shows here and in `ck doctor`'s log read. Ids and the
+            // error's code only, never the store's text.
+            tracing::error!(
+                runner = %self.key.runner,
+                harness = %self.key.harness,
+                session = %self.key.session,
+                error = %error.code,
+                "ck-mc: harness switch: wrapup.start could not save the wrap-up target"
+            );
+            SwitchWrapupRefusal::SaveFailed
+        })?;
         Ok(SwitchWrapup::Scheduled {
             total_messages,
             fresh: true,
         })
+    }
+
+    /// The reason the runner gave when it refused this module as the chat's
+    /// summarizer, while the session stays suspended for it.
+    pub(crate) fn suspended_reason(&self) -> Option<String> {
+        self.suspended
+            .then(|| self.suspended_reason.clone())
+            .flatten()
     }
 
     /// Why commands can't act on the session now, one variant per condition
@@ -178,7 +196,9 @@ impl Session {
 #[derive(Debug)]
 pub(crate) enum SwitchWrapupAnswer {
     Done(SwitchWrapup),
-    Refused(SwitchWrapupRefusal),
+    /// Why it cannot start, and the runner's reason when the runner refused
+    /// this module as the chat's summarizer.
+    Refused(SwitchWrapupRefusal, Option<String>),
     /// No worker held the chat and the store has no saved state of it.
     Unknown,
     /// The move gate holds the chat: its own refusal.

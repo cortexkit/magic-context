@@ -9,6 +9,10 @@ use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer, SwitchWrap
 pub const SUMMARIZER_OFF: &str = "summarizer_off";
 pub const NO_SAFE_BOUNDARY: &str = "no_safe_boundary";
 pub const NOT_READY: &str = "not_ready";
+/// `summarizer_off`'s cause when the chat's runner refused this module as
+/// its summarizer (`compaction_not_permitted`), as opposed to a chat that
+/// never had one.
+pub const RUNNER_REFUSED: &str = "runner_refused";
 
 /// The params of `wrapup.start`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -86,7 +90,7 @@ pub(crate) fn wrapup_refusal(why: SwitchWrapupRefusal) -> Refusal {
         Why::Suspended => Refusal::new(
             SUMMARIZER_OFF,
             "The chat's runner does not let Magic Context summarize this chat.",
-            None,
+            Some(json!({"cause": RUNNER_REFUSED})),
         ),
         Why::SummarizerDisabled => Refusal::new(
             SUMMARIZER_OFF,
@@ -121,7 +125,17 @@ pub(crate) fn wrapup_answer(answer: SwitchWrapupAnswer) -> Result<Value, Refusal
         SwitchWrapupAnswer::Done(SwitchWrapup::NothingToDo { through_message_id }) => Ok(
             json!({"outcome": "nothing_to_do", "through_message_id": through_message_id}),
         ),
-        SwitchWrapupAnswer::Refused(why) => Err(wrapup_refusal(why)),
+        SwitchWrapupAnswer::Refused(why, reason) => {
+            let mut refusal = wrapup_refusal(why);
+            // The runner's own word for why it refused this module as the
+            // chat's summarizer, so the caller can tell its cases apart.
+            if let (Some(reason), Some(detail)) = (reason, refusal.detail.as_mut()) {
+                if why == SwitchWrapupRefusal::Suspended {
+                    detail["reason"] = reason.into();
+                }
+            }
+            Err(refusal)
+        }
         SwitchWrapupAnswer::Unknown => Err(Refusal::new(
             SESSION_UNKNOWN,
             "This module holds no saved state of this chat.",
@@ -136,8 +150,11 @@ pub(crate) fn wrapup_answer(answer: SwitchWrapupAnswer) -> Result<Value, Refusal
     }
 }
 
-/// `wrapup.start`. It takes no hold of its own: a chat the gate holds is
-/// refused with the gate's word, and a check running beside it is allowed.
+/// `wrapup.start`. It takes no hold of its own. A chat another operation of
+/// this module holds (a harness switch's check or move, or an agent-data
+/// move in flight) is refused `chat_held`, exactly where `move.check` would
+/// refuse it; a chat whose own move is recorded gets the gate's word
+/// (`session_moving`, `session_moved`).
 pub(super) async fn serve_wrapup<C>(
     module: &Module<C>,
     params: WrapupParams,
@@ -153,15 +170,18 @@ where
         return Ok(answer);
     }
     let key = params.chat.session_ref();
-    let gate = module.journal().gate();
-    if gate.switch_held(&key.harness, &key.session) {
+    let journal = module.journal();
+    if journal.held_against_switch(&[(key.harness.clone(), key.session.clone())]) {
         return Err(Refusal::new(
             CHAT_HELD,
-            "A move on this computer holds this chat; retry after it ends.",
+            "Another move holds this chat; retry after it ends.",
             None,
         ));
     }
-    gate.check(&key).map_err(|gated| gated.refusal())?;
+    journal
+        .gate()
+        .check(&key)
+        .map_err(|gated| gated.refusal())?;
     let answer = match tokio::time::timeout(WAIT, module.switch_wrapup(&key)).await {
         // The bring-up goes on in the chat's worker; the next call finds it.
         Err(_) => return Err(not_ready(
@@ -222,6 +242,12 @@ pub fn watch_params(body: &[u8]) -> Option<(bool, Result<Chat, Refusal>)> {
 /// One hint on a watching route: the chat whose `summarizer` object changed.
 pub fn hint_bytes(chat: &Chat) -> Vec<u8> {
     result_bytes(&json!({"hint": "summarizer", "chat": chat}))
+}
+
+/// The answer to `summarizer.unwatch`: whether a watch of the chat on this
+/// route was ended.
+pub fn unwatch_bytes(ended: bool) -> Vec<u8> {
+    result_bytes(&json!({ "unwatched": ended }))
 }
 
 /// What the watch compares to tell one change of the `summarizer` object

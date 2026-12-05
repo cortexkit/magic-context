@@ -12,7 +12,8 @@ fn every_reason_has_its_wire_word() {
     for why in Why::ALL {
         let refusal = wrapup_refusal(why);
         let expected = match why {
-            Why::NotCompacting | Why::Suspended | Why::SummarizerDisabled => (SUMMARIZER_OFF, None),
+            Why::NotCompacting | Why::SummarizerDisabled => (SUMMARIZER_OFF, None),
+            Why::Suspended => (SUMMARIZER_OFF, Some(json!({"cause": "runner_refused"}))),
             Why::NoSafeBoundary => (NO_SAFE_BOUNDARY, None),
             Why::TranscriptBehind => (
                 NOT_READY,

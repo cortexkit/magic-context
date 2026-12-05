@@ -1,0 +1,17 @@
+{
+  "refusal": {
+    "code": "session_unknown",
+    "message": "This module holds no saved state of this chat."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

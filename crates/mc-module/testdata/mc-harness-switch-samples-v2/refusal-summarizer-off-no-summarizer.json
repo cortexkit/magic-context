@@ -1,0 +1,17 @@
+{
+  "refusal": {
+    "code": "summarizer_off",
+    "message": "This chat's preset has no summarizer."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

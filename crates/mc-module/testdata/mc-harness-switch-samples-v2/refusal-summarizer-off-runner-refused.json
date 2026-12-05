@@ -1,0 +1,21 @@
+{
+  "refusal": {
+    "code": "summarizer_off",
+    "detail": {
+      "cause": "runner_refused",
+      "reason": "provider_mismatch"
+    },
+    "message": "The chat's runner does not let Magic Context summarize this chat."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "hint": {
+    "result": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "hint": "summarizer"
+    }
+  },
+  "request": {
+    "method": "summarizer.watch",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      }
+    }
+  }
+}

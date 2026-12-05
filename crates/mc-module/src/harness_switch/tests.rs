@@ -30,6 +30,10 @@ mod holds_and_cleanup_tests;
 mod setup_tests;
 #[path = "thalamus_tests.rs"]
 mod thalamus_tests;
+#[path = "wrapup_samples_tests.rs"]
+mod wrapup_samples_tests;
+#[path = "wrapup_service_tests.rs"]
+mod wrapup_service_tests;
 #[path = "wrapup_start_tests.rs"]
 mod wrapup_start_tests;
 use setup_tests::setup_request;
@@ -57,6 +61,20 @@ struct Lists {
     /// Transcript reads of a chat's worker, and whether they answer now.
     reads: AtomicUsize,
     reads_open: watch::Sender<bool>,
+    /// The chat's transcript as the runner serves it, whole, after the
+    /// ordinal a read asks from (empty unless a test sets it).
+    transcript: Mutex<Option<ReadPage>>,
+    /// Answers the next transcript reads get, one each, before the
+    /// transcript is served.
+    read_answers: Mutex<std::collections::VecDeque<Result<ReadPage, ClientError>>>,
+    /// Every transcript read's request, in order.
+    read_requests: Mutex<Vec<ReadRequest>>,
+    /// The refusal `session.applied_view` gets while set.
+    applied_refusal: Mutex<Option<ClientError>>,
+    /// How many `session.applied_view` reads were made.
+    applied_reads: AtomicUsize,
+    /// How many sends (a turn or a summary run) were asked for.
+    sends: AtomicUsize,
 }
 
 impl Default for Lists {
@@ -69,6 +87,12 @@ impl Default for Lists {
             applied: Mutex::default(),
             reads: AtomicUsize::new(0),
             reads_open: watch::channel(true).0,
+            transcript: Mutex::default(),
+            read_answers: Mutex::default(),
+            read_requests: Mutex::default(),
+            applied_refusal: Mutex::default(),
+            applied_reads: AtomicUsize::new(0),
+            sends: AtomicUsize::new(0),
         }
     }
 }
@@ -113,16 +137,32 @@ impl RunnerClient for Runner {
         crate::transport::decode_list_page(&serde_json::to_vec(&body).unwrap())
     }
 
-    // A chat's own runner calls, for a worker of the chats: an empty
-    // transcript, every view taken.
-    async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+    // A chat's own runner calls, for a worker of the chats: the transcript
+    // a test set (empty by default), every view taken.
+    async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
         self.0.reads.fetch_add(1, Ordering::SeqCst);
         let mut open = self.0.reads_open.subscribe();
         let _ = open.wait_for(|open| *open).await;
-        Ok(ReadPage::new(
-            vec![],
-            cortexkit_role_compaction::read::Head::new(),
-        ))
+        self.0.read_requests.lock().unwrap().push(request.clone());
+        if let Some(answer) = self.0.read_answers.lock().unwrap().pop_front() {
+            return answer;
+        }
+        let Some(whole) = self.0.transcript.lock().unwrap().clone() else {
+            return Ok(ReadPage::new(
+                vec![],
+                cortexkit_role_compaction::read::Head::new(),
+            ));
+        };
+        let after = match &request.select {
+            cortexkit_role_compaction::read::Select::After { after_ordinal, .. } => {
+                after_ordinal.unwrap_or(0)
+            }
+            _ => u64::MAX,
+        };
+        let mut page = whole;
+        page.entries.retain(|entry| entry.ordinal > after);
+        page.next_after = None;
+        Ok(page)
     }
     async fn apply_view(
         &self,
@@ -133,19 +173,27 @@ impl RunnerClient for Runner {
         Ok(ApplyViewAnswer::Accepted)
     }
     async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+        self.0.applied_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(refusal) = self.0.applied_refusal.lock().unwrap().clone() {
+            return Err(refusal);
+        }
         let mut answer = AppliedViewAnswer::default();
         answer.view = self.0.applied.lock().unwrap().clone();
         answer.applied_by = answer.view.as_ref().map(|_| crate::MODULE_ID.to_owned());
         Ok(answer)
     }
+    // A summary run a wrap-up starts fails at once: the tests here follow
+    // what the service answers, not the run.
     async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
-        unreachable!()
+        self.0.sends.fetch_add(1, Ordering::SeqCst);
+        Err(ClientError::new("the test runner sends nothing"))
     }
     async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
-        unreachable!()
+        self.0.sends.fetch_add(1, Ordering::SeqCst);
+        Err(ClientError::new("the test runner sends nothing"))
     }
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
-        unreachable!()
+        Err(ClientError::new("the test runner has no child"))
     }
 }
 
@@ -154,11 +202,14 @@ impl Router for Runner {
         &self,
         _: cortexkit_role_routing::select::SelectRequest,
     ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
-        unreachable!()
+        // No summary model: a summary run a wrap-up starts ends at once.
+        Err(crate::routing::RouteError {
+            code: "routing_unavailable".into(),
+            message: "the test runner routes nothing".into(),
+            detail: None,
+        })
     }
-    async fn report(&self, _: cortexkit_role_routing::report::ReportRequest) {
-        unreachable!()
-    }
+    async fn report(&self, _: cortexkit_role_routing::report::ReportRequest) {}
 }
 
 fn source() -> SessionRef {

@@ -72,3 +72,39 @@ async fn wrapup_start_refuses_an_unknown_or_held_chat() {
     assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
     assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
 }
+
+/// A chat an agent-data move holds (an install from another computer, on
+/// the chat's own runner or another runner of the same name) is refused
+/// `chat_held` by `wrapup.start`, exactly as `move.check` refuses it, and
+/// no worker is made for it.
+#[tokio::test]
+async fn wrapup_start_answers_an_agent_data_hold_as_a_check_does() {
+    let _serial = SERIAL.lock().await;
+    for runner in ["thalamus", "broca"] {
+        let fixture = Fixture::new();
+        fixture
+            .module
+            .journal()
+            .change(|contents| {
+                contents
+                    .session_mut(runner, "opencode2", "oc-synthetic")
+                    .moving = Some(crate::agent_data::journal::Moving {
+                    cut: "0123456789abcdef0123456789abcdef".into(),
+                    state: crate::agent_data::journal::MovingState::Frozen,
+                });
+            })
+            .unwrap();
+        let checked = fixture.call(MOVE_CHECK, &forward("c1")).await.unwrap_err();
+        let wrapped = fixture
+            .call(WRAPUP_START, &wrapup_params("w1"))
+            .await
+            .unwrap_err();
+        assert_eq!(checked.code, CHAT_HELD, "{runner}: {checked:?}");
+        assert_eq!(
+            (wrapped.code.as_str(), &wrapped.detail),
+            (checked.code.as_str(), &checked.detail),
+            "{runner}"
+        );
+        assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
+    }
+}

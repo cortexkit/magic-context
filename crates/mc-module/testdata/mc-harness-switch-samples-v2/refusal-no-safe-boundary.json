@@ -1,0 +1,18 @@
+{
+  "note": "recorded from wrapup_refusal, which maps every reason to its answer: with keep 0 the cut is after the newest message, so this module does not give it today",
+  "refusal": {
+    "code": "no_safe_boundary",
+    "message": "The chat's history cannot be cut at its newest message."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

@@ -123,6 +123,11 @@ pub struct Session {
     /// does no work on it, publishes nothing and answers rides with nothing,
     /// until the runner's next Setup for the session.
     suspended: bool,
+    /// The reason the runner gave with that refusal (`detail.reason`, a
+    /// reason code of the compaction contract such as `provider_mismatch`),
+    /// kept while the session stays suspended so the harness switch can
+    /// name it. Not saved, like `suspended` itself.
+    suspended_reason: Option<String>,
     /// The newest view the runner accepted (or took with a ride answer). The
     /// next view carries its edits forward.
     latest: Option<View>,

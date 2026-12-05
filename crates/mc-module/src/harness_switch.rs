@@ -57,7 +57,7 @@ use crate::routing::Router;
 
 pub mod list;
 mod wrapup;
-pub use wrapup::{hint_bytes, watch_params, ChatParams, WrapupParams};
+pub use wrapup::{hint_bytes, unwatch_bytes, watch_params, ChatParams, WrapupParams};
 use wrapup::{serve_wrapup, summarizer_read};
 pub(crate) use wrapup::{summarizer_subscribe, watch_loop};
 

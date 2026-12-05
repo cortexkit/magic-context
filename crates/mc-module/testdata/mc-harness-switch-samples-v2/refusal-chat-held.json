@@ -1,0 +1,17 @@
+{
+  "refusal": {
+    "code": "chat_held",
+    "message": "Another move holds this chat; retry after it ends."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

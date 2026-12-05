@@ -2433,16 +2433,9 @@ impl Handler {
             Ok(chat) => chat,
             Err(refusal) => return Some(refusal_outcome(refusal)),
         };
-        let name = format!("{}:{}:{}", chat.runner, chat.harness, chat.session);
         if !watch {
-            let ended = self
-                .switch_watches
-                .lock()
-                .expect("harness switch watches")
-                .remove(&(channel, name))
-                .is_some();
             return Some(HandlerOutcome::Response(
-                crate::harness_switch::result_bytes(&json!({"unwatched": ended})),
+                crate::harness_switch::unwatch_bytes(self.switch_unwatch(channel, &chat)),
             ));
         }
         let subscription =
@@ -2450,11 +2443,7 @@ impl Handler {
                 Ok(subscription) => subscription,
                 Err(refusal) => return Some(refusal_outcome(refusal)),
             };
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        self.switch_watches
-            .lock()
-            .expect("harness switch watches")
-            .insert((channel, name), stop);
+        let stopped = self.switch_watch_register(channel, &chat);
         let watching = crate::harness_switch::watch_loop(
             &self.module,
             &chat,
@@ -2467,6 +2456,35 @@ impl Handler {
             () = watching => {}
         }
         Some(HandlerOutcome::Streamed)
+    }
+
+    fn switch_watch_name(chat: &crate::harness_switch::Chat) -> String {
+        format!("{}:{}:{}", chat.runner, chat.harness, chat.session)
+    }
+
+    /// Record a `summarizer.watch` of `chat` on `channel`. The receiver
+    /// resolves when the watch must end: `summarizer.unwatch` of the chat on
+    /// this route, a newer watch of it there, or the channel bound again.
+    fn switch_watch_register(
+        &self,
+        channel: u16,
+        chat: &crate::harness_switch::Chat,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.switch_watches
+            .lock()
+            .expect("harness switch watches")
+            .insert((channel, Self::switch_watch_name(chat)), stop);
+        stopped
+    }
+
+    /// End the watch of `chat` on `channel`; whether there was one.
+    fn switch_unwatch(&self, channel: u16, chat: &crate::harness_switch::Chat) -> bool {
+        self.switch_watches
+            .lock()
+            .expect("harness switch watches")
+            .remove(&(channel, Self::switch_watch_name(chat)))
+            .is_some()
     }
 
     /// An `agent-data` request on `channel`, when that channel is a bound

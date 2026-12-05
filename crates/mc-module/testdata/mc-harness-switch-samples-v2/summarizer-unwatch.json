@@ -1,0 +1,22 @@
+{
+  "reply_when_not_watching": {
+    "result": {
+      "unwatched": false
+    }
+  },
+  "reply_when_watching": {
+    "result": {
+      "unwatched": true
+    }
+  },
+  "request": {
+    "method": "summarizer.unwatch",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      }
+    }
+  }
+}

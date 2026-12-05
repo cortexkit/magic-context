@@ -123,3 +123,56 @@ async fn only_prefrontal_binds_the_harness_switch_and_its_requests_go_to_the_ser
         .await;
     assert!(handler.harness_switch(5, &unknown_op()).await.is_none());
 }
+
+/// A `summarizer.watch` on a route ends on `summarizer.unwatch` of its chat
+/// there (which answers whether one was ended), and when the channel is
+/// bound again; a watch of another chat or on another route stays.
+#[tokio::test]
+async fn a_summarizer_watch_ends_on_unwatch_and_when_its_route_is_bound_again() {
+    let handler = handler();
+    let chat = |session: &str| crate::harness_switch::Chat {
+        harness: "opencode2".into(),
+        session: session.into(),
+        runner: "thalamus".into(),
+    };
+    handler
+        .on_bind(&bind(5, crate::MODULE_ID, reserved("prefrontal")))
+        .await;
+    let mut watched = handler.switch_watch_register(5, &chat("a"));
+    let mut other_chat = handler.switch_watch_register(5, &chat("b"));
+    let mut other_route = handler.switch_watch_register(6, &chat("a"));
+    assert!(handler.switch_unwatch(5, &chat("a")));
+    assert_eq!(
+        watched.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    assert!(!handler.switch_unwatch(5, &chat("a")));
+    assert_eq!(
+        other_chat.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    assert_eq!(
+        other_route.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    // The unwatch answer as the route sends it.
+    let body = wire::encode(
+        crate::harness_switch::SUMMARIZER_UNWATCH,
+        &json!({"chat": chat("b")}),
+    );
+    let (watch, named) = crate::harness_switch::watch_params(&body).unwrap();
+    assert!(!watch);
+    assert!(handler.switch_unwatch(5, &named.unwrap()));
+    assert_eq!(
+        other_chat.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    // Channel 6 is bound again (as any route): its watch ends.
+    handler
+        .on_bind(&bind(6, crate::MODULE_ID, reserved("prefrontal")))
+        .await;
+    assert_eq!(
+        other_route.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+}

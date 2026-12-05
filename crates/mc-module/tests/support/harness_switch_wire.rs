@@ -16,14 +16,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::wire;
-use mc_module::harness_switch::{MOVE_CHECK, MOVE_RUN, SERVICE_ID};
+use mc_module::harness_switch::{
+    MOVE_CHECK, MOVE_RUN, SERVICE_ID, SUMMARIZER_READ, SUMMARIZER_UNWATCH, SUMMARIZER_WATCH,
+    WRAPUP_START,
+};
 use mc_module::transport::EstablishedRefusal;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::{
     async_trait, BindDecision, CallOptions, ConsumerOptions, HandlerOutcome, ModuleHandler,
-    RequestCtx, RouteBindRequest, SubcConsumer,
+    RequestCtx, RouteBindRequest, SubcConsumer, SubscribeOptions,
 };
 use subc_protocol::manifest::{
     Concurrency, IdentityScope, ManagementOperation, ManagementOperationKind, ModuleManifest,
@@ -131,19 +134,72 @@ impl ModuleHandler for StandIn {
                 }
             }
         };
+        let target = RouteTarget::InternalService {
+            module_id: PROVIDER.into(),
+            service_id: SERVICE_ID.into(),
+        };
+        let identity = BindIdentity::new("prefrontal", "harness-switch");
+        let options = || CallOptions {
+            timeout: Duration::from_secs(60),
+            route_retry_deadline: Duration::from_secs(1),
+            ..CallOptions::default()
+        };
+        // A watch streams: open it, end it with `summarizer.unwatch` on the
+        // same route, and report the unwatch answer and how the stream ended.
+        if request["params"]["method"] == SUMMARIZER_WATCH {
+            let opened = consumer
+                .subscribe(
+                    target.clone(),
+                    identity.clone(),
+                    serde_json::to_vec(&request["params"]).unwrap(),
+                    SubscribeOptions::default(),
+                )
+                .await;
+            let answer = match opened {
+                Err(error) => json!({"failed": format!("{error:?}")}),
+                Ok(mut subscription) => {
+                    // The watch is recorded once ck-mc has handled the
+                    // request, which the subscription's opening does not
+                    // wait for: ask again (a bounded number of times) while
+                    // ck-mc answers that it ended no watch.
+                    let unwatch = wire::encode(SUMMARIZER_UNWATCH, &request["params"]["params"]);
+                    let mut reply = Err("not sent".to_owned());
+                    let mut attempts = 0;
+                    while attempts < 100 {
+                        attempts += 1;
+                        reply = consumer
+                            .call(target.clone(), identity.clone(), unwatch.clone(), options())
+                            .await
+                            .map(|bytes| String::from_utf8(bytes).unwrap())
+                            .map_err(|error| format!("{error:?}"));
+                        if reply
+                            .as_deref()
+                            .is_ok_and(|reply| reply.contains("\"unwatched\":true"))
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    // A bound on a broken stream only; a working one ends at once.
+                    let ended =
+                        tokio::time::timeout(Duration::from_secs(30), subscription.closed()).await;
+                    json!({
+                        "unwatch_reply": reply.unwrap_or_else(|error| error),
+                        "unwatch_attempts": attempts,
+                        "watch_ended_cleanly": matches!(ended, Ok(Ok(()))),
+                    })
+                }
+            };
+            return HandlerOutcome::Response(
+                serde_json::to_vec(&json!({"result": answer})).unwrap(),
+            );
+        }
         let reply = consumer
             .call(
-                RouteTarget::InternalService {
-                    module_id: PROVIDER.into(),
-                    service_id: SERVICE_ID.into(),
-                },
-                BindIdentity::new("prefrontal", "harness-switch"),
+                target,
+                identity,
                 serde_json::to_vec(&request["params"]).unwrap(),
-                CallOptions {
-                    timeout: Duration::from_secs(60),
-                    route_retry_deadline: Duration::from_secs(1),
-                    ..CallOptions::default()
-                },
+                options(),
             )
             .await;
         let answer = match reply {
@@ -396,6 +452,55 @@ async fn prefrontal_checks_and_moves_a_chat_over_the_real_wire_and_no_other_modu
 
     // Any other module is refused when the route is opened.
     let intruder = machine.drive("basal", MOVE_CHECK, &request).await;
+    assert_eq!(
+        intruder["bind_refused"]["code"], "caller_forbidden",
+        "{intruder}"
+    );
+}
+
+fn chat() -> Value {
+    json!({"harness": "opencode2", "session": "oc-synthetic", "runner": RUNNER})
+}
+
+/// The step-2 operations over the real wire, on the old chat before it
+/// moves: `wrapup.start`, `summarizer.read`, and a `summarizer.watch` that
+/// `summarizer.unwatch` on the same route ends. Any other module is refused
+/// when it opens the route for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the daemon and mock runner binaries; run through scripts/wire-gate.sh"]
+async fn prefrontal_calls_each_wrapup_operation_over_the_real_wire_and_no_other_module_may() {
+    let machine = Machine::start().await;
+    let wrapup = json!({"switch_id": "wire-switch-w", "chat": chat()});
+    let started = machine.drive("prefrontal", WRAPUP_START, &wrapup).await;
+    println!("wrapup.start: {started}");
+    // The mock runner hosts no session of this chat (it serves only the
+    // move list), so the bring-up's transcript read is refused
+    // `unknown_session`: a failed read, which a repeat may get past.
+    assert_eq!(started["refused"]["code"], "not_ready", "{started}");
+    assert_eq!(
+        started["refused"]["detail"],
+        json!({"retry": true}),
+        "{started}"
+    );
+
+    let read = machine
+        .drive("prefrontal", SUMMARIZER_READ, &json!({"chat": chat()}))
+        .await;
+    println!("summarizer.read: {read}");
+    let reply: Value = serde_json::from_str(read["reply"].as_str().unwrap()).unwrap();
+    assert!(reply["result"].is_object(), "{read}");
+
+    let watched = machine
+        .drive("prefrontal", SUMMARIZER_WATCH, &json!({"chat": chat()}))
+        .await;
+    println!("summarizer.watch: {watched}");
+    assert_eq!(
+        watched["unwatch_reply"], r#"{"result":{"unwatched":true}}"#,
+        "{watched}"
+    );
+    assert_eq!(watched["watch_ended_cleanly"], true, "{watched}");
+
+    let intruder = machine.drive("basal", WRAPUP_START, &wrapup).await;
     assert_eq!(
         intruder["bind_refused"]["code"], "caller_forbidden",
         "{intruder}"

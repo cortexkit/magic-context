@@ -2726,7 +2726,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         }
                                         SwitchWrapupAnswer::Done(done)
                                     }
-                                    Err(why) => SwitchWrapupAnswer::Refused(why),
+                                    Err(why) => {
+                                        SwitchWrapupAnswer::Refused(why, session.suspended_reason())
+                                    }
                                 }
                             }
                         };
