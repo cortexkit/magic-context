@@ -610,8 +610,9 @@ function consumeVisibleText(
  *   existing readings already decide it.
  *
  * Every accepted item text is a string built from the message's own blocks
- * and the stored R in the same reply, so a block Magic Context empties or
- * edits no longer matches.
+ * and the stored R in the same reply. So a block whose text this plugin
+ * replaced earlier in the pass (a drop placeholder, compressed old text, or
+ * cleared reasoning) no longer matches, and the reply is refused.
  */
 export function matchLiftedSpanAcrossItems(
 	content: readonly unknown[],
@@ -885,7 +886,8 @@ export function matchLiftedSpanAcrossItems(
 		blocked = false;
 		// A span still open at the end of this item (`endPiece` is set exactly
 		// when `endsOpen` is) starts a new crossing, or continues the one this
-		// item carried in. A fenced span ends at the border: the next item
+		// item carried in. A span in the fenced form (```thinking) ends at the
+		// border, because the host closes the fence there: the next item
 		// carries nothing in, so its crossing keeps one piece and is dropped
 		// below with every other crossing that never reached a second item.
 		if (endPiece === undefined) crossing = undefined;

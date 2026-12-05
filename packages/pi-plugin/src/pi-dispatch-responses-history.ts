@@ -366,8 +366,9 @@ export function piResponsesAssistantTexts(
 		}
 		const block = blocks[bound];
 		// No text block left for this item: an earlier item took them all, as
-		// when visible text and an open span share the first item and the
-		// next item holds nothing but the rest of the span.
+		// when visible text and an inline reasoning tag that is not closed yet
+		// share the first item and the next item holds only the rest of that
+		// reasoning.
 		if (!block || text === undefined) return acrossItems() ?? texts;
 		let signature: Record<string, unknown> | undefined;
 		try {
