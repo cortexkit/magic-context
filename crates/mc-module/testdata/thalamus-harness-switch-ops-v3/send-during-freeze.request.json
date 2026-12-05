@@ -1,0 +1,11 @@
+{
+  "method": "session.send",
+  "params": {
+    "model": {
+      "model": "claude-opus-5",
+      "provider": "anthropic"
+    },
+    "prompt": "After restart",
+    "send_id": "after-restart"
+  }
+}

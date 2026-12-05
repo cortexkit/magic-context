@@ -1,0 +1,4 @@
+{
+  "code": "harness_move_destination_not_fresh",
+  "message": "the destination session name is already held"
+}

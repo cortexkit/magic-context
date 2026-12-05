@@ -22,7 +22,7 @@ use crate::store::{Durable, Store};
 macro_rules! recording {
     ($name:literal) => {
         include_bytes!(concat!(
-            "../../testdata/thalamus-harness-switch-ops-v1/",
+            "../../testdata/thalamus-harness-switch-ops-v3/",
             $name
         ))
     };
@@ -64,19 +64,6 @@ fn inner(body: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&page).unwrap()
 }
 
-// Thalamus's pinned v1 list-page replies predate the ruling of 5 December
-// that the compaction-runner route answers bare (W1.1 of
-// `cortexkit-role-compaction`) and still carry `{"result": …}`. Thalamus
-// re-records them bare. Until those files are pinned, this test helper takes
-// the page out of the pinned envelope; the unwrap is the test's, and goes
-// (one line in `Replay`) when the new files arrive.
-fn unwrap_pinned(body: &[u8]) -> Vec<u8> {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Object(fields)) if fields.contains_key("result") => inner(body),
-        _ => body.to_vec(),
-    }
-}
-
 #[derive(Default)]
 struct Replay {
     replies: Mutex<VecDeque<Result<Vec<u8>, ClientError>>>,
@@ -111,7 +98,6 @@ impl RunnerClient for Arc<Replay> {
             .unwrap()
             .pop_front()
             .expect("extra page request")
-            .map(|reply| unwrap_pinned(&reply))
             .and_then(|reply| crate::transport::decode_list_page(&reply))
     }
 
@@ -169,9 +155,14 @@ async fn reader_takes_both_recorded_pages() {
 /// answer object itself (W1.1), so an envelope is not a page.
 #[test]
 fn a_page_in_a_result_envelope_is_refused_by_the_decoder() {
-    let error = crate::transport::decode_list_page(FIRST).unwrap_err();
+    let page: Value = serde_json::from_slice(FIRST).unwrap();
+    let enveloped = serde_json::to_vec(&json!({ "result": page })).unwrap();
+    let error = crate::transport::decode_list_page(&enveloped).unwrap_err();
     assert_eq!(error.code.as_deref(), Some("invalid_reply"));
-    assert!(crate::transport::decode_list_page(&inner(FIRST)).is_ok());
+    assert_eq!(
+        crate::transport::decode_list_page(FIRST).unwrap(),
+        FIRST.to_vec()
+    );
 }
 
 #[tokio::test]
@@ -210,56 +201,124 @@ async fn inner_pages_match_the_translate_list_and_recorded_requests() {
     assert_eq!(*replay.calls.lock().unwrap(), [first, last]);
 }
 
-#[tokio::test]
+/// Every list-page refusal Thalamus recorded, fed to the service as the
+/// runner's error frame: the outcome and words the caller gets, nothing
+/// written to either store, and no hold left.
+#[tokio::test(start_paused = true)]
 async fn recorded_refusals_map_to_gone_forbidden_or_unreadable() {
-    let cases: [(&str, &[u8], &str, Option<&str>); 6] = [
+    let _serial = SERIAL.lock().await;
+    let gone = "no longer has list";
+    let wrong_runner = "the request names the wrong runner for it, and repeating it will not help";
+    let not_served = "did not serve the page of list";
+    let cases: [(&str, &[u8], &str, Option<&str>, &str); 7] = [
         (
             "gone",
             recording!("list-gone.reply.json"),
-            "list_gone",
+            list::LIST_GONE,
             None,
+            gone,
         ),
         (
             "consumed",
             recording!("list-consumed.reply.json"),
-            "list_gone",
+            list::LIST_GONE,
             None,
+            gone,
         ),
         (
             "aborted",
             recording!("list-aborted.reply.json"),
-            "list_gone",
+            list::LIST_GONE,
             None,
+            gone,
         ),
         (
             "forbidden",
             recording!("list-forbidden.reply.json"),
-            "list_forbidden",
-            Some("caller_forbidden"),
+            list::LIST_FORBIDDEN,
+            Some("compaction_not_permitted"),
+            "does not let this module read list",
         ),
         (
             "invalid-limit",
             recording!("list-invalid-limit.reply.json"),
-            "list_unreadable",
+            list::LIST_UNREADABLE,
             Some("invalid_params"),
+            not_served,
         ),
         (
             "invalid-offset",
             recording!("list-invalid-offset.reply.json"),
-            "list_unreadable",
+            list::LIST_UNREADABLE,
             Some("invalid_params"),
+            not_served,
+        ),
+        (
+            "served by the destination",
+            recording!("broca-list-page.reply.json"),
+            list::LIST_UNREADABLE,
+            Some("harness_move_served_by_destination"),
+            wrong_runner,
         ),
     ];
-    for (name, body, code, cause) in cases {
-        let error = crate::transport::runner_refusal_from_wire_for_test(list::LIST_PAGE, body);
-        let refusal = read_list(&Replay::new([Err(error)])).await.unwrap_err();
+    let bytes = read_list(&Replay::payloads(1)).await.unwrap();
+    let request = list::parse(&bytes, &source(), &destination()).unwrap();
+    for (name, body, code, cause, words) in cases {
+        let refused = || {
+            Err(crate::transport::runner_refusal_from_wire_for_test(
+                list::LIST_PAGE,
+                body,
+            ))
+        };
+        let refusal = read_list(&Replay::new([refused()])).await.unwrap_err();
         assert_eq!(refusal.code, code, "{name}: {refusal:?}");
         assert_eq!(
             refusal.detail,
             cause.map(|code| json!({"cause": code})),
             "{name}"
         );
+        assert!(refusal.message.contains(words), "{name}: {refusal:?}");
+
+        let dir = fixture(&request);
+        let path = dir.path();
+        let module = service(path, Replay::new([refused()]));
+        let before = snapshot(path);
+        let through = settle(&module, MOVE_CHECK).await.unwrap_err();
+        assert_eq!(
+            (through.code, through.detail),
+            (refusal.code, refusal.detail),
+            "{name}"
+        );
+        assert_eq!(snapshot(path), before, "{name}");
+        let gate = module.journal().gate();
+        for chat in [source(), destination()] {
+            assert!(!gate.switch_held(&chat.harness, &chat.session), "{name}");
+            assert_eq!(gate.check(&chat.session_ref()), Ok(()), "{name}");
+        }
     }
+}
+
+/// The pinned recording is exactly Thalamus's v3 set: every file matches
+/// its sums line, and the sums file is the one Thalamus published.
+#[test]
+fn the_pinned_recording_is_thalamus_v3() {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/thalamus-harness-switch-ops-v3");
+    let sums = std::fs::read(root.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&sums)),
+        "882edcb8ca2c4230686857e2a2e0d5da171e6e24619e6bd001f05b2f2f0bc232"
+    );
+    let sums = String::from_utf8(sums).unwrap();
+    let mut named = 0;
+    for line in sums.lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
+        named += 1;
+    }
+    assert_eq!(named, 96);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), named + 1);
 }
 
 fn fixture(request: &MoveRequest) -> tempfile::TempDir {
@@ -460,44 +519,6 @@ async fn recorded_pages_reach_the_real_mover_through_the_service() {
     assert_eq!(pages.calls.lock().unwrap().len(), 4);
 }
 
-/// Thalamus's refusal of a list Model Runner serves, as recorded: the
-/// operation ends as a closed refusal (`list_unreadable`, the runner's code
-/// as the cause; the list was asked of the wrong runner, it is not gone),
-/// nothing is written to either store, and no hold stays.
-#[tokio::test(start_paused = true)]
-async fn a_list_served_by_the_destination_is_refused_by_thalamus_and_nothing_stays() {
-    let _serial = SERIAL.lock().await;
-    let body: &[u8] =
-        include_bytes!("../../testdata/thalamus-harness-switch-ops-v2/broca-list-page.reply.json");
-    let refused = || {
-        Err(crate::transport::runner_refusal_from_wire_for_test(
-            list::LIST_PAGE,
-            body,
-        ))
-    };
-    let refusal = read_list(&Replay::new([refused()])).await.unwrap_err();
-    assert_eq!(refusal.code, list::LIST_UNREADABLE, "{refusal:?}");
-    assert_eq!(
-        refusal.detail,
-        Some(json!({"cause": "harness_move_served_by_destination"}))
-    );
-
-    let bytes = read_list(&Replay::payloads(1)).await.unwrap();
-    let request = list::parse(&bytes, &source(), &destination()).unwrap();
-    let dir = fixture(&request);
-    let path = dir.path();
-    let module = service(path, Replay::new([refused()]));
-    let before = snapshot(path);
-    let refusal = settle(&module, MOVE_CHECK).await.unwrap_err();
-    assert_eq!(refusal.code, list::LIST_UNREADABLE, "{refusal:?}");
-    assert_eq!(snapshot(path), before);
-    let gate = module.journal().gate();
-    for chat in [source(), destination()] {
-        assert!(!gate.switch_held(&chat.harness, &chat.session), "{chat:?}");
-        assert_eq!(gate.check(&chat.session_ref()), Ok(()));
-    }
-}
-
 /// Every refusal the compaction contract names for `harness_move.list_page`
 /// (W5.8), fed to the service as the runner's error frame: each ends as one
 /// closed outcome with the runner's code kept, nothing is written to either
@@ -528,12 +549,6 @@ async fn each_list_page_refusal_of_the_contract_maps_to_one_outcome() {
             "unknown_method",
             list::LIST_UNREADABLE,
             Some("unknown_method"),
-        ),
-        // Still sent by Thalamus's pinned v1 recording.
-        (
-            "caller_forbidden",
-            list::LIST_FORBIDDEN,
-            Some("caller_forbidden"),
         ),
     ] {
         let body = serde_json::to_vec(&json!({"code": code, "message": "refused"})).unwrap();

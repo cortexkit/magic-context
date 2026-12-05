@@ -1,0 +1,12 @@
+{
+  "method": "harness_move.translate",
+  "params": {
+    "model": {
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic"
+    },
+    "session_name": "ses_1234567890abcdef1234567890abcdef",
+    "through_mid": "m0004",
+    "to": "opencode2"
+  }
+}

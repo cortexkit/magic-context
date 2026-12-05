@@ -194,11 +194,7 @@ fn runner_refusal(chat: &SessionRef, list: &ListRef, offset: u64, code: Option<&
             format!("The runner {} no longer has list {}.", chat.runner, list.id),
             None,
         ),
-        // `caller_forbidden` is what Thalamus's pinned v1 recording
-        // (`list-forbidden.reply.json`) still sends; the contract's code is
-        // `compaction_not_permitted`. Drop the first once that recording is
-        // replaced.
-        Some(code @ ("compaction_not_permitted" | "caller_forbidden")) => Refusal::new(
+        Some(code @ "compaction_not_permitted") => Refusal::new(
             LIST_FORBIDDEN,
             format!(
                 "The runner {} does not let this module read list {}.",

@@ -1,0 +1,7 @@
+{
+  "code": "harness_move_newer_message",
+  "detail": {
+    "newest_mid": "m0004"
+  },
+  "message": "the fenced source's newest message is m0004"
+}

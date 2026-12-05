@@ -56,8 +56,7 @@ Every code below, with every `detail.cause` it can carry:
   answered `harness_move_list_gone`), differs from the request (length,
   checksum, or other chats), or is not a move list.
 - `refusal-list-forbidden.json`: the runner does not let this module read
-  the list; `detail.cause` is the runner's code, `compaction_not_permitted`
-  (`caller_forbidden` from Thalamus's older recording).
+  the list; `detail.cause` is the runner's code, `compaction_not_permitted`.
 - `list_unreadable` causes, each closed (repeating the same request cannot
   help): `refusal-list-served-by-destination.json`
   (`harness_move_served_by_destination`: the list was asked of the old

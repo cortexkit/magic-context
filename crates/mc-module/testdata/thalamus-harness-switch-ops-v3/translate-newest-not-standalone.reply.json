@@ -1,0 +1,4 @@
+{
+  "code": "harness_move_newest_not_standalone",
+  "message": "the newest message must map to a standalone assistant entry after a nonempty cut; nothing was published or sent, and the old chat is still frozen"
+}

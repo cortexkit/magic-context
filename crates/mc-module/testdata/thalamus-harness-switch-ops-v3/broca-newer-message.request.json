@@ -1,0 +1,11 @@
+{
+  "method": "harness_move.translate",
+  "params": {
+    "model": {
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic"
+    },
+    "through_mid": "stale-mid",
+    "to": "broca"
+  }
+}

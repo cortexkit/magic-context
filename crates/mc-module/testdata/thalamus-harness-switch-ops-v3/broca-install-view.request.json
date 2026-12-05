@@ -1,0 +1,8 @@
+{
+  "method": "harness_move.install_view",
+  "params": {
+    "session_id_new": "ses_broca",
+    "tag_checkpoint": 1,
+    "view": {}
+  }
+}

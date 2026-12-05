@@ -1,0 +1,80 @@
+{
+  "method": "harness.host_start",
+  "params": {
+    "model": {
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic"
+    },
+    "plan": {
+      "compaction_item": {
+        "preset": "head",
+        "provider": "magic-context"
+      },
+      "composition": {
+        "providers": [
+          {
+            "provider": "prefrontal-core",
+            "tools": [
+              {
+                "capabilities": [
+                  "prefrontal-core:parent.ask/v1"
+                ],
+                "name": "ask"
+              },
+              {
+                "capabilities": [
+                  "browser.use/v1",
+                  "cerebellum:browser.use/v1"
+                ],
+                "name": "browser_use"
+              },
+              {
+                "capabilities": [
+                  "cerebellum:computer.use/v1",
+                  "computer.use/v1"
+                ],
+                "name": "computer_use"
+              },
+              {
+                "capabilities": [
+                  "prefrontal-core:knowhow.read/v1"
+                ],
+                "name": "knowhow"
+              },
+              {
+                "capabilities": [
+                  "prefrontal-core:sidekick.research/v1"
+                ],
+                "name": "sidekick"
+              }
+            ]
+          }
+        ],
+        "step_transform_items": []
+      },
+      "composition_digest": "1f1b342cf3d28d0124e54ffbbd5da2d0fdf63582442cb0ecb6e0179bbf052dba",
+      "step_transform_items": [],
+      "system_text_items": [
+        {
+          "params": {
+            "role": "mason"
+          },
+          "preset": "worker",
+          "provider": "prefrontal-core"
+        }
+      ],
+      "tool_items": [
+        {
+          "params": {
+            "exclude": [
+              "web_search"
+            ]
+          },
+          "preset": "worker",
+          "provider": "prefrontal-core"
+        }
+      ]
+    },
+    "send_id": "app-destination-start"
+  }
+}
