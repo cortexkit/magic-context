@@ -491,6 +491,7 @@ impl Session {
             keep_subagents: settings.keep_subagents,
             agent_id: self.agent_id.clone(),
             follow: None,
+            charged_retry: false,
         }
     }
 
@@ -532,6 +533,21 @@ impl Session {
             lift: None,
             emergency,
         });
+        // The followed run is the run the earlier process sent: when that
+        // was a "Summarize history" attempt, its end counts for the wrap-up,
+        // a stop of it keeps the wrap-up's timer off, and a try its timer
+        // charged is given back on a free wait, as for the sent run.
+        if follow.wrapup() {
+            if self.wrapup_target.is_some() {
+                self.wrapup_attempt = true;
+                self.wrapup_charged_retry = follow.charged_retry();
+            } else {
+                tracing::info!(
+                    session = %self.key.session,
+                    "ck-mc: historian: a followed wrap-up run has no wrap-up saved to count for; it ends as an ordinary run"
+                );
+            }
+        }
         request.follow = Some(follow);
         Some(request)
     }

@@ -195,6 +195,16 @@ impl Follow {
     pub(crate) fn force_keep_last_compartment(&self) -> bool {
         self.shape.force_keep_last_compartment
     }
+
+    /// The run was a "Summarize history" attempt, and whether its retry
+    /// timer firing charged a try.
+    pub(crate) fn wrapup(&self) -> bool {
+        self.shape.wrapup
+    }
+
+    pub(crate) fn charged_retry(&self) -> bool {
+        self.shape.charged_retry
+    }
 }
 
 /// The session's first turn that an earlier module process sent and never
@@ -488,6 +498,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
     job: &Request,
     follow: &Follow,
     telemetry: Option<&super::telemetry::Record>,
+    accounting: &mut run::RunAccounting,
 ) -> Result<Option<Summarized>, SummaryError> {
     let Some(db) = db else {
         return Ok(None);
@@ -632,6 +643,10 @@ pub(super) async fn run<C: RunnerClient + Router>(
     let usage: Vec<(String, StepUsage)> = spent
         .map(|spent| vec![(usage_id(&record.child), spent)])
         .unwrap_or_default();
+    // The run's end is classified as a sent run's is, once, at the end of
+    // this pass: a wait the followed run met after using the model is a paid
+    // wait.
+    accounting.record(&usage);
     if let Some(telemetry) = telemetry {
         telemetry.observed(
             super::telemetry::Pass::One,
@@ -666,9 +681,15 @@ pub(super) async fn run<C: RunnerClient + Router>(
             .await
         }
     };
+    // A reply that cannot be used is the failure of the run, as it is for
+    // the process that sent it; the end of the run classifies it.
     if reply.length_capped {
         settle(Outcome::Failed).await;
-        return give_up("reply_cut_off");
+        supersede(db, session, stage, "reply_cut_off");
+        return Err(SummaryError::Failed(format!(
+            "the first turn sent before a restart hit its output limit (child {})",
+            record.child
+        )));
     }
     let rebuilt = match rebuilt {
         Some(rebuilt) => rebuilt,
@@ -716,9 +737,12 @@ pub(super) async fn run<C: RunnerClient + Router>(
             ended(session, stage, "validated", "answered");
             Ok(Some(summarized))
         }
-        Err(_) => {
+        Err(error) => {
             settle(Outcome::Failed).await;
-            give_up("reply_invalid")
+            supersede(db, session, stage, "reply_invalid");
+            Err(SummaryError::Failed(format!(
+                "invalid turn-one reply to the first turn sent before a restart: {error}"
+            )))
         }
     }
 }

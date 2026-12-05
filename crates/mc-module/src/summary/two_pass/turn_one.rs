@@ -92,6 +92,12 @@ pub struct Shape {
     /// messages were read up to it and the prompt was fitted with it, so a
     /// later process rebuilds the same prompt from the same range.
     pub until: u64,
+    /// The run was started by "Summarize history" (the wrap-up), and
+    /// whether the wrap-up's retry timer firing charged one of its tries:
+    /// the end of the run counts and gives back as for the run that was
+    /// sent.
+    pub wrapup: bool,
+    pub charged_retry: bool,
 }
 
 impl Shape {
@@ -113,6 +119,8 @@ impl Shape {
             "memoryPack": self.memory_pack,
             "sourceDigest": self.source_digest,
             "until": self.until,
+            "wrapup": self.wrapup,
+            "chargedRetry": self.charged_retry,
             "moduleRun": module_run(),
         });
         if let (Some(request), Value::Object(fields)) = (request.as_object_mut(), fields) {
@@ -141,6 +149,8 @@ impl Shape {
             memory_pack: text("memoryPack"),
             source_digest: text("sourceDigest")?,
             until: number("until")?,
+            wrapup: flag("wrapup")?,
+            charged_retry: flag("chargedRetry")?,
         })
     }
 }

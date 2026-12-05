@@ -81,6 +81,9 @@ struct Runner {
     retry_read: tokio::sync::Notify,
     /// How a retry's run ends after a [`End::RetryNow`].
     retry_end: Mutex<End>,
+    /// How every run after the first ends, when set: a fallback route's run
+    /// after the first model failed.
+    later_end: Mutex<Option<End>>,
     /// The usage a run reports, by run id, instead of the usual numbers;
     /// `None` reports none.
     usage_by_run: Mutex<HashMap<String, Option<Value>>>,
@@ -118,6 +121,7 @@ impl Runner {
             hold_retry: Mutex::new(false),
             retry_read: tokio::sync::Notify::new(),
             retry_end: Mutex::new(End::Completed),
+            later_end: Mutex::new(None),
             usage_by_run: Mutex::default(),
             temperature: Mutex::new(false),
             temperature_reads: Mutex::new(0),
@@ -307,7 +311,9 @@ impl RunnerClient for Runner {
             ))
         };
         let facts = mc_mock_runner::child::facts_of(&prompt);
+        let later = *self.later_end.lock().unwrap();
         let end = match *self.end.lock().unwrap() {
+            _ if request.run_id != "run-1" && later.is_some() => later.unwrap(),
             End::RetryNow if request.run_id != "run-1" => *self.retry_end.lock().unwrap(),
             end => end,
         };
@@ -713,10 +719,11 @@ async fn an_invalid_reply_is_given_up_and_charged_to_its_route_only() {
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let request = following(&db, &job).unwrap();
-    assert!(run::run(&runner, Some(&db), &request)
-        .await
-        .unwrap()
-        .is_none());
+    // The failure of the run, as for the process that sent it.
+    assert!(matches!(
+        run::run(&runner, Some(&db), &request).await,
+        Err(SummaryError::Failed(_))
+    ));
     assert_eq!(states_of(&db), ["superseded"]);
     assert_eq!(runner.reports().len(), 1);
     assert_eq!(runner.reports()[0].0, Outcome::Failed);
@@ -878,10 +885,10 @@ async fn a_reply_cut_off_at_its_limit_is_given_up() {
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let request = following(&db, &job).unwrap();
-    assert!(run::run(&runner, Some(&db), &request)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        run::run(&runner, Some(&db), &request).await,
+        Err(SummaryError::Failed(_))
+    ));
     assert_eq!(states_of(&db), ["superseded"]);
     assert_eq!(runner.reports().len(), 1);
     assert_eq!(runner.reports()[0].0, Outcome::Failed);
@@ -949,6 +956,8 @@ fn a_shape_reads_back_as_written() {
         memory_pack: Some("swe".into()),
         source_digest: "abc".into(),
         until: 12,
+        wrapup: true,
+        charged_retry: true,
     };
     let mut request = json!({"lane": "enabled"});
     shape.write(&mut request);
@@ -1194,6 +1203,11 @@ async fn a_stop_before_the_follow_reads_its_run_is_a_stop() {
 #[derive(Clone, Copy, Debug)]
 enum Case {
     Ends(End),
+    /// Ends as named, with no usage reported: the model was not used.
+    Free(End),
+    /// The first model's run fails; the fallback route's run meets an
+    /// account wait.
+    FailedThenFallbackWait,
     /// Stopped while the module waits for it; the runner accepts or
     /// refuses the cancel.
     Stopped {
@@ -1201,50 +1215,107 @@ enum Case {
     },
 }
 
+/// How a run ended for its session, as the end of the run classifies it.
+fn end_kind(result: &Result<Option<Summarized>, SummaryError>) -> &'static str {
+    match result {
+        Ok(Some(_)) => "summarized",
+        Ok(None) => "nothing",
+        Err(SummaryError::PaidThenWait { .. }) => "paid_wait",
+        Err(SummaryError::AccountWait(_)) => "free_wait",
+        Err(SummaryError::NeverRan(_)) => "never_ran",
+        Err(SummaryError::SessionStopped(_)) => "stopped",
+        Err(_) => "failed",
+    }
+}
+
 /// Run `request` to the end `case` names on `runner`.
-async fn run_to(runner: &Arc<Runner>, db: &Arc<ContextDb>, request: Request, case: Case) {
+async fn run_to(
+    runner: &Arc<Runner>,
+    db: &Arc<ContextDb>,
+    request: Request,
+    case: Case,
+) -> Result<Option<Summarized>, SummaryError> {
     match case {
         Case::Ends(end) => {
             *runner.end.lock().unwrap() = end;
-            let _ = run::run(runner.as_ref(), Some(db.as_ref()), &request).await;
+            run::run(runner.as_ref(), Some(db.as_ref()), &request).await
+        }
+        Case::Free(end) => {
+            *runner.end.lock().unwrap() = end;
+            // No run reports usage, a fallback route's included.
+            let mut usage = runner.usage_by_run.lock().unwrap();
+            for run in 1..=8 {
+                usage.insert(format!("run-{run}"), None);
+            }
+            drop(usage);
+            run::run(runner.as_ref(), Some(db.as_ref()), &request).await
+        }
+        Case::FailedThenFallbackWait => {
+            *runner.end.lock().unwrap() = End::Failed;
+            *runner.later_end.lock().unwrap() = Some(End::AccountWait);
+            run::run(runner.as_ref(), Some(db.as_ref()), &request).await
         }
         Case::Stopped { cancelled } => {
             *runner.active_reads.lock().unwrap() = None;
             *runner.cancel_accepted.lock().unwrap() = cancelled;
-            let _ = stop_during(runner, db, request, StopAt::Reading).await;
+            stop_during(runner, db, request, StopAt::Reading).await
         }
     }
 }
 
 /// For each way a first turn's run ends, a follower reports what the
-/// process that sent the run reports for the same end, body for body.
+/// process that sent the run reports for the same end, body for body, and
+/// the end of the run classifies the followed run's end as the sent one's.
+/// Where the sending process went on to another route after the run
+/// (`FailedThenFallbackWait`), the follower's run is the first route's run
+/// alone: its report equals the sender's report of that run, and its end is
+/// that run's failure.
 #[tokio::test(start_paused = true)]
 async fn a_followed_run_is_reported_as_the_process_that_sent_it_reports_it() {
     let table = [
-        (Case::Ends(End::Completed), Outcome::Completed),
-        (Case::Ends(End::Invalid), Outcome::Failed),
-        (Case::Ends(End::CutOff), Outcome::Failed),
-        (Case::Ends(End::Failed), Outcome::Failed),
-        (Case::Ends(End::HostRefused), Outcome::Cancelled),
-        (Case::Ends(End::AccountWait), Outcome::Cancelled),
-        (Case::Ends(End::RetryLater), Outcome::Failed),
-        (Case::Stopped { cancelled: true }, Outcome::Cancelled),
-        (Case::Stopped { cancelled: false }, Outcome::Cancelled),
+        (Case::Ends(End::Completed), Outcome::Completed, "summarized"),
+        (Case::Ends(End::Invalid), Outcome::Failed, "failed"),
+        (Case::Ends(End::CutOff), Outcome::Failed, "failed"),
+        (Case::Ends(End::Failed), Outcome::Failed, "failed"),
+        (Case::Ends(End::HostRefused), Outcome::Cancelled, "failed"),
+        (
+            Case::Ends(End::AccountWait),
+            Outcome::Cancelled,
+            "paid_wait",
+        ),
+        (
+            Case::Free(End::AccountWait),
+            Outcome::Cancelled,
+            "free_wait",
+        ),
+        (Case::Ends(End::RetryLater), Outcome::Failed, "paid_wait"),
+        (Case::Free(End::RetryLater), Outcome::Cancelled, "free_wait"),
+        (Case::FailedThenFallbackWait, Outcome::Failed, "failed"),
+        (
+            Case::Stopped { cancelled: true },
+            Outcome::Cancelled,
+            "stopped",
+        ),
+        (
+            Case::Stopped { cancelled: false },
+            Outcome::Cancelled,
+            "stopped",
+        ),
     ];
-    for (case, outcome) in table {
+    for (case, outcome, follower_end) in table {
         let job = job();
         // The process that sent the run, to the run's end.
         let (_sent_dir, sent_db) = store();
         let sent_db = Arc::new(sent_db);
         let sent = Arc::new(Runner::new(End::Completed));
-        run_to(&sent, &sent_db, job.clone(), case).await;
+        let sent_result = run_to(&sent, &sent_db, job.clone(), case).await;
         // A later process following the same run.
         let (_dir, db) = store();
         let db = Arc::new(db);
         let runner = Arc::new(Runner::new(End::Completed));
         send_and_stop(&runner, &db, &job).await;
         let request = following(&db, &job).unwrap();
-        run_to(&runner, &db, request, case).await;
+        let followed = run_to(&runner, &db, request, case).await;
         let (by_sender, by_follower) = (sent.bodies("decision-1"), runner.bodies("decision-1"));
         assert_eq!(by_sender.len(), 1, "{case:?}: {by_sender:?}");
         assert_eq!(by_follower.len(), 1, "{case:?}: {by_follower:?}");
@@ -1254,20 +1325,36 @@ async fn a_followed_run_is_reported_as_the_process_that_sent_it_reports_it() {
             "{case:?}"
         );
         assert_same_report(&by_sender[0], &by_follower[0], &format!("{case:?}"));
+        assert_eq!(end_kind(&followed), follower_end, "{case:?}: {followed:?}");
+        if matches!(case, Case::FailedThenFallbackWait) {
+            // The sender went on to the fallback route, which the follower
+            // cannot see: only the first route's report is compared.
+            assert!(sent.sends() >= 2, "the fallback route ran");
+        } else {
+            assert_eq!(
+                end_kind(&sent_result),
+                end_kind(&followed),
+                "{case:?}: sent {sent_result:?}, followed {followed:?}"
+            );
+        }
     }
 }
 
-/// A run the runner ended for an account with no room is a wait for the
-/// session, not a failure; the record is given up and the next pass sends.
+/// A followed run that used the model and then met an account wait is a
+/// paid wait for the session, classified by the end of the run exactly as
+/// the sent run; the record is given up and the next pass sends.
 #[tokio::test(start_paused = true)]
-async fn a_followed_run_that_met_an_account_wait_is_a_wait() {
+async fn a_followed_run_that_used_the_model_and_met_a_wait_is_a_paid_wait() {
     let (_dir, db) = store();
     let runner = Runner::new(End::AccountWait);
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let request = following(&db, &job).unwrap();
     let error = run::run(&runner, Some(&db), &request).await.unwrap_err();
-    assert!(matches!(error, SummaryError::AccountWait(_)), "{error:?}");
+    assert!(
+        matches!(error, SummaryError::PaidThenWait { .. }),
+        "{error:?}"
+    );
     assert_eq!(states_of(&db), ["superseded"]);
     let child = runner.sends.lock().unwrap()[0].0.clone();
     assert_eq!(
@@ -1277,6 +1364,25 @@ async fn a_followed_run_that_met_an_account_wait_is_a_wait() {
     *runner.end.lock().unwrap() = End::Completed;
     assert!(run::run(&runner, Some(&db), &job).await.unwrap().is_some());
     assert_eq!(runner.sends(), 2, "the next pass sends the chunk again");
+}
+
+/// A followed run that met an account wait without using the model stays
+/// a free wait.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_that_met_a_wait_without_using_the_model_stays_free() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::AccountWait);
+    runner
+        .usage_by_run
+        .lock()
+        .unwrap()
+        .insert("run-1".into(), None);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let request = following(&db, &job).unwrap();
+    let error = run::run(&runner, Some(&db), &request).await.unwrap_err();
+    assert!(matches!(error, SummaryError::AccountWait(_)), "{error:?}");
+    assert_eq!(states_of(&db), ["superseded"]);
 }
 
 /// A followed first turn's second turn runs in the same child to its end.
@@ -1950,7 +2056,13 @@ async fn a_run_is_followed_with_the_temperature_it_was_sent_with() {
 /// send: it is given up before the runner is read.
 #[tokio::test(start_paused = true)]
 async fn a_record_without_the_identity_of_its_send_is_given_up_unread() {
-    for missing in ["sendDigest", "sentTemperature", "toolsRemoved"] {
+    for missing in [
+        "sendDigest",
+        "sentTemperature",
+        "toolsRemoved",
+        "wrapup",
+        "chargedRetry",
+    ] {
         let (_dir, db) = store();
         let runner = Runner::new(End::Completed);
         let job = job();

@@ -113,6 +113,9 @@ pub struct Request {
     /// earlier module process sent for this session, by its run's id, and
     /// uses the answer as an ordinary run would ([`super::follow`]).
     pub(crate) follow: Option<super::follow::Follow>,
+    /// The wrap-up's retry timer started this run and charged one of its
+    /// tries for it ([`crate::session`]'s wrap-up retry).
+    pub(crate) charged_retry: bool,
 }
 
 /// What a run produced.
@@ -285,11 +288,18 @@ pub(crate) async fn run_tracked<C: RunnerClient + Router>(
 }
 
 #[derive(Default)]
-struct RunAccounting {
+pub(super) struct RunAccounting {
     recorded_usage: Vec<StepUsage>,
 }
 
 impl RunAccounting {
+    /// Keep the usage of a run this pass sent or followed, for the end of the
+    /// run's classification ([`Self::classify`]).
+    pub(super) fn record(&mut self, usage: &[(String, StepUsage)]) {
+        self.recorded_usage
+            .extend(usage.iter().map(|(_, counts)| counts.clone()));
+    }
+
     fn reported_model_usage(&self) -> bool {
         // Routing also keeps records of unreported steps. An entry without
         // any token counts does not prove that the send used the model.
@@ -332,7 +342,7 @@ async fn run_inner<C: RunnerClient + Router>(
     accounting: &mut RunAccounting,
 ) -> Result<Option<Summarized>, SummaryError> {
     if let Some(follow) = &job.follow {
-        return super::follow::run(client, db, job, follow, telemetry).await;
+        return super::follow::run(client, db, job, follow, telemetry, accounting).await;
     }
     // The same deadline covers preparation, retries and route fallbacks.
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
@@ -490,9 +500,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 failure.routing_outcome(!usage.is_empty())
             });
         settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
-        accounting
-            .recorded_usage
-            .extend(usage.into_iter().map(|(_, counts)| counts));
+        accounting.record(&usage);
         let (wait, failed_on_route) = match outcome {
             Ok(None) if failure.is_none() && paid_failure.is_none() && person_ending.is_some() => {
                 break;
@@ -1262,6 +1270,8 @@ async fn summarize_on<C: RunnerClient>(
                 memory_pack: call.prompts.categories.pack().map(str::to_owned),
                 source_digest: turn_one::source_digest(entries, chunk_range.0, chunk_range.1),
                 until: job.until,
+                wrapup: job.trigger == Some("wrapup"),
+                charged_retry: job.charged_retry,
             };
             Some(
                 records
