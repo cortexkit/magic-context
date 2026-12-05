@@ -84,3 +84,25 @@ test("failed eager and lazy trigger installs share one warning and can retry lat
         db.close();
     }
 });
+
+test("the old chunk repair revision key is ignored and left intact", () => {
+    const db = new Database(":memory:");
+    try {
+        db.exec(`CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE session_projects (session_id TEXT, harness TEXT, project_path TEXT);
+            CREATE TABLE compartment_chunk_embeddings (session_id TEXT, harness TEXT, project_path TEXT);
+            INSERT INTO schema_migrations_meta VALUES ('chunk_scope_repair_revision', 'legacy');`);
+        const key = db.prepare("SELECT value FROM schema_migrations_meta WHERE key = ?");
+        tryInstallChunkScopeRepairTriggers(db);
+        expect(readChunkScopeRepairRevision(db)).toMatchObject({ binding: null, rows: null });
+        db.exec(`INSERT INTO session_projects VALUES ('s', 'opencode', 'project');
+            INSERT INTO compartment_chunk_embeddings VALUES ('s', 'opencode', 'project');`);
+        expect(readChunkScopeRepairRevision(db)).toMatchObject({
+            binding: expect.stringMatching(/^[0-9a-f]{32}$/),
+            rows: expect.stringMatching(/^[0-9a-f]{32}$/),
+        });
+        expect(key.get("chunk_scope_repair_revision")).toEqual({ value: "legacy" });
+    } finally {
+        db.close();
+    }
+});

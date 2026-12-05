@@ -80,7 +80,8 @@ import { getActiveCompartmentRun, registerActiveCompartmentRun } from "./compart
 import { createToolExecuteAfterHook } from "./hook-handlers";
 import { HOST_BREAKDOWN_KEY, HOST_BREAKDOWN_VERSION } from "./host-token-breakdown";
 import { injectM0M1 } from "./inject-compartments";
-import { loadPersistedLkgSlot } from "./lkg-persist";
+import { loadPersistedLkgSlot, saveLkgSlotToDb } from "./lkg-persist";
+import * as lkgServedMarker from "./lkg-served-marker";
 import { captureSlot, getInMemorySlot, getSlot, resetLkgSlotsForTest } from "./lkg-slot";
 import { onNoteTrigger } from "./note-nudger";
 import { requestPendingMaterialization } from "./pending-materialization";
@@ -298,8 +299,13 @@ for (const generation of ["v1", "v2"] as const) {
                 parts: [{ type: "text", text: "A real user question to account for." }],
             },
         ];
-        await transform({}, { messages });
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        try {
+            await transform({}, { messages });
+            jest.advanceTimersByTime(0);
+        } finally {
+            jest.useRealTimers();
+        }
         const row = db
             .prepare("SELECT value FROM session_render_cache WHERE session_id=? AND cache_key=?")
             .get(sessionId, HOST_BREAKDOWN_KEY) as { value: string };
@@ -1702,8 +1708,124 @@ describe("createTransform", () => {
         );
         const capture = getInMemorySlot(sessionId);
         expect(capture?.lastInputMessageId).toBe("late-user");
+        const { fullCoverage, servedCaptureWithheld, ...storedCapture } = capture!;
+        expect(servedCaptureWithheld).toBeUndefined();
         await new Promise<void>((done) => setImmediate(done));
-        expect(loadPersistedLkgSlot(db, sessionId)).toEqual(capture);
+        expect(loadPersistedLkgSlot(db, sessionId)).toEqual(storedCapture);
+        expect(lkgServedMarker.readServedMarker(db, sessionId)?.fullCoverage).toBe(fullCoverage);
+    });
+
+    function lastGoodDisposalFixture(sessionId: string) {
+        useTempDataHome("last-good-dispose-");
+        const db = openDatabase()!;
+        const databaseFile = db.prepare("PRAGMA database_list").get() as { file: string };
+        const sibling = new Database(databaseFile.file);
+        const transform = createTransform({
+            db,
+            tagger: createTagger(),
+            scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+            contextUsageMap: new Map(),
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+            trackLastGoodForDispose: true,
+        });
+        const prior = {
+            capturedAt: 1,
+            jsonPrefix: '[{"text":"the sibling\'s given request"}]',
+            inputIdSeq: [],
+            inputContentDigests: [],
+            lastInputMessageId: "previous-user",
+            modelKey: null,
+            providerKey: null,
+            servedCaptureId: lkgServedMarker.recordServedCapture(sibling, sessionId, true),
+        };
+        expect(prior.servedCaptureId).toBeDefined();
+        expect(saveLkgSlotToDb(sibling, sessionId, prior)).toBe(true);
+        const serve = () =>
+            transform(
+                {},
+                {
+                    messages: [
+                        {
+                            info: { id: "current-user", role: "user", sessionID: sessionId },
+                            parts: [
+                                { type: "text", text: "The request this instance just served." },
+                            ],
+                        },
+                    ],
+                },
+            );
+        const storedPair = () => ({
+            slot: db.prepare("SELECT * FROM lkg_slots WHERE session_id = ?").get(sessionId),
+            chunks: db
+                .prepare("SELECT * FROM lkg_slot_chunks WHERE session_id = ? ORDER BY chunk")
+                .all(sessionId),
+            marker: db
+                .prepare("SELECT * FROM lkg_served_markers WHERE session_id = ?")
+                .get(sessionId),
+        });
+        return { db, sibling, transform, prior, serve, storedPair };
+    }
+
+    it("shutdown leaves another writer's certified pair untouched when the newer served capture has no marker", async () => {
+        const sessionId = "last-good-unowned-on-shutdown";
+        const { db, sibling, transform, prior, serve, storedPair } =
+            lastGoodDisposalFixture(sessionId);
+        const record = spyOn(lkgServedMarker, "recordServedCapture").mockReturnValueOnce(undefined);
+        try {
+            await serve();
+            const capture = getInMemorySlot(sessionId)!;
+            expect(capture.capturedAt).toBeGreaterThan(prior.capturedAt);
+            expect(capture.lastInputMessageId).toBe("current-user");
+            expect(capture.servedCaptureId).toBeUndefined();
+            expect(capture.servedCaptureWithheld).toBeUndefined();
+            const before = storedPair();
+            expect(before.slot).toMatchObject({ served_capture_id: prior.servedCaptureId });
+            expect(before.marker).toMatchObject({ served_capture_id: prior.servedCaptureId });
+            const changes = db.prepare("SELECT total_changes() AS count");
+            const beforeChanges = changes.get();
+            transform.disposeLastGood();
+            await new Promise<void>((done) => setImmediate(done));
+            expect(changes.get()).toEqual(beforeChanges);
+            expect(storedPair()).toEqual(before);
+        } finally {
+            record.mockRestore();
+            sibling.close();
+        }
+    });
+
+    it.each([
+        -1, 0, 1,
+    ])("shutdown saves an owned capture only if its stored timestamp is strictly older (%i)", async (offset) => {
+        const sessionId = `last-good-owned-on-shutdown-${offset}`;
+        const { db, sibling, transform, prior, serve, storedPair } =
+            lastGoodDisposalFixture(sessionId);
+        try {
+            await serve();
+            const capture = getInMemorySlot(sessionId)!;
+            expect(capture.servedCaptureId).toBeDefined();
+            expect(capture.servedCaptureId).not.toBe(prior.servedCaptureId);
+            db.prepare("UPDATE lkg_slots SET captured_at = ? WHERE session_id = ?").run(
+                capture.capturedAt + offset,
+                sessionId,
+            );
+            const before = storedPair();
+            transform.disposeLastGood();
+            if (offset < 0) {
+                expect(loadPersistedLkgSlot(db, sessionId)?.jsonPrefix).toBe(capture.jsonPrefix);
+                expect(lkgServedMarker.checkLkgDurability(db, sessionId)).toEqual({
+                    durable: true,
+                    servedCaptureId: capture.servedCaptureId,
+                });
+            } else {
+                expect(storedPair()).toEqual(before);
+            }
+        } finally {
+            sibling.close();
+        }
     });
 
     it("captures distinct LKG prefixes and token telemetry consumed by sidebar snapshots", async () => {
