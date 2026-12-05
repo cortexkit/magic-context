@@ -126,9 +126,11 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
     use tokio::net::TcpListener;
 
     const RETRY_DEADLINE: Duration = Duration::from_secs(2);
-    // This only guards the accepted loopback socket's authentication. The old
-    // filtered test spent 2.01 s in total, 2 s of it in the retry deadline;
-    // about 0.01 s remained on Linux, or 0.25 s at 25 times for Windows Arm.
+    // This only guards the accepted loopback socket's authentication, which
+    // does real socket work and takes about 0.01 s on Linux. It is separate
+    // from the retry deadline, which runs on paused Tokio time. The limit is
+    // generous because it can only end a test that would hang, and the slowest
+    // CI machine (emulated Windows Arm) runs about 25 times slower than Linux.
     const AUTH_WATCHDOG: Duration = Duration::from_secs(120);
 
     let scratch = tempfile::tempdir().unwrap();
