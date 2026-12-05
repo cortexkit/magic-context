@@ -183,16 +183,23 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
             },
         );
         tokio::pin!(call);
+        let route_retry = CallOptions::default().route_retry;
         let result = loop {
-            // Every exchange is an actual socket frame. Once the fake daemon
-            // has answered, paused Tokio time drives only the client's retry
-            // backoff and route deadline until the next frame or the result.
+            // Hold automatic advancement throughout real socket work. A fresh
+            // waker observes each reply's arrival, after which the test alone
+            // advances the retry timer that the call has just registered.
+            let hold_clock = hold_outcome_clock();
             let request = tokio::select! {
                 biased;
-                result = &mut call => break result,
+                result = &mut call => {
+                    drop(hold_clock);
+                    break result;
+                }
                 frame = read_frame(&mut wire) => frame.unwrap().unwrap(),
             };
             let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let mut terminal_open = false;
+            let mut transient_open = false;
             let (ty, reply) = match body["op"].as_str() {
                 Some("server.describe") => (
                     FrameType::Response,
@@ -200,6 +207,8 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
                 ),
                 Some("route.open") => {
                     opens += 1;
+                    terminal_open = expected_back.is_some();
+                    transient_open = expected_back.is_none();
                     let mut refusal =
                         json!({"code":"target_unavailable", "message":"core is disabled"});
                     if let Some(expected) = expected_back {
@@ -219,7 +228,41 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
                 serde_json::to_vec(&reply).unwrap(),
             )
             .unwrap();
+            let response_wake = Arc::new(OutcomeWake::default());
+            if let std::task::Poll::Ready(result) = poll_outcome_call(call.as_mut(), &response_wake)
+            {
+                drop(hold_clock);
+                break result;
+            }
             write_frame(&mut wire, &reply).await.unwrap();
+            response_wake.0.notified().await;
+            if let std::task::Poll::Ready(result) = poll_outcome_call(call.as_mut(), &response_wake)
+            {
+                drop(hold_clock);
+                break result;
+            }
+            assert!(
+                !terminal_open,
+                "terminal route-open remained pending after its refusal"
+            );
+            if transient_open {
+                let advance = if opens == 1 {
+                    // Jitter keeps the first retry between half the base and
+                    // the base, so this reaches it without waiting on the OS.
+                    route_retry.base
+                } else {
+                    RETRY_DEADLINE.saturating_sub(start.elapsed())
+                };
+                tokio::time::advance(advance).await;
+                response_wake.0.notified().await;
+                if let std::task::Poll::Ready(result) =
+                    poll_outcome_call(call.as_mut(), &response_wake)
+                {
+                    drop(hold_clock);
+                    break result;
+                }
+            }
+            drop(hold_clock);
         };
         let error = result.unwrap_err();
         assert_eq!(
@@ -252,4 +295,34 @@ async fn terminal_route_open_returns_the_same_core_unavailable_answer_without_re
             );
         }
     }
+}
+
+#[derive(Default)]
+struct OutcomeWake(tokio::sync::Notify);
+
+impl std::task::Wake for OutcomeWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+fn poll_outcome_call<F: std::future::Future>(
+    call: std::pin::Pin<&mut F>,
+    wake: &Arc<OutcomeWake>,
+) -> std::task::Poll<F::Output> {
+    let waker = std::task::Waker::from(wake.clone());
+    let mut context = std::task::Context::from_waker(&waker);
+    call.poll(&mut context)
+}
+
+fn hold_outcome_clock() -> tokio::sync::oneshot::Sender<()> {
+    let (release, hold) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = hold.blocking_recv();
+    });
+    release
 }
