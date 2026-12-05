@@ -61,15 +61,45 @@ async fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-/// The process whose program is `binary`, read from `/proc`.
-fn process_of(binary: &Path) -> Option<u32> {
-    let binary = binary.canonicalize().ok()?;
+/// The file name of the program process `pid` runs, read from `/proc`.
+fn program_of(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()?
+        .file_name()?
+        .to_str()
+        .map(str::to_owned)
+}
+
+/// The parent of process `pid`, read from `/proc`.
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name in parentheses may hold spaces; the fields after it
+    // are the state and then the parent's id.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// This stack's ck-mc process: the `ckdev-mc` program the daemon this
+/// stack started runs. The launched copies of the programs are shared by
+/// every stack a test run starts at once, so the program alone does not
+/// tell which stack a process belongs to.
+fn module_process(stack: &Stack) -> Option<u32> {
+    let started: Vec<u32> = stack
+        ._processes
+        .iter()
+        .map(|process| process.0.id())
+        .collect();
     std::fs::read_dir("/proc")
         .ok()?
         .filter_map(Result::ok)
-        .find_map(|entry| {
-            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            (std::fs::read_link(entry.path().join("exe")).ok()? == binary).then_some(pid)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .find(|&pid| {
+            parent_of(pid).is_some_and(|parent| started.contains(&parent))
+                && program_of(pid).as_deref() == Some("ckdev-mc")
         })
 }
 
@@ -138,8 +168,7 @@ async fn restart_ck_mc(stack: &Stack, context_db: PathBuf, session: &str) -> (Re
         first_turn(&context_db, session).filter(|record| record.state == "dispatched")
     })
     .await;
-    let module = stack.root().join("ckdev-mc");
-    let pid = process_of(&module).expect("ck-mc runs");
+    let pid = module_process(stack).expect("ck-mc runs");
     assert!(Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status()

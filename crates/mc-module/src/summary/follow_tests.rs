@@ -1243,11 +1243,12 @@ async fn run_to(
         Case::Free(end) => {
             *runner.end.lock().unwrap() = end;
             // No run reports usage, a fallback route's included.
-            let mut usage = runner.usage_by_run.lock().unwrap();
-            for run in 1..=8 {
-                usage.insert(format!("run-{run}"), None);
+            {
+                let mut usage = runner.usage_by_run.lock().unwrap();
+                for run in 1..=8 {
+                    usage.insert(format!("run-{run}"), None);
+                }
             }
-            drop(usage);
             run::run(runner.as_ref(), Some(db.as_ref()), &request).await
         }
         Case::FailedThenFallbackWait => {

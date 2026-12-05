@@ -297,7 +297,7 @@ impl RunAccounting {
     /// run's classification ([`Self::classify`]).
     pub(super) fn record(&mut self, usage: &[(String, StepUsage)]) {
         self.recorded_usage
-            .extend(usage.iter().map(|(_, counts)| counts.clone()));
+            .extend(usage.iter().map(|(_, counts)| *counts));
     }
 
     fn reported_model_usage(&self) -> bool {
