@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { readPiRichTextRowsSettledAt } from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
+import {
+	readPiRichTextRowsSettledAt,
+	recordPiRichTextRowsSettledAt,
+} from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import {
 	getTagsBySession,
 	queuePendingOp,
@@ -531,5 +534,85 @@ describe("release of thinking produced before rich rows were settled", () => {
 		expect(settledAt(f, "rich-failed")).toBeUndefined();
 		await f.pass();
 		expect(settledAt(f, "rich-failed")).toBeDefined();
+	});
+});
+
+// T is the wall clock when the first settling pass began. Two ways it can be
+// wrong are stated limits, not engineered around; these tests pin both.
+describe("the wall-clock limits of the release", () => {
+	const plainAt = plainRich;
+	const releases = (order: ReturnType<typeof spyOn>) =>
+		order.mock.calls.map(
+			(call) =>
+				(call[0] as { releasesAllThinking?: boolean }).releasesAllThinking ===
+				true,
+		);
+	const bindingRejection = {
+		role: "assistant",
+		provider: opus.provider,
+		model: opus.id,
+		errorMessage:
+			'400 invalid_request_error: messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". Content before this block differs from when it was created, first at `messages.0.content.0`.',
+	};
+
+	test("a block stamped later than T behind a changed row is kept; the provider's rejection then releases it on the next pass", async () => {
+		// The clock was set back: this old branch's thinking carries a stamp an
+		// hour later than the T another branch wrote just now.
+		const future = Date.now() + 3_600_000;
+		const messages = [
+			plainAt(future - 2),
+			reply(future, opus, true),
+			plainAt(future + 2),
+		];
+		const session = "rich-clock-back";
+		const f = fixture(session, messages, opus, {}, true);
+		await f.pass(0, [plainAt(1)]);
+		const time = readPiRichTextRowsSettledAt(f.db, session) as number;
+		expect(time).toBeLessThan(future);
+		const kept = await f.pass();
+		const row = kept.find((message) => message.timestamp === future - 2);
+		expect(row && "richText" in row).toBe(false);
+		expect(textOf(row as Message)).toMatch(/^§\d+§ ASK/);
+		// The stated limit: the row changed and the thinking behind it is kept.
+		expect(thinkingOf(kept)).toEqual([`THINK${future}`]);
+		// Nothing else releases it on a later pass.
+		expect(thinkingOf(await f.pass())).toEqual([`THINK${future}`]);
+		// The provider rejects that request; the existing recovery lane arms...
+		expect(
+			recovery.handlePiProviderFailure({
+				db: f.db,
+				sessionId: session,
+				message: bindingRejection,
+			}),
+		).toEqual({ kind: "thinking_binding", armed: true });
+		// ...and the next pass releases the thinking, for good.
+		expect(thinkingOf(await f.pass())).toEqual([]);
+		expect(thinkingOf(await f.pass())).toEqual([]);
+		expect(readPiRichTextRowsSettledAt(f.db, session)).toBe(time);
+	});
+
+	test("with T later than the present, new thinking is released on each pass until its stamps pass T", async () => {
+		// The clock was set back after T was written.
+		const now = Date.now();
+		const session = "rich-clock-ahead";
+		const f = fixture(session, [plainAt(now)], opus, {}, true);
+		const settled = now + 3_600_000;
+		expect(recordPiRichTextRowsSettledAt(f.db, session, settled)).toBe(true);
+		const order = spyOn(recovery, "resolvePiBindingStripOrder");
+		try {
+			let messages: Message[] = [plainAt(now)];
+			const turn = async (stamp: number) => {
+				messages = [...messages, reply(stamp, opus, true), plainAt(stamp + 1)];
+				return thinkingOf(await f.pass(0, messages));
+			};
+			expect(await turn(now + 10)).toEqual([]);
+			expect(await turn(now + 20)).toEqual([]);
+			// Once the host's stamps are past T the new thinking is kept.
+			expect(await turn(settled + 10)).toEqual([`THINK${settled + 10}`]);
+			expect(releases(order)).toEqual([true, true, false]);
+		} finally {
+			order.mockRestore();
+		}
+		expect(readPiRichTextRowsSettledAt(f.db, session)).toBe(settled);
 	});
 });
