@@ -490,7 +490,7 @@ async fn a_stage_request_that_isnt_json_text_doesnt_fail_a_nightly_run() {
     use std::sync::Arc;
 
     use crate::dreamer::engine::{Engine, Settings};
-    use crate::dreamer::run::tests::{Client, Ends};
+    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 
     for stored in [r#"'{"items": []}'"#, "'not json'", "X'FE'"] {
         let rows: Vec<Row> = (1..=MIN_POOL as i64)
@@ -534,13 +534,15 @@ async fn a_stage_request_that_isnt_json_text_doesnt_fail_a_nightly_run() {
                 r#"<classify><memory id="1" importance="75" scope="project" shareable="false"/></classify>"#,
             )],
         ));
-        engine.tick(&db, &client, &settings, crate::memory_writes::now_ms());
-        for _ in 0..500 {
-            if engine.is_idle_for_tests() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        DispatchFence::tick(
+            &engine,
+            &db,
+            &client,
+            &settings,
+            crate::memory_writes::now_ms(),
+        )
+        .settled(&engine)
+        .await;
 
         let (outcome, error): (String, Option<String>) = db
             .with_connection(|conn| {
