@@ -271,7 +271,7 @@
           "minimum": 500,
           "maximum": 20000,
           "title": "Memory injection budget",
-          "description": "Project memories shown in the history head, in tokens, 500 to 20,000.",
+          "description": "Tokens for memories in the history head, 500 to 20,000. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total.",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",

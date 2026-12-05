@@ -254,7 +254,8 @@ pub(crate) fn decay(row: &Row, classes: &HashMap<String, String>) -> Decay {
     Decay::named(class.unwrap_or_default())
 }
 
-/// The budget the head fills, from the two settings a person can set.
+/// A shared budget for all memory levels: the configured memory budget plus
+/// the fixed user-profile budget.
 pub(crate) fn budget(memory_budget: u64, profile_budget: u64) -> Budget {
     let total = memory_budget + profile_budget;
     Budget {
