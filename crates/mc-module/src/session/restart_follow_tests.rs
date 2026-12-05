@@ -5,6 +5,7 @@ use super::*;
 use crate::memory_profile::desk_tests;
 use crate::summary::run::account_wait_send_tests::{Answer, Client};
 use crate::summary::two_pass::turn_one;
+use std::sync::Arc;
 
 fn session(dir: &std::path::Path) -> (Session, Settings) {
     let (mut session, settings) = super::super::lifecycle_tests::head_fixture(dir);
@@ -110,7 +111,7 @@ async fn a_session_set_up_after_a_restart_follows_its_first_turn_as_its_summary_
     let (mut session, settings) = session(dir.path());
     keep_dispatched(&session);
     let request = session
-        .restart_follow(&settings)
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
         .expect("the record is followed");
     assert!(request.follow.is_some());
     assert_eq!((request.from, request.until), (1, 5));
@@ -119,7 +120,9 @@ async fn a_session_set_up_after_a_restart_follows_its_first_turn_as_its_summary_
         "no ordinary run starts beside the follow"
     );
     assert_eq!(visits(&session), Some(1));
-    assert!(session.restart_follow(&settings).is_none());
+    assert!(session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
 }
 
 #[tokio::test]
@@ -128,7 +131,9 @@ async fn a_session_already_summarizing_starts_no_follow() {
     let (mut session, settings) = session(dir.path());
     keep_dispatched(&session);
     session.summarizing = true;
-    assert!(session.restart_follow(&settings).is_none());
+    assert!(session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
     assert_eq!(visits(&session), None, "the record is not touched");
 }
 
@@ -138,7 +143,9 @@ async fn a_follow_with_nothing_to_publish_leaves_the_next_pass_free_to_send() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, settings) = session(dir.path());
     keep_dispatched(&session);
-    let _request = session.restart_follow(&settings).unwrap();
+    let _request = session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .unwrap();
     session
         .summary_finished(&client, &settings, Ok(None), 1)
         .await;
@@ -159,7 +166,7 @@ async fn a_chat_set_up_twice_in_one_process_looks_its_record_up_once() {
     let (mut session, settings) = session(dir.path());
     keep_dispatched(&session);
     let first = session
-        .restart_follow(&settings)
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
         .expect("followed at the first Setup");
     // The follow gave its run up: the record is superseded, and nothing is
     // left for this process to look up.
@@ -168,7 +175,9 @@ async fn a_chat_set_up_twice_in_one_process_looks_its_record_up_once() {
         .await;
     drop(first);
     assert!(
-        session.restart_follow(&settings).is_none(),
+        session
+            .restart_follow(&settings, &crate::stop_session::Sessions::default())
+            .is_none(),
         "the second Setup follows nothing"
     );
     assert_eq!(visits(&session), Some(1), "and reads no record again");
@@ -188,7 +197,7 @@ async fn a_wrapup_saved_before_a_restart_waits_for_the_followed_run() {
     session.wrapup_target = Some(target.clone());
     keep_dispatched(&session);
     let _request = session
-        .restart_follow(&settings)
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
         .expect("the record is followed");
     assert!(
         session.wrapup_summary_due(&settings).is_none(),
@@ -298,7 +307,9 @@ async fn end_sent_and_followed(
             new.index_ready = old.index_ready;
             new.wrapup_timer_ready = true;
             keep_dispatched_as(&new, request.trigger == Some("wrapup"), None);
-            let _follow = new.restart_follow(&settings).expect("the run is followed");
+            let _follow = new
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("the run is followed");
             new.summary_finished(&client, &settings, result(), NOW)
                 .await;
             (by_sender, wrapup_state(&mut new, NOW))
@@ -368,7 +379,9 @@ async fn a_followed_run_given_up_leaves_the_chat_as_the_restart_left_it() {
                 keep_dispatched_as(&session, wrapup, None);
                 let saved = serde_json::to_value(session.durable()).unwrap();
                 let waiting = session.account_wait.clone();
-                let _follow = session.restart_follow(&settings).unwrap();
+                let _follow = session
+                    .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                    .unwrap();
                 assert!(
                     session.wrapup_retry_deadline().is_none(),
                     "a run is in flight"
@@ -415,7 +428,9 @@ async fn a_followed_run_given_up_leaves_the_drain_spent() {
     let (mut session, settings) = session(dir.path());
     session.drain.spent = 600;
     keep_dispatched(&session);
-    let _follow = session.restart_follow(&settings).unwrap();
+    let _follow = session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .unwrap();
     session
         .summary_finished(&client, &settings, Ok(None), NOW)
         .await;
@@ -436,7 +451,9 @@ async fn a_followed_wrapup_run_that_publishes_counts_as_the_wrapups_run() {
                 session.summarizer_status.get_or_insert_default().wrapup =
                     Some(crate::app_read::summarizer::Wrapup::new(NOW, 1, total));
                 keep_dispatched_as(&session, wrapup, None);
-                let _follow = session.restart_follow(&settings).expect("followed");
+                let _follow = session
+                    .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                    .expect("followed");
                 let client =
                     Client::new(Answer::RefuseSend).with_entries(session.index.entries().to_vec());
                 let result = published(&session, 1, 5);
@@ -509,7 +526,9 @@ async fn a_followed_run_that_publishes_keeps_its_floor_lift_spent() {
             lifted_before: Some("previous-prompt".into()),
         }),
     );
-    let _follow = session.restart_follow(&settings).expect("followed");
+    let _follow = session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .expect("followed");
     let client = Client::new(Answer::RefuseSend).with_entries(session.index.entries().to_vec());
     let result = published(&session, 1, 5);
     session
@@ -529,7 +548,9 @@ async fn a_followed_wrapup_run_without_a_saved_wrapup_ends_as_an_ordinary_run() 
     let (mut session, settings) = session(dir.path());
     keep_dispatched_as(&session, true, None);
     let log = crate::test_log::capture();
-    let _follow = session.restart_follow(&settings).expect("followed");
+    let _follow = session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .expect("followed");
     // A stop ends the followed run as a run of this chat.
     session
         .summary_finished(
@@ -567,7 +588,9 @@ async fn a_followed_run_reads_as_running_and_a_cold_chat_before_setup_shows_no_r
         .await
         .unwrap();
     assert_ne!(cold["row"]["summarizer"]["state"], "running", "{cold}");
-    let _follow = session.restart_follow(&settings).unwrap();
+    let _follow = session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .unwrap();
     assert_eq!(
         session.summarizer_projection().row(NOW)["summarizer"]["state"],
         "running"
@@ -621,7 +644,9 @@ async fn six_charged_timer_runs_with_a_restart_among_them_allow_no_seventh() {
                         chat.reservation = None;
                         chat.run_start = None;
                         keep_dispatched_as(&chat, request.trigger == Some("wrapup"), None);
-                        let _follow = chat.restart_follow(&settings).expect("followed");
+                        let _follow = chat
+                            .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                            .expect("followed");
                         chat.summary_finished(&client, &settings, Ok(None), deadline.at_ms)
                             .await;
                         // As the session worker does after each job.
@@ -761,7 +786,9 @@ async fn a_give_up_changes_nothing_in_the_chats_state_whatever_ended_it() {
                 }),
             );
             let before = session.clone();
-            let _follow = session.restart_follow(&settings).expect("followed");
+            let _follow = session
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
             session
                 .summary_finished(&client, &settings, result, NOW)
                 .await;
@@ -785,7 +812,9 @@ async fn cut_down_give_up_restores_the_routing_readiness_streak() {
     let (mut session, settings) = session(dir.path());
     session.routing_not_ready_streak = 3;
     keep_dispatched(&session);
-    let _follow = session.restart_follow(&settings).expect("followed");
+    let _follow = session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .expect("followed");
     session
         .summary_finished(&client, &settings, Ok(None), NOW)
         .await;
@@ -841,7 +870,9 @@ async fn a_followed_run_in_flight_shows_no_wait_and_arms_no_timer() {
                 );
                 assert_eq!(before.wrapup_retry_deadline().is_some(), deadline, "{case}");
 
-                let _follow = session.restart_follow(&settings).expect("followed");
+                let _follow = session
+                    .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                    .expect("followed");
                 let projection = session.summarizer_projection();
                 assert_eq!(projection.wait, None, "{case}");
                 let row = projection.row(NOW);
@@ -887,7 +918,9 @@ async fn a_chat_with_a_summary_waiting_to_be_stored_follows_nothing() {
         error: String::new(),
         previous_through: None,
     }));
-    assert!(session.restart_follow(&settings).is_none());
+    assert!(session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
     assert!(!session.summarizing);
     assert_eq!(visits(&session), None, "the record is not touched");
 }
@@ -899,7 +932,9 @@ async fn a_chat_without_a_summarizer_follows_nothing() {
     let (mut session, settings) = session(dir.path());
     keep_dispatched(&session);
     session.features.summarizer = false;
-    assert!(session.restart_follow(&settings).is_none());
+    assert!(session
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
     assert!(!session.summarizing);
     assert_eq!(visits(&session), None, "the record is not touched");
 }
@@ -921,7 +956,9 @@ async fn a_stop_admitted_after_the_give_up_asked_finds_the_follow_ended() {
             with_wrapup(&mut session);
             keep_dispatched_as(&session, true, None);
             let before = session.clone();
-            let _follow = session.restart_follow(&settings).expect("followed");
+            let _follow = session
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
             session
                 .summary_finished(&client, &settings, Ok(None), NOW)
                 .await;
@@ -960,7 +997,9 @@ async fn a_wrapup_accepted_during_a_followed_wrapup_run_is_not_counted_for_it() 
             let (mut session, settings) = session(dir.path());
             with_wrapup(&mut session);
             keep_dispatched_as(&session, true, None);
-            let _follow = session.restart_follow(&settings).expect("followed");
+            let _follow = session
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
 
             let preview = session.wrapup_preview(&settings, 0);
             assert!(preview.available, "{preview:?}");
@@ -999,6 +1038,540 @@ async fn a_wrapup_accepted_during_a_followed_wrapup_run_is_not_counted_for_it() 
                 .and_then(|status| status.wrapup.as_ref())
                 .map(|wrapup| wrapup.runs_done);
             assert_eq!(runs_done, Some(0), "not the new wrap-up's run");
+        })
+        .await;
+}
+
+/// The send record's state and its counted visits.
+fn record_of(chat: &Session) -> (String, Option<i64>) {
+    chat.db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT state, json_extract(request_json, '$.recoveryVisits') FROM memory_stage_attempts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap()
+}
+
+/// Admit a stop of `chat` in `sessions` whose job its worker has not run
+/// yet, as a stop queued behind a Setup is: its wrap-up mark is held until
+/// the returned mark is dropped. Returns the mark, the checkpoint that lets
+/// the stop answer, and the stop's task.
+async fn admit_stop_behind_setup(
+    sessions: &Arc<crate::stop_session::Sessions>,
+    chat: &Session,
+    request: String,
+) -> (
+    crate::stop_session::WrapupStop,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Arc<cortexkit_role_tool_provider::stop_session::StopSessionReply>>,
+) {
+    let (mark_send, mark_recv) = tokio::sync::oneshot::channel();
+    let (checkpoint_send, checkpoint_recv) = tokio::sync::oneshot::channel();
+    let stop = tokio::spawn({
+        let sessions = sessions.clone();
+        let owner = chat.key.clone();
+        async move {
+            sessions
+                .stop_with(owner, request, move |mark| {
+                    let _ = mark_send.send(mark);
+                    Some(checkpoint_recv)
+                })
+                .await
+        }
+    });
+    (mark_recv.await.unwrap(), checkpoint_send, stop)
+}
+
+/// A stop can be admitted and its job queued behind a Setup that is
+/// running: the stop found no summary work of the chat, but it is admitted.
+/// None of Setup's five give-ups writes then: the record stays exactly as it
+/// was (no mark, no visit, no floor lift given back). Once the stop's job
+/// has run, the chat's next Setup gives the record up by the ordinary rules.
+#[tokio::test(start_paused = true)]
+async fn final_setup_give_ups_observe_a_stop_admitted_before_setup() {
+    use crate::stop_session::Sessions;
+
+    #[derive(Clone, Copy, Debug)]
+    enum SetupEnd {
+        Retry,
+        Visits,
+        Age,
+        Incomplete,
+        ChunkMoved,
+    }
+
+    let lift = turn_one::FloorLift {
+        mark: Some((1, "m1".into())),
+        lifted_before: Some("previous-prompt".into()),
+    };
+    let mut observed = Vec::new();
+    for end in [
+        SetupEnd::Retry,
+        SetupEnd::Visits,
+        SetupEnd::Age,
+        SetupEnd::Incomplete,
+        SetupEnd::ChunkMoved,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut chat, settings) = session(dir.path());
+        keep_dispatched_as(&chat, false, Some(lift.clone()));
+        match end {
+            SetupEnd::Retry => chat.db.as_ref().unwrap().with_connection(|conn| {
+                conn.execute(
+                    "UPDATE memory_stage_attempts SET child_session_id='child:retry1'",
+                    [],
+                )
+                .map(|_| ())
+            }),
+            SetupEnd::Visits => chat.db.as_ref().unwrap().with_connection(|conn| {
+                conn.execute(
+                    "UPDATE memory_stage_attempts SET request_json=json_set(request_json, '$.recoveryVisits', 3)",
+                    [],
+                )
+                .map(|_| ())
+            }),
+            SetupEnd::Age => chat.db.as_ref().unwrap().with_connection(|conn| {
+                conn.execute("UPDATE memory_stage_attempts SET started_at=0", [])
+                    .map(|_| ())
+            }),
+            SetupEnd::Incomplete => chat.db.as_ref().unwrap().with_connection(|conn| {
+                conn.execute(
+                    "UPDATE memory_stage_attempts SET request_json=json_remove(request_json, '$.sendDigest')",
+                    [],
+                )
+                .map(|_| ())
+            }),
+            SetupEnd::ChunkMoved => {
+                chat.cut = Some(1);
+                Ok(())
+            }
+        }
+        .unwrap();
+        let record_before = record_of(&chat);
+        let floor_before = (
+            chat.floor_pending_for.clone(),
+            chat.floor_lifted_for.clone(),
+        );
+
+        let sessions = Arc::new(Sessions::default());
+        let (mark, checkpoint, stop) =
+            admit_stop_behind_setup(&sessions, &chat, format!("stop-before-{end:?}")).await;
+        let request = chat.restart_follow(&settings, &sessions);
+        assert!(
+            request.is_none(),
+            "{end:?}: a Setup-only end starts no followed run"
+        );
+        let kept = record_of(&chat);
+        let floor = (
+            chat.floor_pending_for.clone(),
+            chat.floor_lifted_for.clone(),
+        );
+        observed.push((end, kept.0.clone()));
+        assert_eq!(kept, record_before, "{end:?}: no mark and no visit");
+        assert_eq!(floor, floor_before, "{end:?}: no floor lift given back");
+        let _ = checkpoint.send(());
+        let reply = stop.await.unwrap();
+        assert!(
+            reply.items.is_empty(),
+            "{end:?}: Setup had registered no run when the stop was admitted"
+        );
+        // The stop's job has run; the chat's next Setup decides.
+        drop(mark);
+        assert!(chat.restart_follow(&settings, &sessions).is_none());
+        let (state, _) = record_of(&chat);
+        assert_eq!(state, "superseded", "{end:?}: the next Setup gives it up");
+        assert_eq!(chat.floor_pending_for, lift.mark, "{end:?}");
+        assert_eq!(chat.floor_lifted_for, lift.lifted_before, "{end:?}");
+    }
+
+    println!("FINAL_SETUP_STOP|{observed:?}");
+    assert!(
+        observed.iter().all(|(_, state)| state == "dispatched"),
+        "a stop admitted before each Setup give-up's write must keep its record: {observed:?}"
+    );
+}
+
+/// A Setup that meets a stop admitted before it, for a record it would
+/// follow, follows nothing and counts no visit; the chat is not left busy.
+/// Once the stop's job has run, the chat's next Setup follows the record by
+/// the ordinary rules, counting its first visit.
+#[tokio::test(start_paused = true)]
+async fn a_record_a_pending_stop_kept_at_setup_is_followed_at_the_chats_next_setup() {
+    use crate::stop_session::Sessions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    keep_dispatched(&chat);
+    let before = record_of(&chat);
+    let sessions = Arc::new(Sessions::default());
+    let (mark, checkpoint, stop) =
+        admit_stop_behind_setup(&sessions, &chat, "stop-before-follow".into()).await;
+    assert!(chat.restart_follow(&settings, &sessions).is_none());
+    assert_eq!(record_of(&chat), before, "no visit counted");
+    assert!(!chat.summarizing && chat.following_restart.is_none());
+    let _ = checkpoint.send(());
+    assert!(stop.await.unwrap().items.is_empty());
+    drop(mark);
+
+    let request = chat
+        .restart_follow(&settings, &sessions)
+        .expect("the next Setup follows the record");
+    assert!(request.follow.is_some());
+    assert_eq!(record_of(&chat), ("dispatched".into(), Some(1)));
+}
+
+/// Every session-side summary launcher is held while the follow is in flight,
+/// including a retry deadline that was captured before the follow hid it.
+#[tokio::test(start_paused = true)]
+async fn final_no_sent_summary_starts_beside_a_follow_from_notice_wrapup_or_timer() {
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            keep_dispatched_as(&chat, true, None);
+            let old_deadline = chat.wrapup_retry_deadline().expect("pre-follow timer");
+            let _follow = chat
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
+
+            assert!(
+                chat.summary_due(&settings).is_none(),
+                "notice/wrap-up planner"
+            );
+            assert!(
+                chat.pending_numbers_summary(&settings).is_none(),
+                "numbers drain"
+            );
+            assert!(
+                chat.pending_wrapup_summary(&settings).is_none(),
+                "wrap-up drain"
+            );
+            assert!(
+                chat.fire_wrapup_retry(&settings, old_deadline, old_deadline.at_ms)
+                    .is_none(),
+                "the already-armed timer starts no second run"
+            );
+            assert!(chat.summarizing && chat.following_restart.is_some());
+
+            chat.summary_finished(&client, &settings, Ok(None), old_deadline.at_ms)
+                .await;
+            chat.restore_wrapup_retry_schedule(old_deadline.at_ms);
+            let next = chat
+                .pending_wrapup_summary(&settings)
+                .expect("the ordinary path sends after the give-up");
+            assert!(next.follow.is_none());
+            assert!(
+                chat.summary_due(&settings).is_none(),
+                "only one sent run starts"
+            );
+        })
+        .await;
+}
+
+/// A person's new wrap-up accepted during the follow is saved, but its run
+/// cannot start until the follow ends. A give-up then leaves exactly the
+/// ordinary sent run for the new target.
+#[tokio::test(start_paused = true)]
+async fn final_wrapup_accepted_during_a_follow_does_not_start_beside_it_or_on_its_give_up() {
+    use cortexkit_role_user_commands as wire;
+
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            keep_dispatched_as(&chat, true, None);
+            let _follow = chat
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
+            let preview = chat.wrapup_preview(&settings, 0);
+            let mut request = wire::ModulePreviewRequest::new(
+                "wrapup",
+                wire::Subject::session(wire::SessionRef::new(
+                    &chat.key.runner,
+                    &chat.key.harness,
+                    &chat.key.session,
+                )),
+                Default::default(),
+                wire::Caller::new("desktop", "operator_app"),
+            );
+            request
+                .args
+                .insert("messages_to_keep".into(), serde_json::json!(0));
+            let run = wire::ModuleRunRequest::new(request, preview.version, "final-during-follow");
+            assert_eq!(
+                chat.wrapup_command_run(&settings, &run, "digest".into())
+                    .unwrap()
+                    .outcome,
+                "scheduled"
+            );
+            assert!(chat.pending_wrapup_summary(&settings).is_none());
+            chat.summary_finished(&client, &settings, Ok(None), NOW)
+                .await;
+            assert!(!chat.summarizing && chat.following_restart.is_none());
+            // The worker's schedule restoration does not itself launch a run.
+            chat.restore_wrapup_retry_schedule(NOW);
+            assert!(!chat.summarizing);
+            let next = chat
+                .pending_wrapup_summary(&settings)
+                .expect("one new sent run");
+            assert!(next.follow.is_none());
+            assert_eq!(next.trigger, Some("wrapup"));
+        })
+        .await;
+}
+
+/// A followed run that ends in a stop must make the same start writes as the
+/// uninterrupted sender. In particular, the old account wait is marked
+/// retried and the retry's materialized wait is cleared before the stop arms
+/// its stopped state.
+#[tokio::test(start_paused = true)]
+async fn final_followed_stop_applies_the_sent_start_writes_to_existing_waits() {
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            chat.account_wait = Some(crate::summary::account_wait::Waiting::new(
+                wait_until(NOW + 60_000),
+                None,
+            ));
+            chat.move_wrapup_deadline_to_wait();
+            assert!(chat.wrapup_retry.as_ref().unwrap().waiting().is_some());
+            keep_dispatched_as(&chat, true, None);
+            let _follow = chat
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
+            chat.summary_finished(
+                &client,
+                &settings,
+                Err(run::SummaryError::SessionStopped(Box::new(
+                    run::SummaryError::Failed("stopped".into()),
+                ))),
+                NOW,
+            )
+            .await;
+            assert!(chat.account_wait.as_ref().unwrap().retried);
+            assert!(chat.wrapup_retry.as_ref().unwrap().waiting().is_none());
+            assert!(chat.wrapup_retry.as_ref().unwrap().stopped());
+        })
+        .await;
+}
+
+// A sent run's whole summary state, printed at every step of the cases
+// below, so a build before runs were followed and this one can be compared
+// line by line: following runs must change nothing for a run this process
+// sent.
+
+fn final_sent_publication(session: &Session, from: u64, until: u64) -> run::Summarized {
+    let compartment = serde_json::from_value(serde_json::json!({
+        "sequence": session.summaries.len(), "start_message": from, "end_message": until - 1,
+        "start_message_id": format!("m{from}"), "end_message_id": format!("m{}", until - 1),
+        "title": "Earlier work", "content": "A summary of the earlier work.", "p1": "Earlier work."
+    }))
+    .unwrap();
+    run::Summarized {
+        telemetry: None,
+        validated: crate::summary::validate::ValidatedChunk {
+            compartments: vec![compartment],
+            ..Default::default()
+        },
+        source: run::PublicationSource::new(from, until, session.index.entries()),
+        publication: None,
+        continuation: None,
+    }
+}
+
+fn final_sent_snapshot(session: &Session) -> serde_json::Value {
+    let run_start = session.run_start.as_ref().map(|start| {
+        serde_json::json!({
+            "emergency": start.emergency,
+            "lift": start.lift.as_ref().map(|lift| serde_json::json!({
+                "mark": lift.mark,
+                "lifted_before": lift.lifted_before,
+            })),
+        })
+    });
+    serde_json::json!({
+        "durable": serde_json::to_value(session.durable()).unwrap(),
+        "account_wait": format!("{:?}", session.account_wait),
+        "summarizing": session.summarizing,
+        "following_restart": session.following_restart.is_some(),
+        "run_start": run_start,
+        "reservation": format!("{:?}", session.reservation),
+        "wrapup_attempt": session.wrapup_attempt,
+        "wrapup_charged_retry": session.wrapup_charged_retry,
+        "routing_not_ready_streak": session.routing_not_ready_streak,
+        "last_served_ms": session.last_served_ms,
+        "summarizer_wait": session.summarizer_wait(),
+        "wrapup_retry_deadline": format!("{:?}", session.wrapup_retry_deadline()),
+        "projection": session.summarizer_projection().row(NOW),
+    })
+}
+
+fn final_sent_print(case: &str, step: &str, session: &Session) {
+    println!(
+        "FINAL_SENT|{}|{}|{}",
+        case,
+        step,
+        serde_json::to_string(&final_sent_snapshot(session)).unwrap()
+    );
+    if step.contains("started") || step == "in_flight" {
+        assert!(session.summarizing, "{case}/{step}: sent run is in flight");
+        if let Some(wait) = &session.account_wait {
+            assert!(
+                wait.retried,
+                "{case}/{step}: the sent start marks its wait retried"
+            );
+        }
+        if let Some(retry) = &session.wrapup_retry {
+            assert!(
+                retry.next().is_none(),
+                "{case}/{step}: the sent start clears the old timer"
+            );
+        }
+    }
+    assert!(
+        !session.following_restart.is_some(),
+        "a sent run must never arm the followed-run wait/timer exception"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_sent_run_state_transcript() {
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let client = Client::new(Answer::RefuseSend);
+
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            let _request = chat.begin_summary(&settings, 1, 5, false, false);
+            final_sent_print("ordinary", "started", &chat);
+            let client_with_entries =
+                Client::new(Answer::RefuseSend).with_entries(chat.index.entries().to_vec());
+            let answer = final_sent_publication(&chat, 1, 5);
+            chat.summary_finished(&client_with_entries, &settings, Ok(Some(answer)), NOW)
+                .await;
+            final_sent_print("ordinary", "published", &chat);
+
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            let _request = chat.wrapup_summary_due(&settings).expect("wrap-up run");
+            final_sent_print("wrapup", "started", &chat);
+            let client_with_entries =
+                Client::new(Answer::RefuseSend).with_entries(chat.index.entries().to_vec());
+            let answer = final_sent_publication(&chat, 1, 5);
+            chat.summary_finished(&client_with_entries, &settings, Ok(Some(answer)), NOW)
+                .await;
+            final_sent_print("wrapup", "published", &chat);
+
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            let _request = chat
+                .wrapup_summary_due(&settings)
+                .expect("first wrap-up run");
+            final_sent_print("failed_retry", "first_started", &chat);
+            chat.summary_finished(
+                &client,
+                &settings,
+                Err(run::SummaryError::Failed("boom".into())),
+                NOW,
+            )
+            .await;
+            final_sent_print("failed_retry", "first_failed", &chat);
+            let deadline = chat.wrapup_retry_deadline().expect("retry armed");
+            let _request = chat
+                .fire_wrapup_retry(&settings, deadline, deadline.at_ms)
+                .expect("retry run");
+            final_sent_print("failed_retry", "retry_started", &chat);
+            chat.summary_finished(
+                &client,
+                &settings,
+                Err(run::SummaryError::NeverRan(wait_until(NOW + 120_000))),
+                deadline.at_ms,
+            )
+            .await;
+            final_sent_print("failed_retry", "retry_never_ran", &chat);
+
+            for (case, cause, person) in [
+                (
+                    "account_wait",
+                    crate::summary::account_wait::Cause::AccountLimit,
+                    None,
+                ),
+                (
+                    "capacity_wait",
+                    crate::summary::account_wait::Cause::RunnerCapacity,
+                    None,
+                ),
+                (
+                    "person_wait",
+                    crate::summary::account_wait::Cause::SignIn,
+                    Some("sign in again".to_owned()),
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut chat, settings) = session(dir.path());
+                let mut prior = wait_until(NOW + 60_000);
+                prior.cause = cause;
+                prior.person_ending = person.clone();
+                chat.account_wait = Some(crate::summary::account_wait::Waiting::new(prior, None));
+                let _request = chat.begin_summary(&settings, 1, 5, false, false);
+                final_sent_print(case, "in_flight", &chat);
+                let mut ended = wait_until(NOW + 90_000);
+                ended.cause = cause;
+                ended.person_ending = person;
+                chat.summary_finished(
+                    &client,
+                    &settings,
+                    Err(run::SummaryError::AccountWait(ended)),
+                    NOW,
+                )
+                .await;
+                final_sent_print(case, "ended", &chat);
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            let _request = chat
+                .wrapup_summary_due(&settings)
+                .expect("wrap-up run to stop");
+            final_sent_print("stopped", "started", &chat);
+            chat.summary_finished(
+                &client,
+                &settings,
+                Err(run::SummaryError::SessionStopped(Box::new(
+                    run::SummaryError::Failed("stopped".into()),
+                ))),
+                NOW,
+            )
+            .await;
+            final_sent_print("stopped", "ended", &chat);
+
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            let _request = chat.begin_summary(&settings, 1, 5, false, false);
+            final_sent_print("unsent", "started", &chat);
+            chat.summary_finished(
+                &client,
+                &settings,
+                Err(run::SummaryError::NeverRan(wait_until(NOW + 60_000))),
+                NOW,
+            )
+            .await;
+            final_sent_print("unsent", "ended", &chat);
         })
         .await;
 }

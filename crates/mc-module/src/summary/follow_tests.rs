@@ -36,16 +36,24 @@ pub(crate) mod gate {
     /// Where in the write the give-up pauses.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum At {
-        /// Before the give-up asks whether a stop was admitted.
+        /// Before the give-up takes the store's connection.
         BeforeStopCheck,
-        /// After it found none, before it writes.
-        AfterStopCheck,
+        /// With the store's connection, the last point before the stop
+        /// question and the write, which are one step under the stop lock.
+        BeforeStopLock,
+        /// Inside that step, after the write. The stop can only be
+        /// requested here: its admission waits for the step's lock.
+        InsideTheEnding,
+        /// After the step, the record written.
+        AfterTheEnding,
     }
 
     #[derive(Default)]
     struct Steps {
         /// The give-up reached the pause.
         entered: bool,
+        /// The stop was requested: about to be admitted.
+        requested: bool,
         /// The stop was admitted; the give-up may go on.
         released: bool,
         /// The follow ended; a give-up that never paused admits no stop.
@@ -61,11 +69,21 @@ pub(crate) mod gate {
     }
 
     /// Called by the give-up at `at`: when a test installed its pause there,
-    /// wait until the test's stop has been admitted. Passed once.
+    /// wait until the test's stop has been admitted. Inside the locked step,
+    /// where no stop can be admitted, wait only until it has been requested,
+    /// and then wait for its admission once the step is over, so the stop is
+    /// admitted while the follow is still tracked. Passed once.
     pub(crate) fn pause(at: At) {
-        let Some((_, shared)) = GATE.with(|gate| {
+        let Some(shared) = GATE.with(|gate| {
             let mut gate = gate.borrow_mut();
-            gate.take_if(|(installed, _)| *installed == at)
+            match (gate.as_ref()?.0, at) {
+                (At::InsideTheEnding, At::InsideTheEnding) => {
+                    gate.as_ref().map(|(_, shared)| shared.clone())
+                }
+                (At::InsideTheEnding, At::AfterTheEnding) => gate.take().map(|(_, shared)| shared),
+                (installed, at) if installed == at => gate.take().map(|(_, shared)| shared),
+                _ => None,
+            }
         }) else {
             return;
         };
@@ -73,7 +91,7 @@ pub(crate) mod gate {
         let mut steps = lock.lock().unwrap();
         steps.entered = true;
         changed.notify_all();
-        while !steps.released {
+        while !(steps.released || (at == At::InsideTheEnding && steps.requested)) {
             steps = changed.wait(steps).unwrap();
         }
     }
@@ -81,9 +99,10 @@ pub(crate) mod gate {
     /// Run `work` as the chat `owner`'s summary run and admit a stop of the
     /// chat while its give-up is paused at `at`. The stop is admitted from
     /// another thread and lets the give-up go on only from its `on_admit`,
-    /// which runs once the stop is installed, so the order is fixed by
-    /// these events and never by elapsed time. Returns the work's result
-    /// and the stop's reply, or `None` when the work never paused there.
+    /// which runs once the stop is installed, or, inside the locked step,
+    /// once the stop is requested; so the order is fixed by these events and
+    /// never by elapsed time. Returns the work's result and the stop's reply,
+    /// or `None` when the work never paused there.
     pub(crate) async fn stop_inside_give_up<T>(
         owner: &SessionRef,
         at: At,
@@ -104,6 +123,8 @@ pub(crate) mod gate {
                     if !steps.entered {
                         return None;
                     }
+                    steps.requested = true;
+                    changed.notify_all();
                 }
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -644,7 +665,14 @@ fn follow_of(
     cut: Option<u64>,
     pack: Option<&str>,
 ) -> Option<Follow> {
-    match inherited(db, &job.session, from, cut, pack)? {
+    match inherited(
+        db,
+        &job.session,
+        from,
+        cut,
+        pack,
+        &crate::stop_session::Sessions::default(),
+    )? {
         Inherited::Follow(follow) => Some(*follow),
         Inherited::GivenUp(_) => None,
     }
@@ -882,7 +910,15 @@ async fn a_record_of_another_memory_pack_is_left_as_it_is() {
     let runner = Runner::new(End::Completed);
     let job = job();
     send_and_stop(&runner, &db, &job).await;
-    assert!(inherited(&db, &job.session, job.from, None, Some("another:pack")).is_none());
+    assert!(inherited(
+        &db,
+        &job.session,
+        job.from,
+        None,
+        Some("another:pack"),
+        &crate::stop_session::Sessions::default(),
+    )
+    .is_none());
     // Not given up either: the record is left as it is.
     let (state, _, request) = &records(&db)[0];
     assert_eq!(state, "dispatched");
@@ -2569,31 +2605,208 @@ async fn a_stop_admitted_before_any_give_up_is_written_is_a_stop() {
     }
 }
 
-/// A stop admitted after a give-up found none, while its record is being
-/// written, finds the follow ended: the record is given up as it would
-/// have been, nothing is reported, and the stop is answered at once as a
-/// stop of a run that had already finished. The chat then has no run; what
+/// A stop admitted once a give-up's step is over finds the follow ended,
+/// wherever it gave up: the record is given up, nothing is reported, and the
+/// stop is answered at once as a stop of a run that had already finished,
+/// never as one it stopped or could not stop. The chat then has no run; what
 /// such a stop does to it is the ordinary stop of an idle chat (see the
 /// session's test of the same name).
 #[tokio::test(start_paused = true)]
 async fn a_stop_admitted_after_the_give_up_asked_finds_the_follow_ended() {
+    for site in GIVE_UP_SITES {
+        let (result, reply, db, runner, _dir) = stop_at(site, gate::At::AfterTheEnding).await;
+        assert_follow_ended(site, &result, reply.as_deref(), &db, &runner);
+    }
+}
+
+/// The stop question and the give-up's write are one step under the lock
+/// that admits stops: a stop requested while the step runs is admitted only
+/// after the record is written, and finds the follow ended, wherever it gave
+/// up. No stop comes between the question and the write.
+#[tokio::test(start_paused = true)]
+async fn a_stop_requested_while_a_give_up_is_written_finds_the_follow_ended() {
+    for site in GIVE_UP_SITES {
+        let (result, reply, db, runner, _dir) = stop_at(site, gate::At::InsideTheEnding).await;
+        assert_follow_ended(site, &result, reply.as_deref(), &db, &runner);
+    }
+}
+
+/// A stop admitted at the last point before a give-up's step, when the
+/// give-up has chosen to give up and holds the store's connection, is a stop:
+/// before the runner is read, while its run is read, and after its result
+/// is read. The follow ends `SessionStopped`, keeps its record, and the stop
+/// reply agrees with the ending, as for a stop admitted earlier.
+#[tokio::test(start_paused = true)]
+async fn final_stop_after_the_check_but_before_a_pre_result_give_up_write_is_a_stop() {
+    let mut wrong_endings = Vec::new();
+    for site in GIVE_UP_SITES {
+        let (result, reply, db, runner, _dir) = stop_at(site, gate::At::BeforeStopLock).await;
+        let reply = reply.unwrap_or_else(|| panic!("{site:?}: no give-up paused"));
+        let record = states_of(&db);
+        let reports: Vec<Outcome> = runner.reports().into_iter().map(|(o, _)| o).collect();
+        let item = (reply.items[0].outcome.clone(), reply.items[0].id.clone());
+        let expected = match site {
+            GiveUpSite::MemoryChanged => (vec![], ("stopped".to_owned(), None)),
+            _ => (
+                vec![Outcome::Cancelled],
+                ("already_finished".to_owned(), Some(RUN.to_owned())),
+            ),
+        };
+        if !matches!(result, Err(SummaryError::SessionStopped(_)))
+            || record != ["dispatched"]
+            || (reports.clone(), item.clone()) != expected
+        {
+            wrong_endings.push((site, format!("{result:?}"), record, reports, item));
+        }
+    }
+    assert!(
+        wrong_endings.is_empty(),
+        "stops admitted before the give-up marks were written became give-ups: {wrong_endings:?}"
+    );
+}
+
+const GIVE_UP_SITES: [GiveUpSite; 4] = [
+    GiveUpSite::MemoryChanged,
+    GiveUpSite::ChunkChanged,
+    GiveUpSite::RunNotCompleted,
+    GiveUpSite::ReplyInvalid,
+];
+
+/// Follow a record that gives its run up at `site`, and admit a stop of the
+/// chat while the give-up is paused `at`.
+async fn stop_at(
+    site: GiveUpSite,
+    at: gate::At,
+) -> (
+    Result<Option<Summarized>, SummaryError>,
+    Option<Arc<cortexkit_role_tool_provider::stop_session::StopSessionReply>>,
+    ContextDb,
+    Runner,
+    tempfile::TempDir,
+) {
+    let end = match site {
+        GiveUpSite::RunNotCompleted => End::Failed,
+        GiveUpSite::ReplyInvalid => End::Invalid,
+        GiveUpSite::MemoryChanged | GiveUpSite::ChunkChanged => End::Completed,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let runner = Runner::new(end);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let mut request = following(&db, &job).unwrap();
+    match site {
+        GiveUpSite::MemoryChanged => request.memory_enabled = false,
+        GiveUpSite::ChunkChanged => {
+            *runner.entries.lock().unwrap() = entries("about the release");
+        }
+        GiveUpSite::RunNotCompleted | GiveUpSite::ReplyInvalid => {}
+    }
+    let (result, reply) =
+        gate::stop_inside_give_up(&request.session, at, run::run(&runner, Some(&db), &request))
+            .await;
+    (result, reply, db, runner, dir)
+}
+
+/// The follow gave its run up and a later stop found it ended.
+fn assert_follow_ended(
+    site: GiveUpSite,
+    result: &Result<Option<Summarized>, SummaryError>,
+    reply: Option<&cortexkit_role_tool_provider::stop_session::StopSessionReply>,
+    db: &ContextDb,
+    runner: &Runner,
+) {
+    let reply = reply.unwrap_or_else(|| panic!("{site:?}: the give-up never paused"));
+    assert!(matches!(result, Ok(None)), "{site:?}: {result:?}");
+    assert_eq!(states_of(db), ["superseded"], "{site:?}");
+    assert!(runner.reports().is_empty(), "{site:?}: nothing reported");
+    assert_eq!(runner.sends(), 1, "{site:?}");
+    assert_eq!(
+        reply.items.len(),
+        1,
+        "{site:?}: the stop is answered, not lost"
+    );
+    assert_eq!(reply.items[0].outcome, "already_finished", "{site:?}");
+    assert_eq!(reply.items[0].id.as_deref(), Some(RUN), "{site:?}");
+}
+
+fn final_context_tables(db: &ContextDb) -> std::collections::BTreeMap<String, Vec<Vec<String>>> {
+    db.with_connection(|conn| {
+        let names = {
+            let mut statement = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let mut tables = std::collections::BTreeMap::new();
+        for name in names {
+            let quoted = name.replace('"', "\"\"");
+            let mut statement = conn.prepare(&format!("SELECT * FROM \"{quoted}\"")).unwrap();
+            let columns = statement.column_count();
+            let rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|column| {
+                            let value = row.get::<_, rusqlite::types::Value>(column)?;
+                            Ok::<String, rusqlite::Error>(format!("{value:?}"))
+                        })
+                        .collect::<Result<Vec<_>, rusqlite::Error>>()
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            tables.insert(name, rows);
+        }
+        tables
+    })
+}
+
+/// A non-stop give-up writes its own send record and no other context.db
+/// table: no compartment, memory, search, health or other store-wide state.
+#[tokio::test(start_paused = true)]
+async fn final_give_up_writes_no_context_table_but_its_send_record() {
     let (_dir, db) = store();
-    let runner = Runner::new(End::Failed);
+    let db = Arc::new(db);
+    let runner = Arc::new(Runner::new(End::Completed));
     let job = job();
     send_and_stop(&runner, &db, &job).await;
     let request = following(&db, &job).unwrap();
-    let (result, reply) = gate::stop_inside_give_up(
-        &request.session,
-        gate::At::AfterStopCheck,
-        run::run(&runner, Some(&db), &request),
-    )
-    .await;
-    let reply = reply.expect("the give-up paused after its stop check");
+    let before = final_context_tables(&db);
+    let result = run_to(&runner, &db, request, Case::Ends(End::Failed)).await;
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    let after = final_context_tables(&db);
+    let changed: Vec<&str> = before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|name| before.get(*name) != after.get(*name))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        changed,
+        ["memory_stage_attempts"],
+        "changed tables: {changed:?}"
+    );
+}
+
+/// A failed transcript read is already the reason to give up. It must not
+/// wait for the result and then read the same failing transcript a second time.
+#[tokio::test(start_paused = true)]
+async fn final_transcript_failure_gives_up_without_a_second_transcript_read() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.transcript_fails.lock().unwrap() = true;
+    *runner.transcript_reads.lock().unwrap() = 0;
+    let request = following(&db, &job).unwrap();
+    let result = run::run(&runner, Some(&db), &request).await;
     assert!(matches!(result, Ok(None)), "{result:?}");
     assert_eq!(states_of(&db), ["superseded"]);
-    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
-    assert_eq!(runner.sends(), 1);
-    assert_eq!(reply.items.len(), 1, "the stop is answered, not lost");
-    assert_eq!(reply.items[0].outcome, "already_finished");
-    assert_eq!(reply.items[0].id.as_deref(), Some(RUN));
+    assert_eq!(*runner.transcript_reads.lock().unwrap(), 1);
 }

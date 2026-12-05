@@ -550,3 +550,104 @@ async fn a_chat_a_retire_holds_follows_no_first_turn_at_its_setup() {
     module.idle(&chat.session).await.unwrap();
     assert_eq!(record().1, Some(1), "the Setup followed the record");
 }
+
+#[tokio::test(start_paused = true)]
+async fn final_worker_side_retire_gate_alone_holds_an_already_admitted_setup_before_follow() {
+    use crate::retire::Host;
+    use crate::summary::two_pass::turn_one;
+
+    let f = Fixture::new();
+    let mut chat = route("final-worker-gate", Some(AGENT));
+    chat.project = Some(crate::route::Project {
+        id: "project-1".into(),
+        root: "/work/project".into(),
+    });
+    let module = f.module();
+    module.setup(chat.clone(), request("head")).unwrap();
+    module.idle(&chat.session).await.unwrap();
+
+    let db = ContextDb::open(&f.dir.path().join("context.db")).unwrap();
+    let pack = crate::summary::prompts::SummaryPrompts::for_context(
+        f.store().memory_context(&chat.session).as_ref(),
+    )
+    .unwrap()
+    .categories
+    .pack()
+    .map(str::to_owned);
+    let shape = turn_one::Shape {
+        chunk_tokens: 10_000,
+        memory_enabled: true,
+        route_key: "test/model".into(),
+        child_harness: chat.session.harness.clone(),
+        context_window: 400_000,
+        output_tokens: 32_000,
+        memory_pack: pack,
+        source_digest: "digest".into(),
+        ..turn_one::Shape::default()
+    };
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        let send = turn_one::allocate(
+            conn,
+            &turn_one::SendInput {
+                project: "project-1",
+                session: &chat.session.session,
+                harness: &chat.session.harness,
+                carrier: &format!("ck-mc:{}", chat.session.runner),
+                chunk: (1, 4),
+                model: json!({"provider": "test", "model": "model", "variant": null, "decision": "d"}),
+                child: "child",
+                shape: &shape,
+            },
+            crate::summary::run::now_ms(),
+        )?;
+        turn_one::dispatched(
+            conn,
+            &send.stage_key,
+            "child",
+            "run-1",
+            "identity",
+            &turn_one::Sent::default(),
+        )?;
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.moduleRun', 'an earlier process')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    crate::summary::follow::read_at_start(&db);
+    let record = || {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT state, json_extract(request_json, '$.recoveryVisits') FROM memory_stage_attempts WHERE stage = 'turn_one'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+        })
+        .unwrap()
+    };
+
+    // Both public admission checks see an open gate and queue this Setup.
+    // The worker is then held immediately before its own gate check.
+    let gate = crate::module::worker_gate_for_test::install(chat.session.clone());
+    module.setup(chat.clone(), request("head")).unwrap();
+    gate.entered().await;
+    let retire = module.retire().unwrap();
+    assert!(retire.host.hold_deciding(&chat.session.session));
+    gate.release();
+    let held = gate.decided().await;
+    assert!(
+        held,
+        "the worker-side check must hold the already-admitted Setup"
+    );
+    assert_eq!(
+        record(),
+        ("dispatched".into(), None),
+        "no follow while held"
+    );
+
+    retire.host.release(&chat.session.session);
+    module.resume(&chat.session);
+    module.idle(&chat.session).await.unwrap();
+    assert_eq!(record().1, Some(1), "the released Setup follows the record");
+}

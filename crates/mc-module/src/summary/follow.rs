@@ -87,7 +87,7 @@ use super::{chunk, fit};
 use crate::client::{Child, ClientError, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::routing::Router;
-use crate::stop_session::Reading;
+use crate::stop_session::{Reading, Sessions};
 
 /// A chat whose first turn a process may follow: its session, harness and
 /// carrier, as its send records name them.
@@ -234,13 +234,16 @@ pub(crate) enum Inherited {
 /// another pack is left as it is; the session's next ordinary pass
 /// supersedes it. A record past the bounds second turns are recovered within
 /// (three visits, a day), or one this process can no longer use, is given up
-/// here. A visit is counted for the record that is followed.
+/// here. A visit is counted for the record that is followed. A stop of the
+/// chat admitted in `stops` and not yet run by its worker leaves the record
+/// as it is, for the chat's next Setup.
 pub(crate) fn inherited(
     db: &ContextDb,
     session: &SessionRef,
     from: u64,
     cut: Option<u64>,
     pack: Option<&str>,
+    stops: &Sessions,
 ) -> Option<Inherited> {
     let chat = chat_of(session);
     let stage = take_listed(db, &chat)?;
@@ -266,11 +269,28 @@ pub(crate) fn inherited(
         .shape
         .as_ref()
         .and_then(|shape| shape.floor_lift.clone());
+    // A stop of the chat can be admitted before this Setup ran, its job
+    // queued behind it. Setup then neither follows nor gives up: the record
+    // stays exactly as it is, the chat goes back on the list, and the chat's
+    // next Setup decides by these rules. Until then the chat's next ordinary
+    // send supersedes the record, as it did before runs were followed.
+    let stop_pending = || {
+        ended(session, &record.send.stage_key, "kept", "stop_pending");
+        relist(db, chat.clone(), stage.clone());
+        None
+    };
     let give_up = |reason: &'static str| {
-        // Setup tracks no work of the chat, so no stop can be pending for
-        // a follow here: one admitted now is a stop of a chat with no run.
-        supersede(db, session, &record.send.stage_key, reason, || false);
-        Some(Inherited::GivenUp(floor_lift.clone()))
+        if supersede(
+            db,
+            session,
+            &record.send.stage_key,
+            reason,
+            Ending::Setup(stops),
+        ) {
+            Some(Inherited::GivenUp(floor_lift.clone()))
+        } else {
+            stop_pending()
+        }
     };
     // The sending process reports every run of a routing decision together
     // at its end, and the record names only the newest one. A retry's
@@ -299,7 +319,17 @@ pub(crate) fn inherited(
     if record.send.chunk.0 != from || cut.is_some_and(|cut| cut >= from) {
         return give_up("chunk_moved");
     }
-    db.with_connection(|conn| turn_two::count_visit(conn, &record.send.stage_key))
+    // The visit is counted under the lock that admits stops too, so a stop
+    // is either seen here or admitted after Setup chose to follow.
+    let counted = db.with_connection(|conn| {
+        stops.unless_stop_pending(session, || {
+            turn_two::count_visit(conn, &record.send.stage_key)
+        })
+    });
+    let Some(counted) = counted else {
+        return stop_pending();
+    };
+    counted
         .inspect_err(|error| {
             tracing::warn!(
                 session = %session.session,
@@ -316,29 +346,56 @@ pub(crate) fn inherited(
     })))
 }
 
-/// Give the record up, so the next pass sends its chunk again, unless
-/// `stopped` says a stop of the chat has been admitted: then nothing is
-/// written and `false` is returned, and the caller ends the follow as that
-/// stop ends it. `stopped` is asked last, immediately before the write, so
-/// a stop is either seen here or admitted after the follow gave up; one
-/// admitted later finds a chat with no run. A record whose update failed
-/// stays open: the next pass supersedes it when it sends, and a later
-/// process may follow it again.
+/// Who may stop the chat while a give-up is written ([`supersede`]).
+enum Ending<'a> {
+    /// Setup: a stop of the chat admitted in these stops whose job the
+    /// chat's worker has not run yet.
+    Setup(&'a Sessions),
+    /// A running follow of the run with this id: a stop of the follow's own
+    /// tracked work.
+    Follow(&'a str),
+}
+
+/// Give the record up, so the next pass sends its chunk again, unless a stop
+/// of the chat has been admitted (`ending` says which): then nothing is
+/// written and `false` is returned, and the caller ends as that stop ends it.
+/// The stop question and the store write are one step under the lock that
+/// admits stops, so a stop is either admitted before the step and seen by
+/// it, or admitted after the record was written; one admitted after finds a
+/// follow that ended and is answered that its run had already finished
+/// ([`crate::stop_session::end_unless_stopped`]). The store's connection is
+/// taken before that lock, so stop admission waits only for the write. A
+/// record whose update failed stays open: the next pass supersedes it when
+/// it sends, and a later process may follow it again.
 fn supersede(
     db: &ContextDb,
     session: &SessionRef,
     stage: &str,
     reason: &'static str,
-    stopped: impl FnOnce() -> bool,
+    ending: Ending<'_>,
 ) -> bool {
     #[cfg(test)]
     tests::gate::pause(tests::gate::At::BeforeStopCheck);
-    if stopped() {
+    let written = db.with_connection(|conn| {
+        #[cfg(test)]
+        tests::gate::pause(tests::gate::At::BeforeStopLock);
+        let write = || {
+            let written = turn_one::supersede(conn, stage);
+            #[cfg(test)]
+            tests::gate::pause(tests::gate::At::InsideTheEnding);
+            written
+        };
+        match ending {
+            Ending::Setup(stops) => stops.unless_stop_pending(session, write),
+            Ending::Follow(run_id) => crate::stop_session::end_unless_stopped(run_id, write),
+        }
+    });
+    let Some(written) = written else {
         return false;
-    }
+    };
     #[cfg(test)]
-    tests::gate::pause(tests::gate::At::AfterStopCheck);
-    match db.with_connection(|conn| turn_one::supersede(conn, stage)) {
+    tests::gate::pause(tests::gate::At::AfterTheEnding);
+    match written {
         Ok(_) => ended(session, stage, "given_up", reason),
         Err(error) => tracing::warn!(
             session = %session.session,
@@ -368,7 +425,7 @@ struct AfterResult<'a> {
     decision_id: &'a str,
     deadline: tokio::time::Instant,
     usage: &'a [(String, StepUsage)],
-    reading: Option<&'a Reading>,
+    run_id: &'a str,
 }
 
 impl AfterResult<'_> {
@@ -397,21 +454,18 @@ impl AfterResult<'_> {
         client: &C,
         reason: &'static str,
     ) -> Result<Option<Summarized>, SummaryError> {
-        if supersede(self.db, self.session, self.stage, reason, || {
-            stop_admitted(self.reading)
-        }) {
+        if supersede(
+            self.db,
+            self.session,
+            self.stage,
+            reason,
+            Ending::Follow(self.run_id),
+        ) {
             return Ok(None);
         }
         self.stopped(client).await;
         Err(run::stopped_before_summary_send(None, None))
     }
-}
-
-/// The question the follow's waits ask ([`Reading::requested`]), asked once:
-/// has a stop of the chat been admitted for this run? It is set under the
-/// same lock that admits the stop.
-fn stop_admitted(reading: Option<&Reading>) -> bool {
-    reading.is_some_and(|reading| reading.deadline().is_some())
 }
 
 /// One of a fixed set of labels for why a store write failed.
@@ -587,11 +641,13 @@ async fn report<C: Router>(
 /// end gives the run up: the record is superseded, nothing is reported to
 /// routing, and `Ok(None)` leaves the session as the restart left it, so its
 /// next ordinary pass decides what to send. A stop is a stop, as for an
-/// ordinary run, and every give-up asks for one immediately before it
-/// writes ([`supersede`]): a stop admitted before the run is read ends the
-/// follow as a stop before a send; one admitted while the run's state and
-/// messages are read is met by the result wait, as those reads meet it; one
-/// admitted after the result is read ends it as a stop in the result wait.
+/// ordinary run. Every give-up asks for one in the same step as its write,
+/// under the lock that admits stops ([`supersede`]), and a stop admitted
+/// after that step finds the follow ended. One admitted before the run is
+/// read ends the follow as a stop before a send; one admitted while the
+/// run's state and messages are read is met by the result wait, as those
+/// reads meet it; one admitted after the result is read ends it as a stop in
+/// the result wait.
 pub(super) async fn run<C: RunnerClient + Router>(
     client: &C,
     db: Option<&ContextDb>,
@@ -611,10 +667,10 @@ pub(super) async fn run<C: RunnerClient + Router>(
     let session = &job.session;
     let stage = record.send.stage_key.as_str();
     let deadline = tokio::time::Instant::now() + run::RUN_TIMEOUT;
-    // Before the run is read, the stop question is the one starting to read
-    // it asks ([`Reading::start`]).
+    // Before the run is read, a stop the give-up sees ends the follow as a
+    // stop before an ordinary run's send.
     let give_up = |reason| {
-        if supersede(db, session, stage, reason, crate::stop_session::stopping) {
+        if supersede(db, session, stage, reason, Ending::Follow(&record.run_id)) {
             Ok(None)
         } else {
             Err(stopped_before_read(session, stage))
@@ -676,11 +732,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
     // While the run's state and messages are read, a stop admitted before a
     // give-up is written is met as these reads meet a stop: the give-up is
     // not written, and the result wait below ends the run as a stop.
-    let given_up = |reason| {
-        supersede(db, session, stage, reason, || {
-            stop_admitted(reading.as_ref())
-        })
-    };
+    let given_up = |reason| supersede(db, session, stage, reason, Ending::Follow(&run_id));
     let state = tokio::select! {
         biased;
         () = Reading::requested(reading.as_ref()) => None,
@@ -779,7 +831,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         decision_id: &decision_id,
         deadline,
         usage: &usage,
-        reading: reading.as_ref(),
+        run_id: &record.run_id,
     };
     let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
         Ok(reply) => reply,

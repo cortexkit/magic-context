@@ -553,8 +553,13 @@ impl Session {
     /// one this process may follow ([`crate::summary::follow`]). It sends
     /// nothing, and its answer is published as an ordinary run's would be.
     /// It counts as the session's summary run, so no ordinary run starts
-    /// beside it.
-    pub(crate) fn restart_follow(&mut self, settings: &Settings) -> Option<run::Request> {
+    /// beside it. A stop of the chat admitted in `stops` whose job the
+    /// worker has not run yet leaves the record for the chat's next Setup.
+    pub(crate) fn restart_follow(
+        &mut self,
+        settings: &Settings,
+        stops: &crate::stop_session::Sessions,
+    ) -> Option<run::Request> {
         if !self.features.summarizer || self.summarizing || self.has_pending_publication() {
             return None;
         }
@@ -571,6 +576,7 @@ impl Session {
             from,
             self.cut_ordinal(),
             prompts.categories.pack(),
+            stops,
         )? {
             crate::summary::follow::Inherited::Follow(follow) => *follow,
             crate::summary::follow::Inherited::GivenUp(lift) => {

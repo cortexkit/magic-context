@@ -741,9 +741,13 @@ async fn a_lifted_run_given_up_after_a_restart_gives_the_lift_back_to_the_planne
                     )
                 })
                 .unwrap();
-            assert!(new.restart_follow(&settings).is_none());
+            assert!(new
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .is_none());
         } else {
-            let _follow = new.restart_follow(&settings).expect("followed");
+            let _follow = new
+                .restart_follow(&settings, &crate::stop_session::Sessions::default())
+                .expect("followed");
             new.summary_finished(&client, &settings, Ok(None), now_ms())
                 .await;
         }
