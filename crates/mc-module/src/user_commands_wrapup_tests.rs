@@ -722,6 +722,69 @@ fn summarizer_row(session: &mut Session, now: i64) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn summarizer_charged_wait_keeps_the_drain_window_spent() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use crate::summary::drain::Usage;
+
+    for charged in [false, true] {
+        let (mut session, client, settings) = ready();
+        session.index_ready = true;
+        let now = 1_800_000_000_000_i64;
+        let clock = session.clock();
+        let usage = |at| Usage {
+            now: at,
+            percentage: 50.0,
+            threshold: 65.0,
+            force: false,
+            usable: 100_000,
+            per_run_cap: 30_000,
+        };
+        let mut wait = wait_until(now + 30_000);
+        wait.at_ms = now;
+        let result = if charged {
+            Err(run::SummaryError::PaidThenWait {
+                error: "the summarizer reached a wait after using the model".into(),
+                wait,
+            })
+        } else {
+            Err(run::SummaryError::NeverRan(wait))
+        };
+        TEST_NOW_MS
+            .scope(now, async {
+                session.begin_summary(&settings, 1, 5, false, false);
+                session.reservation = Some(session.drain.reserve(&usage(clock), 30_000).unwrap());
+                session
+                    .summary_finished(&client, &settings, result, now)
+                    .await;
+            })
+            .await;
+
+        let later = clock + 120_000;
+        assert!(!session.drain.in_failure_backoff(later));
+        assert!(
+            !TEST_NOW_MS
+                .scope(now + 31_000, async { session.summaries_wait_for_account() })
+                .await
+        );
+        assert_eq!(session.drain.spent, if charged { 30_000 } else { 0 });
+        assert_eq!(session.drain.exhausted(&usage(later)), charged);
+        let next = session.drain.clone().reserve(&usage(later), 30_000);
+        assert_eq!(
+            next.map(|reservation| reservation.tokens),
+            (!charged).then_some(30_000)
+        );
+        let after_window = session
+            .drain
+            .clone()
+            .reserve(&usage(clock + 10 * 60_000 + 1), 30_000);
+        assert_eq!(
+            after_window.map(|reservation| reservation.tokens),
+            Some(30_000)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn summarizer_omits_live_counts_when_the_index_refresh_fails() {
     let (mut session, _, _) = ready();
     session.index_ready = true;
