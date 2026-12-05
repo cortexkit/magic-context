@@ -8,6 +8,7 @@ import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piOmpUserCustomRow, piOmpUserHistory } from "./pi-dispatch-omp-user";
 import { piResponsesReplayedCalls } from "./pi-dispatch-responses-replay";
 import {
+	PI_OMP_RICH_TEXT_SINCE,
 	PiRichTextRowText,
 	piRichTextRowPattern,
 } from "./pi-dispatch-rich-text-row";
@@ -203,9 +204,13 @@ export function piEncodeChainTail(
 			)
 		)
 			continue;
-		// Oh My Pi builds this row from `richText`, not from `content`: its text
-		// is matched by the list's exact strings around the atoms it renders.
-		if (piUserRowFromRichText(message)) {
+		// Oh My Pi 19.4.2 and later builds this row from `richText`, not from
+		// `content`: its text is matched by the list's exact strings around the
+		// atoms it renders. Older hosts ignore the field.
+		if (
+			piUserRowFromRichText(message) &&
+			!ompVersionBefore(ompHostVersion, PI_OMP_RICH_TEXT_SINCE)
+		) {
 			const pattern = harmony ? undefined : piRichTextRowPattern(message);
 			if (!pattern || "refusal" in pattern) return undefined;
 			const input: unknown[] = [

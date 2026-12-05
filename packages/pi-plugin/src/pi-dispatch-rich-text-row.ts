@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { PI_OMP_STEERING_TEMPLATE } from "./pi-dispatch-omp-user";
+import { ompVersionBefore } from "./pi-harness-kind";
 import {
 	flattenPiRichText,
 	piPlainRichTextPartText,
@@ -12,18 +13,20 @@ import {
  * (rich-text-rows-pi.ts) only a list holding a rendered atom is still sent this
  * way. The host's text for a list is the list's strings verbatim and in order,
  * with each atom's rendering between them (richTextToLlmText, pi-coding-agent
- * src/atoms/format.ts, identical in 19.4.2 to 19.4.4). The plugin returned the
- * list, so it knows every string exactly (its own tag label, markers, hints
- * and reminders, and the host's original strings) and does not know how the
- * host renders an image, a paste, a secret or a bound model mention. A row is
- * therefore matched by its strings, exactly and in order, anchored at the start
- * and the end of the text, with one non-empty gap where each run of
- * neighbouring rendered atoms stands. Nothing the plugin removed can come back
- * through a gap: the plugin never edits or drops a rendered atom, and a dropped
- * message has no list.
+ * src/atoms/format.ts). The plugin returned the list, so it knows every string
+ * exactly (its own tag label, markers, hints and reminders, and the host's
+ * original strings). An atom is matched by the outline of the element the host
+ * renders for it, with the parts the plugin can read from the atom pinned.
+ * Everything outside the outlines is exact and the text is read from start to
+ * end with no search, so no character next to an atom goes unchecked.
  */
 
-type Token = { exact: string } | { gap: true };
+type Token =
+	| { exact: string }
+	/** A self-closing element: `open`, then text without `>`, then `/>`. */
+	| { open: string; selfClosing: true }
+	/** An element with a body: `open`, free text, then `close` (leftmost). */
+	| { open: string; close: string };
 
 /** Stands for the text of a rich row inside an encoded tail; see piChainDeltaMismatch. */
 export class PiRichTextRowText {
@@ -39,6 +42,49 @@ const STEERING_HEAD = PI_OMP_STEERING_TEMPLATE.slice(
 	PI_OMP_STEERING_TEMPLATE.indexOf("{{message}}"),
 );
 
+const MODEL_AGENT = /^m([1-9][0-9]*)$/;
+const LITERAL_ATTRIBUTE = /^[A-Za-z0-9_.:-]+$/;
+
+/*
+ * The elements richTextToLlmText renders for the atoms it does not copy
+ * through, built by formatWireXmlTag (pi-coding-agent src/atoms/format.ts and
+ * src/atoms/wire-reference.ts, byte-identical in 19.4.2, 19.4.3 and 19.4.4):
+ * `<TAG` and each defined attribute as ` key="value"` in order, then `/>`, or
+ * `>\n`, the body and `\n</TAG>`. The id is pinned from the atom; the other
+ * attributes (size, path, name) are free inside the element. A host that
+ * changes an element's name or form makes such a row fail to match, so a
+ * continued request carrying it is stopped until this table is taught.
+ */
+function outline(node: Record<string, unknown>): Token | { refusal: string } {
+	const id = (value: unknown) => ` id="${String(value)}"`;
+	switch (node.type) {
+		case "image":
+			return { open: `<IMG${id(node.ref ?? node.n)}`, selfClosing: true };
+		case "video":
+			return { open: `<VID${id(node.ref ?? node.n)}`, selfClosing: true };
+		case "paste":
+			return node.wrapped
+				? { open: `<ATT${id(node.ref ?? node.n)}>\n`, close: "\n</ATT>" }
+				: { refusal: "it holds a paste the host inlines without an element" };
+		case "model": {
+			const agent = typeof node.agent === "string" ? node.agent : undefined;
+			const number = agent ? MODEL_AGENT.exec(agent)?.[1] : undefined;
+			let open = `<MDL${number ? id(number) : ""}`;
+			if (agent && LITERAL_ATTRIBUTE.test(agent)) open += ` agent="${agent}"`;
+			return { open, selfClosing: true };
+		}
+		case "secret":
+			return {
+				refusal:
+					"it holds a secret mention, whose text depends on the session's obfuscator",
+			};
+		default:
+			return {
+				refusal: "it holds an atom kind whose rendering is not modelled",
+			};
+	}
+}
+
 /** The tokens of a rich row's text, or why its text cannot be predicted. */
 export function piRichTextRowPattern(
 	message: Record<string, unknown>,
@@ -48,70 +94,71 @@ export function piRichTextRowPattern(
 		const plain = piPlainRichTextPartText(part);
 		const last = tokens[tokens.length - 1];
 		if (plain === undefined) {
-			if (!last || !("gap" in last)) tokens.push({ gap: true });
+			const element = outline(part as Record<string, unknown>);
+			if ("refusal" in element) return element;
+			tokens.push(element);
 		} else if (plain) {
 			if (last && "exact" in last) last.exact += plain;
 			else tokens.push({ exact: plain });
 		}
 	}
-	if (!tokens.some((token) => "exact" in token))
-		return { refusal: "it holds only atoms, so no string anchors it" };
+	if (tokens.length === 0) return { refusal: "its text is empty" };
 	if (message.steering === true) {
 		const first = tokens[0];
 		const last = tokens[tokens.length - 1];
-		// The notice template drops whitespace-only edge lines of the text; an
-		// atom at an edge, or a blank edge line, makes the edge unpredictable.
+		// The notice template drops whitespace-only edge lines of the text. An
+		// element always starts and ends a line with a character, an exact string
+		// must too.
 		if (
-			!("exact" in first) ||
-			!("exact" in last) ||
-			!/\S/.test(first.exact.split("\n")[0]) ||
-			!/\S/.test(last.exact.split("\n").at(-1) ?? "")
+			("exact" in first && !/\S/.test(first.exact.split("\n")[0])) ||
+			("exact" in last && !/\S/.test(last.exact.split("\n").at(-1) ?? ""))
 		)
 			return {
-				refusal:
-					"it is steered and an atom or a blank line stands at an edge of its text",
+				refusal: "it is steered and a blank line stands at an edge of its text",
 			};
-		tokens[0] = { exact: STEERING_HEAD + first.exact };
+		if ("exact" in first) tokens[0] = { exact: STEERING_HEAD + first.exact };
+		else tokens.unshift({ exact: STEERING_HEAD });
 	}
 	return { tokens };
 }
 
-/** Undefined when `text` is a reading of `tokens`; otherwise where it fails. */
+/** Undefined when `text` is the reading of `tokens`; otherwise where it fails. */
 export function matchPiRichTextRow(
 	tokens: readonly Token[],
 	text: string,
 ): string | undefined {
-	const strings = tokens.filter((token) => "exact" in token).length;
 	let position = 0;
-	let gap = false;
-	let ordinal = 0;
 	for (let index = 0; index < tokens.length; index += 1) {
 		const token = tokens[index];
-		if ("gap" in token) {
-			gap = true;
+		const where = `part ${index + 1} of ${tokens.length}`;
+		if ("exact" in token) {
+			if (!text.startsWith(token.exact, position))
+				return `${where} (a string of length ${token.exact.length}) does not match at offset ${position} of a text of length ${text.length}`;
+			position += token.exact.length;
 			continue;
 		}
-		ordinal += 1;
-		let at: number;
-		if (!gap) at = text.startsWith(token.exact, position) ? position : -1;
-		else if (index === tokens.length - 1) {
-			// The last string ends the text.
-			at = text.length - token.exact.length;
-			if (at < position + 1 || !text.endsWith(token.exact)) at = -1;
-		} else at = text.indexOf(token.exact, position + 1);
-		if (at < 0)
-			return `string ${ordinal} of ${strings} (length ${token.exact.length}) not found ${gap ? "after" : "at"} offset ${position} of a text of length ${text.length}`;
-		position = at + token.exact.length;
-		gap = false;
+		if (!text.startsWith(token.open, position))
+			return `${where} (an atom's element) does not open at offset ${position} of a text of length ${text.length}`;
+		const start = position + token.open.length;
+		if ("selfClosing" in token) {
+			const end = text.indexOf(">", start);
+			if (end < start + 1 || text[end - 1] !== "/")
+				return `${where} (an atom's element) does not close after offset ${start} of a text of length ${text.length}`;
+			position = end + 1;
+		} else {
+			const end = text.indexOf(token.close, start);
+			if (end < 0)
+				return `${where} (an atom's element) does not close after offset ${start} of a text of length ${text.length}`;
+			position = end + token.close.length;
+		}
 	}
-	if (gap)
-		return position < text.length
-			? undefined
-			: `no text for the trailing atom after offset ${position} of a text of length ${text.length}`;
 	return position === text.length
 		? undefined
-		: `the text continues past its last string at offset ${position} of length ${text.length}`;
+		: `the text continues past its last part at offset ${position} of length ${text.length}`;
 }
+
+/** The first Oh My Pi version that builds user rows from `richText`. */
+export const PI_OMP_RICH_TEXT_SINCE = [19, 4, 2] as const;
 
 /**
  * Why a tail cannot be encoded because of a rich row, or undefined. `harmony`
@@ -120,7 +167,10 @@ export function matchPiRichTextRow(
 export function piRichTextTailRefusal(
 	tail: readonly unknown[],
 	harmony: boolean,
+	ompHostVersion?: string,
 ): string | undefined {
+	if (ompVersionBefore(ompHostVersion, PI_OMP_RICH_TEXT_SINCE))
+		return undefined;
 	for (const [index, value] of tail.entries()) {
 		if (!piUserRowFromRichText(value)) continue;
 		if (harmony)

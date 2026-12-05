@@ -17,12 +17,21 @@ import {
 } from "./rich-text-rows-pi";
 import { createTestDb } from "./test-utils.test";
 
-const mention = { type: "mention", url: "issue://42", category: "vcs", label: "#42" };
+const mention = {
+	type: "mention",
+	url: "issue://42",
+	category: "vcs",
+	label: "#42",
+};
 const image = { type: "image", n: 1, ref: 1, dims: { w: 640, h: 480 } };
 const png = { type: "image", mimeType: "image/png", data: "AAAA" };
 
 type Message = Record<string, unknown>;
-const user = (text: string, richText: unknown, extra: Message = {}): Message => ({
+const user = (
+	text: string,
+	richText: unknown,
+	extra: Message = {},
+): Message => ({
 	role: "user",
 	content: [{ type: "text", text }],
 	richText,
@@ -30,7 +39,11 @@ const user = (text: string, richText: unknown, extra: Message = {}): Message => 
 	...extra,
 });
 
-function settle(messages: Message[], original: Message[] = messages, ids?: string[]) {
+function settle(
+	messages: Message[],
+	original: Message[] = messages,
+	ids?: string[],
+) {
 	const entryIds = ids ?? messages.map((_, index) => `entry-${index}`);
 	const snapshot = snapshotPiRichTextRows(structuredClone(original), entryIds);
 	if (!snapshot) throw new Error("no snapshot");
@@ -46,23 +59,25 @@ function settle(messages: Message[], original: Message[] = messages, ids?: strin
 
 describe("rich text parts", () => {
 	test("flattening reads lists the way the host does", () => {
-		expect(flattenPiRichText(["a", ["b", "", ["c"]], mention, "", "d"])).toEqual([
-			"abc",
-			mention,
-			"d",
-		]);
+		expect(
+			flattenPiRichText(["a", ["b", "", ["c"]], mention, "", "d"]),
+		).toEqual(["abc", mention, "d"]);
 		expect(flattenPiRichText("BARE")).toEqual(["BARE"]);
 		expect(flattenPiRichText([])).toEqual([]);
 	});
 
 	test("plain parts are those whose model text equals their plain copy", () => {
 		expect(piPlainRichTextPartText("x")).toBe("x");
-		expect(piPlainRichTextPartText({ type: "md", data: "**d**" })).toBe("**d**");
-		expect(piPlainRichTextPartText(mention)).toBe("issue://42");
-		expect(piPlainRichTextPartText({ ...mention, url: "agent://r", agent: "r" })).toBe(
-			"agent://r",
+		expect(piPlainRichTextPartText({ type: "md", data: "**d**" })).toBe(
+			"**d**",
 		);
-		expect(piPlainRichTextPartText({ type: "skill", name: "probe" })).toBe("/skill:probe");
+		expect(piPlainRichTextPartText(mention)).toBe("issue://42");
+		expect(
+			piPlainRichTextPartText({ ...mention, url: "agent://r", agent: "r" }),
+		).toBe("agent://r");
+		expect(piPlainRichTextPartText({ type: "skill", name: "probe" })).toBe(
+			"/skill:probe",
+		);
 		expect(
 			piPlainRichTextPartText({ type: "model", selector: "a/b", name: "B" }),
 		).toBe("^a/b");
@@ -83,19 +98,28 @@ describe("rich text parts", () => {
 		expect(piUserRowFromRichText(user("a", ["a"]))).toBe(true);
 		expect(piUserRowFromRichText(user("a", []))).toBe(true);
 		expect(piUserRowFromRichText(user("a", ""))).toBe(false);
-		expect(piUserRowFromRichText({ ...user("a", ["a"]), role: "developer" })).toBe(false);
+		expect(
+			piUserRowFromRichText({ ...user("a", ["a"]), role: "developer" }),
+		).toBe(false);
 		expect(piRichTextRendersAtom(user("a ", ["a ", image]))).toBe(true);
-		expect(piRichTextRendersAtom(user("a issue://42", ["a ", mention]))).toBe(false);
+		expect(piRichTextRendersAtom(user("a issue://42", ["a ", mention]))).toBe(
+			false,
+		);
 	});
 });
 
 describe("settling rich user rows", () => {
 	test("a list of plain parts loses the field and keeps the plugin's content", () => {
 		const message = user("§3§ a issue://42 b", ["a ", mention, " b"]);
-		const { result } = settle([message], [user("a issue://42 b", ["a ", mention, " b"])]);
+		const { result } = settle(
+			[message],
+			[user("a issue://42 b", ["a ", mention, " b"])],
+		);
 		expect(result.deleted).toBe(1);
 		expect("richText" in message).toBe(false);
-		expect(message.content).toEqual([{ type: "text", text: "§3§ a issue://42 b" }]);
+		expect(message.content).toEqual([
+			{ type: "text", text: "§3§ a issue://42 b" },
+		]);
 	});
 
 	test("an empty or nested plain list is deleted, never returned empty", () => {
@@ -112,7 +136,10 @@ describe("settling rich user rows", () => {
 		});
 		const message = structuredClone(original);
 		message.content = [
-			{ type: "text", text: "§5§ <!-- +2h -->\nsee  now\n\n<ctx-search-hint>H</ctx-search-hint>" },
+			{
+				type: "text",
+				text: "§5§ <!-- +2h -->\nsee  now\n\n<ctx-search-hint>H</ctx-search-hint>",
+			},
 			{ type: "text", text: "[image stripped]" },
 		];
 		const { result } = settle([message], [original]);
@@ -173,14 +200,25 @@ describe("settling rich user rows", () => {
 		const original = user("see ", ["see ", image]);
 		const snapshot = snapshotPiRichTextRows([original], [undefined]);
 		if (!snapshot) throw new Error("no snapshot");
-		const message = { ...original, content: [{ type: "text", text: "§1§ see " }] };
-		settlePiRichTextRows({ messages: [message], entryIds: [undefined], snapshot, report: () => {} });
+		const message = {
+			...original,
+			content: [{ type: "text", text: "§1§ see " }],
+		};
+		settlePiRichTextRows({
+			messages: [message],
+			entryIds: [undefined],
+			snapshot,
+			report: () => {},
+		});
 		expect(message.richText).toEqual(["§1§ ", "see ", image]);
 	});
 
 	test("a list that is no longer the host's own is served as saved", () => {
 		const original = user("see ", ["see ", image]);
-		const saved = { ...structuredClone(original), richText: ["§1§ ", "see ", image] };
+		const saved = {
+			...structuredClone(original),
+			richText: ["§1§ ", "see ", image],
+		};
 		saved.content = [{ type: "text", text: "§1§ see " }];
 		settle([saved], [original]);
 		expect(saved.richText).toEqual(["§1§ ", "see ", image]);
@@ -188,31 +226,50 @@ describe("settling rich user rows", () => {
 
 	test("a rendered message whose original is unknown is reported and left alone", () => {
 		const message = user("§1§ see ", ["see ", image]);
-		const snapshot = snapshotPiRichTextRows([user("other", ["other"])], ["entry-x"]);
+		const snapshot = snapshotPiRichTextRows(
+			[user("other", ["other"])],
+			["entry-x"],
+		);
 		if (!snapshot) throw new Error("no snapshot");
 		const reports: string[] = [];
-		settlePiRichTextRows({ messages: [message], entryIds: ["entry-y"], snapshot, report: (r) => reports.push(r) });
+		settlePiRichTextRows({
+			messages: [message],
+			entryIds: ["entry-y"],
+			snapshot,
+			report: (r) => reports.push(r),
+		});
 		expect(reports).toEqual(["the message's original is unknown"]);
 		expect(message.richText).toEqual(["see ", image]);
 	});
 
 	test("messages without richText are not touched and leave no snapshot", () => {
-		const plain = { role: "user", content: [{ type: "text", text: "x" }], timestamp: 1 };
+		const plain = {
+			role: "user",
+			content: [{ type: "text", text: "x" }],
+			timestamp: 1,
+		};
 		expect(snapshotPiRichTextRows([plain], ["entry-0"])).toBeUndefined();
 	});
 
 	test("the snapshot notes a rich row in front of thinking", () => {
-		const thinking = { role: "assistant", content: [{ type: "thinking", thinking: "t" }] };
-		expect(snapshotPiRichTextRows([user("a", ["a"]), thinking], ["e0", "e1"])?.beforeThinking).toBe(
-			true,
-		);
-		expect(snapshotPiRichTextRows([thinking, user("a", ["a"])], ["e0", "e1"])?.beforeThinking).toBe(
-			false,
-		);
+		const thinking = {
+			role: "assistant",
+			content: [{ type: "thinking", thinking: "t" }],
+		};
+		expect(
+			snapshotPiRichTextRows([user("a", ["a"]), thinking], ["e0", "e1"])
+				?.beforeThinking,
+		).toBe(true);
+		expect(
+			snapshotPiRichTextRows([thinking, user("a", ["a"])], ["e0", "e1"])
+				?.beforeThinking,
+		).toBe(false);
 	});
 
 	test("the left-alone line is written once per session", () => {
-		expect(piRichTextRowLeftLine("rich-once", "r")).toContain("left as the host made it");
+		expect(piRichTextRowLeftLine("rich-once", "r")).toContain(
+			"left as the host made it",
+		);
 		expect(piRichTextRowLeftLine("rich-once", "r")).toBeUndefined();
 	});
 });
@@ -242,7 +299,12 @@ describe("inner edits skip rendered rich messages", () => {
 	test("the same map comes back when no message renders an atom", () => {
 		const targets = new Map([[1, target("m0")]]);
 		expect(
-			withoutRichTextRenderedTargets(targets, [{ tagNumber: 1, type: "message" }], [user("b", ["b"])], () => "m0"),
+			withoutRichTextRenderedTargets(
+				targets,
+				[{ tagNumber: 1, type: "message" }],
+				[user("b", ["b"])],
+				() => "m0",
+			),
 		).toBe(targets);
 	});
 });
@@ -253,9 +315,11 @@ describe("the settled mark", () => {
 		try {
 			expect(piRichTextRowsSettled(db, "rich-mark")).toBe(false);
 			expect(recordPiRichTextRowsSettled(db, "rich-mark")).toBe(true);
-			expect(getMergedReasoningStrippedIds(db, "rich-mark").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(
-				true,
-			);
+			expect(
+				getMergedReasoningStrippedIds(db, "rich-mark").has(
+					PI_RICH_TEXT_ROWS_SETTLED_MARKER,
+				),
+			).toBe(true);
 			expect(piRichTextRowsSettled(db, "rich-mark")).toBe(true);
 		} finally {
 			db.close();

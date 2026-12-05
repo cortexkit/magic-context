@@ -52,7 +52,11 @@ const reply = (time: number, model: Model = codex, thinking = false): Message =>
 			? {
 					usage: heavyReasoningUsage(),
 					content: [
-						{ type: "thinking", thinking: `THINK${time}`, thinkingSignature: `sig${time}` },
+						{
+							type: "thinking",
+							thinking: `THINK${time}`,
+							thinkingSignature: `sig${time}`,
+						},
 						{ type: "text", text: `ANSWER${time}` },
 					],
 				}
@@ -63,7 +67,9 @@ const withoutRichText = (messages: Message[]) =>
 	messages.map(({ richText: _richText, ...rest }) => rest);
 const users = (messages: Message[]) =>
 	messages.filter(
-		(message) => message.role === "user" && !textOf(message).startsWith("<session-history"),
+		(message) =>
+			message.role === "user" &&
+			!textOf(message).startsWith("<session-history"),
 	);
 const textOf = (message: Message) =>
 	typeof message.content === "string"
@@ -85,7 +91,13 @@ describe("rich-text user rows through the Pi pipeline", () => {
 	test("plain rich rows lose the field; their tags are in content as without it", async () => {
 		const messages = [plainRich(1), reply(2), plainRich(3)];
 		const rich = await fixture("rich-plain", messages, codex, {}, true).pass();
-		const control = await fixture("rich-plain-control", withoutRichText(messages), codex, {}, true).pass();
+		const control = await fixture(
+			"rich-plain-control",
+			withoutRichText(messages),
+			codex,
+			{},
+			true,
+		).pass();
 		expect(users(rich).every((message) => !("richText" in message))).toBe(true);
 		expect(users(rich).map(textOf)).toEqual(users(control).map(textOf));
 		expect(textOf(users(rich)[0])).toMatch(/^§\d+§ ASK1 see issue:\/\/1 now$/);
@@ -102,14 +114,23 @@ describe("rich-text user rows through the Pi pipeline", () => {
 	});
 
 	test("a drop of a rich row is sent from content, with or without an atom", async () => {
-		const messages = [plainRich(1), reply(2), imageRich(3), reply(4), plainRich(5)];
+		const messages = [
+			plainRich(1),
+			reply(2),
+			imageRich(3),
+			reply(4),
+			plainRich(5),
+		];
 		const f = fixture("rich-drop", messages, codex, {}, true);
 		await f.pass();
 		const tags = getTagsBySession(f.db, "rich-drop").filter(
-			(tag) => tag.messageId.startsWith("entry-1:") || tag.messageId.startsWith("entry-3:"),
+			(tag) =>
+				tag.messageId.startsWith("entry-1:") ||
+				tag.messageId.startsWith("entry-3:"),
 		);
 		expect(tags.length).toBe(2);
-		for (const tag of tags) queuePendingOp(f.db, "rich-drop", tag.tagNumber, "drop");
+		for (const tag of tags)
+			queuePendingOp(f.db, "rich-drop", tag.tagNumber, "drop");
 		await f.flush();
 		const out = await f.pass(90);
 		const [first, image] = users(out);
@@ -136,10 +157,14 @@ describe("the first pass that settles rich rows already sent", () => {
 		const f = fixture("rich-release", messages, opus, {}, true);
 		// An older build served these rows as if they had no rich text.
 		await f.pass(0, withoutRichText(messages.slice(0, 3)));
-		expect(thinkingOf(await f.pass(0, withoutRichText(messages)))).toEqual(["THINK4"]);
+		expect(thinkingOf(await f.pass(0, withoutRichText(messages)))).toEqual([
+			"THINK4",
+		]);
 		const first = await f.pass();
 		expect(thinkingOf(first)).toEqual([]);
-		expect(ledger(f, "rich-release").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(true);
+		expect(
+			ledger(f, "rich-release").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER),
+		).toBe(true);
 		const later = [...messages, reply(6, opus, true), plainRich(7)];
 		const second = await f.pass(0, later);
 		expect(thinkingOf(second)).toEqual(["THINK6"]);
@@ -150,7 +175,9 @@ describe("the first pass that settles rich rows already sent", () => {
 		const f = fixture("rich-keep", messages, anthropic, {}, true);
 		await f.pass(0, withoutRichText(messages));
 		expect(thinkingOf(await f.pass())).toEqual(["THINK2"]);
-		expect(ledger(f, "rich-keep").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(true);
+		expect(ledger(f, "rich-keep").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(
+			true,
+		);
 	});
 
 	test("a session that begins with the step strips nothing", async () => {
@@ -159,19 +186,33 @@ describe("the first pass that settles rich rows already sent", () => {
 			content: [{ type: "text", text: `PLAIN${time}` }],
 			timestamp: time,
 		});
-		const messages = [plain(1), reply(2, opus, true), plain(3), reply(4, opus, true), plainRich(5)];
+		const messages = [
+			plain(1),
+			reply(2, opus, true),
+			plain(3),
+			reply(4, opus, true),
+			plainRich(5),
+		];
 		const f = fixture("rich-new", messages, opus, {}, true);
 		await f.pass(0, messages.slice(0, 3));
 		const out = await f.pass();
 		expect(thinkingOf(out)).toEqual(["THINK4"]);
-		expect(ledger(f, "rich-new").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(true);
+		expect(ledger(f, "rich-new").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(
+			true,
+		);
 	});
 
 	test("a session without rich text gets no mark", async () => {
-		const messages = withoutRichText([plainRich(1), reply(2, opus, true), plainRich(3)]);
+		const messages = withoutRichText([
+			plainRich(1),
+			reply(2, opus, true),
+			plainRich(3),
+		]);
 		const f = fixture("rich-none", messages, opus, {}, true);
 		await f.pass();
 		await f.pass();
-		expect(ledger(f, "rich-none").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(false);
+		expect(ledger(f, "rich-none").has(PI_RICH_TEXT_ROWS_SETTLED_MARKER)).toBe(
+			false,
+		);
 	});
 });

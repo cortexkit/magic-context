@@ -147,6 +147,22 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-rich-text-rows-host.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP on Codex Responses with WebSockets off and on: prompts stored with rich text (an issue mention, a bound model mention), a steered rich message mid-tool-turn and on a tool turn aborted before the tool ran. Magic Context's tag reaches the wire, a dropped rich message is sent as its placeholder alone, and continued requests carrying rich rows are accepted. On 18.2.6 the same prompts carry no rich text. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
+            "path": "tests/omp-rich-text-rows.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "The installed OMP host's own rich-text formatter, conversion, secret obfuscation and Responses serializers over generated lists: plain lists send the same row with the field deleted, rendered atoms do not, the plugin's real pipeline puts its tags, time markers and drops on the wire, and every row the host builds for a returned list matches the continued-request model while any change outside a paste body is refused. On hosts before 19.4.2 the field is ignored.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-codex-leading-skills.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

@@ -171,6 +171,7 @@ export function piPreparedHistory(
 		const richRefusal = piRichTextTailRefusal(
 			tail,
 			object((model as { identity?: unknown }).identity)?.class === "gpt-oss",
+			ompHostVersion,
 		);
 		if (richRefusal) prepared.continuationRefusal = richRefusal;
 		const delta = richRefusal
