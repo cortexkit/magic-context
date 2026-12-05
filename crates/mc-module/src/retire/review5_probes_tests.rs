@@ -1050,14 +1050,28 @@ async fn review5_defect_9_lesser_faults_not_caught_up_without_new_signal_and_two
         complete(vec![opened(RETIRED, RETIRED, HARNESS, GONE)], false),
         complete(vec![opened(RETIRED, RETIRED, HARNESS, GONE)], true),
     ]);
+    let deleted = Arc::new(tokio::sync::Notify::new());
+    *host_a.after_write.lock().unwrap() = Some(Box::new({
+        let deleted = Arc::clone(&deleted);
+        move |host| {
+            if rows::decided(&host.conn.lock().unwrap(), GONE)
+                .unwrap()
+                .is_some_and(|(state, _)| state == "deleted")
+            {
+                deleted.notify_one();
+            }
+        }
+    }));
     let retire_a = Retire::new(listed_a, Arc::clone(&host_a));
-    let runner_task = tokio::spawn(Arc::clone(&retire_a).run());
-    tokio::task::yield_now().await;
-    for _ in 0..5 {
-        tokio::time::advance(REPEAT_AFTER).await;
-        tokio::task::yield_now().await;
-    }
+    let runner_task = tokio::spawn(retire_a.run());
+    // Let only the worker's timers wake the next rounds; the writer signals
+    // once the durable decision is visible, not when a delete merely starts.
+    let finished = tokio::time::timeout(REPEAT_AFTER * 5, deleted.notified()).await;
     runner_task.abort();
+    assert!(runner_task.await.unwrap_err().is_cancelled());
+    finished.expect(
+        "retire must retry a not-caught-up list without another marker and finish deleting",
+    );
     let deleted_after_catchup = rows::decided(&host_a.conn.lock().unwrap(), GONE)
         .unwrap()
         .is_some_and(|(s, _)| s == "deleted");
@@ -1835,9 +1849,10 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
         vec![],
         1,
     );
+    let session = route.session.clone();
     module.setup(route.clone(), setup_req.clone()).unwrap();
     module.setup(route, setup_req).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    module.idle_foreground(&session).await.unwrap();
     assert_eq!(super::setups_queued() - before_queued, 1);
 
     // 6. Per indexed message when `RETIRE_SEEN == false` vs `true`.
