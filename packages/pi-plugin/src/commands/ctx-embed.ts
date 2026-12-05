@@ -202,7 +202,11 @@ export function registerCtxEmbedCommand(
 
 			// History embedding does not depend on `memory.enabled`; with no
 			// provider the drain reports that there is nothing to embed.
-			await ensureProjectRegisteredFromPiDirectory(project.projectDir, deps.db);
+			await ensureProjectRegisteredFromPiDirectory(
+				project.projectDir,
+				deps.db,
+				sub === "start" ? { preflightLocalPooling: true } : undefined,
+			);
 
 			if (sub === "start") {
 				const { text, level } = await runEmbedDrain(
