@@ -872,6 +872,38 @@ async fn a_followed_run_in_flight_shows_no_wait_and_arms_no_timer() {
         .await;
 }
 
+/// A chat whose last summary waits to be stored follows nothing at Setup:
+/// the stored summary comes first, and the record stays for a later pass.
+#[tokio::test]
+async fn a_chat_with_a_summary_waiting_to_be_stored_follows_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    keep_dispatched(&session);
+    let result = published(&session, 1, 5);
+    let recall = session.publication_recall(&result.validated, NOW);
+    session.pending_publication = Some(Box::new(PendingPublication {
+        result,
+        recall,
+        error: String::new(),
+        previous_through: None,
+    }));
+    assert!(session.restart_follow(&settings).is_none());
+    assert!(!session.summarizing);
+    assert_eq!(visits(&session), None, "the record is not touched");
+}
+
+/// A chat whose preset has no summarizer follows nothing at Setup.
+#[tokio::test]
+async fn a_chat_without_a_summarizer_follows_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    keep_dispatched(&session);
+    session.features.summarizer = false;
+    assert!(session.restart_follow(&settings).is_none());
+    assert!(!session.summarizing);
+    assert_eq!(visits(&session), None, "the record is not touched");
+}
+
 /// A stop admitted after a followed run's give-up asked for one finds the
 /// follow ended (the follow's own test of the same name shows its reply):
 /// the session gets the give-up, which changes nothing in the chat, and then
