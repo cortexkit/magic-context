@@ -905,3 +905,63 @@ async fn the_health_report_counts_chats_whose_reads_are_refused_for_over_ten_min
     chat.note(true);
     assert_eq!(reads.over(ten_minutes), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn no_message_after_the_cut_message_leaves_the_check_failed() {
+    let dir = scratch_dir("stand-in-no-next");
+    let (mut session, client, route, setup, settings) = restarted(
+        dir.path(),
+        &[(2, "b")],
+        Some((2, "b", 3, "c")),
+        vec![text(1, "a"), text(2, "b")],
+    );
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.index_ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_the_newest_summary_answered_missing_is_not_stood_in() {
+    let dir = scratch_dir("stand-in-after-missing");
+    let transcript = vec![text(1, "a"), text(2, "b2"), text(3, "c"), text(4, "d")];
+    let (mut session, client, route, setup, settings) = restarted(
+        dir.path(),
+        &[(1, "a"), (2, "b")],
+        Some((2, "b", 3, "c")),
+        transcript,
+    );
+    // "b" answers missing; the next read, of "a", is refused.
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(Vec::new(), {
+            let mut head = Head::new();
+            head.newest = setup.newest.clone();
+            head
+        })));
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(
+        !selects(&client)
+            .iter()
+            .any(|select| matches!(select, Select::After { limit: Some(1), .. })),
+        "the stand-in ran: {:?}",
+        selects(&client)
+    );
+    assert!(session.index.cut_anchor().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_summary_without_its_end_id_gets_no_stand_in() {
+    let dir = scratch_dir("stand-in-no-end-id");
+    let (mut session, client, route, setup, settings) =
+        restarted(dir.path(), &[(2, "")], Some((2, "", 3, "c")), abcd());
+    // The check stops at the summary without an id; the index read from the
+    // cut message is refused.
+    refuse_next_read(&client, "internal_error");
+    set_up(&mut session, &client, &route, &setup, &settings).await;
+    assert!(session.index.cut_anchor().is_none());
+    assert!(!session.index_ready);
+}

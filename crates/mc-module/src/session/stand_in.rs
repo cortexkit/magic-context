@@ -89,12 +89,10 @@ impl Session {
     }
 
     /// The saved witness, when it belongs to the cut message the summaries
-    /// name now and the session is not held. A witness written for another
-    /// cut message proves nothing about this one.
+    /// name now. A witness written for another cut message proves nothing
+    /// about this one. (A held session never gets here: it reads nothing
+    /// until a check that answers releases it.)
     fn usable_witness(&self) -> Option<&SummaryWitness> {
-        if self.transcript_behind.is_some() {
-            return None;
-        }
         let (cut, mid) = self.cut_message()?;
         self.witness.as_ref().filter(|witness| {
             witness.cut_ordinal == cut && witness.cut_mid == mid && witness.next_ordinal == cut + 1
@@ -106,12 +104,10 @@ impl Session {
     /// message with the summary's id and the message after it; it is cleared
     /// when such an index holds no message after the cut message. Otherwise
     /// it stays as it was, so it only ever describes a transcript the
-    /// summaries agreed with.
+    /// summaries agreed with. The anchor is not an entry, so an index whose
+    /// cut message only the anchor holds writes nothing.
     pub(crate) fn refresh_witness(&mut self) {
-        if !self.index_ready
-            || self.transcript_behind.is_some()
-            || self.index.cut_anchor().is_some()
-        {
+        if !self.index_ready || self.transcript_behind.is_some() {
             return;
         }
         let Some((cut, mid)) = self.cut_message() else {
