@@ -2140,3 +2140,21 @@ async fn a_stop_during_a_follow_reads_no_capability_and_ends_within_its_budget()
     );
     assert_eq!(*runner.temperature_reads.lock().unwrap(), 0);
 }
+
+/// A first turn sent by the wrap-up's retry timer says so in its send
+/// record, so a later process that follows it counts and gives back as the
+/// process that sent it would.
+#[tokio::test(start_paused = true)]
+async fn a_wrapup_timer_runs_send_record_says_so() {
+    for (wrapup, charged) in [(true, true), (true, false), (false, false)] {
+        let (_dir, db) = store();
+        let runner = Runner::new(End::Completed);
+        let mut job = job();
+        job.trigger = wrapup.then_some("wrapup");
+        job.charged_retry = charged;
+        send_and_stop(&runner, &db, &job).await;
+        let (_, _, request) = &records(&db)[0];
+        assert_eq!(request["wrapup"], wrapup, "{request}");
+        assert_eq!(request["chargedRetry"], charged, "{request}");
+    }
+}
