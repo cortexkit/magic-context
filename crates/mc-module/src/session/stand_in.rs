@@ -111,8 +111,9 @@ impl Session {
 
     /// The saved witness, when it belongs to the cut message the summaries
     /// name now. A witness written for another cut message proves nothing
-    /// about this one. (A held session never gets here: it reads nothing
-    /// until a check that answers releases it.)
+    /// about this one. (A session whose transcript the runner showed to be
+    /// behind its summaries never gets here: it reads nothing until the
+    /// runner answers a summary check.)
     fn usable_witness(&self) -> Option<&SummaryWitness> {
         let (cut, mid) = self.cut_message()?;
         self.witness.as_ref().filter(|witness| {
@@ -433,7 +434,8 @@ impl Session {
 
     /// An owed check is answered by any read that returned the message its
     /// newest summary ends on: the same id there answers it whole. Another
-    /// id, or an index that ends before it, runs the check by id as at Setup.
+    /// id, or an index that ends before it, runs the check by id, the one a
+    /// session runs when the runner sets it up.
     /// A summary that ends at the cut message held by its anchor leaves the
     /// check owed, since the stand-in passed for it.
     pub(super) async fn settle_owed_check<C: RunnerClient>(
@@ -476,7 +478,8 @@ impl Session {
         self.run_owed_check(client, newest).await;
     }
 
-    /// The check by id, as at Setup, for a session that owes it: behind
+    /// The check by id (the one a session runs when the runner sets it up),
+    /// for a session that owes it: behind
     /// holds the session; whole forgets what it says and reads the index
     /// again from the cut (also when the runner contradicted the cut
     /// message: the index read before the check may hold that other

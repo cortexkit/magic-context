@@ -22,7 +22,8 @@
 //! result, status or transcript that cannot be read; a changed question.
 //! Giving up supersedes the record and nothing else: no routing report, and
 //! the session's wrap-up, failure, wait and budget state stay as the restart
-//! left them, with the floor lift the run spent given back. The session's
+//! left them, and the one-time permission to summarize past the newest user
+//! message (the floor lift), if the run spent it, is given back. The session's
 //! next ordinary pass then sends the chunk again and meets any wait itself,
 //! as it did before runs were followed. The cost: a run that failed is not
 //! reported to routing, and its share of the summary budget stays spent. A
