@@ -57,7 +57,8 @@ export interface PiTestHarnessOptions {
   ompAgentFiles?: PiRunnerOptions["ompAgentFiles"];
   /**
    * Create the current schema in the host's store before it starts (the
-   * default). False starts the host on a brand-new store, as on a first install.
+   * default). False starts the host with no store file, so its store holds no
+   * tables, as on a first install.
    */
   prepareStore?: boolean;
 }

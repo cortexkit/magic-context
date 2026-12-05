@@ -3,10 +3,11 @@
 // A first install must not be refused because another Oh My Pi session is
 // running. An Oh My Pi host stays alive on a store of its own for the whole
 // file; while it lives, a second host and a hidden child each start on a store
-// no build has created yet. Before the fix, the migration guard counted the
-// live host (and the background daemon Oh My Pi 19.4 starts) as a possible
-// holder of an older build, and both refused with "storage fatal: refusing to
-// migrate … while confirmed Pi harness PID … still use the old plugin build".
+// that holds no tables (there is no store file yet). Before the fix, the
+// migration guard counted the live host (and the background daemon Oh My Pi
+// 19.4 starts) as a possible holder of an older build, and both refused with
+// "storage fatal: refusing to migrate … while confirmed Pi harness PID … still
+// use the old plugin build".
 
 import { afterAll, beforeAll, expect, it } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -60,7 +61,7 @@ forEachHost(import.meta.url, null, (host) => {
         await liveHost?.dispose();
     });
 
-    it("a second host starts on a brand-new store and answers while another Oh My Pi host is alive", async () => {
+    it("a second host starts on a store that holds no tables and answers while another Oh My Pi host is alive", async () => {
         const liveHostPid = liveHost!.hostPid!;
         process.kill(liveHostPid, 0);
         const logRoot = createE2ETempDir("omp-new-store-log-");
@@ -101,7 +102,7 @@ forEachHost(import.meta.url, null, (host) => {
         if (failure !== undefined) throw failure;
     }, 240_000);
 
-    it("a hidden child starts on a brand-new store while another Oh My Pi host is alive", async () => {
+    it("a hidden child starts on a store that holds no tables while another Oh My Pi host is alive", async () => {
         process.kill(liveHost!.hostPid!, 0);
         const root = createE2ETempDir("omp-new-store-child-");
         const mock = new MockProvider();

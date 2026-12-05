@@ -110,7 +110,7 @@
             "path": "tests/omp-new-store-beside-live-host.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
-            "rationale": "While a real OMP 19.4.3 host stays alive on its own store, a second real OMP host and an OMP 18.12.3 hidden child each start on a store no build has created and answer; a first open is not refused by unrelated live Pi processes. PID lsof verifies throwaway-store containment.",
+            "rationale": "While a real OMP 19.4.3 host stays alive on its own store, a second real OMP host and an OMP 18.12.3 hidden child each start on a store that holds no tables and answer; a first open is not refused by unrelated live Pi processes. PID lsof verifies throwaway-store containment.",
             "contract_refs": ["S2-MIGRATION"],
             "hosts": ["omp"]
         },
