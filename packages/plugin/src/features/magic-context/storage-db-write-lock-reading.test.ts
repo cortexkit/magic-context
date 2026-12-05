@@ -99,7 +99,11 @@ function useTempDataHome(prefix: string): string {
 }
 
 /** Start a fixture child on the store in `storageDir`, in a throwaway home. */
-function start(role: "old-writer" | "opener", storageDir: string, env: Record<string, string>): Child {
+function start(
+    role: "old-writer" | "opener",
+    storageDir: string,
+    env: Record<string, string>,
+): Child {
     const home = createTestTempDirFromPath(join(tmpdir(), `storage-${role}-home-`));
     tempDirs.push(home);
     const proc = spawn(process.execPath, [FIXTURE, role], {
@@ -167,7 +171,9 @@ function readOnly<T>(dbPath: string, read: (db: Database) => T): T {
 function tableNames(db: Database): string[] {
     return (
         db
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
             .all() as { name: string }[]
     ).map((row) => row.name);
 }
@@ -255,7 +261,11 @@ describe.skipIf(process.platform === "win32")(
                         readOnly(
                             dbPath,
                             (db) =>
-                                (db.prepare("SELECT COUNT(*) AS n FROM session_notes").get() as { n: number }).n,
+                                (
+                                    db.prepare("SELECT COUNT(*) AS n FROM session_notes").get() as {
+                                        n: number;
+                                    }
+                                ).n,
                         ),
                     ).toBe(2);
                 }, 60_000);

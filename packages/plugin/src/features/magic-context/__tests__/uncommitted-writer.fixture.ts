@@ -99,7 +99,10 @@ if (role === "old-writer") {
         processListExecFileSync: (() => {
             probes.processList++;
             return piPids
-                .map((pid) => ` ${pid} node /opt/node_modules/@mariozechner/pi-coding-agent/dist/cli.js\n`)
+                .map(
+                    (pid) =>
+                        ` ${pid} node /opt/node_modules/@mariozechner/pi-coding-agent/dist/cli.js\n`,
+                )
                 .join("");
         }) as typeof execFileSync,
     });

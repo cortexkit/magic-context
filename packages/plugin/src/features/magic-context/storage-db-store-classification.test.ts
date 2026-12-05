@@ -37,7 +37,12 @@ function snapshot(dir: string): Record<string, string> {
     return Object.fromEntries(
         readdirSync(dir)
             .sort()
-            .map((name) => [name, createHash("sha256").update(readFileSync(join(dir, name))).digest("hex")]),
+            .map((name) => [
+                name,
+                createHash("sha256")
+                    .update(readFileSync(join(dir, name)))
+                    .digest("hex"),
+            ]),
     );
 }
 
@@ -58,7 +63,11 @@ describe("storeHoldsNoTables reads the main schema only", () => {
 
     it("#given a main ledger with a row and an empty TEMP ledger #then the store is used", () => {
         withConnection(
-            [LEDGER_SQL, "INSERT INTO main.schema_migrations VALUES (94, 'used', 1)", TEMP_LEDGER_SQL],
+            [
+                LEDGER_SQL,
+                "INSERT INTO main.schema_migrations VALUES (94, 'used', 1)",
+                TEMP_LEDGER_SQL,
+            ],
             (db) => expect(storeHoldsNoTables(db)).toBe(false),
         );
     });
