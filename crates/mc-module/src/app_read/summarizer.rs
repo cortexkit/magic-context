@@ -135,7 +135,8 @@ impl Projection {
     fn deadline(&self, now: i64) -> Option<i64> {
         let wait = self.wait(now);
         wait
-            // A retry floor does not tell us that a person has signed in.
+            // The time of the next scheduled retry says nothing about whether
+            // a person has signed in, so a person wait gets no end time.
             .filter(|(party, _)| *party != Party::Person)
             .map(|(_, until)| until)
             .into_iter()

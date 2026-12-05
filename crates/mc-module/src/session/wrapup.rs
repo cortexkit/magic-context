@@ -346,8 +346,9 @@ impl Session {
             return;
         };
         if for_current_wrapup {
-            // A timer can publish without a new message to advance the drain
-            // clock. The successful wrap-up no longer needs that hold.
+            // The failure hold ends when the drain clock advances, and that
+            // clock follows new messages. A timer run can publish without a
+            // new message, so clear the hold here: the wrap-up succeeded.
             self.drain.clear_live_failure(self.clock());
         }
         if published {

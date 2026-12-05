@@ -294,8 +294,9 @@ pub fn settle_slot(
     Ok(changed == 1)
 }
 
-/// A finished row and its next due time must become visible together. After
-/// an account wait, the next run needs both to carry forward the tokens used.
+/// A finished row and its next due time must become visible together. When
+/// a task stopped because its model account hit a limit, the run that goes
+/// on with it reads both to carry forward the tokens already used.
 pub fn finish_slot(
     conn: &mut Connection,
     due: &Due,

@@ -206,8 +206,8 @@ impl Session {
         }
     }
 
-    /// An older child may have prevented a newly accepted wrap-up from
-    /// starting. If it did not publish, the current target still needs a
+    /// A summary run that was already in flight may have kept a newly
+    /// accepted wrap-up from starting. If it did not publish, the current target still needs a
     /// wake-up. An account refusal that prevented a model run gives back the
     /// retry slot charged at the deadline.
     pub(super) fn wrapup_without_publication(&mut self, now: i64, cause: Cause) {

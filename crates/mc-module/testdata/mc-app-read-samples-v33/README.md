@@ -44,8 +44,8 @@ omits both counts while its transcript index is not ready. A chat that is
 not live shows saved counts as of the module's last successful look at the
 chat, if there are any.
 
-A person wait does not clear or send a watch hint when the scheduler's retry
-floor passes. It clears when a later run starts or a later refusal names a
+A person wait does not clear or send a watch hint when the time of the
+scheduler's next retry passes. It clears when a later run starts or a later refusal names a
 different party. The state can briefly show `running` each time the module
 tries again, then return to `waiting` on `person` if sign-in is still needed.
 An ordinary summary's sign-in wait is shown while the chat is live in the

@@ -3,8 +3,9 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// A mock opt-in clock follows the session worker and its summary child so
-/// routing refusals and retry decisions agree on the same virtual epoch.
+/// A test that installs a mock clock gets it in the session worker and in the
+/// summary task the worker starts, so routing refusals and retry decisions
+/// read the same time.
 #[cfg(test)]
 pub(super) fn inherit_clock<F: Future>(work: F) -> impl Future<Output = F::Output> {
     use crate::summary::account_wait::TEST_CLOCK;

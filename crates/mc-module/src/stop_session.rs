@@ -139,7 +139,8 @@ impl Work {
 }
 
 /// Keeps timer launches out between stop admission and the worker recording
-/// the stop. Dropping a discarded job also clears its mark.
+/// the stop. If the stop's job is discarded before it runs, dropping it
+/// clears the mark as well.
 pub(crate) struct WrapupStop {
     sessions: Weak<Sessions>,
     owner: SessionRef,
