@@ -51,7 +51,11 @@ export function items(itemText: string, phase?: string) {
 
 export type LiftedRow = { name: string; content: unknown[]; item: string };
 
-/** Every relation the host produced, as the host produced it. */
+/**
+ * One row per reply shape recorded from a real Oh My Pi host: the message
+ * blocks the host built (`content`) and the reply text it stored for replay
+ * (`item`), both exactly as the host produced them.
+ */
 export const LIFTED_ROWS: LiftedRow[] = [
 	{
 		name: "think at start",

@@ -202,8 +202,9 @@ test("replaying a recorded reasoning clear takes the lifted span out of the stor
 			supportsImageDetailOriginal: false,
 			nativeHistory: { replay: true, filterReasoning: false },
 		});
-		// The dispatch check of the guarded context wrapper: undefined lets the
-		// request go; a refusal returns a replacement payload.
+		// The plugin's before_provider_request handler compares the request with
+		// what the pass prepared: undefined lets the request go; a refusal
+		// returns a replacement payload.
 		const verdict = await (fake.handlers.get("before_provider_request") as any)(
 			{ payload: { input } },
 			ctx,
