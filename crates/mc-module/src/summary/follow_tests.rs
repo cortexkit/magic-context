@@ -86,6 +86,10 @@ struct Runner {
     usage_by_run: Mutex<HashMap<String, Option<Value>>>,
     /// Whether the runner declares sampling temperature.
     temperature: Mutex<bool>,
+    /// How many times the runner was asked whether it takes a temperature.
+    temperature_reads: Mutex<usize>,
+    /// Answer the first send `not_delivered`, so the module resends it.
+    not_delivered_first: Mutex<bool>,
     selects: Mutex<usize>,
     /// Every report body received, in order.
     received: Mutex<Vec<Value>>,
@@ -116,6 +120,8 @@ impl Runner {
             retry_end: Mutex::new(End::Completed),
             usage_by_run: Mutex::default(),
             temperature: Mutex::new(false),
+            temperature_reads: Mutex::new(0),
+            not_delivered_first: Mutex::new(false),
             selects: Mutex::new(0),
             received: Mutex::default(),
             routed: Mutex::default(),
@@ -238,6 +244,11 @@ impl RunnerClient for Runner {
     ) -> Result<SendReply, ClientError> {
         let mut sends = self.sends.lock().unwrap();
         sends.push((child.session.session.clone(), request));
+        if sends.len() == 1 && std::mem::take(&mut *self.not_delivered_first.lock().unwrap()) {
+            return Ok(SendReply::new(
+                cortexkit_role_llm_runner::send::states::NOT_DELIVERED,
+            ));
+        }
         let mut reply = SendReply::new(states::ACTIVE);
         reply.run_id = Some(format!("run-{}", sends.len()));
         if child.session.session.ends_with(":retry1")
@@ -370,6 +381,7 @@ impl RunnerClient for Runner {
         Ok(*self.cancel_accepted.lock().unwrap())
     }
     async fn child_temperature(&self, _: &Child) -> bool {
+        *self.temperature_reads.lock().unwrap() += 1;
         *self.temperature.lock().unwrap()
     }
 }
@@ -1571,13 +1583,20 @@ async fn identity_of(
     model: &ModelRef,
     output_tokens: u64,
 ) -> String {
-    let runner = Runner::new(End::Completed);
-    identity_with(&runner, db, job, entries, prompts, model, output_tokens).await
+    identity_with(
+        &turn_one::Sent::default(),
+        db,
+        job,
+        entries,
+        prompts,
+        model,
+        output_tokens,
+    )
 }
 
-/// [`identity_of`], with what `runner` declares.
-async fn identity_with(
-    runner: &Runner,
+/// [`identity_of`], for a send that carried what `sent` records.
+fn identity_with(
+    sent: &turn_one::Sent,
     db: &ContextDb,
     job: &Request,
     entries: &[Entry],
@@ -1603,9 +1622,9 @@ async fn identity_with(
             counter: crate::count::Counter::for_model(Some("test/model")),
             context_window: 400_000,
         },
+        sent,
     };
-    run::rebuild_turn_one(runner, db, job, entries, recorded, prompts)
-        .await
+    run::rebuild_turn_one(db, job, entries, recorded, prompts)
         .unwrap()
         .expect("a chunk")
         .identity
@@ -1852,12 +1871,14 @@ async fn a_chunk_cut_to_its_budget_is_followed_over_the_messages_it_was_built_fr
 async fn the_temperature_is_part_of_the_identity() {
     let (_dir, db) = store();
     let (job, entries) = (job(), entries("the chunk"));
-    let declares = Runner::new(End::Completed);
-    *declares.temperature.lock().unwrap() = true;
+    let with_temperature = turn_one::Sent {
+        temperature: serde_json::Number::from_f64(0.1),
+        tools_removed: false,
+    };
     assert_ne!(
         identity_of(&db, &job, &entries, &prompts(), &test_model(), 32_000).await,
         identity_with(
-            &declares,
+            &with_temperature,
             &db,
             &job,
             &entries,
@@ -1865,55 +1886,145 @@ async fn the_temperature_is_part_of_the_identity() {
             &test_model(),
             32_000
         )
-        .await
     );
 }
 
-/// A run sent with a temperature is followed while the runner still
-/// declares one: the follower asks the runner as the send did.
-#[tokio::test(start_paused = true)]
-async fn a_run_sent_with_a_temperature_is_followed() {
+/// A resend after a proven non-delivery leaves the tool list out; the
+/// rebuild leaves it out for a record that says so.
+#[tokio::test]
+async fn the_tool_list_a_resend_left_out_is_part_of_the_identity() {
     let (_dir, db) = store();
-    let runner = Runner::new(End::Completed);
-    *runner.temperature.lock().unwrap() = true;
-    let job = job();
-    send_and_stop(&runner, &db, &job).await;
-    assert!(
-        runner.sends.lock().unwrap()[0].1.runner_params["generation"]
-            .get("temperature")
-            .is_some()
+    let (job, entries) = (job(), entries("the chunk"));
+    let resent = turn_one::Sent {
+        temperature: None,
+        tools_removed: true,
+    };
+    assert_ne!(
+        identity_of(&db, &job, &entries, &prompts(), &test_model(), 32_000).await,
+        identity_with(
+            &resent,
+            &db,
+            &job,
+            &entries,
+            &prompts(),
+            &test_model(),
+            32_000
+        )
     );
-    let request = following(&db, &job).expect("the record is followed");
-    assert!(run::run(&runner, Some(&db), &request)
-        .await
-        .unwrap()
-        .is_some());
-    assert_eq!(runner.sends(), 1);
 }
 
-/// A record that does not say what was sent cannot be compared with what
-/// this build would send: it is given up before the runner is read.
+/// A run is followed with the temperature it was sent with, whatever the
+/// runner declares to the later process, and its answer is published. The
+/// follow asks the runner nothing about it.
+#[tokio::test(start_paused = true)]
+async fn a_run_is_followed_with_the_temperature_it_was_sent_with() {
+    for sent_with in [true, false] {
+        let (_dir, db) = store();
+        let runner = Runner::new(End::Completed);
+        *runner.temperature.lock().unwrap() = sent_with;
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        assert_eq!(
+            runner.sends.lock().unwrap()[0].1.runner_params["generation"]
+                .get("temperature")
+                .is_some(),
+            sent_with
+        );
+        // The later process's runner would choose the other.
+        *runner.temperature.lock().unwrap() = !sent_with;
+        *runner.temperature_reads.lock().unwrap() = 0;
+        let request = following(&db, &job).expect("the record is followed");
+        let summarized = run::run(&runner, Some(&db), &request)
+            .await
+            .unwrap()
+            .expect("the answer is used");
+        assert_eq!(runner.sends(), 1, "{sent_with}");
+        assert_eq!(*runner.temperature_reads.lock().unwrap(), 0, "{sent_with}");
+        publish(&db, &job, &summarized);
+        assert_eq!(states_of(&db), ["published"], "{sent_with}");
+    }
+}
+
+/// A record that does not say what was sent, or what the send carried that
+/// the store cannot give back, cannot be compared with what this build would
+/// send: it is given up before the runner is read.
 #[tokio::test(start_paused = true)]
 async fn a_record_without_the_identity_of_its_send_is_given_up_unread() {
+    for missing in ["sendDigest", "sentTemperature", "toolsRemoved"] {
+        let (_dir, db) = store();
+        let runner = Runner::new(End::Completed);
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE memory_stage_attempts SET request_json = json_remove(request_json, ?1)",
+                [format!("$.{missing}")],
+            )
+        })
+        .unwrap();
+        let reads = *runner.reads.lock().unwrap();
+        let log = crate::test_log::capture();
+        assert!(following(&db, &job).is_none(), "{missing}");
+        assert_eq!(states_of(&db), ["superseded"], "{missing}");
+        assert_eq!(
+            *runner.reads.lock().unwrap(),
+            reads,
+            "{missing}: the runner is not read"
+        );
+        assert!(log.text().contains("reason=record_incomplete"), "{missing}");
+    }
+}
+
+/// A first send proven not delivered is repeated in the same child with the
+/// creation-only tool member removed. The recorded run and an unchanged-store
+/// follow should still agree on that actual send's identity.
+#[tokio::test(start_paused = true)]
+async fn recheck_not_delivered_resend_is_followed_over_unchanged_store() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Completed);
+    *runner.not_delivered_first.lock().unwrap() = true;
     let job = job();
     send_and_stop(&runner, &db, &job).await;
-    db.with_connection(|conn| {
-        conn.execute(
-            "UPDATE memory_stage_attempts SET request_json = json_remove(request_json, '$.sendDigest')",
-            [],
-        )
-    })
-    .unwrap();
-    let reads = *runner.reads.lock().unwrap();
+    assert_eq!(runner.sends(), 2, "the proven non-delivery is resent once");
+    {
+        let sends = runner.sends.lock().unwrap();
+        assert_eq!(sends[0].1.runner_params["tools"], json!([]));
+        assert!(sends[1].1.runner_params.get("tools").is_none());
+    }
+    let request = following(&db, &job).expect("the record is followed");
     let log = crate::test_log::capture();
-    assert!(following(&db, &job).is_none());
-    assert_eq!(states_of(&db), ["superseded"]);
-    assert_eq!(
-        *runner.reads.lock().unwrap(),
-        reads,
-        "the runner is not read"
+    let followed = run::run(&runner, Some(&db), &request).await.unwrap();
+    assert!(
+        followed.is_some(),
+        "the unchanged send should be followed, not given up: {}",
+        log.text()
     );
-    assert!(log.text().contains("reason=record_incomplete"));
+    assert_eq!(runner.sends(), 2, "the follow sends nothing");
+}
+
+/// A follow of an active run reads no capability of the runner, and a stop
+/// during it ends it within the stop's budget (five seconds in
+/// `stop_session`) on the paused clock.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_follow_reads_no_capability_and_ends_within_its_budget() {
+    let (_dir, db) = store();
+    let db = Arc::new(db);
+    let runner = Arc::new(Runner::new(End::Completed));
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.temperature_reads.lock().unwrap() = 0;
+    *runner.active_reads.lock().unwrap() = None;
+    let request = following(&db, &job).unwrap();
+    let started = tokio::time::Instant::now();
+    let result = stop_during(&runner, &db, request, StopAt::Reading).await;
+    assert!(
+        matches!(result, Err(SummaryError::SessionStopped(_))),
+        "{result:?}"
+    );
+    assert!(
+        started.elapsed() <= std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(*runner.temperature_reads.lock().unwrap(), 0);
 }

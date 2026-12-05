@@ -982,6 +982,8 @@ pub(super) struct Recorded<'a> {
     pub route_key: &'a str,
     pub output_tokens: u64,
     pub window: fit::Window,
+    /// What the send carried that the store cannot give back.
+    pub sent: &'a turn_one::Sent,
 }
 
 /// A first turn built again by a later process.
@@ -994,12 +996,12 @@ pub(super) struct RebuiltTurnOne {
 }
 
 /// The first turn this build would send for `job` over `entries` with the
-/// model and limits `recorded` names, built by the same code a send uses
-/// ([`build_turn_one`], [`run_params`]) and nothing sent. The references
-/// are read from `db` as they are now. `Ok(None)` when the entries make no
-/// chunk; `Err` names why no prompt could be built.
-pub(super) async fn rebuild_turn_one<C: RunnerClient>(
-    client: &C,
+/// model, limits and send details `recorded` names, built by the same code a
+/// send uses ([`build_turn_one`], [`run_params`]) and nothing sent. It asks
+/// the runner nothing: what the send learned from the runner is recorded.
+/// The references are read from `db` as they are now. `Ok(None)` when the
+/// entries make no chunk; `Err` names why no prompt could be built.
+pub(super) fn rebuild_turn_one(
     db: &ContextDb,
     job: &Request,
     entries: &[cortexkit_role_compaction::read::Entry],
@@ -1045,8 +1047,15 @@ pub(super) async fn rebuild_turn_one<C: RunnerClient>(
         Err(Failure::NotSent(error)) => return Err(error),
         Err(_) => return Err("the prompt could not be built".into()),
     };
-    let temperature = client.child_temperature(recorded.child).await;
-    let params = run_params(&call.first_model(), temperature);
+    let mut params = run_params_with(
+        &call.first_model(),
+        recorded.sent.temperature.clone().map(Value::Number),
+    );
+    if recorded.sent.tools_removed {
+        // A resend after a proven non-delivery leaves the tool list out, as
+        // the send path does.
+        params.remove("tools");
+    }
     let (_, options) = validation_inputs(job, &built.chunk);
     Ok(Some(RebuiltTurnOne {
         identity: send_identity(&built.prompt, &params, options),
@@ -2317,7 +2326,21 @@ async fn send_and_wait_inner<C: RunnerClient>(
     // identity of what this send asked.
     if let Some(dispatch) = dispatch {
         let identity = send_identity(prompt, &request.runner_params, dispatch.options);
-        dispatch.record(&child.session.session, &run_id, &identity);
+        // What the send carried that a follower cannot build again without
+        // asking the runner: the temperature it was sent with, and whether
+        // it was the resend that leaves the tool list out.
+        let sent = turn_one::Sent {
+            temperature: match &request
+                .runner_params
+                .get("generation")
+                .map(|g| &g["temperature"])
+            {
+                Some(Value::Number(temperature)) => Some(temperature.clone()),
+                _ => None,
+            },
+            tools_removed: resent,
+        };
+        dispatch.record(&child.session.session, &run_id, &identity, &sent);
     }
     follow_named_run(
         client,
@@ -2628,6 +2651,12 @@ mod attribution_tests;
 /// of `session.send`: the model routing picked and its decision, the system
 /// prompt, one model step and, on the send that creates the child, no tools.
 fn run_params(how: &Model<'_>, temperature: bool) -> Map<String, Value> {
+    run_params_with(how, temperature.then(|| json!(TEMPERATURE)))
+}
+
+/// [`run_params`] with the sampling temperature given as the value to send,
+/// or `None` to send none.
+fn run_params_with(how: &Model<'_>, temperature: Option<Value>) -> Map<String, Value> {
     let mut model = json!({
         "provider": how.model.provider,
         "model": how.model.model,
@@ -2636,8 +2665,8 @@ fn run_params(how: &Model<'_>, temperature: bool) -> Map<String, Value> {
         model["variant"] = json!(variant);
     }
     let mut generation = json!({"max_output_tokens": how.output_tokens});
-    if temperature {
-        generation["temperature"] = json!(TEMPERATURE);
+    if let Some(temperature) = temperature {
+        generation["temperature"] = temperature;
     }
     // Built member by member in the order a planless call always used, so
     // its bytes don't change.

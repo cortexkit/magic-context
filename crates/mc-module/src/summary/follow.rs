@@ -26,6 +26,18 @@
 //! record up when the identities differ: a new build's texts, a changed
 //! setting, or an earlier summary changed since all do that.
 //!
+//! The follow builds that send from the store and the record alone; it asks
+//! the runner nothing to build it, so a stop never waits on the rebuild.
+//! What the send took from the runner or from the send path, and the store
+//! cannot give back, is recorded with the run's id ([`turn_one::Sent`]): the
+//! temperature it was sent with, or that it carried none, and whether it
+//! was the resend after a proven non-delivery, which leaves the tool list
+//! out. The follow uses the recorded values. So a runner that declares a
+//! temperature capability differently in the later process, or whose
+//! capability cannot be read then, does not give the record up: the answer
+//! was produced by the recorded send, and the temperature it was sampled
+//! with does not make it the answer to another question.
+//!
 //! A retry's run (a child named `…:retryN`) is never followed. The sending
 //! process reports all runs of a routing decision together when it ends,
 //! and the record names only the newest, so a follower could not report
@@ -61,7 +73,7 @@ use super::prompts::SummaryPrompts;
 use super::run::{
     self, Asked, CallError, Failure, ObservedSend, Request, RunWait, Summarized, SummaryError,
 };
-use super::two_pass::turn_one::{self, Dispatched, Shape};
+use super::two_pass::turn_one::{self, Dispatched, Sent, Shape};
 use super::two_pass::turn_two::{self, Working};
 use super::{chunk, fit};
 use crate::client::{Child, ClientError, RunnerClient};
@@ -163,6 +175,7 @@ pub(crate) fn committed(db: &ContextDb, session: &str, stage: &str) {
 pub(crate) struct Follow {
     record: Dispatched,
     shape: Shape,
+    sent: Sent,
     /// Held while a run of this process follows the record, so no other run
     /// of it follows the same one.
     _claim: Arc<Working>,
@@ -238,11 +251,14 @@ pub(crate) fn inherited(
     if run::now_ms() - record.started_at >= turn_two::UNREACHABLE_MAX_AGE_MS {
         return give_up("too_old");
     }
-    let Some(shape) = record
-        .shape
-        .clone()
-        .filter(|_| record.send_digest.is_some())
-    else {
+    // A record that does not say what was sent, or what the send carried
+    // that the store cannot give back, cannot be compared with this build's
+    // send.
+    let (Some(shape), Some(sent), Some(_)) = (
+        record.shape.clone(),
+        record.sent.clone(),
+        record.send_digest.as_ref(),
+    ) else {
         return give_up("record_incomplete");
     };
     if record.send.chunk.0 != from || cut.is_some_and(|cut| cut >= from) {
@@ -260,6 +276,7 @@ pub(crate) fn inherited(
     Some(Follow {
         record,
         shape,
+        sent,
         _claim: Arc::new(claim),
     })
 }
@@ -399,8 +416,9 @@ struct Rebuilt {
     input: String,
 }
 
-async fn rebuild<C: RunnerClient>(
-    client: &C,
+/// The rebuild is synchronous: it reads the store and nothing else, so a
+/// stop never waits on it.
+fn rebuild(
     db: &ContextDb,
     entries: Vec<Entry>,
     follow: &Follow,
@@ -410,7 +428,7 @@ async fn rebuild<C: RunnerClient>(
 ) -> Result<Rebuilt, &'static str> {
     let Follow { record, shape, .. } = follow;
     let (start, end) = record.send.chunk;
-    let built = match run::rebuild_turn_one(client, db, job, &entries, recorded, prompts).await {
+    let built = match run::rebuild_turn_one(db, job, &entries, recorded, prompts) {
         Ok(Some(built)) => built,
         Ok(None) => return Err("chunk_changed"),
         Err(_) => return Err("prompts_unavailable"),
@@ -474,7 +492,12 @@ pub(super) async fn run<C: RunnerClient + Router>(
     let Some(db) = db else {
         return Ok(None);
     };
-    let Follow { record, shape, .. } = follow;
+    let Follow {
+        record,
+        shape,
+        sent,
+        ..
+    } = follow;
     let session = &job.session;
     let stage = record.send.stage_key.as_str();
     let deadline = tokio::time::Instant::now() + run::RUN_TIMEOUT;
@@ -523,6 +546,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         route_key: &shape.route_key,
         output_tokens: shape.output_tokens,
         window,
+        sent,
     };
     let run_id = record.run_id.clone();
     // A stop is watched from before the first read of the runner, and ends
@@ -570,7 +594,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         };
         match read {
             Some(Ok(Ok(entries))) => {
-                match rebuild(client, db, entries, follow, &asked_job, recorded, &prompts).await {
+                match rebuild(db, entries, follow, &asked_job, recorded, &prompts) {
                     Ok(chunk) => rebuilt = Some(chunk),
                     Err(reason) => return give_up(reason),
                 }
@@ -652,8 +676,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         None => {
             match tokio::time::timeout_at(deadline, run::read_range(client, &asked_job)).await {
                 Ok(Ok(entries)) => {
-                    match rebuild(client, db, entries, follow, &asked_job, recorded, &prompts).await
-                    {
+                    match rebuild(db, entries, follow, &asked_job, recorded, &prompts) {
                         Ok(rebuilt) => rebuilt,
                         Err(reason) => return give_up(reason),
                     }

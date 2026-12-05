@@ -273,17 +273,29 @@ pub(crate) struct Dispatch<'a> {
     pub options: crate::summary::validate::ValidateOptions,
 }
 
+/// What a first turn's send carried that a later process cannot build again
+/// from the store: the sampling temperature it was sent with (`None` when it
+/// carried none, because the runner declared none), and whether it was a
+/// resend after a proven non-delivery, which leaves out the creation-only
+/// tool list. Kept with the run's id, so a follower rebuilds the same send
+/// without asking the runner.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub temperature: Option<serde_json::Number>,
+    pub tools_removed: bool,
+}
+
 impl Dispatch<'_> {
     /// Record that the runner named `run_id` for the send in `child`, with
     /// `send_digest`, the identity of what was sent
-    /// ([`crate::summary::run::send_identity`]). One single-row update; a
-    /// failure is logged and leaves the record as it was, so a later module
-    /// process sends the chunk again as before.
-    pub(crate) fn record(&self, child: &str, run_id: &str, send_digest: &str) {
-        if let Err(error) = self
-            .db
-            .with_connection(|conn| dispatched(conn, self.stage_key, child, run_id, send_digest))
-        {
+    /// ([`crate::summary::run::send_identity`]), and what the send carried
+    /// (`sent`). One single-row update; a failure is logged and leaves the
+    /// record as it was, so a later module process sends the chunk again as
+    /// before.
+    pub(crate) fn record(&self, child: &str, run_id: &str, send_digest: &str, sent: &Sent) {
+        if let Err(error) = self.db.with_connection(|conn| {
+            dispatched(conn, self.stage_key, child, run_id, send_digest, sent)
+        }) {
             tracing::warn!(
                 stage = %self.stage_key,
                 %error,
@@ -294,22 +306,31 @@ impl Dispatch<'_> {
 }
 
 /// The runner named `run_id` for the send of `stage_key` in `child`: keep
-/// both, with the identity of what was sent, and mark the send
-/// `dispatched`. A retry in another child names a new run, which replaces
-/// the one before it.
+/// both, with the identity of what was sent and what it carried, and mark
+/// the send `dispatched`. A retry in another child names a new run, which
+/// replaces the one before it.
 pub fn dispatched(
     conn: &Connection,
     stage_key: &str,
     child: &str,
     run_id: &str,
     send_digest: &str,
+    sent: &Sent,
 ) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE memory_stage_attempts
          SET state = 'dispatched', child_session_id = ?2,
-             request_json = json_set(request_json, '$.runId', ?3, '$.sendDigest', ?4)
+             request_json = json_set(request_json, '$.runId', ?3, '$.sendDigest', ?4,
+                                     '$.sentTemperature', json(?5), '$.toolsRemoved', json(?6))
          WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
-        params![stage_key, child, run_id, send_digest],
+        params![
+            stage_key,
+            child,
+            run_id,
+            send_digest,
+            json!(sent.temperature).to_string(),
+            json!(sent.tools_removed).to_string(),
+        ],
     )
 }
 
@@ -332,6 +353,8 @@ pub struct Dispatched {
     /// The identity of what was sent, written with the run's id; `None` in a
     /// record that lacks it.
     pub send_digest: Option<String>,
+    /// What the send carried ([`Sent`]); `None` in a record that lacks it.
+    pub sent: Option<Sent>,
     pub child: String,
     pub started_at: i64,
     /// The model and routing decision it ran on, as [`SendInput::model`].
@@ -408,6 +431,20 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
             .get("sendDigest")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        sent: match (
+            request.get("sentTemperature"),
+            request["toolsRemoved"].as_bool(),
+        ) {
+            (Some(Value::Null), Some(tools_removed)) => Some(Sent {
+                temperature: None,
+                tools_removed,
+            }),
+            (Some(Value::Number(temperature)), Some(tools_removed)) => Some(Sent {
+                temperature: Some(temperature.clone()),
+                tools_removed,
+            }),
+            _ => None,
+        },
         child,
         started_at,
         model: request["model"].clone(),
