@@ -18,11 +18,13 @@ import {
 import { drainPiTagSnapshotSession } from "./tag-snapshot-pi";
 import { createFakePi, createTestDb, fakeContext } from "./test-utils.test";
 
-// The whole context pass with reasoning clearing on a message whose reasoning
-// Oh My Pi lifted out of the reply text: the pass returns the stored item
-// without the cleared span, the dispatch check built from that output accepts
-// the warm request, and a later pass that gets a fresh copy from the host
-// returns the same bytes.
+// The whole context pass on a message whose reasoning Oh My Pi lifted out of
+// the reply text, with the cleared-reasoning watermark already recorded, so
+// every pass replays the clear (replayClearedReasoningPi). The pass returns
+// the stored item without the cleared span, the dispatch check built from that
+// output accepts the warm request, and a later pass that gets a fresh copy
+// from the host returns the same bytes. The clear on a busting pass
+// (clearOldReasoningPi) is exercised on real hosts, not here.
 const { dir: root, cleanup } = createTestTempDir("mc-lifted-handler-");
 const environment = {
 	HOME: join(root, "home"),
@@ -165,7 +167,7 @@ const raw = [
 	{ role: "user", content: "next", timestamp: 5 },
 ];
 
-test("reasoning clearing takes the lifted span out of the stored item, and the check accepts the warm request", async () => {
+test("replaying a recorded reasoning clear takes the lifted span out of the stored item, and the check accepts the warm request", async () => {
 	globals[harnessKey] = { kind: "omp", via: "test-override" };
 	const sessionId = "lifted-reasoning-handler";
 	const db = createTestDb();
@@ -231,8 +233,8 @@ test("reasoning clearing takes the lifted span out of the stored item, and the c
 		expect(aborted).toBe(false);
 		expect(first.stored).toBe(STORED);
 		expect(first.wire).toContain(STORED);
-		// Clear every assistant's reasoning from now on, as reasoning clearing with
-		// keep_reasoning_tokens 0 records it; each later pass replays it.
+		// Record the cleared-reasoning watermark directly, past every tag, as a
+		// clear with keep_reasoning_tokens 0 would; each later pass replays it.
 		updateSessionMeta(db, sessionId, { clearedReasoningThroughTag: 1_000 });
 		const second = await pass();
 		expect(second.thinking).toEqual(["", ""]);

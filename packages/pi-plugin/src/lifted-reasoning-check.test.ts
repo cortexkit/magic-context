@@ -5,9 +5,16 @@ import { join } from "node:path";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	call,
+	F,
 	ID,
 	LIFTED_ROWS,
+	lifted,
 	type LiftedRow,
+	providerSummary,
+	R,
+	restartedSummary,
+	text,
+	V,
 } from "./__tests__/lifted-reasoning-rows";
 import {
 	exerciseOmpLoggerFiles,
@@ -19,6 +26,10 @@ import {
 	snapshotLiftedNativeItems,
 	stripEmptiedLiftedSpans,
 } from "./native-replay-pi";
+import {
+	type PiResponsesTextAlternatives,
+	piResponsesAssistantTexts,
+} from "./pi-dispatch-responses-history";
 import {
 	piPreparedStructureMismatch,
 	preparePiDispatch,
@@ -298,6 +309,24 @@ describe("request check: after reasoning clearing the stored item loses the clea
 		expect(prepared.providerPayload).toBe(payload);
 	});
 
+	test("a lifted block edited rather than emptied is left alone, counted, and its request refused", () => {
+		// No lane edits a thinking text partly; if one did, the pairing must
+		// not read the block as kept or emptied.
+		const row = LIFTED_ROWS[1];
+		const original = hostAssistant(row);
+		const snapshot = snapshotLiftedNativeItems([original]);
+		const prepared = tag(structuredClone(original));
+		prepared.content[1].thinking = prepared.content[1].thinking.slice(0, 5);
+		const payload = prepared.providerPayload;
+		expect(stripEmptiedLiftedSpans([prepared], snapshot)).toEqual({
+			items: 0,
+			spans: 0,
+			skipped: 1,
+		});
+		expect(prepared.providerPayload).toBe(payload);
+		expect(check(history(prepared), modelA, true).mismatch).toBeDefined();
+	});
+
 	test("a lifted block only partly cleared keeps the spans of the block that kept its text", () => {
 		const row = LIFTED_ROWS.find((entry) =>
 			entry.name.startsWith("two spans"),
@@ -340,4 +369,93 @@ describe("request check: drops of lifted messages", () => {
 				).toBeUndefined();
 			});
 	}
+});
+
+describe("request check: a span whose text no block holds exactly is refused", () => {
+	// The stored item must be its blocks written back out; a span is only
+	// read as a block's reasoning when the texts are equal character for
+	// character. Each request below is the warm replay of such an item.
+	const reasons: [string, LiftedRow][] = [
+		[
+			"a lifted block longer than its span",
+			{
+				name: "longer",
+				content: [providerSummary, lifted(`${R}X`), text(V), call],
+				item: `<think>${R}</think>${V}`,
+			},
+		],
+		[
+			"a span whose text differs from the lifted block",
+			{
+				name: "differs",
+				content: [providerSummary, lifted(R), text(V), call],
+				item: `<think>Other fixture reasoning</think>${V}`,
+			},
+		],
+		[
+			"a dropped text that reappears inside a span",
+			{
+				name: "dropped inside",
+				content: [providerSummary, lifted(R), text("[dropped §2§]"), call],
+				item: `<think>${V}</think>[dropped §2§]`,
+			},
+		],
+	];
+	for (const [name, row] of reasons)
+		test(name, () => {
+			const warm = check(history(tag(hostAssistant(row))), modelA, true);
+			expect(warm.wire).toContain(row.item);
+			expect(warm.mismatch).toBeDefined();
+		});
+
+	test("an unsigned block whose text the span does not begin takes nothing, so the lifted block after it takes the span", () => {
+		// Oh My Pi 17.1.7 and 18.2.6 after a restart: the provider block has
+		// lost its signature and has no summary key.
+		const row: LiftedRow = {
+			name: "restart",
+			content: [restartedSummary, lifted(R), text(V), call],
+			item: `<thinking>${R}</thinking>${V}`,
+		};
+		const warm = check(history(tag(hostAssistant(row))), modelA, true);
+		expect(warm.wire).toContain(row.item);
+		expect(warm.mismatch).toBeUndefined();
+	});
+});
+
+describe("request check: the lifted reading is Oh My Pi only", () => {
+	// Plain Pi has no healer and never replays a stored item, so the two new
+	// acceptances that need no lifted block must not reach it: the deleted
+	// stray </think>, and one stored item standing for several text blocks.
+	const shapes: [string, unknown[], string][] = [
+		[
+			"a </think> the host deleted from the visible text",
+			[providerSummary, text(`§2§ ${R}${V}`), call],
+			`${R}</think>${V}`,
+		],
+		[
+			"one stored item standing for two text blocks",
+			[providerSummary, text(`§2§ ${F}`), text(`§3§ ${V}`), call],
+			`${F}${V}`,
+		],
+	];
+	for (const [name, content, item] of shapes)
+		test(name, () => {
+			const message = {
+				...hostAssistant({ name, content: [], item }),
+				content: structuredClone(content),
+			};
+			const prepared = (message.content as any[])
+				.filter((block) => block.type === "text")
+				.map((block) => JSON.stringify([block.text, null]));
+			const pi: PiResponsesTextAlternatives = {};
+			// Plain Pi keeps base's answer: the prepared texts, no other forms.
+			expect(piResponsesAssistantTexts(message, modelA, "pi", pi)).toEqual(
+				prepared,
+			);
+			expect(pi).toEqual({});
+			const omp: PiResponsesTextAlternatives = {};
+			expect(piResponsesAssistantTexts(message, modelA, "omp", omp)).toEqual([
+				JSON.stringify([item, null]),
+			]);
+		});
 });
