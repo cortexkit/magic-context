@@ -1,10 +1,27 @@
 use super::restore::{restore_file, restore_params, ARCHIVED, RESTORE, RESTORE_AGAIN};
 use super::*;
 use crate::agent_data::crash::{self, Mode, Plan};
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::task::Poll;
 
 const OLD: &str = "pj-0000000000000001";
 const NEW: &str = "pj-0000000000000002";
 const NEWER_ARCHIVE: &str = "aacc12213344778899110aabbcccfdde";
+
+async fn assert_waiting_for_cut(a: &Machine, mut repeat: Pin<&mut impl Future>) {
+    let lock = a.module.inner.agent_data.observe_cut_mutex(RESTORE);
+    let before = lock.strong_count();
+    assert_eq!(before, 2, "only the map and the first request own the lock");
+    assert!(poll_fn(|cx| Poll::Ready(repeat.as_mut().poll(cx).is_pending())).await);
+    // A repeat waiting for the cut owns a clone of that cut's mutex. A
+    // repeat that reached subsequent SQLite work could also poll pending.
+    assert_eq!(
+        lock.strong_count(),
+        before + 1,
+        "the repeat's pending lock future must own the same cut mutex"
+    );
+}
 
 async fn archived(project: &str) -> Machine {
     let (a, _) = machines(&["s1"]);
@@ -122,11 +139,7 @@ async fn diverged_does_not_read_an_activating_chat_and_a_repeat_waits_for_its_re
             a.shared.door.lock().unwrap().cut_read_refusal = None;
             let repeat = a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"]);
             tokio::pin!(repeat);
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(20), &mut repeat)
-                    .await
-                    .is_err()
-            );
+            assert_waiting_for_cut(&a, repeat.as_mut()).await;
             plan.go_on();
             repeat.await
         }
@@ -156,11 +169,7 @@ async fn an_import_resend_waits_while_the_cut_is_unrecorded_then_gets_the_same_b
             assert_eq!(a.status(RESTORE).await, "none");
             let repeat = a.module.agent_data(ENTORHINAL, &wire);
             tokio::pin!(repeat);
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(20), &mut repeat)
-                    .await
-                    .is_err()
-            );
+            assert_waiting_for_cut(&a, repeat.as_mut()).await;
             plan.go_on();
             repeat.await.unwrap()
         }
