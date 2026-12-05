@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PiTestHarness } from "../src/pi-harness";
 import { resolvePiPackageJson } from "../src/pi-runner/spawn";
@@ -99,6 +99,16 @@ test(`OMP ${hostVersion}: rich typed messages beside an extension's added row ar
 		try {
 			await host?.dispose();
 		} finally {
+			// Oh My Pi 19.x can leave a worker daemon; end only processes whose
+			// environment points into this test's own root, so a later test in the
+			// same run does not meet it.
+			for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
+				try {
+					const environ = readFileSync(`/proc/${pid}/environ`, "utf8");
+					if (environ.split("\0").some((line) => line.startsWith("MAGIC_CONTEXT_STORAGE_DIR=") && line.includes(root)))
+						process.kill(Number(pid), "SIGKILL");
+				} catch {}
+			}
 			process.env.TMPDIR = tmp;
 			if (previousLog === undefined) delete process.env.MAGIC_CONTEXT_LOG_PATH;
 			else process.env.MAGIC_CONTEXT_LOG_PATH = previousLog;
