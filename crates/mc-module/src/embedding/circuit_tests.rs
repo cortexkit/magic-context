@@ -4,6 +4,30 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Reply = Option<(u16, &'static str, bool)>;
 
+/// Let real loopback I/O progress on a paused runtime without automatically
+/// spending a request's deadline while waiting for the OS. A blocking task
+/// holds the clock; the test can still explicitly advance product timers.
+pub(crate) async fn without_auto_advance<T>(
+    what: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (expired, watchdog) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        if held.recv_timeout(Duration::from_secs(60))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = expired.send(());
+        }
+    });
+    let result = tokio::select! {
+        result = work => result,
+        _ = watchdog => panic!("{what} must complete its real work"),
+    };
+    drop(release);
+    result
+}
+
 /// A real endpoint that can stall before headers or after sending headers.
 pub(crate) struct Endpoint {
     pub(crate) url: String,
@@ -30,7 +54,9 @@ impl Endpoint {
                 let tx = tx.clone();
                 sockets.spawn(async move {
                     let mut buffer = [0; 8192];
-                    let _ = socket.read(&mut buffer).await;
+                    if !matches!(socket.read(&mut buffer).await, Ok(1..)) {
+                        return;
+                    }
                     let _ = tx.send(());
                     if let Some((status, body, stalled)) = reply {
                         let response = format!(
@@ -68,6 +94,13 @@ impl Endpoint {
             .unwrap();
     }
 
+    pub(crate) async fn read_request(&mut self) {
+        self.accepted
+            .recv()
+            .await
+            .expect("HTTP fixture stopped reading");
+    }
+
     fn respond(&self, status: u16, body: &'static str, stalled: bool) {
         *self.reply.lock().unwrap() = Some((status, body, stalled));
     }
@@ -81,36 +114,46 @@ impl Drop for Endpoint {
 
 const VALID: &str = r#"{"model":"test-model","data":[{"embedding":[1,0]}]}"#;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_serial_hangs_open_the_circuit_across_provider_reconstruction() {
-    let server = Endpoint::hanging().await;
+    let mut server = Endpoint::hanging().await;
     let provider = server.provider();
-    for _ in 0..3 {
-        assert!(provider
-            .embed_documents(&["document".into()])
-            .await
-            .is_none());
-    }
+    without_auto_advance("three timed-out HTTP requests", async {
+        for _ in 0..3 {
+            let inputs = ["document".into()];
+            let request = provider.embed_documents(&inputs);
+            tokio::pin!(request);
+            tokio::select! {
+                () = server.read_request() => {},
+                _ = &mut request => panic!("a hanging request returned before reaching the endpoint"),
+            }
+            tokio::time::advance(Duration::from_millis(101)).await;
+            assert!(request.await.is_none());
+        }
+    })
+    .await;
     assert_eq!(server.connections.load(Ordering::SeqCst), 3);
     drop(provider);
     let rebuilt = Provider::from_tiers(
         &json!({"embedding": {"provider": "openai-compatible", "endpoint": format!("{}/", server.url), "model": "other-model"}}),
         &json!({}), Path::new("unused")
     ).unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), rebuilt.embed_query("fourth"))
-            .await
-            .expect("an open circuit must return without an HTTP request")
-            .is_none()
+    // Admission on an already-open circuit returns without polling HTTP.
+    let fourth = rebuilt.embed_query("fourth");
+    tokio::pin!(fourth);
+    assert_eq!(
+        futures_util::poll!(&mut fourth),
+        std::task::Poll::Ready(None)
     );
     assert_eq!(server.connections.load(Ordering::SeqCst), 3);
     let other = Endpoint::hanging().await;
     other.respond(200, VALID, false);
-    assert!(other
-        .provider()
-        .embed_query("another endpoint")
-        .await
-        .is_some());
+    let answer = without_auto_advance(
+        "HTTP to a different endpoint",
+        other.provider().embed_query("another endpoint"),
+    )
+    .await;
+    assert!(answer.is_some());
 }
 
 #[tokio::test]
