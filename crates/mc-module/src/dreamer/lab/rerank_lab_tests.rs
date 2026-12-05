@@ -247,6 +247,90 @@ async fn lab_scores_people_then_summaries_before_the_shared_deadline_cuts_commit
 }
 
 #[tokio::test]
+async fn lab_scores_the_budget_cut_without_a_skip_and_caps_the_retry_queue() {
+    use std::time::Duration;
+    use tokio::time::{self, Instant};
+
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec_value();
+    spec["tools"] = json!(["history_search"]);
+    let mut lab = Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let trace = requests.clone();
+    lab.ranking = ranking::Runtime::scripted(
+        "lab-rerank-inline-budget",
+        Box::new(move |_, _, method, input, budget| {
+            let trace = trace.clone();
+            Box::pin(async move {
+                let fingerprint = "a".repeat(64);
+                if method == "models.list" {
+                    return Ok(
+                        json!({"result": {"table_epoch": 1, "models": [{"model_id": format!("{}-metal", rerank::MODEL), "fingerprints": [fingerprint], "serving_admission": "enabled"}]}}),
+                    );
+                }
+                assert_eq!(method, "rerank.score");
+                let count = input["candidates"].as_array().unwrap().len();
+                trace.lock().unwrap().push((input, budget));
+                match count {
+                    2 => {
+                        time::advance(Duration::from_millis(3500)).await;
+                        Ok(
+                            json!({"result": {"error": {"code": "request_too_large", "class": "permanent", "details": {"candidates": 2, "max_candidates": 64, "tokens": 10000, "max_tokens": 8192}}}}),
+                        )
+                    }
+                    1 => Ok(
+                        json!({"result": {"table_epoch": 1, "fingerprint": fingerprint, "scores": [1.0]}}),
+                    ),
+                    _ => {
+                        panic!("expected a two-document call and a one-document retry, got {count}")
+                    }
+                }
+            })
+        }),
+    );
+    lab.ranking
+        .bind(&cortexkit_role_compaction::read::SessionRef::new(
+            "ra",
+            "mock",
+            "lab-rerank-budget",
+        ));
+    time::pause();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    Arc::new(lab)
+        .history_search_until(
+            json!({"query": "How does sharedterm work here?"}),
+            true,
+            deadline,
+        )
+        .await
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let [(first, first_budget), (retry, retry_budget)] = requests.as_slice() else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(
+        (*first_budget, *retry_budget),
+        (Duration::from_secs(5), Duration::from_millis(1500))
+    );
+    assert_eq!(first["max_queue_ms"], 3000);
+    assert_eq!(first["deadline_ms"], 5000);
+    let mut expected = first.clone();
+    expected["candidates"].as_array_mut().unwrap().truncate(1);
+    expected["deadline_ms"] = json!(1500);
+    expected["max_queue_ms"] = json!(1500);
+    assert_eq!(retry, &expected);
+
+    let log = fs::read_to_string(fixture.out.join("history-searches.jsonl")).unwrap();
+    let row: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(row["reranked"], json!({"summaries": true}));
+    assert_eq!(row["not_reranked"], json!({}));
+    let hits = row["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["score"], 1.0);
+    assert!(hits[1]["score"].is_null());
+}
+
+#[tokio::test]
 async fn confirmation_evidence_uses_the_same_prose_reranker_and_log() {
     const QUERY: &str = "Why did we change sharedterm in the project?";
     let fixture = Fixture::new();

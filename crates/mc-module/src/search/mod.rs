@@ -1028,10 +1028,10 @@ impl Prepared {
         &self.texts
     }
 
-    /// Replace the results with the candidates in `scores`' order, best
-    /// first, cut to the search's limit.
+    /// Replace the results with the scored prefix in score order, then the
+    /// unscored tail in fused order, cut to the search's limit.
     pub fn reorder(&mut self, scores: &[f64]) {
-        if scores.len() == self.pool.len() && !self.pool.is_empty() {
+        if !scores.is_empty() && scores.len() <= self.pool.len() {
             self.hits = rerank::order(std::mem::take(&mut self.pool), scores, self.limit);
         }
     }

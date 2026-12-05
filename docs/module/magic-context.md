@@ -440,6 +440,8 @@ Default: `0`. Set by: you.
 
 **Search reranking.** Reranking an explicit prose search's best candidates.
 
+Magic Context sends at most the Local AI Engine's per-call candidate limit. If the engine refuses a rerank for size, Magic Context can retry once with fewer of the best candidates within the original time limit; scored results come first, and the rest keep their original order.
+
 ### `/rerank/enabled`
 
 **Enable search reranking.** Rerank explicit prose searches.

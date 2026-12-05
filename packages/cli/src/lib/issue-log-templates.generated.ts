@@ -1251,6 +1251,7 @@ const TEMPLATE_DATA = [
 "[magic-context] instance disposed — stopped RPC server, dream timer, auto-update",
 "ck-mc move-in: this run replayed older search units without a text-size estimate",
 "ck-mc refused an agent-data route at bind: only reserved:entorhinal may open one",
+"ck-mc: ctx_search rerank cut its candidate list to fit the Synapse inline budget",
 "ck-mc: dreamer: skipped the due tasks of a project whose memory pack was refused",
 "ck-mc: retire: writes reached a chat while it was being deleted and were dropped",
 "ck-mc: session: runner fault: named read left names unanswered after their retry",

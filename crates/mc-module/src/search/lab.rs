@@ -835,25 +835,29 @@ impl Group {
     }
 
     pub(crate) fn reorder(&mut self, scores: &[f64]) {
-        if scores.len() != self.rerank_candidates.len() || scores.is_empty() {
+        if scores.is_empty() || scores.len() > self.rerank_candidates.len() {
             return;
         }
-        let mut ranked: Vec<_> = scores
-            .iter()
-            .copied()
-            .zip(std::mem::take(&mut self.rerank_candidates))
-            .collect();
+        let mut candidates = std::mem::take(&mut self.rerank_candidates).into_iter();
+        let mut ranked: Vec<_> = scores.iter().copied().zip(&mut candidates).collect();
         // Equal scores retain the candidates' existing order. A small configured pool only
         // reorders its candidates, never removes the group's other results.
         ranked.sort_by(|(left, _), (right, _)| right.partial_cmp(left).unwrap_or(Ordering::Equal));
-        let keys: BTreeSet<_> = ranked.iter().map(|(_, hit)| hit.identity()).collect();
+        let keys: BTreeSet<_> = ranked
+            .iter()
+            .map(|(_, hit)| hit.identity())
+            .chain(candidates.as_slice().iter().map(Evidence::identity))
+            .collect();
         self.hits.retain(|hit| !keys.contains(&hit.identity()));
         self.hits.splice(
             ..0,
-            ranked.into_iter().map(|(score, mut hit)| {
-                hit.rerank_score = Some(score);
-                hit
-            }),
+            ranked
+                .into_iter()
+                .map(|(score, mut hit)| {
+                    hit.rerank_score = Some(score);
+                    hit
+                })
+                .chain(candidates),
         );
     }
 }

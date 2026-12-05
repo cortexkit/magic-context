@@ -1,0 +1,50 @@
+{
+  "result": {
+    "dims": 1,
+    "equivalent_to": [],
+    "fingerprint": "f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d",
+    "module_generation": 241,
+    "provenance": {
+      "engine": {
+        "build_flags": {
+          "backend": "metal-mpsgraph",
+          "bucket_policy": "v2",
+          "dtype": "f32",
+          "family": "gte-modernbert",
+          "graph_revision": "4",
+          "rerank_readout": "sigmoid_classifier_logit",
+          "risk_class": "abort_safe"
+        },
+        "engine": "owned-metal",
+        "version": "owned-metal-v1"
+      }
+    },
+    "real_token_counts": [
+      6,
+      11,
+      4
+    ],
+    "scores": [
+      0.8870594501495361,
+      0.06272745132446289
+    ],
+    "table_epoch": 2,
+    "truncation_disclosures": [
+      {
+        "effective_tokens": 6,
+        "submitted_tokens": 6,
+        "truncated": false
+      },
+      {
+        "effective_tokens": 11,
+        "submitted_tokens": 11,
+        "truncated": false
+      },
+      {
+        "effective_tokens": 4,
+        "submitted_tokens": 4,
+        "truncated": false
+      }
+    ]
+  }
+}
