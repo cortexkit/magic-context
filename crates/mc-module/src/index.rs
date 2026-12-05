@@ -57,11 +57,38 @@ fn lost_its_numbers(held: &Entry, new: &Entry) -> bool {
             .all(|(old, new)| old.id == new.id && old.digest == new.digest)
 }
 
+/// The cut message held by its ordinal and id alone, without its content.
+///
+/// A runner can refuse to read the history before the window it serves,
+/// and the cut message (the last message the applied view removes) is the
+/// newest message of that history. The index normally holds it as its first
+/// entry, because the cut and view validation need it: the view the runner
+/// applies cuts through it. When it cannot be read and the first message
+/// after it is proven unchanged, the anchor stands in its place: it names
+/// the cut message for the readers that need only that, and is never
+/// content (not searched, stored, published, tagged, counted or edited).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutAnchor {
+    pub ordinal: u64,
+    pub mid: String,
+}
+
+/// The transcript from the cut message on.
+///
+/// Invariant: an index that starts at the cut holds the cut message either
+/// as its first entry or as its [`CutAnchor`], never both. The anchor is not
+/// among `entries`: those start at the entry after it, so a reader of the
+/// entries never sees it, and only the readers that ask for the anchor by
+/// name ([`Index::cut_anchor`]) do. An anchored index with no entry after
+/// the cut message ends nowhere ([`Index::ends_at`]), so it is never ready.
 #[derive(Clone, Debug)]
 pub struct Index {
     /// The ordinal of `entries[0]`, or of the next entry when empty.
-    /// Ordinals count from 1.
+    /// Ordinals count from 1. With an anchor, the ordinal after it.
     base: u64,
+    /// The cut message, when it stands in front of `entries` without its
+    /// content: its ordinal is `base - 1`.
+    anchor: Option<CutAnchor>,
     entries: Arc<Vec<Entry>>,
     /// The token family the held entries' counts were made in (compaction
     /// contract W4.11): the family named by the last page or notice that
@@ -152,6 +179,7 @@ impl Index {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             base,
+            anchor: None,
             entries: Arc::new(Vec::new()),
             family: None,
             app_identity: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -162,6 +190,26 @@ impl Index {
             summary_changed: Some(base),
             numbers_unknown_through: None,
         }
+    }
+
+    /// An empty index whose cut message, at `ordinal`, is held by its anchor:
+    /// reads fill it from the entry after the cut message.
+    pub fn anchored(ordinal: u64, mid: String) -> Self {
+        let mut index = Self::starting_at(ordinal + 1);
+        index.anchor = Some(CutAnchor { ordinal, mid });
+        index
+    }
+
+    /// The cut message held without its content, if the index holds it so.
+    pub fn cut_anchor(&self) -> Option<&CutAnchor> {
+        self.anchor.as_ref()
+    }
+
+    /// The first ordinal the index stands for: the anchor's, or the base.
+    pub fn start(&self) -> u64 {
+        self.anchor
+            .as_ref()
+            .map_or(self.base, |anchor| anchor.ordinal)
     }
 
     /// The newest held entry the runner serves without part numbers
@@ -188,7 +236,8 @@ impl Index {
         }
     }
 
-    /// The first ordinal the index holds (or will hold, while empty).
+    /// The first ordinal the index holds an entry for (or will, while
+    /// empty). An anchor stands before it ([`Index::start`]).
     pub fn base(&self) -> u64 {
         self.base
     }
@@ -222,8 +271,13 @@ impl Index {
     }
 
     /// Whether the index ends exactly where the runner says the transcript
-    /// ends.
+    /// ends. An anchored index holding no entry ends nowhere: the anchor has
+    /// no digest to compare, and an index that is ready with an anchor holds
+    /// at least the entry after it.
     pub fn ends_at(&self, newest: Option<&Cursor>) -> bool {
+        if self.anchor.is_some() && self.entries.is_empty() {
+            return false;
+        }
         self.cursor().as_ref() == newest
     }
 
@@ -259,6 +313,23 @@ impl Index {
                 clear_counts(&mut entry);
             }
             let next = self.base + self.entries.len() as u64;
+            // The cut message itself, read while its anchor stands: the same
+            // message takes the anchor's place, so the index holds it as one
+            // that was read; another message at its ordinal is a change, as
+            // for a held entry.
+            if let Some(anchor) = self.anchor.as_ref().filter(|a| a.ordinal == entry.ordinal) {
+                if anchor.mid != entry.mid {
+                    return Extend::Diverged;
+                }
+                self.anchor = None;
+                self.base = entry.ordinal;
+                self.summary_changed = Some(entry.ordinal);
+                self.app_changed.insert(entry.ordinal);
+                self.positions.insert(entry.mid.clone(), entry.ordinal);
+                self.note_numbers_unknown(&entry);
+                Arc::make_mut(&mut self.entries).insert(0, entry);
+                continue;
+            }
             // Before the base: a message the view already cut.
             if entry.ordinal < self.base {
                 continue;
@@ -379,6 +450,11 @@ impl Index {
     /// Forget every entry from `ordinal` on. An ordinal before the base
     /// empties the index; the caller decides where it starts again.
     pub fn truncate(&mut self, ordinal: u64) {
+        // A change that reaches the cut message removes its anchor too: the
+        // index is then empty from the cut message on, as one that held it.
+        if let Some(anchor) = self.anchor.take_if(|anchor| ordinal <= anchor.ordinal) {
+            self.base = anchor.ordinal;
+        }
         self.summary_changed = Some(self.summary_changed.map_or(ordinal, |old| old.min(ordinal)));
         for entry in self
             .entries
@@ -400,9 +476,14 @@ impl Index {
     /// Forget every entry before `ordinal`, which becomes the base. Returns
     /// the entries forgotten.
     pub fn prune_before(&mut self, ordinal: u64) -> Vec<Entry> {
+        // A cut past the anchor's message lets the anchor go with the rest.
+        let anchor_gone = self
+            .anchor
+            .take_if(|anchor| anchor.ordinal < ordinal)
+            .is_some();
         let count = (ordinal.saturating_sub(self.base) as usize).min(self.entries.len());
         self.base += count as u64;
-        if count > 0 {
+        if count > 0 || anchor_gone {
             self.summary_changed = Some(self.base);
             self.app_pruned = Some(self.base);
         }

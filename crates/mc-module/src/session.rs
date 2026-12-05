@@ -118,6 +118,16 @@ pub struct Session {
     /// first check that passes resumes it. Not saved: Setup checks again
     /// after a restart.
     transcript_behind: Option<u64>,
+    /// The cut message and the message after it, as a ready index held them
+    /// while the summaries agreed with the transcript. Saved; it lets the
+    /// summary check be answered from inside the runner's window when the
+    /// runner refuses to read the cut message ([`stand_in`]).
+    witness: Option<stand_in::SummaryWitness>,
+    /// What this process still owes the summary check. Not saved.
+    owed: stand_in::Owed,
+    /// Since when the runner has refused this session's reads, for the
+    /// module's health.
+    refused_reads: Arc<crate::health::RefusedSince>,
     /// The runner refused ck-mc as this session's compaction provider
     /// (`compaction_not_permitted`: its plan names another provider or none,
     /// or it no longer holds the session). ck-mc keeps the session's state but
@@ -701,11 +711,25 @@ struct SummaryWalk {
     failed: usize,
 }
 
+/// A read the walk over the summaries made failed
+/// ([`Session::walk_summaries`]).
+struct WalkRefused {
+    /// The read was the first, of the newest summary's end message, and that
+    /// message is the cut message or before it.
+    newest_at_cut: bool,
+    error: crate::client::ClientError,
+}
+
 /// The check every Setup makes, and every notice and ride of a held session,
 /// when no revert was reported ([`Session::check_summaries`]).
 enum SummaryCheck {
-    /// A read failed, so nothing is known.
-    ReadFailed,
+    /// A read failed, so nothing is known. `cut_refused` holds the refusal
+    /// when the read refused was that of the newest summary's end message and
+    /// it is the cut message or before it: the only refusal the stand-in may
+    /// answer for ([`Session::stand_in`]).
+    ReadFailed {
+        cut_refused: Option<crate::client::ClientError>,
+    },
     /// At most [`IMPLICIT_FORGET_LIMIT`] summaries failed. They cover the
     /// messages from `forget_from` on, which a revert ck-mc did not hear
     /// about may have removed, and may be forgotten.
@@ -1311,6 +1335,7 @@ mod reads;
 mod recent;
 mod reminders;
 pub(crate) mod render_failed;
+pub(crate) mod stand_in;
 mod summaries;
 mod summarizer;
 mod tools;

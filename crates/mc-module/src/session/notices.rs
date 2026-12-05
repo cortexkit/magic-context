@@ -62,6 +62,13 @@ impl Session {
         {
             return None;
         }
+        // While the cut message is held by its anchor, it is read again once
+        // its wait has passed.
+        self.read_cut_message_again(client, notice.newest.as_ref())
+            .await;
+        if self.transcript_behind.is_some() {
+            return None;
+        }
         let version = self.latest.as_ref().map(|view| view.version);
         let cut = self.cut_ordinal();
         let summary = self.handle_notice(client, settings, notice, standing).await;
@@ -279,6 +286,15 @@ impl Session {
             self.log_render_location(&notice.events);
             return None;
         }
+        // An owed check is answered by the read when it returned the message
+        // the newest summary ends on; until then no view is built, unless the
+        // stand-in passed.
+        self.settle_owed_check(client, notice.newest.as_ref()).await;
+        if !self.index_ready {
+            self.log_render_location(&notice.events);
+            return None;
+        }
+        self.debug_assert_cut_held();
         self.log_window_budget();
         self.take_signed_floor();
         // A view the runner applies that ck-mc does not expect (it lost one,

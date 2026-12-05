@@ -66,6 +66,9 @@ impl Session {
             legacy_summary_scan: false,
             index_ready: true,
             transcript_behind: None,
+            witness: None,
+            owed: Default::default(),
+            refused_reads: Default::default(),
             suspended: false,
             child_harness: request.child_harness.clone(),
             view_anchor: request.view_anchor == Some(true),
@@ -178,6 +181,12 @@ impl Session {
             self.app_decisions_revision += 1;
         }
         self.store = store;
+    }
+
+    /// Count this session in the module's health while its runner reads are
+    /// refused.
+    pub(crate) fn share_refused_reads(&mut self, reads: &crate::health::RefusedReads) {
+        self.refused_reads = reads.register();
     }
 
     /// Whether the session's memory context is known yet.
@@ -403,6 +412,7 @@ impl Session {
             move_floor: self.move_floor.clone(),
             signed_floor: self.signed_floor.clone(),
             numbers_unknown_tags: self.numbers_unknown_tags.clone(),
+            summary_witness: self.witness.clone(),
         }
     }
 
@@ -453,6 +463,7 @@ impl Session {
         self.nudges = durable.nudges;
         self.clock_note = durable.clock_note;
         self.cut = durable.cut;
+        self.witness = durable.summary_witness;
         self.pruned_turns = durable.pruned_turns;
         self.caveman = durable.caveman;
         self.drain = durable.drain;
@@ -736,9 +747,23 @@ impl Session {
                 return;
             }
             // A failed read proves nothing, so a held session stays held.
-            SummaryCheck::ReadFailed if self.transcript_behind.is_some() => return,
-            SummaryCheck::ReadFailed => None,
+            SummaryCheck::ReadFailed { .. } if self.transcript_behind.is_some() => return,
+            // The check is owed. A refused read of the cut message may be
+            // stood in for from inside the runner's window; then the index
+            // holds the cut message by its anchor and is read from the
+            // message after it, without reading the cut message again now.
+            SummaryCheck::ReadFailed { cut_refused } => {
+                self.owed.check_unanswered = true;
+                match cut_refused {
+                    Some(refusal) if self.stand_in(client, &refusal).await => {
+                        self.anchor_cut_message();
+                        Some(None)
+                    }
+                    _ => None,
+                }
+            }
             SummaryCheck::Whole { forget_from } => {
+                self.owed.check_unanswered = false;
                 self.release_transcript_hold();
                 Some(forget_from)
             }
@@ -773,6 +798,14 @@ impl Session {
             }
             return;
         }
+        // An owed check is answered by the read when it returned the message
+        // the newest summary ends on.
+        self.settle_owed_check(client, request.newest.as_ref())
+            .await;
+        if !self.index_ready {
+            return;
+        }
+        self.debug_assert_cut_held();
         // The floor names an entry, so it is taken once the read holds it.
         self.take_signed_floor();
         // A process can stop after the runner changed an older tool result but
