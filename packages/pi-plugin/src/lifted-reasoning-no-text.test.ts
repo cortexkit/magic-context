@@ -504,8 +504,8 @@ for (const [alias, build] of encoders) {
 		});
 
 		test("an unsigned text block of any kind", () => {
-			// A text block signed with the item's id is the reading of the
-			// previous shape (`matchLiftedMessage`), unchanged here.
+			// A reply that has a visible text block signed with the item's id is
+			// read by `matchLiftedMessage` instead, unchanged here.
 			for (const block of [
 				{ type: "text", text: "" },
 				{ type: "text", text: "\n" },
@@ -647,7 +647,8 @@ describe("sessions without such a message", () => {
 
 	test("a message with a text block keeps its stored item even when nothing of its text is left", () => {
 		// The removal is for a message whose item held nothing but lifted
-		// reasoning; the previous shape's strip writes the remaining text as before.
+		// reasoning. For a message with a text block, the strip still writes the
+		// remaining text into the item, even when that text is empty.
 		const original = hostAssistant(SHAPES[0]);
 		original.content.splice(2, 0, {
 			type: "text",

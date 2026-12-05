@@ -828,8 +828,14 @@ export function stripEmptiedLiftedSpans(
 				// stores and sends for its own replies that only call a tool, on
 				// every version. Oh My Pi 17.1.7 would send an empty output_text as
 				// an empty assistant message (18.2.1 and later drop it in
-				// `dropEmptyAssistantMessagesForReplay`, pi-ai utils.ts).
+				// `dropEmptyAssistantMessagesForReplay`, pi-ai utils.ts). Only an empty
+				// remainder removes it: reasoning clearing empties every thinking
+				// block of a message at once (`clearOldReasoningPi`), and a partly
+				// emptied item keeps its other spans through the write below.
 				removeNativeItem(envelope, itemIndex);
+				// Step back so the item that moved into this index is read next. A
+				// message read without a text block has exactly one message item,
+				// so in practice only calls and reasoning follow it.
 				itemIndex--;
 				outcome.items++;
 				outcome.spans += spans.length;
