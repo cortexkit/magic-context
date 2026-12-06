@@ -17,6 +17,7 @@ Nothing is lost by any of this. The original text of a dropped or summarized mes
 **It remembers.** Agents save durable facts about a project (rules, architecture, constraints, configuration values, naming) as memories. Memories exist at four levels: for you on every project, for a workspace, for one project, and for one agent. They are shown to agents at the start of every session, and the ones that do not fit are searchable. Agents also keep notes: work they intend to return to, including notes that wait for a condition, such as a pull request being merged.
 
 In the apps' Memories list, type all the words you want to find in a personal, workspace or project memory, in any order. Parts of words work too: `subscri` finds `subscription`, regardless of case. Workspace and project memories also match related word forms, such as `running` for `run`.
+When matching parts of words, the filter treats dotted and dotless `i` as the same letter, so `istanbul` matches `İstanbul`, without ignoring other accents.
 
 **It searches everything.** One search covers memories, the full history of every session of the project, notes, stored answers to recurring questions, and, when switched on, the project's git commits. Search works by words and, with an embedding model, by meaning.
 

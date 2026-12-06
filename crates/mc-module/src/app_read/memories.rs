@@ -6,6 +6,8 @@
 //! (`idx_memories_owner_status`, the observation and backlog indexes); the
 //! reads sort only that owner's rows.
 
+use std::cmp::Reverse;
+
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Type, Value as Sql};
 use rusqlite::OptionalExtension;
@@ -152,19 +154,25 @@ fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Vec<Sql>)> {
     Ok((value, key))
 }
 
-// SQLite's lower() only handles ASCII. Lower each character independently so
-// a word lowers the same way on its own and inside a longer piece of text.
-fn search_lower(text: &str) -> String {
+// SQLite's lower() only handles ASCII. Fold each character independently so
+// a word folds the same way on its own and inside a longer piece of text.
+fn search_fold(text: &str) -> String {
     if text.is_ascii() {
         text.to_ascii_lowercase()
     } else {
-        text.chars().flat_map(char::to_lowercase).collect()
+        // Lowercase İ produces i followed by a combining dot above. Drop the
+        // dot and fold dotless ı too, without removing other accents.
+        text.chars()
+            .flat_map(char::to_lowercase)
+            .filter(|&ch| ch != '\u{0307}')
+            .map(|ch| if ch == 'ı' { 'i' } else { ch })
+            .collect()
     }
 }
 
-fn register_search_lower(conn: &Connection) -> rusqlite::Result<()> {
+fn register_search_fold(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function(
-        "mc_memory_lower",
+        "mc_memory_fold",
         1,
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
@@ -173,7 +181,7 @@ fn register_search_lower(conn: &Connection) -> rusqlite::Result<()> {
             let text = ctx.get_raw(0).as_str().map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
             })?;
-            Ok(search_lower(text))
+            Ok(search_fold(text))
         },
     )
 }
@@ -184,8 +192,8 @@ fn search_predicate(words: &[&str], indexed: bool, sql: &mut String, binds: &mut
         [word] => {
             // instr has no wildcard syntax. The FTS alternative matches
             // each quoted phrase with stemming, restricted to content.
-            sql.push_str("(instr(mc_memory_lower(m.content), ?) > 0");
-            binds.push(Sql::Text(search_lower(word)));
+            sql.push_str("(instr(mc_memory_fold(m.content), ?) > 0");
+            binds.push(Sql::Text(search_fold(word)));
             if indexed {
                 sql.push_str(
                     " OR m.id IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)",
@@ -300,7 +308,7 @@ impl Replica {
         };
         let category = pages::optional(p, "category")?;
         let text = pages::optional(p, "text")?;
-        let words: Vec<_> = text
+        let mut words: Vec<_> = text
             .into_iter()
             .flat_map(str::split_whitespace)
             .filter(|word| word.chars().any(char::is_alphanumeric))
@@ -343,7 +351,10 @@ impl Replica {
             binds.push(Sql::Text(category.into()));
         }
         if !words.is_empty() {
-            register_search_lower(conn).map_err(pages::store_error)?;
+            // Longer words are more likely to rule out a row before another
+            // content fold is needed. Keep typed order among equal lengths.
+            words.sort_by_cached_key(|word| Reverse(word.chars().count()));
+            register_search_fold(conn).map_err(pages::store_error)?;
             sql.push_str(" AND ");
             search_predicate(&words, level != "global", &mut sql, &mut binds);
         }

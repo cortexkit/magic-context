@@ -405,7 +405,7 @@ fn search_uses_unicode_lowercase_for_partial_words_at_every_level() {
     assert_eq!(lower, "Ümlaut Ölsorte straẞen ПРИВЕТ İstanbul kısa");
     let mut replica = fixture.replica();
     for (level, owner) in SEARCH_OWNERS {
-        for text in ["üml", "öls", "straß", "при", "i\u{307}stan", "ısa"] {
+        for text in ["üml", "öls", "straß", "при", "ısa", "isa"] {
             assert_eq!(
                 search_contents(&mut replica, level, owner, text),
                 [samples],
@@ -416,26 +416,57 @@ fn search_uses_unicode_lowercase_for_partial_words_at_every_level() {
             search_contents(&mut replica, level, owner, "strass").is_empty(),
             "{level}"
         );
-        assert!(
-            search_contents(&mut replica, level, owner, "isa").is_empty(),
-            "{level}"
-        );
-        // The global substring rule does not remove a dot above a letter.
-        assert!(
-            !search_contents(&mut replica, level, owner, "istanb")
-                .iter()
-                .any(|text| text == samples),
+        let expected = if level == "global" {
+            vec!["Works in Istanbul.", samples]
+        } else {
+            vec![samples]
+        };
+        assert_eq!(
+            search_contents(&mut replica, level, owner, "i\u{307}stan"),
+            expected,
             "{level}"
         );
     }
-    assert_eq!(
-        search_contents(&mut replica, "global", "self", "istanbul"),
-        ["Works in Istanbul."]
-    );
-    assert_eq!(
-        search_contents(&mut replica, "global", "self", "İstanbul"),
-        [samples]
-    );
+}
+
+#[test]
+fn search_equates_turkish_i_spellings_in_project_and_global_memories() {
+    let fixture = Fixture::new();
+    let spellings = [
+        "istanbul",
+        "İstanbul",
+        "ISTANBUL",
+        "ıstanbul",
+        "i\u{307}stanbul",
+    ];
+    let rows = [
+        "Visit istanbul in June.",
+        "Visit İstanbul in July.",
+        "Visit ISTANBUL in August.",
+        "Visit ıstanbul in September.",
+        "Visit i\u{307}stanbul in October.",
+        "Visit istambul in May.",
+        "IŞIKLAR",
+    ];
+    seed_search_rows(&fixture, &rows);
+    let mut replica = fixture.replica();
+    for (level, owner) in [("global", "self"), ("project", EMPTY)] {
+        let mut expected = rows[..spellings.len()].to_vec();
+        if level == "global" {
+            expected.push("Works in Istanbul.");
+        }
+        expected.sort_unstable();
+        for text in spellings {
+            let mut found = search_contents(&mut replica, level, owner, text);
+            found.sort_unstable();
+            assert_eq!(found, expected, "{level} {text:?}");
+        }
+        assert_eq!(
+            search_contents(&mut replica, level, owner, "ışı"),
+            ["IŞIKLAR"]
+        );
+        assert!(search_contents(&mut replica, level, owner, "isik").is_empty());
+    }
 }
 
 #[test]
@@ -589,36 +620,67 @@ fn search_combines_with_status_and_category() {
 #[test]
 #[ignore = "measures the first page on an owner of 60,000 memories"]
 fn search_first_page_cost() {
+    measure_search_first_page(
+        "ASCII",
+        [
+            "A subscription receipt now expires. Verify the renewal.",
+            "A transaction receipt now expires. Verify the reversal.",
+        ],
+        "",
+        &"Review the records with accounting before filing the report. ".repeat(5),
+        [
+            "subscri",
+            "receipt expires verify subscri",
+            "rec exp ver subscri",
+        ],
+    );
+    measure_search_first_page(
+        "Turkish",
+        [
+            "Fatura ödeme tarihi bugün. Doğrula: İstanbul kaydı.",
+            "Fatura ödeme tarihi bugün. Doğrula: İzmir kaydı.",
+        ],
+        &" Kayıtları inceleyin ve raporu dosyalamadan önce muhasebeye danışın.".repeat(3),
+        &" ".repeat(300),
+        [
+            "ıstanb",
+            "fatura ödeme doğrula ıstanb",
+            "fatu öde doğr ıstanb",
+        ],
+    );
+}
+
+fn measure_search_first_page(
+    language: &str,
+    [matching, other]: [&str; 2],
+    common: &str,
+    padding: &str,
+    queries: [&str; 3],
+) {
     let fixture = Fixture::new();
     let conn = fixture.context();
     conn.execute(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 60000),
               texts(i, paragraph) AS (
-                SELECT i, CASE WHEN i % 120 = 0
-                               THEN 'A subscription receipt now expires. Verify the renewal.'
-                               ELSE 'A transaction receipt now expires. Verify the reversal.' END
+                SELECT i, (CASE WHEN i % 120 = 0 THEN ?2 ELSE ?3 END) || ?4
                   FROM n
               )
          INSERT INTO memories (id, level, owner_id, category, origin_category, content,
              normalized_hash, importance, seen_count, first_seen_at, created_at, updated_at,
              last_seen_at, status, verification_status)
          SELECT 1000 + i, 'project', ?1, 'swe:naming', 'NAMING',
-                paragraph || substr(printf('%05d ', i) || ?2, 1, 300 - length(paragraph)),
-                printf('%05d', i), 50, 1, ?3, ?3, ?3, ?3, 'active', 'unverified'
-           FROM texts",
-        params![
-            EMPTY,
-            "Review the records with accounting before filing the report. ".repeat(5),
-            T
-        ],
+                 paragraph || substr(printf('%05d ', i) || ?5, 1, 300 - length(CAST(paragraph AS BLOB))),
+                 printf('%05d', i), 50, 1, ?6, ?6, ?6, ?6, 'active', 'unverified'
+            FROM texts",
+        params![EMPTY, matching, other, common, padding, T],
     )
     .unwrap();
     assert_eq!(conn.query_row(
-        "SELECT count(*), avg(length(content)) FROM memories WHERE level = 'project' AND owner_id = ?",
+        "SELECT count(*), avg(length(CAST(content AS BLOB))) FROM memories WHERE level = 'project' AND owner_id = ?",
         [EMPTY], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
     ).unwrap(), (60_000, 300.0));
     let mut replica = fixture.replica();
-    for text in ["subscri", "receipt expires verify subscri"] {
+    for text in queries {
         let request = json!({"level":"project","owner":EMPTY,"text":text,"limit":50});
         let start = std::time::Instant::now();
         let page = read(&mut replica, "memories.page", request).unwrap();
@@ -626,7 +688,7 @@ fn search_first_page_cost() {
         assert_eq!(ids(&page, "memories").len(), 50);
         assert!(page.get("next").is_some());
         eprintln!(
-            "60,000 memories × 300 bytes, first page {text:?}: {:.2} ms",
+            "60,000 {language} memories × 300 bytes, first page {text:?}: {:.2} ms",
             elapsed.as_secs_f64() * 1000.0
         );
     }
