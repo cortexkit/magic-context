@@ -134,6 +134,8 @@ const signedSignatures = (messages: Message[]) =>
 interface SessionOptions {
     compactionOff?: boolean;
     memory?: boolean;
+    /** The session's model; Opus 5.5 (prefix-bound signed thinking) by default. */
+    model?: { providerID: string; modelID: string };
 }
 
 /**
@@ -143,6 +145,7 @@ interface SessionOptions {
  * stages bound to one request identity).
  */
 function session(host: "opencode1" | "opencode2", sessionId: string, options: SessionOptions = {}) {
+    const model = options.model ?? MODEL;
     const dataHome = createTestTempDirFromPath(join(tmpdir(), "mc-review-refused-rebuild-data-"));
     const directory = createTestTempDirFromPath(
         join(tmpdir(), "mc-review-refused-rebuild-session-"),
@@ -183,7 +186,7 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
             historyRefreshSessions,
             pendingMaterializationSessions: pending,
             lastHeuristicsTurnId: new Map(),
-            liveModelBySession: new Map([[sessionId, MODEL]]),
+            liveModelBySession: new Map([[sessionId, model]]),
             protectedTokens: 2000,
             protectedTools: { bash: 0 },
             historianRunnable: false,
@@ -215,7 +218,7 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
         systemHandler = createSystemPromptHashHandler({
             db,
             dreamerEnabled: false,
-            resolveModel: () => MODEL,
+            resolveModel: () => model,
             historyRefreshSessions,
             systemPromptRefreshSessions,
             pendingMaterializationSessions: pending,
@@ -280,7 +283,7 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
                     sessionID: sessionId,
                     time: { created: clock++ },
                     finish: "tool-calls",
-                    ...MODEL,
+                    ...model,
                     tokens: { input: 0, output: 300, reasoning },
                 },
                 parts: [
@@ -312,7 +315,7 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
                     sessionID: sessionId,
                     time: { created: clock++ },
                     finish: "stop",
-                    ...MODEL,
+                    ...model,
                     tokens: { input: 0, output: 50, reasoning: 0 },
                 },
                 parts: [{ type: "text", text }],
@@ -610,4 +613,60 @@ describe("a saved change no served request carried (OpenCode 1 and 2)", () => {
                         expect(result.servedAfter).toBe(result.servedBefore);
                     }
                 }, 30_000);
+});
+
+describe("an owed release on OpenCode beyond the plain case", () => {
+    for (const host of HOSTS) {
+        it(`${host}: a held open signed turn after a flush and a restart: the hold is lifted and no kept thinking stays behind the drop`, async () => {
+            const sessionId = `unserved-oc-${host}-held`;
+            const s: Session = session(host, sessionId);
+            s.user("PLAIN DROP SOURCE long task");
+            await s.pass();
+            // Heavy reasoning on an open tool loop: the next passes hold the prefix.
+            for (let n = 1; n <= 2; n++) {
+                s.step(n, 30_000);
+                await s.pass();
+            }
+            s.queueDrop("u1");
+            s.flush();
+            s.restart();
+            const first = await s.pass();
+            const second = await s.pass();
+            expect(first.messages).not.toBeNull();
+            expect(signedSignatures(first.messages ?? [])).toEqual([]);
+            expect(JSON.stringify(first.messages)).toContain("[dropped §");
+            expect(first.bust).toBe(true);
+            expect(second.bust).toBe(false);
+            expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
+            expect(s.problems).toEqual([]);
+            expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
+            resetLkgSlotsForTest();
+            closeDatabase();
+        }, 30_000);
+
+        it(`${host}: a model without prefix-bound thinking gets the rebuild permission from the owed release alone`, async () => {
+            const sessionId = `unserved-oc-${host}-not-prefix-bound`;
+            const s: Session = session(host, sessionId, {
+                model: { providerID: "anthropic", modelID: "claude-sonnet-4-5" },
+            });
+            s.user("PLAIN DROP SOURCE long task");
+            await s.pass();
+            s.reply("done");
+            s.user("next task");
+            await s.pass();
+            s.queueDrop("u1");
+            s.flush();
+            s.restart();
+            const first = await s.pass();
+            const permission = s.logs.find((line) => line.startsWith("rewrite permission:"));
+            expect(permission).toContain("allowed=true");
+            expect(permission).toContain("unservedRewrite");
+            expect(first.bust).toBe(true);
+            const second = await s.pass();
+            expect(second.bust).toBe(false);
+            expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
+            resetLkgSlotsForTest();
+            closeDatabase();
+        }, 30_000);
+    }
 });
