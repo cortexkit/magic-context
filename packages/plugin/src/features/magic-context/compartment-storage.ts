@@ -640,10 +640,13 @@ export interface RecompStaging {
 const RECOMP_METADATA_PREFIX = "__mc_recomp_";
 const KEPT_RECOMP_PREFIX_CATEGORY = `${RECOMP_METADATA_PREFIX}verified_prefix`;
 
-// A cut prefix needs its original input record before it can be resumed. Store
-// that requirement in the staging fact table to avoid a schema change. The
-// older rebuild runners can still read this row, but they do not pass staging
-// facts to the model or publish them.
+// When a message changes while /ctx-recomp runs, the rebuild deletes the staged
+// summaries whose prompts read that message and keeps the earlier ones. Those
+// kept summaries may be resumed only by a run that still holds the in-memory
+// record of what each prompt read, so staging must say durably that it was
+// kept this way. This row says it. It lives in the staging fact table because
+// this release line takes no schema change; released rebuild runners read
+// staging facts but neither send them to the model nor publish them.
 export function markRecompStagingKept(db: Database, sessionId: string, passCount: number): void {
     db.prepare(
         "INSERT INTO recomp_facts (session_id, category, content, pass_number, created_at, harness) VALUES (?, ?, ?, ?, ?, ?)",

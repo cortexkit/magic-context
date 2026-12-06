@@ -124,8 +124,11 @@ export function loadStagedHistorianInput(
     rendered: boolean,
 ): StagedInput {
     const previous = stagedInputDigests.get(db)?.get(sessionId);
-    // Paused staging still uses endpoint checks after a restart. A cut prefix
-    // instead needs the matching record from the handle that kept it.
+    // The record of what each prompt read is kept per database connection and
+    // is lost on a restart. A rebuild that merely paused resumes without it, on
+    // endpoint checks alone, as before. Staged summaries that survived an input
+    // change (see markRecompStagingKept) are resumed only with this record;
+    // the runners clear them when it is missing.
     if (previous && previous.lastRowId === lastStagingRowId(db, sessionId)) {
         if ((previous.input.windows !== null) === rendered) return previous.input;
     } else {
@@ -187,9 +190,11 @@ export async function verifyStagedPromptPrefix(
     failingIndex: number | undefined,
     readRange?: ReadHistorianInputRange,
 ): Promise<number | undefined> {
-    // Only check full prompt input when it could keep rows on a conflict or
-    // when the run is about to publish rows previously kept by a cut. The
-    // ordinary publication check still uses the messages being summarized.
+    // Re-read everything each prompt contained, lookahead included, in two
+    // cases only: a conflict is about to keep the staged summaries in front of
+    // the changed message, or this run resumed summaries an earlier conflict
+    // kept and is about to publish them. A run with no conflict keeps the
+    // released check, which compares only the messages being summarized.
     const count = failingIndex ?? (input.keptByCut ? input.passes.length : 0);
     for (let index = 0; index < count; index++) {
         const prompt = input.passes[index].promptInput;
