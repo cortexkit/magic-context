@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
     appendCompartments,
@@ -12,7 +13,8 @@ import {
     insertTag,
 } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
-import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
+import { loadProtectedTailMeta } from "../../features/magic-context/storage-meta-persisted";
+import { _resetHarnessForTesting, type HarnessId, setHarness } from "../../shared/harness";
 import { resetOpenCodeDbPathStateForTesting } from "../../shared/opencode-db-path";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
@@ -30,6 +32,7 @@ import {
     readSessionChunk,
     setRawMessageProvider,
     visitRawSessionMessagesAsync,
+    withRawMessageProvider,
 } from "./read-session-chunk";
 import { closeReadOnlySessionDb } from "./read-session-db";
 
@@ -130,6 +133,9 @@ function createStore() {
                     ),
                     `m-${ordinal}`,
                 ).changes,
+        replaceInteriorId: () =>
+            raw.prepare("UPDATE session_message SET id = 'replacement' WHERE id = 'm-5'").run()
+                .changes,
         editToolResult: () =>
             raw
                 .prepare("UPDATE session_message SET data = ?, time_updated = 21 WHERE id = 'm-6'")
@@ -146,14 +152,18 @@ function createStore() {
 function historianExecutor(
     afterRead?: () => void,
     shape: "full" | "split" | "prefix" = "full",
-    harness: "opencode" | "opencode2" = "opencode2",
+    harness: HarnessId = "opencode2",
 ) {
     const prompts: string[] = [];
+    const promptTexts: string[] = [];
     const executor: HiddenCompletionExecutor = {
         capabilities: { tools: false, harness },
         open: async () => ({ id: "historian-child" }),
         attempt: async (_, request) => {
             prompts.push(JSON.stringify(request));
+            for (const part of request.body?.parts ?? []) {
+                if (part.type === "text") promptTexts.push(part.text);
+            }
         },
         collect: async () => {
             const range = prompts.at(-1)?.match(/Messages (\d+)-(\d+):/);
@@ -179,7 +189,7 @@ function historianExecutor(
         },
         close: async () => {},
     };
-    return { executor, prompts };
+    return { executor, prompts, promptTexts };
 }
 
 function expectOriginalInput(prompts: string[], outcome?: string) {
@@ -228,6 +238,87 @@ function seedPublishedHistory({ deps }: ReturnType<typeof createStore>) {
     ]);
     return getCompartments(deps.db, sessionId);
 }
+
+it.each(["full", "range"] as const)("preserves the merge-base Pi %s rebuild prompt", (kind) =>
+    withStore(async (fixture) => {
+        const { deps } = fixture;
+        setHarness("pi");
+        try {
+            const messages = [
+                { id: "m-1", ordinal: 1, role: "user", parts: [{ type: "text", text: "Start" }] },
+                {
+                    id: "m-2",
+                    ordinal: 2,
+                    role: "assistant",
+                    parts: [
+                        {
+                            type: "tool",
+                            tool: "ask",
+                            callID: "q",
+                            state: { input: { question: "Which mode?" } },
+                        },
+                    ],
+                },
+                {
+                    id: "m-3",
+                    ordinal: 3,
+                    role: "user",
+                    parts: [
+                        { type: "tool", tool: "ask", callID: "q", state: { output: "Strict" } },
+                    ],
+                },
+                {
+                    id: "m-4",
+                    ordinal: 4,
+                    role: "user",
+                    parts: [{ type: "text", text: "Continue" }],
+                },
+                {
+                    id: "m-5",
+                    ordinal: 5,
+                    role: "assistant",
+                    parts: [{ type: "text", text: "Done" }],
+                },
+                ...Array.from({ length: 15 }, (_, index) => ({
+                    id: `m-${index + 6}`,
+                    ordinal: index + 6,
+                    role: index % 2 === 0 ? "user" : "assistant",
+                    parts: [{ type: "text", text: `Follow-up ${index + 1}` }],
+                })),
+            ];
+            if (kind === "range") {
+                appendCompartments(deps.db, sessionId, [
+                    {
+                        sequence: 0,
+                        startMessage: 1,
+                        endMessage: 4,
+                        startMessageId: "m-1",
+                        endMessageId: "m-4",
+                        title: "Old",
+                        content: "Old summary",
+                    },
+                ]);
+            }
+            const { executor, promptTexts } = historianExecutor(undefined, "full", "pi");
+            const result = await withRawMessageProvider(
+                sessionId,
+                { readMessages: () => messages, getMessageCount: () => messages.length },
+                () =>
+                    executeContextRecompWithResult(
+                        { ...deps, hiddenCompletionExecutor: executor },
+                        kind === "range" ? { range: { start: 1, end: 4 } } : {},
+                    ),
+            );
+            expect(promptTexts, result.message).toHaveLength(1);
+            expect(createHash("sha256").update(promptTexts[0]).digest("hex")).toBe(
+                kind === "full"
+                    ? "7e77166490e58d8688286327322cdc3237e8e65db600d917120f176135db56c0"
+                    : "1456772ad1f89073f583066b02fd7e403a4caed391740270f14ea768da32d3c6",
+            );
+        } finally {
+            _resetHarnessForTesting();
+        }
+    }));
 
 function expectDigestCaptureParity(expectedToolText: string) {
     const expandTools = { read: "Read ${input.filePath}: ${output}" };
@@ -305,6 +396,109 @@ it.each([
 describe("OpenCode 2 history publication", () => {
     beforeEach(() => setHarness("opencode2"));
     afterEach(() => _resetHarnessForTesting());
+
+    it.each([
+        "first message",
+        "last message",
+        "same text with a new ID",
+    ] as const)("rejects a change to the %s of a staged summary", (change) =>
+        withStore(async (fixture) => {
+            const { deps, editInline, replaceInteriorId } = fixture;
+            let changes = 0;
+            const { executor, prompts } = historianExecutor(() => {
+                changes =
+                    change === "same text with a new ID"
+                        ? replaceInteriorId()
+                        : editInline(change === "first message" ? 1 : 10);
+            });
+            const result = await executeContextRecompWithResult({
+                ...deps,
+                hiddenCompletionExecutor: executor,
+            });
+            expectOriginalInput(prompts, result.message);
+            expect(changes).toBe(1);
+            expect(result.message).toContain("Deferred");
+            expect(getCompartments(deps.db, sessionId)).toHaveLength(0);
+        }));
+
+    it("clears two conflicts when a rebuild succeeds", () =>
+        withStore(async ({ deps, edit }) => {
+            for (const [index, value] of [
+                sameLengthText,
+                editedText,
+                null,
+                originalText,
+                sameLengthText,
+            ].entries()) {
+                const { executor } = historianExecutor(() => {
+                    if (value !== null) edit(value);
+                });
+                const result = await executeContextRecompWithResult({
+                    ...deps,
+                    hiddenCompletionExecutor: executor,
+                });
+                expect(result.published, result.message).toBe(index === 2);
+                if (index !== 2) expect(result.message).toContain("Deferred");
+                expect(getHistorianFailureState(deps.db, sessionId).failureCount).toBe(0);
+            }
+        }));
+
+    it("keeps incremental and rebuild conflict counts separate", () =>
+        withStore(async ({ deps, edit }) => {
+            for (const value of [sameLengthText, editedText]) {
+                const { executor, prompts } = historianExecutor(() => {
+                    edit(value);
+                });
+                startCompartmentAgent({
+                    ...deps,
+                    forceDrainQuota: true,
+                    hiddenCompletionExecutor: executor,
+                });
+                await getActiveCompartmentRun(sessionId)?.promise;
+                expect(prompts).toHaveLength(1);
+                expect(getCompartments(deps.db, sessionId)).toHaveLength(0);
+            }
+            for (const value of [originalText, sameLengthText]) {
+                const { executor } = historianExecutor(() => {
+                    edit(value);
+                });
+                const result = await executeContextRecompWithResult({
+                    ...deps,
+                    hiddenCompletionExecutor: executor,
+                });
+                expect(result.message).toContain("Deferred");
+                expect(getHistorianFailureState(deps.db, sessionId).failureCount).toBe(0);
+            }
+        }));
+
+    it("rejects a stale range rebuild retry after promotion rewrites staging and fails", () =>
+        withStore(async (fixture) => {
+            const { deps, edit } = fixture;
+            const previous = seedPublishedHistory(fixture);
+            deps.db.exec(
+                "CREATE TRIGGER refuse_recomp BEFORE INSERT ON compartments BEGIN SELECT RAISE(ABORT, 'promotion failed'); END",
+            );
+            const options = { range: { start: 3, end: 6 } };
+            const first = historianExecutor();
+            const failed = await executeContextRecompWithResult(
+                { ...deps, hiddenCompletionExecutor: first.executor },
+                options,
+            );
+            expect(first.prompts).toHaveLength(1);
+            expect(failed.published).toBe(false);
+            expect(getRecompStaging(deps.db, sessionId)?.lastEndMessage).toBe(10);
+            expect(getCompartments(deps.db, sessionId)).toEqual(previous);
+            deps.db.exec("DROP TRIGGER refuse_recomp");
+            expect(edit(editedText)).toBe(1);
+            const second = historianExecutor();
+            const retried = await executeContextRecompWithResult(
+                { ...deps, hiddenCompletionExecutor: second.executor },
+                options,
+            );
+            expect(second.prompts).toHaveLength(0);
+            expect(retried.message).toContain("Deferred");
+            expect(getCompartments(deps.db, sessionId)).toEqual(previous);
+        }));
 
     it("preserves rendered tool calls with digest capture", () =>
         withStore(async () => expectDigestCaptureParity(`Read config.ts: ${originalResult}`)));
@@ -578,5 +772,42 @@ describe("OpenCode 2 history publication", () => {
             expectOriginalInput(prompts);
             expect(getCompartments(deps.db, sessionId)).toHaveLength(1);
             expect(getHistorianFailureState(deps.db, sessionId).failureCount).toBe(0);
+        }));
+
+    it.each([
+        2, 4,
+    ])("keeps the retry pause only for counted conflicts across %i attempts", (attempts) =>
+        withStore(async ({ deps, edit }) => {
+            for (let index = 0; index < attempts; index++) {
+                let reserved = 0;
+                const { executor, prompts } = historianExecutor(() => {
+                    reserved = loadProtectedTailMeta(deps.db, sessionId).protectedTailDrainTokens;
+                    edit(index % 2 === 0 ? sameLengthText : originalText);
+                });
+                const before = loadProtectedTailMeta(deps.db, sessionId).protectedTailDrainTokens;
+                startCompartmentAgent({
+                    ...deps,
+                    hiddenCompletionExecutor: executor,
+                    drainBudgetUsagePercentage: 90,
+                });
+                await getActiveCompartmentRun(sessionId)?.promise;
+                expect(prompts).toHaveLength(1);
+                expect(reserved).toBeGreaterThan(before);
+                const meta = loadProtectedTailMeta(deps.db, sessionId);
+                const counted = index >= 2;
+                expect(
+                    {
+                        reservedTokens: meta.protectedTailDrainTokens,
+                        failureTimeRecorded: meta.historianDrainFailureAt > 0,
+                    },
+                    `attempt ${index + 1}`,
+                ).toEqual({
+                    reservedTokens: counted ? reserved : before,
+                    failureTimeRecorded: counted,
+                });
+                expect(getHistorianFailureState(deps.db, sessionId).failureCount).toBe(
+                    Math.max(0, index - 1),
+                );
+            }
         }));
 });

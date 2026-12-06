@@ -1066,6 +1066,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             telemetry.status = failed ? "failed" : "noop";
             telemetry.failureReason = reason;
             if (failed) {
+                retainDrainReservationForRetryThrottle = true;
                 const failCount = incrementHistorianFailure(db, sessionId, reason);
                 await notifyCountedFailure(
                     failCount,

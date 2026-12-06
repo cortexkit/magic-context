@@ -22,6 +22,7 @@ import {
 } from "../../features/magic-context/storage-meta";
 import { normalizeSDKResponse } from "../../shared";
 import { getErrorMessage } from "../../shared/error-message";
+import { harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
 import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
 import { updateCompactionMarkerAfterPublication } from "./compaction-marker-manager";
@@ -314,6 +315,7 @@ export async function executePartialRecompInternal(
             // Save a final staging pass containing prior + new + tail. Promote
             // replaces the real tables atomically with this set.
             saveRecompStagingPass(db, sessionId, passCount + 1, merged, stagedFacts);
+            if (expectedInput.size > 0) rememberStagedHistorianInput(db, sessionId, expectedInput);
             wroteStaging = true;
             // Read the flags from the live flanks, including on resume: the staging
             // tables describe the replacement summaries, not their live row metadata.
@@ -425,7 +427,10 @@ export async function executePartialRecompInternal(
                 promptFit.chunkTokens,
                 offset,
                 snapEnd + 1, // exclusive upper bound — readSessionChunk stops before this ordinal
-                { expandTools: deps.historianExpandTools, captureInputDigests: true },
+                {
+                    expandTools: deps.historianExpandTools,
+                    captureInputDigests: harnessOwnsOpenCodeStore(),
+                },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 return `## Magic Recomp — Failed\n\nRecomp stopped because raw history ${offset}-${snapEnd} could not be turned into a valid historian chunk. Partial recomp preserved original state (staging kept for retry).`;

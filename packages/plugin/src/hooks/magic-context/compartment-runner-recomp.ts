@@ -35,7 +35,7 @@ import {
 } from "../../features/magic-context/storage-meta";
 import { normalizeSDKResponse } from "../../shared";
 import { getErrorMessage } from "../../shared/error-message";
-import { getHarness } from "../../shared/harness";
+import { getHarness, harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { sessionLog } from "../../shared/logger";
 import { RECOMP_PAUSED_HEADING } from "../../shared/recomp-outcome";
 import type { Database } from "../../shared/sqlite";
@@ -731,7 +731,10 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 promptFit.chunkTokens,
                 offset,
                 protectedTailStart,
-                { expandTools: deps.historianExpandTools, captureInputDigests: true },
+                {
+                    expandTools: deps.historianExpandTools,
+                    captureInputDigests: harnessOwnsOpenCodeStore(),
+                },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 // Remaining messages before the protected tail are too few or all noise.
