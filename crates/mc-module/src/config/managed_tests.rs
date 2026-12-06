@@ -59,6 +59,34 @@ fn threshold(loader: &Loader) -> f64 {
         .execute_threshold_percentage
 }
 
+fn control_first_wait(loader: &mut Loader) -> std::sync::mpsc::Receiver<FirstWait> {
+    let (steps, received) = std::sync::mpsc::channel();
+    Arc::get_mut(loader.managed.as_mut().unwrap())
+        .unwrap()
+        .first_wait_clock = Some(FirstWaitClock {
+        now: Mutex::new(Instant::now()),
+        steps,
+    });
+    received
+}
+
+fn advance_first_wait(loader: &Loader, by: Duration) {
+    let managed = loader.managed.as_ref().unwrap();
+    let _state = managed.lock();
+    *managed
+        .first_wait_clock
+        .as_ref()
+        .unwrap()
+        .now
+        .lock()
+        .unwrap() += by;
+    managed.changed.notify_all();
+}
+
+fn first_step(steps: &std::sync::mpsc::Receiver<FirstWait>) -> FirstWait {
+    steps.recv_timeout(Duration::from_secs(10)).unwrap()
+}
+
 /// The file says 80; every view in these tests says 70; the default is 65.
 fn file_at_80() -> Value {
     json!({"execute_threshold_percentage": {"default": 80}})
@@ -108,11 +136,11 @@ fn a_saved_view_is_served_at_once_until_this_runs_view_arrives() {
         .unwrap();
     // The next run starts from the saved view, without waiting and without
     // reading the user file.
-    let next = Loader::with_user_path(home.user.clone()).managed(&home.data);
-    let started = Instant::now();
+    let mut next = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let steps = control_first_wait(&mut next);
     assert_eq!(threshold(&next), 70.0);
     assert_eq!(next.settings_source().as_str(), "saved_view");
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(first_step(&steps), FirstWait::Skipped);
     // A refusal leaves the approved view in force.
     next.on_config_state(&refusal(ConfigAvailability::NoApprovedConfig));
     assert_eq!(threshold(&next), 70.0);
@@ -127,42 +155,38 @@ fn a_saved_view_is_served_at_once_until_this_runs_view_arrives() {
 #[test]
 fn the_first_run_waits_for_the_daemons_first_view() {
     let home = home(&file_at_80());
-    let loader = std::sync::Arc::new(Loader::with_user_path(home.user.clone()).managed(&home.data));
-    let daemon = {
-        let loader = std::sync::Arc::clone(&loader);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            loader
-                .config_apply(&view(
-                    json!({"execute_threshold_percentage": {"default": 70}}),
-                    1,
-                ))
-                .unwrap();
-        })
-    };
-    let started = Instant::now();
-    assert_eq!(threshold(&loader), 70.0);
-    let waited = started.elapsed();
-    assert!(waited >= Duration::from_millis(250), "{waited:?}");
-    assert!(waited < FIRST_STATE_WAIT, "{waited:?}");
-    daemon.join().unwrap();
+    let mut loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let steps = control_first_wait(&mut loader);
+    std::thread::scope(|scope| {
+        let resolve = scope.spawn(|| threshold(&loader));
+        assert_eq!(
+            first_step(&steps),
+            FirstWait::Entered(Duration::from_secs(5))
+        );
+        loader
+            .config_apply(&view(
+                json!({"execute_threshold_percentage": {"default": 70}}),
+                1,
+            ))
+            .unwrap();
+        assert_eq!(resolve.join().unwrap(), 70.0);
+    });
 }
 
 #[test]
 fn a_refusal_with_no_approved_view_serves_the_defaults_not_the_file() {
     let home = home(&file_at_80());
-    let loader = std::sync::Arc::new(Loader::with_user_path(home.user.clone()).managed(&home.data));
-    let daemon = {
-        let loader = std::sync::Arc::clone(&loader);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            loader.on_config_state(&refusal(ConfigAvailability::NoApprovedConfig));
-        })
-    };
-    let started = Instant::now();
-    assert_eq!(threshold(&loader), 65.0);
-    assert!(started.elapsed() < FIRST_STATE_WAIT);
-    daemon.join().unwrap();
+    let mut loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let steps = control_first_wait(&mut loader);
+    std::thread::scope(|scope| {
+        let resolve = scope.spawn(|| threshold(&loader));
+        assert_eq!(
+            first_step(&steps),
+            FirstWait::Entered(Duration::from_secs(5))
+        );
+        loader.on_config_state(&refusal(ConfigAvailability::NoApprovedConfig));
+        assert_eq!(resolve.join().unwrap(), 65.0);
+    });
     // Even a read whose values were discarded would populate the file cache.
     assert!(!loader.cache.lock().unwrap().contains_key(&home.user));
     // A view approved later replaces the defaults.
@@ -178,16 +202,28 @@ fn a_refusal_with_no_approved_view_serves_the_defaults_not_the_file() {
 #[test]
 fn no_answer_within_the_wait_serves_the_defaults() {
     let home = home(&file_at_80());
-    let loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
-    let started = Instant::now();
-    assert_eq!(threshold(&loader), 65.0);
-    assert!(started.elapsed() >= FIRST_STATE_WAIT);
+    let mut loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let steps = control_first_wait(&mut loader);
+    std::thread::scope(|scope| {
+        let resolve = scope.spawn(|| threshold(&loader));
+        assert_eq!(
+            first_step(&steps),
+            FirstWait::Entered(Duration::from_secs(5))
+        );
+        advance_first_wait(&loader, Duration::from_millis(4_999));
+        assert_eq!(
+            first_step(&steps),
+            FirstWait::Entered(Duration::from_millis(1))
+        );
+        advance_first_wait(&loader, Duration::from_millis(1));
+        assert_eq!(first_step(&steps), FirstWait::Expired);
+        assert_eq!(resolve.join().unwrap(), 65.0);
+    });
     assert_eq!(loader.settings_source().as_str(), "defaults");
     assert!(!loader.cache.lock().unwrap().contains_key(&home.user));
     // It waits once: later resolutions don't wait again.
-    let again = Instant::now();
     assert_eq!(threshold(&loader), 65.0);
-    assert!(again.elapsed() < Duration::from_secs(1));
+    assert_eq!(first_step(&steps), FirstWait::Skipped);
 }
 
 #[test]
@@ -387,9 +423,10 @@ fn a_broken_project_file_keeps_last_good_and_other_projects_still_resolve() {
 #[test]
 fn a_command_without_the_daemon_serves_the_saved_view_or_the_defaults_at_once() {
     let home = home(&file_at_80());
-    let started = Instant::now();
-    let offline = Loader::with_user_path(home.user.clone()).managed_offline(&home.data);
+    let mut offline = Loader::with_user_path(home.user.clone()).managed_offline(&home.data);
+    let steps = control_first_wait(&mut offline);
     assert_eq!(threshold(&offline), 65.0);
+    assert_eq!(first_step(&steps), FirstWait::Skipped);
     Loader::with_user_path(home.user.clone())
         .managed(&home.data)
         .config_apply(&view(
@@ -397,9 +434,10 @@ fn a_command_without_the_daemon_serves_the_saved_view_or_the_defaults_at_once() 
             3,
         ))
         .unwrap();
-    let offline = Loader::with_user_path(home.user.clone()).managed_offline(&home.data);
+    let mut offline = Loader::with_user_path(home.user.clone()).managed_offline(&home.data);
+    let steps = control_first_wait(&mut offline);
     assert_eq!(threshold(&offline), 70.0);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(first_step(&steps), FirstWait::Skipped);
 }
 
 #[test]

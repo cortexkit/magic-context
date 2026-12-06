@@ -100,6 +100,22 @@ enum ProjectState {
     },
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum FirstWait {
+    Entered(Duration),
+    Expired,
+    Skipped,
+}
+
+/// A synchronous waiter cannot use Tokio's paused clock. Drive it from
+/// the same condition variable as a daemon answer instead.
+#[cfg(test)]
+struct FirstWaitClock {
+    now: Mutex<Instant>,
+    steps: std::sync::mpsc::Sender<FirstWait>,
+}
+
 /// The user tier's source under managed settings.
 pub struct Managed {
     state: Mutex<State>,
@@ -117,6 +133,8 @@ pub struct Managed {
     wait: bool,
     logged: AtomicBool,
     warned_nightly_tasks: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    first_wait_clock: Option<FirstWaitClock>,
 }
 
 impl Managed {
@@ -153,6 +171,8 @@ impl Managed {
             wait,
             logged: AtomicBool::new(false),
             warned_nightly_tasks: Mutex::new(warned_nightly_tasks),
+            #[cfg(test)]
+            first_wait_clock: None,
         }
     }
 
@@ -194,15 +214,44 @@ impl Managed {
         read_file: impl FnOnce() -> Option<UserTier>,
     ) -> Option<UserTier> {
         let mut state = self.lock();
+        #[cfg(test)]
+        let mut last_wait = None;
+        #[cfg(test)]
+        let now_for_test = || {
+            self.first_wait_clock
+                .as_ref()
+                .map_or_else(Instant::now, |clock| *clock.now.lock().unwrap())
+        };
         loop {
             let deadline = match &mut *state {
                 State::Waiting { since } if self.wait => {
-                    *since.get_or_insert_with(Instant::now) + FIRST_STATE_WAIT
+                    #[cfg(test)]
+                    let now = now_for_test;
+                    #[cfg(not(test))]
+                    let now = Instant::now;
+                    *since.get_or_insert_with(now) + FIRST_STATE_WAIT
                 }
-                _ => break,
+                _ => {
+                    #[cfg(test)]
+                    if let Some(clock) = self
+                        .first_wait_clock
+                        .as_ref()
+                        .filter(|_| last_wait.is_none())
+                    {
+                        let _ = clock.steps.send(FirstWait::Skipped);
+                    }
+                    break;
+                }
             };
+            #[cfg(test)]
+            let now = now_for_test();
+            #[cfg(not(test))]
             let now = Instant::now();
             if now >= deadline {
+                #[cfg(test)]
+                if let Some(clock) = &self.first_wait_clock {
+                    let _ = clock.steps.send(FirstWait::Expired);
+                }
                 self.set_state(
                     &mut state,
                     State::Defaults {
@@ -212,6 +261,22 @@ impl Managed {
                 break;
             }
             state = blocking(|| {
+                #[cfg(test)]
+                if let Some(clock) = &self.first_wait_clock {
+                    let remaining = deadline - now;
+                    if last_wait.replace(remaining) != Some(remaining) {
+                        let _ = clock.steps.send(FirstWait::Entered(remaining));
+                    }
+                    let (state, watchdog) = self
+                        .changed
+                        .wait_timeout(state, Duration::from_secs(10))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    assert!(
+                        !watchdog.timed_out(),
+                        "fixture did not advance the first-view wait"
+                    );
+                    return state;
+                }
                 self.changed
                     .wait_timeout(state, deadline - now)
                     .unwrap_or_else(PoisonError::into_inner)
