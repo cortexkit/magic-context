@@ -1629,6 +1629,11 @@ export function signalPiPendingMaterialization(
 	);
 }
 
+/** The live /ctx-flush request of this session saved at least one drop. */
+export function notePiFlushedChange(sessionId: string): void {
+	noteFlushedChange(pendingMaterializationSessions, sessionId);
+}
+
 export function clearPiM0Cache(
 	db: ContextDatabase,
 	sessionId: string,
@@ -9969,7 +9974,8 @@ interface RunPipelineResult {
 	keptRealArgumentBytes?: number;
 	/**
 	 * A saved change no served request carried was owed when the event began:
-	 * this pass rebuilt for it (a side turn strips its own request instead).
+	 * this pass rebuilt for it. A side turn strips its own request instead, for
+	 * that and for a held request that shows drops a /ctx-flush saved.
 	 */
 	unservedRewrite?: boolean;
 }
@@ -10396,13 +10402,13 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		// Nothing to raise when the debt is already recorded, or when the
 		// document cannot be written safely.
 		savedChange.raised = !savedChange.state.readable || savedChange.state.owed;
-		// A live /ctx-flush signal in this process still owns the flushed change
-		// (it rides the flush, and a signed-thinking hold defers it with the
-		// real arguments kept), so the change is not rendered as old state.
-		savedChange.heldBack = hasPendingMaterializationOrigin(
+		// A /ctx-flush in this process whose drops no pass has carried yet: the
+		// next main pass carries them (it is not held, see
+		// flushedChangeUnderHold), so the owed rebuild leaves them to it. A flush
+		// that dropped nothing holds nothing back.
+		savedChange.heldBack = hasLiveFlushedChange(
 			pendingMaterializationSessions,
 			args.sessionId,
-			"user_flush",
 		);
 	}
 	// A change to bytes already sent was saved, no served main request has
@@ -10530,6 +10536,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				)));
 	let protectedSignedPrefix =
 		signedTurnOnPrefixBoundModel && args.signedThinkingHold === true;
+	const flushedChangeUnderHold =
+		protectedSignedPrefix &&
+		hasLiveFlushedChange(pendingMaterializationSessions, args.sessionId);
 	let rewritingSignedPrefix = false;
 	// A changed recovery input or a new thinking omission rewrites the request.
 	// A restart that only replays already recorded decisions does not price cleanup.
@@ -10586,7 +10595,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			requirePersistence:
 				!!args.recoveryRebuildReason ||
 				!!args.requestToolsChange ||
-				(unservedRewrite && !args.sideTurn),
+				(unservedRewrite && !args.sideTurn) ||
+				(flushedChangeUnderHold && !args.sideTurn),
 		});
 		if (activeThinkingTurn && isCacheBustingPass && !result)
 			throw new Error(
@@ -10615,6 +10625,20 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// thinking from its own request only, without saving it (its caller).
 	if (unservedRewrite && !args.sideTurn && !rewritingSignedPrefix)
 		stripForPrefixRewrite();
+	// A /ctx-flush that saved a drop changed bytes in front of the held
+	// thinking when the command ran: every pass renders stored drops, held or
+	// not. The hold keeps nothing unchanged any more, so it is lifted like the
+	// other declared rebuilds: every signed block is removed (and saved) before
+	// any stage saves anything, and the flush rides this pass. A side turn
+	// keeps the hold and removes the thinking from its own request only (its
+	// caller); the next main pass carries out the flush.
+	if (flushedChangeUnderHold && !args.sideTurn && !rewritingSignedPrefix) {
+		sessionLog(
+			args.sessionId,
+			"flushed drops under a signed-thinking hold: stripping signed thinking",
+		);
+		stripForPrefixRewrite();
+	}
 
 	// An unheld bust invalidates the signed thinking still kept in the turn.
 	// Strip every block before any lane edits, so latest-turn protection is
@@ -13934,7 +13958,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		postCommitEntryIdByRef,
 		lkgEntryIdByRef,
 		keptRealArgumentBytes: transcript.getKeptRealArgumentBytes(),
-		unservedRewrite,
+		unservedRewrite:
+			unservedRewrite || (args.sideTurn === true && flushedChangeUnderHold),
 	};
 }
 
@@ -14606,7 +14631,9 @@ import {
 	clearPendingMaterializationOrigin,
 	clearReclaimedMaterialization,
 	hasExplicitRefreshRequest,
+	hasLiveFlushedChange,
 	hasPendingMaterializationOrigin,
+	noteFlushedChange,
 	pendingMaterializationOrigin,
 	requestPendingMaterialization,
 } from "@magic-context/core/hooks/magic-context/pending-materialization";

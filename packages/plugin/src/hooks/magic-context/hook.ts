@@ -999,6 +999,10 @@ export function createMagicContextHook(deps: MagicContextDeps) {
             systemPromptRefreshSessions.add(sessionId);
             requestPendingMaterialization(pendingMaterializationSessions, sessionId, "user_flush");
         },
+        // Saved drops are rendered by every pass, so the pass carrying this
+        // flush is not held for signed thinking.
+        onFlushedChange: (sessionId) =>
+            noteFlushedChange(pendingMaterializationSessions, sessionId),
         // E3 (recomp) runs through the SHARED orchestrator (runManagedRecomp) so
         // the command path gets identical model fallback + live progress +
         // terminal state as the RPC dialog path. Dogfood 2026-05-30: previously
@@ -1298,4 +1302,4 @@ export async function createMagicContextHookAsync(
     });
 }
 
-import { requestPendingMaterialization } from "./pending-materialization";
+import { noteFlushedChange, requestPendingMaterialization } from "./pending-materialization";

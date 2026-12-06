@@ -591,37 +591,43 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 		expect(raw()).toBe(before);
 	});
 
-	test("a flush under a signed-thinking hold, then a restart: the next pass rebuilds, lifts the hold and removes the thinking", async () => {
-		const first = user("PLAIN DROP SOURCE");
-		const prefix = [first];
-		const full = [...prefix, ...openTurnTail()];
-		const session = "unserved-hold-restart";
-		const f = fixture(session, full, opus, {});
-		await f.pass(0, prefix);
-		await f.pass(0, full);
-		queuePendingOp(
-			f.db,
-			session,
-			messageTag(f, session, first.timestamp as number),
-			"drop",
-		);
-		await f.flush();
-		// A pass under the hold: it may not rebuild, so it records nothing as
-		// served and the debt survives the restart. What this held pass sends is
-		// outside this test.
-		await f.pass(0, full);
-		f.restart();
-		const rebuilt = await serve(f, "rebuilt", 0, full);
-		expect(rebuilt.bust).toBe(true);
-		expect(rebuilt.messages.some(hasSigned)).toBe(false);
-		expect(JSON.stringify(rebuilt.messages)).toContain("[dropped §");
-		const next = await serve(f, "next", 0, full);
-		expect(next.bust).toBe(false);
-		expect(JSON.stringify(next.messages)).toBe(
-			JSON.stringify(rebuilt.messages),
-		);
-		expect(owed(f, session)).toBe(false);
-	});
+	for (const refusedFirst of [false, true])
+		test(`a flush under a signed-thinking hold, ${refusedFirst ? "the flush pass refused, " : ""}then a restart before any served request: the saved-change record makes the next pass the rebuild`, async () => {
+			const first = user("PLAIN DROP SOURCE");
+			const prefix = [first];
+			const full = [...prefix, ...openTurnTail()];
+			const session = `unserved-hold-restart-${refusedFirst}`;
+			const f = fixture(session, full, opus, {});
+			const birth = await f.pass(0, prefix);
+			await f.pass(0, full);
+			queuePendingOp(
+				f.db,
+				session,
+				messageTag(f, session, first.timestamp as number),
+				"drop",
+			);
+			await f.flush();
+			if (refusedFirst) {
+				// The flush pass is not held; it is refused after its pipeline, so
+				// nothing it decided reaches the provider.
+				dropSlot(session, "test-force-refusal");
+				f.failNextAfterPipeline();
+				await expect(f.pass(0, full)).rejects.toThrow();
+			}
+			expect(owed(f, session)).toBe(true);
+			f.restart();
+			const rebuilt = await serve(f, "rebuilt", 0, full);
+			expect(bindingProblem(birth, rebuilt.messages)).toBeNull();
+			expect(rebuilt.bust).toBe(true);
+			expect(rebuilt.messages.some(hasSigned)).toBe(false);
+			expect(JSON.stringify(rebuilt.messages)).toContain("[dropped §");
+			const next = await serve(f, "next", 0, full);
+			expect(next.bust).toBe(false);
+			expect(JSON.stringify(next.messages)).toBe(
+				JSON.stringify(rebuilt.messages),
+			);
+			expect(owed(f, session)).toBe(false);
+		});
 
 	test("an Oh My Pi side turn strips its own request, saves no removal and records nothing as served", async () => {
 		const s = signedSession("side-turn", true);

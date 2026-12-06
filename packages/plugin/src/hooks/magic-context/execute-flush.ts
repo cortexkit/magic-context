@@ -14,11 +14,20 @@ export function executeFlush(
     sessionId: string,
     onToolDrops?: (tagNumbers: readonly number[]) => void,
 ): string {
+    return executeFlushCounted(db, sessionId, onToolDrops).message;
+}
+
+/** executeFlush, also reporting how many queued drops it saved. */
+export function executeFlushCounted(
+    db: Database,
+    sessionId: string,
+    onToolDrops?: (tagNumbers: readonly number[]) => void,
+): { message: string; dropped: number } {
     try {
         const pendingOps = getPendingOps(db, sessionId);
 
         if (pendingOps.length === 0) {
-            return "No pending operations to flush.";
+            return { message: "No pending operations to flush.", dropped: 0 };
         }
 
         let dropped = 0;
@@ -54,9 +63,15 @@ export function executeFlush(
         const parts: string[] = [];
         if (dropped > 0) parts.push(`${dropped} dropped`);
 
-        return `Flushed: ${parts.join(", ")}. Changes take effect on next message.`;
+        return {
+            message: `Flushed: ${parts.join(", ")}. Changes take effect on next message.`,
+            dropped,
+        };
     } catch (error) {
         sessionLog(sessionId, "ctx-flush failed:", error);
-        return `Error: Failed to flush context operations. ${getErrorMessage(error)}`;
+        return {
+            message: `Error: Failed to flush context operations. ${getErrorMessage(error)}`,
+            dropped: 0,
+        };
     }
 }

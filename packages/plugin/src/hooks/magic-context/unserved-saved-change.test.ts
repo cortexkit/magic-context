@@ -32,17 +32,20 @@ import * as persistedMeta from "../../features/magic-context/storage-meta-persis
 import { THINKING_BINDING_RECOVERY_FROZEN_PREFIX } from "../../features/magic-context/storage-meta-persisted";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { bumpProjectMemoryEpoch } from "../../features/magic-context/storage-project-state";
-import { readUnservedRewrite } from "../../features/magic-context/storage-unserved-rewrite";
+import {
+    raiseRewriteEpoch,
+    readUnservedRewrite,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import { createTagger } from "../../features/magic-context/tagger";
 import { createMessagesTransformHandler } from "../../plugin/messages-transform";
 import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
-import { executeFlush } from "./execute-flush";
+import { executeFlushCounted } from "./execute-flush";
 import { clearPersistedLkgSlotStrict, createDbLkgPersistence } from "./lkg-persist";
 import * as lkgRecoveryPrefix from "./lkg-recovery-prefix";
 import { dropSlot, registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
-import { requestPendingMaterialization } from "./pending-materialization";
+import { noteFlushedChange, requestPendingMaterialization } from "./pending-materialization";
 import { providerVisiblePart } from "./provider-visible-parts";
 import { bindSystemDateRequestIdentity, registerSystemDateRefresh } from "./system-date-refresh";
 import { createSystemPromptHashHandler } from "./system-prompt-hash";
@@ -239,6 +242,7 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
         get db() {
             return db;
         },
+        sessionId,
         logs,
         problems,
         /** How many passes have run so far; problems name their pass by this number. */
@@ -344,13 +348,23 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
             queuePendingOp(db, sessionId, tag.tagNumber, "drop");
             return tag.tagNumber;
         },
+        /** Queue a ctx_reduce drop of a tool call's output. */
+        queueToolDrop(callId: string) {
+            const tag = getTagsBySession(db, sessionId).find(
+                (row) => row.type === "tool" && row.messageId.includes(callId),
+            );
+            if (!tag) throw new Error(`no tool tag for ${callId}`);
+            queuePendingOp(db, sessionId, tag.tagNumber, "drop");
+            return tag.tagNumber;
+        },
         /** /ctx-flush as command-handler.ts / rpc-handlers.ts run it. */
         flush() {
-            const result = executeFlush(db, sessionId);
+            const result = executeFlushCounted(db, sessionId);
             historyRefreshSessions.add(sessionId);
             systemPromptRefreshSessions.add(sessionId);
             requestPendingMaterialization(pending, sessionId, "user_flush");
-            return result;
+            if (result.dropped > 0) noteFlushedChange(pending, sessionId);
+            return result.message;
         },
         /** Remove every saved last-good request, in memory and in the store. */
         forgetLastGood() {
@@ -624,40 +638,47 @@ describe("a saved change no served request carried (OpenCode 1 and 2)", () => {
 });
 
 describe("an owed release on OpenCode beyond the plain case", () => {
-    for (const host of HOSTS) {
-        it(`${host}: a flush under a signed-thinking hold, then a restart: the next pass rebuilds, lifts the hold and removes the thinking`, async () => {
-            const sessionId = `unserved-oc-${host}-held`;
-            const s: Session = session(host, sessionId);
-            s.user("PLAIN DROP SOURCE long task");
-            await s.pass();
-            // Heavy reasoning on an open tool loop: the next passes hold the
-            // bytes in front of that signed thinking unchanged.
-            for (let n = 1; n <= 2; n++) {
-                s.step(n, 30_000);
+    for (const host of HOSTS)
+        for (const refusedFirst of [false, true])
+            it(`${host}: a flush under a signed-thinking hold, ${refusedFirst ? "the flush pass refused, " : ""}then a restart before any served request: the saved-change record makes the next pass the rebuild`, async () => {
+                const sessionId = `unserved-oc-${host}-held-${refusedFirst}`;
+                const s: Session = session(host, sessionId);
+                s.user("PLAIN DROP SOURCE long task");
                 await s.pass();
-            }
-            s.queueDrop("u1");
-            s.flush();
-            // A pass under the hold: it may not rebuild, so it records nothing
-            // as served and the debt survives the restart. What this held pass
-            // sends is outside this test.
-            await s.pass();
-            s.problems.length = 0;
-            s.restart();
-            const first = await s.pass();
-            const second = await s.pass();
-            expect(first.messages).not.toBeNull();
-            expect(signedSignatures(first.messages ?? [])).toEqual([]);
-            expect(JSON.stringify(first.messages)).toContain("[dropped §");
-            expect(first.bust).toBe(true);
-            expect(second.bust).toBe(false);
-            expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
-            expect(s.problems).toEqual([]);
-            expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
-            resetLkgSlotsForTest();
-            closeDatabase();
-        }, 30_000);
-    }
+                // Heavy reasoning on an open tool loop: the next passes hold the
+                // bytes in front of that signed thinking unchanged.
+                for (let n = 1; n <= 2; n++) {
+                    s.step(n, 30_000);
+                    await s.pass();
+                }
+                s.queueDrop("u1");
+                s.flush();
+                if (refusedFirst) {
+                    // The flush pass is not held; it is refused at its last
+                    // site, so nothing it decided reaches the provider.
+                    s.forgetLastGood();
+                    const restore = failLate();
+                    try {
+                        expect((await s.pass()).messages).toBeNull();
+                    } finally {
+                        restore();
+                    }
+                }
+                expect(readUnservedRewrite(s.db, sessionId).owed).toBe(true);
+                s.restart();
+                const first = await s.pass();
+                const second = await s.pass();
+                expect(first.messages).not.toBeNull();
+                expect(signedSignatures(first.messages ?? [])).toEqual([]);
+                expect(JSON.stringify(first.messages)).toContain("[dropped §");
+                expect(first.bust).toBe(true);
+                expect(second.bust).toBe(false);
+                expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
+                expect(s.problems).toEqual([]);
+                expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
+                resetLkgSlotsForTest();
+                closeDatabase();
+            }, 30_000);
 });
 
 describe("a debt raised on one model and paid on another (OpenCode 1 and 2)", () => {
@@ -704,4 +725,130 @@ describe("a debt raised on one model and paid on another (OpenCode 1 and 2)", ()
                 resetLkgSlotsForTest();
                 closeDatabase();
             }, 30_000);
+});
+
+// A /ctx-flush that dropped something has already changed bytes in front of
+// the kept signed thinking: the flushed rows are saved as dropped when the
+// command runs, and every pass renders them. The pass that carries the flush
+// is therefore not held: it removes the kept signed thinking, reports the
+// rewrite, and the request after it is a plain cache hit.
+describe("a /ctx-flush under a signed-thinking hold (OpenCode 1 and 2)", () => {
+    type Kind = "text" | "tool" | "both";
+    /** Heavy reasoning on an open tool loop: the passes after it are held. */
+    async function heldSession(host: (typeof HOSTS)[number], name: string) {
+        const sessionId = `flush-hold-oc-${host}-${name}`;
+        const s: Session = session(host, sessionId);
+        s.user("PLAIN DROP SOURCE long task");
+        await s.pass();
+        let holdLogged = false;
+        let held: Awaited<ReturnType<Session["pass"]>> | undefined;
+        for (let n = 1; n <= 2; n++) {
+            s.step(n, 30_000);
+            held = await s.pass();
+            holdLogged ||= s.logs.some((line) => line.includes("signed thinking hold: held=true"));
+        }
+        expect(holdLogged).toBe(true);
+        expect(signedSignatures(held?.messages ?? [])).toEqual(["sig-1", "sig-2"]);
+        return { s, sessionId, held: held?.messages ?? [] };
+    }
+    const queue = (s: Session, kind: Kind): number[] => [
+        ...(kind === "tool" ? [] : [s.queueDrop("u1")]),
+        ...(kind === "text" ? [] : [s.queueToolDrop("call-1")]),
+    ];
+    const expectRebuilt = (
+        s: Session,
+        first: { messages: Message[] | null; bust?: boolean },
+        second: { messages: Message[] | null; bust?: boolean },
+        tags: number[],
+    ) => {
+        // The binding oracle first: it names what changed in front of which
+        // signed block.
+        expect(s.problems).toEqual([]);
+        expect(first.messages).not.toBeNull();
+        expect(signedSignatures(first.messages ?? [])).toEqual([]);
+        const rows = getTagsBySession(s.db, s.sessionId);
+        for (const tag of tags) {
+            const placeholder = `[dropped §${tag}§]`;
+            const row = rows.find((candidate) => candidate.tagNumber === tag);
+            expect(row?.status).toBe("dropped");
+            if (row?.type === "tool") {
+                // A dropped tool output is sent as its placeholder or not at all.
+                const part = (first.messages ?? [])
+                    .flatMap((message) => message.parts)
+                    .find(
+                        (candidate) => candidate.type === "tool" && candidate.callID === "call-1",
+                    );
+                if (part) expect((part.state as { output?: unknown }).output).toBe(placeholder);
+            } else expect(JSON.stringify(first.messages)).toContain(placeholder);
+        }
+        expect(first.bust).toBe(true);
+        expect(second.bust).toBe(false);
+        expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
+    };
+    const finish = () => {
+        resetLkgSlotsForTest();
+        closeDatabase();
+    };
+
+    for (const host of HOSTS) {
+        for (const kind of ["text", "tool", "both"] as Kind[])
+            it(`${host}, ${kind} drop: the flush pass rebuilds, removes the signed thinking and reports the rewrite; the next pass is a cache hit`, async () => {
+                const { s, sessionId } = await heldSession(host, kind);
+                const tags = queue(s, kind);
+                s.flush();
+                const first = await s.pass();
+                const second = await s.pass();
+                expectRebuilt(s, first, second, tags);
+                expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
+                finish();
+            }, 30_000);
+
+        it(`${host}: a flush that dropped nothing keeps the hold`, async () => {
+            const { s, held } = await heldSession(host, "empty");
+            s.flush();
+            const after = await s.pass();
+            expect(signedSignatures(after.messages ?? [])).toEqual(["sig-1", "sig-2"]);
+            expect(after.bust).toBe(false);
+            expect(JSON.stringify(after.messages)).toBe(JSON.stringify(held));
+            expect(s.problems).toEqual([]);
+            finish();
+        }, 30_000);
+
+        it(`${host}: a flush that dropped nothing does not hold back an older saved change`, async () => {
+            const { s, sessionId } = await heldSession(host, "empty-debt");
+            // An earlier rebuilding pass saved a change and was refused.
+            raiseRewriteEpoch(s.db, sessionId);
+            s.flush();
+            const first = await s.pass();
+            const second = await s.pass();
+            expect(first.messages).not.toBeNull();
+            expect(signedSignatures(first.messages ?? [])).toEqual([]);
+            expect(first.bust).toBe(true);
+            expect(second.bust).toBe(false);
+            expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
+            expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
+            finish();
+        }, 30_000);
+
+        for (const refusal of ["late-refusal", "strip-refused"] as const)
+            it(`${host}: the flush pass is refused (${refusal}); the next pass rebuilds and the one after is a cache hit`, async () => {
+                const { s, sessionId } = await heldSession(host, refusal);
+                const tags = queue(s, "both");
+                s.flush();
+                s.forgetLastGood();
+                const restore = refusal === "late-refusal" ? failLate() : failThinkingStrip();
+                let refused: Awaited<ReturnType<Session["pass"]>>;
+                try {
+                    refused = await s.pass();
+                } finally {
+                    restore();
+                }
+                expect(refused.messages).toBeNull();
+                const first = await s.pass();
+                const second = await s.pass();
+                expectRebuilt(s, first, second, tags);
+                expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
+                finish();
+            }, 30_000);
+    }
 });

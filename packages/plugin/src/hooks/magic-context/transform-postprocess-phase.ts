@@ -2653,6 +2653,23 @@ export async function runPostTransformPhase(
     if (args.requestToolsChange && args.thinkingBindingRecoveryEnabledForModel === true) {
         releaseThinkingForRewrite(false, true);
     }
+    // A /ctx-flush that saved a drop changed bytes in front of the held
+    // thinking when the command ran: every pass renders stored drops, held or
+    // not. As with a host checkpoint head, the hold keeps nothing unchanged any
+    // more, so this pass is the flush's declared rebuild: signed thinking leaves
+    // the wire (the removal saved first) and the flush rides it.
+    const liveFlushedChange = hasLiveFlushedChange(
+        args.pendingMaterializationSessions,
+        args.sessionId,
+    );
+    const flushedChangeRelease = liveFlushedChange && activeThinkingPrefixHold && !compactionOff;
+    if (flushedChangeRelease) {
+        sessionLog(
+            args.sessionId,
+            "flushed drops under a signed-thinking hold: stripping signed thinking",
+        );
+        releaseThinkingForRewrite(false, true);
+    }
     // A change to bytes already sent was saved, no served main request has
     // carried it, and nothing in this process holds it back: a /ctx-flush
     // before a restart, or a rebuilding pass that saved its change and was then
@@ -2662,18 +2679,14 @@ export async function runPostTransformPhase(
     // pass saves), the hold keeps nothing unchanged any more, and queued work
     // rides the rewrite. Two existing mechanisms already hold such a change
     // back until a pass that may rebuild, and they keep doing so: a live
-    // /ctx-flush signal (it rides the flush, and a signed-thinking hold defers
-    // it), and the frozen last-good replay of a refused fold (it serves the
-    // head the provider already has until a rewriting pass releases it).
+    // /ctx-flush whose drops no pass carried yet (this pass carries them, see
+    // above; a flush that dropped nothing holds nothing back), and the frozen
+    // last-good replay of a refused fold (it serves the head the provider
+    // already has until a rewriting pass releases it).
     const unservedRewriteAtStart = replayAtStart?.unservedRewrite;
-    const liveFlushSignal = hasPendingMaterializationOrigin(
-        args.pendingMaterializationSessions,
-        args.sessionId,
-        "user_flush",
-    );
     const unservedRewrite =
         unservedRewriteAtStart?.owed === true &&
-        !liveFlushSignal &&
+        !liveFlushedChange &&
         args.frozenRecoveryRequest === undefined &&
         // Only the model this request goes to matters: when its signed
         // thinking is not bound to the bytes in front of it, keeping it behind
@@ -5243,6 +5256,7 @@ export async function runPostTransformPhase(
         deferredMaterializedSuccessfully;
     let bustedThisPass =
         unservedRewrite ||
+        flushedChangeRelease ||
         firstApplicationEdits.any ||
         firstRenderBust ||
         hostCheckpointRide ||
@@ -5636,6 +5650,7 @@ export async function runPostTransformPhase(
     }
     const prefixEditBesidesReasoningTrim =
         unservedRewrite ||
+        flushedChangeRelease ||
         firstRenderBust ||
         materializationRequested ||
         explicitMaterializedSuccessfully ||
@@ -6075,6 +6090,7 @@ import {
     clearPendingMaterializationOrigin,
     clearReclaimedMaterialization,
     hasExplicitRefreshRequest,
+    hasLiveFlushedChange,
     hasPendingMaterializationOrigin,
     pendingMaterializationOrigin,
     requestPendingMaterialization,
