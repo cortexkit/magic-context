@@ -215,7 +215,10 @@ import {
 	type PiModelRegistryLike,
 	waitForPiModelRegistryRefresh,
 } from "./model-chain-health";
-import { recordPiSpawnedSession } from "./pi-agent-identity";
+import {
+	clearPiSpawnedSessionCheck,
+	recordPiSpawnedSession,
+} from "./pi-agent-identity";
 import { bootPiRuntimeWithDeadline } from "./pi-boot-deadline";
 import {
 	resolvePiUsableContextLimit,
@@ -3275,6 +3278,7 @@ async function startPiMagicContextRuntime(
 			const sessionId =
 				typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
 			if (typeof sessionId === "string" && sessionId.length > 0) {
+				clearPiSpawnedSessionCheck(sessionId);
 				clearPiSystemPromptSession(sessionId);
 				promptSurfaceGuidanceEpochs.clear(sessionId);
 				// Drain context-handler session-keyed maps too. Without

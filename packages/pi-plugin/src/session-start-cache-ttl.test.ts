@@ -23,11 +23,15 @@ async function withSession(
 	sessionId: string,
 	test: (fixture: {
 		db: Database;
-		emit: (event: string, payload?: object) => Promise<unknown[]>;
+		emit: (
+			event: string,
+			payload?: object,
+			activeSessionId?: string,
+		) => Promise<unknown[]>;
 		messages: ReturnType<typeof userMessage>[];
 		notify: ReturnType<typeof mock>;
 	}) => Promise<void>,
-	agent?: { kind: "sub" },
+	agent?: { kind: "main" | "sub" },
 ) {
 	const root = createTestTempDir("pi-start-cache-ttl-").dir;
 	const originalConfigHome = process.env.XDG_CONFIG_HOME;
@@ -66,11 +70,26 @@ async function withSession(
 		},
 		ui: { notify, setStatus: () => {} },
 	};
-	async function emit(event: string, payload: object = {}) {
+	async function emit(
+		event: string,
+		payload: object = {},
+		activeSessionId = sessionId,
+	) {
 		const registered = handlers.get(event);
 		if (!registered?.length) throw new Error(`No handlers for ${event}`);
+		const active =
+			activeSessionId === sessionId
+				? ctx
+				: {
+						...ctx,
+						sessionManager: {
+							...ctx.sessionManager,
+							getSessionId: () => activeSessionId,
+						},
+					};
 		const results: unknown[] = [];
-		for (const handler of registered) results.push(await handler(payload, ctx));
+		for (const handler of registered)
+			results.push(await handler(payload, active));
 		return results;
 	}
 	try {
@@ -179,6 +198,97 @@ it("retries a spawned session's busy startup identity write at before_agent_star
 				writer.close();
 				db.exec(`PRAGMA busy_timeout=${timeout}`);
 			}
+		},
+		{ kind: "sub" },
+	);
+});
+
+async function whileSessionStoreIsBusy(
+	db: Database,
+	run: (writer: Database) => Promise<void>,
+) {
+	const writer = new Database(resolveDatabasePath().dbPath);
+	const { timeout } = db.prepare("PRAGMA busy_timeout").get() as {
+		timeout: number;
+	};
+	try {
+		db.exec("PRAGMA busy_timeout=1");
+		writer.exec("BEGIN IMMEDIATE");
+		await run(writer);
+	} finally {
+		writer.close();
+		db.exec(`PRAGMA busy_timeout=${timeout}`);
+	}
+}
+
+function storedRole(db: Database, sessionId: string) {
+	return db
+		.prepare("SELECT is_subagent FROM session_meta WHERE session_id = ?")
+		.get(sessionId);
+}
+
+it("forgets a busy spawned identity on shutdown before a primary reuses the id", async () => {
+	const sessionId = "pi-start-busy-shutdown-reused-main";
+	await withSession(
+		sessionId,
+		async ({ db, emit }) => {
+			await whileSessionStoreIsBusy(db, async () => {
+				await emit("session_start", { reason: "startup" });
+				expect(storedRole(db, sessionId)).toBeNull();
+			});
+		},
+		{ kind: "sub" },
+	);
+	await withSession(
+		sessionId,
+		async ({ db, emit }) => {
+			await emit("session_start", { reason: "startup" });
+			expect(storedRole(db, sessionId)).toEqual({ is_subagent: 0 });
+		},
+		{ kind: "main" },
+	);
+});
+
+it("observes a new child after shutdown even if the reused id was already checked as primary", async () => {
+	const sessionId = "pi-start-shutdown-reused-sub";
+	await withSession(
+		sessionId,
+		async ({ db, emit }) => {
+			await emit("session_start", { reason: "startup" });
+			expect(storedRole(db, sessionId)).toEqual({ is_subagent: 0 });
+		},
+		{ kind: "main" },
+	);
+	await withSession(
+		sessionId,
+		async ({ db, emit }) => {
+			await emit("session_start", { reason: "startup" });
+			expect(storedRole(db, sessionId)).toEqual({ is_subagent: 1 });
+		},
+		{ kind: "sub" },
+	);
+});
+
+it("keeps a busy spawned identity across an OMP switch and writes it on return", async () => {
+	const sessionId = "pi-start-busy-switch-outgoing";
+	const otherId = "pi-start-busy-switch-incoming";
+	await withSession(
+		sessionId,
+		async ({ db, emit, messages }) => {
+			await whileSessionStoreIsBusy(db, async () => {
+				await emit("session_start", { reason: "startup" });
+				expect(storedRole(db, sessionId)).toBeNull();
+			});
+			await emit("session_before_switch", { reason: "resume" });
+			await emit("session_switch", { reason: "resume" }, otherId);
+			await emit("session_before_switch", { reason: "resume" }, otherId);
+			await emit("session_switch", { reason: "resume" });
+			expect(storedRole(db, sessionId)).toBeNull();
+
+			// OMP does not emit a second session_start on return.
+			const [prepared] = await emit("context", { messages });
+			expect(prepared).toEqual({ messages: expect.any(Array) });
+			expect(storedRole(db, sessionId)).toEqual({ is_subagent: 1 });
 		},
 		{ kind: "sub" },
 	);

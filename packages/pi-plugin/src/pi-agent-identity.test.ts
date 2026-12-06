@@ -275,6 +275,29 @@ it("surfaces a non-busy error from recording the spawned identity", () => {
 	}
 });
 
+it("keeps an existing pending identity when its retry raises a non-busy error", () => {
+	const sessionId = "spawned-identity-pending-constraint";
+	const f = fixture(sessionId);
+	try {
+		getOrCreateSessionMeta(f.db, sessionId);
+		f.locker.exec("BEGIN IMMEDIATE");
+		recordPiSpawnedSession(f.db, sessionId, spawned);
+		f.locker.exec("ROLLBACK");
+		f.db.exec(`CREATE TEMP TRIGGER reject_subagent_identity BEFORE UPDATE OF is_subagent ON session_meta
+			BEGIN SELECT RAISE(ABORT, 'fixture rejected pending subagent identity'); END`);
+		const main = { agent: { kind: "main" } };
+		expect(() => recordPiSpawnedSession(f.db, sessionId, main)).toThrow(
+			"fixture rejected pending subagent identity",
+		);
+		expect(f.role()).toEqual({ is_subagent: 0 });
+		f.db.exec("DROP TRIGGER reject_subagent_identity");
+		recordPiSpawnedSession(f.db, sessionId, main);
+		expect(f.role()).toEqual({ is_subagent: 1 });
+	} finally {
+		f.close();
+	}
+});
+
 it("does not add SQL to an ordinary primary session's writer admission", async () => {
 	const sessionId = "spawned-identity-ordinary-primary";
 	const f = fixture(sessionId);

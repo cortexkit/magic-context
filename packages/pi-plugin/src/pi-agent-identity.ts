@@ -20,8 +20,9 @@ import { isTransientSqliteError } from "@magic-context/core/shared/sqlite";
 const checkedSessions = new BoundedSessionMap<true>(1000);
 const spawnedIdentity = { isSubagent: true } as const;
 type SpawnedIdentity = typeof spawnedIdentity;
-// Keep pending identities until the store accepts them. Forgetting one can let
-// a session run as primary even though the host already identified it as a child.
+// Each entry represents a session in this process whose write met a busy store
+// and whose runtime has not shut down. Switching away does not close an Oh My Pi
+// session. Do not evict an unwritten child: it could then run as primary.
 const pendingIdentities = new Map<string, SpawnedIdentity>();
 type SpawnDecision = "already-recorded" | "keep-primary" | "recorded";
 
@@ -137,5 +138,6 @@ function hasCompartments(db: ContextDatabase, sessionId: string): boolean {
 }
 
 export function clearPiSpawnedSessionCheck(sessionId: string): void {
+	pendingIdentities.delete(sessionId);
 	checkedSessions.delete(sessionId);
 }
