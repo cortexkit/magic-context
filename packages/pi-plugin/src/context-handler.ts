@@ -338,6 +338,7 @@ import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import { recoveryReasoningPrefixes } from "@magic-context/core/shared/recovery-reasoning-prefix";
 import {
 	guardSqliteTransformPass,
+	isTransientSqliteError,
 	type Statement as PreparedStatement,
 	SqliteAcquisitionBusyError,
 	withAsyncPrivilegedWriter,
@@ -357,8 +358,10 @@ import {
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
 import {
+	beginPiCloneWork,
 	type PiCloneInheritanceDeps,
 	preparePiCloneSession,
+	recordPiCloneAdmissionBusy,
 	writePiCloneInAdmission,
 } from "./clone-inheritance";
 import { clearPiEmbedSessionState } from "./commands/ctx-embed";
@@ -5116,7 +5119,12 @@ export function registerPiContextHandler(
 			}
 			const pendingClone =
 				cloneInheritance &&
-				preparePiCloneSession(ctx, cloneInheritance, sessionId);
+				preparePiCloneSession(
+					ctx,
+					cloneInheritance,
+					sessionId,
+					assertCurrentPass,
+				);
 			const clone =
 				pendingClone instanceof Promise
 					? await guardAwait(pendingClone)
@@ -5286,19 +5294,49 @@ export function registerPiContextHandler(
 			let publishClone: (() => boolean) | undefined;
 			let inheritedInAdmission = false;
 			let publishSpawnedIdentity: (() => void) | undefined;
-			const waitForAdmission = clone
-				? <T>(admission: Promise<T>) =>
-						guardAwait(
-							admission.then((meta) => {
-								inheritedInAdmission = publishClone?.() ?? false;
-								return meta;
-							}),
-						)
-				: guardAwait;
+			let admissionBusy: unknown;
+			const waitForAdmission =
+				clone && cloneInheritance
+					? async <T>(admission: Promise<T>) => {
+							try {
+								return await guardAwait(
+									admission.then(
+										(meta) => {
+											inheritedInAdmission = publishClone?.() ?? false;
+											return meta;
+										},
+										(error: unknown) => {
+											if (isTransientSqliteError(error)) admissionBusy = error;
+											throw error;
+										},
+									),
+								);
+							} catch (error) {
+								if (
+									admissionBusy &&
+									(isTransientSqliteError(error) ||
+										error instanceof PiLkgAdmissionReplay ||
+										error instanceof PiContextDeadlineError)
+								) {
+									// The refusal may create session_meta. Take the read-only
+									// witness now, outside the expired admission budget.
+									withoutSqliteTransformPass(() =>
+										recordPiCloneAdmissionBusy(
+											clone,
+											cloneInheritance,
+											admissionBusy,
+										),
+									);
+								}
+								throw error;
+							}
+						}
+					: guardAwait;
 			const sessionMetaForUsage = await waitForAdmission(
 				withAsyncPrivilegedWriter(
 					options.db,
 					() => {
+						admissionBusy = undefined;
 						assertCurrentPass();
 						// Keep BEGIN held through the session-meta read/create. Acquiring and
 						// releasing an empty transaction would let another writer win before
@@ -5324,6 +5362,7 @@ export function registerPiContextHandler(
 						assertCurrentPass,
 						jitter: true,
 						beforeRetry: (error) => {
+							admissionBusy = error;
 							assertCurrentPass();
 							if (!lkgCompactionOff)
 								assertPiTagSnapshotReady(options.db, sessionId);
@@ -8603,6 +8642,7 @@ export function registerPiContextHandler(
 			async () => (await runHandler(...args)) ?? undefined,
 		);
 	registerPiGuardedContext(pi, contextHandler, {
+		onPassStart: cloneInheritance && beginPiCloneWork,
 		compactionOff: (ctx) =>
 			(baseOptions.resolveForProject?.(ctx.cwd) ?? baseOptions)
 				.compactionOff === true,

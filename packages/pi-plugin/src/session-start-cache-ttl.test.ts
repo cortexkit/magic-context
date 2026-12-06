@@ -18,6 +18,7 @@ import {
 	createTestTempDir,
 } from "@magic-context/core/shared/test-temp-dir";
 import { startSqliteRetryClock } from "../../plugin/src/shared/sqlite-busy-test-support";
+import * as cloneInheritance from "./clone-inheritance";
 import magicContextPiExtension from "./index";
 import { PI_CONTEXT_BUDGET } from "./pi-context-budget";
 import * as tagSnapshot from "./tag-snapshot-pi";
@@ -36,6 +37,7 @@ async function withSession(
 		) => Promise<unknown[]>;
 		messages: ReturnType<typeof userMessage>[];
 		notify: ReturnType<typeof mock>;
+		readHeader: () => { parentSession: string | null | undefined };
 	}) => Promise<void>,
 	agent?: { kind: "main" | "sub" },
 	parentSession?: string | null,
@@ -60,6 +62,7 @@ async function withSession(
 		registerEntryRenderer: () => {},
 	} as unknown as ExtensionAPI;
 	const notify = mock(() => {});
+	const readHeader = mock(() => ({ parentSession }));
 	const messages =
 		parentSession !== undefined
 			? [
@@ -87,7 +90,7 @@ async function withSession(
 			...fake.sessionManager,
 			getLeafId: () => `entry-${messages.length}`,
 			...(parentSession !== undefined && {
-				getHeader: () => ({ parentSession }),
+				getHeader: readHeader,
 			}),
 		},
 		ui: { notify, setStatus: () => {} },
@@ -123,7 +126,7 @@ async function withSession(
 		);
 		await magicContextPiExtension(pi);
 		try {
-			await test({ db, emit, messages, notify });
+			await test({ db, emit, messages, notify, readHeader });
 		} finally {
 			await emit("session_shutdown");
 		}
@@ -338,6 +341,76 @@ it("inherits on a clone's first before_agent_start and keeps it primary", async 
 	});
 });
 
+it.each([
+	"session_start",
+	"before_agent_start",
+] as const)("defers the spawned role when the writer frees after a busy clone copy at %s", (event) => {
+	const sessionId = `clone-role-frees-at-${event}`;
+	return withClone(sessionId, async ({ db, emit, messages }) => {
+		await whileSessionStoreIsBusy(db, async (writer) => {
+			const prepare = db.prepare.bind(db);
+			const release = mock(() => writer.exec("ROLLBACK"));
+			const read = spyOn(db, "prepare").mockImplementation((sql) => {
+				const statement = prepare(sql);
+				if (sql === "SELECT 1 FROM session_meta WHERE session_id = ?") {
+					const get = statement.get.bind(statement);
+					statement.get = (...args) => {
+						const row = get(...args);
+						if (args[0] === sessionId && !release.mock.calls.length) release();
+						return row;
+					};
+				}
+				return statement;
+			});
+			try {
+				await emit(event, event === "session_start" ? startEvent : beforeEvent);
+				expect(release).toHaveBeenCalledTimes(1);
+				expect(cloneSummaries(db, sessionId)).toEqual([]);
+				expect(storedRole(db, sessionId)).toEqual({ is_subagent: 0 });
+			} finally {
+				read.mockRestore();
+			}
+		});
+		if (event === "session_start")
+			await emit("before_agent_start", beforeEvent);
+		const [prepared] = await emit("context", { messages });
+		expect(cloneSummaries(db, sessionId)).toEqual([{ title: inheritedTitle }]);
+		expect(storedRole(db, sessionId)).toEqual({ is_subagent: 0 });
+		expect(JSON.stringify(prepared)).toContain("<session-history");
+	});
+});
+
+it.each([
+	["session_switch", "new"],
+	["session_switch", "resume"],
+	["session_switch", "unrecognized"],
+	["session_branch", "unrecognized"],
+] as const)("does not inherit a parent header after %s(%s)", (event, reason) => {
+	const sessionId = `clone-ignored-${event}-${reason}`;
+	return withClone(
+		sessionId,
+		async ({ db, emit, messages, readHeader }) => {
+			const log = spyOn(logger, "log");
+			try {
+				await emit(event, { reason });
+				await emit("before_agent_start", beforeEvent);
+				await emit("context", { messages });
+				expect(readHeader).not.toHaveBeenCalled();
+				expect(cloneSummaries(db, sessionId)).toEqual([]);
+				expect(cloneTagNumbers(db, sessionId)[0]).toEqual({ tag_number: 1 });
+				expect(
+					log.mock.calls.filter(([line]) =>
+						line.includes("clone-inheritance:"),
+					),
+				).toEqual([]);
+			} finally {
+				log.mockRestore();
+			}
+		},
+		"main",
+	);
+});
+
 it("copies on a free session_start before any turn and does not copy again", async () => {
 	const sessionId = "clone-first-free-start";
 	await withClone(sessionId, async ({ db, emit }) => {
@@ -492,6 +565,22 @@ it("keeps the previous session file ancestry of a busy branch transition", async
 	}
 });
 
+it("keeps an existing owed copy when Oh My Pi switches away and resumes it", async () => {
+	const sessionId = "clone-busy-switch-back";
+	await withClone(sessionId, async ({ db, emit }) => {
+		await whileSessionStoreIsBusy(db, async () => {
+			await emit("session_start", startEvent);
+		});
+		getOrCreateSessionMeta(db, sessionId);
+		await emit("session_switch", { reason: "new" }, "clone-away");
+		await emit("session_switch", { reason: "resume" });
+		expect(cloneSummaries(db, sessionId)).toEqual([]);
+		await emit("before_agent_start", beforeEvent);
+		expect(cloneSummaries(db, sessionId)).toEqual([{ title: inheritedTitle }]);
+		await emit("session_shutdown", {}, "clone-away");
+	});
+});
+
 it("reads the branch header after a session_branch event with no reason", async () => {
 	const sessionId = "clone-reasonless-branch";
 	const { dir } = createTestTempDir("pi-clone-reasonless-branch");
@@ -564,6 +653,247 @@ it("leaves inheritance owed after a busy admission BEGIN and copies on the next 
 	});
 });
 
+it("keeps a fresh context-first clone owed before a busy admission refusal writes metadata", async () => {
+	const sessionId = "clone-fresh-busy-admission";
+	await withClone(sessionId, async ({ db, emit, messages }) => {
+		await whileSessionStoreIsBusy(db, async (writer) => {
+			const clock = startSqliteRetryClock();
+			const acquire = sqlite.withAsyncPrivilegedWriter;
+			const endBusyAllowance = mock(() => {
+				clock.elapse(PI_CONTEXT_BUDGET.writerMs);
+				writer.exec("ROLLBACK");
+			});
+			const admission = spyOn(
+				sqlite,
+				"withAsyncPrivilegedWriter",
+			).mockImplementation((database, operation, options) =>
+				acquire(database, operation, {
+					...options,
+					beforeRetry(error) {
+						endBusyAllowance();
+						return options.beforeRetry?.(error);
+					},
+				}),
+			);
+			try {
+				await expect(emit("context", { messages })).rejects.toMatchObject({
+					code: "PI_STORAGE_BUSY",
+				});
+				expect(endBusyAllowance).toHaveBeenCalledTimes(1);
+			} finally {
+				admission.mockRestore();
+				clock.restore();
+			}
+		});
+		// The refusal queues its store diagnostic on the immediate queue.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(
+			db
+				.prepare(
+					"SELECT last_transform_error FROM session_meta WHERE session_id = ?",
+				)
+				.get(sessionId),
+		).toEqual({
+			last_transform_error: "SQLite writer acquisition remained busy",
+		});
+		expect(cloneSummaries(db, sessionId)).toEqual([]);
+		const [prepared] = await emit("context", { messages });
+		expect(cloneSummaries(db, sessionId)).toEqual([{ title: inheritedTitle }]);
+		expect(JSON.stringify(prepared)).toContain("<session-history");
+	});
+});
+
+it("uses the full destination guard when a busy clone is opened after shutdown", async () => {
+	const sessionId = "clone-shutdown-forgets-owed";
+	await withClone(sessionId, async ({ db, emit }) => {
+		await whileSessionStoreIsBusy(db, async () => {
+			await emit("session_start", startEvent);
+		});
+		await emit("session_shutdown");
+		const other = new Database(resolveDatabasePath().dbPath);
+		try {
+			other
+				.prepare(
+					"INSERT INTO session_meta (session_id, harness, last_todo_state) VALUES (?, 'pi', 'other-session-todos')",
+				)
+				.run(sessionId);
+		} finally {
+			other.close();
+		}
+		await emit("session_start", startEvent);
+		await emit("before_agent_start", beforeEvent);
+		expect(cloneSummaries(db, sessionId)).toEqual([]);
+		expect(getOrCreateSessionMeta(db, sessionId).lastTodoState).toBe(
+			"other-session-todos",
+		);
+	});
+});
+
+it("rechecks an empty clone's parent after a settled lifetime ends", async () => {
+	const sessionId = "clone-shutdown-forgets-settled";
+	await withClone(sessionId, async ({ db, emit }) => {
+		await emit("session_switch", { reason: "new" });
+		await emit("session_shutdown");
+		await emit("before_agent_start", beforeEvent);
+		expect(cloneSummaries(db, sessionId)).toEqual([{ title: inheritedTitle }]);
+	});
+});
+
+it("keeps inheritance owed while shutdown waits for the current pass", async () => {
+	const sessionId = "clone-shutdown-during-admission";
+	await withClone(sessionId, async ({ db, emit, messages }) => {
+		await whileSessionStoreIsBusy(db, async () => {
+			await emit("session_start", startEvent);
+		});
+		getOrCreateSessionMeta(db, sessionId);
+		const atAdmission = Promise.withResolvers<void>();
+		const releaseAdmission = Promise.withResolvers<void>();
+		const atShutdown = Promise.withResolvers<void>();
+		const acquire = sqlite.withAsyncPrivilegedWriter;
+		const admission = spyOn(
+			sqlite,
+			"withAsyncPrivilegedWriter",
+		).mockImplementation(async (database, operation, options) => {
+			atAdmission.resolve();
+			await releaseAdmission.promise;
+			return acquire(database, operation, options);
+		});
+		const clear = cloneInheritance.clearPiCloneSession;
+		const cleanup = spyOn(
+			cloneInheritance,
+			"clearPiCloneSession",
+		).mockImplementation((id) => {
+			const drain = clear(id);
+			atShutdown.resolve();
+			return drain;
+		});
+		const pass = emit("context", { messages });
+		let shutdown: Promise<unknown[]> | undefined;
+		try {
+			await Promise.race([atAdmission.promise, pass]);
+			shutdown = emit("session_shutdown");
+			await Promise.race([atShutdown.promise, shutdown]);
+			expect(cloneInheritance.piCloneIsOwed(sessionId)).toBe(true);
+			releaseAdmission.resolve();
+			const [prepared] = await pass;
+			await shutdown;
+			expect(cloneSummaries(db, sessionId)).toEqual([
+				{ title: inheritedTitle },
+			]);
+			expect(JSON.stringify(prepared)).toContain("<session-history");
+			expect(cloneInheritance.piCloneIsOwed(sessionId)).toBe(false);
+		} finally {
+			releaseAdmission.resolve();
+			await Promise.allSettled([pass, shutdown]);
+			admission.mockRestore();
+			cleanup.mockRestore();
+		}
+	});
+});
+
+it.each([
+	"guard read",
+	"savepoint writes",
+	"COMMIT",
+] as const)("owes a fresh clone after a busy admission %s rolls back", (stage) => {
+	const sessionId = `clone-fresh-busy-${stage}`;
+	return withClone(sessionId, async ({ db, emit, messages }) => {
+		const busy = mock(() => {
+			throw Object.assign(new Error(`fixture busy ${stage}`), {
+				code: "SQLITE_BUSY",
+			});
+		});
+		const prepare = db.prepare.bind(db);
+		const exec = db.exec.bind(db);
+		const statement = spyOn(db, "prepare").mockImplementation((sql) => {
+			if (
+				stage === "guard read" &&
+				sql ===
+					"SELECT COUNT(*) AS count FROM session_meta WHERE session_id = ?"
+			)
+				busy();
+			if (stage === "savepoint writes" && sql.startsWith("INSERT INTO tags")) {
+				expect(cloneSummaries(db, sessionId)).toEqual([
+					{ title: inheritedTitle },
+				]);
+				busy();
+			}
+			return prepare(sql);
+		});
+		const transaction = spyOn(db, "exec").mockImplementation((sql, ...args) => {
+			if (
+				stage === "COMMIT" &&
+				sql === "COMMIT" &&
+				cloneSummaries(db, sessionId).length
+			)
+				busy();
+			return exec(sql, ...args);
+		});
+		try {
+			await expect(emit("context", { messages })).rejects.toMatchObject({
+				code: "PI_STORAGE_BUSY",
+			});
+			expect(busy).toHaveBeenCalledTimes(1);
+			expect(cloneSummaries(db, sessionId)).toEqual([]);
+			expect(cloneTagNumbers(db, sessionId)).toEqual([]);
+		} finally {
+			statement.mockRestore();
+			transaction.mockRestore();
+		}
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(
+			db
+				.prepare(
+					"SELECT last_transform_error FROM session_meta WHERE session_id = ?",
+				)
+				.get(sessionId),
+		).toEqual({ last_transform_error: `fixture busy ${stage}` });
+		await emit("context", { messages });
+		expect(cloneSummaries(db, sessionId)).toEqual([{ title: inheritedTitle }]);
+	});
+});
+
+it("does not owe a copy when the plain metadata witness is also busy", async () => {
+	const sessionId = "clone-busy-witness-read";
+	await withClone(
+		sessionId,
+		async ({ db, emit }) => {
+			const sql = "SELECT 1 FROM session_meta WHERE session_id = ?";
+			const prepare = db.prepare.bind(db);
+			const busyWitness = mock(() => {
+				throw Object.assign(new Error("fixture busy witness"), {
+					code: "SQLITE_BUSY",
+				});
+			});
+			const read = spyOn(db, "prepare").mockImplementation((query) => {
+				if (query === sql) busyWitness();
+				return prepare(query);
+			});
+			const log = spyOn(logger, "log");
+			try {
+				await whileSessionStoreIsBusy(db, async () => {
+					await emit("session_start", startEvent);
+				});
+				read.mockRestore();
+				await emit("before_agent_start", beforeEvent);
+				expect(busyWitness).toHaveBeenCalledTimes(1);
+				expect(cloneSummaries(db, sessionId)).toEqual([]);
+				expect(
+					log.mock.calls.filter(([line]) =>
+						line.includes("clone-inheritance:"),
+					),
+				).toEqual([
+					[expect.stringContaining("run /ctx-wrapup to rebuild, or re-clone")],
+				]);
+			} finally {
+				read.mockRestore();
+				log.mockRestore();
+			}
+		},
+		"main",
+	);
+});
+
 it("keeps inheritance owed if admission COMMIT rolls back the copy", async () => {
 	const sessionId = "clone-rollback-admission";
 	await withClone(sessionId, async ({ db, emit, messages }) => {
@@ -625,9 +955,7 @@ it("does not owe inheritance for a busy metadata-only resume", async () => {
 					.filter(([line]) => line.includes("clone-inheritance:"))
 					.map(([line]) => line),
 			).toEqual([
-				expect.stringContaining(
-					`failed source=${cloneParent} dest=${sessionId} stage=copy-state`,
-				),
+				`[magic-context][pi] clone-inheritance: skipped source=${cloneParent} dest=${sessionId} because the store was busy and the session already has its own state`,
 			]);
 		} finally {
 			log.mockRestore();

@@ -527,6 +527,7 @@ const TEMPLATE_DATA = [
 "compaction-off transition: marker cleanup verified=\x01, removed=\x01 lineage(s)/\x01 row(s), retained=\x01, clearedSomething=\x01",
 "heuristics WILL RUN — reason=m0_hard_fold (drain folded into executed m[0] bust, scheduler=\x01), context=\x01%, turn=\x01",
 "[dreamer] \x01: skipped (map-memories: all pending mappings are in content-keyed retry backoff; no child started)",
+"clone-inheritance: skipped source=\x01 dest=\x01 because the store was busy and the session already has its own state\x020s,1s",
 "[magic-context] embedding endpoint blocked: embedding endpoint host \x01 is link-local / cloud metadata (blocked)",
 "DEGRADED PASS SQLITE_BUSY_OR_LOCKED: LKG unavailable (lkg_emergency_armed); refusing unreduced \x01-message input",
 "TRANSIENT STORAGE FAILURE SQLITE_BUSY_OR_LOCKED: LKG replay unavailable (\x01); refusing unreduced \x01-message input",

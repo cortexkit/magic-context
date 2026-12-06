@@ -78,6 +78,58 @@ function markSettled(progress: CloneProgress, sessionId: string): void {
 	progress.settled.add(sessionId);
 }
 
+type ActiveCloneWork = {
+	count: number;
+	shutdown?: ReturnType<typeof Promise.withResolvers<void>>;
+};
+const activeCloneWork = new Map<string, ActiveCloneWork>();
+
+export function beginPiCloneWork(sessionId: string): () => void {
+	let work = activeCloneWork.get(sessionId);
+	if (!work) {
+		work = { count: 0 };
+		activeCloneWork.set(sessionId, work);
+	}
+	const active = work;
+	active.count++;
+	return () => {
+		if (--active.count !== 0) return;
+		activeCloneWork.delete(sessionId);
+		if (!active.shutdown) return;
+		forgetPiCloneSession(sessionId);
+		active.shutdown.resolve();
+	};
+}
+
+function forgetPiCloneSession(sessionId: string): void {
+	cloneProgress.owed.delete(sessionId);
+	cloneProgress.settled.delete(sessionId);
+}
+
+export function clearPiCloneSession(
+	sessionId: string,
+): Promise<void> | undefined {
+	const active = activeCloneWork.get(sessionId);
+	// An in-flight pass may still need the owed copy or publish it on commit.
+	if (active) {
+		active.shutdown ??= Promise.withResolvers();
+		return active.shutdown.promise;
+	}
+	forgetPiCloneSession(sessionId);
+}
+
+function settleNonCloneTransition(ctx: CloneContextLike): void {
+	let sessionId: string | undefined;
+	try {
+		sessionId = ctx.sessionManager?.getSessionId?.();
+	} catch {
+		return;
+	}
+	// A switch is not shutdown: keep a copy already owed by an earlier event.
+	if (sessionId && !cloneProgress.owed.has(sessionId))
+		markSettled(cloneProgress, sessionId);
+}
+
 function entryId(entry: unknown): string | null {
 	if (entry === null || typeof entry !== "object") return null;
 	const id = (entry as { id?: unknown }).id;
@@ -273,16 +325,19 @@ export function registerPiCloneSessionTransitions(
 	deps: PiCloneInheritanceDeps,
 ): void {
 	on("session_switch", async (event, ctx) => {
-		if (event.reason !== "fork") return;
+		if (event.reason !== "fork") return settleNonCloneTransition(ctx);
 		await inheritPiCloneSession(event, ctx, deps, false, cloneProgress);
 	});
 	on("session_branch", async (event, ctx) => {
+		// Older Oh My Pi emits the branch without a reason. Its new transcript
+		// still has a parent header, which the first turn can read.
+		if (event.reason === undefined) return;
 		if (
 			event.reason !== "fork" &&
 			event.reason !== "branch" &&
 			event.reason !== "btw"
 		)
-			return;
+			return settleNonCloneTransition(ctx);
 		await inheritPiCloneSession(event, ctx, deps, false, cloneProgress);
 	});
 }
@@ -292,6 +347,7 @@ export function preparePiCloneSession(
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
 	sessionId: string,
+	assertCurrent?: () => void,
 ): ClonePlan | Promise<ClonePlan | null> | null {
 	const progress = cloneProgress;
 	if (progress.settled.has(sessionId)) return null;
@@ -303,6 +359,7 @@ export function preparePiCloneSession(
 		return null;
 	}
 	return pending.then((plan) => {
+		assertCurrent?.();
 		if (!plan && !progress.owed.has(sessionId))
 			markSettled(progress, sessionId);
 		return plan;
@@ -320,16 +377,19 @@ export function retryPiCloneBeforeAgentStart(
 ): Promise<void> | undefined {
 	const pending = preparePiCloneSession(ctx, deps, sessionId);
 	if (!pending) return;
-	return Promise.resolve(pending).then((plan) => {
-		const progress = cloneProgress;
-		if (!plan || progress.settled.has(sessionId)) return;
-		attemptStandaloneCopy(
-			progress.owed.get(sessionId) ?? plan,
-			ctx,
-			deps,
-			progress,
-		);
-	});
+	const finish = beginPiCloneWork(sessionId);
+	return Promise.resolve(pending)
+		.then((plan) => {
+			const progress = cloneProgress;
+			if (!plan || progress.settled.has(sessionId)) return;
+			attemptStandaloneCopy(
+				progress.owed.get(sessionId) ?? plan,
+				ctx,
+				deps,
+				progress,
+			);
+		})
+		.finally(finish);
 }
 
 /** The writer is held. Publish neither inheritance nor its marker before commit. */
@@ -386,20 +446,31 @@ async function inheritPiCloneSession(
 		);
 		return null;
 	}
-	const plan =
-		progress?.owed.get(destinationSessionId) ??
-		(await resolveClonePlan(event, ctx, deps, isStartup, destinationSessionId));
-	if (trackSessionId && progress?.settled.has(trackSessionId)) return null;
-	if (plan)
-		return attemptStandaloneCopy(
-			progress?.owed.get(destinationSessionId) ?? plan,
-			ctx,
-			deps,
-			progress,
-		);
-	if (progress && !progress.owed.has(destinationSessionId))
-		markSettled(progress, destinationSessionId);
-	return null;
+	const finish = progress && beginPiCloneWork(destinationSessionId);
+	try {
+		const plan =
+			progress?.owed.get(destinationSessionId) ??
+			(await resolveClonePlan(
+				event,
+				ctx,
+				deps,
+				isStartup,
+				destinationSessionId,
+			));
+		if (trackSessionId && progress?.settled.has(trackSessionId)) return null;
+		if (plan)
+			return attemptStandaloneCopy(
+				progress?.owed.get(destinationSessionId) ?? plan,
+				ctx,
+				deps,
+				progress,
+			);
+		if (progress && !progress.owed.has(destinationSessionId))
+			markSettled(progress, destinationSessionId);
+		return null;
+	} finally {
+		finish?.();
+	}
 }
 
 function resolveClonePlan(
@@ -524,24 +595,58 @@ function attemptStandaloneCopy(
 		progress &&
 		copy.kind === "failure" &&
 		copy.stage === "copy-state" &&
-		isTransientSqliteError(copy.error)
-	) {
-		if (progress.owed.has(destinationSessionId)) return null;
-		try {
-			const hadNoMetaAtBusy =
-				deps.db
-					.prepare("SELECT 1 FROM session_meta WHERE session_id = ?")
-					.get(destinationSessionId) == null;
-			if (hadNoMetaAtBusy || !plan.isStartup) {
-				progress.owed.set(destinationSessionId, { ...plan, hadNoMetaAtBusy });
-				return null;
-			}
-		} catch {
-			// Without proof this is a fresh destination, leave the original failure visible.
-		}
-	}
+		isTransientSqliteError(copy.error) &&
+		rememberBusyCopy(plan, deps, progress)
+	)
+		return null;
 	if (progress) markSettled(progress, destinationSessionId);
 	return publishCloneCopy(plan, deps, copy);
+}
+
+function rememberBusyCopy(
+	plan: ClonePlan,
+	deps: PiCloneInheritanceDeps,
+	progress: CloneProgress,
+): boolean {
+	const { destinationSessionId, sourceSessionId } = plan;
+	if (
+		progress.settled.has(destinationSessionId) ||
+		progress.owed.has(destinationSessionId)
+	)
+		return true;
+	let hadNoMetaAtBusy: boolean;
+	try {
+		hadNoMetaAtBusy =
+			deps.db
+				.prepare("SELECT 1 FROM session_meta WHERE session_id = ?")
+				.get(destinationSessionId) == null;
+	} catch {
+		// Without a witness, do not relax the destination guard.
+		return false;
+	}
+	if (hadNoMetaAtBusy || !plan.isStartup) {
+		progress.owed.set(destinationSessionId, { ...plan, hadNoMetaAtBusy });
+	} else {
+		markSettled(progress, destinationSessionId);
+		const writeLog = deps.writeLog ?? log;
+		logCloneStartFailureOnce(destinationSessionId, () =>
+			writeLog(
+				`[magic-context][pi] clone-inheritance: skipped source=${sourceSessionId} dest=${destinationSessionId} because the store was busy and the session already has its own state`,
+			),
+		);
+	}
+	return true;
+}
+
+/** Admission has rolled back, and the refused-pass bookkeeping has not run yet. */
+export function recordPiCloneAdmissionBusy(
+	plan: ClonePlan,
+	deps: PiCloneInheritanceDeps,
+	error: unknown,
+): void {
+	if (rememberBusyCopy(plan, deps, cloneProgress)) return;
+	markSettled(cloneProgress, plan.destinationSessionId);
+	publishCloneCopy(plan, deps, { kind: "failure", stage: "copy-state", error });
 }
 
 function publishCloneCopy(

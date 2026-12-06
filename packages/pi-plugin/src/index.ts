@@ -140,6 +140,7 @@ import { registerStandalonePluginMarker } from "@magic-context/core/standalone-p
 import { startHostStallProfilerSwitch } from "../../plugin/src/shared/host-stall-profiler";
 import packageMetadata from "../package.json";
 import {
+	clearPiCloneSession,
 	handlePiCloneSessionStart,
 	type PiCloneInheritanceDeps,
 	type PiCloneTransitionRegistrar,
@@ -3229,6 +3230,10 @@ async function startPiMagicContextRuntime(
 		// Headless runs do not launch background maintenance.
 		const SHUTDOWN_DRAIN_MS = 5_000;
 		const sessionId = resolveSessionId(ctx);
+		if (sessionId) {
+			const cloneDrain = clearPiCloneSession(sessionId);
+			if (cloneDrain) await cloneDrain;
+		}
 		// Stop this owner from admitting new Dreamer runs before snapshotting its
 		// in-flight work. A command that already started remains owner-tracked and
 		// is drained below; a later command fails instead of outliving shutdown.
