@@ -1497,6 +1497,7 @@ const TEMPLATE_DATA = [
 "WARN: [magic-context] v2 setup disabled by conflicting context hooks: \x01",
 "[auto-update-checker] Version was pinned by you; skipping auto-update",
 "[magic-context] host stall profiler disabled: sample interval changed",
+"flushed drops under a signed-thinking hold: stripping signed thinking",
 "latest-turn thinking recovery: cleared a rejection that names no turn",
 "Pi publication skipped reason=capture_failed; serving managed context",
 "rust compaction-marker drain: CAS lost; newer pending target retained",

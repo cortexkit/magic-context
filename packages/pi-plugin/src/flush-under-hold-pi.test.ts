@@ -10,6 +10,7 @@ import {
 	getTagsBySession,
 	queuePendingOp,
 } from "@magic-context/core/features/magic-context/storage";
+import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import {
 	raiseRewriteEpoch,
 	readUnservedRewrite,
@@ -165,6 +166,29 @@ describe("a /ctx-flush under a signed-thinking hold (Pi, Oh My Pi)", () => {
 				expect(s.f.permitted()).toBe(false);
 				expect(bust(s.f)).toBe(false);
 				expect(JSON.stringify(after)).toBe(JSON.stringify(held));
+			});
+
+			test(`${label}: with a saved-change record that cannot be read, the flush pass still rebuilds`, async () => {
+				const s = heldSession("unreadable", omp, direct);
+				await warmHeld(s);
+				// The owed rebuild neither consults nor writes such a document, so
+				// only the flush itself can lift the hold here.
+				expect(
+					updateReplayDocument(s.f.db, s.sid, (doc) => {
+						doc.version = 2;
+						doc.rewriteEpoch = "not a number";
+						return true;
+					}),
+				).toBe(true);
+				const tags = queue(s, "both");
+				await s.f.flush();
+				const first = await s.f.pass(10, s.openTurn);
+				expect(s.f.permitted()).toBe(true);
+				expect(bust(s.f)).toBe(true);
+				expectFlushRendered(first, tags, direct);
+				const second = await s.f.pass(10, s.openTurn);
+				expect(bust(s.f)).toBe(false);
+				expect(JSON.stringify(second)).toBe(JSON.stringify(first));
 			});
 
 			test(`${label}: a flush that dropped nothing does not hold back an older saved change`, async () => {

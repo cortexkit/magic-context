@@ -32,6 +32,7 @@ import * as persistedMeta from "../../features/magic-context/storage-meta-persis
 import { THINKING_BINDING_RECOVERY_FROZEN_PREFIX } from "../../features/magic-context/storage-meta-persisted";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { bumpProjectMemoryEpoch } from "../../features/magic-context/storage-project-state";
+import { updateReplayDocument } from "../../features/magic-context/storage-replay-document";
 import {
     raiseRewriteEpoch,
     readUnservedRewrite,
@@ -811,6 +812,25 @@ describe("a /ctx-flush under a signed-thinking hold (OpenCode 1 and 2)", () => {
             expect(after.bust).toBe(false);
             expect(JSON.stringify(after.messages)).toBe(JSON.stringify(held));
             expect(s.problems).toEqual([]);
+            finish();
+        }, 30_000);
+
+        it(`${host}: with a saved-change record that cannot be read, the flush pass still rebuilds`, async () => {
+            const { s } = await heldSession(host, "unreadable");
+            // The owed rebuild neither consults nor writes such a document, so
+            // only the flush itself can lift the hold here.
+            expect(
+                updateReplayDocument(s.db, s.sessionId, (doc) => {
+                    doc.version = 2;
+                    doc.rewriteEpoch = "not a number";
+                    return true;
+                }),
+            ).toBe(true);
+            const tags = queue(s, "both");
+            s.flush();
+            const first = await s.pass();
+            const second = await s.pass();
+            expectRebuilt(s, first, second, tags);
             finish();
         }, 30_000);
 
