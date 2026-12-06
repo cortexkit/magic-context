@@ -101,6 +101,7 @@ function plantAiTokenizer(packageDir: string, marker: number): void {
 interface LoaderResult {
     ok?: boolean;
     first?: boolean;
+    fit?: boolean;
     loadAttempted?: boolean;
     loaded?: boolean;
     tablePath?: string | null;

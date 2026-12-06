@@ -428,10 +428,10 @@ function getTokenizer(): TokenizerLike | undefined {
     tokenizerSyncAttempted = true;
     try {
         tokenizer = loadTokenizer();
-    } catch (error) {
-        // A preload can still import the installed package, so this warning is
-        // final only once a preload has already given up.
-        if (tokenizerLoadAttempted) warnTokenizerFallback(error);
+    } catch {
+        // Nothing is logged here: every host preloads the tokenizer at start,
+        // the preload can still import the installed package, and a preload
+        // that gives up logs the fallback warning itself.
     }
     return tokenizer;
 }
