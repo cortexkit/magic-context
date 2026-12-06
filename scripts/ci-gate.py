@@ -228,7 +228,7 @@ def main():
     parser.add_argument("sha")
     parser.add_argument("--branch")
     parser.add_argument("--timeout", type=float, default=7200)
-    parser.add_argument("--interval", type=float, default=10)
+    parser.add_argument("--interval", type=float, default=60)
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         parser.error("Expected a full commit SHA")
