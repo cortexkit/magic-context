@@ -1338,11 +1338,25 @@ describe("Pi Magic Context commands", () => {
 
 	it.each([
 		{ name: "full", changed: 7, kept: 6, starts: [1, 3, 5, 7, 9, 11] },
+		{
+			name: "full with lookahead",
+			changed: 7,
+			kept: 4,
+			readLength: 3,
+			starts: [1, 3, 5, 7, 9, 11],
+		},
 		{ name: "first pass", changed: 1, kept: 0, starts: [1, 3, 5, 7, 9, 11] },
 		{
 			name: "shifted position",
 			removed: 6,
 			kept: 4,
+			starts: [1, 3, 5, 7, 9, 11],
+		},
+		{
+			name: "shifted position in lookahead",
+			removed: 5,
+			kept: 2,
+			readLength: 3,
 			starts: [1, 3, 5, 7, 9, 11],
 		},
 		{
@@ -1352,7 +1366,23 @@ describe("Pi Magic Context commands", () => {
 			kept: 7,
 			starts: [3, 5, 7, 9, 11],
 		},
+		{
+			name: "range with lookahead",
+			args: "3-12",
+			changed: 9,
+			kept: 5,
+			readLength: 3,
+			starts: [3, 5, 7, 9, 11],
+		},
 		{ name: "stopped", stopAt: 9, changed: 5, kept: 4, starts: [1, 3, 5, 7] },
+		{
+			name: "stopped with lookahead",
+			stopAt: 9,
+			changed: 5,
+			kept: 2,
+			readLength: 3,
+			starts: [1, 3, 5, 7],
+		},
 	])("cuts and resumes at the verified pass boundary through /ctx-recomp ($name)", async (scenario) => {
 		const db = createDb();
 		const sessionId = `ses-recomp-prefix-${scenario.name.replaceAll(" ", "-")}`;
@@ -1360,6 +1390,11 @@ describe("Pi Magic Context commands", () => {
 		const entries = ctx.sessionManager.getBranch?.() as Array<{
 			message: { content: unknown };
 		}>;
+		const padding = " payload".repeat(240);
+		for (const [index, entry] of entries.entries()) {
+			const text = `message ${index + 1}${padding}`;
+			entry.message.content = index % 2 ? [{ type: "text", text }] : text;
+		}
 		const { pi, handlers, sent } = createMockPi();
 		const readStaging = () =>
 			db
@@ -1377,7 +1412,8 @@ describe("Pi Magic Context commands", () => {
 				changeOnCheck = false;
 				if (scenario.removed) entries.splice(scenario.removed - 1, 1);
 				if (scenario.changed)
-					entries[scenario.changed - 1].message.content = "Edited input";
+					entries[scenario.changed - 1].message.content =
+						`Edited input${padding}`;
 			}
 			return entries;
 		};
@@ -1424,7 +1460,7 @@ describe("Pi Magic Context commands", () => {
 											{ length: end - start + 1 },
 											(_, i) => {
 												const n = start + i;
-												return `<compartment start="${n}" end="${n}" title="Summary ${n}"><p1>Covered ${n}.</p1></compartment>`;
+												return `<compartment start="${n}" end="${n}" title="Summary ${n}"><p1>Covered ${n}; prompt ${userMessage.includes("Edited input") ? "saw" : "did not see"} the edit.</p1></compartment>`;
 											},
 										).join(
 											"",
@@ -1434,7 +1470,7 @@ describe("Pi Magic Context commands", () => {
 					},
 				},
 				historianModel: "anthropic/claude",
-				historianChunkTokens: 10_000,
+				historianChunkTokens: (scenario.readLength ?? 2) * 240 + 80,
 			});
 			const run = async () => {
 				const args = scenario.args ?? "";

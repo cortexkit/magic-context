@@ -60,15 +60,19 @@ import { invalidateAutoEmbedSession } from "./embed-session-state";
 import { describeHistorianPromptTrim, fitRecompHistorianPrompt } from "./historian-prompt-fit";
 import {
     beginHistorianInputAttempt,
+    clearUnverifiedKeptStaging,
     createHistorianInputCheck,
     discardStaleRecompInput,
     firstMismatchedHistorianInputWindow,
     forgetStagedHistorianInput,
     loadStagedHistorianInput,
+    RECOMP_INPUT_LEASE_LOST,
     rememberStagedHistorianInput,
-    resumedHistorianPassCount,
     retainStagedHistorianPass,
     stagedPassAtMismatch,
+    stagedPassAtWindowMismatch,
+    verifyStagedPromptPrefix,
+    withKeptStagingRestartNotice,
 } from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
 import {
@@ -440,6 +444,7 @@ function carryAlignedLiveTail(
     plan: AlignedTail,
 ): { compartments: CandidateCompartment[]; rows: CarriedRowsBySequence; end: number } | null {
     const tail = getCompartments(db, sessionId).filter((row) => row.sequence > plan.seam);
+    // The full row reader can reject malformed payloads that the endpoint read accepted.
     if (!tail.length || tail.length !== plan.count) return null;
     return {
         compartments: tail.map((row, index) =>
@@ -454,8 +459,8 @@ function getResumableFullStaging(
     db: Database,
     sessionId: string,
     rawMessageCount: number,
+    staging: RecompStaging | null,
 ): RecompStaging | null {
-    const staging = getRecompStaging(db, sessionId);
     let reason: string | null = null;
     if (getRecompPartialRange(db, sessionId)) {
         reason = "the staged passes were for a range rebuild";
@@ -490,6 +495,17 @@ const STAGING_REMOVED =
     "## Magic Recomp — Failed\n\nThe unfinished rebuild was removed because the session's history changed. Nothing was published.\nRun /ctx-recomp again.";
 
 export async function executeContextRecompInternal(deps: CompartmentRunnerDeps): Promise<string> {
+    let restarted = false;
+    const reply = await runContextRecomp(deps, () => {
+        restarted = true;
+    });
+    return restarted ? withKeptStagingRestartNotice(reply) : reply;
+}
+
+async function runContextRecomp(
+    deps: CompartmentRunnerDeps,
+    onRestart: () => void,
+): Promise<string> {
     const {
         client,
         db,
@@ -539,7 +555,18 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
 
     try {
         const rawMessageCount = getRawSessionMessageCount(sessionId);
-        const existingStaging = getResumableFullStaging(db, sessionId, rawMessageCount);
+        const readPublicationInput = deps.readRecompPublicationInput;
+        let staging = getRecompStaging(db, sessionId);
+        const keptInput = staging?.keptByCut
+            ? loadStagedHistorianInput(db, sessionId, !!readPublicationInput)
+            : undefined;
+        if (keptInput && !keptInput.keptByCut) {
+            if (!clearUnverifiedKeptStaging(db, sessionId, leaseHolderId))
+                return RECOMP_INPUT_LEASE_LOST;
+            staging = null;
+            onRestart();
+        }
+        const existingStaging = getResumableFullStaging(db, sessionId, rawMessageCount, staging);
         if (rawMessageCount <= 0) {
             return "## Magic Recomp\n\nNo raw history exists, so nothing was rebuilt.";
         }
@@ -586,12 +613,10 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         let passAttempt = 1;
         let hadModelFailureOrBudgetReduction = false;
         const resumed = existingStaging !== null;
-        const readPublicationInput = deps.readRecompPublicationInput;
-        const stagedInput = loadStagedHistorianInput(db, sessionId, !!readPublicationInput);
-        const initialPassCount = resumedHistorianPassCount(
-            stagedInput,
-            existingStaging?.passCount ?? 0,
-        );
+        const stagedInput =
+            (existingStaging && keptInput) ||
+            loadStagedHistorianInput(db, sessionId, !!readPublicationInput);
+        const initialPassCount = existingStaging?.passCount ?? 0;
         let passCount = initialPassCount;
         const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
@@ -604,18 +629,28 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                           onMessage: inputCheck.observe,
                       })
                     : null;
-            let failingIndex: number;
+            let failingIndex: number | undefined;
             if (stagedInput.windows && readPublicationInput) {
-                failingIndex = await firstMismatchedHistorianInputWindow(
+                const failingWindow = await firstMismatchedHistorianInputWindow(
                     readPublicationInput,
                     stagedInput.windows,
                 );
-                if (failingIndex < 0) return { ok: true as const, tagKeys };
+                if (failingWindow >= 0)
+                    failingIndex = stagedPassAtWindowMismatch(stagedInput, failingWindow);
             } else {
                 const mismatch = inputCheck.firstMismatch();
-                if (mismatch === undefined) return { ok: true as const, tagKeys };
-                failingIndex = stagedPassAtMismatch(stagedInput, mismatch);
+                if (mismatch !== undefined)
+                    failingIndex = stagedPassAtMismatch(stagedInput, mismatch);
             }
+            if (failingIndex === undefined && !stagedInput.keptByCut)
+                return { ok: true as const, tagKeys };
+            const cut = await verifyStagedPromptPrefix(
+                sessionId,
+                stagedInput,
+                failingIndex,
+                readPublicationInput,
+            );
+            if (cut === undefined) return { ok: true as const, tagKeys };
             return {
                 ok: false as const,
                 message: discardStaleRecompInput(
@@ -624,7 +659,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     leaseHolderId,
                     countInputMismatch,
                     stagedInput,
-                    failingIndex,
+                    cut,
                 ),
             };
         }
@@ -1138,6 +1173,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                         passCount,
                         candidateCompartments,
                         candidateFacts,
+                        stagedInput.keptByCut ? passCount : undefined,
                     );
                     return true;
                 })

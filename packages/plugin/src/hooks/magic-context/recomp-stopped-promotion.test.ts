@@ -9,6 +9,7 @@ import {
     clearRecompStaging,
     getCompartments,
     getRecompStaging,
+    markRecompStagingKept,
     saveRecompStagingPass,
 } from "../../features/magic-context/compartment-storage";
 import {
@@ -331,6 +332,110 @@ describe("stopped rebuild promotion", () => {
             expect(reads.every((read) => !read.locked)).toBe(true);
             expect(getCompartments(db, sessionId)[1]?.startMessageId).toBe("m4");
             expect(getRecompStaging(db, sessionId)?.lastEndMessage).toBe(2);
+        } finally {
+            db.close();
+        }
+    });
+
+    it.each([
+        {
+            name: "live",
+            update: "UPDATE compartments SET end_message_id = 'm5' WHERE session_id = ? AND sequence = 1",
+        },
+        {
+            name: "staged",
+            update: "UPDATE recomp_compartments SET end_message_id = 'm3' WHERE session_id = ?",
+        },
+    ])("replans when only a $name end message ID changes", ({ update }) => {
+        const db = seededDb(2);
+        const control = seededDb(2);
+        try {
+            control.prepare(update).run(sessionId);
+            const expected = withHost(control, hostOrdinals(), () =>
+                promoteWithHostReadsInLock(control, sessionId, holder, carry),
+            );
+            const exec = db.exec.bind(db);
+            let begins = 0;
+            spyOn(db, "exec").mockImplementation((sql) => {
+                if (sql === "BEGIN IMMEDIATE" && ++begins === 1) db.prepare(update).run(sessionId);
+                return exec(sql);
+            });
+            const actual = withHost(db, hostOrdinals(), () =>
+                promoteRecompStaging(db, sessionId, holder, carry),
+            );
+            expect(expected.result).toBe("would-shrink");
+            expect(actual.result).toBe(expected.result);
+            expect(begins).toBe(2);
+            expect(actual.reads.every(({ locked }) => !locked)).toBe(true);
+        } finally {
+            db.close();
+            control.close();
+        }
+    });
+
+    it("does not carry a tail with a row rejected by the full live row reader", () => {
+        const db = seededDb(2);
+        try {
+            // The plan's endpoint query accepts this row, but the live summary
+            // reader refuses a blob where the rendered tier must be text.
+            db.prepare(
+                "UPDATE compartments SET p1 = X'00' WHERE session_id = ? AND sequence = 1",
+            ).run(sessionId);
+            const { result } = withHost(db, hostOrdinals(), () =>
+                promoteRecompStaging(db, sessionId, holder, carry),
+            );
+            expect(result).toBe("would-shrink");
+        } finally {
+            db.close();
+        }
+    });
+
+    it.each([
+        "publish",
+        "carry",
+        "discard",
+        "clear",
+    ])("removes cut metadata on %s without publishing it as a fact", (action) => {
+        const db = seededDb(2);
+        const marker = "__mc_recomp_verified_prefix";
+        try {
+            markRecompStagingKept(db, sessionId, 1);
+            db.prepare(
+                "INSERT INTO recomp_facts (session_id, category, content, pass_number, created_at) VALUES (?, '__mc_recomp_future_metadata', 'opaque', 1, 0)",
+            ).run(sessionId);
+            expect(getRecompStaging(db, sessionId)).toMatchObject({
+                passCount: 1,
+                keptByCut: true,
+                facts: [{ category: "ARCHITECTURE", content: "Ignored staged fact" }],
+            });
+            if (action === "clear") clearRecompStaging(db, sessionId);
+            else {
+                const options =
+                    action === "carry"
+                        ? carry
+                        : action === "discard"
+                          ? { allowCarry: false, discardIfShort: true }
+                          : undefined;
+                const { result } = withHost(db, hostOrdinals(), () =>
+                    promoteRecompStaging(db, sessionId, holder, options),
+                );
+                if (action === "discard") expect(result).toBe("discarded");
+                else
+                    expect(result).toMatchObject({
+                        carriedCount: action === "carry" ? 2 : 0,
+                        facts: [{ category: "ARCHITECTURE", content: "Ignored staged fact" }],
+                    });
+            }
+            expect(
+                db
+                    .prepare(
+                        "SELECT category FROM recomp_facts WHERE category = ? UNION ALL SELECT category FROM session_facts WHERE category = ? UNION ALL SELECT category FROM memories WHERE category = ?",
+                    )
+                    .all(marker, marker, marker),
+            ).toEqual([]);
+            expect(
+                db.prepare("SELECT category FROM recomp_facts WHERE session_id = ?").all(sessionId),
+            ).toEqual([]);
         } finally {
             db.close();
         }

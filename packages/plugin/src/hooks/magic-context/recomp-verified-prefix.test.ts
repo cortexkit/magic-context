@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { acquireCompartmentLease } from "../../features/magic-context/compartment-lease";
 import {
     appendCompartments,
     getCompartments,
     getRecompPartialRange,
+    getRecompStaging,
+    saveRecompStagingPass,
 } from "../../features/magic-context/compartment-storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
@@ -12,7 +15,14 @@ import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import { executeContextRecompWithResult } from "./compartment-runner";
 import type { HiddenCompletionExecutor } from "./compartment-runner-types";
-import { setRawMessageProvider } from "./read-session-chunk";
+import {
+    discardStaleRecompInput,
+    loadStagedHistorianInput,
+    rememberStagedHistorianInput,
+    retainStagedHistorianPass,
+    stagedPassAtMismatch,
+} from "./historian-publication-input";
+import { readSessionChunk, setRawMessageProvider } from "./read-session-chunk";
 import type { RawMessage } from "./read-session-raw";
 
 const sessionId = "ses-verified-recomp-prefix";
@@ -21,6 +31,8 @@ const unchanged =
     "## Magic Recomp — Deferred\n\nRaw history changed while the historian was running. Your current history is unchanged. Run /ctx-recomp again to read the current messages.";
 const keptSix =
     "## Magic Recomp — Deferred\n\nRaw history changed while the historian was running. Kept 6 rebuilt summaries staged; your current history is unchanged, and running /ctx-recomp again with the same arguments continues from there.";
+const markerCategory = "__mc_recomp_verified_prefix";
+const padding = " payload".repeat(240);
 
 function staged(db: Database) {
     return db
@@ -54,26 +66,37 @@ function seedLive(db: Database, ranges: [number, number][]) {
     );
 }
 
-function fixture(textFor = (ordinal: number) => `Original text for message ${ordinal}`) {
+function fixture(
+    textFor = (ordinal: number) => `Original text for message ${ordinal}`,
+    readLength = 2,
+) {
     const raw: RawMessage[] = Array.from({ length: 17 }, (_, i) => ({
         id: `m${i + 1}`,
         ordinal: i + 1,
-        role: "user",
-        parts: [{ type: "text", text: textFor(i + 1) }],
+        role: readLength && i < 12 && i % 2 ? "assistant" : "user",
+        parts: [{ type: "text", text: textFor(i + 1) + (readLength ? padding : "") }],
     }));
     let beforeCheck: (() => void) | undefined;
+    function checkHook() {
+        const hook = beforeCheck;
+        beforeCheck = undefined;
+        hook?.();
+    }
     const unregister = setRawMessageProvider(sessionId, {
         readMessages: () => raw,
         iterateMessageRange: (start, end) => raw.slice(start - 1, end),
         readMessagePage: (after, limit, end) => {
-            const hook = beforeCheck;
-            beforeCheck = undefined;
-            hook?.();
+            checkHook();
             return raw.slice(after, Math.min(end, after + limit));
         },
     });
     const edit = (ordinal: number) => {
-        raw[ordinal - 1].parts = [{ type: "text", text: `Changed text for message ${ordinal}` }];
+        raw[ordinal - 1].parts = [
+            {
+                type: "text",
+                text: `Changed text for message ${ordinal}` + (readLength ? padding : ""),
+            },
+        ];
     };
     const remove = (ordinal: number) => {
         raw.splice(ordinal - 1, 1);
@@ -81,13 +104,22 @@ function fixture(textFor = (ordinal: number) => `Original text for message ${ord
             message.ordinal = index + 1;
         });
     };
+    const silenceRemaining = (after: number) => {
+        for (const message of raw.slice(after, 12)) message.parts = [];
+    };
     async function run(
         db: Database,
         {
             range,
             onCheck,
             stopAt,
-        }: { range?: { start: number; end: number }; onCheck?: () => void; stopAt?: number } = {},
+            windows,
+        }: {
+            range?: { start: number; end: number };
+            onCheck?: () => void;
+            stopAt?: number;
+            windows?: boolean;
+        } = {},
     ) {
         const starts: number[] = [];
         const prompts: string[] = [];
@@ -108,10 +140,13 @@ function fixture(textFor = (ordinal: number) => `Original text for message ${ord
                 if (start !== stopAt && (end === (range?.end ?? 12) || end + 1 === stopAt)) {
                     beforeCheck = onCheck;
                 }
+                const saw = [...prompt.matchAll(/Changed text for message (\d+)/g)].map((change) =>
+                    Number(change[1]),
+                );
                 const compartments = Array.from({ length: end - start + 1 }, (_, index) => {
                     const n = start + index;
-                    const text = prompt.includes(`Changed text for message ${n}`) ? "new" : "old";
-                    return `<compartment start="${n}" end="${n}" title="Summary ${n}"><p1>${text} summary for ${n}.</p1></compartment>`;
+                    const text = saw.includes(n) ? "new" : "old";
+                    return `<compartment start="${n}" end="${n}" title="Summary ${n}"><p1>${text} summary for ${n}; prompt saw edits at [${saw.join(",")}].</p1></compartment>`;
                 }).join("");
                 return {
                     text:
@@ -132,8 +167,16 @@ function fixture(textFor = (ordinal: number) => `Original text for message ${ord
                     sessionId,
                     hiddenCompletionExecutor: executor,
                     directory: process.cwd(),
-                    historianChunkTokens: 10_000,
+                    historianChunkTokens: readLength ? readLength * 240 + 80 : 10_000,
                     historianTimeoutMs: 1_000,
+                    ...(windows
+                        ? {
+                              readRecompPublicationInput: (from, to) => {
+                                  checkHook();
+                                  return raw.slice(from - 1, to);
+                              },
+                          }
+                        : {}),
                 },
                 { range },
             );
@@ -142,7 +185,7 @@ function fixture(textFor = (ordinal: number) => `Original text for message ${ord
             beforeCheck = undefined;
         }
     }
-    return { run, edit, remove, unregister };
+    return { run, edit, remove, silenceRemaining, unregister };
 }
 
 function memoryDb() {
@@ -151,11 +194,42 @@ function memoryDb() {
     return db;
 }
 
+function stagedInputFixture(db: Database, missingOrdinal?: number) {
+    const holder = "prefix-test-holder";
+    if (!acquireCompartmentLease(db, sessionId, holder)) throw new Error("lease fixture failed");
+    const input = loadStagedHistorianInput(db, sessionId, false);
+    const compartments = [1, 3, 5].map((start, sequence) => {
+        const row = {
+            sequence,
+            startMessage: start,
+            endMessage: start + 1,
+            startMessageId: `m${start}`,
+            endMessageId: `m${start + 1}`,
+            title: "Staged",
+            content: `Staged ${start}`,
+        };
+        const chunk = readSessionChunk(sessionId, 560, start, 13, { captureInputDigests: true });
+        const digests = new Map(chunk.inputDigests);
+        if (missingOrdinal !== undefined) digests.delete(missingOrdinal);
+        retainStagedHistorianPass(input, sequence + 1, { ...chunk, inputDigests: digests }, [row]);
+        return row;
+    });
+    const write = () => saveRecompStagingPass(db, sessionId, 3, compartments, []);
+    write();
+    rememberStagedHistorianInput(db, sessionId, input);
+    return {
+        input,
+        write,
+        discard: (index: number) =>
+            discardStaleRecompInput(db, sessionId, holder, () => false, input, index),
+    };
+}
+
 describe("verified rebuild prefix", () => {
     beforeEach(() => setHarness("opencode2"));
     afterEach(() => _resetHarnessForTesting());
 
-    it("keeps exactly three whole passes when pass four's covered lookahead changes and resumes with the same prompt", async () => {
+    it("keeps three whole passes when their prompts did not read the edited message", async () => {
         const source = fixture();
         const db = memoryDb();
         const uninterruptedDb = memoryDb();
@@ -172,13 +246,15 @@ describe("verified rebuild prefix", () => {
                 },
             });
             expect(first.starts).toEqual(allPassStarts);
-            expect(first.prompts[2]).toContain("Original text for message 7");
+            expect(first.prompts[2]).not.toContain("Original text for message 7");
             expect(first).toMatchObject({ published: false, message: keptSix });
             expect(getCompartments(db, sessionId)).toEqual(original);
             expect(before).toHaveLength(12);
             expect(staged(db)).toEqual(before.slice(0, 6));
             expect(factsBefore).toHaveLength(1);
-            expect(stagedFacts(db)).toEqual([]);
+            expect(stagedFacts(db)).toEqual([
+                expect.objectContaining({ category: markerCategory, pass_number: 3 }),
+            ]);
 
             const resumed = await source.run(db);
             expect(resumed.starts).toEqual([7, 9, 11]);
@@ -188,11 +264,200 @@ describe("verified rebuild prefix", () => {
             expect(uninterrupted.starts).toEqual(allPassStarts);
             expect(resumed.prompts[0]).toEqual(uninterrupted.prompts[3]);
             expect(live(db)).toEqual(live(uninterruptedDb));
+            expect(stagedFacts(db)).toEqual([]);
+            expect(resumed.prompts.join("\n")).not.toContain(markerCategory);
         } finally {
             source.unregister();
             db.close();
             uninterruptedDb.close();
         }
+    });
+
+    it("never keeps a pass missing a covered digest", () => {
+        const source = fixture();
+        const db = memoryDb();
+        try {
+            const { discard } = stagedInputFixture(db, 2);
+            expect(discard(2)).toBe(unchanged);
+            expect(staged(db)).toEqual([]);
+        } finally {
+            source.unregister();
+            db.close();
+        }
+    });
+
+    it.each([
+        "rows",
+        "record",
+    ])("does not keep staging when its %s changed before the cut", (change) => {
+        const source = fixture();
+        const db = memoryDb();
+        try {
+            const { discard, write } = stagedInputFixture(db);
+            if (change === "rows") write();
+            else
+                rememberStagedHistorianInput(
+                    db,
+                    sessionId,
+                    loadStagedHistorianInput(db, sessionId, true),
+                );
+            expect(discard(2)).toBe(unchanged);
+            expect(staged(db)).toEqual([]);
+        } finally {
+            source.unregister();
+            db.close();
+        }
+    });
+
+    it("charges a changed last input message to the pass that read it", () => {
+        const source = fixture();
+        const db = memoryDb();
+        try {
+            const { input, discard } = stagedInputFixture(db);
+            source.edit(4);
+            const cut = stagedPassAtMismatch(input, 4);
+            expect(cut).toBe(1);
+            expect(discard(cut)).toContain("Kept 1 rebuilt summary staged");
+            expect(staged(db).map((row) => row.end_message)).toEqual([2]);
+        } finally {
+            source.unregister();
+            db.close();
+        }
+    });
+
+    it("cannot reuse a cut record captured in the other input form", async () => {
+        const source = fixture();
+        const db = memoryDb();
+        try {
+            expect(
+                (await source.run(db, { windows: true, onCheck: () => source.edit(7) })).message,
+            ).toBe(keptSix);
+            source.edit(3);
+            const resumed = await source.run(db);
+            expect(resumed.starts).toEqual(allPassStarts);
+            expect(resumed.published).toBe(true);
+            expect(live(db)[2]?.p1).toContain("new summary for 3");
+        } finally {
+            source.unregister();
+            db.close();
+        }
+    });
+
+    it("checks only the kept record when a retry stops before rebuilding the cut suffix", async () => {
+        const source = fixture();
+        const db = memoryDb();
+        try {
+            expect((await source.run(db, { onCheck: () => source.edit(7) })).message).toBe(keptSix);
+            source.remove(7);
+            const resumed = await source.run(db, { stopAt: 7 });
+            expect(resumed.starts[0]).toBe(7);
+            expect(resumed.published).toBe(true);
+            expect(live(db).map((row) => row.endMessage)).toEqual([1, 2, 3, 4, 5, 6]);
+        } finally {
+            source.unregister();
+            db.close();
+        }
+    });
+
+    it.each([
+        false,
+        true,
+    ])("rechecks kept lookahead even if the retry stops before covering it (windows: %s)", async (windows) => {
+        const source = fixture(undefined, 3);
+        const db = memoryDb();
+        try {
+            const first = await source.run(db, { windows, onCheck: () => source.edit(7) });
+            expect(first.message).toContain("Kept 4 rebuilt summaries");
+            expect(first.prompts[1]).toContain("Original text for message 5");
+            source.edit(5);
+            const retry = await source.run(db, { windows, stopAt: 5 });
+            expect(retry.starts[0]).toBe(5);
+            expect(retry.published).toBe(false);
+            expect(retry.message).toContain("Kept 2 rebuilt summaries");
+            expect(staged(db).map((row) => row.end_message)).toEqual([1, 2]);
+            expect(live(db)).toEqual([]);
+        } finally {
+            source.unregister();
+            db.close();
+        }
+    });
+
+    it("discards a kept prefix that immediately stops again and cannot carry the live tail", async () => {
+        const source = fixture();
+        const db = memoryDb();
+        try {
+            seedLive(db, [[1, 12]]);
+            expect((await source.run(db, { onCheck: () => source.edit(7) })).message).toBe(keptSix);
+            expect(staged(db)[0]).toMatchObject({ pass_number: 6 });
+            expect(getRecompStaging(db, sessionId)?.passCount).toBe(3);
+            source.silenceRemaining(6);
+            const retry = await source.run(db);
+            expect(retry.starts).toEqual([]);
+            expect(retry.message).toContain("The unfinished rebuild was discarded.");
+            expect(retry.published).toBe(false);
+            expect(staged(db)).toEqual([]);
+            expect(stagedFacts(db)).toEqual([]);
+        } finally {
+            source.unregister();
+            db.close();
+        }
+    });
+
+    describe.each(["digests", "windows"])("lookahead in %s", (mode) => {
+        it.each([
+            { name: "full", changed: 7, expectedKept: 4, cutAt: 5 },
+            { name: "range", range: { start: 3, end: 12 }, changed: 9, expectedKept: 5, cutAt: 7 },
+            { name: "stopped", stopAt: 9, changed: 5, expectedKept: 2, cutAt: 3 },
+        ])("cuts at the pass that read the edit in a $name rebuild and reproduces every published row", async (scenario) => {
+            const source = fixture(undefined, 3);
+            const db = memoryDb();
+            const uninterruptedDb = memoryDb();
+            const { range, stopAt, changed, expectedKept, cutAt } = scenario;
+            const options = { range, stopAt, windows: mode === "windows" };
+            try {
+                if (range)
+                    for (const handle of [db, uninterruptedDb])
+                        seedLive(handle, [
+                            [1, 2],
+                            [3, 12],
+                            [13, 14],
+                        ]);
+                let before: ReturnType<typeof staged> = [];
+                const first = await source.run(db, {
+                    ...options,
+                    onCheck: () => {
+                        before = staged(db);
+                        source.edit(changed);
+                    },
+                });
+                expect(first.published).toBe(false);
+                expect(first.prompts[first.starts.indexOf(cutAt)]).toContain(
+                    `Original text for message ${changed}`,
+                );
+                expect(first.prompts[first.starts.indexOf(cutAt) - 1]).not.toContain(
+                    `Original text for message ${changed}`,
+                );
+                expect(staged(db)).toEqual(before.slice(0, expectedKept));
+                expect(first.message).toContain(
+                    `Kept ${expectedKept - (range ? 1 : 0)} rebuilt summaries`,
+                );
+
+                const resumed = await source.run(db, options);
+                const uninterrupted = await source.run(uninterruptedDb, options);
+                expect(resumed.published).toBe(true);
+                expect(uninterrupted.published).toBe(true);
+                expect(resumed.starts[0]).toBe(cutAt);
+                expect(resumed.prompts[0]).toEqual(
+                    uninterrupted.prompts[uninterrupted.starts.indexOf(cutAt)],
+                );
+                expect(live(db)).toEqual(live(uninterruptedDb));
+                expect(stagedFacts(db)).toEqual([]);
+            } finally {
+                source.unregister();
+                db.close();
+                uninterruptedDb.close();
+            }
+        });
     });
 
     it("retains the old reply and clears the whole stage when the first pass changes", async () => {
@@ -226,6 +491,9 @@ describe("verified rebuild prefix", () => {
             expect(third.message).toStartWith("## Magic Recomp — Failed");
             expect(third.message).toContain("Kept 2 rebuilt summaries");
             expect(staged(db).map((row) => row.end_message)).toEqual([1, 2]);
+            expect(stagedFacts(db)).toEqual([
+                expect.objectContaining({ category: markerCategory, pass_number: 1 }),
+            ]);
         } finally {
             source.unregister();
             db.close();
@@ -258,7 +526,9 @@ describe("verified rebuild prefix", () => {
             expect(result.starts).toEqual([3, 5, 7, 9, 11]);
             expect(result).toMatchObject({ published: false, message: keptSix });
             expect(staged(db)).toEqual(before.slice(0, 7));
-            expect(stagedFacts(db)).toEqual([]);
+            expect(stagedFacts(db)).toEqual([
+                expect.objectContaining({ category: markerCategory, pass_number: 3 }),
+            ]);
             expect(getRecompPartialRange(db, sessionId)).toEqual(marker!);
             expect(marker!).toEqual(range);
             const resumed = await source.run(db, { range });
@@ -373,21 +643,84 @@ describe("verified rebuild prefix", () => {
         }
     });
 
-    it("completes from the retained rows after restart using the stored pass count", async () => {
+    it.each([
+        { windows: false, pauseAgain: false },
+        { windows: true, pauseAgain: false },
+        { windows: false, pauseAgain: true },
+    ])("rebuilds the whole history after reopening a cut prefix ($windows, $pauseAgain)", async ({
+        windows,
+        pauseAgain,
+    }) => {
         const source = fixture();
+        const uninterruptedDb = memoryDb();
         const { dir, cleanup } = createTestTempDir("recomp-cut-restart-");
         const path = join(dir, "context.db");
         let db = new Database(path);
         try {
             initializeDatabase(db);
-            expect((await source.run(db, { onCheck: () => source.edit(7) })).message).toBe(keptSix);
+            seedLive(db, [[1, 12]]);
+            expect((await source.run(db, { windows, onCheck: () => source.edit(7) })).message).toBe(
+                keptSix,
+            );
+            expect(getRecompStaging(db, sessionId)).toMatchObject({
+                keptByCut: true,
+                passCount: 3,
+                facts: [],
+            });
+            if (pauseAgain) {
+                const paused = await source.run(db, { windows, stopAt: 9 });
+                expect(paused.message).toStartWith("## Magic Recomp — Paused");
+                expect(paused.starts).toContain(7);
+                expect(getRecompStaging(db, sessionId)).toMatchObject({
+                    keptByCut: true,
+                    passCount: 4,
+                });
+                expect(stagedFacts(db)).toContainEqual(
+                    expect.objectContaining({ category: markerCategory, pass_number: 4 }),
+                );
+            }
+            source.edit(3);
+            db.close();
+            db = new Database(path);
+            const resumed = await source.run(db, { windows });
+            expect(resumed.starts).toEqual(allPassStarts);
+            expect(resumed.message).toContain("could not be verified after a restart");
+            expect(resumed.message).toContain("Rebuilt 12 compartments across 6 historian passes");
+            expect(resumed.published).toBe(true);
+            expect((await source.run(uninterruptedDb, { windows })).published).toBe(true);
+            expect(live(db)).toEqual(live(uninterruptedDb));
+            expect(stagedFacts(db)).toEqual([]);
+        } finally {
+            source.unregister();
+            db.close();
+            uninterruptedDb.close();
+            cleanup();
+        }
+    });
+
+    it("still resumes an ordinary paused rebuild after reopening the store", async () => {
+        const source = fixture();
+        const { dir, cleanup } = createTestTempDir("recomp-pause-restart-");
+        const path = join(dir, "context.db");
+        let db = new Database(path);
+        try {
+            initializeDatabase(db);
+            seedLive(db, [[1, 12]]);
+            expect((await source.run(db, { stopAt: 5 })).message).toStartWith(
+                "## Magic Recomp — Paused",
+            );
+            expect(getRecompStaging(db, sessionId)).toMatchObject({
+                keptByCut: false,
+                passCount: 2,
+            });
+            source.edit(3);
             db.close();
             db = new Database(path);
             const resumed = await source.run(db);
-            expect(resumed.starts).toEqual([7, 9, 11]);
-            expect(resumed.message).toContain("across 9 historian passes");
+            expect(resumed.starts).toEqual([5, 7, 9, 11]);
             expect(resumed.published).toBe(true);
-            expect(getCompartments(db, sessionId)).toHaveLength(12);
+            // A plain pause is a known limit: its input digests do not survive a restart.
+            expect(live(db)[2]?.p1).toContain("old summary for 3");
         } finally {
             source.unregister();
             db.close();
@@ -395,8 +728,50 @@ describe("verified rebuild prefix", () => {
         }
     });
 
-    it("records statements and replies for unchanged full, range, and stopped rebuilds", async () => {
+    it("restarts an unverified range at its original start without touching the live flanks", async () => {
         const source = fixture();
+        const { dir, cleanup } = createTestTempDir("recomp-range-cut-restart-");
+        const path = join(dir, "context.db");
+        let db = new Database(path);
+        const uninterruptedDb = memoryDb();
+        const range = { start: 3, end: 12 };
+        try {
+            initializeDatabase(db);
+            for (const handle of [db, uninterruptedDb])
+                seedLive(handle, [
+                    [1, 2],
+                    [3, 12],
+                    [13, 14],
+                ]);
+            const cut = await source.run(db, {
+                range,
+                windows: true,
+                onCheck: () => source.edit(9),
+            });
+            expect(cut.message).toBe(keptSix);
+            expect(getRecompPartialRange(db, sessionId)).toEqual(range);
+            source.edit(3);
+            db.close();
+            db = new Database(path);
+            const retry = await source.run(db, { range, windows: true });
+            expect(retry.starts).toEqual([3, 5, 7, 9, 11]);
+            expect(retry.message).toContain("could not be verified after a restart");
+            expect(retry.message).toContain("using 5 historian passes");
+            expect(retry.published).toBe(true);
+            expect((await source.run(uninterruptedDb, { range, windows: true })).published).toBe(
+                true,
+            );
+            expect(live(db)).toEqual(live(uninterruptedDb));
+        } finally {
+            source.unregister();
+            db.close();
+            uninterruptedDb.close();
+            cleanup();
+        }
+    });
+
+    it("records statements and replies for unchanged full, range, and stopped rebuilds", async () => {
+        const source = fixture(undefined, 0);
         const dbs = [memoryDb(), memoryDb(), memoryDb()];
         try {
             const transcripts = [];

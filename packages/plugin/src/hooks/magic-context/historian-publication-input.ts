@@ -1,13 +1,18 @@
 import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment-lease";
-import { clearRecompStaging } from "../../features/magic-context/compartment-storage";
+import {
+    clearRecompStaging,
+    markRecompStagingKept,
+} from "../../features/magic-context/compartment-storage";
 import { incrementHistorianFailure } from "../../features/magic-context/storage";
 import type { ToolExpansionMap } from "../../shared/historian-tool-template";
 import type { Database } from "../../shared/sqlite";
 import {
     digestHistorianInputMessage,
     matchesRenderedHistorianInput,
+    RAW_SESSION_TAG_KEY_PAGE_SIZE,
     type ReadHistorianInputRange,
     type SessionChunk,
+    visitRawSessionMessagesAsync,
 } from "./read-session-chunk";
 import type { RawMessage } from "./read-session-raw";
 
@@ -93,14 +98,14 @@ type StagedPass = {
     number: number;
     firstSequence: number;
     firstOrdinal: number;
-    lastOrdinal: number;
+    promptInput: HistorianInputWindow;
     complete: boolean;
 };
 type StagedInput = {
     digests: MessageInputDigests;
     windows: HistorianInputWindow[] | null;
     passes: StagedPass[];
-    keptPassCount?: number;
+    keptByCut: boolean;
 };
 type StagedInputRecord = { lastRowId: number; input: StagedInput };
 const stagedInputDigests = new WeakMap<Database, Map<string, StagedInputRecord>>();
@@ -119,14 +124,14 @@ export function loadStagedHistorianInput(
     rendered: boolean,
 ): StagedInput {
     const previous = stagedInputDigests.get(db)?.get(sessionId);
-    // Digests do not survive a restart. Summaries from a different process use
-    // the same endpoint and coverage checks as before.
+    // Paused staging still uses endpoint checks after a restart. A cut prefix
+    // instead needs the matching record from the handle that kept it.
     if (previous && previous.lastRowId === lastStagingRowId(db, sessionId)) {
         if ((previous.input.windows !== null) === rendered) return previous.input;
     } else {
         forgetStagedHistorianInput(db, sessionId);
     }
-    return { digests: new Map(), windows: rendered ? [] : null, passes: [] };
+    return { digests: new Map(), windows: rendered ? [] : null, passes: [], keptByCut: false };
 }
 
 export function retainStagedHistorianPass(
@@ -137,13 +142,20 @@ export function retainStagedHistorianPass(
     expandTools?: ToolExpansionMap,
 ): void {
     const first = summaries[0];
-    const last = summaries.at(-1);
-    if (!first || !last) return;
-    let complete = true;
+    if (!first) return;
+    const expected = chunk.inputDigests ?? new Map<number, string>();
+    let complete: boolean;
     if (input.windows) {
         input.windows.push(retainHistorianInputWindow(chunk, summaries, expandTools));
+        complete = expected.size === chunk.endIndex - chunk.startIndex + 1;
     } else {
         complete = retainHistorianInputDigests(input.digests, chunk, summaries, expandTools);
+        let next = chunk.startIndex;
+        for (const { startMessage, endMessage } of summaries) {
+            for (; next < startMessage; next++) if (!expected.has(next)) complete = false;
+            next = endMessage + 1;
+        }
+        for (; next <= chunk.endIndex; next++) if (!expected.has(next)) complete = false;
     }
     // Staging is rewritten each pass, so a row's pass_number records the most
     // recent write, not the pass that produced the summary.
@@ -151,22 +163,86 @@ export function retainStagedHistorianPass(
         number,
         firstSequence: first.sequence,
         firstOrdinal: first.startMessage,
-        lastOrdinal: last.endMessage,
+        promptInput: { start: chunk.startIndex, end: chunk.endIndex, expected, expandTools },
         complete,
     });
-    delete input.keptPassCount;
 }
 
 export function stagedPassAtMismatch(input: StagedInput, ordinal: number): number {
-    return input.passes.findIndex(
-        (pass) => pass.firstOrdinal <= ordinal && ordinal <= pass.lastOrdinal,
-    );
+    // A summary may depend on lookahead beyond its coverage. Start at the
+    // earliest prompt that could have included the changed message.
+    return input.passes.findIndex((pass) => pass.promptInput.end >= ordinal);
 }
 
-export function resumedHistorianPassCount(input: StagedInput, storedCount: number): number {
-    // Kept rows are left untouched. After a restart their pass numbers still
-    // describe the last staging write; the message offset still comes from the kept rows.
-    return input.keptPassCount ?? storedCount;
+export function stagedPassAtWindowMismatch(input: StagedInput, windowIndex: number): number {
+    // The window check reports a failed window, not a position. Its first
+    // covered message is the earliest position a checked digest can refer to.
+    const ordinal = input.passes[windowIndex]?.firstOrdinal;
+    return ordinal === undefined ? -1 : stagedPassAtMismatch(input, ordinal);
+}
+
+export async function verifyStagedPromptPrefix(
+    sessionId: string,
+    input: StagedInput,
+    failingIndex: number | undefined,
+    readRange?: ReadHistorianInputRange,
+): Promise<number | undefined> {
+    // Only check full prompt input when it could keep rows on a conflict or
+    // when the run is about to publish rows previously kept by a cut. The
+    // ordinary publication check still uses the messages being summarized.
+    const count = failingIndex ?? (input.keptByCut ? input.passes.length : 0);
+    for (let index = 0; index < count; index++) {
+        const prompt = input.passes[index].promptInput;
+        if (readRange) {
+            if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+            if (!matchesHistorianInputWindow(readRange, prompt)) return index;
+        } else {
+            const remaining = new Map(prompt.expected);
+            await visitRawSessionMessagesAsync(
+                sessionId,
+                prompt.start,
+                prompt.end,
+                (message) => {
+                    if (
+                        remaining.get(message.ordinal) ===
+                        digestHistorianInputMessage(message, prompt.expandTools)
+                    ) {
+                        remaining.delete(message.ordinal);
+                    }
+                    return true;
+                },
+                {
+                    pageSize: RAW_SESSION_TAG_KEY_PAGE_SIZE,
+                    yieldBetweenPages: true,
+                },
+            );
+            if (remaining.size > 0) return index;
+        }
+    }
+    return failingIndex;
+}
+
+export const RECOMP_INPUT_LEASE_LOST =
+    "## Magic Recomp — Skipped\n\nThe rebuild no longer holds its publication lease. No history was replaced.";
+
+export function clearUnverifiedKeptStaging(
+    db: Database,
+    sessionId: string,
+    leaseHolderId: string,
+): boolean {
+    const cleared = db
+        .transaction(() => {
+            if (!isCompartmentLeaseHeld(db, sessionId, leaseHolderId)) return false;
+            clearRecompStaging(db, sessionId);
+            return true;
+        })
+        .immediate();
+    if (cleared) forgetStagedHistorianInput(db, sessionId);
+    return cleared;
+}
+
+export function withKeptStagingRestartNotice(reply: string): string {
+    return `${reply}\n\nThe kept part could not be verified after a restart or reload, so this rebuild started again from the beginning.`;
 }
 
 export function rememberStagedHistorianInput(
@@ -216,20 +292,20 @@ export function discardStaleRecompInput(
     input: StagedInput,
     failingIndex: number,
 ): string {
-    let kept: { lastRowId: number; pass: StagedPass; failingPass: StagedPass } | undefined;
+    let kept: { lastRowId: number; failingPass: StagedPass } | undefined;
     let cleared = false;
     const message = db
         .transaction(() => {
             if (!isCompartmentLeaseHeld(db, sessionId, leaseHolderId)) {
-                return "## Magic Recomp — Skipped\n\nThe rebuild no longer holds its publication lease. No history was replaced.";
+                return RECOMP_INPUT_LEASE_LOST;
             }
             const first = input.passes[0];
             const preceding = input.passes[failingIndex - 1];
             const failingPass = input.passes[failingIndex];
             const record = stagedInputDigests.get(db)?.get(sessionId);
             let keptCount = 0;
-            // A pass is kept when every message its staged summaries cover still
-            // matches. Lookahead belongs to the later pass that summarizes it.
+            // A kept summary must come from a prompt whose messages still
+            // match, including the lookahead the model used to choose its boundary.
             if (
                 first?.number === 1 &&
                 preceding &&
@@ -245,7 +321,8 @@ export function discardStaleRecompInput(
                 db.prepare("DELETE FROM recomp_facts WHERE session_id = ?").run(sessionId);
                 const lastRowId = lastStagingRowId(db, sessionId);
                 if (lastRowId !== undefined) {
-                    kept = { lastRowId, pass: preceding, failingPass };
+                    markRecompStagingKept(db, sessionId, preceding.number);
+                    kept = { lastRowId, failingPass };
                     keptCount = failingPass.firstSequence - first.firstSequence;
                 }
             }
@@ -263,13 +340,13 @@ export function discardStaleRecompInput(
         })
         .immediate();
     if (kept) {
-        const { lastRowId, pass, failingPass } = kept;
+        const { lastRowId, failingPass } = kept;
         for (const ordinal of input.digests.keys()) {
             if (ordinal >= failingPass.firstOrdinal) input.digests.delete(ordinal);
         }
         input.windows?.splice(failingIndex);
         input.passes.splice(failingIndex);
-        input.keptPassCount = pass.number;
+        input.keptByCut = true;
         stagedInputDigests.get(db)?.set(sessionId, { lastRowId, input });
     } else if (cleared) {
         forgetStagedHistorianInput(db, sessionId);
