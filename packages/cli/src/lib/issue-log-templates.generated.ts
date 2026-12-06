@@ -2107,6 +2107,7 @@ const TEMPLATE_DATA = [
 "LKG snapshot slices failed verification; slot cleared",
 "protected-tail migration seed fell back to ordinal 1:",
 "registered context handler (tagging + drops + nudges)",
+"session_start: todo state read skipped (storage busy)",
 "WARN: message_end: persist session_meta usage failed:",
 "[\x01] primary: model not found, retrying with suggestion",
 "injected \x01 facts into message[0] (no compartments yet)",
