@@ -2,12 +2,12 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import * as storage from "@magic-context/core/features/magic-context/storage";
-import * as decisionLog from "@magic-context/core/features/magic-context/transform-decision-log";
 import {
 	getTagsBySession,
 	queuePendingOp,
 	updateTagStatus,
 } from "@magic-context/core/features/magic-context/storage";
+import * as decisionLog from "@magic-context/core/features/magic-context/transform-decision-log";
 import {
 	captureSlot,
 	getSlot,

@@ -98,7 +98,10 @@ async function waitForNoOmpDaemon(): Promise<void> {
 }
 
 interface Session {
-	start(extra?: Partial<PiRpcClientOptions>, wait?: boolean): Promise<PiRpcClient>;
+	start(
+		extra?: Partial<PiRpcClientOptions>,
+		wait?: boolean,
+	): Promise<PiRpcClient>;
 	/** Sends one prompt and returns the request bodies it produced. */
 	turn(rpc: PiRpcClient, message: string): Promise<Body[]>;
 	queue(responses: unknown[]): void;
@@ -129,7 +132,11 @@ async function withSession(name: string, run: (s: Session) => Promise<void>) {
 		return {
 			usage,
 			content: [
-				{ type: "thinking", thinking: `THINK ${answers}`, signature: `SIG${answers}` },
+				{
+					type: "thinking",
+					thinking: `THINK ${answers}`,
+					signature: `SIG${answers}`,
+				},
 				{ type: "text", text: `RT_DONE ${answers}` },
 			],
 		} as never;
@@ -259,117 +266,126 @@ const loggedSessions = (log: string) => [
 ];
 
 describe(`OMP ${hostVersion}: rich-text rows across processes`, () => {
-	test(
-		ownedSessions
-			? "a second process opened on a session another live process owns continues in its own copy; a drop there does not apply to the first"
-			: "two processes open on one session share it; the other process sends the drop's placeholder",
-		async () => {
-			await withSession("two", async (s) => {
-				const one = await s.start();
-				for (const text of ["RT_FIRST", RICH, "RT_SECOND"])
-					await s.turn(one, text);
-				const first = await s.state(one);
-				const two = await s.start({ hostArgs: ["--session", first.sessionFile] }, false);
-				await s.turn(two, "RT_TWO_FIRST");
-				const second = await s.state(two);
-				await s.turn(one, "RT_ONE_AGAIN");
-				const tag = tagOf(s.bodies(), "RT_RICH_A");
-				expect(tag).toBeDefined();
-				await dropAndFlush(s, two, tag as string);
-				const twoAfter = await s.turn(two, "RT_TWO_AFTER_DROP");
-				const oneAfter = await s.turn(one, "RT_ONE_AFTER_OTHER_DROP");
-				const placeholder = `[dropped §${tag}§]`;
-				expect(userTexts(twoAfter.at(-1))).toContain(placeholder);
-				const sessions = loggedSessions(s.logText());
-				const sibling = readFileSync(second.sessionFile, "utf8").split("\n");
-				const header = sibling
-					.map((line) => {
-						try {
-							return JSON.parse(line) as Record<string, unknown>;
-						} catch {
-							return undefined;
-						}
-					})
-					.find((entry) => entry?.type === "session");
-				// What the second process's own copy starts with, for the record.
-				console.info(
-					`two processes: first=${JSON.stringify(first)} second=${JSON.stringify(second)} logged=${JSON.stringify(sessions)} siblingHeader=${JSON.stringify(header)?.slice(0, 400)} cloneLines=${JSON.stringify(s.logText().split("\n").filter((line) => /clone|inherit/i.test(line)).map((line) => line.slice(0, 240)))} twoFirstUsers=${JSON.stringify(userTexts(s.bodies().find((body) => userTexts(body).some((text) => text.includes("RT_TWO_FIRST")))).map((text) => text.slice(0, 60)))}`,
-				);
-				if (ownedSessions) {
-					expect(second.sessionId).not.toBe(first.sessionId);
-					expect(second.sessionFile).not.toBe(first.sessionFile);
-					expect(sessions).toContain(first.sessionId);
-					expect(sessions).toContain(second.sessionId);
-					// The first process's session holds no drop: it sends its own
-					// message as before.
-					const texts = userTexts(oneAfter.at(-1));
-					expect(texts).not.toContain(placeholder);
-					expect(texts.some((text) => text.includes("RT_RICH_A"))).toBe(true);
-				} else {
-					expect(second.sessionId).toBe(first.sessionId);
-					const texts = userTexts(oneAfter.at(-1));
-					expect(texts).toContain(placeholder);
-					expect(texts.some((text) => text.includes("RT_RICH_A"))).toBe(false);
-				}
-			});
-		},
-		900_000,
-	);
+	test(ownedSessions
+		? "a second process opened on a session another live process owns continues in its own copy; a drop there does not apply to the first"
+		: "two processes open on one session share it; the other process sends the drop's placeholder", async () => {
+		await withSession("two", async (s) => {
+			const one = await s.start();
+			for (const text of ["RT_FIRST", RICH, "RT_SECOND"])
+				await s.turn(one, text);
+			const first = await s.state(one);
+			const two = await s.start(
+				{ hostArgs: ["--session", first.sessionFile] },
+				false,
+			);
+			await s.turn(two, "RT_TWO_FIRST");
+			const second = await s.state(two);
+			await s.turn(one, "RT_ONE_AGAIN");
+			const tag = tagOf(s.bodies(), "RT_RICH_A");
+			expect(tag).toBeDefined();
+			await dropAndFlush(s, two, tag as string);
+			const twoAfter = await s.turn(two, "RT_TWO_AFTER_DROP");
+			const oneAfter = await s.turn(one, "RT_ONE_AFTER_OTHER_DROP");
+			const placeholder = `[dropped §${tag}§]`;
+			expect(userTexts(twoAfter.at(-1))).toContain(placeholder);
+			const sessions = loggedSessions(s.logText());
+			const sibling = readFileSync(second.sessionFile, "utf8").split("\n");
+			const header = sibling
+				.map((line) => {
+					try {
+						return JSON.parse(line) as Record<string, unknown>;
+					} catch {
+						return undefined;
+					}
+				})
+				.find((entry) => entry?.type === "session");
+			// What the second process's own copy starts with, for the record.
+			console.info(
+				`two processes: first=${JSON.stringify(first)} second=${JSON.stringify(second)} logged=${JSON.stringify(sessions)} siblingHeader=${JSON.stringify(header)?.slice(0, 400)} cloneLines=${JSON.stringify(
+					s
+						.logText()
+						.split("\n")
+						.filter((line) => /clone|inherit/i.test(line))
+						.map((line) => line.slice(0, 240)),
+				)} twoFirstUsers=${JSON.stringify(userTexts(s.bodies().find((body) => userTexts(body).some((text) => text.includes("RT_TWO_FIRST")))).map((text) => text.slice(0, 60)))}`,
+			);
+			if (ownedSessions) {
+				expect(second.sessionId).not.toBe(first.sessionId);
+				expect(second.sessionFile).not.toBe(first.sessionFile);
+				expect(sessions).toContain(first.sessionId);
+				expect(sessions).toContain(second.sessionId);
+				// The first process's session holds no drop: it sends its own
+				// message as before.
+				const texts = userTexts(oneAfter.at(-1));
+				expect(texts).not.toContain(placeholder);
+				expect(texts.some((text) => text.includes("RT_RICH_A"))).toBe(true);
+			} else {
+				expect(second.sessionId).toBe(first.sessionId);
+				const texts = userTexts(oneAfter.at(-1));
+				expect(texts).toContain(placeholder);
+				expect(texts.some((text) => text.includes("RT_RICH_A"))).toBe(false);
+			}
+		});
+	}, 900_000);
 
 	// Before 19.4.2 no message has a rich copy, so the first-pass comparison
 	// does not run; the changed-byte case is a rich-host case.
 	for (const changed of richHost ? [false, true] : [false])
-		test(
-			changed
-				? "after a restart, kept reasoning goes from the first message whose bytes differ from the saved request"
-				: "after a restart, kept reasoning in front of bytes identical to the saved request is kept",
-			async () => {
-				await withSession(changed ? "restart-changed" : "restart", async (s) => {
-					const rpc = await s.start();
-					const before: Body[] = [];
-					for (const text of ["RT_FIRST", RICH, "RT_SECOND", "RT_THIRD"])
-						before.push(...(await s.turn(rpc, text)));
-					const last = before.at(-1);
-					const keptBefore = keptSignatures(last);
-					expect(keptBefore.length).toBeGreaterThan(1);
-					const { sessionFile } = await s.state(rpc);
-					await rpc.shutdown();
-					if (changed) {
-						// One byte of a typed message that kept reasoning stands
-						// behind, changed while the host is stopped.
-						const file = readFileSync(sessionFile, "utf8");
-						expect(file.split("RT_SECOND").length).toBeGreaterThan(1);
-						writeFileSync(sessionFile, file.replaceAll("RT_SECOND", "RT_SECONd"));
-					}
-					const again = await s.start({ hostArgs: ["--session", sessionFile] });
-					const after = await s.turn(again, "RT_AFTER_RESTART");
-					const firstAfter = after[0];
-					const keptAfter = keptSignatures(firstAfter);
-					const log = s.logText();
-					console.info(
-						`restart${changed ? " (one byte changed)" : ""}: kept before ${JSON.stringify(keptBefore)}, kept after ${JSON.stringify(keptAfter)}; ${JSON.stringify(log.split("\n").filter((line) => line.includes("first pass of this process")).map((line) => line.slice(-160)))}`,
-					);
-					if (!changed) {
-						// Every block kept before the restart is kept, and so is the
-						// one in the reply to the last request before it.
-						expect(keptAfter.slice(0, keptBefore.length)).toEqual(keptBefore);
-						expect(keptAfter.length).toBe(keptBefore.length + 1);
-						return;
-					}
-					// Reasoning made in front of the changed message stays; from
-					// it on, every kept block goes.
-					const messages = firstAfter?.messages ?? [];
-					const changedAt = messages.findIndex(
-						(message) =>
-							message.role === "user" && textOf(message.content).includes("RT_SECONd"),
-					);
-					expect(changedAt).toBeGreaterThan(0);
-					expect(keptSignatures({ messages: messages.slice(changedAt) })).toEqual([]);
-					const kept = keptSignatures({ messages: messages.slice(0, changedAt) });
-					expect(kept.length).toBeGreaterThan(0);
-					expect(keptBefore.slice(0, kept.length)).toEqual(kept);
-				});
-			},
-			900_000,
-		);
+		test(changed
+			? "after a restart, kept reasoning goes from the first message whose bytes differ from the saved request"
+			: "after a restart, kept reasoning in front of bytes identical to the saved request is kept", async () => {
+			await withSession(changed ? "restart-changed" : "restart", async (s) => {
+				const rpc = await s.start();
+				const before: Body[] = [];
+				for (const text of ["RT_FIRST", RICH, "RT_SECOND", "RT_THIRD"])
+					before.push(...(await s.turn(rpc, text)));
+				const last = before.at(-1);
+				const keptBefore = keptSignatures(last);
+				expect(keptBefore.length).toBeGreaterThan(1);
+				const { sessionFile } = await s.state(rpc);
+				await rpc.shutdown();
+				if (changed) {
+					// One byte of a typed message that kept reasoning stands
+					// behind, changed while the host is stopped.
+					const file = readFileSync(sessionFile, "utf8");
+					expect(file.split("RT_SECOND").length).toBeGreaterThan(1);
+					writeFileSync(sessionFile, file.replaceAll("RT_SECOND", "RT_SECONd"));
+				}
+				const again = await s.start({ hostArgs: ["--session", sessionFile] });
+				const after = await s.turn(again, "RT_AFTER_RESTART");
+				const firstAfter = after[0];
+				const keptAfter = keptSignatures(firstAfter);
+				const log = s.logText();
+				console.info(
+					`restart${changed ? " (one byte changed)" : ""}: kept before ${JSON.stringify(keptBefore)}, kept after ${JSON.stringify(keptAfter)}; ${JSON.stringify(
+						log
+							.split("\n")
+							.filter((line) => line.includes("first pass of this process"))
+							.map((line) => line.slice(-160)),
+					)}`,
+				);
+				if (!changed) {
+					// Every block kept before the restart is kept, and so is the
+					// one in the reply to the last request before it.
+					expect(keptAfter.slice(0, keptBefore.length)).toEqual(keptBefore);
+					expect(keptAfter.length).toBe(keptBefore.length + 1);
+					return;
+				}
+				// Reasoning made in front of the changed message stays; from
+				// it on, every kept block goes.
+				const messages = firstAfter?.messages ?? [];
+				const changedAt = messages.findIndex(
+					(message) =>
+						message.role === "user" &&
+						textOf(message.content).includes("RT_SECONd"),
+				);
+				expect(changedAt).toBeGreaterThan(0);
+				expect(keptSignatures({ messages: messages.slice(changedAt) })).toEqual(
+					[],
+				);
+				const kept = keptSignatures({ messages: messages.slice(0, changedAt) });
+				expect(kept.length).toBeGreaterThan(0);
+				expect(keptBefore.slice(0, kept.length)).toEqual(kept);
+			});
+		}, 900_000);
 });

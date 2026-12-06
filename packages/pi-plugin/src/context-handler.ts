@@ -593,11 +593,11 @@ import {
 	applyPiStoredStateToReplay,
 	PiReplayStoreUnreadableError,
 } from "./replay-stored-state-pi";
+import { reportPiResendThinkingRemoved } from "./resend-thinking-report-pi";
 import {
 	finishPiRichTextReplay,
 	finishPiRichTextRows,
 } from "./rich-text-release-pi";
-import { reportPiResendThinkingRemoved } from "./resend-thinking-report-pi";
 import {
 	type PiRichTextRowsSnapshot,
 	piRichTextPlainMismatchLine,

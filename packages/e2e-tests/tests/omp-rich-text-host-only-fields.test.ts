@@ -72,7 +72,11 @@ const responses = {
 	compat: { supportsDeveloperRole: true, supportsImageDetailOriginal: false },
 	supportsComputerUse: false,
 };
-const codex = { ...responses, api: "openai-codex-responses", provider: "openai-codex" };
+const codex = {
+	...responses,
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+};
 
 /** A session as the host holds it: two turns, one with a tool call. */
 function session(): Record<string, unknown>[] {
@@ -86,7 +90,12 @@ function session(): Record<string, unknown>[] {
 		content: [
 			{ type: "thinking", thinking: "plan", thinkingSignature: "sig-1" },
 			{ type: "text", text: "reading" },
-			{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a" } },
+			{
+				type: "toolCall",
+				id: "call_1",
+				name: "read",
+				arguments: { path: "a" },
+			},
 		],
 	});
 	return [
@@ -213,13 +222,16 @@ describe(`Oh My Pi ${hostVersion}: fields the first-pass comparison leaves out`,
 	// A steered message is wrapped in the host's interjection notice, so the
 	// flag is part of what the request carries for that row; the record of
 	// sent bytes counts it (rich-text-sent-bytes-pi.ts).
-	test.if(richHost)("the steering flag changes the bytes sent for a row", () => {
-		const messages = session();
-		const steered = session();
-		(steered[4] as Record<string, unknown>).steering = true;
-		const plain = requests(messages);
-		const wrapped = requests(steered);
-		for (const provider of Object.keys(plain))
-			expect(wrapped[provider]).not.toBe(plain[provider]);
-	});
+	test.if(richHost)(
+		"the steering flag changes the bytes sent for a row",
+		() => {
+			const messages = session();
+			const steered = session();
+			(steered[4] as Record<string, unknown>).steering = true;
+			const plain = requests(messages);
+			const wrapped = requests(steered);
+			for (const provider of Object.keys(plain))
+				expect(wrapped[provider]).not.toBe(plain[provider]);
+		},
+	);
 });
