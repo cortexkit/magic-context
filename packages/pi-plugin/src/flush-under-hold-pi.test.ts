@@ -126,9 +126,8 @@ function expectFlushRendered(
 		expect(JSON.stringify(request)).toContain(`[dropped §${tags.text}§]`);
 	if (tags.tool !== undefined) {
 		const placeholder = `[dropped §${tags.tool}§]`;
-		// The issue 1041 rule is unchanged: the call keeps its real arguments,
-		// except on Anthropic's own API, where nothing is decided and the marker
-		// stays.
+		// The call keeps its real arguments, except on Anthropic's own API,
+		// where nothing is decided and the marker stays.
 		expect(argsOf(request)).toEqual(
 			direct ? { dropped: placeholder } : { code },
 		);
