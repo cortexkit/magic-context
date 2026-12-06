@@ -17,23 +17,30 @@ import {
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
 import {
+	addProcessedImageStrippedIds,
 	getOverflowState,
 	recordOverflowDetected,
 	resetEmergencyRecoveryRegistryForTest,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
+import * as operations from "@magic-context/core/hooks/magic-context/apply-operations";
+import * as emergencyDrop from "@magic-context/core/hooks/magic-context/emergency-drop";
 import { EmergencyFailClosedError } from "@magic-context/core/hooks/magic-context/emergency-fail-closed";
 import * as formatting from "@magic-context/core/hooks/magic-context/read-session-formatting";
+import { UNKNOWN_FIT_RATIO } from "@magic-context/core/hooks/magic-context/tokenizer-calibration";
 import {
 	_resetHarnessForTesting,
 	setHarness,
 } from "@magic-context/core/shared/harness";
 import * as logger from "@magic-context/core/shared/logger";
+import type { TranscriptPart } from "@magic-context/core/shared/transcript";
 import {
 	__test,
 	clearContextHandlerSession,
 	recordPiLiveModel,
 	registerPiContextHandler,
+	signalPiPendingMaterialization,
 } from "./context-handler";
+import * as cleanup from "./heuristic-cleanup-pi";
 import { resolvePiWindowGeometry } from "./pi-context-limit";
 import * as recovery from "./pi-overflow-recovery";
 import { handlePiProviderFailure } from "./provider-error-recovery-pi";
@@ -220,40 +227,51 @@ function logged(log: ReturnType<typeof spyOn>, text: string): string[] {
 const recoveryImagePrefix = "iVBORw0KGgoAAAA";
 const recoveryImageLengths = [300_000, 360_000, 420_000];
 
+function imageToolPair(callId: string, lengths: number[], timestamp: number) {
+	const toolName = "generate_image";
+	return [
+		assistantToolCall(callId, toolName, { subject: callId }, timestamp),
+		{
+			role: "toolResult" as const,
+			toolCallId: callId,
+			toolName,
+			content: [
+				{ type: "text" as const, text: `Generated ${callId}` },
+				...lengths.map((length) => ({
+					type: "image" as const,
+					mimeType: "image/png",
+					data: recoveryImagePrefix.repeat(length / recoveryImagePrefix.length),
+				})),
+			],
+			isError: false,
+			timestamp: timestamp + 1,
+		},
+	];
+}
+
+function imageToolTag(db: ReturnType<typeof createTestDb>, callId: string) {
+	const tag = getTagsBySession(db, sessionId).find(
+		(tag) => tag.type === "tool" && tag.messageId === callId,
+	);
+	if (!tag) throw new Error(`missing tool tag for ${callId}`);
+	return tag;
+}
+
 async function observeRecoveryImageAccounting() {
 	const messages = [userMessage("Compare the images", 1)];
 	for (const [i, length] of recoveryImageLengths.entries()) {
-		const callId = `image-${i}`;
-		messages.push(
-			assistantToolCall(callId, "generate_image", { index: i }, i * 2 + 2),
-			{
-				...toolResultMessage(callId, `Generated image ${i}`, i * 2 + 3),
-				role: "toolResult" as const,
-				toolCallId: callId,
-				toolName: "generate_image",
-				content: [
-					{ type: "text" as const, text: `Generated image ${i}` },
-					{
-						type: "image" as const,
-						mimeType: "image/png",
-						data: recoveryImagePrefix.repeat(
-							length / recoveryImagePrefix.length,
-						),
-					},
-				],
-				isError: false,
-			},
-		);
+		messages.push(...imageToolPair(`image-${i}`, [length], i * 2 + 2));
 	}
 	messages.push(userMessage("Which one is clearer?", 8));
 	const f = fixture(messages);
 	try {
 		await armProviderOverflow(f);
-		const queued = getTagsBySession(f.db, sessionId).find(
-			(tag) => tag.type === "tool" && tag.messageId === "image-0",
+		queuePendingOp(
+			f.db,
+			sessionId,
+			imageToolTag(f.db, "image-0").tagNumber,
+			"drop",
 		);
-		if (!queued) throw new Error("missing image tool tag to queue");
-		queuePendingOp(f.db, sessionId, queued.tagNumber, "drop");
 
 		let writeDepth = 0;
 		let begins = 0;
@@ -349,6 +367,199 @@ it("logs the recovery image-accounting stage with image and byte counts", async 
 	const { stages } = await observeRecoveryImageAccounting();
 	expect(stages).toHaveLength(1);
 	expect(stages[0]).toMatch(/elapsed=\d+\.\dms images=3 bytes=1080000$/);
+});
+
+function imageCreditFixture(lengths = recoveryImageLengths) {
+	return fixture([
+		userMessage("Compare the images", 1),
+		...imageToolPair("album", lengths, 2),
+		...imageToolPair("cover", [240_000], 4),
+		assistantToolCall("notes", "read", { path: "notes.txt" }, 6),
+		toolResultMessage("notes", "The largest image has the best detail", 7),
+		userMessage("Which one is clearer?", 8),
+	]);
+}
+
+function observePlannerImageCredit() {
+	const spy = spyOn(cleanup, "applyPiHeuristicCleanup");
+	return {
+		read: () =>
+			spy.mock.calls.map(([, , , , options]) => {
+				const tokens = options.emergency?.toolImageTokens;
+				return tokens && Object.fromEntries(tokens);
+			}),
+		clear: () => spy.mockClear(),
+		restore: () => spy.mockRestore(),
+	};
+}
+
+it("keeps none of a queued three-image result's credit in the emergency planner map", async () => {
+	const f = imageCreditFixture();
+	const maps = observePlannerImageCredit();
+	try {
+		await armProviderOverflow(f);
+		maps.clear();
+		queuePendingOp(
+			f.db,
+			sessionId,
+			imageToolTag(f.db, "album").tagNumber,
+			"drop",
+		);
+		await f.run(40_000);
+		expect(maps.read()).toEqual([{ cover: 168_035 }]);
+	} finally {
+		maps.restore();
+		f.close();
+	}
+});
+
+it("subtracts only the middle image's credit when it is replaced during the drain", async () => {
+	const f = imageCreditFixture();
+	const maps = observePlannerImageCredit();
+	const apply = operations.applyPendingOperations;
+	const drain = spyOn(operations, "applyPendingOperations");
+	try {
+		await armProviderOverflow(f);
+		maps.clear();
+		const album = imageToolTag(f.db, "album").tagNumber;
+		queuePendingOp(
+			f.db,
+			sessionId,
+			imageToolTag(f.db, "notes").tagNumber,
+			"drop",
+		);
+		let replaced = false;
+		// Queued drops replace whole results. Edit one real result slot at the
+		// same seam to exercise the planner with its other images still present.
+		drain.mockImplementation((...args) => {
+			const applied = apply(...args);
+			const images = args[2]
+				.get(album)
+				?.mutationParts?.map(({ part }) => part as TranscriptPart)
+				.filter((part) => (part.imageTokens?.() ?? 0) > 0);
+			replaced = images?.[1]?.replaceWithSentinel("[image replaced]") ?? false;
+			return applied;
+		});
+		await f.run(40_000);
+		expect(replaced).toBe(true);
+		expect(maps.read()).toEqual([{ album: 210_035 + 294_035, cover: 168_035 }]);
+	} finally {
+		drain.mockRestore();
+		maps.restore();
+		f.close();
+	}
+});
+
+it("excludes already stripped processed images from the emergency planner map", async () => {
+	const f = imageCreditFixture();
+	const maps = observePlannerImageCredit();
+	try {
+		await armProviderOverflow(f);
+		maps.clear();
+		expect(addProcessedImageStrippedIds(f.db, sessionId, ["entry-3"])).toBe(
+			true,
+		);
+		await f.run(40_000);
+		expect(maps.read()).toEqual([{ cover: 168_035 }]);
+	} finally {
+		maps.restore();
+		f.close();
+	}
+});
+
+it("credits a queued result's images to the planner as mass already removed", async () => {
+	const plan = spyOn(emergencyDrop, "planEmergencyDrop");
+	async function removedMass(lengths: number[]) {
+		const f = imageCreditFixture(lengths);
+		try {
+			await armProviderOverflow(f);
+			queuePendingOp(
+				f.db,
+				sessionId,
+				imageToolTag(f.db, "album").tagNumber,
+				"drop",
+			);
+			plan.mockClear();
+			await f.run(40_000);
+			expect(plan).toHaveBeenCalledTimes(1);
+			return plan.mock.calls[0]?.[0].removedThisPassTokens ?? 0;
+		} finally {
+			f.close();
+		}
+	}
+	try {
+		// Keep the same result slots and replacement text, varying only the
+		// image lengths that the pre-drain snapshot sees.
+		const smallImages = await removedMass([300, 600, 900]);
+		const withImages = await removedMass(recoveryImageLengths);
+		expect(withImages - smallImages).toBeCloseTo(
+			(210_035 + 252_035 + 294_035 - (245 + 455 + 665)) * UNKNOWN_FIT_RATIO,
+		);
+	} finally {
+		plan.mockRestore();
+	}
+});
+
+it("does not snapshot the pre-drain mass when no drop is queued", async () => {
+	const f = imageCreditFixture();
+	const snapshot = spyOn(cleanup, "snapshotPiEmergencyServedMass");
+	const plan = spyOn(emergencyDrop, "planEmergencyDrop");
+	try {
+		await armProviderOverflow(f);
+		await f.run(40_000);
+		expect(plan).toHaveBeenCalledTimes(1);
+		expect(snapshot).not.toHaveBeenCalled();
+	} finally {
+		plan.mockRestore();
+		snapshot.mockRestore();
+		f.close();
+	}
+});
+
+it("logs image bytes at fixed visual cost on an ordinary force-band pass", async () => {
+	const f = imageCreditFixture();
+	const maps = observePlannerImageCredit();
+	const log = spyOn(logger, "sessionLog");
+	try {
+		await f.run(40_000);
+		maps.clear();
+		log.mockClear();
+		await f.run(97_000);
+		expect(maps.read()).toEqual([{ album: 3_600, cover: 1_200 }]);
+		const stages = logged(
+			log,
+			"heuristic cleanup stage: stage=imageAccounting ",
+		);
+		expect(stages).toHaveLength(1);
+		expect(stages[0]).toMatch(/images=4 bytes=1320000$/);
+	} finally {
+		log.mockRestore();
+		maps.restore();
+		f.close();
+	}
+});
+
+it("does not account for images when only routine heuristics run", async () => {
+	const f = imageCreditFixture();
+	const heuristics = spyOn(cleanup, "applyPiHeuristicCleanup");
+	const log = spyOn(logger, "sessionLog");
+	try {
+		await f.run(40_000);
+		heuristics.mockClear();
+		log.mockClear();
+		signalPiPendingMaterialization(sessionId, "user_flush");
+		await f.run(40_000);
+		expect(
+			heuristics.mock.calls.map(([, , , , options]) => options.routine),
+		).toEqual([true]);
+		expect(
+			logged(log, "heuristic cleanup stage: stage=imageAccounting "),
+		).toEqual([]);
+	} finally {
+		log.mockRestore();
+		heuristics.mockRestore();
+		f.close();
+	}
 });
 
 it("refuses a recovery request over the whole window when no historian run can summarize more (issue 889)", async () => {
