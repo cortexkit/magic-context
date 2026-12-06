@@ -133,20 +133,25 @@ test("stated limit (a resent request while the store cannot be read): the writer
 			return read(db, id);
 		});
 		let out: Message[];
+		let decisions: number;
 		try {
-			out = await underWriterLock(f, path, () =>
-				f.pass(0, [
-					...input,
-					{
-						role: "user",
-						timestamp: start + 9,
-						content: [{ type: "text", text: "NEW TAIL" }],
-					},
-				]),
-			);
+			// A resend that removes no reasoning records no rewrite.
+			({ out, decisions } = await resendDecisions(session, () =>
+				underWriterLock(f, path, () =>
+					f.pass(0, [
+						...input,
+						{
+							role: "user",
+							timestamp: start + 9,
+							content: [{ type: "text", text: "NEW TAIL" }],
+						},
+					]),
+				),
+			));
 		} finally {
 			unreadable.mockRestore();
 		}
+		expect(decisions).toBe(0);
 		const logs = f.logs.join("\n");
 		expect(logs).toContain(
 			"the store could not be read for a resent request: disk I/O error; resending the saved request as this process saved it",
