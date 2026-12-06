@@ -232,6 +232,51 @@ test("none of 98 rows an old-release checkpoint hid returns after the next check
     }
 }, 60000);
 
+for (const olderFinishesFirst of [true, false]) {
+    test(`overlapping fixture cleanup restores only after ${olderFinishesFirst ? "the newer test" : "the timed-out test"} finishes`, async () => {
+        const originalPath = process.env.OPENCODE_DB;
+        const originalClock = Date.now;
+        const older = await oc2ContextFixture(11590, options);
+        const olderPath = process.env.OPENCODE_DB;
+        const resume = Promise.withResolvers<void>();
+        const lateBody = (async () => {
+            try {
+                await resume.promise;
+            } finally {
+                await older.cleanup();
+            }
+        })();
+        let newer: Fixture | undefined;
+        try {
+            // Bun can start the next test while the timed-out body is still
+            // suspended. Reproduce that ordering without timing out this test.
+            newer = await oc2ContextFixture(11591, options);
+            const newerPath = process.env.OPENCODE_DB;
+            const newerClock = Date.now();
+            expect(newerPath).not.toBe(olderPath);
+            const before = await newer.pass();
+            if (olderFinishesFirst) {
+                resume.resolve();
+                await lateBody;
+                expect(newer.db.prepare("SELECT 1 AS ok").get()).toEqual({ ok: 1 });
+                expect(process.env.OPENCODE_DB).toBe(newerPath);
+                expect(Date.now()).toBe(newerClock);
+                expect((await newer.pass()).bytes).toBe(before.bytes);
+            } else {
+                await newer.cleanup();
+                expect(older.db.prepare("SELECT 1 AS ok").get()).toEqual({ ok: 1 });
+            }
+        } finally {
+            resume.resolve();
+            await lateBody;
+            await newer?.cleanup();
+        }
+        expect(process.env.OPENCODE_DB).toBe(originalPath);
+        expect(Date.now).toBe(originalClock);
+        expect(() => older.db.prepare("SELECT 1").get()).toThrow("Cannot use a closed database");
+    }, 60000);
+}
+
 test("a notice the old release kept sending stays through the next checkpoint and its permitted rebuild", async () => {
     const f = await oc2ContextFixture(11551, options);
     try {
