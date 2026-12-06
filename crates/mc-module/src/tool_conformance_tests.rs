@@ -1,15 +1,17 @@
 //! The published kit runs against real bound Handler dispatch, in-process.
-//! With kit 0.15.13, every preset runs these 23 cases:
+//! The adapter requires each supported case to pass, including the live
+//! `tool-catalog-tools/v1` and `tool-catalog-direct/v1` probes:
 //! user_commands_catalog; role_describe_{shape,cacheable};
 //! catalog_{schemas_flat,schemas_portable,reply_valid,modes_valid,
 //! emits_events_boolean,schema_digest_stable,digest_only,
-//! unknown_preset_refused,listed_presets_served,notice_templates};
+//! unknown_preset_refused,listed_presets_served,notice_templates,
+//! tools_narrowed,tools_refused,direct_narrowed,direct_refused};
 //! system_text_{digests_match_text,preflight_digest_stable,facts_legacy_omitted};
 //! terminal_frame_on_{success,refusal}; call_key_{malformed_refused,
 //! well_formed_accepted}; schema_pin_{current_accepted,malformed_refused};
 //! fork_calls_honour_marker.
 //!
-//! The 45 skipped cases are: every reply_custody_* (12); user_commands_{
+//! The skipped cases include every reply_custody_* case; user_commands_{
 //! reply,repeat,codemode_refused,flow_refused,accepted_late};
 //! call_mode_matches_catalog; catalog_{capability_filter_matches_describe,
 //! filter_preserves_plan_item,model_malformed_refused,filter_model_refused,
@@ -302,6 +304,10 @@ async fn check(preset: &'static str, compacting: bool) {
         "catalog_digest_only",
         "catalog_unknown_preset_refused",
         "catalog_listed_presets_served",
+        "catalog_tools_narrowed",
+        "catalog_tools_refused",
+        "catalog_direct_narrowed",
+        "catalog_direct_refused",
         "system_text_digests_match_text",
         "system_text_preflight_digest_stable",
         // Callers omit facts for a provider without system-text-facts/v1;
@@ -375,6 +381,65 @@ async fn worker() {
 #[tokio::test]
 async fn reader() {
     check("reader", true).await;
+}
+
+#[tokio::test]
+async fn catalog_selection_does_not_change_tool_call_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let subject = Subject {
+        preset: "head",
+        compacting: true,
+    };
+    let instance = subject.spawn(dir.path()).await.unwrap();
+    let route = subject
+        .route(&instance, &subject.plain_stamp())
+        .await
+        .unwrap();
+    let calls = [
+        json!({"name": "ctx_search", "arguments": {"query": "conformance", "sources": ["note"]}}),
+        json!({"name": "ctx_note", "arguments": {"action": "read"}}),
+    ];
+    let mut baseline = Vec::new();
+    for call in &calls {
+        let response = route.request(call.clone()).await.unwrap();
+        let [ObservedFrame::Response(reply)] = response.frames.as_slice() else {
+            panic!("expected a successful tool reply to {call}");
+        };
+        assert_ne!(reply["isError"], true, "{reply}");
+        assert!(!reply["content"].as_array().unwrap().is_empty());
+        baseline.push(reply.clone());
+    }
+
+    let catalog = route
+        .request(json!({"name": "tool.catalog", "arguments": {"params": {
+            "compacting": true, "tools": ["ctx_note", "ctx_search"], "direct": ["ctx_note"],
+        }}}))
+        .await
+        .unwrap();
+    let [ObservedFrame::Response(catalog)] = catalog.frames.as_slice() else {
+        panic!("expected a narrowed catalog");
+    };
+    assert_eq!(catalog["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["tools"][0]["name"], "ctx_note");
+    // Search is selected but not offered directly to the model. Remove Note
+    // from the selection entirely and verify neither call's reply changes.
+    let catalog = route
+        .request(json!({"name": "tool.catalog", "arguments": {"params": {
+            "compacting": true, "tools": ["ctx_search"], "direct": [],
+        }}}))
+        .await
+        .unwrap();
+    let [ObservedFrame::Response(catalog)] = catalog.frames.as_slice() else {
+        panic!("expected an empty direct catalog");
+    };
+    assert_eq!(catalog["tools"], json!([]));
+    for (call, expected) in calls.into_iter().zip(baseline) {
+        let response = route.request(call.clone()).await.unwrap();
+        let [ObservedFrame::Response(reply)] = response.frames.as_slice() else {
+            panic!("catalog selection unexpectedly blocked {call}");
+        };
+        assert_eq!(reply, &expected, "{call}");
+    }
 }
 #[tokio::test]
 async fn tools_only() {

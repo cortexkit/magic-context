@@ -174,7 +174,7 @@ fn example_config_json() -> Value {
 
 /// The example config as the catalog resolves it. The examples carry no
 /// guidance override, so the override's digest must be absent.
-fn example_catalog_config() -> CatalogConfig {
+pub(super) fn example_catalog_config() -> CatalogConfig {
     let config = &example_config_json()["config"];
     assert!(config["guidance_override_sha256"].is_null());
     let surface = |value: &Value| match value.as_str() {
@@ -235,6 +235,8 @@ fn every_example_request_gets_exactly_the_pinned_answer_bytes() {
     for (name, request, expected) in examples {
         let actual = tool_catalog::catalog_answer_bytes(&request, &config)
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let answer: Value = serde_json::from_slice(&actual).unwrap();
+        assert!(answer.get("capability_guides").is_none(), "{name}");
         assert!(
             actual == expected,
             "{name}: served\n{}\npinned\n{}",
@@ -658,6 +660,8 @@ fn role_describe_advertises_compacting_preflight() {
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
             cortexkit_role_tool_provider::STOP_SESSION_V1,
+            "tool-catalog-tools/v1",
+            "tool-catalog-direct/v1",
         ])
     );
 }

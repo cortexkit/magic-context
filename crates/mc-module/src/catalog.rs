@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 use cortexkit_persona::{FactsShape, GuidanceSet, RenderLimits};
 use cortexkit_role_compaction::wire::Refusal;
 use cortexkit_role_tool_provider::catalog::{self, CatalogRequest, SystemTextItem};
-use cortexkit_role_tool_provider::{errors, ops, PROVIDES};
+use cortexkit_role_tool_provider::{errors, ops, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -60,9 +60,9 @@ const TEXT_REQUIRED_TOOLS: [&str; 3] = ["ctx_expand", "ctx_search", "ctx_note"];
 pub(crate) const FROZEN_CTX_REDUCE_SCHEMA_DIGEST: &str =
     "69c7dd3393dc8af19386eb80f849df7a1943126bfe1a14769bfff1182b88abf6";
 
-/// The params a tool item may carry: the role's shared vocabulary plus `model`
-/// and a compacting hint for preflight requests.
-const TOOL_PARAMS: [&str; 6] = [
+/// Keep the same list in unknown-param refusals so existing requests still
+/// receive the same diagnostic. The catalog selectors are validated separately.
+const LEGACY_TOOL_PARAMS: [&str; 6] = [
     "scope",
     "tool_descs",
     "exclude",
@@ -382,6 +382,15 @@ impl CatalogError {
         }
     }
 
+    fn invalid_selector(error: subc_protocol::ErrorBody) -> Self {
+        let field = error
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["field"].as_str())
+            .expect("catalog selector refusals name the invalid field");
+        Self::invalid(field, error.message)
+    }
+
     /// The refusal the caller gets: the role's `invalid_request` naming the
     /// field, or `internal_error` for a build defect.
     pub(crate) fn into_refusal(self) -> Refusal {
@@ -413,6 +422,8 @@ pub fn role_describe_bytes() -> Result<Vec<u8>, CatalogError> {
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
         cortexkit_role_tool_provider::STOP_SESSION_V1.to_owned(),
+        CATALOG_TOOLS.to_owned(),
+        CATALOG_DIRECT.to_owned(),
     ];
     jcs_bytes(&json!({
         "majors": [{
@@ -483,13 +494,24 @@ fn catalog_answer_with_tools(
             "a lab child uses only the dreamer preset",
         ));
     }
-    let served_names: BTreeSet<String> = match lab {
+    let available: Vec<&str> = match lab {
         Some(tools) => tools
             .iter()
-            .map(|tool| tool["name"].as_str().expect("lab tool name").to_owned())
+            .map(|tool| tool["name"].as_str().expect("lab tool name"))
             .collect(),
-        None => served.iter().map(|tool| tool.name.clone()).collect(),
+        None => served.iter().map(|tool| tool.name.as_str()).collect(),
     };
+    let has_selection =
+        request.params.contains_key("tools") || request.params.contains_key("direct");
+    let (served_names, codemode_only) = if has_selection {
+        select_catalog_tools(&request.params, &available)?
+    } else {
+        (
+            available.iter().map(|name| (*name).to_owned()).collect(),
+            BTreeSet::new(),
+        )
+    };
+    let narrowed = has_selection && served_names.len() < available.len();
     let own = own_tool_names(&request, &served_names);
     if request.composition.is_some() && own != served_names {
         return Err(CatalogError::invalid(
@@ -522,13 +544,18 @@ fn catalog_answer_with_tools(
         content.insert("composition_digest".to_string(), json!(digest));
     }
     let surface = tool_surface(&request.params, config);
-    let tools = match lab {
+    let mut tools = match lab {
         Some(tools) => tools.to_vec(),
         None => served
             .iter()
             .map(|tool| catalog_tool(tool, surface, compacting, config))
             .collect::<Result<Vec<_>, _>>()?,
     };
+    if narrowed {
+        tools.retain(|tool| {
+            served_names.contains(tool["name"].as_str().expect("catalog tool name"))
+        });
+    }
     content.insert("tools".to_string(), Value::Array(tools));
     if config.user_commands && compacting && preset == Preset::Head {
         let declared = catalog::CatalogAnswer::new("", "").with_user_commands(vec![
@@ -554,12 +581,27 @@ fn catalog_answer_with_tools(
             .get("compacting")
             .and_then(Value::as_bool)
             .unwrap_or(compacting);
-        let text = guidance_text(preset, text_compacting, item, &own, config)?;
+        let text = guidance_text(
+            preset,
+            text_compacting,
+            item,
+            &own,
+            request
+                .params
+                .contains_key("tools")
+                .then_some(&codemode_only),
+            config,
+        )?;
+        let item_digest = sha256_hex(&text);
         let mut system_text = Map::new();
-        system_text.insert("item_digest".to_string(), json!(sha256_hex(&text)));
+        system_text.insert("item_digest".to_string(), json!(item_digest));
         system_text.insert(
             "preflight_digest".to_string(),
-            json!(preflight_digest(item, config)?),
+            json!(preflight_digest(
+                item,
+                config,
+                narrowed.then_some(&item_digest)
+            )?),
         );
         if let Some(digest) = &composition_digest {
             system_text.insert("composition_digest".to_string(), json!(digest));
@@ -617,6 +659,7 @@ fn check_tool_params(params: &Map<String, Value>) -> Result<(), CatalogError> {
             "behavior" => one_of(value, &["autonomous", "interactive"]),
             "model" => value.is_string(),
             "compacting" => value.is_boolean(),
+            "tools" | "direct" => continue,
             "exclude" => value.as_array().is_some_and(|names| {
                 names.iter().all(|name| {
                     name.as_str()
@@ -626,7 +669,7 @@ fn check_tool_params(params: &Map<String, Value>) -> Result<(), CatalogError> {
             _ => {
                 return Err(CatalogError::invalid(
                     field,
-                    format!("unknown param {key:?}; Magic Context accepts {TOOL_PARAMS:?}"),
+                    format!("unknown param {key:?}; Magic Context accepts {LEGACY_TOOL_PARAMS:?}"),
                 ))
             }
         };
@@ -638,6 +681,36 @@ fn check_tool_params(params: &Map<String, Value>) -> Result<(), CatalogError> {
         }
     }
     Ok(())
+}
+
+type ToolNames = BTreeSet<String>;
+
+fn select_catalog_tools(
+    params: &Map<String, Value>,
+    served: &[&str],
+) -> Result<(ToolNames, ToolNames), CatalogError> {
+    // The crate's selectors need names only. Keep the original entries and
+    // order when projecting the selection back onto the wire catalog.
+    let entries: Vec<_> = served
+        .iter()
+        .map(|name| catalog::CatalogTool::new(*name, "", 0, Value::Null))
+        .collect();
+    let shape = catalog::check_tools_param(params);
+    // The selection checks shape and availability together, to report an
+    // unserved name before a later malformed element.
+    let selected =
+        catalog::select_tools(params, &entries).map_err(CatalogError::invalid_selector)?;
+    shape.map_err(CatalogError::invalid_selector)?;
+    catalog::check_direct_param(params).map_err(CatalogError::invalid_selector)?;
+    let direct =
+        catalog::select_direct(params, &selected).map_err(CatalogError::invalid_selector)?;
+    let returned: ToolNames = direct.iter().map(|tool| tool.name.clone()).collect();
+    let codemode_only = selected
+        .iter()
+        .filter(|tool| !returned.contains(&tool.name))
+        .map(|tool| tool.name.clone())
+        .collect();
+    Ok((returned, codemode_only))
 }
 
 fn check_text_params(preset: Preset, params: &Map<String, Value>) -> Result<(), CatalogError> {
@@ -1117,6 +1190,7 @@ fn guidance_text(
     compacting: bool,
     item: &SystemTextItem,
     own: &BTreeSet<String>,
+    codemode_only: Option<&ToolNames>,
     config: &CatalogConfig,
 ) -> Result<String, CatalogError> {
     if preset == Preset::Dreamer {
@@ -1129,18 +1203,16 @@ fn guidance_text(
     if !compacting && preset != Preset::Head {
         return Ok(String::new());
     }
-    let required: &[&str] = if !compacting {
-        &["ctx_search", "ctx_note"]
-    } else if preset != Preset::Head {
-        &["ctx_expand", "ctx_search"]
-    } else {
-        &TEXT_REQUIRED_TOOLS
-    };
-    if let Some(missing) = required.iter().find(|tool| !own.contains(**tool)) {
-        return Err(CatalogError::invalid(
-            "system_text",
-            format!("no shipped text describes a session without {missing}"),
-        ));
+    if codemode_only.is_none() {
+        // Preserve the requirements of callers that don't request tool selection.
+        let required: &[&str] = if !compacting {
+            &["ctx_search", "ctx_note"]
+        } else if preset != Preset::Head {
+            &["ctx_expand", "ctx_search"]
+        } else {
+            &TEXT_REQUIRED_TOOLS
+        };
+        check_guidance_tools(required.iter().copied(), own, None)?;
     }
     let surface = text_surface(&item.params, config).as_str();
     let directive = primary_language_directive(config.language.as_deref());
@@ -1153,44 +1225,107 @@ fn guidance_text(
     let mut values = BTreeMap::new();
     values.insert("language_directive", directive);
     let reduce = own.contains("ctx_reduce");
-    let name = match preset {
-        // A subagent without ctx_reduce has no tagged messages, so it gets no
-        // guidance at all; the runner skips an empty text.
-        // Answered before any guidance is chosen.
-        Preset::Dreamer => return Ok(String::new()),
-        Preset::Worker | Preset::Reader if !reduce => return Ok(String::new()),
-        Preset::Worker | Preset::Reader => format!("worker/{surface}"),
-        Preset::Head => match &config.guidance_override {
-            // A user's override replaces the whole primary section; the
-            // runtime clauses (the paragraph listing Magic Context's markings, caveman, language)
-            // still follow it.
-            Some(text) => {
-                values.insert(
-                    "override",
-                    if config.smart_notes_enabled {
-                        text.clone()
-                    } else {
-                        without_smart_note_guidance(text)
-                    },
-                );
-                "override".to_string()
-            }
-            None if !compacting => format!("tools_only/{surface}"),
-            None if reduce => format!("head/reduce/{surface}"),
-            None => format!("head/no_reduce/{surface}"),
-        },
+    let name = if let (Preset::Head, Some(text)) = (preset, &config.guidance_override) {
+        // A user's override replaces the primary section, not the runtime
+        // clauses (markings, caveman, language).
+        values.insert(
+            "override",
+            if config.smart_notes_enabled {
+                text.clone()
+            } else {
+                without_smart_note_guidance(text)
+            },
+        );
+        "override".to_string()
+    } else {
+        let variant = match preset {
+            // Subagent guidance teaches how to use message tags to queue work
+            // for removal with ctx_reduce. Without that tool, don't teach it.
+            Preset::Worker | Preset::Reader if !reduce => return Ok(String::new()),
+            Preset::Worker | Preset::Reader => ShippedGuidance::Worker,
+            Preset::Head if !compacting => ShippedGuidance::ToolsOnly,
+            Preset::Head if reduce => ShippedGuidance::HeadReduce,
+            Preset::Head => ShippedGuidance::HeadNoReduce,
+            Preset::Dreamer => unreachable!("dreamer text comes from the task"),
+        };
+        if codemode_only.is_some() {
+            check_guidance_tools(variant.teaches(&flags), own, codemode_only)?;
+        }
+        variant.template(surface)
     };
     render_text(&name, &flags, &values).map_err(CatalogError::Internal)
 }
 
-fn preflight_digest(item: &SystemTextItem, config: &CatalogConfig) -> Result<String, CatalogError> {
-    let value = json!({
+#[derive(Clone, Copy)]
+enum ShippedGuidance {
+    HeadReduce,
+    HeadNoReduce,
+    ToolsOnly,
+    Worker,
+}
+
+impl ShippedGuidance {
+    fn template(self, surface: &str) -> String {
+        let base = match self {
+            Self::HeadReduce => "head/reduce",
+            Self::HeadNoReduce => "head/no_reduce",
+            Self::ToolsOnly => "tools_only",
+            Self::Worker => "worker",
+        };
+        format!("{base}/{surface}")
+    }
+
+    /// Full and light surfaces teach the same calls. Only the memory clause
+    /// adds a tool; the other flags add instructions that don't teach calls.
+    fn teaches(self, flags: &TextFlags) -> impl Iterator<Item = &'static str> {
+        let (base, memory): (&[&str], bool) = match self {
+            Self::HeadReduce => (
+                &["ctx_expand", "ctx_search", "ctx_note", "ctx_reduce"],
+                true,
+            ),
+            Self::HeadNoReduce => (&["ctx_expand", "ctx_search", "ctx_note"], true),
+            Self::ToolsOnly => (&["ctx_search", "ctx_note"], true),
+            Self::Worker => (&["ctx_reduce", "ctx_keep"], false),
+        };
+        base.iter()
+            .copied()
+            .chain((memory && flags.memory).then_some("ctx_memory"))
+    }
+}
+
+fn check_guidance_tools<'a>(
+    mut taught: impl Iterator<Item = &'a str>,
+    direct: &ToolNames,
+    codemode_only: Option<&ToolNames>,
+) -> Result<(), CatalogError> {
+    if let Some(missing) = taught.find(|tool| !direct.contains(*tool)) {
+        let message = if codemode_only.is_some_and(|tools| tools.contains(missing)) {
+            format!("no shipped text describes a session where {missing} is not listed for the model directly")
+        } else {
+            format!("no shipped text describes a session without {missing}")
+        };
+        return Err(CatalogError::invalid("system_text", message));
+    }
+    Ok(())
+}
+
+fn preflight_digest(
+    item: &SystemTextItem,
+    config: &CatalogConfig,
+    narrowed_text_digest: Option<&str>,
+) -> Result<String, CatalogError> {
+    let mut value = json!({
         "format": PREFLIGHT_FORMAT,
         "preset": item.preset.as_deref().unwrap_or("head"),
         "params": item.params,
         "config": config.resolved_json(),
         "text_revision": text_revision()?,
     });
+    // A narrowed reply can choose different text without changing the text
+    // item's own params. Cover the resolved text while preserving legacy bytes.
+    if let Some(digest) = narrowed_text_digest {
+        value["item_digest"] = json!(digest);
+    }
     Ok(sha256_hex_bytes(&jcs_bytes(&value)?))
 }
 
@@ -1476,3 +1611,7 @@ pub(crate) fn primary_language_directive(language: Option<&str>) -> String {
 #[cfg(test)]
 #[path = "catalog/catalog_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "catalog/selection_tests.rs"]
+mod selection_tests;

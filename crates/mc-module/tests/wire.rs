@@ -835,6 +835,47 @@ async fn a_plan_builder_fetches_the_catalog_with_or_without_declaring_the_role()
             "declare_role={declare_role}"
         );
     }
+    let narrowed = json!({
+        "preset": "head",
+        "params": {"tools": ["ctx_note", "ctx_memory", "ctx_search"], "direct": ["ctx_search"]},
+    });
+    for declare_role in [true, false] {
+        let FetchAnswer::Reply(reply) = fetch(
+            &stack,
+            &FetchRequest {
+                name: "tool.catalog".into(),
+                arguments: narrowed.clone(),
+                declare_role,
+            },
+        )
+        .await
+        else {
+            panic!("narrowed catalog was refused (declare_role={declare_role})");
+        };
+        let catalog: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(catalog["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["tools"][0]["name"], "ctx_search");
+        let mut digest = narrowed.clone();
+        digest["digest_only"] = json!(true);
+        let FetchAnswer::Reply(reply) = fetch(
+            &stack,
+            &FetchRequest {
+                name: "tool.catalog".into(),
+                arguments: digest,
+                declare_role,
+            },
+        )
+        .await
+        else {
+            panic!("narrowed digest was refused (declare_role={declare_role})");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({
+                "generation": catalog["generation"], "catalog_digest": catalog["catalog_digest"],
+            })
+        );
+    }
     let FetchAnswer::Reply(describe) = fetch(
         &stack,
         &FetchRequest {

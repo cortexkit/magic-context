@@ -690,7 +690,9 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES,
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
-            "stop-session/v1"
+            "stop-session/v1",
+            "tool-catalog-tools/v1",
+            "tool-catalog-direct/v1",
         ])
     );
     for enabled in [false, true] {

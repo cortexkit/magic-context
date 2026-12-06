@@ -4,7 +4,9 @@
     "compaction-media-limits/v1",
     "bind-no-project/v1",
     "scope-workdir/v1",
-    "stop-session/v1"
+    "stop-session/v1",
+    "tool-catalog-tools/v1",
+    "tool-catalog-direct/v1"
   ],
   "implementation_version": "ck-mc (normalized)",
   "majors": [
