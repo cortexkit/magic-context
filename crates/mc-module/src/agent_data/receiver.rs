@@ -1627,3 +1627,31 @@ fn closed_refusal(session: &SessionRef) -> ErrorBody {
 fn key(one: &Prepared) -> SessionRef {
     SessionRef::new(&one.runner, &one.harness, &one.session)
 }
+
+#[cfg(test)]
+mod cut_refusal_tests {
+    use super::*;
+    use crate::agent_data::door::table_tests;
+
+    #[test]
+    fn door_maintenance_cut_read_refusals_reach_the_driver() {
+        let busy = table_tests::busy("session.read");
+        for op in [Op::Import, Op::Diverged] {
+            assert_eq!(
+                serde_json::to_string(&cut_refusal(op, &busy)).unwrap(),
+                r#"{"code":"unavailable","message":"Engram's session door refused session.read: busy (A restore is in progress)"}"#,
+            );
+        }
+
+        let pending = table_tests::recovery_pending("session.read");
+        assert_eq!(
+            serde_json::to_string(&cut_refusal(Op::Import, &pending)).unwrap(),
+            r#"{"code":"participant_failed","message":"Engram's session door refused session.read: restore_recovery_pending (The last restore did not finish). Fix this on this machine before the session can move here: Engram's restore recovery needs operator repair.","detail":{"reason":"session_door:restore_recovery_pending at none"}}"#,
+        );
+        // The diverged contract does not allow participant_failed; keep the diagnosis.
+        assert_eq!(
+            serde_json::to_string(&cut_refusal(Op::Diverged, &pending)).unwrap(),
+            r#"{"code":"unavailable","message":"Engram's session door refused session.read: restore_recovery_pending (The last restore did not finish). Engram's restore recovery needs operator repair."}"#,
+        );
+    }
+}

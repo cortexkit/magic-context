@@ -143,3 +143,28 @@ fn an_unknown_door_code_still_retries_like_a_temporary_failure() {
         }
     }
 }
+
+#[test]
+fn door_maintenance_source_refusals_reach_the_driver() {
+    let r = Ref::new("pi-session", "s1");
+    for (op, step, step_name, method) in [
+        (Op::Prepare, Step::None, "none", "session.offsets"),
+        (Op::Export, Step::Prepared, "prepared", "session.admit"),
+    ] {
+        let busy = door_refusal(op, &r, step, door::table_tests::busy(method));
+        assert_eq!(
+            serde_json::to_string(&busy).unwrap(),
+            format!(
+                r#"{{"code":"unavailable","message":"Engram's session door refused {method}: busy (A restore is in progress)"}}"#
+            ),
+        );
+
+        let pending = door_refusal(op, &r, step, door::table_tests::recovery_pending(method));
+        assert_eq!(
+            serde_json::to_string(&pending).unwrap(),
+            format!(
+                r#"{{"code":"participant_failed","message":"Engram's session door refused {method}: restore_recovery_pending (The last restore did not finish). Fix this on this machine before the session can move: Engram's restore recovery needs operator repair. The order of the cut's ops is not the cause.","detail":{{"reason":"session_door:restore_recovery_pending at {step_name}"}}}}"#
+            ),
+        );
+    }
+}

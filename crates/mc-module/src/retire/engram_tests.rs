@@ -115,6 +115,71 @@ async fn a_discard_refused_for_now_stays_pending_and_succeeds_later() {
     }
 }
 
+#[tokio::test]
+async fn door_maintenance_busy_discard_retries_without_warning_and_clears_on_a_floor() {
+    let (retire, host, _dir) = deleted().await;
+    host.discard_answers.lock().unwrap().extend([
+        Err(refusal("busy")),
+        Err(refusal("busy")),
+        Ok(json!({"floor": 42})),
+        Ok(json!({"floor": 42})),
+    ]);
+    let log = crate::test_log::capture();
+    retire.discard_pending().await;
+    assert_eq!(pending(&host), [(GONE.to_owned(), refs())]);
+    retire.discard_pending().await;
+    assert!(pending(&host).is_empty());
+    let mut asked = host.discarded.lock().unwrap().clone();
+    asked.sort();
+    let twice: Vec<_> = refs().into_iter().flat_map(|r| [r.clone(), r]).collect();
+    assert_eq!(asked, twice);
+    assert_eq!(log.count("Engram did not discard"), 0, "{}", log.text());
+}
+
+#[tokio::test]
+async fn door_maintenance_recovery_pending_discard_warns_once_per_stream() {
+    let (retire, host, _dir) = deleted().await;
+    host.discard_answers
+        .lock()
+        .unwrap()
+        .extend((0..4).map(|_| Err(refusal("restore_recovery_pending"))));
+    let log = crate::test_log::capture();
+    for _ in 0..2 {
+        retire.discard_pending().await;
+        assert_eq!(pending(&host), [(GONE.to_owned(), refs())]);
+        let text = log.text();
+        let repair_lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("the operator repairs Engram's restore recovery"))
+            .collect();
+        assert_eq!(repair_lines.len(), 2, "{text}");
+        for session_ref in refs() {
+            assert_eq!(
+                repair_lines
+                    .iter()
+                    .filter(|line| line.contains(&session_ref))
+                    .count(),
+                1,
+                "{text}",
+            );
+        }
+        assert_eq!(
+            log.count("gave an answer this build does not know"),
+            0,
+            "{text}"
+        );
+    }
+    assert_eq!(host.discarded.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn door_maintenance_discard_defaults_to_unrecognised() {
+    assert_eq!(
+        discard_outcome(&Err(refusal("a_future_door_code"))),
+        Discard::Unrecognised("refused a_future_door_code: a_future_door_code".into()),
+    );
+}
+
 /// Before Engram's build with the method is placed, its door refuses an
 /// unknown method: the discard stays pending, and the warning is logged
 /// once per start, not once per attempt.

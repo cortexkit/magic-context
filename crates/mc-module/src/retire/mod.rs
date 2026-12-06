@@ -108,8 +108,13 @@ const DISCARD_BUDGET: Duration = Duration::from_secs(10);
 /// Engram refusals that mean "try again later" (its session writer
 /// contract): an agent move that has not finished still reserves the
 /// session, the stream's history is still being verified, or Engram's
-/// session door is not serving.
-const DISCARD_RETRY: &[&str] = &["trim_cut_reserved", "lease_acquiring", "unavailable"];
+/// session door is temporarily busy or unavailable.
+const DISCARD_RETRY: &[&str] = &[
+    "trim_cut_reserved",
+    "lease_acquiring",
+    "unavailable",
+    "busy",
+];
 
 /// The Engram session ref of a chat held under `runner` and `harness`.
 pub(crate) fn engram_ref(runner: &str, harness: &str, session: &str) -> String {
@@ -173,6 +178,8 @@ pub(crate) struct Retire<L, H> {
     full: AtomicBool,
     /// An Engram discard got an answer this build does not know since start.
     discard_warned: AtomicBool,
+    /// Engram streams already reported as waiting for operator repair since start.
+    discard_recovery_warned: Mutex<HashSet<String>>,
     /// The first read that met every condition for a chat id.
     sightings: Mutex<HashMap<String, Sighting>>,
     /// Chats already reported as waiting for the move that holds them.
@@ -265,6 +272,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             wake: Notify::new(),
             full: AtomicBool::new(false),
             discard_warned: AtomicBool::new(false),
+            discard_recovery_warned: Mutex::default(),
             sightings: Mutex::default(),
             move_wait_logged: Mutex::default(),
             timer: Mutex::default(),
@@ -316,6 +324,16 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                         .await;
                     }
                     Discard::Later => {}
+                    Discard::RestoreRecoveryPending => {
+                        if self
+                            .discard_recovery_warned
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(session_ref.clone())
+                        {
+                            tracing::warn!(session = %session_ref, "ck-mc: retire: Engram did not discard a deleted chat's stream; the discard stays pending until the operator repairs Engram's restore recovery");
+                        }
+                    }
                     Discard::Unrecognised(why) => {
                         if !self.discard_warned.swap(true, Ordering::SeqCst) {
                             tracing::warn!(session = %session, reason = %why, "ck-mc: retire: Engram did not discard a deleted chat's stream and gave an answer this build does not know; it stays pending and is asked again at the next start or change");
@@ -810,6 +828,8 @@ pub(crate) enum Discard {
     Done,
     /// A refusal Engram's contract says to retry later.
     Later,
+    /// Discard stays pending, but Engram needs operator repair before it can succeed.
+    RestoreRecoveryPending,
     /// An answer this build does not know (an unknown method among them):
     /// kept pending.
     Unrecognised(String),
@@ -823,6 +843,9 @@ pub(crate) fn discard_outcome(
         Ok(result) if result.get("floor").is_some_and(serde_json::Value::is_u64) => Discard::Done,
         Ok(result) => Discard::Unrecognised(format!("a reply without a floor: {result}")),
         Err(refusal) if DISCARD_RETRY.contains(&refusal.code.as_str()) => Discard::Later,
+        Err(refusal) if refusal.code == "restore_recovery_pending" => {
+            Discard::RestoreRecoveryPending
+        }
         Err(refusal) => {
             Discard::Unrecognised(format!("refused {}: {}", refusal.code, refusal.message))
         }

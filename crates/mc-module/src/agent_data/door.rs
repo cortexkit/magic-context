@@ -153,6 +153,11 @@ const CUT_ANSWERS: &[(&str, CutAnswer)] = &[
     ("unavailable", CutAnswer::Unavailable),
     ("lease_unavailable", CutAnswer::Unavailable),
     ("lease_acquiring", CutAnswer::Unavailable),
+    ("busy", CutAnswer::Unavailable),
+    (
+        "restore_recovery_pending",
+        CutAnswer::Fault(RESTORE_RECOVERY_FIX),
+    ),
     ("verify_failed", CutAnswer::Mismatch),
     ("stream_digest_mismatch", CutAnswer::Mismatch),
     (
@@ -197,6 +202,7 @@ const CUT_ANSWERS: &[(&str, CutAnswer)] = &[
 
 const STREAM_LABEL_TOO_LONG: &str =
     "ck-mc's module id is too long for a door stream; custom module ids are not supported";
+const RESTORE_RECOVERY_FIX: &str = "Engram's restore recovery needs operator repair";
 
 /// What the receiver answers for a cut-bound read that failed with `code`.
 pub fn cut_answer(code: &str) -> CutAnswer {
@@ -215,6 +221,12 @@ const ANSWERS: &[(&str, Answer, Answer)] = &[
     ("unavailable", Unavailable, Unavailable),
     ("lease_acquiring", Unavailable, Unavailable),
     ("lease_unavailable", Unavailable, Unavailable),
+    ("busy", Unavailable, Unavailable),
+    (
+        "restore_recovery_pending",
+        Fault(RESTORE_RECOVERY_FIX),
+        Fault(RESTORE_RECOVERY_FIX),
+    ),
     ("container_handed_off", UnknownRef, UnknownRef),
     ("lease_held_elsewhere", UnknownRef, UnknownRef),
     ("lease_not_writable", UnknownRef, UnknownRef),
@@ -763,3 +775,7 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect()
 }
+
+#[cfg(test)]
+#[path = "door_table_tests.rs"]
+pub(super) mod table_tests;

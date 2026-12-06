@@ -298,6 +298,7 @@ const TEMPLATE_DATA = [
 "history boundary unresolved: prefix trim refused (\x01) and the untrimmed request estimate \x01 (trusted=\x01) exceeds the context limit \x01; not sending it; \x01\x023m",
 "history boundary unresolved: prefix trim refused (\x01) and the untrimmed request estimate \x01 (trusted=\x01) exceeds the context limit \x01; not sending it; \x01",
 "[magic-context] \x01 session(s) with a pending compaction-marker move already serve its history; the move waits for a pass with rewrite permission",
+"ck-mc: retire: Engram did not discard a deleted chat's stream; the discard stays pending until the operator repairs Engram's restore recovery",
 "compartment trigger: not firing at \x01% — no eligible head (live-prompt floor at \x01); offset=\x01 protectedStart=\x01 eligibleEnd=\x01 rawTokens=\x01 chunkTokens=\x01",
 "ck-mc: context.db exists at the previous path but not at the resolved path; move the store or set MAGIC_CONTEXT_STORAGE_DIR to its directory",
 "[magic-context] historian.model \"\x01\" lacks provider prefix (\"provider/model-id\"); using the default context limit for chunk-budget derivation.\x020m",
