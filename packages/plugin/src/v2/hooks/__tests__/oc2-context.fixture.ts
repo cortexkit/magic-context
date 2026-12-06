@@ -179,7 +179,7 @@ export async function oc2ContextFixture(
         cleaned = true;
         if (generation !== lastFixtureGeneration) {
             process.stderr.write(
-                "late cleanup of a timed-out test's fixture skipped the shared teardown\n",
+                "cleanup of a fixture ran after a newer fixture started (a timed-out test); the shared teardown waits until every fixture has finished\n",
             );
         }
         pendingTeardowns.push(teardown);
