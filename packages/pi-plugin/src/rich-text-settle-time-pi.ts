@@ -60,6 +60,8 @@ interface PiRichTextSessionState {
 	settledRows?: ReadonlySet<string>;
 	/** T was written or moved by a main pass that has not reached its end yet. */
 	settleUnserved?: boolean;
+	/** A main pass of this process recorded the rows' forms. */
+	formsRecorded?: boolean;
 }
 
 const sessionsByDb = new WeakMap<
@@ -126,6 +128,7 @@ export function notePiRichTextRowForms(
 	state.settledRows =
 		forms.changed.length > 0 ? new Set(forms.changed) : undefined;
 	state.settleUnserved = false;
+	state.formsRecorded = true;
 }
 
 /** Whether a row changes form since the last main pass (see notePiRichTextRowForms). */
@@ -137,6 +140,10 @@ export function piRichTextRowFormsFlip(
 	const state = sessionState(db, sessionId);
 	const left = state.leftRows;
 	const settled = state.settledRows;
+	// With no record yet (the first main pass of this process on the session),
+	// a row sent as the host made it may have been sent settled before the
+	// restart: count it as a change of form.
+	if (!state.formsRecorded) return forms.left.length > 0;
 	return (
 		(left !== undefined && forms.changed.some((key) => left.has(key))) ||
 		(settled !== undefined && forms.left.some((key) => settled.has(key)))

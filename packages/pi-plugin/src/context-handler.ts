@@ -7884,25 +7884,13 @@ export function registerPiContextHandler(
 					);
 				}
 			}
-			// Every lane that empties or removes thinking has run by now, and the
-			// request check builds its prepared side from the messages this pass
-			// returns, so the stored items it compares already lack the spans of
-			// emptied lifted reasoning.
-			const liftedStrip = stripEmptiedLiftedSpans(
-				outputMessages,
-				liftedReasoning,
-				result.rewrittenNativeItems,
-			);
-			if (liftedStrip.items > 0 || liftedStrip.skipped > 0)
-				sessionLog(
-					sessionId,
-					`lifted reasoning spans removed from stored items: items=${liftedStrip.items} spans=${liftedStrip.spans} skipped=${liftedStrip.skipped}`,
-				);
 			// Every edit of a user message has been made, and the accounting, the
 			// saved request and the request check read the messages after this:
 			// carry the edits of rich-text user messages into the field Oh My Pi
 			// builds their rows from, and release kept signed thinking that no
-			// longer stands behind its bytes (rich-text-release-pi.ts).
+			// longer stands behind its bytes (rich-text-release-pi.ts). It runs
+			// before the lifted-reasoning strip below, which must see every
+			// removal of thinking this pass makes.
 			const richTextFinish = richTextRows
 				? finishPiRichTextRows({
 						db: options.db,
@@ -7937,6 +7925,20 @@ export function registerPiContextHandler(
 					findNewestPiAssistantEntryId(branchEntries),
 				);
 			}
+			// Every lane that empties or removes thinking has run by now, and the
+			// request check builds its prepared side from the messages this pass
+			// returns, so the stored items it compares already lack the spans of
+			// emptied lifted reasoning.
+			const liftedStrip = stripEmptiedLiftedSpans(
+				outputMessages,
+				liftedReasoning,
+				result.rewrittenNativeItems,
+			);
+			if (liftedStrip.items > 0 || liftedStrip.skipped > 0)
+				sessionLog(
+					sessionId,
+					`lifted reasoning spans removed from stored items: items=${liftedStrip.items} spans=${liftedStrip.spans} skipped=${liftedStrip.skipped}`,
+				);
 			publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
