@@ -1,0 +1,55 @@
+{
+  "result": {
+    "models": [
+      {
+        "bucket_ladder": [
+          64,
+          96,
+          128,
+          160,
+          192,
+          256,
+          320,
+          384,
+          448,
+          512,
+          768,
+          1024,
+          1536,
+          2048,
+          3072,
+          4096,
+          6144,
+          8192
+        ],
+        "certified": true,
+        "device_class": "metal",
+        "dims": 768,
+        "dtype": "f32",
+        "fingerprints": [
+          "f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d"
+        ],
+        "inline_budget": {
+          "max_items": 64,
+          "max_tokens": 8192
+        },
+        "max_tokens": 8192,
+        "max_tokens_source": "runtime_bucket",
+        "model_id": "gte-reranker-modernbert-base-metal",
+        "recommended_batch": {
+          "rows": 8,
+          "token_budget": 3072
+        },
+        "self_check": {
+          "checked_at_ms": 1794961447448,
+          "reason": null,
+          "state": "passed"
+        },
+        "serving_admission": "enabled",
+        "state": "ready",
+        "warm_load_cost_hint_ms": 1076.407833
+      }
+    ],
+    "_note": "one row of the full models.list reply"
+  }
+}

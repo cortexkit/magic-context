@@ -1574,6 +1574,7 @@ fn a_prefix_ride_does_not_add_a_drop_for_an_omitted_part() {
             built_through: None,
             new_signed: None,
             signed_floor: None,
+            cut_anchor: None,
         },
         |_| false,
         &mut ValidationCache::default(),

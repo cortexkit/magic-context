@@ -176,22 +176,12 @@ impl Scorer<'_> {
                 continue;
             }
             self.runtime.calls.fetch_add(1, Ordering::Relaxed);
-            let scored = tokio::time::timeout_at(stop, self.score(query, &group.documents, budget))
-                .await
-                .unwrap_or_else(|_| Err(timeout()));
+            let scored = self.score(query, &group.documents, stop, budget).await;
             match scored {
-                Ok(scores) => {
-                    if let Reranker::Synapse(module) = &self.runtime.settings {
-                        rerank::synapse_scored(module);
-                    }
-                    group.reorder(&scores);
-                }
+                Ok(scores) => group.reorder(&scores),
                 Err(Skipped(reason)) => {
                     self.runtime.failures.fetch_add(1, Ordering::Relaxed);
-                    if let Reranker::Synapse(module) = &self.runtime.settings {
-                        rerank::synapse_fell_back(module, &reason);
-                        rerank::forget_synapse_pin(module);
-                    } else {
+                    if matches!(self.runtime.settings, Reranker::Remote(_)) {
                         rerank::log_fallback(&reason);
                     }
                     group.rerank_skip = Some(reason);
@@ -204,6 +194,7 @@ impl Scorer<'_> {
         &self,
         query: &str,
         documents: &[String],
+        stop: Instant,
         budget: Duration,
     ) -> Result<Vec<f64>, Skipped> {
         match (&self.runtime.settings, &self.pinned) {
@@ -213,21 +204,39 @@ impl Scorer<'_> {
                     .synapse
                     .as_ref()
                     .expect("a pinned module has a client");
-                let mut request = rerank::score_request(pin, query, documents);
-                request["max_queue_ms"] = json!(LAB_QUEUE_LIMIT.min(budget).as_millis() as u64);
-                request["deadline_ms"] = json!(budget.as_millis() as u64);
-                let reply = call(
-                    session.clone(),
-                    module.clone(),
-                    "rerank.score",
-                    request,
-                    budget,
+                rerank::synapse_scores(
+                    module,
+                    pin,
+                    query,
+                    documents,
+                    rerank::ScoreWindow {
+                        deadline: stop,
+                        first_budget: budget,
+                        max_queue: LAB_QUEUE_LIMIT,
+                        timeout_reason: "timeout",
+                    },
+                    |request, left| async move {
+                        tokio::time::timeout_at(
+                            stop,
+                            call(
+                                session.clone(),
+                                module.clone(),
+                                "rerank.score",
+                                request,
+                                left,
+                            ),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err(timeout().0))
+                    },
                 )
                 .await
-                .map_err(Skipped)?;
-                rerank::scores(reply, pin, documents.len())
             }
-            (Reranker::Remote(remote), _) => rerank::remote_scores(remote, query, documents).await,
+            (Reranker::Remote(remote), _) => {
+                tokio::time::timeout_at(stop, rerank::remote_scores(remote, query, documents))
+                    .await
+                    .unwrap_or_else(|_| Err(timeout()))
+            }
             _ => unreachable!("only configured rerankers make a scoring plan"),
         }
     }

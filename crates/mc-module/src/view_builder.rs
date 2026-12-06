@@ -166,6 +166,7 @@ impl ValidationCache {
         candidate: &View,
         rules: &ProviderRules,
         floor: rules::Floor<'_>,
+        cut_anchor: Option<&crate::index::CutAnchor>,
     ) -> Result<(), ViewRefusal> {
         let edits = &candidate.edits;
         #[cfg(all(feature = "notice-cost-timing", target_os = "linux"))]
@@ -217,7 +218,12 @@ impl ValidationCache {
                 EditOp::Cut { through } => entries
                     .iter()
                     .find(|e| &e.mid == through)
-                    .map(|e| e.ordinal),
+                    .map(|e| e.ordinal)
+                    .or_else(|| {
+                        cut_anchor
+                            .filter(|anchor| &anchor.mid == through)
+                            .map(|anchor| anchor.ordinal)
+                    }),
                 _ => None,
             })
             .max();
@@ -247,7 +253,7 @@ impl ValidationCache {
                     && e.role != cortexkit_role_compaction::read::Role::System
             })
             .map(|e| e.ordinal);
-        let touched: Vec<_> = entries
+        let mut touched: Vec<_> = entries
             .iter()
             .filter(|e| {
                 targets.contains(e.mid.as_str())
@@ -264,6 +270,22 @@ impl ValidationCache {
             })
             .cloned()
             .collect();
+        // The planner finds a cut's message among the entries it is given. A
+        // cut through the anchored cut message gets an entry with that id
+        // and no parts: nothing in it can run, be signed, or end the request,
+        // which is true of the cut the runner already applies there.
+        if let Some(anchor) = cut_anchor.filter(|anchor| targets.contains(anchor.mid.as_str())) {
+            touched.insert(
+                0,
+                Entry::new(
+                    anchor.ordinal,
+                    anchor.mid.clone(),
+                    cortexkit_role_compaction::read::Role::User,
+                    0,
+                    Vec::new(),
+                ),
+            );
+        }
         {
             let _timing = crate::notice_cost_timing::span("view.bounded_plan");
             let bounded = View::seal_with_policy(
@@ -311,6 +333,7 @@ pub fn next_view(
             built_through: None,
             new_signed: None,
             signed_floor: None,
+            cut_anchor: None,
             force: false,
         },
         retire,
@@ -331,6 +354,10 @@ pub(crate) struct ViewPolicy<'a> {
     /// the runner strips bound parts at or before that entry from every
     /// request. They need no drop, so every binding check gets the floor.
     pub signed_floor: Option<String>,
+    /// The cut message when the index holds it only by its anchor
+    /// ([`crate::index::CutAnchor`]): a cut through it, carried or new, ends
+    /// at it, and it holds nothing a view could edit.
+    pub cut_anchor: Option<&'a crate::index::CutAnchor>,
 }
 
 pub(crate) fn next_view_cached(
@@ -422,12 +449,13 @@ pub(crate) fn next_view_with_riders(
         built_through,
         new_signed,
         signed_floor,
+        cut_anchor,
         force,
     } = policy;
     let previous_edits = previous
         .map(|view| view.edits.as_slice())
         .unwrap_or_default();
-    let mut edits = edits_for_transcript(entries, previous_edits);
+    let mut edits = carried_edits(entries, previous_edits, cut_anchor);
     let omitted = OmittedTargets::of(entries);
     edits.retain(|edit| !omitted.forbids(&edit.op));
     let new_ops: Vec<_> = new_ops
@@ -439,6 +467,7 @@ pub(crate) fn next_view_with_riders(
             .iter()
             .find(|entry| entry.mid == mid)
             .map(|entry| entry.ordinal)
+            .or_else(|| cut_anchor.filter(|a| a.mid == mid).map(|a| a.ordinal))
     };
     let new_cut = new_ops.iter().find_map(|op| match op {
         EditOp::Cut { through } => ordinal_of(through),
@@ -582,9 +611,35 @@ pub(crate) fn next_view_with_riders(
         // The view was sealed immediately above. Planning performs every edit
         // and transcript check that apply performs, without constructing and
         // hashing rendered message parts that this provider would discard.
-        validation.check(entries, &view, rules, floor)?;
+        validation.check(entries, &view, rules, floor, cut_anchor)?;
     }
     Ok(Some(view))
+}
+
+/// The previous view's edits that still name a message in the transcript
+/// ([`edits_for_transcript`]). A cut through the cut message held only by its
+/// anchor still names it; nothing else may name the anchor.
+fn carried_edits(
+    entries: &[Entry],
+    previous: &[Edit],
+    cut_anchor: Option<&crate::index::CutAnchor>,
+) -> Vec<Edit> {
+    let Some(anchor) = cut_anchor else {
+        return edits_for_transcript(entries, previous);
+    };
+    let kept = edits_for_transcript(entries, previous);
+    let mut kept = kept.into_iter().peekable();
+    // `edits_for_transcript` keeps the order; put the anchored cut back in
+    // its place among the edits it kept.
+    let mut carried = Vec::with_capacity(previous.len());
+    for edit in previous {
+        if kept.peek() == Some(edit) {
+            carried.push(kept.next().expect("peeked"));
+        } else if matches!(&edit.op, EditOp::Cut { through } if *through == anchor.mid) {
+            carried.push(edit.clone());
+        }
+    }
+    carried
 }
 
 #[cfg(test)]
@@ -632,6 +687,7 @@ mod tests {
                 &proposed,
                 &ProviderRules::new(SignedParts::Bound, EditCost::Suffix),
                 rules::Floor::none(),
+                None,
             ),
             Err(ViewRefusal::Rule(RuleBreak::SignedPartInvalid {
                 mid: "reasoning".into(),
@@ -879,6 +935,7 @@ mod tests {
                 new_signed: None,
                 signed_floor: None,
                 force: false,
+                cut_anchor: None,
             },
             |_| false,
             &mut cache,
@@ -897,6 +954,7 @@ mod tests {
                 new_signed: None,
                 signed_floor: None,
                 force: false,
+                cut_anchor: None,
             },
             |_| false,
             &mut cache,
@@ -975,6 +1033,7 @@ mod tests {
                 new_signed: anchored.then(|| "strip".into()),
                 signed_floor: floor.map(str::to_owned),
                 force: false,
+                cut_anchor: None,
             },
             |_| false,
             &mut ValidationCache::default(),
@@ -1164,6 +1223,7 @@ mod tests {
                     &view,
                     &ProviderRules::new(SignedParts::None, EditCost::Suffix),
                     rules::Floor::none(),
+                    None,
                 ),
                 view::apply(&entries, &view).map(|_| ())
             );

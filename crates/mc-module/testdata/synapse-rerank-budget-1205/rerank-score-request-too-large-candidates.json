@@ -1,0 +1,16 @@
+{
+  "result": {
+    "error": {
+      "class": "permanent",
+      "code": "request_too_large",
+      "details": {
+        "candidates": 65,
+        "max_candidates": 64,
+        "max_tokens": 8192
+      },
+      "message": "rerank.score candidate count 65 exceeds inline budget 64",
+      "safe_to_retry_same_request": false
+    },
+    "module_generation": 241
+  }
+}

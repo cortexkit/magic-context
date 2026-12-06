@@ -858,9 +858,13 @@ impl crate::routing::Router for SubcRunnerClient {
     }
 
     async fn report(&self, request: ReportRequest) {
-        if let Err(error) = self.route_call("route.report", &request).await {
+        if let Err(error) = self.report_answer(request).await {
             tracing::warn!(%error, "ck-mc: route.report failed");
         }
+    }
+
+    async fn report_answer(&self, request: ReportRequest) -> Result<(), RouteError> {
+        self.route_call("route.report", &request).await.map(drop)
     }
 }
 

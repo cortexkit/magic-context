@@ -180,6 +180,13 @@ pub struct Durable {
     /// change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub numbers_unknown_tags: std::collections::BTreeSet<u64>,
+    /// The cut message and the message after it, as a ready index held them
+    /// while the summaries agreed with the transcript: when the runner
+    /// refuses to read the cut message, the message after it read inside the
+    /// runner's window stands in for the summary check. Left out of the
+    /// saved text while there is none; an older build ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_witness: Option<crate::session::stand_in::SummaryWitness>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

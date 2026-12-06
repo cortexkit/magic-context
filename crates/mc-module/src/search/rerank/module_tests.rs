@@ -11,6 +11,7 @@ use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 const REMOTE: &str = "fed:0123456789abcdef0123456789abcdef:synapse";
@@ -97,17 +98,23 @@ fn the_user_names_the_module_and_a_project_cannot() {
 /// it mentions "Zebra" and 0 otherwise. Any other module is refused as the
 /// daemon refuses one that isn't registered. Every call is recorded as
 /// (module, method).
-struct Modules {
+pub(super) struct Modules {
     serves: Mutex<Option<&'static str>>,
     lanes: Mutex<Vec<Value>>,
     calls: Mutex<Vec<(String, String)>>,
     score_requests: Mutex<Vec<Vec<u8>>>,
+    script: Mutex<VecDeque<ScoreStep>>,
     list_error: Mutex<Option<&'static str>>,
     details: Mutex<Result<Value, String>>,
     details_delay: Duration,
 }
 
-fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
+pub(super) enum ScoreStep {
+    Reply(u64, Value),
+    Late(u64, Value),
+}
+
+pub(super) fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
     json!({
         "model_id": id,
         "serving_admission": admission,
@@ -116,24 +123,38 @@ fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
 }
 
 impl Modules {
-    fn serving(module: &'static str, fingerprint: char) -> Self {
+    pub(super) fn serving(module: &'static str, fingerprint: char) -> Self {
         Self::with_lanes(module, vec![lane(METAL, "enabled", fingerprint)])
     }
 
-    fn with_lanes(module: &'static str, lanes: Vec<Value>) -> Self {
+    pub(super) fn with_lanes(module: &'static str, lanes: Vec<Value>) -> Self {
         Self {
             serves: Mutex::new(Some(module)),
             lanes: Mutex::new(lanes),
             calls: Mutex::new(Vec::new()),
             score_requests: Mutex::new(Vec::new()),
+            script: Mutex::new(VecDeque::new()),
             list_error: Mutex::new(None),
             details: Mutex::new(Err("unknown_method".into())),
             details_delay: Duration::ZERO,
         }
     }
 
-    fn calls(&self) -> Vec<(String, String)> {
+    pub(super) fn calls(&self) -> Vec<(String, String)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub(super) fn requests(&self) -> Vec<Value> {
+        self.score_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|wire| serde_json::from_slice(wire).unwrap())
+            .collect()
+    }
+
+    pub(super) fn score_steps(&self, script: impl IntoIterator<Item = ScoreStep>) {
+        self.script.lock().unwrap().extend(script);
     }
 
     fn scored_models(&self) -> Vec<String> {
@@ -205,20 +226,34 @@ impl RunnerClient for Modules {
             }
             return self.details.lock().unwrap().clone();
         }
-        let lanes = self.lanes.lock().unwrap();
         match method {
             "models.list" => {
                 assert_eq!(params, json!({}));
                 if let Some(error) = *self.list_error.lock().unwrap() {
                     return Err(error.into());
                 }
-                Ok(json!({"result": {"table_epoch": 1, "models": *lanes}}))
+                Ok(json!({"result": {"table_epoch": 1, "models": *self.lanes.lock().unwrap()}}))
             }
             "rerank.score" => {
                 self.score_requests
                     .lock()
                     .unwrap()
                     .push(serde_json::to_vec(&params).unwrap());
+                let step = self.script.lock().unwrap().pop_front();
+                match step {
+                    Some(ScoreStep::Reply(ms, reply)) => {
+                        if ms > 0 {
+                            tokio::time::advance(Duration::from_millis(ms)).await;
+                        }
+                        return Ok(reply);
+                    }
+                    Some(ScoreStep::Late(ms, reply)) => {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        return Ok(reply);
+                    }
+                    None => {}
+                }
+                let lanes = self.lanes.lock().unwrap();
                 let lane = lanes
                     .iter()
                     .find(|lane| {
@@ -337,14 +372,22 @@ async fn rv1130_tip_unchanged_no_lane_cause_is_logged_once_across_a_failed_relis
 /// A tools-only session over a store of two memories: the ordinary ranking
 /// puts "The parser handles" first, the stand-in Synapse puts "Zebra" first.
 fn search_session(dir: &std::path::Path) -> Session {
+    search_session_with_memories(
+        dir,
+        &[
+            "The parser handles quoted text in the parser module.",
+            "Zebra: quotes stay as written.",
+        ],
+    )
+}
+
+pub(super) fn search_session_with_memories(dir: &std::path::Path, memories: &[&str]) -> Session {
     let path = dir.join("context.db");
     ContextDb::create_for_tests(&path).unwrap();
     let db = Arc::new(ContextDb::open(&path).unwrap());
     db.with_connection(|conn| {
-        for (id, content) in [
-            (1, "The parser handles quoted text in the parser module."),
-            (2, "Zebra: quotes stay as written."),
-        ] {
+        for (index, content) in memories.iter().enumerate() {
+            let id = index as i64 + 1;
             conn.execute(
                 "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
                                       normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
@@ -378,7 +421,7 @@ fn zebra_first(answer: &str) -> bool {
     at("Zebra") < at("The parser handles")
 }
 
-fn calls_to(module: &str, methods: &[&str]) -> Vec<(String, String)> {
+pub(super) fn calls_to(module: &str, methods: &[&str]) -> Vec<(String, String)> {
     methods
         .iter()
         .map(|method| (module.to_owned(), (*method).to_owned()))
@@ -394,7 +437,7 @@ async fn by_default_the_local_synapse_is_called() {
     let client = Modules::serving(SYNAPSE_MODULE, 'a');
     // No other test pins the local module through the process's catalogs,
     // but start from no pin all the same.
-    forget_synapse_pin(SYNAPSE_MODULE);
+    SYNAPSE_CATALOGS.module(SYNAPSE_MODULE).forget();
     let answer = session
         .tool(&client, &settings, "ctx_search", &query())
         .await
@@ -404,7 +447,7 @@ async fn by_default_the_local_synapse_is_called() {
         client.calls(),
         calls_to(SYNAPSE_MODULE, &["models.list", "rerank.score"])
     );
-    forget_synapse_pin(SYNAPSE_MODULE);
+    SYNAPSE_CATALOGS.module(SYNAPSE_MODULE).forget();
 }
 
 #[tokio::test]
@@ -429,6 +472,10 @@ async fn metal_takes_precedence_and_sends_the_original_request_bytes() {
         .await
         .unwrap();
     assert!(zebra_first(&answer), "{answer}");
+    assert_eq!(
+        client.calls(),
+        calls_to("rerank-metal-wire", &["models.list", "rerank.score"])
+    );
     // The Metal-only reranker sent these params before catalog lane selection.
     let original = concat!(
         r#"{"allow_equivalent":false,"candidates":["memory 1 test-project\nThe parser handles quoted text in the parser module.\nThe parser handles quoted text in the parser module.","memory 2 test-project\nZebra: quotes stay as written.\nZebra: quotes stay as written."],"deadline_ms":1500,"max_queue_ms":100,"model":"gte-reranker-modernbert-base-metal","query":"how does the parser treat quoted text","required_fingerprint":"#,

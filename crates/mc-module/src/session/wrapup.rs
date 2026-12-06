@@ -228,6 +228,9 @@ impl Session {
             Some(Wrapup::new(started_ms, entries[first].ordinal, total));
         // A run already under way did not start for this new target.
         self.wrapup_attempt = false;
+        if let Some(follow) = &mut self.following_restart {
+            follow.wrapup = false;
+        }
         let raw = &entries[first..];
         self.refresh_summarizer_status(Some((
             raw.len() as u64,
@@ -468,6 +471,13 @@ impl Session {
     }
 
     pub(super) fn summarizer_wait(&self) -> Option<(Party, i64)> {
+        // No wait is shown while a followed run is in flight: the run is the
+        // retry of what the chat waited for. A sent run marks the wait it
+        // retries when it starts; a followed run changes nothing in the chat
+        // until it ends, so its wait is left out here instead.
+        if self.following_restart.is_some() {
+            return None;
+        }
         self.account_wait
             .as_ref()
             .and_then(|wait| {

@@ -94,6 +94,9 @@ struct Entry {
     stage: Option<(String, Vec<i64>)>,
     run: Option<Arc<Run>>,
     stop: Option<Instant>,
+    /// Set once the work ended its run under this lock ([`end_unless_stopped`]):
+    /// a stop admitted later answers that this run had already finished.
+    ended: Option<Arc<Run>>,
 }
 
 struct Rest {
@@ -232,6 +235,30 @@ impl Sessions {
         Some(self.register_locked(&mut state, owner, Kind::Summary, None))
     }
 
+    /// Run `end` unless a stop of `owner` has been admitted whose job the
+    /// chat's session worker has not run yet (its [`WrapupStop`] is still
+    /// held): then `end` is not run and `None` is returned. A stop's job is
+    /// queued behind the worker's current one, so a Setup can meet a stop
+    /// that found no work of the chat. The question and `end` run under the
+    /// lock that admits stops, so such a stop is seen here or admitted after
+    /// `end` returned. Stop admission waits for `end`, so it must be one short
+    /// store write at most; a caller that writes the store takes the store's
+    /// connection before calling this, as stage recovery reads the stops
+    /// while holding that connection.
+    pub(crate) fn unless_stop_pending<T>(
+        &self,
+        owner: &SessionRef,
+        end: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.0.lock().unwrap();
+        if state.wrapup_stops.contains_key(owner) {
+            return None;
+        }
+        let value = end();
+        drop(state);
+        Some(value)
+    }
+
     fn register_locked(
         self: &Arc<Self>,
         state: &mut State,
@@ -249,6 +276,7 @@ impl Sessions {
                 stage,
                 run: None,
                 stop: None,
+                ended: None,
             },
         );
         Work {
@@ -353,6 +381,12 @@ impl Sessions {
         }
         let mut targets = Vec::new();
         for entry in active.values_mut().filter(|entry| entry.owner == owner) {
+            if let Some(ended) = &entry.ended {
+                // The work ended its run before this stop: nothing is left to
+                // stop, and the reply says the run had already finished.
+                targets.push((entry.kind, Some(ended.clone())));
+                continue;
+            }
             if let Some((stage, facts)) = &entry.stage {
                 if resting.contains_key(stage) {
                     continue;
@@ -591,6 +625,39 @@ pub(crate) fn stopping() -> bool {
             .is_some()
     })
     .unwrap_or(false)
+}
+
+/// End the current task's work with `end`, unless a stop of it has been
+/// admitted: then `end` is not run and `None` is returned. The question and
+/// `end` run under the lock that admits stops, so a stop is either admitted
+/// before and `end` never runs, or admitted after `end` returned; that stop
+/// finds the work ended and answers that the run `run_id` had already
+/// finished, for as long as the work is tracked. Stop admission waits for
+/// `end`, so it must be one short store write at most; a caller that writes
+/// the store takes the store's connection before calling this, as stage
+/// recovery reads the stops while holding that connection. Outside tracked
+/// work no stop can come, and `end` simply runs.
+pub(crate) fn end_unless_stopped<T>(run_id: &str, end: impl FnOnce() -> T) -> Option<T> {
+    let mut end = Some(end);
+    let tracked = WORK.try_with(|work| {
+        let mut state = work.sessions.0.lock().unwrap();
+        let entry = state.active.get_mut(&work.id).expect("tracked worker");
+        if entry.stop.is_some() {
+            return None;
+        }
+        let value = end.take().expect("ends once")();
+        entry.ended = Some(Arc::new(Run {
+            id: Mutex::new(Some(run_id.to_owned())),
+            submission: Mutex::new(None),
+            deadline: watch::channel(None).0,
+            outcome: watch::channel(Some(Outcome::Finished)).0,
+        }));
+        Some(value)
+    });
+    match tracked {
+        Ok(value) => value,
+        Err(_) => Some(end.take().expect("ends once")()),
+    }
 }
 
 /// Fresh preparation starts before there is a stage key. Once the store

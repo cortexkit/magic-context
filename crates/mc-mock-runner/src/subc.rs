@@ -56,6 +56,19 @@ pub const MOVE_LISTS_ENV: &str = "MOCK_RUNNER_MOVE_LISTS";
 /// provider's reply as it came: the mock runner's own test op.
 pub const MOCK_FETCH: &str = "mock.fetch";
 
+/// Raises a signal a playing scenario waits for ([`Step::AwaitSignal`]):
+/// the mock runner's own test op, for a step a test takes outside the
+/// runner.
+///
+/// [`Step::AwaitSignal`]: crate::script::Step::AwaitSignal
+pub const MOCK_SIGNAL: &str = "mock.signal";
+
+/// A [`MOCK_SIGNAL`] request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignalRequest {
+    pub name: String,
+}
+
 /// A [`MOCK_FETCH`] request.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FetchRequest {
@@ -365,6 +378,7 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
                 operation(ops::RUN_RESULT, ManagementOperationKind::Query),
                 operation(MOCK_PLAY, ManagementOperationKind::Mutate),
                 operation(MOCK_FETCH, ManagementOperationKind::Query),
+                operation(MOCK_SIGNAL, ManagementOperationKind::Mutate),
                 operation(ROUTE_SELECT, ManagementOperationKind::Query),
                 operation(ROUTE_REPORT, ManagementOperationKind::Mutate),
             ],
@@ -547,6 +561,11 @@ impl Handler {
             MOCK_FETCH => {
                 let request: FetchRequest = wire::params(params)?;
                 Ok(json_of(&self.fetch(request).await?))
+            }
+            MOCK_SIGNAL => {
+                let request: SignalRequest = wire::params(params)?;
+                crate::script::signal(&request.name);
+                Ok(json!({"result": {}}))
             }
             other => Err(Refusal::unknown_method(other)),
         }

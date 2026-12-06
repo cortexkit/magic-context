@@ -1,0 +1,930 @@
+//! Following a first turn across a module restart.
+//!
+//! A first turn is sent to the summarizer in a child session at the runner,
+//! and its send record names the run as soon as the runner does
+//! ([`turn_one::Dispatch`]). When the module process stops while that run is
+//! in flight, the run still finishes at the runner. A new module process
+//! reads which chats have such a record once, when it starts
+//! ([`read_at_start`]). When one of those chats is set up, the process looks
+//! its record up by its key ([`inherited`]) and starts one run for the
+//! session that sends nothing: it reads the run by its id in the recorded
+//! child ([`run`]), checks the answer against the same messages, rebuilt
+//! from the session's transcript, and hands it to the session's ordinary
+//! publication, under the publication and attempt the record names, with the
+//! same second turn after it.
+//!
+//! Only a finished, usable answer is taken. A run that completed with a
+//! reply that validates, to the question this build would ask, is published
+//! and reported to routing as the process that sent it would have reported
+//! it. Every other end gives the record up: a run that failed, met an
+//! account wait or a runner-scheduled retry time, was cut off at its
+//! output limit, or answered with a reply that does not validate; a
+//! result, status or transcript that cannot be read; a changed question.
+//! Giving up supersedes the record and nothing else: no routing report, and
+//! the session's wrap-up, failure, wait and budget state stay as the restart
+//! left them, and the one-time permission to summarize past the newest user
+//! message (the floor lift), if the run spent it, is given back. The session's
+//! next ordinary pass then sends the chunk again and meets any wait itself,
+//! as it did before runs were followed. The cost: a run that failed is not
+//! reported to routing, and its share of the summary budget stays spent. A
+//! record still in `sending` (the process stopped before the runner named
+//! the run) is never followed. A stop of the chat during a follow is a
+//! stop, as for a sent run.
+//!
+//! The answer is used only for the question this build would ask now. The
+//! send record keeps the identity of what was sent ([`run::send_identity`]:
+//! the system prompt, the complete fitted prompt, the parameters that shape
+//! the answer and the validation options). The follow builds the same send
+//! from the store as it is now, with the code a send uses, and gives the
+//! record up when the identities differ: a new build's texts, a changed
+//! setting, or an earlier summary changed since all do that.
+//!
+//! The record keeps no chat text, so the follow reads the chunk's messages
+//! from the runner's transcript to rebuild the send. Its other runner calls
+//! are the recorded run's status and result, and on a stop that run's
+//! status, cancel and final result. It reads no capability or setting,
+//! asks routing for no decision and sends nothing. What the send took from
+//! the runner or from the send path, and the store cannot give back, is
+//! recorded with the run's id ([`turn_one::Sent`]): the temperature it was
+//! sent with, or that it carried none, and whether it was the resend after
+//! a proven non-delivery, which leaves the tool list out.
+//!
+//! A retry's run (a child named `…:retryN`) is never followed. The sending
+//! process reports all runs of a routing decision together when it ends,
+//! and the record names only the newest, so a follower could not report
+//! the earlier ones as the sender would have. After a restart during a
+//! retry, that decision's usage is not reported to routing, as for any run
+//! a restart interrupted before runs were followed.
+//!
+//! Routing counts a report once per decision and run id, so a success the
+//! earlier process already reported is answered as a duplicate and counted
+//! once.
+//!
+//! One serving module process per store is assumed: the claim that keeps two
+//! follows of one record apart ([`Working`]) and the list read at start are
+//! held in the process. The daemon starts one module process, and the
+//! command-line tools never set a session up. Were two serving processes to
+//! share a store, the publication guard ([`turn_one::commit`]) would still
+//! let one of them publish, and routing would still count each run once.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cortexkit_role_compaction::read::{Entry, SessionRef, StepUsage};
+use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_llm_runner::run::{RunResultRequest, RunStatusRequest};
+use cortexkit_role_routing::report::Outcome;
+use serde_json::Value;
+
+use super::account_wait::SendKind;
+use super::prompts::SummaryPrompts;
+use super::run::{
+    self, Asked, CallError, Failure, ObservedSend, Request, RunWait, Summarized, SummaryError,
+};
+use super::two_pass::turn_one::{self, Dispatched, FloorLift, Sent, Shape};
+use super::two_pass::turn_two::{self, Working};
+use super::{chunk, fit};
+use crate::client::{Child, ClientError, RunnerClient};
+use crate::context_db::ContextDb;
+use crate::routing::Router;
+use crate::stop_session::{Reading, Sessions};
+
+/// A chat whose first turn a process may follow: its session, harness and
+/// carrier, as its send records name them.
+type Chat = (String, String, String);
+
+fn chat_of(session: &SessionRef) -> Chat {
+    (
+        session.session.clone(),
+        session.harness.clone(),
+        format!("ck-mc:{}", session.runner),
+    )
+}
+
+/// For each store, the chats that had an open first turn of an earlier
+/// module process when this process started, with that record's key.
+fn at_start() -> &'static Mutex<HashMap<PathBuf, HashMap<Chat, String>>> {
+    static AT_START: OnceLock<Mutex<HashMap<PathBuf, HashMap<Chat, String>>>> = OnceLock::new();
+    AT_START.get_or_init(Mutex::default)
+}
+
+/// Read which chats of `db` have an open first turn, once, when the module
+/// process starts and before it sets any session up. A record written later
+/// is this process's own and is never followed by it, so the list only
+/// shrinks: a chat leaves it the first time its Setup looks it up, and this
+/// process follows its record at most once. A record whose outcome stays
+/// unknown is left for the next process.
+pub(crate) fn read_at_start(db: &ContextDb) {
+    match db.with_connection(|conn| turn_one::open_at_start(conn)) {
+        Ok(rows) => {
+            // Oldest first: a chat's newest record is the one kept.
+            let chats = rows
+                .into_iter()
+                .map(|(session, harness, carrier, stage)| ((session, harness, carrier), stage))
+                .collect();
+            at_start()
+                .lock()
+                .expect("first turns at start")
+                .insert(db.path.clone(), chats);
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "ck-mc: historian: reading first turns sent before a restart failed"
+        ),
+    }
+}
+
+/// Take `chat` off the list [`read_at_start`] keeps for `db`: the key of
+/// its record, if it had one.
+fn take_listed(db: &ContextDb, chat: &Chat) -> Option<String> {
+    at_start()
+        .lock()
+        .expect("first turns at start")
+        .get_mut(&db.path)?
+        .remove(chat)
+}
+
+/// Put `chat` back on the list, when its record could not be read.
+fn relist(db: &ContextDb, chat: Chat, stage: String) {
+    at_start()
+        .lock()
+        .expect("first turns at start")
+        .entry(db.path.clone())
+        .or_default()
+        .insert(chat, stage);
+}
+
+/// Send records whose followed answer went to the session's publication,
+/// so the commit can say it published a followed run ([`committed`]).
+fn validated() -> &'static Mutex<BTreeSet<(PathBuf, String)>> {
+    static VALIDATED: OnceLock<Mutex<BTreeSet<(PathBuf, String)>>> = OnceLock::new();
+    VALIDATED.get_or_init(Mutex::default)
+}
+
+/// The publication of `stage` committed in `db`: when its answer was
+/// followed after a restart, say so here, where it is stored.
+pub(crate) fn committed(db: &ContextDb, session: &str, stage: &str) {
+    if validated()
+        .lock()
+        .expect("validated follows")
+        .remove(&(db.path.clone(), stage.to_owned()))
+    {
+        tracing::info!(
+            %session,
+            %stage,
+            "ck-mc: historian: published a first turn followed after a restart"
+        );
+    }
+}
+
+/// A first turn an earlier module process sent for this session, which this
+/// process's run follows.
+#[derive(Clone, Debug)]
+pub(crate) struct Follow {
+    record: Dispatched,
+    shape: Shape,
+    sent: Sent,
+    /// Held while a run of this process follows the record, so no other run
+    /// of it follows the same one.
+    _claim: Arc<Working>,
+}
+
+impl Follow {
+    /// The first and last ordinal of the chunk the record names.
+    pub(crate) fn chunk(&self) -> (u64, u64) {
+        self.record.send.chunk
+    }
+
+    /// The validation options the reply was asked under.
+    pub(crate) fn emergency(&self) -> bool {
+        self.shape.emergency
+    }
+
+    pub(crate) fn force_keep_last_compartment(&self) -> bool {
+        self.shape.force_keep_last_compartment
+    }
+
+    /// The run was a "Summarize history" attempt.
+    pub(crate) fn wrapup(&self) -> bool {
+        self.shape.wrapup
+    }
+
+    /// The floor lift the earlier process spent to start the run.
+    pub(crate) fn floor_lift(&self) -> Option<&FloorLift> {
+        self.shape.floor_lift.as_ref()
+    }
+}
+
+/// What Setup finds for a session that had an open first turn of an
+/// earlier module process when this process started.
+pub(crate) enum Inherited {
+    /// A run this process follows.
+    Follow(Box<Follow>),
+    /// The record was given up without a run: the floor lift the earlier
+    /// process spent for it, if it spent one, goes back to the session, so
+    /// its next ordinary pass can ask the same question.
+    GivenUp(Option<FloorLift>),
+}
+
+/// The session's first turn that an earlier module process sent and never
+/// read, when this process may follow it: the chat had one when this
+/// process started ([`read_at_start`]), the record is still open, its
+/// memory pack is the session's (`pack`), and its chunk starts where the
+/// session's summaries end (`from`) and after the session's cut. A record of
+/// another pack is left as it is; the session's next ordinary pass
+/// supersedes it. A record past the bounds second turns are recovered within
+/// (three visits, a day), or one this process can no longer use, is given up
+/// here. A visit is counted for the record that is followed. A stop of the
+/// chat admitted in `stops` and not yet run by its worker leaves the record
+/// as it is, for the chat's next Setup.
+pub(crate) fn inherited(
+    db: &ContextDb,
+    session: &SessionRef,
+    from: u64,
+    cut: Option<u64>,
+    pack: Option<&str>,
+    stops: &Sessions,
+) -> Option<Inherited> {
+    let chat = chat_of(session);
+    let stage = take_listed(db, &chat)?;
+    let record = match db.with_connection(|conn| turn_one::inherited(conn, &stage)) {
+        Ok(Some(record)) => record,
+        // Published, superseded or sent again since: nothing to follow.
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(
+                session = %session.session,
+                %error,
+                "ck-mc: historian: reading first turns sent before a restart failed"
+            );
+            relist(db, chat, stage);
+            return None;
+        }
+    };
+    if record.memory_pack.as_deref() != pack {
+        return None;
+    }
+    let claim = Working::claim(db, &record.send.stage_key)?;
+    let floor_lift = record
+        .shape
+        .as_ref()
+        .and_then(|shape| shape.floor_lift.clone());
+    // A stop of the chat can be admitted before this Setup ran, its job
+    // queued behind it. Setup then neither follows nor gives up: the record
+    // stays exactly as it is, the chat goes back on the list, and the chat's
+    // next Setup decides by these rules. Until then the chat's next ordinary
+    // send supersedes the record, as it did before runs were followed.
+    let stop_pending = || {
+        ended(session, &record.send.stage_key, "kept", "stop_pending");
+        relist(db, chat.clone(), stage.clone());
+        None
+    };
+    let give_up = |reason: &'static str| {
+        if supersede(
+            db,
+            session,
+            &record.send.stage_key,
+            reason,
+            Ending::Setup(stops),
+        ) {
+            Some(Inherited::GivenUp(floor_lift.clone()))
+        } else {
+            stop_pending()
+        }
+    };
+    // The sending process reports every run of a routing decision together
+    // at its end, and the record names only the newest one. A retry's
+    // earlier runs cannot be reported as the sender would have, so a retry
+    // is never followed: its usage goes unreported, as for any run a
+    // restart interrupts, and the next pass sends again.
+    if retry_of(&record.child) > 0 {
+        return give_up("retry_run");
+    }
+    if record.visits >= turn_two::UNKNOWN_MAX_VISITS {
+        return give_up("too_many_visits");
+    }
+    if run::now_ms() - record.started_at >= turn_two::UNREACHABLE_MAX_AGE_MS {
+        return give_up("too_old");
+    }
+    // A record that does not say what was sent, or what the send carried
+    // that the store cannot give back, cannot be compared with this build's
+    // send.
+    let (Some(shape), Some(sent), Some(_)) = (
+        record.shape.clone(),
+        record.sent.clone(),
+        record.send_digest.as_ref(),
+    ) else {
+        return give_up("record_incomplete");
+    };
+    if record.send.chunk.0 != from || cut.is_some_and(|cut| cut >= from) {
+        return give_up("chunk_moved");
+    }
+    // The visit is counted under the lock that admits stops too, so a stop
+    // is either seen here or admitted after Setup chose to follow.
+    let counted = db.with_connection(|conn| {
+        stops.unless_stop_pending(session, || {
+            turn_two::count_visit(conn, &record.send.stage_key)
+        })
+    });
+    let Some(counted) = counted else {
+        return stop_pending();
+    };
+    counted
+        .inspect_err(|error| {
+            tracing::warn!(
+                session = %session.session,
+                %error,
+                "ck-mc: historian: counting a visit of a first turn failed"
+            );
+        })
+        .ok()?;
+    Some(Inherited::Follow(Box::new(Follow {
+        record,
+        shape,
+        sent,
+        _claim: Arc::new(claim),
+    })))
+}
+
+/// Who may stop the chat while a give-up is written ([`supersede`]).
+enum Ending<'a> {
+    /// Setup: a stop of the chat admitted in these stops whose job the
+    /// chat's worker has not run yet.
+    Setup(&'a Sessions),
+    /// A running follow of the run with this id: a stop of the follow's own
+    /// tracked work.
+    Follow(&'a str),
+}
+
+/// Give the record up, so the next pass sends its chunk again, unless a stop
+/// of the chat has been admitted (`ending` says which): then nothing is
+/// written and `false` is returned, and the caller ends as that stop ends it.
+/// The stop question and the store write are one step under the lock that
+/// admits stops, so a stop is either admitted before the step and seen by
+/// it, or admitted after the record was written; one admitted after finds a
+/// follow that ended and is answered that its run had already finished
+/// ([`crate::stop_session::end_unless_stopped`]). The store's connection is
+/// taken before that lock, so stop admission waits only for the write. A
+/// record whose update failed stays open: the next pass supersedes it when
+/// it sends, and a later process may follow it again.
+fn supersede(
+    db: &ContextDb,
+    session: &SessionRef,
+    stage: &str,
+    reason: &'static str,
+    ending: Ending<'_>,
+) -> bool {
+    #[cfg(test)]
+    tests::gate::pause(tests::gate::At::BeforeStopCheck);
+    let written = db.with_connection(|conn| {
+        #[cfg(test)]
+        tests::gate::pause(tests::gate::At::BeforeStopLock);
+        let write = || {
+            let written = turn_one::supersede(conn, stage);
+            #[cfg(test)]
+            tests::gate::pause(tests::gate::At::InsideTheEnding);
+            written
+        };
+        match ending {
+            Ending::Setup(stops) => stops.unless_stop_pending(session, write),
+            Ending::Follow(run_id) => crate::stop_session::end_unless_stopped(run_id, write),
+        }
+    });
+    let Some(written) = written else {
+        return false;
+    };
+    #[cfg(test)]
+    tests::gate::pause(tests::gate::At::AfterTheEnding);
+    match written {
+        Ok(_) => ended(session, stage, "given_up", reason),
+        Err(error) => tracing::warn!(
+            session = %session.session,
+            %stage,
+            %reason,
+            error_class = %store_error_class(&error),
+            "ck-mc: historian: a followed first turn's send record could not be updated"
+        ),
+    }
+    true
+}
+
+/// A stop of the chat admitted before the follow read the run ends it as a
+/// stop before an ordinary run's send ends: nothing was read, so nothing is
+/// reported, and the record stays for a later process.
+fn stopped_before_read(session: &SessionRef, stage: &str) -> SummaryError {
+    ended(session, stage, "kept", "stopped");
+    run::stopped_before_summary_send(None, None)
+}
+
+/// What a follow that has read its run's result needs to end, given up or
+/// stopped.
+struct AfterResult<'a> {
+    db: &'a ContextDb,
+    session: &'a SessionRef,
+    stage: &'a str,
+    decision_id: &'a str,
+    deadline: tokio::time::Instant,
+    usage: &'a [(String, StepUsage)],
+    run_id: &'a str,
+}
+
+impl AfterResult<'_> {
+    /// The chat's stop ended the follow: reported to routing as cancelled,
+    /// with the usage read, as an ordinary run's stop is, and the record
+    /// kept for a later process.
+    async fn stopped<C: Router>(&self, client: &C) {
+        report(
+            client,
+            self.session,
+            self.stage,
+            self.decision_id,
+            self.deadline,
+            Failure::Stopped(Box::new(SummaryError::StoppedBeforeSend))
+                .routing_outcome(!self.usage.is_empty()),
+            self.usage,
+        )
+        .await;
+        ended(self.session, self.stage, "kept", "stopped");
+    }
+
+    /// Give the record up, unless a stop of the chat was admitted before the
+    /// write: then the follow ends as a stop in the result wait ends it.
+    async fn give_up<C: Router>(
+        &self,
+        client: &C,
+        reason: &'static str,
+    ) -> Result<Option<Summarized>, SummaryError> {
+        if supersede(
+            self.db,
+            self.session,
+            self.stage,
+            reason,
+            Ending::Follow(self.run_id),
+        ) {
+            return Ok(None);
+        }
+        self.stopped(client).await;
+        Err(run::stopped_before_summary_send(None, None))
+    }
+}
+
+/// One of a fixed set of labels for why a store write failed.
+fn store_error_class(error: &rusqlite::Error) -> &'static str {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "busy",
+        Some(ErrorCode::ConstraintViolation) => "constraint",
+        Some(ErrorCode::DiskFull) => "disk_full",
+        Some(ErrorCode::ReadOnly) => "read_only",
+        Some(_) => "sqlite",
+        None => "other",
+    }
+}
+
+/// One log line for how following a first turn ended: `validated` (the
+/// answer went to the session's publication, which logs when it is
+/// stored), `given_up` (superseded; the next pass sends again) or `kept`
+/// (the outcome is still unknown; a later module process may read it).
+/// `reason` is one of the fixed labels the callers pass.
+fn ended(session: &SessionRef, stage: &str, outcome: &'static str, reason: &'static str) {
+    tracing::info!(
+        session = %session.session,
+        %stage,
+        %outcome,
+        %reason,
+        "ck-mc: historian: followed a first turn sent before a restart"
+    );
+}
+
+/// What a refusal says about a child or run the runner no longer knows.
+fn unknown(error: &ClientError) -> Option<&'static str> {
+    match error.code.as_deref()? {
+        "unknown_session" => Some("child_unknown"),
+        "unknown_run" => Some("run_unknown"),
+        _ => None,
+    }
+}
+
+/// The model and routing decision the record names, as the second turn
+/// reuses them.
+fn recorded_model(model: &Value, shape: &Shape) -> Option<(ModelRef, String)> {
+    let mut chosen = ModelRef::new(model["provider"].as_str()?, model["model"].as_str()?);
+    chosen.variant = model["variant"].as_str().map(str::to_owned);
+    chosen.service_tier.clone_from(&shape.service_tier);
+    Some((chosen, model["decision"].as_str()?.to_owned()))
+}
+
+/// The id a summary run's usage is reported under: the one the process that
+/// sent it would have used for the child that answered, the first of its
+/// routing decision.
+fn usage_id(child: &str) -> String {
+    format!("{}:turn1", run::summary_run_id(child))
+}
+
+/// Which attempt of its routing decision `child` was: 0 for the first, `n`
+/// for the child of the `n`th retry.
+fn retry_of(child: &str) -> usize {
+    child
+        .strip_prefix(run::summary_run_id(child))
+        .and_then(|rest| rest.strip_prefix(":retry"))
+        .and_then(|retry| retry.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The run's state, read first: a child or run the runner no longer knows,
+/// or a state that cannot be read, gives the run up at once instead of
+/// polling it until the deadline.
+async fn run_state<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    run_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String, &'static str> {
+    let status = tokio::time::timeout_at(
+        deadline,
+        client.child_status(child, RunStatusRequest::new().with_run_id(run_id)),
+    )
+    .await;
+    match status {
+        Ok(Ok(status)) if status.state == "unknown" => Err("run_unknown"),
+        Ok(Ok(status)) => Ok(status.state.to_string()),
+        Ok(Err(error)) => match unknown(&error) {
+            Some(reason) => Err(reason),
+            // A runner that serves no status still answers the result read.
+            None => match tokio::time::timeout_at(
+                deadline,
+                client.child_result(child, RunResultRequest::new(run_id)),
+            )
+            .await
+            {
+                Ok(Ok(result)) => Ok(result.state.to_string()),
+                Ok(Err(error)) => Err(unknown(&error).unwrap_or("unread")),
+                Err(_) => Err("unread"),
+            },
+        },
+        Err(_) => Err("unread"),
+    }
+}
+
+/// The chunk the record names, rebuilt from `entries` by the code a send
+/// uses, when it is the same chunk asked the same question.
+struct Rebuilt {
+    entries: Vec<Entry>,
+    chunk: chunk::Chunk,
+    input: String,
+}
+
+/// The rebuild is synchronous: it reads the store and nothing else, so a
+/// stop never waits on it.
+fn rebuild(
+    db: &ContextDb,
+    entries: Vec<Entry>,
+    follow: &Follow,
+    job: &Request,
+    recorded: run::Recorded<'_>,
+    prompts: &Arc<SummaryPrompts>,
+) -> Result<Rebuilt, &'static str> {
+    let Follow { record, shape, .. } = follow;
+    let (start, end) = record.send.chunk;
+    let built = match run::rebuild_turn_one(db, job, &entries, recorded, prompts) {
+        Ok(Some(built)) => built,
+        Ok(None) => return Err("chunk_changed"),
+        Err(_) => return Err("prompts_unavailable"),
+    };
+    if built.chunk.validation.start_index != start
+        || built.chunk.validation.end_index != end
+        || turn_one::source_digest(&entries, start, end) != shape.source_digest
+    {
+        return Err("chunk_changed");
+    }
+    // A new build, a changed setting or a changed store would send another
+    // question; the answer to the old one is not used.
+    if record.send_digest.as_deref() != Some(built.identity.as_str()) {
+        return Err("prompts_changed");
+    }
+    Ok(Rebuilt {
+        entries,
+        chunk: built.chunk,
+        input: built.input,
+    })
+}
+
+/// Report the run's outcome to routing as the process that sent it does. A
+/// refusal is logged once and changes nothing else; a duplicate is no
+/// refusal.
+async fn report<C: Router>(
+    client: &C,
+    session: &SessionRef,
+    stage: &str,
+    decision_id: &str,
+    deadline: tokio::time::Instant,
+    outcome: Outcome,
+    usage: &[(String, StepUsage)],
+) {
+    for refusal in run::settle_route_answered(client, decision_id, deadline, outcome, usage).await {
+        let refusal = match refusal.code.as_str() {
+            "report_conflict" => "report_conflict",
+            "unknown_decision" => "unknown_decision",
+            _ => "other",
+        };
+        tracing::info!(
+            session = %session.session,
+            %stage,
+            %refusal,
+            "ck-mc: historian: routing refused a followed first turn's report"
+        );
+    }
+}
+
+/// Follow the run `follow` names and publish its answer as an ordinary run
+/// would, when it has one this build can use. Sends nothing. Every other
+/// end gives the run up: the record is superseded, nothing is reported to
+/// routing, and `Ok(None)` leaves the session as the restart left it, so its
+/// next ordinary pass decides what to send. A stop is a stop, as for an
+/// ordinary run. Every give-up asks for one in the same step as its write,
+/// under the lock that admits stops ([`supersede`]), and a stop admitted
+/// after that step finds the follow ended. One admitted before the run is
+/// read ends the follow as a stop before a send; one admitted while the
+/// run's state and messages are read is met by the result wait, as those
+/// reads meet it; one admitted after the result is read ends it as a stop in
+/// the result wait.
+pub(super) async fn run<C: RunnerClient + Router>(
+    client: &C,
+    db: Option<&ContextDb>,
+    job: &Request,
+    follow: &Follow,
+    telemetry: Option<&super::telemetry::Record>,
+) -> Result<Option<Summarized>, SummaryError> {
+    let Some(db) = db else {
+        return Ok(None);
+    };
+    let Follow {
+        record,
+        shape,
+        sent,
+        ..
+    } = follow;
+    let session = &job.session;
+    let stage = record.send.stage_key.as_str();
+    let deadline = tokio::time::Instant::now() + run::RUN_TIMEOUT;
+    // Before the run is read, a stop the give-up sees ends the follow as a
+    // stop before an ordinary run's send.
+    let give_up = |reason| {
+        if supersede(db, session, stage, reason, Ending::Follow(&record.run_id)) {
+            Ok(None)
+        } else {
+            Err(stopped_before_read(session, stage))
+        }
+    };
+    let Some((model, decision_id)) = recorded_model(&record.model, shape) else {
+        return give_up("record_incomplete");
+    };
+    if job.memory_enabled != shape.memory_enabled {
+        // The reply was asked for facts, or for none, under the other
+        // setting; the next pass asks again under this one.
+        return give_up("memory_changed");
+    }
+    let Ok(prompts) = SummaryPrompts::for_context(job.memory_context.as_ref()) else {
+        return give_up("prompts_unavailable");
+    };
+    // The reply is checked with the options it was asked under, and the
+    // send is rebuilt from the same messages it was built from.
+    let mut asked_job = job.clone();
+    asked_job.emergency = shape.emergency;
+    asked_job.force_keep_last_compartment = shape.force_keep_last_compartment;
+    asked_job.auto_promote = shape.auto_promote;
+    asked_job.until = shape.until;
+    let child = Child {
+        session: SessionRef::new(
+            session.runner.clone(),
+            shape.child_harness.clone(),
+            record.child.clone(),
+        ),
+        project_root: job.project_root.clone(),
+    };
+    let window = fit::Window {
+        counter: crate::count::Counter::for_model(Some(&shape.route_key)),
+        context_window: shape.context_window,
+    };
+    let recorded = run::Recorded {
+        child: &child,
+        model: &model,
+        decision_id: &decision_id,
+        route_key: &shape.route_key,
+        output_tokens: shape.output_tokens,
+        window,
+        sent,
+    };
+    let run_id = record.run_id.clone();
+    // A stop is watched from before the first read of the runner, and ends
+    // the follow as it ends an ordinary run: a stop before the run is read
+    // is a stop before its send, and a stop while it is read is handled by
+    // the same wait.
+    let Ok(reading) = Reading::start() else {
+        return Err(stopped_before_read(session, stage));
+    };
+    if let Some(reading) = &reading {
+        reading.named(&run_id);
+    }
+    if let Some(telemetry) = telemetry {
+        telemetry.followed();
+    }
+    // While the run's state and messages are read, a stop admitted before a
+    // give-up is written is met as these reads meet a stop: the give-up is
+    // not written, and the result wait below ends the run as a stop.
+    let given_up = |reason| supersede(db, session, stage, reason, Ending::Follow(&run_id));
+    let state = tokio::select! {
+        biased;
+        () = Reading::requested(reading.as_ref()) => None,
+        state = run_state(client, &child, &run_id, deadline) => Some(state),
+    };
+    let state = match state {
+        Some(Ok(state)) => Some(state),
+        Some(Err(reason)) => {
+            if given_up(reason) {
+                return Ok(None);
+            }
+            None
+        }
+        None => None,
+    };
+    tracing::info!(
+        session = %session.session,
+        %stage,
+        age_ms = %(run::now_ms() - record.started_at).max(0),
+        run_state = %state.as_deref().unwrap_or("unread"),
+        "ck-mc: historian: following a first turn sent before a restart"
+    );
+    // The messages the send was built from, read again in full from the
+    // runner's transcript (the record keeps no chat text), and the send
+    // built from them again: the same lines, cut the same way, are what the
+    // reply is checked against. After a stop they are read once the run's
+    // end is known.
+    let mut rebuilt = None;
+    if state.is_some() {
+        let read = tokio::select! {
+            biased;
+            () = Reading::requested(reading.as_ref()) => None,
+            read = tokio::time::timeout_at(deadline, run::read_range(client, &asked_job)) => Some(read),
+        };
+        let unusable = match read {
+            Some(Ok(Ok(entries))) => {
+                match rebuild(db, entries, follow, &asked_job, recorded, &prompts) {
+                    Ok(chunk) => {
+                        rebuilt = Some(chunk);
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                }
+            }
+            Some(_) => Some("unread"),
+            None => None,
+        };
+        if unusable.is_some_and(given_up) {
+            return Ok(None);
+        }
+    }
+    if let (Some(telemetry), Some(rebuilt)) = (telemetry, &rebuilt) {
+        telemetry.chunk(
+            rebuilt.chunk.validation.start_index,
+            rebuilt.chunk.validation.end_index,
+            rebuilt.chunk.messages,
+            &rebuilt.input,
+        );
+    }
+    let mut spent = None;
+    let mut observed = ObservedSend::default();
+    observed.accepted = true;
+    observed.run_id = Some(run_id.clone());
+    observed.sent_at = Some(record.started_at);
+    let result = run::follow_named_run(
+        client,
+        &child,
+        run_id,
+        RunWait {
+            deadline,
+            send: SendKind::TurnOne,
+            reading: reading.as_ref(),
+        },
+        &mut spent,
+        Some(&mut observed),
+    )
+    .await;
+    let usage: Vec<(String, StepUsage)> = spent
+        .map(|spent| vec![(usage_id(&record.child), spent)])
+        .unwrap_or_default();
+    if let Some(telemetry) = telemetry {
+        telemetry.observed(
+            super::telemetry::Pass::One,
+            &model,
+            observed,
+            !usage.is_empty(),
+            result.as_ref().err().map(CallError::telemetry_class),
+        );
+    }
+    // Once the result is read, a stop admitted before a give-up is written
+    // ends the follow as a stop in the result wait does.
+    let after = AfterResult {
+        db,
+        session,
+        stage,
+        decision_id: &decision_id,
+        deadline,
+        usage: &usage,
+        run_id: &record.run_id,
+    };
+    let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
+        Ok(reply) => reply,
+        Err(error) => {
+            return match stopped(error) {
+                Some(error) => {
+                    after.stopped(client).await;
+                    Err(error)
+                }
+                // Errors, refusals, waits and runs still going at the
+                // deadline are the ordinary path's to meet again.
+                None => after.give_up(client, "run_not_completed").await,
+            };
+        }
+    };
+    if reply.length_capped {
+        return after.give_up(client, "reply_cut_off").await;
+    }
+    let rebuilt = match rebuilt {
+        Some(rebuilt) => rebuilt,
+        // Stopped before the messages were read, and the run had ended.
+        None => {
+            match tokio::time::timeout_at(deadline, run::read_range(client, &asked_job)).await {
+                Ok(Ok(entries)) => {
+                    match rebuild(db, entries, follow, &asked_job, recorded, &prompts) {
+                        Ok(rebuilt) => rebuilt,
+                        Err(reason) => return after.give_up(client, reason).await,
+                    }
+                }
+                _ => return after.give_up(client, "unread").await,
+            }
+        }
+    };
+    let asked = Asked {
+        child: child.clone(),
+        model: model.clone(),
+        decision_id: decision_id.clone(),
+        output_tokens: shape.output_tokens,
+        window,
+        system_tokens: shape.system_tokens,
+        prompt_tokens: shape.prompt_tokens,
+        prompts: &prompts,
+        keep_child: job.keep_subagents,
+    };
+    let Ok(summarized) = run::use_reply(
+        &asked_job,
+        &rebuilt.entries,
+        &rebuilt.chunk,
+        &rebuilt.input,
+        &reply.text,
+        asked,
+        Some(record.send.clone()),
+        job.project.as_deref(),
+        telemetry,
+    ) else {
+        return after.give_up(client, "reply_invalid").await;
+    };
+    // The report the process that sent the run would have sent for it.
+    report(
+        client,
+        session,
+        stage,
+        &decision_id,
+        deadline,
+        Outcome::Completed,
+        &usage,
+    )
+    .await;
+    validated()
+        .lock()
+        .expect("validated follows")
+        .insert((db.path.clone(), stage.to_owned()));
+    ended(session, stage, "validated", "answered");
+    Ok(Some(summarized))
+}
+
+/// The error a followed run that a stop of its chat ended returns, as an
+/// ordinary run's: `None` when the stop did not end it.
+fn stopped(error: CallError) -> Option<SummaryError> {
+    let CallError::Summary(error) = error else {
+        return None;
+    };
+    let (cause, by_stop) = error.split_stop();
+    by_stop.then(|| {
+        match cause {
+            SummaryError::Uncertain(error) => SummaryError::Failed(error),
+            cause => cause,
+        }
+        .interrupted_by_stop()
+    })
+}
+
+#[cfg(test)]
+#[path = "follow_tests.rs"]
+pub(crate) mod tests;

@@ -311,16 +311,24 @@ impl Session {
         if !prepared.candidates().is_empty() {
             let texts = prepared.candidates().to_vec();
             let scored = match (&settings.rerank, &pinned) {
-                (Reranker::Synapse(module), Some(pin)) => client
-                    .synapse_call(
-                        &self.key,
+                (Reranker::Synapse(module), Some(pin)) => {
+                    rerank::synapse_scores(
                         module,
-                        "rerank.score",
-                        rerank::score_request(pin, prepared.query(), &texts),
+                        pin,
+                        prepared.query(),
+                        &texts,
+                        rerank::ScoreWindow {
+                            deadline: tokio::time::Instant::now() + rerank::SYNAPSE_DEADLINE,
+                            first_budget: rerank::SYNAPSE_DEADLINE,
+                            max_queue: rerank::SYNAPSE_QUEUE,
+                            timeout_reason: "deadline_exceeded",
+                        },
+                        |request, _| {
+                            client.synapse_call(&self.key, module, "rerank.score", request)
+                        },
                     )
                     .await
-                    .map_err(Skipped)
-                    .and_then(|reply| rerank::scores(reply, pin, texts.len())),
+                }
                 (Reranker::Remote(remote), _) => {
                     rerank::remote_scores(remote, prepared.query(), &texts).await
                 }
@@ -337,19 +345,8 @@ impl Session {
                 },
             );
             match (scored, &settings.rerank) {
-                (Ok(scores), reranker) => {
-                    if let Reranker::Synapse(module) = reranker {
-                        rerank::synapse_scored(module);
-                    }
-                    prepared.reorder(&scores);
-                }
-                (Err(Skipped(reason)), Reranker::Synapse(module)) => {
-                    rerank::synapse_fell_back(module, &reason);
-                    // A Synapse that refused the scores is asked for its
-                    // model again on the next search, in case the pin is
-                    // what it refused.
-                    rerank::forget_synapse_pin(module);
-                }
+                (Ok(scores), _) => prepared.reorder(&scores),
+                (Err(_), Reranker::Synapse(_)) => {}
                 (Err(Skipped(reason)), reranker) => {
                     rerank::log_fallback(&reason);
                     // Only a hosted reranker's skip is shown to the model, as

@@ -74,12 +74,23 @@ impl Session {
     /// read of messages by id that the `reads` helpers split into several
     /// requests counts once.
     pub(super) fn count_read(&self, entries: Option<usize>) {
+        self.refused_reads.note(entries.is_some());
         self.runner_reads.reads.fetch_add(1, Ordering::Relaxed);
         if let Some(entries) = entries {
             self.runner_reads
                 .entries
                 .fetch_add(entries as u64, Ordering::Relaxed);
         }
+    }
+
+    /// Whether a read of the entries after `after` asks only for entries
+    /// after the cut message. A runner can refuse reads that reach the cut
+    /// message or the history before it while it still serves the rest, so
+    /// those reads wait apart from these after a refusal. Without a cut every
+    /// read waits with the others.
+    pub(super) fn reads_inside(&self, after: Option<u64>) -> bool {
+        self.cut
+            .is_some_and(|cut| after.is_some_and(|after| after >= cut))
     }
 
     pub(super) async fn read_until_from<C: RunnerClient>(
@@ -95,7 +106,11 @@ impl Session {
                 return true;
             }
             let request = self.limits.after(after, None, Detail::Compact);
-            let reader = self.read_wait.reader(client);
+            let reader = if self.reads_inside(after) {
+                self.read_wait.inside_reader(client)
+            } else {
+                self.read_wait.reader(client)
+            };
             let page = reader.read_entries(&self.key, request).await;
             if !reader.skipped() {
                 self.count_read(page.as_ref().ok().map(|page| page.entries.len()));
@@ -106,6 +121,17 @@ impl Session {
                     if !reader.wait_logged() {
                         self.runner_call_failed("session.entries", &error);
                     }
+                    // A refused read of the cut message may be stood in for
+                    // from inside the runner's window: the index then holds
+                    // it by its anchor and is read from the message after it.
+                    if !self.suspended
+                        && self
+                            .anchor_after_refused_cut_read(client, after, &error)
+                            .await
+                    {
+                        after = self.index.read_after();
+                        continue;
+                    }
                     return false;
                 }
             };
@@ -113,6 +139,9 @@ impl Session {
             if crate::reads::check_page(&self.key, after, &page).is_err() {
                 return false;
             }
+            // Another message where the cut message is, or a transcript that
+            // ends before it, ends the stand-in for it.
+            self.note_cut_evidence(&page.entries, page.head.newest.as_ref());
             if self.cut.is_some_and(|cut| runner_newest < cut) {
                 if rebuilt {
                     tracing::info!(

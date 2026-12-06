@@ -76,6 +76,7 @@ fn degraded_health_reports_pick_the_highest_priority_reason() {
         context_open: true,
         sessions_open: true,
         session_count: 0,
+        refused_reads: None,
         dreamer_enabled: false,
         bus_connected: false,
         bus_unreachable: false,

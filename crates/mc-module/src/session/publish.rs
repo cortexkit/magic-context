@@ -27,6 +27,7 @@ impl Session {
             return (false, None);
         }
         self.accept(view.clone());
+        self.refresh_witness();
         let durable = self.durable();
         if let Err(error) = self.save_state(&durable) {
             tracing::warn!(%error, "ck-mc: session: failed to save view state");
@@ -943,7 +944,7 @@ impl Session {
         let base = cut
             .unwrap_or(1)
             .max(self.move_floor.as_ref().map_or(1, |floor| floor.ordinal));
-        if base < self.index.base() {
+        if base < self.index.start() {
             let before = std::mem::replace(&mut self.index, Index::starting_at(base));
             if !self
                 .read_until_from(client, None, true, base.checked_sub(1).filter(|n| *n > 0))
@@ -966,7 +967,9 @@ impl Session {
     ) -> bool {
         let base = match through {
             Some(mid) => {
-                if self.index.ordinal_of(mid).is_some() {
+                // The cut message the index holds, also by its anchor, is
+                // placed already: no read needed.
+                if self.index.cut_ordinal_of(mid).is_some() {
                     return true;
                 }
                 let move_floor::Placed::At(ordinal) = self.place(client, mid).await else {
@@ -984,7 +987,7 @@ impl Session {
         let cut = self.cut;
         self.cut = through.map(|_| base);
         let ready = self.read_until(client, None, true).await
-            && through.is_none_or(|mid| self.index.ordinal_of(mid) == Some(base));
+            && through.is_none_or(|mid| self.index.cut_ordinal_of(mid) == Some(base));
         if !ready {
             self.cut = cut;
             self.index = before;

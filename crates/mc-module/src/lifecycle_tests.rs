@@ -138,6 +138,9 @@ mod named_read_tests;
 #[path = "runner_read_retry_tests.rs"]
 mod runner_read_retry_tests;
 
+#[path = "summary_stand_in_tests.rs"]
+mod summary_stand_in_tests;
+
 #[path = "compaction_limits_tests.rs"]
 mod compaction_limits_tests;
 

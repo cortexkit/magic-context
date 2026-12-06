@@ -62,6 +62,13 @@ impl Session {
         {
             return None;
         }
+        // While the cut message is held by its anchor, it is read again once
+        // its wait has passed.
+        self.read_cut_message_again(client, notice.newest.as_ref())
+            .await;
+        if self.transcript_behind.is_some() {
+            return None;
+        }
         let version = self.latest.as_ref().map(|view| view.version);
         let cut = self.cut_ordinal();
         let summary = self.handle_notice(client, settings, notice, standing).await;
@@ -159,13 +166,8 @@ impl Session {
                         self.search_dirty_from
                             .map_or(*from_ordinal, |old| old.min(*from_ordinal)),
                     );
-                    if !self
-                        .reconcile_reverted_summaries(client, *from_ordinal)
-                        .await
-                    {
-                        self.index_ready = false;
-                        return None;
-                    }
+                    self.reconcile_reverted_summaries(client, *from_ordinal)
+                        .await;
                     if self
                         .summaries
                         .last()
@@ -236,6 +238,9 @@ impl Session {
             self.search_reconcile_from =
                 Some(self.search_reconcile_from.map_or(from, |old| old.min(from)));
         }
+        // The runner shows another message, or none, where the cut message
+        // is: the stand-in ends before anything else is read.
+        self.note_cut_evidence(&notice.entries, notice.newest.as_ref());
         // The events above may be reported only once. Take them even while
         // an unresolved view is waiting for its next transcript read.
         if self.waiting_for_adoption() {
@@ -284,6 +289,16 @@ impl Session {
             self.log_render_location(&notice.events);
             return None;
         }
+        // An owed check is answered by the read when it returned the message
+        // the newest summary ends on; until then no view is built, unless the
+        // stand-in passed.
+        self.settle_owed_check(client, notice.newest.as_ref()).await;
+        if !self.index_ready {
+            self.log_render_location(&notice.events);
+            return None;
+        }
+        self.clear_cut_contradiction();
+        self.debug_assert_cut_held();
         self.log_window_budget();
         self.take_signed_floor();
         // A view the runner applies that ck-mc does not expect (it lost one,

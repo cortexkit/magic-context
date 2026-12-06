@@ -2137,6 +2137,7 @@ mod tests {
                 new_signed: None,
                 signed_floor: None,
                 force: false,
+                cut_anchor: None,
             },
             |_| false,
             &mut Default::default(),

@@ -113,7 +113,7 @@ impl Session {
         if cut_ahead {
             self.cut = covered;
             let from = self.cut.unwrap_or(1);
-            if self.index.base() > from {
+            if self.index.start() > from {
                 self.index = Index::starting_at(from);
                 self.index_ready = false;
             }
@@ -293,18 +293,36 @@ impl Session {
     /// saw the replacement branch, so the summary endpoints are validated
     /// against the current transcript rather than deleted by a stale event.
     /// Every summary from `from` on whose last message is gone is forgotten.
+    ///
+    /// When the walk cannot read the transcript, every summary that ends at
+    /// or after `from` is forgotten without reading. The runner reports a
+    /// revert once, so waiting for a later read would lose it: the summaries
+    /// would stay while the index and the search rows move on to the new
+    /// branch. A summary the walk would have kept is written again by the
+    /// summarizer.
     pub(super) async fn reconcile_reverted_summaries<C: RunnerClient>(
         &mut self,
         client: &C,
         from: u64,
-    ) -> bool {
-        let Some(walk) = self.walk_summaries(client, from, true, None).await else {
-            return false;
+    ) {
+        let Ok(walk) = self.walk_summaries(client, from, true, None).await else {
+            let reached = self
+                .summaries
+                .iter()
+                .filter(|summary| summary.end_message as u64 >= from)
+                .count();
+            tracing::warn!(
+                session = %self.key.session,
+                from_ordinal = from,
+                forgotten_count = reached,
+                "ck-mc: session: a reported revert could not be checked against the transcript; the summaries ending at or after its ordinal are forgotten"
+            );
+            self.invalidate_transcript_from(from);
+            return;
         };
         if let Some(ordinal) = walk.invalid_from {
             self.invalidate_transcript_from(ordinal);
         }
-        true
     }
 
     /// The check made when no revert was reported: at Setup, and before each
@@ -314,11 +332,16 @@ impl Session {
     /// [`IMPLICIT_FORGET_LIMIT`] of them. It reads at most one message more
     /// than that limit.
     pub(super) async fn check_summaries<C: RunnerClient>(&self, client: &C) -> SummaryCheck {
-        let Some(walk) = self
+        let walk = match self
             .walk_summaries(client, 1, false, Some(IMPLICIT_FORGET_LIMIT + 1))
             .await
-        else {
-            return SummaryCheck::ReadFailed;
+        {
+            Ok(walk) => walk,
+            Err(refused) => {
+                return SummaryCheck::ReadFailed {
+                    cut_refused: refused.newest_at_cut.then_some(refused.error),
+                }
+            }
         };
         if walk.failed <= IMPLICIT_FORGET_LIMIT {
             SummaryCheck::Whole {
@@ -337,14 +360,14 @@ impl Session {
     /// or after `give_up_after` summaries failed. Without a reported revert
     /// (`explicit_revert` false), a summary that lacks that message's id
     /// (older rows may) also stops it: missing metadata alone is not
-    /// evidence of a revert. `None` when a read failed.
+    /// evidence of a revert. A failed read ends it with [`WalkRefused`].
     async fn walk_summaries<C: RunnerClient>(
         &self,
         client: &C,
         from: u64,
         explicit_revert: bool,
         give_up_after: Option<usize>,
-    ) -> Option<SummaryWalk> {
+    ) -> Result<SummaryWalk, WalkRefused> {
         let mut walk = SummaryWalk {
             invalid_from: None,
             failed: 0,
@@ -366,7 +389,15 @@ impl Session {
                 walk.failed += 1;
                 continue;
             }
-            let reader = self.read_wait.reader(client);
+            // The end of a summary after the cut lies inside what the runner
+            // serves; its read waits apart from reads of the cut message and
+            // the history before it.
+            let inside = self.cut.is_some_and(|cut| summary.end_message as u64 > cut);
+            let reader = if inside {
+                self.read_wait.inside_reader(client)
+            } else {
+                self.read_wait.reader(client)
+            };
             let read = crate::reads::named_detail(
                 &reader,
                 &self.key,
@@ -389,7 +420,10 @@ impl Session {
                             "ck-mc: session: reconciling summaries failed"
                         );
                     }
-                    return None;
+                    return Err(WalkRefused {
+                        newest_at_cut: walk.failed == 0 && !inside && self.cut.is_some(),
+                        error,
+                    });
                 }
             };
             if entries.iter().any(|entry| {
@@ -400,7 +434,7 @@ impl Session {
             walk.invalid_from = Some(summary.start_message as u64);
             walk.failed += 1;
         }
-        Some(walk)
+        Ok(walk)
     }
 
     /// Hold the session: the transcript does not hold the messages its
@@ -463,9 +497,10 @@ impl Session {
                 self.hold_transcript_behind(failed, runner_newest);
                 return false;
             }
-            SummaryCheck::ReadFailed => return false,
+            SummaryCheck::ReadFailed { .. } => return false,
         };
         self.release_transcript_hold();
+        self.note_check_answered();
         self.settle_stated(applied, &[]);
         self.load_move_floor(client).await;
         self.judge_acceptance_afresh();
@@ -491,7 +526,13 @@ impl Session {
         let Some(standing) = self.standing(&ride.conditions) else {
             return;
         };
-        if self.transcript_behind.is_none() || self.suspended {
+        if self.suspended {
+            return;
+        }
+        // While the cut message is held by its anchor, it is read again once
+        // its wait has passed.
+        if self.transcript_behind.is_none() {
+            self.read_cut_message_again(client, None).await;
             return;
         }
         let stated = StatedView::of(standing, ride.applied_view.as_ref());
@@ -559,20 +600,14 @@ impl Session {
     }
 
     /// Take `view`'s cut as the applied one, and forget the index before it.
-    /// A cut message the index does not hold (a view adopted after a restart)
-    /// leaves the known cut as it is.
+    /// A cut message the index does not hold, as an entry or by its anchor
+    /// (a view adopted after a restart), leaves the known cut as it is.
     pub(super) fn apply_cut(&mut self, view: &View) {
         let through = view.edits.iter().find_map(|edit| match &edit.op {
             EditOp::Cut { through } => Some(through),
             _ => None,
         });
-        let Some(ordinal) = through.and_then(|through| {
-            self.index
-                .entries()
-                .iter()
-                .find(|entry| &entry.mid == through)
-                .map(|entry| entry.ordinal)
-        }) else {
+        let Some(ordinal) = through.and_then(|through| self.index.cut_ordinal_of(through)) else {
             return;
         };
         // A cut ends where a summary ends. A runner's cut past the summaries

@@ -61,8 +61,23 @@ impl Session {
             }
         };
         let cut = through.and_then(|through| {
+            // The cut message held only by its anchor ends the cut the runner
+            // already applies: no running call can sit there, and it is in
+            // the request as that cut, so it ends this cut as it is.
+            if let Some(anchor) = self.index.cut_anchor().filter(|a| a.mid == through) {
+                return Some((anchor.ordinal, anchor.mid.clone()));
+            }
             let entries = self.index.entries();
             let end = entries.iter().position(|entry| entry.mid == through)?;
+            // Where the real cut message would end the cut (the newest entry
+            // before a running call, or before the message the request ends
+            // on), the anchor ends it: it stands first in the index, as the
+            // cut the runner already applies.
+            let anchor = self
+                .index
+                .cut_anchor()
+                .map(|anchor| (anchor.ordinal, anchor.mid.clone()));
+            let from_entries = || -> Option<(u64, String)> {
             // A tool still running can't be cut (compaction contract W6.5),
             // yet the summarizer reads past a call left running long ago, as
             // the plugin does. The cut then stops before it, so views keep
@@ -112,6 +127,8 @@ impl Session {
                 .iter()
                 .rfind(|entry| !crate::neutral::is_absent_from_request(entry))?;
             Some((before.ordinal, before.mid.clone()))
+            };
+            from_entries().or(anchor)
         });
         if let Some((_, through)) = &cut {
             ops.push(EditOp::Cut {

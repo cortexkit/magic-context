@@ -10,8 +10,8 @@
 //!    summary.
 //! 3. Each candidate becomes a short document (where it is, a title, then its
 //!    body, at most 1 KiB) and the reranker scores them against the query.
-//! 4. The candidates are returned best score first, cut to the search's
-//!    limit.
+//! 4. Scored candidates are returned best score first, followed by any
+//!    unscored candidates in fused order, cut to the search's limit.
 //!
 //! Any failure keeps the ordinary ranking. The reranker is a Synapse module
 //! by default (`models.list` pins its reranker lane, `rerank.score`
@@ -47,8 +47,9 @@ const LANE_ORDER: [&str; 3] = ["metal", "cuda", "vulkan"];
 pub const LANE_LIMIT: usize = 25;
 /// The most candidates one rerank scores.
 pub const POOL: usize = 20;
-/// How long Synapse may take for each call.
+/// How long Synapse may take to score a search, including any budget retry.
 pub const SYNAPSE_DEADLINE: Duration = Duration::from_millis(1500);
+pub(crate) const SYNAPSE_QUEUE: Duration = Duration::from_millis(100);
 /// One candidate document's size, so twenty send at most 20 KiB.
 const DOCUMENT_BYTES: usize = 1024;
 const RRF_K: f64 = 60.0;
@@ -569,11 +570,11 @@ fn chunk_text(conn: &Connection, session: &str, start: i64, end: i64) -> String 
     lines.join("\n")
 }
 
-/// `pool` reordered by `scores` (best first, ties in pool order) and cut to
-/// `limit`.
+/// Sort the scored prefix (best first, ties in pool order), then return it
+/// and as much of the untouched tail as fits `limit`.
 pub fn order(pool: Vec<Hit>, scores: &[f64], limit: usize) -> Vec<Hit> {
     let mut ranked: Vec<(usize, Hit)> = pool.into_iter().enumerate().collect();
-    ranked.sort_by(|(left, _), (right, _)| {
+    ranked[..scores.len()].sort_by(|(left, _), (right, _)| {
         scores[*right]
             .partial_cmp(&scores[*left])
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -588,11 +589,35 @@ pub struct Pinned {
     lane: String,
     pub fingerprint: String,
     pub table_epoch: i64,
+    inline_budget: InlineBudget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineBudget {
+    max_items: usize,
+    max_tokens: u64,
+}
+
+impl InlineBudget {
+    fn from_row(row: &Value) -> Self {
+        // Older engines enforce the same limits but do not publish them.
+        let budget = &row["inline_budget"];
+        Self {
+            max_items: positive(&budget["max_items"])
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(64),
+            max_tokens: positive(&budget["max_tokens"]).unwrap_or(8192),
+        }
+    }
+}
+
+fn positive(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|n| *n > 0)
 }
 
 /// A rerank that did not happen, by a fixed reason. A Synapse module's
 /// reason is logged when the module starts falling back
-/// ([`synapse_fell_back`]); a hosted reranker's is logged once per reason
+/// ([`SynapseCatalog::fell_back`]); a hosted reranker's is logged once per reason
 /// and also shown under the results.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skipped(pub String);
@@ -608,7 +633,7 @@ pub(crate) enum PinFailure {
 impl PinFailure {
     pub(crate) fn log(&self, module: &str) {
         if let Self::Failed(Skipped(reason)) = self {
-            synapse_fell_back(module, reason);
+            SYNAPSE_CATALOGS.module(module).fell_back(module, reason);
         }
     }
 }
@@ -631,23 +656,6 @@ pub(crate) async fn pin_synapse<F: Future<Output = Result<Value, String>>>(
             deadline,
         )
         .await
-}
-
-/// Drop `module`'s reused pin, so its next search asks the catalog again.
-pub fn forget_synapse_pin(module: &str) {
-    SYNAPSE_CATALOGS.module(module).forget();
-}
-
-/// Record that `module` scored a search. Logs once when the module had been
-/// falling back.
-pub fn synapse_scored(module: &str) {
-    SYNAPSE_CATALOGS.module(module).scored(module);
-}
-
-/// Record that a search kept its ordinary ranking because `module` could
-/// not score it, for `reason`. Logs when the module starts falling back.
-pub fn synapse_fell_back(module: &str, reason: &str) {
-    SYNAPSE_CATALOGS.module(module).fell_back(module, reason);
 }
 
 static SYNAPSE_CATALOGS: SynapseCatalogs = SynapseCatalogs::new();
@@ -684,6 +692,7 @@ impl SynapseCatalogs {
 struct SynapseCatalog {
     state: Mutex<CatalogState>,
     fallback: Mutex<Fallback>,
+    cut_logged: Mutex<bool>,
 }
 
 struct CatalogState {
@@ -721,6 +730,7 @@ impl SynapseCatalog {
                 unavailable: None,
             }),
             fallback: Mutex::new(Fallback::None),
+            cut_logged: Mutex::new(false),
         }
     }
 
@@ -729,9 +739,29 @@ impl SynapseCatalog {
     }
 
     fn scored(&self, module: &str) {
+        *self.cut_logged.lock().expect("Synapse cut log") = false;
+        self.recovered(module);
+    }
+
+    fn recovered(&self, module: &str) {
         let mut fallback = self.fallback.lock().expect("Synapse state");
         if std::mem::replace(&mut *fallback, Fallback::None) != Fallback::None {
             tracing::info!(%module, "ck-mc: ctx_search rerank: Synapse module scores again");
+        }
+    }
+
+    fn scored_cut(&self, module: &str, total: usize, cut: &BudgetCut) {
+        self.recovered(module);
+        let mut logged = self.cut_logged.lock().expect("Synapse cut log");
+        if !std::mem::replace(&mut *logged, true) {
+            tracing::info!(
+                %module,
+                kept = cut.kept,
+                total,
+                tokens = cut.tokens,
+                max_tokens = cut.max_tokens,
+                "ck-mc: ctx_search rerank cut its candidate list to fit the Synapse inline budget"
+            );
         }
     }
 
@@ -884,20 +914,100 @@ fn log_no_lane(module: &str, cause: &DiagnosticCause) {
     }
 }
 
+const TOO_LARGE: &str = "request_too_large";
+
+#[derive(Debug, PartialEq, Eq)]
+struct SizeRefusal {
+    tokens: Option<u64>,
+    max_tokens: Option<u64>,
+    count_limit: Option<usize>,
+}
+
+impl SizeRefusal {
+    fn from_details(details: &Value) -> Self {
+        let count_limit = positive(&details["max_candidates"])
+            .filter(|&max| {
+                details["candidates"]
+                    .as_u64()
+                    .is_some_and(|count| count > max)
+            })
+            .and_then(|max| usize::try_from(max).ok());
+        Self {
+            tokens: positive(&details["tokens"]),
+            max_tokens: positive(&details["max_tokens"]),
+            count_limit,
+        }
+    }
+
+    fn cut(&self, query: &str, sent: &[String], budget: &InlineBudget) -> Option<BudgetCut> {
+        let mut kept = self.count_limit.unwrap_or(sent.len()).min(sent.len());
+        if let Some((tokens, max_tokens)) = self.tokens.zip(self.max_tokens) {
+            kept = kept.min(prefix_for_tokens(query, sent, tokens, max_tokens));
+        }
+        // A refusal is measurement for a smaller request, not permission to
+        // resend the same candidate list (including a lone oversized item).
+        (kept < sent.len()).then_some(BudgetCut {
+            kept,
+            tokens: self.tokens,
+            max_tokens: self.max_tokens.unwrap_or(budget.max_tokens),
+        })
+    }
+}
+
+struct BudgetCut {
+    kept: usize,
+    tokens: Option<u64>,
+    max_tokens: u64,
+}
+
+fn prefix_for_tokens(query: &str, sent: &[String], tokens: u64, max_tokens: u64) -> usize {
+    // The engine composes the query into every pair. Use the refused call's
+    // bytes as weights and leave 10% headroom for uneven token density.
+    let pairs = || {
+        sent.iter()
+            .map(|text| text.len() as u128 + query.len() as u128)
+    };
+    let bound = pairs().sum::<u128>() * u128::from(max_tokens) * 9;
+    let divisor = u128::from(tokens) * 10;
+    let mut bytes = 0;
+    pairs()
+        .take_while(|pair| {
+            bytes += pair;
+            bytes * divisor <= bound
+        })
+        .count()
+        .max(1)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReplyError {
+    skip: Skipped,
+    size: Option<SizeRefusal>,
+}
+
+impl From<Skipped> for ReplyError {
+    fn from(skip: Skipped) -> Self {
+        Self { skip, size: None }
+    }
+}
+
 /// The body of a Synapse reply: the `result` member, refused when it carries
-/// an error.
-fn unwrap_reply(value: Value) -> Result<Value, Skipped> {
+/// an error. Only size refusals carry details needed by the caller.
+fn unwrap_reply(value: Value) -> Result<Value, ReplyError> {
     let mut value = value;
     let body = match value.get_mut("result") {
         Some(result) => result.take(),
         None => value,
     };
     if !body.is_object() {
-        return Err(Skipped("validation".into()));
+        return Err(Skipped("validation".into()).into());
     }
     if let Some(error) = body.get("error") {
         let code = error["code"].as_str().unwrap_or("synapse_error");
-        return Err(Skipped(code.to_owned()));
+        return Err(ReplyError {
+            skip: Skipped(code.to_owned()),
+            size: (code == TOO_LARGE).then(|| SizeRefusal::from_details(&error["details"])),
+        });
     }
     Ok(body)
 }
@@ -916,7 +1026,7 @@ pub fn pin(reply: Value) -> Result<Option<Pinned>, Skipped> {
 }
 
 fn pin_keeping(reply: Value, previous_lane: Option<&str>) -> Result<Option<Pinned>, Skipped> {
-    let body = unwrap_reply(reply)?;
+    let body = unwrap_reply(reply).map_err(|error| error.skip)?;
     let invalid = || Skipped("catalog_validation".into());
     let table_epoch = body["table_epoch"]
         .as_i64()
@@ -953,6 +1063,7 @@ fn pin_keeping(reply: Value, previous_lane: Option<&str>) -> Result<Option<Pinne
         lane: model["model_id"].as_str().ok_or_else(invalid)?.to_owned(),
         fingerprint: fingerprint.to_owned(),
         table_epoch,
+        inline_budget: InlineBudget::from_row(model),
     }))
 }
 
@@ -964,20 +1075,20 @@ pub fn score_request(pinned: &Pinned, query: &str, texts: &[String]) -> Value {
         "candidates": texts,
         "required_fingerprint": pinned.fingerprint,
         "allow_equivalent": false,
-        "max_queue_ms": 100,
+        "max_queue_ms": SYNAPSE_QUEUE.as_millis() as u64,
         "deadline_ms": SYNAPSE_DEADLINE.as_millis() as u64,
     })
 }
 
 /// The scores in a `rerank.score` answer, checked against the pin and the
 /// candidate count.
-pub fn scores(reply: Value, pinned: &Pinned, count: usize) -> Result<Vec<f64>, Skipped> {
+fn scores(reply: Value, pinned: &Pinned, count: usize) -> Result<Vec<f64>, ReplyError> {
     let body = unwrap_reply(reply)?;
     if body["fingerprint"].as_str() != Some(pinned.fingerprint.as_str()) {
-        return Err(Skipped("fingerprint_mismatch".into()));
+        return Err(Skipped("fingerprint_mismatch".into()).into());
     }
     if body["table_epoch"].as_i64() != Some(pinned.table_epoch) {
-        return Err(Skipped("epoch_mismatch".into()));
+        return Err(Skipped("epoch_mismatch".into()).into());
     }
     let scores: Option<Vec<f64>> = body["scores"].as_array().and_then(|scores| {
         scores
@@ -987,8 +1098,83 @@ pub fn scores(reply: Value, pinned: &Pinned, count: usize) -> Result<Vec<f64>, S
     });
     match scores {
         Some(scores) if scores.len() == count => Ok(scores),
-        _ => Err(Skipped("validation".into())),
+        _ => Err(Skipped("validation".into()).into()),
     }
+}
+
+pub(crate) struct ScoreWindow {
+    pub(crate) deadline: Instant,
+    pub(crate) first_budget: Duration,
+    pub(crate) max_queue: Duration,
+    pub(crate) timeout_reason: &'static str,
+}
+
+/// Score once and, only on an inline size refusal, retry a smaller prefix
+/// within the caller's original deadline. Scores always refer to a prefix
+/// of `texts`; callers keep the rest of their pool in ordinary order.
+pub(crate) async fn synapse_scores<F: Future<Output = Result<Value, String>>>(
+    module: &str,
+    pin: &Pinned,
+    query: &str,
+    texts: &[String],
+    window: ScoreWindow,
+    call: impl Fn(Value, Duration) -> F,
+) -> Result<Vec<f64>, Skipped> {
+    let budget = &pin.inline_budget;
+    let first = texts.len().min(budget.max_items);
+    let mut cut = (first < texts.len()).then_some(BudgetCut {
+        kept: first,
+        tokens: None,
+        max_tokens: budget.max_tokens,
+    });
+    let sent = &texts[..first];
+    let request = |sent: &[String], deadline: Duration| {
+        let mut request = score_request(pin, query, sent);
+        request["deadline_ms"] = json!(deadline.as_millis() as u64);
+        request["max_queue_ms"] = json!(window.max_queue.min(deadline).as_millis() as u64);
+        request
+    };
+    let scored = async {
+        let reply = call(request(sent, window.first_budget), window.first_budget)
+            .await
+            .map_err(Skipped)?;
+        match scores(reply, pin, first) {
+            Ok(scores) => Ok(scores),
+            Err(error) => {
+                let retry = error.size.and_then(|size| size.cut(query, sent, budget));
+                let left = window.deadline.saturating_duration_since(Instant::now());
+                let Some(retry) = retry.filter(|_| left >= SYNAPSE_QUEUE) else {
+                    return Err(error.skip);
+                };
+                let reply = tokio::time::timeout_at(
+                    window.deadline,
+                    call(request(&sent[..retry.kept], left), left),
+                )
+                .await
+                .map_err(|_| Skipped(window.timeout_reason.into()))?
+                .map_err(Skipped)?;
+                let scores = scores(reply, pin, retry.kept).map_err(|error| error.skip)?;
+                cut = Some(retry);
+                Ok(scores)
+            }
+        }
+    }
+    .await;
+    let catalog = SYNAPSE_CATALOGS.module(module);
+    match &scored {
+        Ok(_) => match &cut {
+            Some(cut) => catalog.scored_cut(module, texts.len(), cut),
+            None => catalog.scored(module),
+        },
+        Err(Skipped(reason)) => {
+            catalog.fell_back(module, reason);
+            // A size refusal says nothing about whether the pin still serves.
+            if reason != TOO_LARGE {
+                catalog.forget();
+            }
+        }
+    }
+    scored
 }
 
 /// Score `texts` on a hosted reranker. TEI endpoints take `{query, texts}`
@@ -1129,6 +1315,10 @@ mod synapse_tests;
 #[cfg(test)]
 #[path = "rerank/module_tests.rs"]
 mod module_tests;
+
+#[cfg(test)]
+#[path = "rerank/budget_tests.rs"]
+mod budget_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1310,15 +1500,18 @@ mod tests {
         let other_epoch =
             json!({"result": {"fingerprint": fingerprint, "table_epoch": 8, "scores": [0.1, 2.0]}});
         assert_eq!(
-            scores(other_epoch, &pinned, 2),
+            scores(other_epoch, &pinned, 2).map_err(|error| error.skip),
             Err(Skipped("epoch_mismatch".into()))
         );
         let short =
             json!({"result": {"fingerprint": fingerprint, "table_epoch": 7, "scores": [0.1]}});
-        assert_eq!(scores(short, &pinned, 2), Err(Skipped("validation".into())));
+        assert_eq!(
+            scores(short, &pinned, 2).map_err(|error| error.skip),
+            Err(Skipped("validation".into()))
+        );
         let loading = json!({"result": {"error": {"code": "model_loading"}}});
         assert_eq!(
-            scores(loading, &pinned, 2),
+            scores(loading, &pinned, 2).map_err(|error| error.skip),
             Err(Skipped("model_loading".into()))
         );
     }

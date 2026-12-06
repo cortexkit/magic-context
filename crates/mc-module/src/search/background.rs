@@ -167,6 +167,13 @@ impl ContextWriter {
 pub(crate) struct HistorianWriter(mpsc::Sender<Command>);
 
 impl HistorianWriter {
+    /// A writer whose records go nowhere, for tests that read a run's
+    /// record before it is written.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self(mpsc::channel().0)
+    }
+
     pub(crate) fn record(&self, run: Box<crate::summary::telemetry::Finished>) {
         if self.0.send(Command::Historian(run)).is_err() {
             tracing::warn!("ck-mc: historian telemetry not written: background writer stopped");

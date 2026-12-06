@@ -118,6 +118,16 @@ pub struct Session {
     /// first check that passes resumes it. Not saved: Setup checks again
     /// after a restart.
     transcript_behind: Option<u64>,
+    /// The cut message and the message after it, as a ready index held them
+    /// while the summaries agreed with the transcript. Saved; it lets the
+    /// summary check be answered from inside the runner's window when the
+    /// runner refuses to read the cut message ([`stand_in`]).
+    witness: Option<stand_in::SummaryWitness>,
+    /// What this process still owes the summary check. Not saved.
+    owed: stand_in::Owed,
+    /// Since when the runner has refused this session's reads, for the
+    /// module's health.
+    refused_reads: Arc<crate::health::RefusedSince>,
     /// The runner refused ck-mc as this session's compaction provider
     /// (`compaction_not_permitted`: its plan names another provider or none,
     /// or it no longer holds the session). ck-mc keeps the session's state but
@@ -240,6 +250,11 @@ pub struct Session {
     baseline: Option<Arc<Baseline>>,
     /// A summarizer run is in progress.
     summarizing: bool,
+    /// The run in progress sends nothing: it follows a first turn an earlier
+    /// module process sent ([`Session::restart_follow`]). Until it ends, the
+    /// chat's state is as the restart left it, so a follow that gives its
+    /// run up leaves the chat so.
+    following_restart: Option<FollowStart>,
     /// Set by a full history fold or summary publication, then consumed by
     /// the session worker to queue a stretch check outside the request pass.
     stretch_check_pending: bool,
@@ -617,7 +632,7 @@ struct LostViewOffer {
 /// log what it read ([`Session::setup`]) without any work of its own.
 /// Atomic only because some reads go through a shared borrow of the
 /// session; a session's jobs still run one at a time.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RunnerReads {
     /// Transcript reads ck-mc started, failed ones included. A read of
     /// messages by id that the `reads` helpers split into several requests
@@ -706,11 +721,25 @@ struct SummaryWalk {
     failed: usize,
 }
 
+/// A read the walk over the summaries made failed
+/// ([`Session::walk_summaries`]).
+struct WalkRefused {
+    /// The read was the first, of the newest summary's end message, and that
+    /// message is the cut message or before it.
+    newest_at_cut: bool,
+    error: crate::client::ClientError,
+}
+
 /// The check every Setup makes, and every notice and ride of a held session,
 /// when no revert was reported ([`Session::check_summaries`]).
 enum SummaryCheck {
-    /// A read failed, so nothing is known.
-    ReadFailed,
+    /// A read failed, so nothing is known. `cut_refused` holds the refusal
+    /// when the read refused was that of the newest summary's end message and
+    /// it is the cut message or before it: the only refusal the stand-in may
+    /// answer for ([`Session::stand_in`]).
+    ReadFailed {
+        cut_refused: Option<crate::client::ClientError>,
+    },
     /// At most [`IMPLICIT_FORGET_LIMIT`] summaries failed. They cover the
     /// messages from `forget_from` on, which a revert ck-mc did not hear
     /// about may have removed, and may be forgotten.
@@ -720,7 +749,7 @@ enum SummaryCheck {
 }
 
 /// What a summary run changed when it started ([`Session::summary_due`]).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct RunStart {
     /// The floor lift the run spent, if it spent one.
     lift: Option<SpentLift>,
@@ -728,13 +757,43 @@ struct RunStart {
     emergency: bool,
 }
 
+/// A followed run in flight ([`Session::restart_follow`]): only what the run
+/// itself carries, never a copy of the chat's state, since the follow
+/// changes nothing in the chat until it ends with its answer or a stop.
+#[derive(Clone, Debug)]
+struct FollowStart {
+    /// The run was sent as a "Summarize history" attempt, and no new
+    /// wrap-up was asked for since it began.
+    wrapup: bool,
+}
+
 /// A floor lift a summary run spent when it started.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct SpentLift {
     /// The floor mark the run took.
     mark: Option<(u64, String)>,
     /// The prompt the floor was lifted for before the run.
     lifted_before: Option<String>,
+}
+
+// The same lift as a first turn's send record keeps it, so a later module
+// process can give it back.
+impl From<crate::summary::two_pass::turn_one::FloorLift> for SpentLift {
+    fn from(lift: crate::summary::two_pass::turn_one::FloorLift) -> Self {
+        Self {
+            mark: lift.mark,
+            lifted_before: lift.lifted_before,
+        }
+    }
+}
+
+impl From<SpentLift> for crate::summary::two_pass::turn_one::FloorLift {
+    fn from(lift: SpentLift) -> Self {
+        Self {
+            mark: lift.mark,
+            lifted_before: lift.lifted_before,
+        }
+    }
 }
 
 /// How the account wait lets a summary run start
@@ -1316,6 +1375,7 @@ mod reads;
 mod recent;
 mod reminders;
 pub(crate) mod render_failed;
+pub(crate) mod stand_in;
 mod summaries;
 mod summarizer;
 mod tools;
