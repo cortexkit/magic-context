@@ -21,6 +21,9 @@ mod version_tests;
 #[path = "user_commands_wrapup_tests.rs"]
 mod wrapup;
 
+#[path = "user_commands_wrapup_switch_tests.rs"]
+mod wrapup_switch;
+
 #[path = "user_commands_wrapup_runner_tests.rs"]
 mod wrapup_runner;
 

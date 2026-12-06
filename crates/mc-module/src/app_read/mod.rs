@@ -426,6 +426,8 @@ enum Command {
     ThreadGate(oneshot::Sender<()>, mpsc::Receiver<()>),
     #[cfg(test)]
     SummarizerReadAt(SessionRef, i64, oneshot::Sender<Result<Value, Refusal>>),
+    #[cfg(test)]
+    FreezeClock(Option<u64>, oneshot::Sender<()>),
     ObserveExit(mpsc::Sender<()>),
     Activate(SessionRef, oneshot::Sender<()>),
     #[cfg(test)]
@@ -633,6 +635,11 @@ impl AppRead {
                             replica.summarizers.expire(now, &mut replica.watches);
                             let _ = reply.send(replica.read_summarizer(&key, &Map::new(), now));
                         }
+                        #[cfg(test)]
+                        Command::FreezeClock(at, reply) => {
+                            FROZEN_NOW_MS.with(|frozen| frozen.set(at));
+                            let _ = reply.send(());
+                        }
                         Command::ObserveExit(waiter) => exit_waiters.push(waiter),
                         Command::Activate(key, reply) => {
                             replica.activate(&key);
@@ -746,6 +753,15 @@ impl AppRead {
             .send(Command::SummarizerReadAt(key.clone(), now, reply))
             .unwrap();
         answer.await.unwrap().unwrap()["row"]["summarizer"].clone()
+    }
+
+    /// Freeze (or, with `None`, free) the wall clock of this reader's
+    /// thread, for a test that compares two reads' envelopes whole.
+    #[cfg(test)]
+    pub(crate) async fn freeze_clock(&self, at: Option<u64>) {
+        let (reply, done) = oneshot::channel();
+        self.tx.send(Command::FreezeClock(at, reply)).unwrap();
+        done.await.unwrap();
     }
 
     pub(crate) fn observe_exit(&self) -> mpsc::Receiver<()> {
@@ -1520,7 +1536,19 @@ pub(crate) fn version(value: &Value) -> String {
     )
 }
 
+// A test's frozen wall clock for this thread's reads (the app read
+// thread's, set through `AppRead::freeze_clock`), so two reads made one
+// after the other carry the same `as_of_ms`.
+#[cfg(test)]
+thread_local! {
+    static FROZEN_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(frozen) = FROZEN_NOW_MS.with(std::cell::Cell::get) {
+        return frozen;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

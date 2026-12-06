@@ -1,0 +1,7 @@
+{
+  "code": "session_busy",
+  "detail": {
+    "run_id": "run_590d19b1d805a137cb8b3fe4"
+  },
+  "message": "the session has an active or pending run"
+}

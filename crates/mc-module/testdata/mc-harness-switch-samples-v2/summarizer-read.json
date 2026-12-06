@@ -1,0 +1,36 @@
+{
+  "reply": {
+    "result": {
+      "as_of_ms": 0,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "state": "paused",
+          "unsummarized_messages": 24,
+          "unsummarized_tokens": 2400,
+          "until_ms": 0,
+          "wrapup": {
+            "done_messages": 0,
+            "runs_done": 0,
+            "started_ms": 0,
+            "total_messages": 24
+          }
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "recorded"
+    }
+  },
+  "request": {
+    "method": "summarizer.read",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      }
+    }
+  }
+}

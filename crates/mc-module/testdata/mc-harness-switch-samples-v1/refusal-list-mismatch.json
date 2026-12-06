@@ -1,0 +1,29 @@
+{
+  "refusal": {
+    "code": "list_mismatch",
+    "message": "The list's SHA-256 differs from the one the request names."
+  },
+  "request": {
+    "method": "move.check",
+    "params": {
+      "destination": {
+        "harness": "claude-code",
+        "runner": "thalamus-harness",
+        "session": "cc-synthetic"
+      },
+      "list": {
+        "bytes": 1039,
+        "id": "list-forward",
+        "messages": 6,
+        "served_by": "source",
+        "sha256": "b1fcd24b7e48ad0dba1ab094e2585ae4cfd08e8459d2d82839586b1e39a6ee10"
+      },
+      "source": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-3"
+    }
+  }
+}

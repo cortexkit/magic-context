@@ -7,6 +7,9 @@ use cortexkit_role_user_commands::{
 };
 use sha2::{Digest, Sha256};
 
+/// What a `wrapup` run does, as its preview says it.
+pub(super) const EFFECT: &str = "Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.";
+
 /// The exclusive boundary is anchored to a message id so a revert cannot
 /// silently redirect a pending wrapup to different history at the same ordinal.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -22,7 +25,7 @@ impl Session {
     /// and raw text, unless the turn's earlier part is larger than a summary
     /// trigger's budget (bounded to 2,000..48,000 tokens); then it cuts at the
     /// message itself.
-    fn wrapup_boundary(&self, settings: &Settings, keep: u64) -> u64 {
+    pub(super) fn wrapup_boundary(&self, settings: &Settings, keep: u64) -> u64 {
         let from = self.summarized_through().map_or(1, |n| n + 1);
         let entries = self.index.entries();
         let raw: Vec<_> = entries.iter().filter(|e| e.ordinal >= from).collect();
@@ -104,7 +107,7 @@ impl Session {
         let mut preview = Preview::new(version, reason.is_none());
         preview.reason = reason.map(str::to_owned);
         if reason.is_none() {
-            preview.effect = Some("Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.".into());
+            preview.effect = Some(EFFECT.into());
             let state = if running {
                 "building"
             } else if waiting || backoff {
@@ -173,6 +176,32 @@ impl Session {
                 "Command answer storage is full for this session.",
             ));
         }
+        let mut reply = RunReply::new("scheduled");
+        reply.facts = preview.facts;
+        let answer = crate::store::CommandAnswer {
+            request_id: request.request_id.clone(),
+            request_digest: digest,
+            answer: reply.clone(),
+            stored_at: wall_now(),
+            principal: cortexkit_role_user_commands::ADMITTED_CALLER.into(),
+            caller: request.caller.clone(),
+        };
+        self.accept_wrapup(settings, keep, Some(answer))?;
+        Ok(reply)
+    }
+
+    /// Accept a wrap-up that keeps the newest `keep` messages: the person's
+    /// command and the harness switch's `wrapup.start` both come here. Sets
+    /// the target and its retry budget, the `summarizer` status, records
+    /// `answer` with the person's command, and saves all of it before the
+    /// worker can start a run. Answers how many messages the wrap-up covers
+    /// (`total_messages` of the status).
+    pub(super) fn accept_wrapup(
+        &mut self,
+        settings: &Settings,
+        keep: u64,
+        answer: Option<crate::store::CommandAnswer>,
+    ) -> Result<u64, ErrorBody> {
         let before = self.command_snapshot();
         let until = self.wrapup_boundary(settings, keep);
         let Some(last) = self
@@ -194,11 +223,9 @@ impl Session {
         let entries = self.index.entries();
         let first = entries.partition_point(|entry| entry.ordinal < from);
         let end = entries.partition_point(|entry| entry.ordinal < until);
-        self.summarizer_status.get_or_insert_default().wrapup = Some(Wrapup::new(
-            started_ms,
-            entries[first].ordinal,
-            (end - first) as u64,
-        ));
+        let total = (end - first) as u64;
+        self.summarizer_status.get_or_insert_default().wrapup =
+            Some(Wrapup::new(started_ms, entries[first].ordinal, total));
         // A run already under way did not start for this new target.
         self.wrapup_attempt = false;
         if let Some(follow) = &mut self.following_restart {
@@ -210,16 +237,9 @@ impl Session {
             raw.iter().map(entry_tokens).sum(),
         )));
         self.no_progress = None;
-        let mut reply = RunReply::new("scheduled");
-        reply.facts = preview.facts;
-        Arc::make_mut(&mut self.command_answers).push(crate::store::CommandAnswer {
-            request_id: request.request_id.clone(),
-            request_digest: digest,
-            answer: reply.clone(),
-            stored_at: wall_now(),
-            principal: cortexkit_role_user_commands::ADMITTED_CALLER.into(),
-            caller: request.caller.clone(),
-        });
+        if let Some(answer) = answer {
+            Arc::make_mut(&mut self.command_answers).push(answer);
+        }
         // Save the target and answer before the worker can start any child.
         if self.save().is_err() {
             self.install_command_snapshot(before);
@@ -227,7 +247,7 @@ impl Session {
         }
         self.wrapup_timer_ready = true;
         self.wrapup_charged_retry = false;
-        Ok(reply)
+        Ok(total)
     }
 
     pub(crate) fn pending_wrapup_summary(&mut self, settings: &Settings) -> Option<run::Request> {

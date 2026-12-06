@@ -1,0 +1,15 @@
+{
+  "result": {
+    "source": {
+      "harness": "opencode2",
+      "path": "/motor-home/tmp/thalamus-tests/harness-session-export-390-1796438713714443306-0/import-sources/harness-move-e4dad4cae5be401a9c13efef24324823.json",
+      "session": "session:journal-1",
+      "sha256": "66d280ae77c8f2a815b251733b628be436c2a3bb8f02f9eae50e6d2ffcd8ce0a"
+    },
+    "source_map": {
+      "path": "/motor-home/tmp/thalamus-tests/harness-session-export-390-1796438713714443306-0/import-sources/harness-move-e4dad4cae5be401a9c13efef24324823.source-map.json",
+      "sha256": "2f16572407a5a1bfc06c6939e92691797e73862cb20b48c4f1d31be9f3f2dcf4"
+    },
+    "tag_floor": 2
+  }
+}

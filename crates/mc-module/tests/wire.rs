@@ -47,6 +47,8 @@ mod synapse;
 #[path = "support/agent_data_wire.rs"]
 mod agent_data_wire;
 
+#[path = "support/harness_switch_wire.rs"]
+mod harness_switch_wire;
 #[path = "support/restart_follow_wire.rs"]
 mod restart_follow_wire;
 

@@ -1,0 +1,12 @@
+{
+  "result": {
+    "list": {
+      "bytes": 841,
+      "id": "916f165d8c5147b988dac6fcc2f62c45",
+      "messages": 2,
+      "sha256": "46b576c888819e003a9b9c304bdf9a026f71d1a6ddf07ca42fcc937b1192a2bd"
+    },
+    "session_id_new": "ses_1234567890abcdef1234567890abcdef",
+    "session_ref_new": "86e3b709f22d88ea0c9dce1d818932b7"
+  }
+}

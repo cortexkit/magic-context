@@ -1,0 +1,4 @@
+{
+  "code": "invalid_params",
+  "message": "Claude Code moves require session_name"
+}

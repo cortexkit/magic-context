@@ -1,0 +1,20 @@
+{
+  "refusal": {
+    "code": "not_ready",
+    "detail": {
+      "retry": true
+    },
+    "message": "The chat's history is being brought up to date; send the same request again shortly."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

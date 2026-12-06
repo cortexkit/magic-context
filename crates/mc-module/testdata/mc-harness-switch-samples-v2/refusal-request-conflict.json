@@ -1,0 +1,17 @@
+{
+  "refusal": {
+    "code": "request_conflict",
+    "message": "Switch switch-1 already has a different wrapup.start request."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-other"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

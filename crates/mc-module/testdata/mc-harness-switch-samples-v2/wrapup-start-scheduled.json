@@ -1,0 +1,19 @@
+{
+  "reply": {
+    "result": {
+      "outcome": "scheduled",
+      "total_messages": 24
+    }
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "code": "harness_move_newest_has_tools",
+  "message": "the newest entry has tool calls or tool results across the cut; nothing was published or sent, and the old chat is still frozen"
+}

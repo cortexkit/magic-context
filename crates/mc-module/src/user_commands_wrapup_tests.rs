@@ -245,7 +245,7 @@ async fn wrapup_running_summary_waits_and_new_command_replaces_target() {
     assert_eq!(session.summary_due(&settings).unwrap().until, 23);
 }
 
-async fn schedule(
+pub(super) async fn schedule(
     session: &mut Session,
     client: &Client,
     settings: &Settings,
@@ -264,7 +264,7 @@ async fn schedule(
     r
 }
 
-async fn publish(
+pub(super) async fn publish(
     session: &mut Session,
     client: &Client,
     settings: &Settings,

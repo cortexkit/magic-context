@@ -60,6 +60,18 @@ pub(crate) fn checkpoint_target(default: i64) -> i64 {
     CHECKPOINT_TARGET.with_borrow(|target| target.unwrap_or(default))
 }
 
+/// On this thread, make the mover stop as a crashed process would, right
+/// after its write named `phase` commits.
+pub(crate) fn crash_after_phase(phase: &'static str) {
+    CRASH_PHASE.with_borrow_mut(|wanted| *wanted = Some(phase));
+}
+
+/// On this thread, run `run` right after the mover's write named `phase`
+/// commits (it may panic, as a crashed task would).
+pub(crate) fn interleave_after(phase: &'static str, run: Box<dyn FnOnce()>) {
+    INTERLEAVE.with_borrow_mut(|hook| *hook = Some((phase, run)));
+}
+
 pub(crate) fn checkpoint_sample(
     _phase: &str,
     duration: Duration,

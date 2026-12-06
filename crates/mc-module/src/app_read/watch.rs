@@ -20,6 +20,19 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    /// A subscription a test feeds by hand, with the queue a real watch has.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> (async_mpsc::Sender<Value>, Self) {
+        let (tx, rx) = async_mpsc::channel(QUEUE);
+        (
+            tx,
+            Self {
+                rx,
+                lagged: Arc::new(AtomicBool::new(false)),
+            },
+        )
+    }
+
     pub async fn recv(&mut self) -> Result<Option<Value>, Refusal> {
         if self.lagged.load(Ordering::Acquire) {
             return Err(lagged());

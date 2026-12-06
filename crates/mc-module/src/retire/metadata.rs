@@ -35,6 +35,12 @@ const FAMILIES: &[(&str, Class)] = &[
     (move_in::RUNNER_PROGRESS_PREFIX, MoveRecord),
     (move_renumber::PROGRESS_PREFIX, MoveRecord),
     (move_in::REKEY_PROGRESS_PREFIX, MoveRecord),
+    // The harness switch's own record of a move it started, beside the
+    // mover's fence for the same old chat name: the new chat's runner,
+    // harness and session id and the list's checksum, no chat text. It goes
+    // with that fence; one left alone by a crash before the mover's first
+    // write has no fence to own it and stays (counted, never deleted).
+    (crate::harness_switch::RECORD_PREFIX, MoveRecord),
     ("agent_data_install:", Kept), // Receiver recovery receipt, not chat text.
     (move_batches::BATCH_PREFIX, TransientMove), // May contain staged chat text.
     ("retire_plan:", Retire),
@@ -86,11 +92,11 @@ fn class(key: &str) -> Option<Class> {
     })
 }
 
-pub(crate) fn move_families() -> [&'static str; 4] {
+pub(crate) fn move_families() -> [&'static str; 5] {
     names(MoveRecord)
         .collect::<Vec<_>>()
         .try_into()
-        .expect("four move record families")
+        .expect("five move record families")
 }
 
 pub(crate) fn session_keys(session: &str) -> impl Iterator<Item = String> + '_ {

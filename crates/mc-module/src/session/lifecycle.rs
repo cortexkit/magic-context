@@ -70,6 +70,7 @@ impl Session {
             owed: Default::default(),
             refused_reads: Default::default(),
             suspended: false,
+            suspended_reason: None,
             child_harness: request.child_harness.clone(),
             view_anchor: request.view_anchor == Some(true),
             latest: None,
@@ -707,6 +708,7 @@ impl Session {
         self.preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
         self.tools_only = false;
         self.suspended = false;
+        self.suspended_reason = None;
         self.reduce_reminder_plan.setup();
         // A new Setup can follow a plan change or a runner restart, so a plan
         // that refused the clock note may hold it now: the next due tool turn

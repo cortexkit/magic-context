@@ -110,6 +110,15 @@ const fn declared_number(source: &str, declaration: &str) -> u32 {
     panic!("declaration not found");
 }
 
+/// What a session's summaries are, read without loading them: how many,
+/// and the newest one's sequence and last message by ordinal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct NewestCompartment {
+    pub count: u64,
+    pub sequence: Option<i64>,
+    pub end_message: Option<i64>,
+}
+
 /// One summary of a stretch of messages, as stored. In nearly every row
 /// written since tiers existed, `content` and `p1` hold the same text; they
 /// then share one allocation instead of holding two copies of it.
@@ -649,6 +658,39 @@ impl ContextDb {
     ) -> Result<Vec<StoredCompartment>, String> {
         let connection = self.lock();
         Self::read_compartments(&connection, harness, session)
+    }
+
+    /// How many summaries the session has, and the sequence and last
+    /// message (by ordinal) of its newest one: one indexed read, for what a
+    /// command preview of a chat not in memory shows without loading every
+    /// summary.
+    pub(crate) fn newest_compartment(
+        &self,
+        harness: &str,
+        session: &str,
+    ) -> Result<NewestCompartment, String> {
+        let connection = self.lock();
+        connection
+            .query_row(
+                "SELECT COUNT(*),
+                        (SELECT sequence FROM compartments
+                          WHERE session_id = ?1 AND harness = ?2
+                          ORDER BY sequence DESC LIMIT 1),
+                        (SELECT end_message FROM compartments
+                          WHERE session_id = ?1 AND harness = ?2
+                          ORDER BY sequence DESC LIMIT 1)
+                   FROM compartments
+                  WHERE session_id = ?1 AND harness = ?2",
+                params![session, harness],
+                |row| {
+                    Ok(NewestCompartment {
+                        count: crate::store::read_unsigned(row, 0)?,
+                        sequence: row.get(1)?,
+                        end_message: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())
     }
 
     /// Read stored summaries on the caller's connection and transaction.

@@ -714,7 +714,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             window_over_budget, child_harness, view_anchor, warned_no_prompt, threshold,
             surface_tokens, notes, index, search_dirty_from,
             search_reconcile_from, scan_counts, due_window, legacy_summary_scan, index_ready,
-            transcript_behind, suspended, latest, version, newest_applied, reading_stale,
+            transcript_behind, suspended, suspended_reason, latest, version, newest_applied, reading_stale,
             ignored_reading, prompt_views_untrusted, spent_reading, queued, reclaim_bookmark,
             notice_keep, notice_reclaim_bookmark, next_reclaim_bookmark,
             next_notice_reclaim_bookmark, emergency_latched, next_latch, next_rearm,

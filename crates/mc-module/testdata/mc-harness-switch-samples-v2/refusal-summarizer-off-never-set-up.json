@@ -1,0 +1,17 @@
+{
+  "refusal": {
+    "code": "summarizer_off",
+    "message": "Magic Context does not summarize this chat: it never set it up as its summarizer."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "refusal": {
+    "code": "chat_held",
+    "detail": {
+      "cause": "retire_deciding"
+    },
+    "message": "A retire of this chat's agent is deciding whether to delete it; retry shortly."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

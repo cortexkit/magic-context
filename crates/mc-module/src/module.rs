@@ -156,10 +156,16 @@ struct Inner<C> {
     session_folders: Mutex<HashMap<SessionRef, String>>,
     /// Whether the watch on Entorhinal's change markers is up.
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
+    /// The `mc-harness-switch/v1` service's checks and moves, by switch id.
+    harness_switch: crate::harness_switch::Switch,
     /// Passes of every session worker's loop, so a test can show an idle
     /// worker does not spin.
     #[cfg(test)]
     worker_passes: AtomicUsize,
+    /// The chats whose wrap-up retry job a worker took and ran, so a test
+    /// can show a held or moved chat's deadline never ran.
+    #[cfg(test)]
+    wrapup_retries_run: Mutex<Vec<SessionRef>>,
     #[cfg(test)]
     worker_stretches_quiet: std::sync::atomic::AtomicBool,
 }
@@ -181,6 +187,8 @@ enum Job {
         request: crate::user_commands::Request,
         reply: oneshot::Sender<Result<Value, subc_protocol::ErrorBody>>,
     },
+    /// The harness switch's `wrapup.start` on this chat.
+    SwitchWrapup(oneshot::Sender<crate::session::wrapup_switch::SwitchWrapupAnswer>),
     Setup(Route, SetupRequest, preset::Features),
     Notice(NoticeRequest),
     Ride(
@@ -353,7 +361,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let slot = match workers.entry(session.clone()) {
                     std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        if !moving && !saved_target {
+                        // A worker made to hold the stop for an agent-data
+                        // move's resume; a harness switch's run discards
+                        // every worker of the chat, so none is made for it.
+                        if (!moving && !saved_target)
+                            || self
+                                .inner
+                                .journal
+                                .gate()
+                                .switch_runs(&session.harness, &session.session)
+                        {
                             return None;
                         }
                         slot.insert(self.spawn_worker(session.clone()))
@@ -421,6 +438,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // flight for, read once before any session is set up, so a
             // Setup only looks its own chat up.
             crate::summary::follow::read_at_start(db);
+        }
+        // A worker that was running when a move took its chat must not save
+        // over what the mover wrote: every session save asks the gate.
+        if let Some(store) = &store {
+            let gate = Arc::clone(journal.gate());
+            store.set_save_fence(Box::new(move |key| gate.save_allowed(key)));
         }
         let client = Arc::new(client);
         // Every embedding provider these settings resolve to calls Synapse
@@ -521,8 +544,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 attribution_events: std::sync::OnceLock::new(),
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
+                harness_switch: Default::default(),
                 #[cfg(test)]
                 worker_passes: AtomicUsize::new(0),
+                #[cfg(test)]
+                wrapup_retries_run: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 worker_stretches_quiet: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -624,6 +650,226 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// The module's `context.db`, when it has one.
     pub(crate) fn store_db(&self) -> Option<&ContextDb> {
         self.inner.db.as_deref()
+    }
+
+    /// The `mc-harness-switch/v1` service's work, by switch id.
+    pub(crate) fn harness_switch(&self) -> &crate::harness_switch::Switch {
+        &self.inner.harness_switch
+    }
+
+    /// Where `context.db` and `sessions.db` live, for work that opens its
+    /// own connections to them instead of using the ones that serve chats.
+    pub(crate) fn store_paths(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        Some((
+            self.inner.db.as_ref()?.path.clone(),
+            self.inner.store.as_ref()?.path.clone(),
+        ))
+    }
+
+    /// The module's settings, for a mover running off the request path.
+    pub(crate) fn settings(&self) -> Arc<Config> {
+        Arc::clone(&self.inner.config)
+    }
+
+    /// The store that serves chats, for a test that writes as a worker does.
+    #[cfg(test)]
+    pub(crate) fn serving_store(&self) -> Option<Arc<Store>> {
+        self.inner.store.clone()
+    }
+
+    /// The chats whose wrap-up retry job a worker took and ran.
+    #[cfg(test)]
+    pub(crate) fn wrapup_retries_run(&self) -> Vec<SessionRef> {
+        self.inner
+            .wrapup_retries_run
+            .lock()
+            .expect("wrap-up retries")
+            .clone()
+    }
+
+    /// Whether any worker (running or quiet) is kept for this chat name.
+    #[cfg(test)]
+    pub(crate) fn has_worker(&self, harness: &str, session: &str) -> bool {
+        self.inner
+            .workers
+            .lock()
+            .expect("worker map")
+            .keys()
+            .any(|key| key.harness == harness && key.session == session)
+    }
+
+    /// Whether `key`'s worker gave its place up to what it keeps of the
+    /// session (a quiet slot).
+    #[cfg(test)]
+    pub(crate) fn worker_is_quiet(&self, key: &SessionRef) -> bool {
+        matches!(
+            self.inner.workers.lock().expect("worker map").get(key),
+            Some(Slot::Quiet(_))
+        )
+    }
+
+    /// The runner client, for calls a service makes on a chat's routes.
+    pub(crate) fn runner_client(&self) -> &C {
+        &self.inner.client
+    }
+
+    /// Hand the harness switch's `wrapup.start` to `key`'s worker, as a
+    /// command run is handed over: a chat no worker holds gets one when its
+    /// saved state exists. The receiver yields the worker's answer.
+    pub(crate) fn switch_wrapup(
+        &self,
+        key: &SessionRef,
+    ) -> oneshot::Receiver<crate::session::wrapup_switch::SwitchWrapupAnswer> {
+        use crate::session::wrapup_switch::SwitchWrapupAnswer;
+        let (reply, answer) = oneshot::channel();
+        let mut workers = self.inner.workers.lock().expect("worker map");
+        if !workers.contains_key(key)
+            && self
+                .inner
+                .store
+                .as_ref()
+                .and_then(|store| store.load(key))
+                .is_some()
+        {
+            if let Err(gated) = self.worker_slot(&mut workers, key) {
+                let _ = reply.send(SwitchWrapupAnswer::Gated(gated.refusal()));
+                return answer;
+            }
+        }
+        match workers.get_mut(key) {
+            Some(slot) => {
+                if let Err(failed) = self.running(slot, key).send(Job::SwitchWrapup(reply)) {
+                    if let Job::SwitchWrapup(reply) = failed.0 {
+                        let _ = reply.send(SwitchWrapupAnswer::Unknown);
+                    }
+                }
+            }
+            None => {
+                let _ = reply.send(SwitchWrapupAnswer::Unknown);
+            }
+        }
+        answer
+    }
+
+    /// After a mover in this process wrote a chat's move records: learn them
+    /// as a Setup learns them ([`Module::setup`]), and drop the old name's
+    /// worker, app projection and Setup data, so nothing goes on serving a
+    /// moved or half-moved chat under its old name. `moves` was read from
+    /// the destination's fence on the caller's own connection.
+    pub(crate) fn learn_local_moves(&self, moves: crate::agent_data::gate::SetupMoves) {
+        let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+        for source in self.inner.journal.gate().learn_setup_moves(moves) {
+            self.drop_session_locked(&mut set_up, &source, SessionDrop::LocalMove);
+        }
+    }
+
+    /// Before a harness switch's mover starts on chats it already holds:
+    /// wait until every worker of either name (harness and session id, any
+    /// runner) is parked, then, at an instant when none is unparked, run
+    /// `parked` (the caller turns its hold into the run hold that stops
+    /// serving the chats) and discard every worker of either name, its
+    /// in-memory session and Setup data, without a save. The wait is a park,
+    /// as an agent-data freeze uses: a worker answers it only once it takes
+    /// it off its queue, so the job before it has finished, its save
+    /// included. The chats are still served while the move waits, so a
+    /// worker can start meanwhile: after the parked workers report, the
+    /// workers are collected again under the worker map lock, and newcomers
+    /// are parked and waited for in the same `budget`. The parked workers
+    /// are let go only after the discard is queued, so their next job is the
+    /// discard. False when the budget ends first; then `parked` does not
+    /// run, nothing is discarded and the parked workers go on.
+    pub(crate) async fn quiesce_chats(
+        &self,
+        names: &[(String, String)],
+        budget: Duration,
+        parked: impl FnOnce(),
+    ) -> bool {
+        let named = |key: &SessionRef| {
+            names
+                .iter()
+                .any(|(harness, session)| &key.harness == harness && &key.session == session)
+        };
+        let deadline = tokio::time::Instant::now() + budget;
+        // The workers parked so far, by key, with the sender that names the
+        // worker (a key's slot may be a newer worker than the one parked).
+        let mut held: Vec<(SessionRef, mpsc::UnboundedSender<Job>, oneshot::Sender<()>)> =
+            Vec::new();
+        let mut parked = Some(parked);
+        loop {
+            // Checked here too: parks that answer at once must not keep the
+            // loop going past the budget.
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            let mut reached = Vec::new();
+            {
+                let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+                let mut workers = self.inner.workers.lock().expect("worker map");
+                let newcomers: Vec<(SessionRef, mpsc::UnboundedSender<Job>)> = workers
+                    .iter()
+                    .filter_map(|(key, slot)| match slot {
+                        Slot::Running(jobs)
+                            if named(key)
+                                && !held.iter().any(|(_, parked, _)| parked.same_channel(jobs)) =>
+                        {
+                            Some((key.clone(), jobs.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if newcomers.is_empty() {
+                    // Every worker of either name is parked (or quiet):
+                    // take the run hold and discard them, all under the
+                    // worker map lock, so no worker starts in between.
+                    (parked.take().expect("runs once"))();
+                    let keys: Vec<SessionRef> =
+                        workers.keys().filter(|key| named(key)).cloned().collect();
+                    for key in &keys {
+                        self.drop_session_in(
+                            &mut set_up,
+                            &mut workers,
+                            key,
+                            SessionDrop::LocalMove,
+                        );
+                    }
+                    drop(workers);
+                    drop(set_up);
+                    drop(held);
+                    return true;
+                }
+                for (key, jobs) in newcomers {
+                    let (at, here) = oneshot::channel();
+                    let (release, until) = oneshot::channel();
+                    // A worker that ended meanwhile drops its answer: it runs
+                    // nothing.
+                    if jobs.send(Job::Park { at, until }).is_ok() {
+                        reached.push(here);
+                    }
+                    held.push((key, jobs, release));
+                }
+            }
+            #[cfg(test)]
+            {
+                let pause = WHILE_QUIESCING
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|hook| hook());
+                if let Some(pause) = pause {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            let all = tokio::time::timeout_at(deadline, async {
+                for here in reached {
+                    let _ = here.await;
+                }
+            })
+            .await;
+            if all.is_err() {
+                // Dropping `held` lets the parked workers go on.
+                return false;
+            }
+        }
     }
 
     /// An app read, refused for a session a move holds before the
@@ -735,6 +981,27 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .map_err(ModuleError::Gated)
     }
 
+    /// `key`'s worker slot, creating its worker when it has none. A new
+    /// worker is made only after the gate is read here, under the worker-map
+    /// lock the caller holds: a call admitted before a move took its hold
+    /// would otherwise make a worker after the move's last collection of
+    /// workers, and that worker would outlive the move. With nothing held
+    /// the read is one atomic load. An existing slot is returned as it is;
+    /// its jobs meet the gate in the worker.
+    fn worker_slot<'w>(
+        &self,
+        workers: &'w mut HashMap<SessionRef, Slot>,
+        key: &SessionRef,
+    ) -> Result<&'w mut Slot, crate::agent_data::gate::Gated> {
+        match workers.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                self.inner.journal.gate().check(key)?;
+                Ok(slot.insert(self.spawn_worker(key.clone())))
+            }
+        }
+    }
+
     /// Run the jobs the session's worker held while a move held the
     /// session. Jobs stay held while the move still holds it; a session
     /// with no worker, or a quiet one, holds nothing.
@@ -776,6 +1043,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         cause: SessionDrop<'_>,
     ) {
         let mut workers = self.inner.workers.lock().expect("worker map");
+        self.drop_session_in(set_up, &mut workers, session, cause);
+    }
+
+    /// [`Module::drop_session_locked`] for a caller that already holds the
+    /// worker map lock (taken after the Setup lock, as everywhere).
+    fn drop_session_in(
+        &self,
+        set_up: &mut HashMap<SessionRef, Option<String>>,
+        workers: &mut HashMap<SessionRef, Slot>,
+        session: &SessionRef,
+        cause: SessionDrop<'_>,
+    ) {
         // The app projection was built from the rows and views the move
         // took away or replaced. Do not let a later read reuse it.
         use crate::app_read::ForgetScope;
@@ -856,7 +1135,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// no worker is live but sessions.db holds the session's saved state, a
     /// worker is started for it, as for a command run, and the read restores
     /// the session from that state.
-    async fn recent(
+    pub(crate) async fn recent(
         &self,
         recent: crate::context_read::Recent,
     ) -> Result<Value, cortexkit_role_compaction::wire::Refusal> {
@@ -890,9 +1169,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         let worker = {
             let mut workers = self.inner.workers.lock().expect("worker map");
-            let slot = workers
-                .entry(key.clone())
-                .or_insert_with(|| self.spawn_worker(key.clone()));
+            let slot = self
+                .worker_slot(&mut workers, &key)
+                .map_err(|gated| gated.refusal())?;
             self.running(slot, &key)
         };
         let (reply, answer) = oneshot::channel();
@@ -1019,9 +1298,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let epoch = request.statement_epoch.clone();
         {
             let mut workers = self.inner.workers.lock().expect("worker map");
-            let slot = workers
-                .entry(key.clone())
-                .or_insert_with(|| self.spawn_worker(key.clone()));
+            let slot = self
+                .worker_slot(&mut workers, &key)
+                .map_err(ModuleError::Gated)?;
             self.running(slot, &key)
                 .send(Job::Setup(route, request, features))
                 .map_err(|_| ModuleError::Stopped)?;
@@ -1198,13 +1477,30 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         arrived: std::time::Instant,
     ) -> Result<String, ModuleError> {
         self.admit(&route.session)?;
+        // Tests stop an admitted call here, before the worker-map lock, to
+        // force a move's hold in between.
+        #[cfg(test)]
+        {
+            let hook = {
+                let mut hook = AFTER_TOOL_ADMIT.lock().unwrap();
+                if hook.as_ref().is_some_and(|(key, ..)| key == &route.session) {
+                    hook.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, reached, release)) = hook {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+        }
         let (reply, answer) = oneshot::channel();
         {
             let key = &route.session;
             let mut workers = self.inner.workers.lock().expect("worker map");
-            let slot = workers
-                .entry(key.clone())
-                .or_insert_with(|| self.spawn_worker(key.clone()));
+            let slot = self
+                .worker_slot(&mut workers, key)
+                .map_err(ModuleError::Gated)?;
             let worker = self.running(slot, key);
             let mut timing = Box::new(crate::tool_timing::ToolTiming::new(arrived));
             timing.mark("route");
@@ -2048,6 +2344,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let Some(key) = request.key() else {
             return self.owner_command(request).await;
         };
+        // "Summarize history" previewed for a chat that is not in memory:
+        // answered from its saved state, with no worker and no runner read,
+        // because a preview is a local, bounded read.
+        if let commands::Request::Preview(preview) = &request {
+            if preview.id == "wrapup" {
+                if let Some(answer) = self.cold_wrapup_preview(&key, preview) {
+                    return answer;
+                }
+            }
+        }
         // A Run restores, from its saved state, a session no worker holds;
         // other commands answer such a session as one ck-mc doesn't hold.
         // A session a move holds is never restored: its worker would only
@@ -2072,10 +2378,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let (reply, answer) = oneshot::channel();
         let unsent = {
             let mut workers = self.inner.workers.lock().expect("worker map");
-            if restores {
-                workers
-                    .entry(key.clone())
-                    .or_insert_with(|| self.spawn_worker(key.clone()));
+            if restores && self.worker_slot(&mut workers, &key).is_err() {
+                return Err(session_moving_command());
             }
             match workers.get_mut(&key) {
                 Some(slot) => {
@@ -2097,6 +2401,59 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .await;
         }
         answer.await.map_err(|_| commands::invalid("subject"))?
+    }
+
+    /// The `wrapup` preview of `key` when no worker holds it and the store
+    /// has its saved state: one keyed read of that row and one indexed read
+    /// of how many summaries it has and its newest one. `None` (the ordinary
+    /// preview answers) for a chat with a worker or without saved state, or
+    /// when the summaries could not be read.
+    fn cold_wrapup_preview(
+        &self,
+        key: &SessionRef,
+        request: &cortexkit_role_user_commands::ModulePreviewRequest,
+    ) -> Option<Result<Value, subc_protocol::ErrorBody>> {
+        if self
+            .inner
+            .workers
+            .lock()
+            .expect("worker map")
+            .contains_key(key)
+        {
+            return None;
+        }
+        let keep = match crate::user_commands::messages_to_keep(&request.args) {
+            Ok(keep) => keep,
+            Err(error) => return Some(Err(error)),
+        };
+        #[cfg(test)]
+        COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let saved = self.inner.store.as_ref()?.load(key)?;
+        // A chat a move holds answers as it does when it is in memory.
+        if self.admit(key).is_err() {
+            return Some(Err(session_moving_command()));
+        }
+        #[cfg(test)]
+        COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let summaries = match self
+            .inner
+            .db
+            .as_ref()?
+            .newest_compartment(&key.harness, &key.session)
+        {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                tracing::warn!(
+                    session = %key.session,
+                    %error,
+                    "ck-mc: session: reading the summary count for a cold wrap-up preview failed"
+                );
+                return None;
+            }
+        };
+        Some(crate::user_commands::preview_value(
+            crate::session::wrapup_cold::cold_wrapup_preview(&saved, summaries, keep),
+        ))
     }
 
     /// The module's dreamer, for tests that show it a project.
@@ -2382,6 +2739,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Tool { .. }
                         | Job::PreUser { .. }
                         | Job::Command { .. }
+                        | Job::SwitchWrapup(_)
                 ) {
                     run_ended = false;
                 }
@@ -2423,6 +2781,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Ride(..)
                         | Job::Tool { .. }
                         | Job::Command { .. }
+                        | Job::SwitchWrapup(_)
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
                 );
@@ -2578,7 +2937,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         run_ended = subagent;
                         continue;
                     }
-                    Job::Command { request, reply } => {
+                    Job::SwitchWrapup(reply) => {
+                        use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer};
+                        // As a command run does: a chat no worker held comes
+                        // back from its saved state.
                         if session.is_none() {
                             if let Some(durable) =
                                 inner.store.as_ref().and_then(|store| store.load(&held_key))
@@ -2596,6 +2958,60 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 session = Some(restored);
                             }
                         }
+                        let answer = match &mut session {
+                            None => SwitchWrapupAnswer::Unknown,
+                            Some(session) => {
+                                session.switch_bring_up(inner.client.as_ref()).await;
+                                match session.switch_wrapup_start(settings) {
+                                    Ok(done) => {
+                                        if matches!(
+                                            done,
+                                            SwitchWrapup::Scheduled { fresh: true, .. }
+                                        ) {
+                                            if let Some(request) =
+                                                session.pending_wrapup_summary(settings)
+                                            {
+                                                start_summary(
+                                                    &inner,
+                                                    own.clone(),
+                                                    request,
+                                                    &held_key,
+                                                );
+                                            }
+                                        }
+                                        SwitchWrapupAnswer::Done(done)
+                                    }
+                                    Err(why) => {
+                                        SwitchWrapupAnswer::Refused(why, session.suspended_reason())
+                                    }
+                                }
+                            }
+                        };
+                        let _ = reply.send(answer);
+                    }
+                    Job::Command { request, reply } => {
+                        // The saved state a chat no worker held was restored
+                        // from in this job, for a `wrapup` run against a
+                        // preview made while it was not in memory.
+                        let mut restored_from = None;
+                        if session.is_none() {
+                            if let Some(durable) =
+                                inner.store.as_ref().and_then(|store| store.load(&held_key))
+                            {
+                                let route = Route {
+                                    session: held_key.clone(),
+                                    project: None,
+                                    workdir: None,
+                                    agent_id: None,
+                                };
+                                let mut restored = Session::tools_only(&route, inner.db.clone());
+                                restored.set_store(inner.store.clone());
+                                restored.load_summaries();
+                                restored_from = Some(durable.clone());
+                                restored.restore(durable);
+                                session = Some(restored);
+                            }
+                        }
                         let read_only =
                             matches!(&request, crate::user_commands::Request::Preview(_));
                         let starts_wrapup = match &request {
@@ -2608,13 +3024,35 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                             _ => false,
                         };
-                        let result = crate::user_commands::execute(
-                            session.as_mut(),
-                            inner.client.as_ref(),
-                            settings,
-                            request,
-                        )
-                        .await;
+                        let cold_run = match (&request, &restored_from, session.as_mut()) {
+                            (
+                                crate::user_commands::Request::Run(run),
+                                Some(saved),
+                                Some(session),
+                            ) if run.id == "wrapup" => {
+                                session
+                                    .cold_wrapup_command_run(
+                                        inner.client.as_ref(),
+                                        settings,
+                                        run,
+                                        saved,
+                                    )
+                                    .await
+                            }
+                            _ => None,
+                        };
+                        let result = match cold_run {
+                            Some(reply) => crate::user_commands::run_reply_value(reply),
+                            None => {
+                                crate::user_commands::execute(
+                                    session.as_mut(),
+                                    inner.client.as_ref(),
+                                    settings,
+                                    request,
+                                )
+                                .await
+                            }
+                        };
                         let starts_wrapup = starts_wrapup
                             && result.as_ref().is_ok_and(|r| {
                                 r.get("outcome").and_then(Value::as_str) == Some("scheduled")
@@ -2688,6 +3126,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                     Job::WrapupRetry(deadline) => {
+                        #[cfg(test)]
+                        inner
+                            .wrapup_retries_run
+                            .lock()
+                            .expect("wrap-up retries")
+                            .push(held_key.clone());
                         if let Some(session) = &mut session {
                             if let Some(work) = inner.stop_sessions.register_wrapup_retry(&held_key)
                             {
@@ -3075,6 +3519,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 }
                 // A tools-only session has nothing to keep across a restart.
+                #[cfg(test)]
+                {
+                    let hook = {
+                        let mut hook = BEFORE_WORKER_SAVE.lock().unwrap();
+                        if hook.as_ref().is_some_and(|(key, ..)| key == &held_key) {
+                            hook.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((_, reached, release)) = hook {
+                        let _ = reached.send(());
+                        let _ = release.await;
+                    }
+                }
                 if let Some(session) = session.as_mut() {
                     session.refresh_witness();
                 }
@@ -3105,6 +3564,28 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let _ = reply.send(());
                     }
                 }
+                // A move took this chat while the job ran: the mover owns its
+                // rows now, so the worker ends without saving anything more,
+                // and without launching the wrap-up run this job prepared.
+                if !inner.journal.gate().save_allowed(&held_key) {
+                    tracing::info!(
+                        runner = %held_key.runner,
+                        harness = %held_key.harness,
+                        session = %held_key.session,
+                        "ck-mc: session: a move on this computer holds the chat; its worker stops without saving"
+                    );
+                    // Leave no dead worker behind for the chat's next job.
+                    let mut workers = inner.workers.lock().expect("worker map");
+                    let mine = own.upgrade();
+                    if let (Some(Slot::Running(sender)), Some(mine)) =
+                        (workers.get(&held_key), mine)
+                    {
+                        if sender.same_channel(&mine) {
+                            workers.remove(&held_key);
+                        }
+                    }
+                    break;
+                }
                 if let Some((request, work)) = wrapup_launch {
                     // Save the consumed step before handing the attempt to the
                     // runner so Setup can resume the remaining budget.
@@ -3114,6 +3595,31 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }));
     }
 }
+
+/// A test's hook, run each time a move has parked the workers it found and
+/// before it waits for them: it may start workers of the chats, and the
+/// pause it answers stands for the time their jobs take (paused clock).
+#[cfg(test)]
+type QuiesceHook = Box<dyn FnMut() -> Option<Duration> + Send>;
+
+#[cfg(test)]
+pub(crate) static WHILE_QUIESCING: std::sync::Mutex<Option<QuiesceHook>> =
+    std::sync::Mutex::new(None);
+
+/// A test's gate in one chat's worker, right before its end-of-job save:
+/// the worker says it got there and waits to be let go.
+#[cfg(test)]
+type WorkerSaveGate = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(test)]
+pub(crate) static BEFORE_WORKER_SAVE: std::sync::Mutex<Option<WorkerSaveGate>> =
+    std::sync::Mutex::new(None);
+
+/// The store reads a cold `wrapup` preview made: its saved row, then the
+/// count and newest of its summaries.
+#[cfg(test)]
+pub(crate) static COLD_PREVIEW_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Retry a failed end-of-job write before releasing the live session.
 fn retry_checkpoint(
@@ -3328,6 +3834,12 @@ fn hold(
             let _ = reply.send(Err(session_moving_command()));
             None
         }
+        Job::SwitchWrapup(reply) => {
+            let _ = reply.send(crate::session::wrapup_switch::SwitchWrapupAnswer::Gated(
+                gated.refusal(),
+            ));
+            None
+        }
         Job::Tool { reply, .. } => {
             let _ = reply.send(Err(ModuleError::Gated(gated.clone())));
             None
@@ -3354,7 +3866,7 @@ fn hold(
 }
 
 /// The answer to a session command while a move holds the session.
-fn session_moving_command() -> subc_protocol::ErrorBody {
+pub(crate) fn session_moving_command() -> subc_protocol::ErrorBody {
     subc_protocol::ErrorBody::new("unknown_subject", "Session is moving or unavailable.")
 }
 
@@ -3363,6 +3875,7 @@ fn session_moving_command() -> subc_protocol::ErrorBody {
 fn job_kind(job: &Job) -> &'static str {
     match job {
         Job::Command { .. } => "command",
+        Job::SwitchWrapup(_) => "switch_wrapup",
         Job::Setup(..) => "setup",
         Job::Notice(_) => "notice",
         Job::Ride(..) => "ride",
@@ -3605,6 +4118,9 @@ fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
                 "store_unavailable",
                 "The session's history can't be read right now; try again shortly.",
             )));
+        }
+        Job::SwitchWrapup(reply) => {
+            let _ = reply.send(crate::session::wrapup_switch::SwitchWrapupAnswer::SummariesUnread);
         }
         // Jobs that need no summaries run as usual and never come here.
         job => unread.push_back(job),
@@ -3982,6 +4498,18 @@ mod config_tests {
 #[cfg(test)]
 #[path = "quiet_session_tests.rs"]
 mod quiet_session_tests;
+
+/// A tool call for this chat that passed admission tells the first sender
+/// and waits for the receiver before it takes the worker-map lock. Tests
+/// use it to put a move's hold between admission and the insert.
+#[cfg(test)]
+pub(crate) static AFTER_TOOL_ADMIT: std::sync::Mutex<Option<ToolAdmitPause>> =
+    std::sync::Mutex::new(None);
+
+/// The chat whose admitted tool call stops, the sender that says it got
+/// there, and the receiver it waits on.
+#[cfg(test)]
+pub(crate) type ToolAdmitPause = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);
 
 /// Test-only, one-shot gate immediately before a session worker's move/retire
 /// check. It proves the order: public Setup admission, retire hold, worker check.

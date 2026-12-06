@@ -981,3 +981,133 @@ async fn quiet_wrapup_move_holds_the_due_job_until_the_gate_opens() {
     assert_eq!(f.sends(), [2 * MS_PER_MINUTE]);
     assert_eq!(f.status(&module).await["wrapup"]["ended"], "finished");
 }
+
+/// A wrap-up waiting on its retry deadline, then a harness switch's move of
+/// that chat. The test runs `move.run`'s own steps around the mover, in its
+/// order (`harness_switch::hold`, `quiesce_for_move`, `after_mover`), and in
+/// place of the mover writes the records the mover leaves when it has moved
+/// a chat. It does not run the mover's row rewrite; the harness switch's
+/// service tests run the real mover on the recorded list. Before, during and
+/// after the move the old name's retry job never runs and no summary is sent;
+/// after the release its worker, with any job it held, is gone; and the new
+/// name's first Setup starts with no wrap-up.
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_a_harness_switch_move_drops_the_waiting_retry() {
+    use crate::agent_data::gate::SwitchKind;
+    use crate::harness_switch::{after_mover, hold, quiesce_for_move, Chat, ListRef, MoveParams};
+
+    let f = Fixture::new(Mode::Failed).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    let sent = f.sends();
+    assert!(!sent.is_empty(), "the first run failed and was sent");
+    let deadline = f.saved().wrapup_retry.unwrap().next().unwrap();
+    assert_eq!(deadline.at_ms, EPOCH + MS_PER_MINUTE);
+    f.mode(Mode::Publish);
+    let old = f.key().clone();
+    let new = SessionRef::new("broca", "claude-code", "cc-moved");
+    let chat = |key: &SessionRef| Chat {
+        harness: key.harness.clone(),
+        session: key.session.clone(),
+        runner: key.runner.clone(),
+    };
+    let params = MoveParams {
+        switch_id: "s1".into(),
+        source: chat(&old),
+        destination: chat(&new),
+        list: serde_json::from_value::<ListRef>(json!({
+            "id": "unused", "bytes": 1, "sha256": "0".repeat(64),
+            "messages": 0, "served_by": "source",
+        }))
+        .unwrap(),
+    };
+
+    // No work of the service owns this hold (its works are numbered from 1).
+    let held = hold(&module, &params, SwitchKind::Check, 0).await.unwrap();
+    quiesce_for_move(&module, &params, &held).await.unwrap();
+    // The old name has no worker now, so the clock moves without the
+    // fixture's worker barrier.
+    let script = f.script.clone();
+    let to = |ms: i64| {
+        let script = script.clone();
+        async move {
+            let delay = u64::try_from(ms - script.at_ms()).unwrap();
+            tokio::time::advance(Duration::from_millis(delay)).await;
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    // During the move the deadline passes.
+    to(2 * MS_PER_MINUTE).await;
+    assert_eq!(f.sends(), sent);
+    assert!(module.wrapup_retries_run().is_empty());
+    assert!(!module.has_worker(&old.harness, &old.session));
+
+    // The records the mover leaves for a finished move: the old name's
+    // outgoing record and the new name's incoming one.
+    let record = json!({
+        "state": "moved", "source_runner_entries": true,
+        "runner": new.runner, "harness": new.harness, "session": new.session,
+        "source_harness": old.harness, "source_session": old.session,
+    })
+    .to_string();
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    for key in [&old, &new] {
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                crate::move_in::fence_key(&key.harness, &key.session),
+                record
+            ],
+        )
+        .unwrap();
+    }
+    assert!(after_mover(&module, &params, held).await.unwrap());
+
+    // After the release, long past the deadline: nothing runs for the old
+    // name, which has no worker and answers that it moved.
+    to(10 * MS_PER_MINUTE).await;
+    assert_eq!(f.sends(), sent);
+    assert!(module.wrapup_retries_run().is_empty());
+    assert!(!module.has_worker(&old.harness, &old.session));
+    let gated = module.journal().gate().check(&old).unwrap_err();
+    assert_eq!(gated.code, crate::agent_data::SESSION_MOVED);
+    let read = module
+        .app_request(
+            "session_data.read",
+            json!({"session": old, "section": "summarizer"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(read.code, crate::agent_data::SESSION_MOVED);
+
+    // The new name's first Setup starts with no wrap-up.
+    let route = crate::route::Route {
+        session: new.clone(),
+        project: None,
+        workdir: None,
+        agent_id: None,
+    };
+    module.setup(route, f.setup.clone()).unwrap();
+    module.idle(&new).await.unwrap();
+    let state = f.store.load(&new);
+    assert!(state
+        .as_ref()
+        .is_none_or(|state| state.wrapup_target.is_none()));
+    assert!(state.is_none_or(|state| state.wrapup_retry.is_none()));
+    assert!(module.wrapup_retries_run().is_empty());
+}
+
+/// The control for the test above: without a move, the same waiting retry's
+/// job runs at its deadline, and the counter the test reads records it.
+#[tokio::test(start_paused = true)]
+async fn quiet_wrapup_retry_job_runs_at_its_deadline_without_a_move() {
+    let f = Fixture::new(Mode::Failed).await;
+    let module = f.start().await;
+    f.command(&module).await;
+    f.mode(Mode::Publish);
+    assert!(module.wrapup_retries_run().is_empty());
+    f.at(&module, MS_PER_MINUTE).await;
+    assert_eq!(module.wrapup_retries_run(), [f.key().clone()]);
+}

@@ -1,0 +1,4 @@
+{
+  "code": "invalid_params",
+  "message": "session_name must be 1 to 128 ASCII letters, digits, underscores or hyphens"
+}

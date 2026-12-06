@@ -234,6 +234,19 @@ pub(crate) async fn execute<C: crate::client::RunnerClient>(
     }
 }
 
+/// A run's reply as the command route answers it, checked as every reply is.
+pub(crate) fn run_reply_value(reply: Result<RunReply, ErrorBody>) -> Result<Value, ErrorBody> {
+    let reply = reply?;
+    reply.check().map_err(|e| e.refusal())?;
+    serde_json::to_value(reply).map_err(|_| invalid("reply"))
+}
+
+/// A preview as the command route answers it, checked as every preview is.
+pub(crate) fn preview_value(preview: wire::Preview) -> Result<Value, ErrorBody> {
+    preview.check().map_err(|e| e.refusal())?;
+    serde_json::to_value(preview).map_err(|_| invalid("reply"))
+}
+
 pub(crate) fn unavailable() -> wire::Preview {
     let mut preview = wire::Preview::new("unmanaged", false);
     preview.reason = Some("not_managed".into());

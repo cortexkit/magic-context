@@ -1,0 +1,7 @@
+{
+  "code": "invalid_params",
+  "detail": {
+    "field": "limit"
+  },
+  "message": "invalid or unsupported parameter limit"
+}

@@ -1,0 +1,7 @@
+{
+  "code": "session_moving",
+  "detail": {
+    "cutId": "5487852264d54b16ba7ffb696ff819bc"
+  },
+  "message": "This agent is being moved between computers or between harnesses. Try again when the move is complete."
+}

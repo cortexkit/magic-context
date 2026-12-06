@@ -36,7 +36,7 @@ pub(crate) struct MoveRecords {
 
 impl MoveRecords {
     pub(crate) fn read(conn: &Connection) -> rusqlite::Result<Self> {
-        // A single SQLite statement keeps the four indexed reads in the
+        // A single SQLite statement keeps the five indexed reads in the
         // same snapshot, even when an offline move is committing elsewhere.
         // The metadata table also holds unrelated families. Do not let
         // SQLite choose to walk it when it has sparse planner statistics.
@@ -44,14 +44,15 @@ impl MoveRecords {
             "SELECT key, value, 0 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?1 AND key < ?2
              UNION ALL SELECT key, value, 1 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?3 AND key < ?4
              UNION ALL SELECT key, value, 2 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?5 AND key < ?6
-             UNION ALL SELECT key, value, 3 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?7 AND key < ?8",
+             UNION ALL SELECT key, value, 3 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?7 AND key < ?8
+             UNION ALL SELECT key, value, 4 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?9 AND key < ?10",
         )?;
         let families = super::metadata::move_families();
         let bounds = families.map(|prefix| {
             let end = format!("{};", prefix.strip_suffix(':').expect("move key prefix"));
             (prefix, end)
         });
-        let mut candidates: [HashMap<String, Candidate>; 4] = Default::default();
+        let mut candidates: [HashMap<String, Candidate>; 5] = Default::default();
         let mut rows = stmt.query(rusqlite::params_from_iter(
             bounds
                 .iter()
@@ -72,7 +73,7 @@ impl MoveRecords {
                 },
             );
         }
-        let [fences, runner, renumber, rekey] = &mut candidates;
+        let [fences, runner, renumber, rekey, switch] = &mut candidates;
         let mut snapshot = Self::default();
         for (key, progress) in runner.iter() {
             // Staging is scratch: it can be abandoned without moving a chat.
@@ -140,15 +141,31 @@ impl MoveRecords {
             }
         }
         plugin_aliases(fences, renumber, rekey);
+        // The harness switch's record for an old chat name belongs to
+        // whatever owns the mover's fence for that same name: the two keys
+        // differ only in their prefix, so no chat name is split out of a
+        // key. With no owned fence (a crash before the mover's first
+        // write) the record stays unowned.
+        for (key, record) in switch.iter_mut() {
+            let fence = key
+                .strip_prefix(crate::harness_switch::RECORD_PREFIX)
+                .map(|name| format!("{}{name}", crate::move_in::FENCE_PREFIX));
+            record.owner = fence
+                .and_then(|fence| fences.get(&fence))
+                .and_then(|fence| fence.owner.clone());
+        }
         for (family, records) in families.into_iter().zip(candidates) {
+            // Only the mover's progress families prove the names a plan
+            // took and the batches it wrote.
+            let progress = family != crate::move_in::FENCE_PREFIX
+                && family != crate::harness_switch::RECORD_PREFIX;
             for (key, entry) in records {
-                snapshot.saw_scratch |=
-                    family != crate::move_in::FENCE_PREFIX && entry.value["state"] == "staging";
-                if family != crate::move_in::FENCE_PREFIX && entry.value["state"] == "staging" {
+                snapshot.saw_scratch |= progress && entry.value["state"] == "staging";
+                if progress && entry.value["state"] == "staging" {
                     continue;
                 }
                 if let Some((chat, finished)) = entry.owner {
-                    let progress_owners = (family != crate::move_in::FENCE_PREFIX).then(|| {
+                    let progress_owners = progress.then(|| {
                         let mut owners = crate::move_batches::guarded_of(&entry.value);
                         owners.push(chat.clone());
                         if let Some((_, target)) =

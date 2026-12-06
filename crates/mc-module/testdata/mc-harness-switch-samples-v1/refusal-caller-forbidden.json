@@ -1,0 +1,7 @@
+{
+  "note": "the bind refusal for any caller but reserved:prefrontal",
+  "refusal": {
+    "code": "caller_forbidden",
+    "message": "Only reserved:prefrontal may open an mc-harness-switch/v1 route to ck-mc."
+  }
+}

@@ -20,6 +20,11 @@ impl Session {
                 "ck-mc: session: the runner refused ck-mc as its compaction provider; suspended until its next Setup"
             );
             self.suspended = true;
+            self.suspended_reason = error
+                .detail
+                .as_ref()
+                .and_then(|detail| detail["reason"].as_str())
+                .map(str::to_owned);
             self.index_ready = false;
         }
     }

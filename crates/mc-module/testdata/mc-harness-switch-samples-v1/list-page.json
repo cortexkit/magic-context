@@ -1,0 +1,20 @@
+{
+  "refusal_when_gone": {
+    "code": "harness_move_list_gone",
+    "message": "no such list"
+  },
+  "reply": {
+    "data_base64": "ewogICJzZXNzaW9uIjogeyJydW5uZXIiOiJ0aGFsYW11cy1oYXJuZXNzIiwiaGFybmVzcyI6ImNsYXVkZS1jb2RlIiwic2Vzc2lvbiI6ImNjLXN5bnRoZXRpYyJ9LAogICJzb3VyY2VfaGFybmVzcyI6Im9wZW5jb2RlMiIsCiAgInNvdXJjZV9zZXNzaW9uIjoib2Mtc3ludGhldGljIiwKICAic291cmNlX3J1bm5lcl9lbnRyaWVzIjp0cnVlLAogICJwcmVzZXQiOiJoZWFkIiwKICAibW9kZWwiOnsicHJvdmlkZXIiOiJ0ZXN0IiwibW9kZWwiOiJtb2RlbCJ9LAogICJjb250ZXh0X3dpbmRvdyI6MTAwMDAwLAogICJvdXRwdXRfcmVzZXJ2ZSI6MTAwMCwKICAicnVsZXMiOnsic2lnbmVkX3BhcnRzIjoibm9uZSIsImhpc3RvcnlfZWRpdF9jb3N0Ijoic3VmZml4In0sCiAgIm5vdyI6MTAsCiAgInRhZ19mbG9vciI6NDIsCiAgIm5ld2VzdCI6eyJvcmRpbmFsIjo2LCJtaWQiOiJjYy1kLjIiLCJkaWdlc3QiOiJzeW50aGV0aWMifSwKICAibWVzc2FnZXMiOlsKICAgIHsic291cmNlX21pZCI6Im9jLTEiLCJzb3VyY2VfZW50cnkiOjEsIm1pZCI6ImNjLWEiLCJlbnRyeSI6MX0sCiAgICB7InNvdXJjZV9taWQiOiJvYy0yIiwic291cmNlX2VudHJ5IjoyLCJtaWQiOiJjYy1iIiwiZW50cnkiOjJ9LAogICAgeyJzb3VyY2VfZW50cnkiOm51bGwsIm1pZCI6ImNjLWItcmVzdWx0IiwiZW50cnkiOjMsImFkZGVkIjp0cnVlfSwKICAgIHsic291cmNlX21pZCI6Im9jLTMiLCJzb3VyY2VfZW50cnkiOjMsIm1pZCI6ImNjLWMiLCJlbnRyeSI6NH0sCiAgICB7InNvdXJjZV9taWQiOiJvYy00Iiwic291cmNlX2VudHJ5Ijo0LCJtaWQiOiJjYy1kIiwiZW50cnkiOjV9LAogICAgeyJzb3VyY2VfbWlkIjoib2MtNSIsInNvdXJjZV9lbnRyeSI6NSwibWlkIjoib2MtNSIsImVudHJ5IjpudWxsLCJtZXJnZWRfaW50byI6NX0sCiAgICB7InNvdXJjZV9lbnRyeSI6bnVsbCwibWlkIjoib2MtbWFya2VyIiwiZW50cnkiOm51bGx9LAogICAgeyJzb3VyY2VfbWlkIjoib2MtNiIsInNvdXJjZV9lbnRyeSI6NiwibWlkIjoiY2MtZC4yIiwiZW50cnkiOjZ9CiAgXQp9Cg==",
+    "list_id": "list-forward",
+    "next_offset": null,
+    "offset": 0
+  },
+  "request": {
+    "method": "harness_move.list_page",
+    "params": {
+      "limit": 1048576,
+      "list_id": "list-forward",
+      "offset": 0
+    }
+  }
+}

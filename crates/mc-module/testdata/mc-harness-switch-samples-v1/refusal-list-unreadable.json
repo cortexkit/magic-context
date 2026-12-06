@@ -1,0 +1,29 @@
+{
+  "refusal": {
+    "code": "list_unreadable",
+    "message": "The list is not a move request: expected ident at line 1 column 2"
+  },
+  "request": {
+    "method": "move.check",
+    "params": {
+      "destination": {
+        "harness": "claude-code",
+        "runner": "thalamus-harness",
+        "session": "cc-synthetic"
+      },
+      "list": {
+        "bytes": 15,
+        "id": "list-bad",
+        "messages": 6,
+        "served_by": "source",
+        "sha256": "3057e65cd7a7d5f6d7967acb90f0da1e672ee346bf7f68dfd8999076238a47bb"
+      },
+      "source": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-3"
+    }
+  }
+}

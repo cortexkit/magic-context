@@ -43,6 +43,32 @@ use subc_protocol::Principal;
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::OnceCell;
 
+/// A `harness_move.list_page` reply as it travels on the chat's
+/// `compaction-runner` route: the page itself, bare. The compaction
+/// contract's wire rule (W1.1 of `cortexkit-role-compaction`) makes a
+/// successful answer's body the op's answer object, as `session.entries`
+/// is read; refusals come as transport error frames (W1.3). Answers the
+/// page's bytes, which the list reader checks field by field. A body that
+/// is not a JSON object, or that wraps the page in `{"result": …}` (another
+/// route's rule), is refused here as `invalid_reply`.
+pub(crate) fn decode_list_page(reply: &[u8]) -> Result<Vec<u8>, ClientError> {
+    let invalid = |why: &str| ClientError {
+        code: Some("invalid_reply".to_owned()),
+        ..ClientError::new(format!("{}: {why}", crate::harness_switch::list::LIST_PAGE))
+    };
+    let page: Value = serde_json::from_slice(reply)
+        .map_err(|error| invalid(&format!("the reply is not JSON: {error}")))?;
+    let Some(fields) = page.as_object() else {
+        return Err(invalid("the reply is not a page object"));
+    };
+    if fields.contains_key("result") || fields.contains_key("error") {
+        return Err(invalid(
+            "the reply wraps the page in an envelope; this route answers it bare",
+        ));
+    }
+    Ok(reply.to_vec())
+}
+
 pub(crate) fn decode_session_entries(session: &str, reply: &[u8]) -> Result<ReadPage, ClientError> {
     serde_json::from_slice(reply).map_err(|error| {
         if let Some(detail) = serde_json::from_slice(reply)
@@ -180,6 +206,17 @@ fn build_manifest(
                 .collect(),
         });
     }
+    // Prefrontal checks and moves a chat to another harness through this
+    // service; the daemon opens a route only to a service a module declares.
+    provides.push(ProviderRole::InternalService {
+        service_id: crate::harness_switch::SERVICE_ID.into(),
+        transport: subc_protocol::manifest::InternalTransport::Bulk,
+        agent_facing: false,
+        operations: crate::harness_switch::OPS
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    });
     // Callosum relays only management operations, so the reads used by
     // remote apps are also declared here as queries. Dispatch still checks
     // the caller's allowlist.
@@ -1077,6 +1114,28 @@ impl RunnerClient for SubcRunnerClient {
         decode_session_entries(&session.session, &reply)
     }
 
+    /// On the chat's own `compaction-runner` route, exactly as
+    /// `session.entries`: the runner admits the call for the Magic Context
+    /// module its plan names for that chat. Each page has the runner call
+    /// timeout (30 s). The reply body is the page itself, bare, by the
+    /// route's wire rule (W1.1 of `cortexkit-role-compaction`).
+    async fn harness_move_list_page(
+        &self,
+        session: &SessionRef,
+        request: Value,
+    ) -> Result<Vec<u8>, ClientError> {
+        let reply = self
+            .call_raw(
+                session,
+                COMPACTION_RUNNER_ROLE,
+                crate::harness_switch::list::LIST_PAGE,
+                &request,
+                None,
+            )
+            .await?;
+        decode_list_page(&reply)
+    }
+
     async fn apply_view(
         &self,
         session: &SessionRef,
@@ -1773,6 +1832,37 @@ mod core_attempt_tests {
     }
 }
 
+/// Every `summarizer.watch` streaming on a harness switch route, by channel
+/// and chat: the id of its registration and the sender that ends it. The
+/// chat is the key as its three fields, never a string joining them: a
+/// runner, harness or session may contain the joining character, and two
+/// different chats must never share an entry.
+type SwitchWatches =
+    Mutex<HashMap<(u16, crate::harness_switch::Chat), (u64, tokio::sync::oneshot::Sender<()>)>>;
+
+/// One `summarizer.watch`'s entry in [`Handler`]'s watch map, removed when
+/// this is dropped: the stream's handler holds it for as long as it
+/// streams, so every way the stream ends removes the entry. A newer watch
+/// of the same chat on the same route replaces the entry under another id;
+/// the older registration then leaves the newer entry alone.
+struct SwitchWatchRegistration<'a> {
+    watches: &'a SwitchWatches,
+    key: (u16, crate::harness_switch::Chat),
+    id: u64,
+}
+
+impl Drop for SwitchWatchRegistration<'_> {
+    fn drop(&mut self) {
+        let mut watches = self
+            .watches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if watches.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            watches.remove(&self.key);
+        }
+    }
+}
+
 /// Serves the provider ops for the daemon.
 pub struct Handler {
     module: Module<SubcRunnerClient>,
@@ -1788,6 +1878,17 @@ pub struct Handler {
     /// Every bound `agent-data` route, by channel, with the caller the
     /// daemon stamped on it.
     agent_data_bound: Mutex<HashMap<u16, String>>,
+    /// Every bound `mc-harness-switch/v1` route, by channel. Only
+    /// prefrontal's module binds one ([`harness_switch_admission`]).
+    switch_bound: Mutex<HashSet<u16>>,
+    /// Every `summarizer.watch` streaming on a harness switch route, by
+    /// channel and chat, with the id of its registration and the sender
+    /// that ends it (`summarizer.unwatch`, a newer watch of the chat there,
+    /// or the route bound again). An entry lives exactly as long as its
+    /// stream: however the stream ends, its handler removes it in the same
+    /// step ([`SwitchWatchRegistration`]). So the map holds one entry per
+    /// live stream, and the daemon's bound on concurrent streams bounds it.
+    switch_watches: SwitchWatches,
     /// Every route the daemon bound under a flow's scope, by channel, with
     /// its stamp. Such a route reaches only the flow operations
     /// ([`crate::docs_proposals::flow`]), whatever surface it targets.
@@ -2113,6 +2214,42 @@ enum AppAnswer {
     Watch(crate::app_read::Subscription),
 }
 
+/// Whether a route is opened to the `mc-harness-switch/v1` service, on any
+/// module: a route to another module's service of that name is refused at
+/// admission rather than judged as an app route.
+/// A harness switch refusal as the route answers it: an error frame with
+/// its code, message and detail.
+fn refusal_outcome(refusal: Refusal) -> HandlerOutcome {
+    match refusal.detail {
+        Some(detail) => HandlerOutcome::ErrorWithDetail {
+            code: refusal.code,
+            message: refusal.message,
+            detail,
+        },
+        None => HandlerOutcome::Error {
+            code: refusal.code,
+            message: refusal.message,
+        },
+    }
+}
+
+fn harness_switch_route(request: &RouteBindRequest) -> bool {
+    matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::harness_switch::SERVICE_ID)
+}
+
+/// A harness switch route is bound only on ck-mc's own service, and only for
+/// prefrontal's module, by the principal the daemon stamped on the bind;
+/// nothing in a request decides who the caller is.
+fn harness_switch_admission(request: &RouteBindRequest) -> Result<(), Refusal> {
+    let target = matches!(&request.target,
+        RouteTarget::InternalService { module_id, service_id }
+        if module_id == crate::MODULE_ID && service_id == crate::harness_switch::SERVICE_ID);
+    if !target || !crate::harness_switch::admitted(request.principal.as_ref()) {
+        return Err(crate::harness_switch::caller_forbidden());
+    }
+    Ok(())
+}
+
 /// Whether a route is opened to the `agent-data` service: by its target or
 /// by the role it declares.
 fn agent_data_route(request: &RouteBindRequest) -> bool {
@@ -2317,6 +2454,8 @@ impl Handler {
             local_lab_routes: Mutex::default(),
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
+            switch_bound: Mutex::default(),
+            switch_watches: Mutex::default(),
             flow_bound: Mutex::default(),
             flow_logs: ReadLogWindows::default(),
             answer_routes: Mutex::default(),
@@ -2396,6 +2535,125 @@ impl Handler {
             ),
             Err(refusal) => error(refusal),
         })
+    }
+
+    /// An `mc-harness-switch/v1` request on `channel`, when that channel is
+    /// a bound harness switch route: the answer or the refusal. `None` for
+    /// any other channel.
+    async fn harness_switch(&self, channel: u16, body: &[u8]) -> Option<Result<Value, Refusal>> {
+        if !self.switch_bound_on(channel) {
+            return None;
+        }
+        Some(crate::harness_switch::handle(&self.module, body).await)
+    }
+
+    fn switch_bound_on(&self, channel: u16) -> bool {
+        self.switch_bound
+            .lock()
+            .expect("harness switch routes")
+            .contains(&channel)
+    }
+
+    /// `summarizer.watch` and `summarizer.unwatch` on a bound harness switch
+    /// route. A watch streams one hint naming the chat for every change of
+    /// its `summarizer` object, using the apps' own watch for that chat,
+    /// until `summarizer.unwatch` of the chat on this route, or the route
+    /// closes. `None` for any other request.
+    async fn harness_switch_watch(&self, ctx: &RequestCtx, body: &[u8]) -> Option<HandlerOutcome> {
+        let channel = ctx.route_handle().channel;
+        if !self.switch_bound_on(channel) {
+            return None;
+        }
+        let (watch, chat) = crate::harness_switch::watch_params(body)?;
+        let chat = match chat {
+            Ok(chat) => chat,
+            Err(refusal) => return Some(refusal_outcome(refusal)),
+        };
+        if !watch {
+            return Some(HandlerOutcome::Response(
+                crate::harness_switch::unwatch_bytes(self.switch_unwatch(channel, &chat)),
+            ));
+        }
+        let subscription =
+            match crate::harness_switch::summarizer_subscribe(&self.module, &chat).await {
+                Ok(subscription) => subscription,
+                Err(refusal) => return Some(refusal_outcome(refusal)),
+            };
+        self.stream_switch_watch(
+            channel,
+            &chat,
+            subscription,
+            ctx.cancelled(),
+            |bytes| async move { ctx.emit(bytes).await.is_ok() },
+        )
+        .await;
+        Some(HandlerOutcome::Streamed)
+    }
+
+    /// Stream one `summarizer.watch` of `chat` on `channel` until it ends:
+    /// `cancelled` resolves, `summarizer.unwatch` or a newer watch of the
+    /// chat on this route or the route bound again stops it, or the watch
+    /// itself ends (its subscription ended, or `emit` failed because the
+    /// caller's connection is gone). Its entry in the watch map is removed
+    /// on each of these, and when this future is dropped unfinished.
+    async fn stream_switch_watch<F, Fut>(
+        &self,
+        channel: u16,
+        chat: &crate::harness_switch::Chat,
+        subscription: crate::app_read::Subscription,
+        cancelled: impl std::future::Future,
+        emit: F,
+    ) where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let (stopped, _registration) = self.switch_watch_register(channel, chat);
+        let watching = crate::harness_switch::watch_loop(&self.module, chat, subscription, emit);
+        tokio::select! {
+            _ = cancelled => {}
+            _ = stopped => {}
+            () = watching => {}
+        }
+    }
+
+    /// Record a `summarizer.watch` of `chat` on `channel`. The receiver
+    /// resolves when the watch must end: `summarizer.unwatch` of the chat on
+    /// this route, a newer watch of it there, or the channel bound again.
+    /// Dropping the returned registration removes the entry, unless a newer
+    /// watch has replaced it.
+    fn switch_watch_register(
+        &self,
+        channel: u16,
+        chat: &crate::harness_switch::Chat,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        SwitchWatchRegistration<'_>,
+    ) {
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = (channel, chat.clone());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.switch_watches
+            .lock()
+            .expect("harness switch watches")
+            .insert(key.clone(), (id, stop));
+        (
+            stopped,
+            SwitchWatchRegistration {
+                watches: &self.switch_watches,
+                key,
+                id,
+            },
+        )
+    }
+
+    /// End the watch of `chat` on `channel`; whether there was one.
+    fn switch_unwatch(&self, channel: u16, chat: &crate::harness_switch::Chat) -> bool {
+        self.switch_watches
+            .lock()
+            .expect("harness switch watches")
+            .remove(&(channel, chat.clone()))
+            .is_some()
     }
 
     /// An `agent-data` request on `channel`, when that channel is a bound
@@ -3150,6 +3408,15 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("agent-data routes")
             .remove(&request.handle.channel);
+        self.switch_bound
+            .lock()
+            .expect("harness switch routes")
+            .remove(&request.handle.channel);
+        // Dropping a watch's sender ends its stream.
+        self.switch_watches
+            .lock()
+            .expect("harness switch watches")
+            .retain(|(channel, _), _| *channel != request.handle.channel);
         self.command_bound
             .lock()
             .expect("command routes")
@@ -3166,7 +3433,29 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("flow routes")
             .remove(&request.handle.channel);
-        // First: a route bound under a flow's scope reaches the flow
+        // First: a route to the harness switch service is judged by its
+        // caller alone, whatever scope it was opened under, and reaches that
+        // service and nothing else.
+        if harness_switch_route(request) {
+            return match harness_switch_admission(request) {
+                Ok(()) => {
+                    self.switch_bound
+                        .lock()
+                        .expect("harness switch routes")
+                        .insert(request.handle.channel);
+                    BindDecision::accept()
+                }
+                Err(refusal) => {
+                    tracing::warn!(
+                        target = ?request.target,
+                        principal = ?request.principal,
+                        "ck-mc refused a harness switch route at bind: only reserved:prefrontal may open one"
+                    );
+                    BindDecision::reject(refusal.code, refusal.message)
+                }
+            };
+        }
+        // Then: a route bound under a flow's scope reaches the flow
         // operations and nothing else, on any surface, so it is never judged
         // as a runner's, an app's or a command caller's route.
         if crate::docs_proposals::flow::flow_scoped(request.scope.as_ref()) {
@@ -3524,6 +3813,19 @@ impl Handler {
         body: &[u8],
         arrived: Instant,
     ) -> HandlerOutcome {
+        // Before any other route: a harness switch request never reaches a
+        // session, app or context handler.
+        if let Some(outcome) = self.harness_switch_watch(ctx, body).await {
+            return outcome;
+        }
+        if let Some(answer) = self.harness_switch(ctx.route_handle().channel, body).await {
+            return match answer {
+                Ok(answer) => {
+                    HandlerOutcome::Response(crate::harness_switch::result_bytes(&answer))
+                }
+                Err(refusal) => refusal_outcome(refusal),
+            };
+        }
         // Before any other route: a move's request never reaches a session,
         // app or context handler.
         if let Some(answer) = self.agent_data(ctx.route_handle().channel, body).await {
@@ -3724,6 +4026,10 @@ mod media_limits_tests;
 #[cfg(test)]
 #[path = "agent_data/transport_tests.rs"]
 mod agent_data_transport_tests;
+
+#[cfg(test)]
+#[path = "harness_switch/transport_tests.rs"]
+mod harness_switch_transport_tests;
 
 #[cfg(test)]
 mod config_tests {

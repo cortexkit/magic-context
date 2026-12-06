@@ -1,0 +1,32 @@
+{
+  "refusal": {
+    "code": "list_unreadable",
+    "detail": {
+      "cause": "name_kept"
+    },
+    "message": "The list keeps the chat's name; this service moves a chat only to a new name."
+  },
+  "request": {
+    "method": "move.check",
+    "params": {
+      "destination": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "list": {
+        "bytes": 944,
+        "id": "list-kept",
+        "messages": 6,
+        "served_by": "source",
+        "sha256": "edef592b7c46f487c1fd5802644d6f47919fd8e308b258275776dd860e5a09e2"
+      },
+      "source": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-3"
+    }
+  }
+}

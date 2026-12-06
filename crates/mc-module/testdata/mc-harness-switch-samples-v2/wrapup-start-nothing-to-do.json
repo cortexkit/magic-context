@@ -1,0 +1,19 @@
+{
+  "reply": {
+    "result": {
+      "outcome": "nothing_to_do",
+      "through_message_id": null
+    }
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

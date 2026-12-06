@@ -1,0 +1,24 @@
+{
+  "refusal": {
+    "code": "session_moving",
+    "detail": {
+      "moving_to": {
+        "harness": "claude-code",
+        "runner": "thalamus-harness",
+        "session": "cc-synthetic"
+      }
+    },
+    "message": "Chat opencode2/oc-synthetic is moving to claude-code/cc-synthetic on this computer; retry after the move finishes."
+  },
+  "request": {
+    "method": "wrapup.start",
+    "params": {
+      "chat": {
+        "harness": "opencode2",
+        "runner": "thalamus",
+        "session": "oc-synthetic"
+      },
+      "switch_id": "switch-1"
+    }
+  }
+}

@@ -923,11 +923,16 @@ impl Host for ModuleHost {
         // look runs under the move journal's lock, after this retire's hold
         // was set: the order with an import is written at
         // `Journal::under_lock`.
-        self.journal
-            .under_lock(|| match self.gate.check_moves_session(session) {
-                Ok(()) => false,
-                Err(gated) => gated.code != crate::agent_data::gate::SESSION_MOVED,
-            })
+        // A harness switch's check or move of the chat counts as a move
+        // that holds it: the switch takes its hold under the same lock and
+        // refuses a chat a retire holds, so only one of the two proceeds.
+        self.journal.under_lock(|| {
+            self.gate.switch_holds_chat_id(session)
+                || match self.gate.check_moves_session(session) {
+                    Ok(()) => false,
+                    Err(gated) => gated.code != crate::agent_data::gate::SESSION_MOVED,
+                }
+        })
     }
 
     fn hold_deciding(&self, session: &str) -> bool {

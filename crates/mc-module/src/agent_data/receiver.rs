@@ -296,7 +296,7 @@ pub(crate) async fn import<H: Host>(
             let checked = staged.iter().try_for_each(|(one, _)| {
                 let session = key(one);
                 let r = Ref::new(&one.ref_kind, &one.reference);
-                may_stage(contents, &cut, &r, &session, active)?;
+                may_stage(contents, &gate, &cut, &r, &session, active)?;
                 if contents.session(&one.runner, &one.harness, &one.session) != one.prior.as_ref() {
                     return Err(invalid_state(
                         Step::None,
@@ -452,7 +452,9 @@ async fn stage_each<H: Host>(
     {
         let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
         for (r, session) in refs.iter().zip(&sessions) {
-            may_stage(&contents, cut, r, session, &|key| host.active(key))?;
+            may_stage(&contents, host.journal().gate(), cut, r, session, &|key| {
+                host.active(key)
+            })?;
         }
     }
     let mut checked = Vec::with_capacity(refs.len());
@@ -465,9 +467,14 @@ async fn stage_each<H: Host>(
         crash::point("import snapshot read").await;
         let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
         // A competing cut may have started while this one read the door.
-        may_stage(&contents, cut, r, &incoming.session, &|key| {
-            host.active(key)
-        })?;
+        may_stage(
+            &contents,
+            host.journal().gate(),
+            cut,
+            r,
+            &incoming.session,
+            &|key| host.active(key),
+        )?;
         let prior = contents
             .session(
                 &incoming.session.runner,
@@ -927,14 +934,19 @@ fn held_elsewhere(
     Ok(())
 }
 
+/// Whether `cut` may stage the session: no other cut and no harness switch
+/// on this computer holds it, and it does not run here (unless it was
+/// released away from here). The last check runs under the journal lock.
 fn may_stage(
     contents: &Contents,
+    gate: &super::Gate,
     cut: &str,
     r: &Ref,
     session: &SessionRef,
     active: &dyn Fn(&SessionRef) -> bool,
 ) -> Result<(), ErrorBody> {
     held_elsewhere(contents, cut, r, session)?;
+    super::source::switch_refusal(gate, r, session)?;
     if active(session) && !released(contents, session) {
         return Err(busy_refusal(
             r,
@@ -1627,6 +1639,10 @@ fn closed_refusal(session: &SessionRef) -> ErrorBody {
 fn key(one: &Prepared) -> SessionRef {
     SessionRef::new(&one.runner, &one.harness, &one.session)
 }
+
+#[cfg(test)]
+#[path = "receiver_switch_hold_tests.rs"]
+mod switch_hold_tests;
 
 #[cfg(test)]
 mod cut_refusal_tests {
