@@ -230,6 +230,22 @@ test("unavailable tokenizer refuses a replay instead of pricing a partial envelo
 	}
 });
 
+test("a synchronous estimate before preload still leaves a usable envelope", async () => {
+	// getTokenizer() used to latch the heuristic on a failed sync load, so
+	// preloadTokenizer() never tried the installed package and the envelope
+	// stayed empty. Price one message first, then preload.
+	formatting.estimateTokens("warm the synchronous path");
+	await formatting.preloadTokenizer();
+	expect(formatting.hasTokenizerForFit()).toBe(true);
+	const envelope = readPiLkgFitEnvelope(
+		system,
+		{ getAllTools: () => [tool("small")] },
+		key,
+		calibrationForModelKey(key),
+	);
+	expect(envelope).toBeDefined();
+});
+
 test("LKG token and byte guards price one coherent schema snapshot", () => {
 	let reads = 0;
 	const schemaTool = {
