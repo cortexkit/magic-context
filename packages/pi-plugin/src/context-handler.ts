@@ -148,6 +148,7 @@ import {
 	beginPassRewriteEpoch,
 	passSawForeignRaise,
 	peekHeadWriteRaise,
+	RewriteEpochRaiseLost,
 	raiseRewriteEpoch,
 	recordServedRewriteEpoch,
 	takeHeadWriteRaise,
@@ -10498,7 +10499,22 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		// and the pass goes on as before this record existed. A raise that lost
 		// every compare-and-swap throws and ends the pass, as a busy store at
 		// this write does: nothing after it runs or saves.
-		const raised = raiseRewriteEpoch(args.db, args.sessionId, true);
+		let raised: number | null = null;
+		try {
+			raised = raiseRewriteEpoch(args.db, args.sessionId, true);
+		} catch (error) {
+			// Only a model whose signed thinking is bound to the bytes in front
+			// of it acts on the record (the owed rule's own test), so only there
+			// is a lost raise a reason to end the pass.
+			if (
+				!(error instanceof RewriteEpochRaiseLost) ||
+				isPrefixBoundThinkingModel(
+					args.resolvedProviderID,
+					args.resolvedModelID,
+				)
+			)
+				throw error;
+		}
 		savedChange.raised = true;
 		if (raised !== null) savedChange.epoch = raised;
 	};

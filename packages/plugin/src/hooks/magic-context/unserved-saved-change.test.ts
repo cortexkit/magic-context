@@ -1622,6 +1622,57 @@ describe("rule T: what a pass may settle, and a raise that cannot be written (Op
                 closeDatabase();
             }, 30_000);
 
+    // A model whose thinking is not bound to the bytes in front of it never
+    // acts on the record, so a lost raise there changes nothing: the pass goes
+    // on as before, with the same request as a pass whose raise was written.
+    for (const host of HOSTS)
+        it(`${host}: on a model that is not prefix-bound a lost permission raise lets the pass go on`, async () => {
+            const unbound = { providerID: "anthropic", modelID: "claude-sonnet-4-5" };
+            const run = async (loseRaise: boolean) => {
+                const s: Session = session(host, `rule-t-cas-unbound-${host}`, { model: unbound });
+                s.user("PLAIN DROP SOURCE with enough words to be tagged");
+                await s.pass();
+                s.step(1, 200);
+                s.user("latest question");
+                await s.pass();
+                s.queueDrop("u1");
+                s.setUsage(90);
+                const before = readUnservedRewrite(s.db, s.sessionId);
+                const original = unservedRewriteStore.raiseRewriteEpoch;
+                const lost = loseRaise
+                    ? spyOn(unservedRewriteStore, "raiseRewriteEpoch").mockImplementationOnce(((
+                          db: Session["db"],
+                          sessionId: string,
+                          byPass?: boolean,
+                      ) => withLostReplayCas(db, () => original(db, sessionId, byPass))) as never)
+                    : undefined;
+                let served: Awaited<ReturnType<Session["pass"]>>;
+                try {
+                    served = await s.pass();
+                } finally {
+                    lost?.mockRestore();
+                }
+                const result = {
+                    messages: JSON.stringify(served.messages),
+                    dropped: getTagsBySession(s.db, s.sessionId).some(
+                        (t) => t.status === "dropped",
+                    ),
+                    raised:
+                        readUnservedRewrite(s.db, s.sessionId).rewriteEpoch > before.rewriteEpoch,
+                };
+                resetLkgSlotsForTest();
+                closeDatabase();
+                return result;
+            };
+            const written = await run(false);
+            const lostRun = await run(true);
+            expect(lostRun.messages).not.toBe("null");
+            expect(lostRun.messages).toBe(written.messages);
+            expect(lostRun.dropped).toBe(true);
+            expect(written.raised).toBe(true);
+            expect(lostRun.raised).toBe(false);
+        }, 30_000);
+
     for (const host of HOSTS)
         for (const where of ["another process", "this process"] as const)
             it(`${host}: a /ctx-flush from ${where} that lands before the pass's permission raise is not settled by it`, async () => {

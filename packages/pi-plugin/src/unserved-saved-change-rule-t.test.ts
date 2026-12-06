@@ -698,3 +698,74 @@ for (const host of ["pi", "omp"] as const)
 			runCleanups();
 		}
 	}, 30_000);
+
+// A model whose thinking is not bound to the bytes in front of it never acts
+// on the record, so a lost raise there changes nothing: the pass goes on as
+// before, with the same request as a pass whose raise was written.
+for (const host of ["pi", "omp"] as const)
+	test(`${host}: on a model that is not prefix-bound a lost permission raise lets the pass go on`, async () => {
+		const run = async (loseRaise: boolean) => {
+			stamp = 70_000;
+			const session = `rule-t-cas-unbound-${host}`;
+			const first = userMessage(
+				"PLAIN DROP SOURCE with enough words to be tagged",
+				tick(),
+			) as Message;
+			const history: Message[] = [first];
+			const f = fixture(
+				session,
+				history,
+				unbound,
+				{ protectedTags: 0, heuristics: {} },
+				host === "omp",
+			);
+			try {
+				await f.pass(0, history, unbound);
+				await f.pass(0, history, unbound);
+				history.push(...step(1));
+				await f.pass(0, history, unbound);
+				const target = getTagsBySession(f.db, session).find(
+					(row) =>
+						row.type === "message" &&
+						row.messageId.startsWith(`entry-${first.timestamp}`),
+				);
+				if (!target) throw new Error("no tag");
+				queuePendingOp(f.db, session, target.tagNumber, "drop");
+				const before = savedChangeRecord.readUnservedRewrite(
+					f.db,
+					session,
+				).rewriteEpoch;
+				const original = savedChangeRecord.raiseRewriteEpoch;
+				const lost = loseRaise
+					? spyOn(
+							savedChangeRecord,
+							"raiseRewriteEpoch",
+						).mockImplementationOnce(((...args: Parameters<typeof original>) =>
+							withLostReplayCas(f.db, () => original(...args))) as never)
+					: undefined;
+				let served: Message[];
+				try {
+					served = await f.pass(90, history, unbound);
+				} finally {
+					lost?.mockRestore();
+				}
+				return {
+					messages: JSON.stringify(served),
+					dropped: getTagsBySession(f.db, session).some(
+						(t) => t.status === "dropped",
+					),
+					raised:
+						savedChangeRecord.readUnservedRewrite(f.db, session).rewriteEpoch >
+						before,
+				};
+			} finally {
+				runCleanups();
+			}
+		};
+		const written = await run(false);
+		const lostRun = await run(true);
+		expect(lostRun.messages).toBe(written.messages);
+		expect(lostRun.dropped).toBe(true);
+		expect(written.raised).toBe(true);
+		expect(lostRun.raised).toBe(false);
+	}, 30_000);
