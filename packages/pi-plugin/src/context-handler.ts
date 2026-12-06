@@ -320,7 +320,6 @@ import { log, sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
 import { isSaneLimit } from "@magic-context/core/shared/models-dev-cache";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
-import { recoveryReasoningPrefixes } from "@magic-context/core/shared/recovery-reasoning-prefix";
 import {
 	guardSqliteTransformPass,
 	type Statement as PreparedStatement,
@@ -331,7 +330,6 @@ import {
 } from "@magic-context/core/shared/sqlite";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import {
-	buildPersistedDropTargets,
 	isUntaggedAssistantText,
 	TEXT_TAG_IDENTITY_MARKER,
 	tagTranscript,
@@ -435,7 +433,7 @@ import {
 import { applyNativeResponseTagReplayPi } from "./native-replay-tags-pi";
 import { hasVisibleNoteReadCallPi } from "./note-visibility-pi";
 import {
-	projectPiReplayDrops,
+	piMessageTagNumbersByEntryId,
 	protectedPiPassTagNumbers,
 } from "./pass-tag-projection-pi";
 import { adaptPiAppendCompaction } from "./pi-append-compaction";
@@ -588,9 +586,15 @@ import {
 	stripInlineThinkingPi,
 } from "./reasoning-replay-pi";
 import { replayPiReminderStrips } from "./reminder-strip-pi";
-import { finishPiRichTextRows } from "./rich-text-release-pi";
 import {
-	deletePiRichTextOfDroppedRows,
+	applyPiStoredStateToReplay,
+	PiReplayStoreUnreadableError,
+} from "./replay-stored-state-pi";
+import {
+	finishPiRichTextReplay,
+	finishPiRichTextRows,
+} from "./rich-text-release-pi";
+import {
 	type PiRichTextRowsSnapshot,
 	piRichTextPlainMismatchLine,
 	piRichTextRowsNeedRelease,
@@ -5303,6 +5307,47 @@ export function registerPiContextHandler(
 									timing.start,
 								);
 								if (!replay.ok) return;
+								// A copy: the replay's tail is the pass snapshot's own, and this
+								// request may not be sent.
+								const messages = structuredClone(replay.messages);
+								// The saved request may be older than the store's drops (another
+								// process may have dropped a message since): bring it up to them.
+								// A store that cannot be read sends it as this process saved it;
+								// a request that cannot be brought up safely is not resent, and
+								// the pass waits for the writer instead.
+								let storeChanged = false;
+								try {
+									storeChanged = applyPiStoredStateToReplay({
+										db: options.db,
+										sessionId,
+										messages,
+										entryIds: lkgCoordinator.recoveryEntryIds(
+											snapshot,
+											timing.start,
+										),
+										model: ctx.model,
+										flushedToolTags: pendingFlushedToolTags.get(sessionId),
+										cause: error,
+										onStage: timing.start,
+									}).changed;
+								} catch (stateError) {
+									if (!(stateError instanceof PiReplayStoreUnreadableError)) {
+										logPiLkgRecovery(
+											sessionId,
+											`LKG replay before writer retries not sent: ${stateError instanceof Error ? stateError.message : String(stateError)}`,
+										);
+										return;
+									}
+									logPiLkgRecovery(
+										sessionId,
+										`LKG replay before writer retries: ${stateError.message}; resending the saved request as this process saved it`,
+									);
+									finishPiRichTextReplay({
+										messages,
+										provider: ctx.model?.provider,
+										model: ctx.model?.id,
+									});
+								}
 								try {
 									timing.start("envelopeRead");
 									const envelope = readPiLkgFitEnvelope(
@@ -5314,12 +5359,12 @@ export function registerPiContextHandler(
 									);
 									timing.start("fitCheck");
 									assertPiRawFallbackFits(
-										replay.messages,
+										messages,
 										rawFallbackLimit,
 										(line) => logPiLkgRecovery(sessionId, line),
 										error,
 										envelope,
-										replay.measuredPrefix,
+										storeChanged ? undefined : replay.measuredPrefix,
 									);
 								} catch {
 									return;
@@ -5327,9 +5372,9 @@ export function registerPiContextHandler(
 								timing.end();
 								logPiLkgRecovery(
 									sessionId,
-									`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
+									`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${messages.length} messages instead of raw ${rawMessageCount}`,
 								);
-								throw new PiLkgAdmissionReplay(replay.messages);
+								throw new PiLkgAdmissionReplay(messages);
 							} finally {
 								timing.finish();
 							}
@@ -6578,6 +6623,36 @@ export function registerPiContextHandler(
 							);
 							return;
 						}
+						// Bring the saved request up to the store's drops, by message
+						// address only: tag numbers are being repaired, so a number in the
+						// served text names no message. A drop that cannot be attributed by
+						// address, a store that cannot be read, or a change in front of
+						// kept reasoning stops this replay; the declared rebuild serves.
+						const messages = structuredClone(replay.messages);
+						let storeChanged = false;
+						try {
+							storeChanged = applyPiStoredStateToReplay({
+								db: options.db,
+								sessionId,
+								messages,
+								entryIds: lkgCoordinator.recoveryEntryIds(
+									snapshot,
+									timing.start,
+								),
+								model: ctx.model,
+								flushedToolTags: pendingFlushedToolTags.get(sessionId),
+								byAddress: true,
+								cause: undefined,
+								onStage: timing.start,
+							}).changed;
+						} catch (error) {
+							timing.end();
+							sessionLog(
+								sessionId,
+								`Pi held identity rebuild: the saved request cannot be brought up to the store's drops (${error instanceof Error ? error.message : String(error)}); applying the declared rebuild`,
+							);
+							return;
+						}
 						try {
 							timing.start("envelopeRead");
 							const envelope = readPiLkgFitEnvelope(
@@ -6589,12 +6664,12 @@ export function registerPiContextHandler(
 							);
 							timing.start("fitCheck");
 							assertPiRawFallbackFits(
-								replay.messages,
+								messages,
 								rawFallbackLimit,
 								(line) => logPiLkgRecovery(sessionId, line),
 								undefined,
 								envelope,
-								replay.measuredPrefix,
+								storeChanged ? undefined : replay.measuredPrefix,
 							);
 						} catch (error) {
 							timing.end();
@@ -6610,7 +6685,7 @@ export function registerPiContextHandler(
 							"Pi held identity rebuild: replaying the served prefix and retaining the pending repair",
 						);
 						throw new PiLkgAdmissionReplay(
-							replay.messages,
+							messages,
 							"held tag-identity rebuild: replaying the served prefix",
 							"held_identity_repair",
 						);
@@ -7891,6 +7966,16 @@ export function registerPiContextHandler(
 			// longer stands behind its bytes (rich-text-release-pi.ts). It runs
 			// before the lifted-reasoning strip below, which must see every
 			// removal of thinking this pass makes.
+			const richTextEntryIds = richTextRows
+				? resolvePiLkgOutputEntryIds(
+						outputMessages,
+						result.syntheticLeadingCount,
+						(message) =>
+							result.postCommitEntryIdByRef.get(message) ??
+							result.lkgEntryIdByRef.get(message) ??
+							bindingEntryIdByRef.get(message),
+					).map((entryId) => entryId ?? undefined)
+				: [];
 			const richTextFinish = richTextRows
 				? finishPiRichTextRows({
 						db: options.db,
@@ -7899,18 +7984,21 @@ export function registerPiContextHandler(
 						provider: ctx.model?.provider,
 						model: ctx.model?.id,
 						messages: outputMessages,
-						entryIds: resolvePiLkgOutputEntryIds(
-							outputMessages,
-							result.syntheticLeadingCount,
-							(message) =>
-								result.postCommitEntryIdByRef.get(message) ??
-								result.lkgEntryIdByRef.get(message) ??
-								bindingEntryIdByRef.get(message),
-						).map((entryId) => entryId ?? undefined),
+						entryIds: richTextEntryIds,
 						snapshot: richTextRows,
 						decision: richTextSettle,
 						now: Date.now(),
 						log: (line) => sessionLog(sessionId, line),
+						ownTags: (() => {
+							// Read once, only when a row's plain copy is a bare placeholder.
+							let byEntry: ReturnType<typeof piMessageTagNumbersByEntryId>;
+							return (index: number) => {
+								byEntry ??= piMessageTagNumbersByEntryId(
+									getPiPassTagSnapshotView(options.db, sessionId),
+								);
+								return byEntry(richTextEntryIds[index]);
+							};
+						})(),
 					})
 				: undefined;
 			// What that step changed joins the pass's cache-bust result for the
@@ -8232,6 +8320,9 @@ export function registerPiContextHandler(
 				);
 				refusalOwners.set(sessionId, refusalCounts);
 			}
+			// This request is returned: its rich rows' bytes are what the next pass
+			// compares with.
+			richTextFinish?.record();
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
 			};
@@ -8268,8 +8359,8 @@ export function registerPiContextHandler(
 				// path dirty would make an ordinary restart change a held prefix.
 				if (lkgPassSnapshot && err.trigger === "writer_busy")
 					lkgCoordinator.noteRecovery(lkgPassSnapshot, err.messages);
-				// A dropped row goes out as its placeholder in a replay too.
-				deletePiRichTextOfDroppedRows(err.messages);
+				// The saved request was brought up to the store's drops where it was
+				// built (applyPiStoredStateToReplay).
 				if (!budget.sideTurn)
 					captureServedEvidence(sessionIdForError, err.messages, {
 						recoveryWithoutTagState: true,
@@ -8280,9 +8371,11 @@ export function registerPiContextHandler(
 				recordServedSystemHash();
 				noteServedReplay(sessionIdForError);
 				// The replay's newest rows go out unsettled; the next settling pass
-				// moves T so thinking produced behind them is released.
-				if (!budget.sideTurn)
-					notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
+				// moves T so thinking produced behind them is released. Only a main
+				// pass gets here: a side request always carries Oh My Pi's developer
+				// row after the saved request, which the replay's fit check cannot
+				// count, so a side pass is never served a replay.
+				notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
 				return { messages: err.messages } as {
 					messages: typeof event.messages;
 				};
@@ -8349,124 +8442,23 @@ export function registerPiContextHandler(
 					timing.end();
 					if (replay.ok) {
 						budget.recovery = "saved request rebuilt; not sent";
-						timing.start("reasoningPrefixCheck");
-						const reasoningPrefixes = recoveryReasoningPrefixes(
-							replay.messages,
-							"content",
-						);
 						// A later write can fail after earlier drops committed. Render those
 						// decisions on the saved request now, not for the first time on defer.
 						const entryIds = lkgCoordinator.recoveryEntryIds(
 							lkgPassSnapshot,
 							timing.start,
 						);
-						timing.start("transcriptBuild");
-						const recoverySessionId = sessionIdForError;
-						const flushedToolTags = isPiAnthropicMessagesRoute(
-							ctx.model?.provider,
-							ctx.model?.api,
-						)
-							? undefined
-							: pendingFlushedToolTags.get(recoverySessionId);
-						// Kept drops on the saved request follow the same rule as an
-						// ordinary pass: real arguments when a removal of the pair is
-						// recorded. The records are read once, and only when a kept drop
-						// asks; records that do not parse leave the marker, as on an
-						// ordinary pass. A saved request that already carries the marker
-						// no longer holds the arguments, so it is sent with the marker as
-						// it was saved.
-						let recoveryRemovals:
-							| ReadonlyMap<string, string>
-							| null
-							| undefined;
-						const recoveryRemovalRecorded = (callId: string): boolean => {
-							if (recoveryRemovals === undefined) {
-								try {
-									recoveryRemovals = getNativeReplayState(
-										lkgOptions.db,
-										recoverySessionId,
-									).toolInputs;
-								} catch (error) {
-									// As on an ordinary pass, only content that does not
-									// parse keeps the marker; a store that cannot be read
-									// fails this fallback.
-									if (!isNativeReplayContentError(error)) throw error;
-									recoveryRemovals = null;
-								}
-							}
-							return (
-								recoveryRemovals?.get(callId) === NATIVE_TOOL_REMOVAL_MARKER
-							);
-						};
-						const recoveryTranscript = createPiTranscript(
-							replay.messages,
-							sessionIdForError,
-							entryIds.map((id) => id ?? undefined),
-							{
-								preserveReasoningToolArcs:
-									ctx.model?.api !== "openai-codex-responses" &&
-									ctx.model?.api !== "openai-responses",
-								keptCallKeepsRealArguments: keptCallsKeepMarkerFor(
-									ctx.model?.provider,
-								)
-									? undefined
-									: recoveryRemovalRecorded,
-								authorizeToolRemoval: (callId) =>
-									authorizePiToolRemoval({
-										db: lkgOptions.db,
-										sessionId: recoverySessionId,
-										callId,
-										saved: getNativeReplayState(
-											lkgOptions.db,
-											recoverySessionId,
-										).toolInputs,
-										canApply: false,
-									}),
-							},
-						);
-						timing.start("tagSnapshotCheck");
-						assertPiTagSnapshotReady(lkgOptions.db, sessionIdForError);
-						timing.start("tagSnapshotSync");
-						const drops = projectPiReplayDrops(
-							recoveryTranscript,
-							getPiPassTagSnapshotView(lkgOptions.db, sessionIdForError),
-						);
-						timing.start("storedDropApplication");
-						const changed = applyFlushedStatuses(
-							sessionIdForError,
-							lkgOptions.db,
-							buildPersistedDropTargets(recoveryTranscript, drops, {
-								allowReasoningPrefixRewrite: true,
-							}),
-							drops,
-							flushedToolTags,
-						);
-						const working = recoveryTranscript.getWorkingMessages();
-						recoveryTranscript.commit();
-						const idsByOutput = new Map<unknown, string | null>(
-							working.map((message, index) => [message, entryIds[index]]),
-						);
-						recoveryTranscript.finalizeToolRemovals();
-						// Applying already stored drops does not authorize new history edits.
-						// Removing every thinking block needs a successful rebuild that also
-						// persists those omissions. Refuse here instead of removing thinking
-						// on a fallback that may run while scheduled edits are deferred.
-						timing.start("reasoningPrefixCheck");
-						if (
-							JSON.stringify(
-								recoveryReasoningPrefixes(replay.messages, "content"),
-							) !== JSON.stringify(reasoningPrefixes)
-						)
-							throw new DegradedPassRefusalError(
-								"lkg-reasoning-prefix-changed",
-								{
-									cause: err,
-								},
-							);
-						timing.start("replayRebuild");
-						const recoveryIds = replay.messages.map(
-							(message) => idsByOutput.get(message) ?? null,
-						);
+						// A store that cannot be read refuses this replay, as before.
+						const { changed, recoveryIds } = applyPiStoredStateToReplay({
+							db: lkgOptions.db,
+							sessionId: sessionIdForError,
+							messages: replay.messages,
+							entryIds,
+							model: ctx.model,
+							flushedToolTags: pendingFlushedToolTags.get(sessionIdForError),
+							cause: err,
+							onStage: timing.start,
+						});
 						// A valid stored prefix does not bound the newly appended raw tail.
 						timing.start("envelopeRead");
 						const envelope = readPiLkgFitEnvelope(
@@ -8498,8 +8490,6 @@ export function registerPiContextHandler(
 							`${failureLabel} ${reason}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
 						);
 						budget.assertOutcome();
-						// A dropped row goes out as its placeholder in a replay too.
-						deletePiRichTextOfDroppedRows(replay.messages);
 						timing.start("recoveryPublication");
 						lkgCoordinator.noteRecovery(
 							lkgPassSnapshot,
@@ -8516,9 +8506,9 @@ export function registerPiContextHandler(
 						recordServedSystemHash();
 						noteServedReplay(sessionIdForError);
 						// The replay's newest rows go out unsettled; the next settling pass
-						// moves T so thinking produced behind them is released.
-						if (!budget.sideTurn)
-							notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
+						// moves T so thinking produced behind them is released. A side
+						// pass never gets here (see the writer-admission replay above).
+						notePiRichTextReplayServed(lkgOptions.db, sessionIdForError);
 						return { messages: replay.messages } as unknown as {
 							messages: typeof event.messages;
 						};

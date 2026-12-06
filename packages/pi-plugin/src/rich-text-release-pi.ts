@@ -4,15 +4,21 @@ import { asRecord, piUserRowFromRichText } from "./rich-text-parts-pi";
 import {
 	deletePiRichTextOfDroppedRows,
 	type PiRichTextRowsSnapshot,
+	piRichTextRowKeys,
 	piRichTextRowLeftLine,
 	piRichTextRowsNeedRelease,
 	piRichTextRowsWithoutField,
 	settlePiRichTextRows,
 } from "./rich-text-rows-pi";
 import {
-	notePiRichTextRowForms,
+	type PiRichTextRowBytes,
+	piRichTextRowBytesKeys,
+	piRichTextRowDigest,
+} from "./rich-text-sent-bytes-pi";
+import {
+	notePiRichTextRowBytes,
 	type PiRichTextSettleDecision,
-	piRichTextRowFormsFlip,
+	piRichTextRowBytesChanged,
 } from "./rich-text-settle-time-pi";
 
 /*
@@ -28,11 +34,12 @@ import {
  * unsettled since T. The start of the pass already released for what it knew
  * then (T and the stamps, a replay). This step asks again on the array the
  * pass serves, with what only the end knows: whether a dropped row changed on
- * a pass before T, whether a row is sent in another form than the last main
- * request sent it (then T counts as now), and whether a block is still on the
- * wire although the start counted it as stripped (a release whose request was
- * replaced by a replay). When the answer is yes, every signed block is
- * removed, as the start-of-pass release does.
+ * a pass before T, whether a row is about to be sent with other bytes than
+ * the last served main request sent it with (then T counts as now), and
+ * whether a block is still on the wire although the start counted it as
+ * stripped (a release whose request was replaced by a replay). When the
+ * answer is yes, every signed block is removed, as the start-of-pass release
+ * does.
  */
 
 /** Index of the first user row that carries `richText`, before any is settled. */
@@ -97,7 +104,10 @@ export function releasePiRichTextThinkingAtEnd(args: {
 			messages: args.messages,
 			entryIds: args.entryIds,
 			stripped: new Set(),
-			settledAt: args.flips ? args.now : args.settledAt,
+			// A row whose bytes changed since the last served request releases
+			// every kept block behind it, whatever its stamp: each was produced
+			// before this request.
+			settledAt: args.flips ? undefined : args.settledAt,
 			richFrom: args.richFrom,
 		})
 	)
@@ -128,11 +138,13 @@ export function releasePiRichTextThinkingAtEnd(args: {
  * The end of a context pass for a session with rich-text user rows, on the
  * array the pass serves, after every edit: drops first (a dropped row is sent
  * as its placeholder, on every pass), then the settle step when the pass
- * settles, then the release. Returns whether the bytes the host sends changed
- * in a way the pass's cache-bust result must report: the first settle after
- * requests sent rows unsettled, a row sent in another form than the last main
- * request sent it, a dropped row changed while no T is stored, or a release
- * here.
+ * settles, then the release. `busted` says whether the bytes the host sends
+ * changed in a way the pass's cache-bust result must report: the first settle
+ * after requests sent rows unsettled, a row about to be sent with other bytes
+ * than the last served main request sent it with, a dropped row changed while
+ * no T is stored, or a release here. `record` notes the bytes of every rich
+ * row for the next pass's comparison; the caller runs it only when this
+ * pass's request is returned, so a pass that fails later records nothing.
  */
 export function finishPiRichTextRows(args: {
 	db: Parameters<typeof applyPiProactiveThinkingStrip>[0]["db"];
@@ -146,10 +158,12 @@ export function finishPiRichTextRows(args: {
 	decision: PiRichTextSettleDecision | undefined;
 	now: number;
 	log: (line: string) => void;
-}): { busted: boolean } {
+	/** The store's message tag numbers of the row at an index (piRichTextRowDropped). */
+	ownTags?: (index: number) => ReadonlySet<number> | undefined;
+}): { busted: boolean; record: () => void } {
 	// Rows that already lost the field before this step (see
-	// piRichTextRowsWithoutField) count in the record of forms and in where
-	// the rich rows begin.
+	// piRichTextRowsWithoutField) count in the record of sent bytes and in
+	// where the rich rows begin.
 	const withoutField = piRichTextRowsWithoutField({
 		messages: args.messages,
 		entryIds: args.entryIds,
@@ -160,27 +174,67 @@ export function finishPiRichTextRows(args: {
 		firstWithField === undefined
 			? withoutField.first
 			: Math.min(firstWithField, withoutField.first ?? firstWithField);
-	const dropped = deletePiRichTextOfDroppedRows(args.messages, args.entryIds);
-	const settled =
-		args.decision?.settle === true
-			? settlePiRichTextRows({
-					messages: args.messages,
-					entryIds: args.entryIds,
-					snapshot: args.snapshot,
-					report: (reason) => {
-						const line = piRichTextRowLeftLine(args.sessionId, reason);
-						if (line) args.log(line);
-					},
-				})
-			: undefined;
+	// The rich rows of this request, with their keys read before any of them
+	// is changed below.
+	const hostFormWithoutField = new Map(
+		withoutField.rows.map((row) => [row.index, row.hostForm]),
+	);
+	const richIndices: number[] = [];
+	const keysBefore = new Map<number, string[]>();
+	for (let index = 0; index < args.messages.length; index += 1) {
+		if (piUserRowFromRichText(args.messages[index])) {
+			richIndices.push(index);
+			keysBefore.set(
+				index,
+				piRichTextRowKeys(
+					asRecord(args.messages[index]) as Record<string, unknown>,
+					args.entryIds[index],
+				),
+			);
+		} else if (hostFormWithoutField.has(index)) richIndices.push(index);
+	}
+	const dropped = deletePiRichTextOfDroppedRows(
+		args.messages,
+		args.entryIds,
+		args.ownTags,
+	);
+	const settles = args.decision?.settle === true;
+	const settled = settles
+		? settlePiRichTextRows({
+				messages: args.messages,
+				entryIds: args.entryIds,
+				snapshot: args.snapshot,
+				report: (reason) => {
+					const line = piRichTextRowLeftLine(args.sessionId, reason);
+					if (line) args.log(line);
+				},
+				ownTags: args.ownTags,
+			})
+		: undefined;
 	const changedKeys = [...dropped.keys, ...(settled?.changedKeys ?? [])];
 	const changed = changedKeys.length > 0;
-	const forms = {
-		left: [...(settled?.leftKeys ?? []), ...withoutField.left],
-		changed: [...changedKeys, ...withoutField.changed],
-	};
-	const flips = piRichTextRowFormsFlip(args.db, args.sessionId, forms);
-	if (!args.sideTurn) notePiRichTextRowForms(args.db, args.sessionId, forms);
+	const changedSet = new Set(changedKeys);
+	const leftSet = new Set(settled?.leftKeys ?? []);
+	const keys = piRichTextRowBytesKeys(args.messages, richIndices);
+	const rows: PiRichTextRowBytes[] = richIndices.map((index, position) => {
+		const before = keysBefore.get(index);
+		// Sent as the host made it, for the rule of a process's first pass: a
+		// row the settle step left as it came, or one that lost its field before
+		// this step with the host's own plain copy. A pass that does not settle
+		// names no row here (a pass before T has nothing it could have settled).
+		const hostForm =
+			before === undefined
+				? hostFormWithoutField.get(index) === true
+				: settled !== undefined &&
+					!before.some((key) => changedSet.has(key)) &&
+					before.some((key) => leftSet.has(key));
+		return {
+			key: keys[position] as string,
+			digest: piRichTextRowDigest(args.messages[index]),
+			hostForm,
+		};
+	});
+	const flips = piRichTextRowBytesChanged(args.db, args.sessionId, rows);
 	const released = releasePiRichTextThinkingAtEnd({
 		db: args.db,
 		sessionId: args.sessionId,
@@ -191,8 +245,7 @@ export function finishPiRichTextRows(args: {
 		entryIds: args.entryIds,
 		richFrom,
 		changed: changed || flips,
-		settledAt:
-			args.decision?.settle === true ? args.decision.settledAt : undefined,
+		settledAt: settles ? args.decision?.settledAt : undefined,
 		flips,
 		now: args.now,
 		report: args.log,
@@ -202,7 +255,57 @@ export function finishPiRichTextRows(args: {
 			!args.sideTurn &&
 			(released ||
 				flips ||
-				(dropped.rows > 0 && args.decision?.settle !== true) ||
+				(dropped.rows > 0 && !settles) ||
 				(args.decision?.firstAfterUnsettled === true && changed)),
+		record: () => {
+			if (!args.sideTurn) notePiRichTextRowBytes(args.db, args.sessionId, rows);
+		},
 	};
+}
+
+/**
+ * A resent request (the saved request with the host's newest messages
+ * behind it), after it was brought up to the store's drops: dropped rows go
+ * out as their placeholder (deletePiRichTextOfDroppedRows), and when that
+ * changed a row in front of signed thinking on a prefix-bound model, every
+ * signed block is removed from this request only, as a side pass does: the
+ * thinking was produced behind the row's earlier bytes, and nothing is saved.
+ * Returns how many rows changed and whether thinking was removed.
+ */
+export function finishPiRichTextReplay(args: {
+	messages: unknown[];
+	entryIds?: readonly (string | null | undefined)[];
+	provider: string | undefined;
+	model: string | undefined;
+	ownTags?: (index: number) => ReadonlySet<number> | undefined;
+}): { rows: number; released: boolean } {
+	const dropped = deletePiRichTextOfDroppedRows(
+		args.messages,
+		args.entryIds,
+		args.ownTags,
+	);
+	if (
+		dropped.first === undefined ||
+		!isPrefixBoundThinkingModel(args.provider, args.model) ||
+		!args.messages.slice(dropped.first + 1).some(carriesSignedThinking)
+	)
+		return { rows: dropped.rows, released: false };
+	stripSignedThinking(args.messages);
+	return { rows: dropped.rows, released: true };
+}
+
+function carriesSignedThinking(message: unknown): boolean {
+	const source = asRecord(message);
+	return (
+		source?.role === "assistant" &&
+		Array.isArray(source.content) &&
+		source.content.some((part) => {
+			const type = asRecord(part)?.type;
+			return (
+				type === "thinking" ||
+				type === "redactedThinking" ||
+				type === "redacted_thinking"
+			);
+		})
+	);
 }

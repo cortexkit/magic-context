@@ -48,7 +48,14 @@ async function answer(request: Request): Promise<unknown> {
 		clock = request.clock;
 		runCleanups();
 		current = {
-			f: fixture(request.session, [], opus, request.options, true, request.path),
+			f: fixture(
+				request.session,
+				[],
+				opus,
+				request.options,
+				true,
+				request.path,
+			),
 			session: request.session,
 		};
 		return true;
@@ -86,14 +93,17 @@ async function answer(request: Request): Promise<unknown> {
 	}
 }
 
-self.onmessage = async (event: MessageEvent<{ id: number; request: Request }>) => {
+self.onmessage = async (
+	event: MessageEvent<{ id: number; request: Request }>,
+) => {
 	const { id, request } = event.data;
 	try {
 		postMessage({ id, value: await answer(request) });
 	} catch (error) {
 		postMessage({
 			id,
-			error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+			error:
+				error instanceof Error ? (error.stack ?? error.message) : String(error),
 		});
 	}
 };

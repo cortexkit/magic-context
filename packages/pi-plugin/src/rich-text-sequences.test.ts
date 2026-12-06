@@ -587,7 +587,8 @@ function callSecond<T>(request: Record<string, unknown>): Promise<T> {
 			else call?.resolve(event.data.value);
 		};
 	}
-	const id = (nextCall += 1);
+	nextCall += 1;
+	const id = nextCall;
 	return new Promise<T>((resolve, reject) => {
 		pendingCalls.set(id, {
 			resolve: resolve as (value: unknown) => void,
@@ -857,12 +858,15 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				prevServed = { keys, wires: out.map(wire), found, process: "first" };
 				for (const [index, key] of keys.entries())
 					servedWires.set(key, new Set([wire(out[index] as Rich)]));
-				answer(out, -1, found);
+				answer(out, -2, found);
 			} finally {
 				older.mockRestore();
 			}
 			// The update to this build is a restart.
 			await first.restart(clock);
+			processes.first.lastRestart = -1;
+			processes.first.mainSinceRestart = false;
+			had.add("restart");
 		}
 		for (let step = 0; step < length; step += 1) {
 			clock += 1_000;
@@ -918,7 +922,9 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				}
 				active = next;
 				if (flushed) flushed.lost ??= "switch";
-				events.push(`the ${active.name} process, already open, takes the next pass`);
+				events.push(
+					`the ${active.name} process, already open, takes the next pass`,
+				);
 				had.add("warmProcess");
 			}
 			if (chance(0.06)) {
@@ -1030,7 +1036,9 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 						if (lateDrops.has(time)) continue;
 						lateDrops.set(time, flushed.lost);
 						had.add(`queuedDropFirstSentLater (${flushed.lost})`);
-						events.push(`  the drop of row ${time} is first sent late (${flushed.lost})`);
+						events.push(
+							`  the drop of row ${time} is first sent late (${flushed.lost})`,
+						);
 					}
 				if (out && (kind === "main" || kind === "fit")) flushed = undefined;
 				else flushed.lost ??= !out || kind === "replay" ? "refused" : "side";
@@ -1233,7 +1241,9 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 									hostFormBefore: boolean,
 								) => boolean,
 							][]
-						).find(([, applies]) => applies(block, facts, hostFormBefore))?.[0] ??
+						).find(([, applies]) =>
+							applies(block, facts, hostFormBefore),
+						)?.[0] ??
 						(OPEN_FAULTS.queuedDropFirstSentLater(
 							source?.timestamp as number,
 							was,

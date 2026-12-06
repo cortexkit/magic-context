@@ -4,6 +4,7 @@ import {
 	recordPiRichTextRowsSettledAt,
 } from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import type { Database } from "@magic-context/core/shared/sqlite";
+import type { PiRichTextRowBytes } from "./rich-text-sent-bytes-pi";
 
 /*
  * Whether a context pass settles a session's rich-text user rows
@@ -35,15 +36,17 @@ import type { Database } from "@magic-context/core/shared/sqlite";
  * unknown (it may have committed, but the read that confirms it failed) sets
  * the same mark: the pass goes out unsettled while a T may exist.
  *
- * The session also remembers in which form each main request sent each rich
- * row (as the host made it, or settled or dropped), so the end of the pass
- * (rich-text-release-pi.ts) can release thinking and report a cache rewrite
- * when a row changes form from one request to the next, for example a row the
- * pass could not find and then can. All of this is in memory: after a restart,
- * or in another process already warm on the session, the first main pass (and
- * a side pass before it) can keep thinking produced behind a row that then
- * changes form. The provider rejects that one request, which arms the
- * thinking-binding recovery, and the next request goes out without it.
+ * The session also remembers the bytes each served main request sent for each
+ * rich row (a digest per row, rich-text-sent-bytes-pi.ts), so the end of the
+ * pass (rich-text-release-pi.ts) can release thinking and report a cache
+ * rewrite when a row is about to be sent with other bytes than the last main
+ * request sent it with, whatever the cause: a row the pass could not find and
+ * then can, a list another extension changed, a drop first sent now. All of
+ * this is in memory: after a restart, or in another process already warm on
+ * the session, the first main pass (and a side pass before it) has no record
+ * and can keep thinking produced behind a row that then changes. The provider
+ * rejects that one request, which arms the thinking-binding recovery, and the
+ * next request goes out without it.
  */
 
 interface PiRichTextSessionState {
@@ -54,14 +57,12 @@ interface PiRichTextSessionState {
 	 * replay was served, or a first write whose outcome is unknown.
 	 */
 	replayed?: boolean;
-	/** Rows the last main pass sent as the host made them (row keys). */
-	leftRows?: ReadonlySet<string>;
-	/** Rows the last main pass sent in another form than the host's (row keys). */
-	settledRows?: ReadonlySet<string>;
-	/** T was written or moved by a main pass that has not reached its end yet. */
+	/** The digest of each rich row the last served main request sent (by row key). */
+	sentDigests?: ReadonlyMap<string, string>;
+	/** T was written or moved by a main pass whose request has not been served yet. */
 	settleUnserved?: boolean;
-	/** A main pass of this process recorded the rows' forms. */
-	formsRecorded?: boolean;
+	/** A served main request of this process recorded its rows' bytes. */
+	bytesRecorded?: boolean;
 }
 
 const sessionsByDb = new WeakMap<
@@ -110,44 +111,44 @@ export function piRichTextReplayMarked(
 }
 
 /**
- * The form in which a main pass sent its rich rows: as the host made them
- * (`left`: a row the settle step left alone) or in another form (`changed`:
- * settled, or dropped), replacing what the pass before recorded. Thinking
- * produced behind that request stands behind those forms, so a later pass
- * that sends one of those rows in the other form releases it and reports a
- * cache rewrite. Side passes do not record: the answer to a side question is
- * not kept in the session.
+ * The bytes a served main request sent for each of its rich rows, replacing
+ * what the request before recorded. Thinking produced behind that request
+ * stands behind those bytes, so a later pass that sends one of those rows
+ * with other bytes releases it and reports a cache rewrite. Called when the
+ * request is about to be returned, so a pass that fails after its end step
+ * records nothing. Side passes do not record: the answer to a side question
+ * is not kept in the session.
  */
-export function notePiRichTextRowForms(
+export function notePiRichTextRowBytes(
 	db: Database,
 	sessionId: string,
-	forms: { left: readonly string[]; changed: readonly string[] },
+	rows: readonly PiRichTextRowBytes[],
 ): void {
 	const state = sessionState(db, sessionId);
-	state.leftRows = forms.left.length > 0 ? new Set(forms.left) : undefined;
-	state.settledRows =
-		forms.changed.length > 0 ? new Set(forms.changed) : undefined;
+	state.sentDigests = new Map(rows.map((row) => [row.key, row.digest]));
 	state.settleUnserved = false;
-	state.formsRecorded = true;
+	state.bytesRecorded = true;
 }
 
-/** Whether a row changes form since the last main pass (see notePiRichTextRowForms). */
-export function piRichTextRowFormsFlip(
+/**
+ * Whether a rich row is about to be sent with other bytes than the last
+ * served main request sent it with (see notePiRichTextRowBytes). With no
+ * record yet (the first main pass of this process on the session), a row
+ * sent as the host made it may have been sent otherwise before the restart,
+ * so it counts as changed.
+ */
+export function piRichTextRowBytesChanged(
 	db: Database,
 	sessionId: string,
-	forms: { left: readonly string[]; changed: readonly string[] },
+	rows: readonly PiRichTextRowBytes[],
 ): boolean {
 	const state = sessionState(db, sessionId);
-	const left = state.leftRows;
-	const settled = state.settledRows;
-	// With no record yet (the first main pass of this process on the session),
-	// a row sent as the host made it may have been sent settled before the
-	// restart: count it as a change of form.
-	if (!state.formsRecorded) return forms.left.length > 0;
-	return (
-		(left !== undefined && forms.changed.some((key) => left.has(key))) ||
-		(settled !== undefined && forms.left.some((key) => settled.has(key)))
-	);
+	const sent = state.sentDigests;
+	if (!state.bytesRecorded || !sent) return rows.some((row) => row.hostForm);
+	return rows.some((row) => {
+		const digest = sent.get(row.key);
+		return digest !== undefined && digest !== row.digest;
+	});
 }
 
 /** Tests only: forget the in-memory state, as a process restart does. */

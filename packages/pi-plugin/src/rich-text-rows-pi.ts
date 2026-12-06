@@ -243,7 +243,8 @@ export function piRichTextRowKept(
 	return found.kind !== "original" || found.original.kept;
 }
 
-const DROP_PLACEHOLDER = /^\[dropped §\d+§\]/;
+const DROP_PLACEHOLDER = /^\[dropped §(\d+)§\]$/;
+const TAG_LABEL = /^§(\d+)§ /;
 
 /**
  * Where the original text may start in the current first text: after any
@@ -307,21 +308,30 @@ function settleRendered(
 
 /**
  * The row a dropped message is sent as: Magic Context replaced its text with
- * the drop placeholder in `content` (after its tag label or time marker), so
- * its rich copy, which the host would build the row from, still holds the
- * dropped text. Read from the row alone, with no snapshot, so no lookup can
- * stand in the way. A list whose own text holds the same placeholder is text
- * the user typed, not a drop.
+ * the drop placeholder in `content`, so its rich copy, which the host would
+ * build the row from, still holds the dropped text. A row is dropped when its
+ * plain copy (its first text part), after the plugin's tag label and time
+ * marker, is exactly the placeholder for that row's own tag number. The plain
+ * copy is what the plugin itself wrote when it applied the drop, so it is the
+ * plugin's own record of the fact; the rich list's text is never consulted
+ * (the person's own text may quote a placeholder). The row's own number is
+ * its tag label's number when it carries one, else one of `ownTags` (the
+ * store's message tags for the row) when the caller knows them; with neither,
+ * an exact placeholder counts as the drop. No snapshot is read, so no lookup
+ * can stand in the way.
  */
-function piRichTextRowDropped(source: Record<string, unknown>): boolean {
+function piRichTextRowDropped(
+	source: Record<string, unknown>,
+	ownTags: ReadonlySet<number> | undefined,
+): boolean {
 	const first = textParts(source.content)?.[0];
 	if (first === undefined) return false;
-	const listText = flattenPiRichText(source.richText)
-		.filter((part): part is string => typeof part === "string")
-		.join("");
+	const label = TAG_LABEL.exec(first)?.[1];
 	return frontSplits(first).some((split) => {
-		const placeholder = DROP_PLACEHOLDER.exec(first.slice(split))?.[0];
-		return placeholder !== undefined && !listText.includes(placeholder);
+		const number = DROP_PLACEHOLDER.exec(first.slice(split))?.[1];
+		if (number === undefined) return false;
+		if (label !== undefined && split > 0) return label === number;
+		return ownTags === undefined || ownTags.has(Number(number));
 	});
 }
 
@@ -329,7 +339,7 @@ function piRichTextRowDropped(source: Record<string, unknown>): boolean {
  * A row's keys across copies and passes: its entry id when it has one, and
  * its own value (which survives an entry id the host assigns later).
  */
-function piRichTextRowKeys(
+export function piRichTextRowKeys(
 	source: Record<string, unknown>,
 	entryId: string | null | undefined,
 ): string[] {
@@ -339,22 +349,30 @@ function piRichTextRowKeys(
 
 /**
  * Dropped text never reaches the model: every user row whose plain copy is a
- * drop placeholder loses its rich copy, so the host sends the placeholder from
- * `content` (an attached image stays until the old-image lane removes it).
- * Runs on every pass of every kind before any other question is asked about
- * the row (found or not, kept or not, settled or not), and on a replayed
- * request. Returns how many rows it changed and their keys.
+ * drop placeholder (piRichTextRowDropped) loses its rich copy, so the host
+ * sends the placeholder from `content` (an attached image stays until the
+ * old-image lane removes it). Runs on every pass of every kind before any
+ * other question is asked about the row (found or not, kept or not, settled
+ * or not), and on a replayed request. `ownTags` gives the store's message tag
+ * numbers of the row at an index, when the caller can read them. Returns how
+ * many rows it changed, their keys and the index of the first.
  */
 export function deletePiRichTextOfDroppedRows(
 	messages: readonly unknown[],
 	entryIds: readonly (string | null | undefined)[] = [],
-): { rows: number; keys: string[] } {
-	const changed = { rows: 0, keys: [] as string[] };
+	ownTags?: (index: number) => ReadonlySet<number> | undefined,
+): { rows: number; keys: string[]; first: number | undefined } {
+	const changed = {
+		rows: 0,
+		keys: [] as string[],
+		first: undefined as number | undefined,
+	};
 	for (let index = 0; index < messages.length; index += 1) {
 		if (!piUserRowFromRichText(messages[index])) continue;
 		const source = asRecord(messages[index]) as Record<string, unknown>;
-		if (!piRichTextRowDropped(source)) continue;
+		if (!piRichTextRowDropped(source, ownTags?.(index))) continue;
 		changed.rows += 1;
+		changed.first ??= index;
 		changed.keys.push(...piRichTextRowKeys(source, entryIds[index]));
 		delete source.richText;
 	}
@@ -377,6 +395,7 @@ export function settlePiRichTextRows(args: {
 	entryIds: readonly (string | null | undefined)[];
 	snapshot: PiRichTextRowsSnapshot;
 	report: (reason: string) => void;
+	ownTags?: (index: number) => ReadonlySet<number> | undefined;
 }): {
 	deleted: number;
 	listed: number;
@@ -395,7 +414,11 @@ export function settlePiRichTextRows(args: {
 	};
 	// Drops first, whoever calls this step (the end of the pass has already
 	// done it, so there it finds nothing).
-	const dropped = deletePiRichTextOfDroppedRows(args.messages, args.entryIds);
+	const dropped = deletePiRichTextOfDroppedRows(
+		args.messages,
+		args.entryIds,
+		args.ownTags,
+	);
 	if (dropped.rows > 0) {
 		result.changed = true;
 		result.changedKeys.push(...dropped.keys);
@@ -486,20 +509,21 @@ export function settlePiRichTextRows(args: {
 /**
  * Rows the pass began with as rich-text rows (found by entry id) that reach
  * the end of the pass without the field: an earlier stage put back bytes this
- * session already sent (a resent request's raw tail, kept as served). They
- * are classed like the settle step's rows: sent as the host made them when
- * their text is still the host's plain copy of a plain list, otherwise in
- * another form. `first` is the index of the first such row.
+ * session already sent (a resent request's raw tail, kept as served). Each is
+ * sent as the host made it when its text is still the host's plain copy of a
+ * plain list, otherwise in another form. `first` is the index of the first.
  */
 export function piRichTextRowsWithoutField(args: {
 	messages: readonly unknown[];
 	entryIds: readonly (string | null | undefined)[];
 	snapshot: PiRichTextRowsSnapshot;
-}): { left: string[]; changed: string[]; first: number | undefined } {
+}): {
+	first: number | undefined;
+	rows: { index: number; hostForm: boolean }[];
+} {
 	const result = {
-		left: [] as string[],
-		changed: [] as string[],
 		first: undefined as number | undefined,
+		rows: [] as { index: number; hostForm: boolean }[],
 	};
 	for (let index = 0; index < args.messages.length; index += 1) {
 		const source = asRecord(args.messages[index]);
@@ -508,12 +532,13 @@ export function piRichTextRowsWithoutField(args: {
 		const original = args.snapshot.byEntryId.get(entryId);
 		if (!original) continue;
 		result.first ??= index;
-		const keys = [entryId, original.valueKey];
-		const asHostMade =
-			!original.kept &&
-			JSON.stringify(textParts(source.content) ?? []) ===
-				JSON.stringify(original.texts);
-		(asHostMade ? result.left : result.changed).push(...keys);
+		result.rows.push({
+			index,
+			hostForm:
+				!original.kept &&
+				JSON.stringify(textParts(source.content) ?? []) ===
+					JSON.stringify(original.texts),
+		});
 	}
 	return result;
 }

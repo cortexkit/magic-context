@@ -124,10 +124,9 @@ export async function runModelPass(
 	const logsBefore = f.logs.length;
 	if (request.store === "failed")
 		spies.push(
-			spyOn(
-				settledStore,
-				"recordPiRichTextRowsSettledAt",
-			).mockImplementation(() => false),
+			spyOn(settledStore, "recordPiRichTextRowsSettledAt").mockImplementation(
+				() => false,
+			),
 			spyOn(settledStore, "movePiRichTextRowsSettledAt").mockImplementation(
 				() => false,
 			),
@@ -168,7 +167,11 @@ export async function runModelPass(
 			spyOn(recovery, "resolvePiBindingStripOrder").mockImplementation(
 				(args) => {
 					if (live?.richText && written === undefined) {
-						written = mutateRichList(live.richText, writer.mutation, writer.tag);
+						written = mutateRichList(
+							live.richText,
+							writer.mutation,
+							writer.tag,
+						);
 						live.richText = written;
 					}
 					return original(args);
@@ -184,7 +187,9 @@ export async function runModelPass(
 		spies.push(
 			spyOn(tagSnapshot, "getPiPassTagSnapshotView").mockImplementation(
 				(db, id) => {
-					if ((new Error().stack ?? "").includes("applyPiStoredStateToReplay")) {
+					if (
+						(new Error().stack ?? "").includes("applyPiStoredStateToReplay")
+					) {
 						unreadableHits += 1;
 						throw new Error("the store cannot be read");
 					}
@@ -213,12 +218,9 @@ export async function runModelPass(
 	};
 	let busyTimeout: number | undefined;
 	if (request.lockWriter && request.path) {
-		const admission = observePiWriterAdmission(
-			() => {
-				admissionAttempts += 1;
-			},
-			release,
-		);
+		const admission = observePiWriterAdmission(() => {
+			admissionAttempts += 1;
+		}, release);
 		spies.push({ mockRestore: () => admission.restore() });
 		busyTimeout = (
 			f.db.prepare("PRAGMA busy_timeout").get() as { timeout?: number }
@@ -244,17 +246,23 @@ export async function runModelPass(
 		logs: [],
 	};
 	try {
-		result.out = (await f.pass(request.percent, request.input, undefined, undefined, {
-			onBranch: (message) => !idless.has(message.timestamp as number),
-			idOf: (message, index) => {
-				if (message.timestamp === request.writer?.target) live = message;
-				// The two rows of a pair share a timestamp; once the host gives
-				// them entry ids they are told apart by place.
-				return pairTimes.has(message.timestamp as number)
-					? `entry-${String(message.timestamp)}-${index}`
-					: `entry-${String(message.timestamp)}`;
+		result.out = (await f.pass(
+			request.percent,
+			request.input,
+			undefined,
+			undefined,
+			{
+				onBranch: (message) => !idless.has(message.timestamp as number),
+				idOf: (message, index) => {
+					if (message.timestamp === request.writer?.target) live = message;
+					// The two rows of a pair share a timestamp; once the host gives
+					// them entry ids they are told apart by place.
+					return pairTimes.has(message.timestamp as number)
+						? `entry-${String(message.timestamp)}-${index}`
+						: `entry-${String(message.timestamp)}`;
+				},
 			},
-		})) as RichMessage[];
+		)) as RichMessage[];
 	} catch (error) {
 		result.refused = error instanceof Error ? error.message : String(error);
 	} finally {

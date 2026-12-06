@@ -602,7 +602,8 @@ test("a dropped rich row is named among the changed rows, by entry id and by its
 	expect(row.richText).toBeUndefined();
 	expect(keys[0]).toBe("entry-1");
 	expect(keys).toHaveLength(2);
-	// A list whose own text holds the placeholder is text the user typed.
+	// A plain copy that only quotes a placeholder inside longer text is not a
+	// drop: the row is dropped only when its plain copy is the placeholder.
 	const typed: Message = {
 		role: "user",
 		content: [{ type: "text", text: "[dropped §1§] is what I saw" }],
