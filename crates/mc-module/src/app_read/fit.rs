@@ -1,4 +1,5 @@
-//! Read-only simulation of a fold's memory selection. The app-read replica
+//! A read-only run of the memory selection that a rebuild of the history head
+//! (a fold) makes, for a limit the caller names. The app-read replica
 //! captures the inputs. The fit workers read the store and run the selection.
 
 use super::pages::{self, Keyset, Page};

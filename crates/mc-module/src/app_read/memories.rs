@@ -190,7 +190,7 @@ fn search_predicate(words: &[&str], indexed: bool, sql: &mut String, binds: &mut
     match words {
         [] => (),
         [word] => {
-            // instr has no wildcard syntax. The FTS alternative matches
+            // instr has no wildcard syntax. The full-text index alternative matches
             // each quoted phrase with stemming, restricted to content.
             sql.push_str("(instr(mc_memory_fold(m.content), ?) > 0");
             binds.push(Sql::Text(search_fold(word)));

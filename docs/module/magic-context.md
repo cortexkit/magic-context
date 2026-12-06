@@ -176,8 +176,8 @@ Otherwise the read uses the current project setting.
   With no session, `on_mural` means that the mural would show the row on a
   model that accepts images.
 - `current.chosen_at_ms` gives the time the session's current head was built.
-  A head built before this version, or built by a move, has a null time until
-  the session rebuilds it. Without a session, `current` is null. `as_of_ms`
+  A head built by an older build of the module, or built when the chat was
+  moved to another harness, has a null time until the session rebuilds it. Without a session, `current` is null. `as_of_ms`
   gives the time the read ranked the memories.
 - `candidates` lists rows in rank order across the global, workspace and
   project levels. Each row gives `id`, `level`, `category`, `importance`,
@@ -190,7 +190,8 @@ Send `next` as `cursor` to continue. You can set `limit` to 1 through 200
 rows per page. If the read refuses a stale cursor with `bad_cursor`, start
 again without it. An unknown project gives `project_unknown`. A bad budget
 or a session of another project or without a history head gives
-`invalid_params`. A missing session or a session held by a move gives the
+`invalid_params`. A missing session, or a session that a move to another harness or computer
+holds at that moment, gives the
 same refusal as other session reads. If the selection is not ready, the read
 returns `transient` with `retry_after_ms` in the refusal detail. Try again
 after that time.

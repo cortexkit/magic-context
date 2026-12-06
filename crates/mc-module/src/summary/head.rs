@@ -638,7 +638,8 @@ const CORRECTION_RECORD_CAP: usize = 40;
 /// Memory changes may use this share of the memory budget.
 const CORRECTION_ALLOWANCE_RATIO: f64 = 0.25;
 
-/// Changes at every level share one allowance from the pool every level fills.
+/// New and changed memories of every level share one allowance: a fixed share
+/// of the token pool the three levels' memories are chosen from.
 pub(crate) fn updates_allowance_tokens(pool_tokens: u64) -> u64 {
     (pool_tokens as f64 * CORRECTION_ALLOWANCE_RATIO) as u64
 }
