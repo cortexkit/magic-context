@@ -1,8 +1,4 @@
 {
-  "crates/mc-module/src/caveman.rs": {
-    "elapsed-bound": 2,
-    "reason": "The whitespace scan and path restoration must stay linear, but neither operation exposes a work count that would reveal repeated scans."
-  },
   "crates/mc-module/src/config/managed_tests.rs": {
     "elapsed-bound": 7,
     "reason": "Configuration resolution must wait once for a first response when needed and skip waiting for a saved view or standalone use, but its synchronous wait has neither a controllable deadline nor an entry or skip signal."

@@ -178,8 +178,17 @@ fn has_word_boundary_after(text: &str, offset: usize) -> bool {
     !next_char(text, offset).is_some_and(is_word)
 }
 
+#[cfg(test)]
+thread_local! {
+    // Count repeated visits even when they leave the compressed text unchanged.
+    static SPACE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESTORE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn skip_horizontal_space(text: &str, mut offset: usize) -> usize {
     while let Some(ch) = next_char(text, offset).filter(|ch| is_horizontal_space(*ch)) {
+        #[cfg(test)]
+        SPACE_VISITS.set(SPACE_VISITS.get() + 1);
         offset += ch.len_utf8();
     }
     offset
@@ -328,6 +337,8 @@ fn restore_regions(text: &str, preserved: &[PreservedRegion], source_has_nul: bo
     if source_has_nul {
         let mut working = text.to_string();
         for region in preserved.iter().rev() {
+            #[cfg(test)]
+            RESTORE_VISITS.set(RESTORE_VISITS.get() + working.len());
             working = working.replace(&region.placeholder, &region.original);
         }
         return working;
@@ -359,6 +370,8 @@ fn expand_placeholders(
 ) {
     let mut cursor = 0;
     while let Some(offset) = text[cursor..].find('\0') {
+        #[cfg(test)]
+        let scanned_from = cursor;
         let start = cursor + offset;
         output.push_str(&text[cursor..start]);
         match placeholder_at(&text[start..]).filter(|(index, _)| *index < preserved.len()) {
@@ -381,7 +394,11 @@ fn expand_placeholders(
                 cursor = start + 1;
             }
         }
+        #[cfg(test)]
+        RESTORE_VISITS.set(RESTORE_VISITS.get() + cursor - scanned_from);
     }
+    #[cfg(test)]
+    RESTORE_VISITS.set(RESTORE_VISITS.get() + text.len() - cursor);
     output.push_str(&text[cursor..]);
 }
 
@@ -848,33 +865,37 @@ mod tests {
         }
     }
 
-    /// A long whitespace run used to rescan its rest from every character, and restoring
-    /// placeholders rescanned the whole text once per preserved region. Both are linear now; the
-    /// bounds are far above the linear cost and far below the old quadratic one.
     #[test]
-    fn long_whitespace_runs_and_many_paths_compress_in_linear_time() {
-        let spaces = format!("x{}y", " ".repeat(200_000));
-        let started = std::time::Instant::now();
-        for level in [CavemanLevel::Lite, CavemanLevel::Full, CavemanLevel::Ultra] {
-            assert_eq!(compress(&spaces, level), "x y");
+    fn long_whitespace_runs_take_linear_scan_work() {
+        for size in [256, 512] {
+            let spaces = format!("x{}y", " ".repeat(size));
+            for level in [CavemanLevel::Lite, CavemanLevel::Full, CavemanLevel::Ultra] {
+                SPACE_VISITS.set(0);
+                assert_eq!(compress(&spaces, level), "x y");
+                let visits = SPACE_VISITS.get();
+                assert!(
+                    (size..=16 * size).contains(&visits),
+                    "{visits} visits at {size} spaces"
+                );
+            }
         }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "whitespace run took {:?}",
-            started.elapsed()
-        );
+    }
 
-        let paths = (0..20_000)
-            .map(|index| format!("see src/f{index}.ts"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let started = std::time::Instant::now();
-        assert_eq!(compress(&paths, CavemanLevel::Lite), paths);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "20k paths took {:?}",
-            started.elapsed()
-        );
+    #[test]
+    fn many_paths_take_linear_restoration_work() {
+        for size in [256, 512] {
+            let paths = (0..size)
+                .map(|index| format!("see src/f{index}.ts"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            RESTORE_VISITS.set(0);
+            assert_eq!(compress(&paths, CavemanLevel::Lite), paths);
+            let visits = RESTORE_VISITS.get();
+            assert!(
+                (paths.len()..=3 * paths.len()).contains(&visits),
+                "{visits} visits at {size} paths"
+            );
+        }
     }
 
     #[test]
