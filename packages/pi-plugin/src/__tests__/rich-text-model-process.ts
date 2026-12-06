@@ -232,6 +232,9 @@ export async function runModelPass(
 		)?.timeout;
 		f.db.exec("PRAGMA busy_timeout=0");
 		locker = new Database(request.path);
+		// A process's background work (a deferred write after its last pass)
+		// can still hold the writer for a moment; the lock is taken after it.
+		locker.exec("PRAGMA busy_timeout=30000");
 		locker.exec("BEGIN IMMEDIATE");
 		// The fixture writes session meta before each pass; under the held lock
 		// only the handler's own writer admission may wait.
