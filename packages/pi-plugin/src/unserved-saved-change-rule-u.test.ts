@@ -1,8 +1,9 @@
 /// <reference types="bun-types" />
-// Rule U on Pi and Oh My Pi, with sequences from an independent check: on a
-// model that is not prefix-bound nothing new ends or changes a request; a pass
-// that saw another writer's raise never settles it; the final head check runs
-// on a permitted pass too. Helpers from that check.
+// The saved-change record on Pi and Oh My Pi, under store faults and other
+// writers: on a model that is not prefix-bound the record never ends or
+// changes a request; a pass that saw another writer's raise never settles it;
+// the final head check also covers a permitted pass whose head was not saved,
+// and stays silent when it was.
 import { expect, spyOn, test } from "bun:test";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";

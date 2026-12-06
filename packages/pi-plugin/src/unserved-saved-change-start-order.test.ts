@@ -6,7 +6,7 @@
 // is cleared, or soft-refreshed at 94%); the next pass meets a busy store at
 // its first counter write, or none. The oracle: the served request must not
 // carry the step's signed thinking behind bytes that differ from the request
-// served before the thinking was produced. From an independent check.
+// served before the thinking was produced.
 import { expect, spyOn, test } from "bun:test";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
