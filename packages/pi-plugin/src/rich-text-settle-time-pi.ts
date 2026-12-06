@@ -41,12 +41,14 @@ import type { PiRichTextRowBytes } from "./rich-text-sent-bytes-pi";
  * pass (rich-text-release-pi.ts) can release thinking and report a cache
  * rewrite when a row is about to be sent with other bytes than the last main
  * request sent it with, whatever the cause: a row the pass could not find and
- * then can, a list another extension changed, a drop first sent now. All of
- * this is in memory: after a restart, or in another process already warm on
- * the session, the first main pass (and a side pass before it) has no record
- * and can keep thinking produced behind a row that then changes. The provider
- * rejects that one request, which arms the thinking-binding recovery, and the
- * next request goes out without it.
+ * then can, a list another extension changed, a drop first sent now. The
+ * record is in memory: the first pass of a process on the session (after a
+ * restart, or a second process) has none and compares with the saved request
+ * instead (rich-text-first-pass-pi.ts). A process that does have a record
+ * cannot see a request another process served since; that is the stated
+ * limit of two processes open on one session: the provider rejects one
+ * request, which arms the thinking-binding recovery, and the next request
+ * goes out without the thinking.
  */
 
 interface PiRichTextSessionState {
@@ -59,8 +61,6 @@ interface PiRichTextSessionState {
 	replayed?: boolean;
 	/** The digest of each rich row the last served main request sent (by row key). */
 	sentDigests?: ReadonlyMap<string, string>;
-	/** T was written or moved by a main pass whose request has not been served yet. */
-	settleUnserved?: boolean;
 	/** A served main request of this process recorded its rows' bytes. */
 	bytesRecorded?: boolean;
 }
@@ -126,7 +126,6 @@ export function notePiRichTextRowBytes(
 ): void {
 	const state = sessionState(db, sessionId);
 	state.sentDigests = new Map(rows.map((row) => [row.key, row.digest]));
-	state.settleUnserved = false;
 	state.bytesRecorded = true;
 }
 
@@ -140,10 +139,7 @@ export function piRichTextBytesRecorded(
 
 /**
  * Whether a rich row is about to be sent with other bytes than the last
- * served main request sent it with (see notePiRichTextRowBytes). With no
- * record yet (the first main pass of this process on the session), a row
- * sent as the host made it may have been sent otherwise before the restart,
- * so it counts as changed.
+ * served main request sent it with (see notePiRichTextRowBytes).
  */
 export function piRichTextRowBytesChanged(
 	db: Database,
@@ -152,7 +148,9 @@ export function piRichTextRowBytesChanged(
 ): boolean {
 	const state = sessionState(db, sessionId);
 	const sent = state.sentDigests;
-	if (!state.bytesRecorded || !sent) return rows.some((row) => row.hostForm);
+	// With no record yet the first pass of the process compares with the
+	// saved request instead (rich-text-first-pass-pi.ts).
+	if (!state.bytesRecorded || !sent) return false;
 	return rows.some((row) => {
 		const digest = sent.get(row.key);
 		return digest !== undefined && digest !== row.digest;
@@ -176,6 +174,8 @@ export interface PiRichTextSettleDecision {
 	firstAfterUnsettled: boolean;
 	/** Set when a T write failed. */
 	writeFailure?: string;
+	/** T was stored before this pass began (rows were settled and sent before). */
+	storedBefore?: boolean;
 }
 
 /**
@@ -195,19 +195,24 @@ export function decidePiRichTextSettle(args: {
 		return { settle: false, settledAt: undefined, firstAfterUnsettled: false };
 	const stored = piRichTextRowsSettledAt(args.db, args.sessionId);
 	const state = sessionState(args.db, args.sessionId);
+	const storedBefore = stored !== undefined;
 	if (args.sideTurn)
 		return {
 			settle: stored !== undefined,
 			settledAt: stored !== undefined && state.replayed ? args.now : stored,
 			firstAfterUnsettled: false,
+			storedBefore,
 		};
 	if (stored !== undefined && !state.replayed)
 		return {
+			storedBefore,
 			settle: true,
 			settledAt: stored,
-			// The pass that wrote or moved T was not served (it failed later and
-			// sent nothing): the last request sent is still the unsettled one.
-			firstAfterUnsettled: state.settleUnserved === true,
+			// A pass that wrote or moved T and then was not served left the last
+			// request unsettled; the next pass sees that from its record of sent
+			// bytes, or, as a process's first pass, from the saved request (and
+			// with none, from T having been stored before it).
+			firstAfterUnsettled: false,
 		};
 	let settledAt: number | undefined;
 	let failure = "the stored value did not read back";
@@ -230,8 +235,7 @@ export function decidePiRichTextSettle(args: {
 	if (settledAt !== undefined) {
 		state.settledAt = settledAt;
 		state.replayed = false;
-		state.settleUnserved = true;
-		return { settle: true, settledAt, firstAfterUnsettled: true };
+		return { settle: true, settledAt, firstAfterUnsettled: true, storedBefore };
 	}
 	// Nothing was ever settled: the pass stays a pass before T (a dropped row
 	// still goes out as its placeholder, and that change releases all kept
@@ -254,6 +258,7 @@ export function decidePiRichTextSettle(args: {
 		settledAt: args.now,
 		firstAfterUnsettled: true,
 		writeFailure: failure,
+		storedBefore,
 	};
 }
 

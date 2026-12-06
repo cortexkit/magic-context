@@ -607,7 +607,6 @@ import {
 import {
 	decidePiRichTextSettle,
 	notePiRichTextReplayServed,
-	piRichTextRowsSettledAt,
 	piRichTextSettleWriteFailureLine,
 } from "./rich-text-settle-time-pi";
 import {
@@ -8003,7 +8002,6 @@ export function registerPiContextHandler(
 								return byEntry(richTextEntryIds[index]);
 							};
 						})(),
-						storedSettledAt: piRichTextRowsSettledAt(options.db, sessionId),
 						savedRequest: () => {
 							const slot = getSlot(sessionId);
 							if (!slot) return undefined;

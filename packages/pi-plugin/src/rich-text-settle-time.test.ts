@@ -3,7 +3,10 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
-import { loadPersistedLkgSlot } from "@magic-context/core/hooks/magic-context/lkg-persist";
+import {
+	clearPersistedLkgSlot,
+	loadPersistedLkgSlot,
+} from "@magic-context/core/hooks/magic-context/lkg-persist";
 import { dropSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { observeSqliteBusy } from "@magic-context/core/shared/sqlite-busy-test-support";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
@@ -18,6 +21,12 @@ import {
 import * as nativeReplay from "./native-replay-pi";
 import * as servedIdentities from "./pi-served-identities";
 import * as recovery from "./provider-error-recovery-pi";
+import {
+	piRichTextFirstUnvouched,
+	releasePiRichTextFirstPass,
+} from "./rich-text-first-pass-pi";
+import { finishPiRichTextRows } from "./rich-text-release-pi";
+import { snapshotPiRichTextRows } from "./rich-text-rows-pi";
 import {
 	piRichTextRowBytesKeys,
 	piRichTextRowDigest,
@@ -607,20 +616,17 @@ describe("the record of the bytes each rich row was last sent with", () => {
 			],
 			richText: ["look", { ...imageAtom, dims: { w: dims, h: dims } }],
 		});
-		const bytes = (message: Message, hostForm = true) => [
+		const bytes = (message: Message) => [
 			{
 				key: piRichTextRowBytesKeys([message], [0])[0] as string,
 				digest: piRichTextRowDigest(message),
-				hostForm,
 			},
 		];
-		// No record yet: a row sent as the host made it counts as changed.
+		// No record yet: the first pass of a process compares with the saved
+		// request instead, so nothing counts as changed here.
 		expect(piRichTextRowBytesChanged(db, session, bytes(row("A", 1)))).toBe(
-			true,
+			false,
 		);
-		expect(
-			piRichTextRowBytesChanged(db, session, bytes(row("A", 1), false)),
-		).toBe(false);
 		notePiRichTextRowBytes(db, session, bytes(row("A", 1)));
 		expect(piRichTextRowBytesChanged(db, session, bytes(row("A", 1)))).toBe(
 			false,
@@ -719,3 +725,215 @@ async function olderBuildPass(
 		older.mockRestore();
 	}
 }
+
+describe("the record of sent bytes, around the end step", () => {
+	// A row another writer changes during one pass is sent as found; the
+	// helper runs a pass with that change applied to the row at `time`.
+	async function passWithList(
+		f: ReturnType<typeof fixture>,
+		messages: Message[],
+		time: number,
+		list: unknown[] | undefined,
+		extra: Message[] = [],
+	): Promise<Message[]> {
+		let live: Message | undefined;
+		const resolveOrder = recovery.resolvePiBindingStripOrder;
+		const order = spyOn(
+			recovery,
+			"resolvePiBindingStripOrder",
+		).mockImplementation((args) => {
+			if (live && list) live.richText = list;
+			return resolveOrder(args);
+		});
+		try {
+			return await f.pass(0, [...messages, ...extra], codex, undefined, {
+				idOf: (message: Message) => {
+					if (message.timestamp === time) live = message;
+					return `entry-${message.timestamp}`;
+				},
+			});
+		} finally {
+			order.mockRestore();
+		}
+	}
+	const busted = (f: ReturnType<typeof fixture>) =>
+		(f.results.at(-1) as unknown as { bustedThisPass: boolean }).bustedThisPass;
+
+	test("a pass that fails after its end step leaves the record of the last request sent, so the next pass reports the change", async () => {
+		const session = "rich-bytes-unserved-bust";
+		const messages = [plainRich(at(1)), reply(at(2), codex, false)];
+		const f = fixture(session, messages, codex, {}, true);
+		expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+			true,
+		);
+		await passWithList(f, messages, at(1), [textOf(plainRich(at(1))), ""]);
+		await passWithList(f, messages, at(1), [textOf(plainRich(at(1))), ""]);
+		expect(busted(f)).toBe(false);
+		// The next pass would send other bytes but fails after its end step,
+		// with no saved request to fall back on: nothing is sent.
+		dropSlot(session);
+		const strip = spyOn(
+			nativeReplay,
+			"stripEmptiedLiftedSpans",
+		).mockImplementation(() => {
+			throw new Error("a failure after the end step");
+		});
+		try {
+			await expect(
+				passWithList(f, messages, at(1), ["CHANGED"]),
+			).rejects.toThrow();
+		} finally {
+			strip.mockRestore();
+		}
+		const next = await passWithList(f, messages, at(1), ["CHANGED"]);
+		expect(JSON.stringify(rowAt(next, at(1)).richText)).toContain("CHANGED");
+		expect(busted(f)).toBe(true);
+	});
+
+	test("a side pass leaves the record of the last main request", async () => {
+		const session = "rich-bytes-side-no-record";
+		const messages = [plainRich(at(1)), reply(at(2), codex, false)];
+		const f = fixture(session, messages, codex, {}, true);
+		expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+			true,
+		);
+		const list = [textOf(plainRich(at(1))), ""];
+		await passWithList(f, messages, at(1), list);
+		await passWithList(f, messages, at(1), list);
+		// A side pass sends the row with other bytes; it is not the session's
+		// request, so the next main pass compares with the last main one.
+		const side = await passWithList(
+			f,
+			messages,
+			at(1),
+			["SIDE ONLY"],
+			withSideTurn([], at(3)),
+		);
+		expect(JSON.stringify(rowAt(side, at(1)).richText)).toContain("SIDE ONLY");
+		await passWithList(f, messages, at(1), list);
+		expect(busted(f)).toBe(false);
+	});
+
+	test("a rich row that lost its field before the end step is in the record of sent bytes", () => {
+		const session = "rich-bytes-without-field";
+		const db = { name: session } as never;
+		const original = plainRich(at(1));
+		const snapshot = snapshotPiRichTextRows([original], ["entry-1"]);
+		if (!snapshot) throw new Error("no snapshot");
+		const finish = (text: string) => {
+			// The row reaches the end step without its rich copy (a resent
+			// request's raw tail, kept as served).
+			const row = { ...original, content: [{ type: "text", text }] };
+			delete (row as { richText?: unknown }).richText;
+			return finishPiRichTextRows({
+				db,
+				sessionId: session,
+				sideTurn: false,
+				provider: codex.provider,
+				model: codex.id,
+				messages: [row],
+				entryIds: ["entry-1"],
+				snapshot,
+				decision: undefined,
+				now: at(5),
+				log: () => {},
+				savedRequest: () => undefined,
+			});
+		};
+		finish(textOf(original)).record();
+		expect(finish(textOf(original)).busted).toBe(false);
+		expect(finish(`§1§ ${textOf(original)}`).busted).toBe(true);
+		forgetPiRichTextSettleStateForTests(db);
+	});
+});
+
+describe("what a saved request vouches for on a process's first pass", () => {
+	const user = (text: string) => ({ role: "user", content: text });
+	const answer = (signature: string, stopReason = "stop") => ({
+		role: "assistant",
+		stopReason,
+		content: [
+			{ type: "thinking", thinking: "t", thinkingSignature: signature },
+		],
+	});
+	const saved = [user("a"), answer("s1"), user("b")];
+
+	test("everything in front of the first differing message, and the reply to the saved request", () => {
+		expect(
+			piRichTextFirstUnvouched([...saved, answer("s2"), user("c")], saved)
+				.index,
+		).toBe(4);
+		expect(
+			piRichTextFirstUnvouched(
+				[user("a"), answer("s1"), user("B"), answer("s2"), user("c")],
+				saved,
+			).index,
+		).toBe(2);
+	});
+
+	test("a saved request that never got a successful reply vouches for nothing", () => {
+		for (const ending of [[], [answer("s2", "error"), user("c")]])
+			expect(piRichTextFirstUnvouched([...saved, ...ending], saved).index).toBe(
+				0,
+			);
+		expect(
+			piRichTextFirstUnvouched([...saved, answer("s2")], undefined).index,
+		).toBe(0);
+	});
+
+	test("a turn answered after the reply to the saved request was sent by a request not captured, and counts as a rewrite", () => {
+		const first = (messages: unknown[]) =>
+			releasePiRichTextFirstPass({
+				db: {} as never,
+				sessionId: "rich-first-pass-uncaptured",
+				sideTurn: false,
+				provider: codex.provider,
+				model: codex.id,
+				messages,
+				entryIds: [],
+				saved,
+				sentBefore: true,
+				report: () => {},
+			}).differs;
+		expect(first([...saved, answer("s2"), user("c")])).toBe(false);
+		// A resent request (not captured) carried "c" and got "s3".
+		expect(
+			first([...saved, answer("s2"), user("c"), answer("s3"), user("d")]),
+		).toBe(true);
+	});
+
+	test("a plain rich list compares as its plain copy", () => {
+		const plain = {
+			role: "user",
+			content: [{ type: "text", text: "see issue://1" }],
+		};
+		const rich = {
+			...plain,
+			richText: ["see ", { type: "mention", url: "issue://1" }],
+		};
+		expect(piRichTextFirstUnvouched([rich, answer("s1")], [plain]).index).toBe(
+			2,
+		);
+	});
+});
+
+test("a new process whose session has no saved request any more reports the rewrite of rows settled before", async () => {
+	const session = "rich-first-pass-no-slot";
+	const messages = [
+		plainRich(at(1)),
+		reply(at(2), codex, false),
+		plainRich(at(3)),
+	];
+	const f = fixture(session, messages, codex, {}, true);
+	await f.pass(0, messages);
+	expect(settledAt(f, session)).toBeDefined();
+	// Some process cleared the saved request; this one restarts.
+	dropSlot(session);
+	clearPersistedLkgSlot(f.db, session);
+	f.restart();
+	forgetPiRichTextSettleStateForTests(f.db);
+	await f.pass(0, messages);
+	expect(
+		(f.results.at(-1) as unknown as { bustedThisPass: boolean }).bustedThisPass,
+	).toBe(true);
+});

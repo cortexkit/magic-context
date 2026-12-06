@@ -21,6 +21,7 @@ import {
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
 import { contentText, hostText } from "./__tests__/rich-text-host-view";
+import { projectPiReplayDrops } from "./pass-tag-projection-pi";
 import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import {
 	applyPiStoredStateToReplay,
@@ -325,8 +326,15 @@ test("a stored drop of a message without an entry id is placed by its timestamp 
 			flushedToolTags: undefined,
 			cause: undefined,
 		});
-	// Exactly one message with that timestamp and role: placed there.
+	// Exactly one message with that timestamp and role: placed there. Its tag
+	// label is taken off, so no number in the text can place the drop.
 	const placed = structuredClone(served);
+	const unlabelled = rowAt(placed, 3);
+	unlabelled.content = [
+		{ type: "text", text: contentText(unlabelled).replace(/^§\d+§ /, "") },
+	];
+	unlabelled.richText = [contentText(unlabelled)];
+	expect(contentText(unlabelled)).toBe("NOT ON THE BRANCH");
 	expect(replay(placed).changed).toBe(true);
 	expect(contentText(rowAt(placed, 3))).toMatch(/\[dropped §\d+§\]$/);
 	expect(hostText(rowAt(placed, 3))).toBe(contentText(rowAt(placed, 3)));
@@ -365,4 +373,31 @@ test("a saved request the store no longer holds is not resent", async () => {
 			cause: undefined,
 		}),
 	).toThrow(PiReplaySupersededError);
+});
+
+test("while tag numbers are being repaired, a stored drop is matched by its own message address, never by a number it shares", () => {
+	const transcript = {
+		messages: [
+			{
+				info: { id: "entry-a" },
+				parts: [{ kind: "text", getText: () => "§5§ text of a" }],
+			},
+		],
+	} as never;
+	const tag = (messageId: string) =>
+		({
+			tagNumber: 5,
+			type: "message",
+			status: "dropped",
+			messageId,
+			toolOwnerMessageId: null,
+		}) as never;
+	const own = tag("entry-a:p0");
+	// Another message's tag that carries the same number during the repair.
+	const other = tag("entry-gone:p0");
+	expect(
+		projectPiReplayDrops(transcript, [own, other], { byAddress: true }),
+	).toEqual([own]);
+	// Outside a repair the number in the text matches every row with it.
+	expect(projectPiReplayDrops(transcript, [own, other])).toEqual([own, other]);
 });

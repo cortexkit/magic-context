@@ -21,8 +21,6 @@ import { asRecord } from "./rich-text-parts-pi";
 export interface PiRichTextRowBytes {
 	key: string;
 	digest: string;
-	/** Sent exactly as the host made the row (for the first pass of a process). */
-	hostForm: boolean;
 }
 
 /** The digest of one row as it is handed to the host. */

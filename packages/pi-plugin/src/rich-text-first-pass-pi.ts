@@ -112,17 +112,23 @@ export function releasePiRichTextFirstPass(args: {
 	entryIds: readonly (string | undefined)[];
 	/** The saved request's messages, or undefined when there is none. */
 	saved: readonly unknown[] | undefined;
+	/** The session's settle time was stored before this pass began. */
+	sentBefore: boolean;
 	report: (line: string) => void;
 }): { released: boolean; differs: boolean } {
 	const vouched = piRichTextFirstUnvouched(args.messages, args.saved);
 	// A turn after the reply to the saved request was served by a request
 	// that was not captured (a resent one): its bytes cannot be compared.
+	// Without a saved request, rows settled and sent before (T stored before
+	// this pass) may have been sent otherwise: that is reported as a rewrite.
+	// A new session has neither and reports none.
 	const differs =
-		args.saved === undefined ||
-		vouched.index < args.saved.length + 1 ||
-		args.messages
-			.slice(args.saved.length + 1)
-			.some((message) => asRecord(message)?.role === "assistant");
+		args.saved === undefined
+			? args.sentBefore
+			: vouched.index < args.saved.length + 1 ||
+				args.messages
+					.slice(args.saved.length + 1)
+					.some((message) => asRecord(message)?.role === "assistant");
 	args.report(
 		`rich text rows: first pass of this process on the session compared ${vouched.compared} message(s) (${vouched.bytes} bytes) with the saved request; kept reasoning is vouched for in front of message ${vouched.index}`,
 	);
@@ -131,6 +137,10 @@ export function releasePiRichTextFirstPass(args: {
 	const from = vouched.index;
 	if (!args.messages.slice(from).some(carriesSignedThinking))
 		return { released: false, differs };
+	if (args.saved === undefined)
+		args.report(
+			"rich text rows: no saved request vouches for the kept reasoning; removing it once",
+		);
 	if (args.sideTurn) {
 		for (const message of args.messages.slice(from)) {
 			const source = asRecord(message);

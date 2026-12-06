@@ -5,7 +5,6 @@ import { asRecord, piUserRowFromRichText } from "./rich-text-parts-pi";
 import {
 	deletePiRichTextOfDroppedRows,
 	type PiRichTextRowsSnapshot,
-	piRichTextRowKeys,
 	piRichTextRowLeftLine,
 	piRichTextRowsNeedRelease,
 	piRichTextRowsWithoutField,
@@ -162,8 +161,6 @@ export function finishPiRichTextRows(args: {
 	log: (line: string) => void;
 	/** The store's message tag numbers of the row at an index (piRichTextRowDropped). */
 	ownTags?: (index: number) => ReadonlySet<number> | undefined;
-	/** The session's stored settle time T, whatever this pass decided. */
-	storedSettledAt?: number;
 	/** The messages of the persisted last-good request, if there is one. */
 	savedRequest?: () => readonly unknown[] | undefined;
 }): { busted: boolean; record: () => void } {
@@ -182,23 +179,14 @@ export function finishPiRichTextRows(args: {
 			: Math.min(firstWithField, withoutField.first ?? firstWithField);
 	// The rich rows of this request, with their keys read before any of them
 	// is changed below.
-	const hostFormWithoutField = new Map(
-		withoutField.rows.map((row) => [row.index, row.hostForm]),
-	);
+	const withoutFieldRows = new Set(withoutField.rows.map((row) => row.index));
 	const richIndices: number[] = [];
-	const keysBefore = new Map<number, string[]>();
-	for (let index = 0; index < args.messages.length; index += 1) {
-		if (piUserRowFromRichText(args.messages[index])) {
+	for (let index = 0; index < args.messages.length; index += 1)
+		if (
+			piUserRowFromRichText(args.messages[index]) ||
+			withoutFieldRows.has(index)
+		)
 			richIndices.push(index);
-			keysBefore.set(
-				index,
-				piRichTextRowKeys(
-					asRecord(args.messages[index]) as Record<string, unknown>,
-					args.entryIds[index],
-				),
-			);
-		} else if (hostFormWithoutField.has(index)) richIndices.push(index);
-	}
 	const dropped = deletePiRichTextOfDroppedRows(
 		args.messages,
 		args.entryIds,
@@ -219,44 +207,20 @@ export function finishPiRichTextRows(args: {
 		: undefined;
 	const changedKeys = [...dropped.keys, ...(settled?.changedKeys ?? [])];
 	const changed = changedKeys.length > 0;
-	const changedSet = new Set(changedKeys);
-	const leftSet = new Set(settled?.leftKeys ?? []);
 	const keys = piRichTextRowBytesKeys(args.messages, richIndices);
-	const rows: PiRichTextRowBytes[] = richIndices.map((index, position) => {
-		const before = keysBefore.get(index);
-		// Sent as the host made it, for the rule of a process's first pass: a
-		// row the settle step left as it came, or one that lost its field before
-		// this step with the host's own plain copy. A pass that does not settle
-		// names no row here (a pass before T has nothing it could have settled).
-		const hostForm =
-			before === undefined
-				? hostFormWithoutField.get(index) === true
-				: settled !== undefined &&
-					!before.some((key) => changedSet.has(key)) &&
-					before.some((key) => leftSet.has(key));
-		return {
-			key: keys[position] as string,
-			digest: piRichTextRowDigest(args.messages[index]),
-			hostForm,
-		};
-	});
-	// The first pass of this process on a session that settled rich rows
-	// (T is stored) or was served before (a saved request exists): the saved
-	// request vouches for the kept thinking (rich-text-first-pass-pi.ts) in
-	// place of the rule for a process without a record. This step runs only
-	// for a pass with rich-text rows, so sessions without them are not
-	// affected.
-	const saved =
-		args.savedRequest !== undefined &&
-		!piRichTextBytesRecorded(args.db, args.sessionId)
-			? args.savedRequest()
-			: undefined;
+	const rows: PiRichTextRowBytes[] = richIndices.map((index, position) => ({
+		key: keys[position] as string,
+		digest: piRichTextRowDigest(args.messages[index]),
+	}));
+	// The first pass of this process on the session (no record of its own):
+	// the saved request vouches for the kept thinking
+	// (rich-text-first-pass-pi.ts). This step runs only for a pass with
+	// rich-text rows, so sessions without them are not affected.
 	const firstOfProcess =
 		args.savedRequest !== undefined &&
-		!piRichTextBytesRecorded(args.db, args.sessionId) &&
-		(args.storedSettledAt !== undefined || saved !== undefined);
-	const flips =
-		!firstOfProcess && piRichTextRowBytesChanged(args.db, args.sessionId, rows);
+		!piRichTextBytesRecorded(args.db, args.sessionId);
+	const saved = firstOfProcess ? args.savedRequest?.() : undefined;
+	const flips = piRichTextRowBytesChanged(args.db, args.sessionId, rows);
 	const released = releasePiRichTextThinkingAtEnd({
 		db: args.db,
 		sessionId: args.sessionId,
@@ -282,6 +246,7 @@ export function finishPiRichTextRows(args: {
 				messages: args.messages,
 				entryIds: args.entryIds,
 				saved,
+				sentBefore: args.decision?.storedBefore === true,
 				report: args.log,
 			})
 		: undefined;
@@ -291,7 +256,6 @@ export function finishPiRichTextRows(args: {
 			(released ||
 				flips ||
 				first?.differs === true ||
-				(dropped.rows > 0 && !settles) ||
 				(args.decision?.firstAfterUnsettled === true && changed)),
 		record: () => {
 			if (!args.sideTurn) notePiRichTextRowBytes(args.db, args.sessionId, rows);

@@ -509,9 +509,8 @@ export function settlePiRichTextRows(args: {
 /**
  * Rows the pass began with as rich-text rows (found by entry id) that reach
  * the end of the pass without the field: an earlier stage put back bytes this
- * session already sent (a resent request's raw tail, kept as served). Each is
- * sent as the host made it when its text is still the host's plain copy of a
- * plain list, otherwise in another form. `first` is the index of the first.
+ * session already sent (a resent request's raw tail, kept as served). They
+ * count in the record of sent bytes. `first` is the index of the first.
  */
 export function piRichTextRowsWithoutField(args: {
 	messages: readonly unknown[];
@@ -519,11 +518,11 @@ export function piRichTextRowsWithoutField(args: {
 	snapshot: PiRichTextRowsSnapshot;
 }): {
 	first: number | undefined;
-	rows: { index: number; hostForm: boolean }[];
+	rows: { index: number }[];
 } {
 	const result = {
 		first: undefined as number | undefined,
-		rows: [] as { index: number; hostForm: boolean }[],
+		rows: [] as { index: number }[],
 	};
 	for (let index = 0; index < args.messages.length; index += 1) {
 		const source = asRecord(args.messages[index]);
@@ -532,13 +531,7 @@ export function piRichTextRowsWithoutField(args: {
 		const original = args.snapshot.byEntryId.get(entryId);
 		if (!original) continue;
 		result.first ??= index;
-		result.rows.push({
-			index,
-			hostForm:
-				!original.kept &&
-				JSON.stringify(textParts(source.content) ?? []) ===
-					JSON.stringify(original.texts),
-		});
+		result.rows.push({ index });
 	}
 	return result;
 }
