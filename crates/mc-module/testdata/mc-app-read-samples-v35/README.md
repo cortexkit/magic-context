@@ -41,3 +41,20 @@ To regenerate the examples and the checksums:
 ```sh
 MC_REGENERATE_APP_READ_SAMPLES=1 cargo test -p mc-module --lib --locked app_read::fit_tests::samples_v35 -- --exact
 ```
+
+## Memory search, carried from v34
+
+`memories.page` keeps its replies and cursors. The optional `text` filter is
+split into words at white space. Every word must match the memory's text; the
+words can be anywhere, in any order. A word matches as part of a word or as a
+whole word, ignoring letter case, at every level (`project`, `workspace`,
+`global`). The Turkish dotted and dotless `i` are treated as `i` (`istanbul`
+matches `İstanbul`); no other accent is removed. Projects and workspaces also
+match word forms through the full-text index, as before. A word without a
+letter or digit is ignored; when no word is left, the read refuses `text` with
+`invalid_params`.
+
+- [`memories-page-search-partial.json`](memories-page-search-partial.json)
+  finds a project memory by parts of two words in the other order.
+- [`memories-page-search-global.json`](memories-page-search-global.json)
+  does the same for a memory about the person.
