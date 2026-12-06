@@ -68,7 +68,7 @@ In pi-web, several sessions share one process. Startup maintenance runs once per
 
 Pi catches exceptions from context handlers and continues with the original messages, which would send an unmanaged prompt. `registerPiGuardedContext` wraps both the main context handler and the fail-closed handler: when either throws, it logs the error, appends a display-only `magic-context-turn-refused` entry asking the user to resend, and calls `ctx.abort()`. The entry is never shown to the model.
 
-A refused pass can already have saved a change, such as a drop or a fold, that no request has carried yet, and `/ctx-flush` saves its drops when the command runs. Both are recorded with the session (`rewriteEpoch` and `servedEpoch` in the replay document, see the reclaim page), so the next pass after a refusal or a restart is a rebuild that removes kept signed thinking instead of replaying the change in front of it. An Oh My Pi side turn that finds such a change removes the thinking from its own request only and saves nothing.
+A refused pass can already have saved a change, such as a drop or a fold, that no request has carried yet, and `/ctx-flush` saves its drops when the command runs. Both are recorded with the session (`rewriteEpoch` and `servedEpoch` in the replay document, see the reclaim page), so the next pass after a refusal or a restart is a rebuild that removes kept signed thinking instead of replaying the change in front of it. An Oh My Pi side turn (a one-off request that reuses the conversation, such as an advisor's question) that finds such a change removes the thinking from its own request only and saves nothing.
 
 ## The request check on Oh My Pi
 

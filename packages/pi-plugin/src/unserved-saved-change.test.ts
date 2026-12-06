@@ -148,7 +148,7 @@ interface Lane {
 	tail?: () => Message[];
 	/** The lane saves a change to served bytes before the executing pass serves it. */
 	saves?: boolean;
-	/** The control pass changes bytes without reporting a rewrite (a separate, older gap). */
+	/** The control pass changes bytes without reporting a rewrite (a reporting gap this file does not cover). */
 	controlUnreported?: boolean;
 	/** The lane drops messages or tool outputs: every stored drop must be rendered. */
 	drops?: boolean;
@@ -594,8 +594,9 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 		await s.f.pass(0, s.full);
 		s.dropFirst();
 		await s.f.flush();
-		// After a restart only the saved record says a release is owed: the
-		// flush's in-memory ride (which a side turn may take today) is gone.
+		// After a restart only the saved record says the kept thinking must be
+		// removed: the in-memory signal the flush set, which lets any pass
+		// (a side turn too) rebuild today, is gone.
 		s.f.restart();
 		const strips = () =>
 			(
@@ -663,13 +664,16 @@ const padding = (): Message[] => [
 	plainAssistant("padded"),
 	user("continue"),
 ];
-/** No queued drops: the flush only gives the pass its ride, as a person's /ctx-flush does. */
+/**
+ * /ctx-flush with nothing queued: it saves nothing and only signals that the
+ * next pass may rebuild, so the routine cleanup lanes run on that pass.
+ */
 const flushRide = async (f: Fixture) => {
 	await f.flush();
 };
 
 /**
- * Lanes the trace could not reach: heuristic dedup, an m[1] refresh and a cut
+ * More lanes that save a change: heuristic dedup, an m[1] refresh and a cut
  * move. Each saves its change on a rebuilding pass after that pass recorded
  * it, so a refusal after the save leaves the debt.
  */
@@ -698,8 +702,9 @@ const laterLanes: Lane[] = [
 		// An execute pass below the force band refreshes m[1] when it has new
 		// content: a memory written in the session, without an epoch change.
 		executingPercent: 82,
-		// The refresh itself changes m[1] without reporting a rewrite, before
-		// and after this change; only what follows a refused refresh is checked.
+		// The refresh itself changes m[1] without reporting a rewrite (with or
+		// without the saved-change record); only what follows a refused refresh
+		// is checked.
 		controlUnreported: true,
 		prefix: () => [user("start the task")],
 		prepare: async (f) => {

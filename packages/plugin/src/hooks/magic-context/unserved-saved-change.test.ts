@@ -462,7 +462,7 @@ const HOSTS = ["opencode1", "opencode2"] as const;
 type Session = ReturnType<typeof session>;
 type Served = { label: string; messages: Message[]; bust?: boolean };
 
-/** Fail the pass at the last refusal site before the capture. */
+/** Fail the pass at its last refusal site, right before it saves its request as the last good one. */
 function failLate(): () => void {
     const spies = [
         spyOn(lkgRecoveryPrefix, "readPersistedLkgUntaggedInputIds").mockReturnValue([
@@ -622,7 +622,8 @@ describe("an owed release on OpenCode beyond the plain case", () => {
             const s: Session = session(host, sessionId);
             s.user("PLAIN DROP SOURCE long task");
             await s.pass();
-            // Heavy reasoning on an open tool loop: the next passes hold the prefix.
+            // Heavy reasoning on an open tool loop: the next passes hold the
+            // bytes in front of that signed thinking unchanged.
             for (let n = 1; n <= 2; n++) {
                 s.step(n, 30_000);
                 await s.pass();
