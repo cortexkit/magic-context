@@ -947,6 +947,89 @@ describe("Pi Magic Context commands", () => {
 		).toBe(true);
 	});
 
+	it("keeps nested tool arguments frozen in the /ctx-recomp prompt", async () => {
+		const sessionId = "ses-recomp-frozen-tool-arguments";
+		const db = createDb();
+		const ctx = createCtx(sessionId, 20);
+		const original = "Ship it?";
+		const edited = "Rollback instead?";
+		const question = { question: original };
+		ctx.sessionManager.getBranch?.().splice(
+			3,
+			1,
+			{
+				id: "m4",
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "call-1",
+							name: "question",
+							arguments: { questions: [question] },
+						},
+					],
+				},
+			},
+			{
+				id: "tool-result",
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolCallId: "call-1",
+					toolName: "question",
+					content: [{ type: "text", text: "Yes" }],
+				},
+			},
+		);
+		// The active status is rendered after the snapshot, before detached work starts.
+		ctx.ui.setStatus = (_key, text) => {
+			if (text?.endsWith(" · recomp")) question.question = edited;
+		};
+		const { pi, handlers } = createMockPi();
+		let modelInput:
+			| { preview: string | undefined; liveQuestion: string }
+			| undefined;
+		try {
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						modelInput = {
+							preview: userMessage
+								.split("\n")
+								.find((line) => line.includes("TC: Asked user:")),
+							liveQuestion: question.question,
+						};
+						return {
+							ok: true,
+							assistantText: validCompartmentForPrompt(userMessage),
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: 100_000,
+				memoryEnabled: false,
+				autoPromote: false,
+			});
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await awaitInFlightRecomps(sessionId);
+
+			expect(modelInput?.liveQuestion).toBe(edited);
+			expect(modelInput?.preview).toContain(
+				`TC: Asked user: ${original} → Yes`,
+			);
+			expect(modelInput?.preview).not.toContain(edited);
+		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
 	for (const range of ["", "3-6"]) {
 		const path = range ? "range" : "full";
 		it.each([
