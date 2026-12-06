@@ -2294,6 +2294,7 @@ const TEMPLATE_DATA = [
 "ck-mc: memory-profile pin has no registry status record",
 "ck-mc: replica: rows of this kind stay on this computer",
 "ck-mc: session: reading tool results with images failed",
+"ck-mc: session: the runner reported a transcript change",
 "ck-mc: the vault did not take the report on the API key",
 "committed revert: retired instruction rows not updated:",
 "compaction mode transition failed (retrying next pass):",

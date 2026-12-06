@@ -26,6 +26,47 @@ fn hold_lines(log: &Capture, level: &str) -> usize {
         .count()
 }
 
+fn assert_transcript_change_log(
+    log: &Capture,
+    outcome: &str,
+    from_ordinal: u64,
+    (before, after): (u64, u64),
+    read_from: Option<u64>,
+    search_dirty_from: u64,
+) {
+    let text = log.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("ck-mc: session: the runner reported a transcript change"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected one transcript change line: {text}"
+    );
+    let line = lines[0];
+    for field in [
+        "INFO".to_owned(),
+        "session=s1".to_owned(),
+        format!("outcome={outcome}"),
+        format!("from_ordinal={from_ordinal}"),
+        format!("summaries_before={before}"),
+        format!("summaries_after={after}"),
+        format!("search_dirty_from={search_dirty_from}"),
+    ] {
+        assert!(
+            line.split_whitespace().any(|word| word == field),
+            "missing {field}: {line}"
+        );
+    }
+    assert_eq!(
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix("read_from=")),
+        read_from.map(|ordinal| ordinal.to_string()).as_deref(),
+        "{line}"
+    );
+}
+
 /// Messages 1 to `through`, named `m1`, `m2`, ...: a person's text up to the
 /// last summarized message, then tool calls whose results a `ctx_reduce`
 /// drop can remove.
@@ -372,6 +413,60 @@ async fn a_reported_revert_ten_summaries_deep_still_forgets_ten() {
     assert_eq!(fixture.session.summaries.len(), 10);
     assert_eq!(fixture.session.cut, Some(50));
     assert_eq!(hold_lines(&fixture.log, "ERROR"), 0);
+    // Reconciliation already moved the cut to 50. The empty index starts
+    // there, not at the reported ordinal, so the arm leaves no read origin.
+    assert_transcript_change_log(&fixture.log, "index_cut_back", 51, (20, 10), None, 51);
+}
+
+#[tokio::test]
+async fn a_delayed_transcript_change_logs_covered_by_summary() {
+    let mut fixture = Fixture::new("transcript-change-covered").await;
+    fixture
+        .notice(1, vec![Event::TranscriptChanged { from_ordinal: 95 }], None)
+        .await;
+    assert_transcript_change_log(&fixture.log, "covered_by_summary", 95, (20, 20), None, 95);
+}
+
+#[tokio::test]
+async fn a_transcript_change_reaching_a_cut_beyond_summaries_logs_cut_moved_back() {
+    let mut fixture = Fixture::new("transcript-change-cut").await;
+    // Put the cut past the newest summary so reconciliation has no summary
+    // to invalidate and the event arm itself must move the cut.
+    fixture.session.cut = Some(105);
+    fixture.transcript(reverted_after(104, MESSAGES));
+    fixture
+        .notice(
+            1,
+            vec![Event::TranscriptChanged { from_ordinal: 105 }],
+            None,
+        )
+        .await;
+    assert_eq!(fixture.session.cut, Some(100));
+    assert_transcript_change_log(&fixture.log, "cut_moved_back", 105, (20, 20), None, 105);
+}
+
+#[tokio::test]
+async fn a_transcript_change_after_a_contiguous_prefix_logs_read_again_from() {
+    let mut fixture = Fixture::new("transcript-change-read").await;
+    fixture.session.search_dirty_from = Some(103);
+    fixture.transcript(reverted_after(104, MESSAGES));
+    fixture
+        .notice(
+            1,
+            vec![Event::TranscriptChanged { from_ordinal: 105 }],
+            None,
+        )
+        .await;
+    // Message 104 is the newest retained assistant message, so the read
+    // can start there even though the runner reported a change at 105.
+    assert_transcript_change_log(
+        &fixture.log,
+        "read_again_from",
+        105,
+        (20, 20),
+        Some(104),
+        103,
+    );
 }
 
 #[tokio::test]

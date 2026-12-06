@@ -166,9 +166,11 @@ impl Session {
                         self.search_dirty_from
                             .map_or(*from_ordinal, |old| old.min(*from_ordinal)),
                     );
+                    let summaries_before = self.summaries.len();
                     self.reconcile_reverted_summaries(client, *from_ordinal)
                         .await;
-                    if self
+                    let summaries_after = self.summaries.len();
+                    let (outcome, read_from) = if self
                         .summaries
                         .last()
                         .is_some_and(|summary| summary.end_message as u64 >= *from_ordinal)
@@ -176,30 +178,46 @@ impl Session {
                         // A summary on the replacement branch already covers
                         // the change; the delayed event must not erase it or
                         // its search rows.
-                        continue;
-                    }
-                    self.app_projection.revert(*from_ordinal);
-                    self.index.truncate(*from_ordinal);
-                    self.clamp_bookmark_to_held();
-                    if self.cut.is_some_and(|cut| *from_ordinal <= cut) {
-                        // The undo reached the cut message or before it, and
-                        // the summaries of what it removed are gone. The next
-                        // view cuts at the last summary left; the index is
-                        // read again from there.
-                        self.cut = self.summarized_through();
-                        self.index = Index::starting_at(self.cut.unwrap_or(1));
-                        replace_from = None;
-                    } else if self
-                        .index
-                        .cursor()
-                        .map_or(self.index.base(), |c| c.ordinal + 1)
-                        == *from_ordinal
-                    {
-                        // The prefix is contiguous. If the notice leaves out
-                        // its new suffix, read where the replacement begins,
-                        // or earlier if a held tool result may still change.
-                        replace_from = Some(self.index.changeable_from().unwrap_or(*from_ordinal));
-                    }
+                        ("covered_by_summary", None)
+                    } else {
+                        self.app_projection.revert(*from_ordinal);
+                        self.index.truncate(*from_ordinal);
+                        self.clamp_bookmark_to_held();
+                        if self.cut.is_some_and(|cut| *from_ordinal <= cut) {
+                            // The undo reached the cut message or before it, and
+                            // the summaries of what it removed are gone. The next
+                            // view cuts at the last summary left; the index is
+                            // read again from there.
+                            self.cut = self.summarized_through();
+                            self.index = Index::starting_at(self.cut.unwrap_or(1));
+                            replace_from = None;
+                            ("cut_moved_back", None)
+                        } else if self
+                            .index
+                            .cursor()
+                            .map_or(self.index.base(), |c| c.ordinal + 1)
+                            == *from_ordinal
+                        {
+                            // The prefix is contiguous. If the notice leaves out
+                            // its new suffix, read where the replacement begins,
+                            // or earlier if a held tool result may still change.
+                            replace_from =
+                                Some(self.index.changeable_from().unwrap_or(*from_ordinal));
+                            ("read_again_from", replace_from)
+                        } else {
+                            ("index_cut_back", None)
+                        }
+                    };
+                    tracing::info!(
+                        session = %self.key.session,
+                        from_ordinal = *from_ordinal,
+                        summaries_before,
+                        summaries_after,
+                        outcome = %outcome,
+                        read_from,
+                        search_dirty_from = self.search_dirty_from,
+                        "ck-mc: session: the runner reported a transcript change"
+                    );
                 }
                 Event::ViewRefused { .. } => {}
                 Event::MarkerWritten { .. } => {}
