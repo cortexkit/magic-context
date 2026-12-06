@@ -74,8 +74,8 @@ Every code below, with every `detail.cause` it can carry:
   runner `invalid_params`; `deadline` (the whole read took over 120 s) and
   `page_ceiling` (over 4,096 pages) come from the reader itself.
 - `refusal-list-name-kept.json`: `list_unreadable` with cause `name_kept`:
-  the list keeps the chat's name; this service moves a chat only to a new
-  name.
+  a move must change the harness or the session name. Use `rekey-runner`
+  to change only the runner.
 - `refusal-busy.json`: two operations are already running in this module;
   retry after `retry_after_ms`. Nothing was read.
 - `refusal-session-unknown.json`: the module holds no saved state of the

@@ -644,6 +644,9 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let request: Result<mc_module::move_in::MoveRequest, _> =
         serde_json::from_reader(std::io::stdin());
+    if let Ok(request) = &request {
+        request.check_runner_move_name()?;
+    }
     let translated = request
         .as_ref()
         .is_ok_and(mc_module::move_in::MoveRequest::translates_ids);

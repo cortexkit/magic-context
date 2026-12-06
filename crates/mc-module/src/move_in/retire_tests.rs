@@ -7,6 +7,17 @@ use crate::retire::{Done, Retire, REPEAT_AFTER};
 const AGENT: &str = "retired-agent";
 const DESTINATION: &str = "cc-synthetic";
 
+// Old stages can still be present on disk. Exercise the staging machinery
+// directly, without admitting this request through the public mover.
+fn run_legacy_runner_stage(fixture: &Fixture, request: &MoveRequest) -> Result<Moved, String> {
+    runner::move_in(
+        ContextDb::open(&fixture.path("context.db"))?,
+        &Store::open(&fixture.path("sessions.db"))?,
+        &crate::pass::Settings::default().into(),
+        request,
+    )
+}
+
 #[test]
 fn same_name_runner_stage_can_restart_without_changing_the_finished_rows_or_reply() {
     let seed = Fixture::new();
@@ -27,11 +38,11 @@ fn same_name_runner_stage_can_restart_without_changing_the_finished_rows_or_repl
         "messages":[{"mid":"same-1","entry":1,"source_entry":1}]
     }))
     .unwrap();
-    let expected = uninterrupted.run(&req).unwrap();
+    let expected = run_legacy_runner_stage(&uninterrupted, &req).unwrap();
     let key = runner::progress_key("opencode2", "shared");
     exit_after_phase("stage/batch");
     assert_eq!(
-        interrupted.run(&req).unwrap_err(),
+        run_legacy_runner_stage(&interrupted, &req).unwrap_err(),
         "simulated process exit after commit"
     );
     let staged = crate::move_batches::record(&interrupted.context(), &key)
@@ -50,7 +61,7 @@ fn same_name_runner_stage_can_restart_without_changing_the_finished_rows_or_repl
             .unwrap();
         assert_ne!(new["stage_token"].as_str().unwrap(), abandoned);
     });
-    let actual = interrupted.run(&req).unwrap();
+    let actual = run_legacy_runner_stage(&interrupted, &req).unwrap();
     assert_eq!(
         serde_json::to_vec(&actual).unwrap(),
         serde_json::to_vec(&expected).unwrap()
@@ -91,7 +102,7 @@ fn a_refused_same_name_rerun_discards_the_stage_and_its_retire_hold_together() {
     let req = serde_json::from_value(valid.clone()).unwrap();
     let plan = runner::progress_key("opencode2", "shared");
     exit_after_phase("stage/start");
-    let stop = fixture.run(&req).unwrap_err();
+    let stop = run_legacy_runner_stage(&fixture, &req).unwrap_err();
     assert!(
         stop.ends_with("simulated process exit after commit"),
         "{stop}"
@@ -114,9 +125,8 @@ fn a_refused_same_name_rerun_discards_the_stage_and_its_retire_hold_together() {
     });
     let mut bad = valid;
     bad["messages"] = json!([{"mid":"same-1","entry":1}]);
-    let refused = fixture
-        .run(&serde_json::from_value(bad).unwrap())
-        .unwrap_err();
+    let refused =
+        run_legacy_runner_stage(&fixture, &serde_json::from_value(bad).unwrap()).unwrap_err();
     assert!(refused.starts_with("invalid_messages:"), "{refused}");
     let mut conn = fixture.context();
     assert!(crate::move_batches::record(&conn, &plan).unwrap().is_none());
@@ -303,7 +313,8 @@ fn final_fence_fault_holds_the_move_and_does_not_take_back_destination_state() {
 }
 
 #[test]
-fn same_name_runner_move_takes_back_its_saved_state_when_retire_closes_before_final_fence() {
+fn legacy_same_name_runner_stage_takes_back_its_saved_state_when_retire_closes_before_final_fence()
+{
     const MARKER: &str = "saved-session-payload-marker-6af415";
     let fixture = Fixture::new();
     let req: MoveRequest = serde_json::from_value(json!({
@@ -335,7 +346,7 @@ fn same_name_runner_move_takes_back_its_saved_state_when_retire_closes_before_fi
             close(&Connection::open(path).unwrap(), &target.session);
         }));
     });
-    let error = fixture.run(&req).unwrap_err();
+    let error = run_legacy_runner_stage(&fixture, &req).unwrap_err();
     assert!(error.starts_with("session_retired:"), "{error}");
     assert!(!Store::open(&fixture.path("sessions.db"))
         .unwrap()
