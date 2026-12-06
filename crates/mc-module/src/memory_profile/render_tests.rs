@@ -353,6 +353,24 @@ fn spliced_frames(profile: &Profile) -> BTreeSet<String> {
 }
 
 #[test]
+fn bundled_coding_profile_composed_texts_match_1_1_0() {
+    let profile = swe();
+    let mut texts = std::collections::BTreeMap::new();
+    for document in profile.body["prompts"].as_object().unwrap().keys() {
+        texts.insert(document.clone(), rendered(&profile, document));
+    }
+    // Include the standalone instructions used by the callers to assemble prompts.
+    for (frame, _) in STANDALONE {
+        texts.insert(format!("mc/{frame}"), standalone(&profile, frame));
+    }
+    let bytes = serde_jcs::to_vec(&texts).unwrap();
+    assert_eq!(
+        super::sha256(&bytes),
+        "98415955e2d0bec5e973dd39b3fafa528f0f42f01eb8b6585477982dc43c79b1"
+    );
+}
+
+#[test]
 fn bundled_coding_profile_renders_todays_texts_except_the_expected_differences() {
     let profile = swe();
     let mut compared: Vec<(String, String, String)> = Vec::new();
