@@ -34,9 +34,10 @@ import { createPiTranscript } from "./transcript-pi";
  * So the request is first brought up to the store's current drops (a read of
  * the drop status of the messages in it; no writer is needed, and the store's
  * write-ahead log lets the read run while another connection holds the
- * writer), then dropped rich rows lose their rich copy (G1), then signed
- * thinking behind a row whose bytes that changed is removed for this request
- * only (the G2 end rule, as a side pass applies it). Nothing is saved. A
+ * writer), then dropped rich rows lose their rich copy so the host sends
+ * their placeholder, then signed thinking behind a row whose bytes that
+ * changed is removed for this request only, as a side pass removes it.
+ * Nothing is saved. A
  * stored drop that cannot be attributed to a message of the request (on the
  * held tag-identity replay, one that matches only by a tag number; on any
  * replay, one of a message without an entry id that nothing placed) stops the

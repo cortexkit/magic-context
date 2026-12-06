@@ -51,8 +51,9 @@ function successfulReply(message: unknown): boolean {
 /**
  * A message as compared with the saved request. A user message whose rich
  * copy holds only plain parts, rendered exactly as its single text part, is
- * sent by the host as that text whether or not the field is there (proven on
- * the installed hosts), so it compares as the message without the field: a
+ * sent by Oh My Pi 19.4.2 to 19.4.4 as that text whether or not the field is
+ * there (the host lane's rich-text tests check it on every pinned version
+ * with rich copies), so it compares as the message without the field: a
  * request an older build served without settling such rows still vouches.
  */
 function comparable(message: unknown): string {
