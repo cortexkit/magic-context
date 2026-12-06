@@ -323,7 +323,54 @@ test("legacy cleanup can mark completion at the exact removal limit", async () =
     }
 });
 
-test("legacy cleanup matches the 665d909bf baseline for 60 readable records", async () => {
+test("legacy cleanup removes a trailing empty record at the removal limit", async () => {
+    const children = Array.from({ length: 25 }, (_, index) => id(index));
+    const db = fixture([
+        {
+            key: `${prefix}a`,
+            value: JSON.stringify({ retired_children: children.map((id) => ({ id })) }),
+        },
+        { key: `${prefix}b`, value: '{"active":{},"retired_children":[]}' },
+    ]);
+    const calls: string[] = [];
+    try {
+        await cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+            },
+            () => {},
+            fixedClock,
+        );
+        expect(calls).toEqual(children);
+        expect(records(db)).toEqual([completion]);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup marks completion when the last removal reaches the deadline", async () => {
+    const db = fixture([readable(0)]);
+    const calls: string[] = [];
+    let now = 0;
+    try {
+        await cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+                now = 2000;
+            },
+            () => {},
+            { now: () => now },
+        );
+        expect(calls).toEqual(["00"]);
+        expect(records(db)).toEqual([completion]);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup keeps master's host calls and rows for 60 readable records", async () => {
     const rows = Array.from({ length: 60 }, (_, index) => readable(index));
     const unrelated = { key: "unrelated", value: "untouched" };
     const db = fixture([...rows, unrelated]);
