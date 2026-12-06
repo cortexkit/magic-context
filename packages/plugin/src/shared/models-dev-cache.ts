@@ -16,7 +16,7 @@
  *      from a persisted last-known-good file on cold start so a restart uses the
  *      real limit immediately (no 128k-default budget-collapse window).
  *
- * All cached values are bounded to a sane [20k, 3M] range on insert, so torn /
+ * Cached context and input limits are bounded to [20k, 10M] on insert, so torn /
  * unconfigured-default garbage can never be returned or persisted. The startup
  * warm retries a couple times when OpenCode's provider service isn't ready yet.
  *
@@ -49,13 +49,51 @@ interface OpencodeClientLike {
 // REJECTED, not trusted as a "smaller real cap". A genuinely smaller real limit
 // still comes through the overflow-detection path (detectedContextLimit).
 export const MIN_SANE_LIMIT = 20_000;
-export const MAX_SANE_LIMIT = 3_000_000;
+export const MAX_SANE_LIMIT = 10_000_000;
+export const DEFAULT_CONTEXT_LIMIT = 200_000;
 
-/** True when `limit` is a plausible real prompt window — used to reject torn /
- *  unconfigured-default garbage in BOTH harnesses (OpenCode's SDK values and
- *  Pi's reported `contextWindow`). Exported so Pi applies the identical bound. */
+/** Reject implausible prompt limits from OpenCode's SDK and from usage evidence. */
 export function isSaneLimit(limit: number | undefined): limit is number {
     return typeof limit === "number" && limit >= MIN_SANE_LIMIT && limit <= MAX_SANE_LIMIT;
+}
+
+const rejectedModelLimitsSeen = new Set<string>();
+
+/** Deduplicate across catalog and provider checks, even when they have different fallbacks. */
+export function logRejectedModelLimit(
+    modelKey: string,
+    field: string,
+    value: number | undefined,
+    fallback: number | undefined,
+): void {
+    if (typeof value !== "number") return;
+    const key = `${modelKey}|${value}`;
+    if (rejectedModelLimitsSeen.has(key)) return;
+    rejectedModelLimitsSeen.add(key);
+    sessionLog(
+        "global",
+        `models-dev-cache: rejected ${field} ${value} for ${modelKey}; this source gives ${fallback ?? "no usable limit"} instead`,
+    );
+}
+
+type RejectedCatalogLimit = [modelKey: string, field: string, value: number];
+
+function collectRejectedCatalogLimit(
+    rejected: RejectedCatalogLimit[],
+    modelKey: string,
+    field: string,
+    value: number | undefined,
+): void {
+    if (typeof value === "number" && !isSaneLimit(value)) rejected.push([modelKey, field, value]);
+}
+
+function logRejectedCatalogLimits(rejected: RejectedCatalogLimit[]): void {
+    for (const [key, field, value] of rejected) {
+        const slash = key.indexOf("/");
+        const limit =
+            slash < 0 ? undefined : getSdkContextLimit(key.slice(0, slash), key.slice(slash + 1));
+        logRejectedModelLimit(key, field, value, limit ?? DEFAULT_CONTEXT_LIMIT);
+    }
 }
 
 export type OutputReserveConfig = number | { default: number; [modelKey: string]: number };
@@ -161,12 +199,16 @@ function loadPersistedApiCacheOnce(): void {
               }
         >;
         const map = new Map<string, CachedModelMetadata>();
+        const rejected: RejectedCatalogLimit[] = [];
         for (const [key, persisted] of Object.entries(obj)) {
             const limit = typeof persisted === "number" ? persisted : persisted.limit;
             const contextLimit = typeof persisted === "number" ? undefined : persisted.contextLimit;
             const inputLimit = typeof persisted === "number" ? undefined : persisted.inputLimit;
             const outputLimit = typeof persisted === "number" ? undefined : persisted.outputLimit;
             const vision = typeof persisted === "number" ? false : persisted.vision === true;
+            collectRejectedCatalogLimit(rejected, key, "persisted limit", limit);
+            collectRejectedCatalogLimit(rejected, key, "persisted contextLimit", contextLimit);
+            collectRejectedCatalogLimit(rejected, key, "persisted inputLimit", inputLimit);
             if (isSaneLimit(contextLimit) || isSaneLimit(limit)) {
                 map.set(key, {
                     limit: isSaneLimit(limit) ? limit : undefined,
@@ -184,6 +226,7 @@ function loadPersistedApiCacheOnce(): void {
                 `models-dev-cache: seeded ${map.size} entries from persisted cache (cold start)`,
             );
         }
+        logRejectedCatalogLimits(rejected);
     } catch {
         // No persisted cache yet, or unreadable — fall through to file/SDK.
     }
@@ -512,6 +555,7 @@ async function refreshModelLimitsOnce(
         }
 
         const map = new Map<string, CachedModelMetadata>();
+        const rejected: RejectedCatalogLimit[] = [];
         const hints = new Map<string, ModelLimit | null>();
         const modeHints = new Map<string, ModelLimit | null>();
         for (const entry of providers) {
@@ -528,6 +572,18 @@ async function refreshModelLimitsOnce(
             if (!p?.id || !p.models || typeof p.models !== "object") continue;
             for (const [modelId, model] of Object.entries(p.models)) {
                 const key = `${p.id}/${modelId}`;
+                collectRejectedCatalogLimit(
+                    rejected,
+                    key,
+                    "catalog limit.context",
+                    model?.limit?.context,
+                );
+                collectRejectedCatalogLimit(
+                    rejected,
+                    key,
+                    "catalog limit.input",
+                    model?.limit?.input,
+                );
                 setCachedModelMetadata(map, key, model, merge);
                 if (key === draftOnlyModelKey) continue;
                 const hint = belowFloorProducerHint(model?.limit) ?? null;
@@ -562,6 +618,7 @@ async function refreshModelLimitsOnce(
         // Persist the freshly-resolved (sane-filtered) limits so the next process
         // cold-starts with the real values instead of the 128k default.
         persistApiCache();
+        logRejectedCatalogLimits(rejected);
 
         const size = apiCache?.size ?? 0;
         if (previousSize === null) {
@@ -616,8 +673,17 @@ export function useV2DraftModelLimits(
     const window = geometry(merged);
     // Keep authoritative values, but do not admit a turn on a stale window
     // that is wider than the current draft can support.
-    if (window === undefined || window <= 0 || (draftWindow !== undefined && window > draftWindow))
-        return false;
+    const usable =
+        window !== undefined && window > 0 && (draftWindow === undefined || window <= draftWindow);
+    const fallback = usable ? window : undefined;
+    if (draft.context === undefined)
+        logRejectedModelLimit(key, "selected model limit.context", limit?.context, fallback);
+    if (draft.input === undefined)
+        logRejectedModelLimit(key, "selected model limit.input", limit?.input, fallback);
+    if (typeof limit?.output === "number" && limit.output > MAX_SANE_LIMIT) {
+        logRejectedModelLimit(key, "selected model limit.output", limit.output, merged.output);
+    }
+    if (!usable) return false;
 
     if (
         merged.context !== (cached?.contextLimit ?? cached?.limit) ||

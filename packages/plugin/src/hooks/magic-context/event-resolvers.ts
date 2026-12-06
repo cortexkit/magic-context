@@ -16,6 +16,7 @@ import { modelRefLookupOrder, piModelRefToCanonical } from "../../shared/harness
 import { log, sessionLog } from "../../shared/logger";
 import { resolveModelCacheTtl } from "../../shared/model-cache-ttl";
 import {
+    DEFAULT_CONTEXT_LIMIT,
     getSdkContextLimit,
     getSdkWindowGeometry,
     isSaneLimit,
@@ -24,8 +25,7 @@ import { applyProvenInputFloor, hasTrustedAbsoluteWall } from "../../shared/wind
 import { resolveOpenCodeProvenInputFloor } from "./opencode-proven-floor";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
 
-export { escalationBands, MAX_EXECUTE_THRESHOLD };
-export const DEFAULT_CONTEXT_LIMIT = 200_000;
+export { DEFAULT_CONTEXT_LIMIT, escalationBands, MAX_EXECUTE_THRESHOLD };
 
 function modelMatchedPersistedUsage(
     db: ContextDatabase | undefined,

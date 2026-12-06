@@ -129,6 +129,38 @@ afterEach(() => {
 	clearWindowGeometryLogForTest();
 });
 
+it("persists pressure against a 4,194,304-token Pi catalog window", async () => {
+	const db = createTestDb();
+	const sessionId = "ses-wide-pi-catalog";
+	const model = {
+		provider: "google",
+		id: "wide",
+		contextWindow: 4_194_304,
+		maxTokens: 4_194_304,
+	};
+	try {
+		await persistPiPressureFromMessageEnd({
+			db,
+			sessionId,
+			message: assistantMessage("done", 10, {
+				provider: model.provider,
+				model: model.id,
+				stopReason: "stop",
+				usage: { input: 2_097_152, output: 100 },
+			}),
+			piContextWindow: model.contextWindow,
+			piContextWindowSource: "catalog",
+			piModel: model,
+		});
+		const meta = getOrCreateSessionMeta(db, sessionId);
+		expect(meta.lastUsageContextLimit).toBe(4_194_304);
+		expect(meta.lastInputTokens).toBe(2_097_152);
+		expect(meta.lastContextPercentage).toBe(50);
+	} finally {
+		db.close();
+	}
+});
+
 describe("Pi/OMP turn-aggregate usage (issue 636)", () => {
 	it.each(
 		TURNS,

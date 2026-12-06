@@ -333,7 +333,10 @@ import { getHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { log, sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
-import { isSaneLimit } from "@magic-context/core/shared/models-dev-cache";
+import {
+	isSaneLimit,
+	logRejectedModelLimit,
+} from "@magic-context/core/shared/models-dev-cache";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import { recoveryReasoningPrefixes } from "@magic-context/core/shared/recovery-reasoning-prefix";
 import {
@@ -5999,6 +6002,14 @@ export function registerPiContextHandler(
 				provenInputTokens: provenInputTokens || undefined,
 			});
 			usageContextLimit = windowGeometry?.usableSoft;
+			if (!isSaneLimit(piUsage?.contextWindow)) {
+				logRejectedModelLimit(
+					`${ctx.model?.provider ?? "unknown"}/${ctx.model?.id ?? "unknown"}`,
+					"reported contextWindow",
+					piUsage?.contextWindow,
+					usageContextLimit,
+				);
+			}
 			const effectiveExecuteThresholdPercentage = resolveExecuteThreshold(
 				schedulerConfig.executeThresholdPercentage,
 				modelKey,
@@ -9422,6 +9433,14 @@ function maybeFireHistorian(args: {
 					),
 				}) || undefined,
 		});
+		if (!isSaneLimit(piUsage?.contextWindow)) {
+			logRejectedModelLimit(
+				`${ctx.model?.provider ?? "unknown"}/${ctx.model?.id ?? "unknown"}`,
+				"reported contextWindow",
+				piUsage?.contextWindow,
+				usageContextLimit,
+			);
+		}
 		if (args.pressureSnapshot) {
 			usage = args.pressureSnapshot;
 			usageSource = "request snapshot";

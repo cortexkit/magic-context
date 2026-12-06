@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,10 +7,16 @@ import {
     resolveKnownHistorianContextLimit,
 } from "../hooks/magic-context/derive-budgets";
 import {
+    resolveContextLimit,
+    resolveExecuteThreshold,
+} from "../hooks/magic-context/event-resolvers";
+import {
     historianProducerReserve,
     producerInputTokenLimit,
 } from "../hooks/magic-context/producer-window-guard";
+import { getMagicContextStorageDir } from "./data-path";
 import * as harnessState from "./harness";
+import * as logger from "./logger";
 import {
     clearModelsDevCache,
     getModelsDevCacheState,
@@ -30,7 +36,7 @@ import { formatWindowSource } from "./window-geometry";
 
 /**
  * Model context limits resolve from OpenCode's SDK only (`config.providers()`),
- * bounded to a sane [20k, 3M] range, with a persisted last-known-good cache for
+ * bounded to a sane [20k, 10M] range, with a persisted last-known-good cache for
  * cold start. We no longer read OpenCode's `models.json` file ourselves (a torn
  * read produced impossible limits and a stale copy out-voted the live cap).
  */
@@ -545,7 +551,7 @@ describe("models-dev-cache (SDK-only)", () => {
         expect(getSdkBelowFloorProducerHint("local", "small")).toBeUndefined();
     });
 
-    describe("sanity bounds [20k, 3M]", () => {
+    describe("sanity bounds [20k, 10M]", () => {
         test("rejects an implausibly small limit (torn-read garbage like 6748)", async () => {
             await refreshModelLimitsFromApi(
                 makeClient([
@@ -567,9 +573,9 @@ describe("models-dev-cache (SDK-only)", () => {
             expect(getSdkContextLimit("p", "m")).toBeUndefined();
         });
 
-        test("rejects an impossibly large limit (> 3M)", async () => {
+        test("rejects an impossibly large limit (> 10M)", async () => {
             await refreshModelLimitsFromApi(
-                makeClient([{ id: "p", models: { m: { limit: { context: 5_000_000 } } } }]),
+                makeClient([{ id: "p", models: { m: { limit: { context: 10_000_001 } } } }]),
             );
             expect(getSdkContextLimit("p", "m")).toBeUndefined();
         });
@@ -581,17 +587,146 @@ describe("models-dev-cache (SDK-only)", () => {
                         id: "p",
                         models: {
                             lo: { limit: { context: 20000 } },
-                            hi: { limit: { context: 3000000 } },
+                            hi: { limit: { context: 10_000_000 } },
                         },
                     },
                 ]),
             );
             expect(getSdkContextLimit("p", "lo")).toBe(20000);
-            expect(getSdkContextLimit("p", "hi")).toBe(3000000);
+            expect(getSdkContextLimit("p", "hi")).toBe(10_000_000);
+        });
+
+        test("accepts and persists a 4,194,304-token OpenCode 1 catalog window", async () => {
+            const host = spyOn(harnessState, "getHarness").mockReturnValue("opencode");
+            try {
+                await refreshModelLimitsFromApi(
+                    makeClient([
+                        {
+                            id: "google",
+                            models: { wide: { limit: { context: 4_194_304, output: 4_194_304 } } },
+                        },
+                    ]),
+                );
+                expect(resolveContextLimit("google", "wide")).toBe(4_194_304);
+                const file = join(
+                    getMagicContextStorageDir(),
+                    "model-context-limits-opencode.json",
+                );
+                expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+                    "google/wide": {
+                        limit: 4_194_304,
+                        contextLimit: 4_194_304,
+                        outputLimit: 4_194_304,
+                        vision: false,
+                    },
+                });
+                clearModelsDevCache();
+                expect(resolveContextLimit("google", "wide")).toBe(4_194_304);
+            } finally {
+                host.mockRestore();
+            }
+        });
+
+        test("logs each rejected catalog value once, with its replacement limit", async () => {
+            const logs = spyOn(logger, "sessionLog");
+            const client = makeClient([
+                {
+                    id: "test-catalog",
+                    models: {
+                        "rejected-both-fields": { limit: { context: 10_000_001, input: 19_999 } },
+                        "alternate-input": { limit: { context: 10_000_001, input: 70_000 } },
+                    },
+                },
+            ]);
+            const rejectionLines = () =>
+                logs.mock.calls
+                    .map(([, message]) => message)
+                    .filter((message) => message.includes("models-dev-cache: rejected"));
+            try {
+                await refreshModelLimitsFromApi(client);
+                expect(resolveContextLimit("test-catalog", "rejected-both-fields")).toBe(200_000);
+                expect(resolveContextLimit("test-catalog", "alternate-input")).toBe(70_000);
+                expect(rejectionLines()).toEqual([
+                    "models-dev-cache: rejected catalog limit.context 10000001 for test-catalog/rejected-both-fields; this source gives 200000 instead",
+                    "models-dev-cache: rejected catalog limit.input 19999 for test-catalog/rejected-both-fields; this source gives 200000 instead",
+                    "models-dev-cache: rejected catalog limit.context 10000001 for test-catalog/alternate-input; this source gives 70000 instead",
+                ]);
+                clearModelsDevCache();
+                await refreshModelLimitsFromApi(client);
+                expect(rejectionLines()).toHaveLength(3);
+            } finally {
+                logs.mockRestore();
+            }
+        });
+
+        test("upholds old-range limits, thresholds and persisted bytes", async () => {
+            const host = spyOn(harnessState, "getHarness").mockReturnValue("opencode");
+            try {
+                await refreshModelLimitsFromApi(
+                    makeClient([
+                        {
+                            id: "openai",
+                            models: {
+                                low: { limit: { context: 20_000, output: 6_000 } },
+                                middle: {
+                                    limit: { context: 1_050_000, input: 922_000, output: 128_000 },
+                                },
+                                high: { limit: { context: 3_000_000 } },
+                            },
+                        },
+                    ]),
+                );
+                for (const [model, usable, threshold] of [
+                    ["low", 15_000, 9_750],
+                    ["middle", 922_000, 599_300],
+                    ["high", 3_000_000, 1_950_000],
+                ] as const) {
+                    const actual = resolveContextLimit("openai", model);
+                    expect(actual).toBe(usable);
+                    expect(
+                        (actual * resolveExecuteThreshold(65, `openai/${model}`, 65)) / 100,
+                    ).toBe(threshold);
+                }
+                const file = join(
+                    getMagicContextStorageDir(),
+                    "model-context-limits-opencode.json",
+                );
+                expect(readFileSync(file, "utf8")).toBe(
+                    '{"openai/low":{"limit":20000,"contextLimit":20000,"outputLimit":6000,"vision":false},' +
+                        '"openai/middle":{"limit":1050000,"contextLimit":1050000,"inputLimit":922000,"outputLimit":128000,"vision":false},' +
+                        '"openai/high":{"limit":3000000,"contextLimit":3000000,"vision":false}}',
+                );
+            } finally {
+                host.mockRestore();
+            }
         });
     });
 
     describe("persisted cache (cold start)", () => {
+        test("logs a rejected persisted context with the trusted legacy limit", async () => {
+            const logs = spyOn(logger, "sessionLog");
+            try {
+                await refreshModelLimitsFromApi(makeClient([{ id: "fixture", models: {} }]));
+                const file = join(
+                    getMagicContextStorageDir(),
+                    `model-context-limits-${harnessState.getHarness()}.json`,
+                );
+                writeFileSync(
+                    file,
+                    JSON.stringify({
+                        "offline/example": { limit: 90_000, contextLimit: 10_000_001 },
+                    }),
+                );
+                clearModelsDevCache();
+                expect(resolveContextLimit("offline", "example")).toBe(90_000);
+                expect(logs).toHaveBeenCalledWith(
+                    "global",
+                    "models-dev-cache: rejected persisted contextLimit 10000001 for offline/example; this source gives 90000 instead",
+                );
+            } finally {
+                logs.mockRestore();
+            }
+        });
         test("seeds from the persisted file after a clear (restart simulation)", async () => {
             // First run: warm + persist.
             await refreshModelLimitsFromApi(

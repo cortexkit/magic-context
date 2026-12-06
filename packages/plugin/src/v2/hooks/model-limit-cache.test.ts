@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import * as harness from "../../shared/harness";
+import * as logger from "../../shared/logger";
 import {
     clearModelsDevCache,
     getSdkContextLimit,
@@ -163,6 +164,36 @@ describe("OpenCode 2 usage limit refresh", () => {
     }
 
     const disk = () => JSON.parse(readFileSync(file, "utf8"));
+
+    test("accepts a wide draft fallback without persisting it and logs rejected replacements", async () => {
+        await warm(secondModel);
+        const logs = spyOn(logger, "sessionLog");
+        try {
+            expect(useV2DraftModelLimits("google", "fallback-wide", { context: 4_194_304 })).toBe(
+                true,
+            );
+            expect(getSdkContextLimit("google", "fallback-wide")).toBe(4_194_304);
+            expect(disk()["google/fallback-wide"]).toBeUndefined();
+
+            for (let attempt = 0; attempt < 2; attempt++) {
+                expect(useV2DraftModelLimits("q", "other", { context: 10_000_001 })).toBe(true);
+                expect(useV2DraftModelLimits("q", "no-window", { context: 10_000_001 })).toBe(
+                    false,
+                );
+            }
+            expect(getSdkContextLimit("q", "other")).toBe(170_000);
+            expect(
+                logs.mock.calls
+                    .map(([, message]) => message)
+                    .filter((message) => message.includes("models-dev-cache: rejected")),
+            ).toEqual([
+                "models-dev-cache: rejected selected model limit.context 10000001 for q/other; this source gives 170000 instead",
+                "models-dev-cache: rejected selected model limit.context 10000001 for q/no-window; this source gives no usable limit instead",
+            ]);
+        } finally {
+            logs.mockRestore();
+        }
+    });
 
     beforeEach(() => {
         tempDir = createTestTempDir("mc-v2-usage-limits-").dir;
