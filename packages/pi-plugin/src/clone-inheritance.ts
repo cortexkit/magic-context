@@ -5,11 +5,13 @@ import {
 	type CloneCompartmentRow,
 	type CloneSessionStateFilter,
 	type CloneTagRow,
+	type CloneWriterAdmission,
 	type CopySessionStateForCloneResult,
 	copySessionStateForClone,
 	type PendingPiCompactionMarker,
 } from "@magic-context/core/features/magic-context/storage";
 import { log } from "@magic-context/core/shared/logger";
+import { isTransientSqliteError } from "@magic-context/core/shared/sqlite";
 import { copyPiDropBranches } from "./drop-branches-pi";
 import { convertEntriesToRawMessages } from "./read-session-pi";
 
@@ -50,6 +52,30 @@ export interface PiCloneInheritanceDeps {
 	db: ContextDatabase;
 	signalPendingMarker: (sessionId: string) => void;
 	writeLog?: (message: string) => void;
+}
+
+interface ClonePlan {
+	sourceSessionId: string;
+	destinationSessionId: string;
+	isStartup: boolean;
+	reason: unknown;
+	hadNoMetaAtBusy?: boolean;
+}
+
+interface OwedClone extends ClonePlan {
+	hadNoMetaAtBusy: boolean;
+}
+
+interface CloneProgress {
+	settled: Set<string>;
+	owed: Map<string, OwedClone>;
+}
+
+const cloneProgress: CloneProgress = { settled: new Set(), owed: new Map() };
+
+function markSettled(progress: CloneProgress, sessionId: string): void {
+	progress.owed.delete(sessionId);
+	progress.settled.add(sessionId);
 }
 
 function entryId(entry: unknown): string | null {
@@ -216,16 +242,30 @@ async function resolveStartupParentSessionId(parent: string): Promise<string> {
 	);
 }
 
-/** Fail-open session-start entry point for Pi fork/clone state inheritance. */
+/** Attempt the startup copy before any other handler writes destination metadata. */
 export async function handlePiCloneSessionStart(
 	event: CloneStartEventLike,
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
+	trackSessionId?: string,
 ): Promise<CopySessionStateForCloneResult | null> {
 	// Oh My Pi omits reason on startup; this session_start hook treats that absence as startup.
 	const isStartup = event.reason === "startup" || event.reason === undefined;
-	if (event.reason !== "fork" && !isStartup) return null;
-	return inheritPiCloneSession(event, ctx, deps, isStartup);
+	const progress = trackSessionId ? cloneProgress : undefined;
+	if (trackSessionId && progress?.settled.has(trackSessionId)) return null;
+	if (event.reason !== "fork" && !isStartup) {
+		if (trackSessionId && progress && !progress.owed.has(trackSessionId))
+			markSettled(progress, trackSessionId);
+		return null;
+	}
+	return inheritPiCloneSession(
+		event,
+		ctx,
+		deps,
+		isStartup,
+		progress,
+		trackSessionId,
+	);
 }
 
 export function registerPiCloneSessionTransitions(
@@ -234,7 +274,7 @@ export function registerPiCloneSessionTransitions(
 ): void {
 	on("session_switch", async (event, ctx) => {
 		if (event.reason !== "fork") return;
-		await inheritPiCloneSession(event, ctx, deps, false);
+		await inheritPiCloneSession(event, ctx, deps, false, cloneProgress);
 	});
 	on("session_branch", async (event, ctx) => {
 		if (
@@ -243,8 +283,79 @@ export function registerPiCloneSessionTransitions(
 			event.reason !== "btw"
 		)
 			return;
-		await inheritPiCloneSession(event, ctx, deps, false);
+		await inheritPiCloneSession(event, ctx, deps, false, cloneProgress);
 	});
+}
+
+/** Resolve the transcript header's parent ID before taking the writer. An owed copy already knows its parent. */
+export function preparePiCloneSession(
+	ctx: CloneContextLike,
+	deps: PiCloneInheritanceDeps,
+	sessionId: string,
+): ClonePlan | Promise<ClonePlan | null> | null {
+	const progress = cloneProgress;
+	if (progress.settled.has(sessionId)) return null;
+	const owed = progress.owed.get(sessionId);
+	if (owed) return owed;
+	const pending = resolveClonePlan({}, ctx, deps, true, sessionId, true);
+	if (!pending) {
+		markSettled(progress, sessionId);
+		return null;
+	}
+	return pending.then((plan) => {
+		if (!plan && !progress.owed.has(sessionId))
+			markSettled(progress, sessionId);
+		return plan;
+	});
+}
+
+export function piCloneIsOwed(sessionId: string): boolean {
+	return cloneProgress.owed.has(sessionId);
+}
+
+export function retryPiCloneBeforeAgentStart(
+	ctx: CloneContextLike,
+	deps: PiCloneInheritanceDeps,
+	sessionId: string,
+): Promise<void> | undefined {
+	const pending = preparePiCloneSession(ctx, deps, sessionId);
+	if (!pending) return;
+	return Promise.resolve(pending).then((plan) => {
+		const progress = cloneProgress;
+		if (!plan || progress.settled.has(sessionId)) return;
+		attemptStandaloneCopy(
+			progress.owed.get(sessionId) ?? plan,
+			ctx,
+			deps,
+			progress,
+		);
+	});
+}
+
+/** The writer is held. Publish neither inheritance nor its marker before commit. */
+export function writePiCloneInAdmission(
+	plan: ClonePlan,
+	ctx: CloneContextLike,
+	deps: PiCloneInheritanceDeps,
+): (() => boolean) | undefined {
+	const { destinationSessionId } = plan;
+	const progress = cloneProgress;
+	if (progress.settled.has(destinationSessionId)) return;
+	const publish: (() => void)[] = [];
+	const copy = finishCloneCopy(
+		progress.owed.get(destinationSessionId) ?? plan,
+		ctx,
+		deps,
+		{ afterCommit: (fn) => publish.push(fn) },
+	);
+	if (copy.kind === "failure" && isTransientSqliteError(copy.error))
+		throw copy.error;
+	return () => {
+		markSettled(progress, destinationSessionId);
+		for (const effect of publish) effect();
+		publishCloneCopy(plan, deps, copy);
+		return copy.kind === "complete" && copy.result.kind === "migrated";
+	};
 }
 
 async function inheritPiCloneSession(
@@ -252,11 +363,10 @@ async function inheritPiCloneSession(
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
 	isStartup: boolean,
+	progress?: CloneProgress,
+	trackSessionId?: string,
 ): Promise<CopySessionStateForCloneResult | null> {
-	let stage = "resolve-destination";
-	let sourceSessionId = "unknown";
 	let destinationSessionId = "unknown";
-	const writeLog = deps.writeLog ?? log;
 	try {
 		const manager = ctx.sessionManager;
 		if (typeof manager?.getSessionId !== "function") {
@@ -266,11 +376,52 @@ async function inheritPiCloneSession(
 		if (destinationSessionId.length === 0) {
 			throw new Error("Pi clone session id is empty");
 		}
+	} catch (error) {
+		logCloneFailure(
+			deps,
+			"unknown",
+			destinationSessionId,
+			"resolve-destination",
+			error,
+		);
+		return null;
+	}
+	const plan =
+		progress?.owed.get(destinationSessionId) ??
+		(await resolveClonePlan(event, ctx, deps, isStartup, destinationSessionId));
+	if (trackSessionId && progress?.settled.has(trackSessionId)) return null;
+	if (plan)
+		return attemptStandaloneCopy(
+			progress?.owed.get(destinationSessionId) ?? plan,
+			ctx,
+			deps,
+			progress,
+		);
+	if (progress && !progress.owed.has(destinationSessionId))
+		markSettled(progress, destinationSessionId);
+	return null;
+}
+
+function resolveClonePlan(
+	event: CloneStartEventLike,
+	ctx: CloneContextLike,
+	deps: PiCloneInheritanceDeps,
+	isStartup: boolean,
+	destinationSessionId: string,
+	allowNullParent = false,
+): Promise<ClonePlan | null> | null {
+	const writeLog = deps.writeLog ?? log;
+	try {
 		const sourceReference = isStartup
-			? manager.getHeader?.()?.parentSession
+			? ctx.sessionManager?.getHeader?.()?.parentSession
 			: event.previousSessionFile;
 		// A header without ancestry is an ordinary new session, not a failed fork.
-		if (isStartup && sourceReference === undefined) return null;
+		if (
+			isStartup &&
+			(sourceReference === undefined ||
+				(allowNullParent && sourceReference === null))
+		)
+			return null;
 		if (typeof sourceReference !== "string" || sourceReference.length === 0) {
 			logCloneStartFailureOnce(destinationSessionId, () =>
 				writeLog(
@@ -280,13 +431,54 @@ async function inheritPiCloneSession(
 			return null;
 		}
 
-		stage = "read-source-header";
-		sourceSessionId = isStartup
-			? await resolveStartupParentSessionId(sourceReference)
-			: await readPiSessionIdFromFile(sourceReference);
+		const source = isStartup
+			? resolveStartupParentSessionId(sourceReference)
+			: readPiSessionIdFromFile(sourceReference);
+		return source.then(
+			(sourceSessionId) => ({
+				sourceSessionId,
+				destinationSessionId,
+				isStartup,
+				reason: event.reason,
+			}),
+			(error: unknown) => {
+				logCloneFailure(
+					deps,
+					"unknown",
+					destinationSessionId,
+					"read-source-header",
+					error,
+				);
+				return null;
+			},
+		);
+	} catch (error) {
+		logCloneFailure(
+			deps,
+			"unknown",
+			destinationSessionId,
+			"resolve-destination",
+			error,
+		);
+		return null;
+	}
+}
 
-		stage = "read-clone-branch";
-		if (typeof manager.getBranch !== "function") {
+type CloneCopy =
+	| { kind: "complete"; result: CopySessionStateForCloneResult }
+	| { kind: "failure"; stage: string; error: unknown };
+
+function finishCloneCopy(
+	plan: ClonePlan,
+	ctx: CloneContextLike,
+	deps: PiCloneInheritanceDeps,
+	admission?: CloneWriterAdmission,
+): CloneCopy {
+	const { sourceSessionId, destinationSessionId, isStartup } = plan;
+	let stage = "read-clone-branch";
+	try {
+		const manager = ctx.sessionManager;
+		if (typeof manager?.getBranch !== "function") {
 			throw new Error("Pi session manager does not expose getBranch");
 		}
 		const branchEntries = manager.getBranch();
@@ -302,7 +494,9 @@ async function inheritPiCloneSession(
 			destinationSessionId,
 			{
 				...filter,
-				requireEmptyDestinationMeta: isStartup,
+				// An earlier copy attempt saw no row, so lifecycle writes since then
+				// do not make this a resumed clone. All content guards still run.
+				requireEmptyDestinationMeta: isStartup && !plan.hadNoMetaAtBusy,
 				selectPendingPiMarker: (raw, compartments) => {
 					// The copier selects metadata after copying tags, inside its guarded
 					// transaction. Carry provenance atomically with those same tag rows.
@@ -310,7 +504,65 @@ async function inheritPiCloneSession(
 					return filter.selectPendingPiMarker(raw, compartments);
 				},
 			},
+			admission,
 		);
+		return { kind: "complete", result };
+	} catch (error) {
+		return { kind: "failure", stage, error };
+	}
+}
+
+function attemptStandaloneCopy(
+	plan: ClonePlan,
+	ctx: CloneContextLike,
+	deps: PiCloneInheritanceDeps,
+	progress: CloneProgress | undefined,
+): CopySessionStateForCloneResult | null {
+	const copy = finishCloneCopy(plan, ctx, deps);
+	const { destinationSessionId } = plan;
+	if (
+		progress &&
+		copy.kind === "failure" &&
+		copy.stage === "copy-state" &&
+		isTransientSqliteError(copy.error)
+	) {
+		if (progress.owed.has(destinationSessionId)) return null;
+		try {
+			const hadNoMetaAtBusy =
+				deps.db
+					.prepare("SELECT 1 FROM session_meta WHERE session_id = ?")
+					.get(destinationSessionId) == null;
+			if (hadNoMetaAtBusy || !plan.isStartup) {
+				progress.owed.set(destinationSessionId, { ...plan, hadNoMetaAtBusy });
+				return null;
+			}
+		} catch {
+			// Without proof this is a fresh destination, leave the original failure visible.
+		}
+	}
+	if (progress) markSettled(progress, destinationSessionId);
+	return publishCloneCopy(plan, deps, copy);
+}
+
+function publishCloneCopy(
+	plan: ClonePlan,
+	deps: PiCloneInheritanceDeps,
+	copy: CloneCopy,
+): CopySessionStateForCloneResult | null {
+	const { sourceSessionId, destinationSessionId, isStartup, reason } = plan;
+	if (copy.kind === "failure") {
+		logCloneFailure(
+			deps,
+			sourceSessionId,
+			destinationSessionId,
+			copy.stage,
+			copy.error,
+		);
+		return null;
+	}
+	const { result } = copy;
+	const writeLog = deps.writeLog ?? log;
+	try {
 		if (result.kind === "destination-not-empty") {
 			writeLog(
 				`[magic-context][pi] clone-inheritance: skipped source=${sourceSessionId} dest=${destinationSessionId} stage=destination-guard reason=destination-not-empty`,
@@ -318,23 +570,39 @@ async function inheritPiCloneSession(
 			return result;
 		}
 
-		stage = "signal-marker";
 		if (result.pendingMarkerMigrated) {
 			deps.signalPendingMarker(destinationSessionId);
 		}
 		writeLog(
-			`[magic-context][pi] clone-inheritance: migrated compartments=${result.compartmentsCopied} tags=${result.tagsCopied} notes=${result.notesCopied} facts=${result.factsCopied} source=${sourceSessionId} dest=${destinationSessionId} reason=${isStartup ? "startup" : event.reason}`,
+			`[magic-context][pi] clone-inheritance: migrated compartments=${result.compartmentsCopied} tags=${result.tagsCopied} notes=${result.notesCopied} facts=${result.factsCopied} source=${sourceSessionId} dest=${destinationSessionId} reason=${isStartup ? "startup" : reason}`,
 		);
 		deps.onInherited?.(destinationSessionId);
 		return result;
 	} catch (error) {
-		logCloneStartFailureOnce(destinationSessionId, () =>
-			writeLog(
-				`[magic-context][pi] clone-inheritance: failed source=${sourceSessionId} dest=${destinationSessionId} stage=${stage} error=${error instanceof Error ? error.message : String(error)}; run /ctx-wrapup to rebuild, or re-clone`,
-			),
+		logCloneFailure(
+			deps,
+			sourceSessionId,
+			destinationSessionId,
+			"signal-marker",
+			error,
 		);
 		return null;
 	}
+}
+
+function logCloneFailure(
+	deps: PiCloneInheritanceDeps,
+	sourceSessionId: string,
+	destinationSessionId: string,
+	stage: string,
+	error: unknown,
+): void {
+	const writeLog = deps.writeLog ?? log;
+	logCloneStartFailureOnce(destinationSessionId, () =>
+		writeLog(
+			`[magic-context][pi] clone-inheritance: failed source=${sourceSessionId} dest=${destinationSessionId} stage=${stage} error=${error instanceof Error ? error.message : String(error)}; run /ctx-wrapup to rebuild, or re-clone`,
+		),
+	);
 }
 
 export const __test = { createCloneFilter, parsePendingMarker };

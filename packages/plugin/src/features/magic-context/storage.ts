@@ -36,6 +36,7 @@ export {
     type CloneCompartmentRow,
     type CloneSessionStateFilter,
     type CloneTagRow,
+    type CloneWriterAdmission,
     type CopySessionStateForCloneResult,
     copySessionStateForClone,
 } from "./storage-clone";

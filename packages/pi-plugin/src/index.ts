@@ -141,8 +141,11 @@ import { startHostStallProfilerSwitch } from "../../plugin/src/shared/host-stall
 import packageMetadata from "../package.json";
 import {
 	handlePiCloneSessionStart,
+	type PiCloneInheritanceDeps,
 	type PiCloneTransitionRegistrar,
+	piCloneIsOwed,
 	registerPiCloneSessionTransitions,
+	retryPiCloneBeforeAgentStart,
 } from "./clone-inheritance";
 import { registerCtxDreamCommand } from "./commands/ctx-dream";
 import {
@@ -1976,13 +1979,14 @@ async function startPiMagicContextRuntime(
 	// Stock Pi's types omit OMP's completed-copy events. OMP reuses the extension
 	// instance when copying sessions, so finish copying durable tag state before
 	// the destination's first context preparation can assign fresh tag numbers.
+	const cloneInheritance: PiCloneInheritanceDeps = {
+		db,
+		signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
+		onInherited: (sessionId) => prewarmPiTagSnapshot(db, sessionId, "pass"),
+	};
 	registerPiCloneSessionTransitions(
 		pi.on.bind(pi) as unknown as PiCloneTransitionRegistrar,
-		{
-			db,
-			signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
-			onInherited: (sessionId) => prewarmPiTagSnapshot(db, sessionId, "pass"),
-		},
+		cloneInheritance,
 	);
 	pi.on("session_start", async (event, ctx) => {
 		bindStaleBuildNotice(ctx, import.meta.url);
@@ -2014,16 +2018,13 @@ async function startPiMagicContextRuntime(
 
 		// Inherit before saving cache-TTL preferences creates the child's metadata
 		// row: the clone guard uses that row to distinguish first open from resume.
-		await handlePiCloneSessionStart(event, ctx, {
-			db,
-			signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
-			onInherited: (sessionId) => prewarmPiTagSnapshot(db, sessionId, "pass"),
-		});
 		const sessionId = resolveSessionId(ctx);
+		await handlePiCloneSessionStart(event, ctx, cloneInheritance, sessionId);
 		// After clone inheritance, which may write the session's metadata row
 		// first: a spawned Oh My Pi session is recorded as a subagent before its
 		// first request.
-		if (sessionId) recordPiSpawnedSession(db, sessionId, ctx);
+		if (sessionId)
+			recordPiSpawnedSession(db, sessionId, ctx, piCloneIsOwed(sessionId));
 		if (
 			!piMarkerRehydrationLogged &&
 			pendingPiMarkerSessions.length > 0 &&
@@ -2082,6 +2083,7 @@ async function startPiMagicContextRuntime(
 	const refusalCounts = registerPiContextHandler(
 		pi,
 		bootProjectDeps.contextOptions,
+		cloneInheritance,
 	);
 	// Pi's model registry reaches the extension only with the first session
 	// context, so the chain the historian will actually use is logged by
@@ -2465,7 +2467,13 @@ async function startPiMagicContextRuntime(
 				}
 			}
 			if (sessionId) {
-				recordPiSpawnedSession(db, sessionId, ctx);
+				const inheritance = retryPiCloneBeforeAgentStart(
+					ctx,
+					cloneInheritance,
+					sessionId,
+				);
+				if (inheritance) await inheritance;
+				recordPiSpawnedSession(db, sessionId, ctx, piCloneIsOwed(sessionId));
 				trackSessionForProject(currentProject.projectIdentity, sessionId);
 
 				// Re-arm a pending Pi compaction-marker drain on session ACTIVATION,
