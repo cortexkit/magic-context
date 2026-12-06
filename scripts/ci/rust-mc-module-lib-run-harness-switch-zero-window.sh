@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 # Shared by GitHub Actions and scripts/gate.sh; workflow orchestration stays in YAML.
+#
+# The move service answers a call within five seconds: the result, or "still
+# running, ask again". With MC_TEST_HARNESS_SWITCH_ZERO_WAIT set (read only by
+# test builds) every call that does not hold the work at a gate gets "still
+# running" first. A test that takes its result from a single call then fails
+# here, on every machine, instead of only on a slow one.
 set -euo pipefail
 profile=ci-harness-switch-zero-window
 junit="target/nextest/$profile/junit.xml"
