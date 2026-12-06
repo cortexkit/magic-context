@@ -21,7 +21,10 @@ The read does not show the current head's text or change any setting.
 - [`memories-fit-page-1.json`](memories-fit-page-1.json) returns a cursor.
   [`memories-fit-page-2.json`](memories-fit-page-2.json) repeats the header and
   returns the remaining candidates with `next: null`. The cursor names the
-  ordered candidate rows and states, not the time of the count.
+  ordered candidate rows and states, not the time of the count. A cursor never
+  starts a count: when the saved ranking has expired it gets `bad_cursor`.
+  After a recount the header of a later page can differ from an earlier
+  page's (`as_of_ms` always); show the newest page's header.
 - [`memories-fit-stale-cursor.json`](memories-fit-stale-cursor.json) refuses
   that cursor after a memory changes. Start again without the cursor.
 - [`memories-fit-unknown-project.json`](memories-fit-unknown-project.json)

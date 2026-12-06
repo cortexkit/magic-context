@@ -197,7 +197,11 @@ Send `next` as `cursor` to continue. You can set `limit` to 1 through 200
 rows per page. Large rows can take more space, so a page can stop sooner.
 A page keeps the ranking for another minute, up to 10 minutes after the
 count. A memory change drops the saved ranking. After a recount, a cursor
-still works if the ranked rows and their states are the same.
+still works if the ranked rows and their states are the same. A cursor never
+starts a count: when the saved ranking has expired, the cursor gets
+`bad_cursor`. After a recount the header can differ from the header of an
+earlier page (`as_of_ms` always; `mural` or `tokenizer.model` when a setting
+changed without changing a row), so show the newest page's header.
 If the read refuses a stale cursor with `bad_cursor`, start
 again without it. An unknown project gives `project_unknown`. A bad budget
 or a session of another project or without a history head gives
