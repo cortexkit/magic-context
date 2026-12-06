@@ -424,6 +424,7 @@ async fn samples_v19() {
         crate::app_read::without_v27_members(method, &mut response["result"]);
         crate::app_read::without_dreamer_included(method, &mut response["result"]);
         crate::app_read::without_fact_sessions_and_run_actions(method, &mut response["result"]);
+        crate::app_read::without_text_changed_at(method, &mut response["result"]);
         let name = format!("fed-app-{}", method.replace(['.', '_'], "-"));
         if method == "context.states" {
             crate::app_read::pin_retired_session_kind(
@@ -518,4 +519,31 @@ async fn samples_v20() {
     }
     assert_eq!(samples.len(), copied + 2);
     check_samples("mc-app-read-samples-v20", samples);
+}
+
+/// Regenerate the v36 memory replies through the direct and federated reads.
+#[tokio::test]
+async fn samples_v36() {
+    let mut samples = tagged_samples("mc-app-read-samples-v35");
+    crate::app_read::update_v36_memory_samples(&mut samples);
+
+    let fixture = Fixture::new();
+    let handler = handler(&fixture);
+    let caller = bound_caller(&handler, bind(management(), callosum(), DESKTOP)).await;
+    for (name, method) in [
+        ("fed-app-memories-page", "memories.page"),
+        ("fed-app-memories-get", "memories.get"),
+    ] {
+        let bytes = samples.get_mut(&format!("{name}.json")).unwrap();
+        let prior: Value = serde_json::from_slice(bytes).unwrap();
+        let request = &prior["request"];
+        assert_eq!(request["method"], method);
+        let mut response = reply(&handler, &caller, request).await;
+        pin_as_of(&mut response);
+        let mut old_shape = response.clone();
+        crate::app_read::without_text_changed_at(method, &mut old_shape["result"]);
+        assert_eq!(sample(name, &caller, request, &old_shape), *bytes, "{name}");
+        *bytes = sample(name, &caller, request, &response);
+    }
+    check_samples("mc-app-read-samples-v36", samples);
 }

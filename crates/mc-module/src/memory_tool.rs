@@ -12,13 +12,12 @@
 //! Update, archive, merge and get take ids of the project's memories and of
 //! the workspace's; any other memory is not the session's to read or change.
 
-use std::collections::HashMap;
-
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::app_read::Change;
 use crate::memory_categories::Categories;
+use crate::memory_dates;
 use crate::memory_writes::{self, MutationError, Operation, Refused, SaveLevel, Writer};
 
 const GET_MAX_IDS: usize = 20;
@@ -146,20 +145,6 @@ fn shown_verification(memory: &memory_writes::MemoryRow) -> String {
     memory.verification_status.clone()
 }
 
-fn memory_dates_sql(count: usize) -> String {
-    let ids = vec!["?"; count].join(", ");
-    // Revision zero records a creation, not an edit. Older history that did
-    // not record after_text cannot tell us whether the text changed.
-    format!(
-        "SELECT m.id, m.created_at, MAX(h.applied_at)
-           FROM memories AS m
-           LEFT JOIN memory_history AS h ON h.memory_id = m.id
-            AND h.revision > 0 AND h.after_text <> h.previous_text
-          WHERE m.id IN ({ids})
-          GROUP BY m.id"
-    )
-}
-
 fn format_list(
     conn: &Connection,
     memories: &[memory_writes::MemoryRow],
@@ -167,16 +152,11 @@ fn format_list(
     if memories.is_empty() {
         return Ok("No active memories found.".into());
     }
-    let dates: HashMap<i64, (i64, Option<i64>)> = conn
-        .prepare(&memory_dates_sql(memories.len()))?
-        .query_map(params_from_iter(memories.iter().map(|m| m.id)), |row| {
-            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let dates = memory_dates::read(conn, memories.iter().map(|m| m.id))?;
     let rows: Vec<[String; 7]> = memories
         .iter()
         .map(|memory| {
-            let &(created, changed) = dates
+            let dates = dates
                 .get(&memory.id)
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             Ok([
@@ -184,8 +164,8 @@ fn format_list(
                 memory.category.clone(),
                 memory.status.clone(),
                 shown_verification(memory),
-                utc_date(created),
-                changed.map_or_else(|| "-".into(), utc_date),
+                utc_date(dates.created_at),
+                dates.text_changed_at.map_or_else(|| "-".into(), utc_date),
                 memory
                     .content
                     .split_whitespace()

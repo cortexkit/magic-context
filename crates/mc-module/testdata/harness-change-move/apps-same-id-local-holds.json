@@ -148,6 +148,7 @@
             "type": "historian"
           },
           "status": "active",
+          "text_changed_at": 1,
           "updated_at": 1
         },
         "op": "memories.get",
@@ -297,6 +298,7 @@
             "type": "historian"
           },
           "status": "active",
+          "text_changed_at": 1,
           "updated_at": 1
         },
         "op": "memories.get",
@@ -602,6 +604,7 @@
             "type": "historian"
           },
           "status": "active",
+          "text_changed_at": 1,
           "updated_at": 1
         },
         "op": "memories.get",
@@ -736,6 +739,7 @@
             "type": "historian"
           },
           "status": "active",
+          "text_changed_at": 1,
           "updated_at": 1
         },
         "op": "memories.get",
@@ -874,6 +878,7 @@
             "type": "historian"
           },
           "status": "active",
+          "text_changed_at": 1,
           "updated_at": 1
         },
         "op": "memories.get",

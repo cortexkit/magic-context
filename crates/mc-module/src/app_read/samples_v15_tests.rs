@@ -81,6 +81,7 @@ async fn samples_v15() {
             super::without_v27_members(method, value);
             super::without_dreamer_included(method, value);
             super::without_fact_sessions_and_run_actions(method, value);
+            super::without_text_changed_at(method, value);
         }
         if method == "memories.stats" {
             if let Ok(value) = &mut response {

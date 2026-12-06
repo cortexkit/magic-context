@@ -100,6 +100,7 @@ pub mod memory_categories;
 /// The bus wake sent after memories a history head can show changed.
 pub(crate) mod memory_changed;
 pub(crate) mod memory_context;
+pub(crate) mod memory_dates;
 /// A simulation of the head's memory selection over a store copy, run only
 /// when asked (`--ignored`), and its tests on synthetic stores.
 #[cfg(test)]

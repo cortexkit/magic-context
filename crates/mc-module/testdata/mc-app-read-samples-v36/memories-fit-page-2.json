@@ -1,0 +1,94 @@
+{
+  "name": "memories-fit-page-2",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "cursor": "mcc1.WyJtZW1vcmllcy5maXQiLCI5MGNmZWRhY2EyMjIzNGYzIixbMywiYjBlZGUwMTZjZDAxMjJkYWVlZDdhNjVlOGY4YTYxNGEzZTk0OTFkZGVjM2E2MmQ2MGQyZmUxODI3NjYwMDkyMyJdXQ",
+      "limit": 3,
+      "project": "pj-sample",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "candidates": [
+        {
+          "category": "CONSTRAINTS",
+          "id": 3,
+          "importance": 50,
+          "level": "project",
+          "state": "shown",
+          "text": "Small fact",
+          "tokens": 7
+        },
+        {
+          "category": "CONSTRAINTS",
+          "id": 7,
+          "importance": 50,
+          "level": "workspace",
+          "state": "shown",
+          "text": "A workspace fact",
+          "tokens": 9
+        },
+        {
+          "category": "CONSTRAINTS",
+          "id": 8,
+          "importance": 50,
+          "level": "global",
+          "state": "shown",
+          "text": "A global fact",
+          "tokens": 7
+        }
+      ],
+      "counts": {
+        "hidden": 2,
+        "left_out": 1,
+        "on_mural": 1,
+        "shown": 4
+      },
+      "current": {
+        "chosen_at_ms": 1699999999999
+      },
+      "limit": {
+        "source": "setting",
+        "tokens": 500
+      },
+      "memory": "on",
+      "mural": "drawn",
+      "next": null,
+      "op": "memories.fit",
+      "pool": {
+        "minimum_tokens": {
+          "global": 1406,
+          "project": 1687,
+          "workspace": 562
+        },
+        "profile_fixed_tokens": 4000,
+        "total_tokens": 4500,
+        "updates_allowance_tokens": 1125
+      },
+      "project": "pj-sample",
+      "schema": 1,
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      },
+      "tokenizer": {
+        "kind": "exact",
+        "model": "anthropic/claude-opus-5-5"
+      },
+      "used_tokens": {
+        "global": 20,
+        "project": 53,
+        "total": 122,
+        "workspace": 49
+      }
+    }
+  }
+}

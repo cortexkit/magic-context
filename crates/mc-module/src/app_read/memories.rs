@@ -14,6 +14,7 @@ use rusqlite::OptionalExtension;
 
 use super::pages::{self, Keyset, Page};
 use super::*;
+use crate::memory_dates;
 
 const COLUMNS: &str = "m.id, m.content, m.category, m.level, m.owner_id,
     COALESCE(m.status, 'active'), m.importance, m.shareable, m.safety_critical, m.sensitive,
@@ -79,8 +80,27 @@ fn facts_sql_for(filtered: bool, without_retired: bool) -> String {
     }
 }
 
-/// One memory as the pages show it, and the key it sorts under.
-fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Vec<Sql>)> {
+struct MemoryRow {
+    id: i64,
+    value: Value,
+    key: Vec<Sql>,
+}
+
+impl MemoryRow {
+    fn encode(
+        mut self,
+        dates: &HashMap<i64, memory_dates::Dates>,
+    ) -> rusqlite::Result<(Value, Vec<Sql>)> {
+        let dates = dates
+            .get(&self.id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        self.value["text_changed_at"] = json!(dates.text_changed_at);
+        Ok((self.value, self.key))
+    }
+}
+
+/// One memory as the pages show it, before the batched lookup of its text-change date.
+fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
     let id: i64 = row.get(0)?;
     let category: String = row.get(2)?;
     let level: String = row.get(3)?;
@@ -151,7 +171,7 @@ fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Vec<Sql>)> {
         Sql::Integer(updated_at),
         Sql::Integer(id),
     ];
-    Ok((value, key))
+    Ok(MemoryRow { id, value, key })
 }
 
 // SQLite's lower() only handles ASCII. Fold each character independently so
@@ -326,7 +346,11 @@ impl Replica {
         let model = (level == "project")
             .then(|| self.apps.embedding_model(&owner))
             .flatten();
-        let conn = self.context()?;
+        // Keep the text, paging keys and history on one read snapshot.
+        let conn = self
+            .context()?
+            .unchecked_transaction()
+            .map_err(pages::store_error)?;
         let mut binds: Vec<Sql> = Vec::new();
         let embedded = match &model {
             Some(model) => {
@@ -355,7 +379,7 @@ impl Replica {
             // Longer words are more likely to rule out a row before another
             // content fold is needed. Keep typed order among equal lengths.
             words.sort_by_cached_key(|word| Reverse(word.chars().count()));
-            register_search_fold(conn).map_err(pages::store_error)?;
+            register_search_fold(&conn).map_err(pages::store_error)?;
             sql.push_str(" AND ");
             search_predicate(&words, level != "global", &mut sql, &mut binds);
         }
@@ -380,25 +404,29 @@ impl Replica {
                m.id DESC LIMIT ?",
         );
         binds.push(Sql::Integer(limit as i64 + 1));
-        let rows: Vec<(Value, Vec<Sql>)> = conn
+        let rows: Vec<MemoryRow> = conn
             .prepare(&sql)
             .and_then(|mut statement| {
                 statement
                     .query_map(rusqlite::params_from_iter(binds), |row| {
-                        let (mut value, key) = memory_row(row)?;
+                        let mut memory = memory_row(row)?;
                         pages::put(
-                            &mut value,
+                            &mut memory.value,
                             "embedded",
                             row.get::<_, Option<i64>>(24)?
                                 .map(|flag| Value::from(flag != 0)),
                         );
-                        Ok((value, key))
+                        Ok(memory)
                     })?
                     .collect()
             })
             .map_err(pages::store_error)?;
+        let dates =
+            memory_dates::read(&conn, rows.iter().map(|row| row.id)).map_err(pages::store_error)?;
+        conn.commit().map_err(pages::store_error)?;
         let mut page = Page::new(limit);
-        for (row, key) in rows {
+        for memory in rows {
+            let (row, key) = memory.encode(&dates).map_err(pages::store_error)?;
             if !page.push(row, key)? {
                 break;
             }
@@ -412,23 +440,28 @@ impl Replica {
     /// `memories.get {id}`: one memory, with its history newest first.
     pub(super) fn memories_get(&self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let id = pages::id(p, "id")?;
-        let conn = self.context()?;
+        let conn = self
+            .context()?
+            .unchecked_transaction()
+            .map_err(pages::store_error)?;
         let found = conn
             .query_row(
                 &format!("SELECT {COLUMNS} FROM memories m WHERE m.id = ?1"),
                 params![id],
                 |row| {
-                    let (value, _) = memory_row(row)?;
+                    let memory = memory_row(row)?;
                     let merged: Option<String> = row.get(22)?;
                     let superseded: Option<i64> = row.get(23)?;
-                    Ok((value, merged, superseded))
+                    Ok((memory, merged, superseded))
                 },
             )
             .optional()
             .map_err(pages::store_error)?;
-        let Some((mut memory, merged, superseded)) = found else {
+        let Some((row, merged, superseded)) = found else {
             return Err(error("memory_not_found", "No memory matches the id."));
         };
+        let dates = memory_dates::read(&conn, [id].into_iter()).map_err(pages::store_error)?;
+        let (mut memory, _) = row.encode(&dates).map_err(pages::store_error)?;
         if memory["level"] == "project" {
             let owner = memory["owner"].as_str().unwrap_or_default().to_owned();
             if let Some(model) = self.apps.embedding_model(&owner) {
@@ -450,7 +483,8 @@ impl Replica {
             .filter_map(|id| id.as_i64())
             .collect::<Vec<_>>());
         pages::put(&mut memory, "superseded_by", superseded.map(Value::from));
-        memory["history"] = Value::Array(self.history(conn, id)?);
+        memory["history"] = Value::Array(self.history(&conn, id)?);
+        conn.commit().map_err(pages::store_error)?;
         Ok(json!({"memory": memory}))
     }
 

@@ -695,6 +695,37 @@ fn measure_search_first_page(
 }
 
 #[test]
+fn memory_page_and_get_keep_text_change_dates_after_retrieval() {
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let request = json!({"level":"project","owner":PROJECT});
+    let get = |replica: &mut Replica, id| {
+        read(replica, "memories.get", json!({"id":id})).unwrap()["memory"].clone()
+    };
+    let check = |replica: &mut Replica| {
+        let page = read(replica, "memories.page", request.clone()).unwrap();
+        let rows = page["memories"].as_array().unwrap();
+        let edited_at = json!(T + 100_000);
+        for (id, changed) in [(1, &edited_at), (7, &Value::Null)] {
+            let row = rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(row.get("text_changed_at"), Some(changed), "page id {id}");
+            assert_eq!(
+                get(replica, id).get("text_changed_at"),
+                Some(changed),
+                "get id {id}"
+            );
+        }
+        let row = rows.iter().find(|row| row["id"] == 1).unwrap();
+        assert_eq!(row["updated_at"], get(replica, 1)["updated_at"]);
+        row["updated_at"].as_i64().unwrap()
+    };
+
+    let before = check(&mut replica);
+    crate::search::sources::count_retrievals(&mut fixture.context(), &[1]).unwrap();
+    assert!(check(&mut replica) > before);
+}
+
+#[test]
 fn get_names_the_writer_of_each_history_entry() {
     let fixture = Fixture::new();
     let mut replica = fixture.replica();

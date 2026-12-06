@@ -1617,6 +1617,8 @@ pub(crate) fn strings(value: Option<&Value>, limit: usize) -> Result<Vec<String>
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::update_v36_memory_samples;
 
 #[cfg(all(test, target_os = "linux"))]
 mod teardown_tests;
@@ -1658,6 +1660,27 @@ pub(crate) fn without_v27_members(method: &str, result: &mut Value) {
                 task.remove("description");
             }
         }
+        _ => {}
+    }
+}
+
+/// Keep comparing every field the samples before v36 had.
+#[cfg(test)]
+pub(crate) fn without_text_changed_at(method: &str, result: &mut Value) {
+    let remove = |row: &mut Value| {
+        assert!(row
+            .as_object_mut()
+            .unwrap()
+            .remove("text_changed_at")
+            .is_some());
+    };
+    match method {
+        "memories.page" => result["memories"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .for_each(remove),
+        "memories.get" => remove(&mut result["memory"]),
         _ => {}
     }
 }

@@ -1515,6 +1515,7 @@ fn samples_v34() {
     let method = "memories.page";
     let mut answer = |params: &Value| {
         let mut result = replica.read(method, params).unwrap();
+        super::without_text_changed_at(method, &mut result);
         result["as_of_ms"] = json!(T);
         result
     };
@@ -1548,6 +1549,33 @@ fn samples_v34() {
         assert!(samples.insert(format!("{name}.json"), bytes).is_none());
     }
     check_tagged_samples(&testdata, "v34", samples);
+}
+
+/// Replay the recorded direct reads that carry memory rows. Compare the
+/// earlier shape before replacing it so the new sample only adds the timestamp.
+pub(crate) fn update_v36_memory_samples(samples: &mut BTreeMap<String, Vec<u8>>) {
+    use super::fixture_tests::{Fixture, T};
+
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    for (name, bytes) in samples {
+        if !name.starts_with("memories-") {
+            continue;
+        }
+        let mut sample: Value = serde_json::from_slice(bytes).unwrap();
+        let method = sample["request"]["method"].as_str().unwrap();
+        let prior = &sample["response"]["result"];
+        if !matches!(method, "memories.page" | "memories.get") || prior.is_null() {
+            continue;
+        }
+        let mut result = replica.read(method, &sample["request"]["params"]).unwrap();
+        result["as_of_ms"] = json!(T);
+        let mut old_shape = result.clone();
+        super::without_text_changed_at(method, &mut old_shape);
+        assert_eq!(&old_shape, prior, "{name}");
+        sample["response"]["result"] = result;
+        *bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+    }
 }
 
 fn sample_dreamer_status(replica: &mut Replica, params: &Value) -> Value {
