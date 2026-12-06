@@ -69,6 +69,7 @@ import {
     markWhitespaceAssistantTagInert,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
+import { recordServedRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
 import { createTagger } from "../../features/magic-context/tagger";
 import * as loggerModule from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
@@ -133,9 +134,21 @@ import {
     finalizeMessageRepresentation,
     reconcileMarkerRepresentation,
     replayRustModeBindingMismatchStrips,
-    runPostTransformPhase,
+    runPostTransformPhase as runPostTransformPhaseOnly,
     runRustModePostprocess,
 } from "./transform-postprocess-phase";
+
+/**
+ * The phase as transform.ts runs it: once the request is decided, a pass that
+ * had rebuild permission records the saved-change counter it carried, so the
+ * next pass in a test is not asked to rebuild for a change already served.
+ */
+const runPostTransformPhase: typeof runPostTransformPhaseOnly = async (args) => {
+    const result = await runPostTransformPhaseOnly(args);
+    if (result.servedRewriteEpoch !== undefined)
+        recordServedRewriteEpoch(args.db, args.sessionId, result.servedRewriteEpoch);
+    return result;
+};
 
 const SESSION_ID = "ses-postprocess-drift";
 const tempDirs: string[] = [];

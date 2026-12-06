@@ -142,15 +142,14 @@ function replaceNativeReplayState(
  * Read and validate both native replay lanes from one document snapshot. A
  * missing v1/native namespace is empty; a present namespace is all-or-nothing.
  */
-export function getNativeReplayState(db: Database, sessionId: string): NativeReplayState {
-    return parseNativeReplayState(readReplayEnvelope(db, sessionId), sessionId);
-}
-
-/** Both native replay lanes from a replay document the caller already read this pass. */
-export function nativeReplayStateFromDocument(
-    doc: ReplayDocument,
+export function getNativeReplayState(
+    db: Database,
     sessionId: string,
+    /** Receives the document this read parsed, so a caller needs no second read for another namespace. */
+    onDocument?: (doc: ReplayDocument) => void,
 ): NativeReplayState {
+    const doc = readReplayEnvelope(db, sessionId);
+    onDocument?.(doc);
     return parseNativeReplayState(doc, sessionId);
 }
 

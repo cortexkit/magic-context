@@ -80,7 +80,10 @@ import {
     tryGetReasoningTokenEstimatesByMessage,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
-import { raiseRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
+import {
+    lowerRewriteEpoch,
+    raiseRewriteEpoch,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import type { Tagger } from "../../features/magic-context/tagger";
 import {
     freezeTemporalDecisions,
@@ -2650,52 +2653,67 @@ export async function runPostTransformPhase(
     if (args.requestToolsChange && args.thinkingBindingRecoveryEnabledForModel === true) {
         releaseThinkingForRewrite(false, true);
     }
-    // A change to bytes already sent was saved and no served main request has
-    // carried it: a /ctx-flush before a restart, or a rebuilding pass that
-    // saved its change and was then refused. This pass replays that change as
-    // old state, so its bytes differ from the last served request whatever it
-    // decides: it is a rebuild. Kept signed thinking leaves the wire (saved
-    // before anything else this pass saves), the hold keeps nothing unchanged
-    // any more, and queued work rides the rewrite.
+    // A change to bytes already sent was saved, no served main request has
+    // carried it, and nothing in this process holds it back: a /ctx-flush
+    // before a restart, or a rebuilding pass that saved its change and was then
+    // refused. This pass would replay that change as old state, so its bytes
+    // differ from the last served request whatever it decides: it is a rebuild.
+    // Kept signed thinking leaves the wire (saved before anything else this
+    // pass saves), the hold keeps nothing unchanged any more, and queued work
+    // rides the rewrite. Two existing mechanisms already hold such a change
+    // back until a pass that may rebuild, and they keep doing so: a live
+    // /ctx-flush signal (it rides the flush, and a signed-thinking hold defers
+    // it), and the frozen last-good replay of a refused fold (it serves the
+    // head the provider already has until a rewriting pass releases it).
     const unservedRewriteAtStart = replayAtStart?.unservedRewrite;
-    const unservedRewrite = unservedRewriteAtStart?.owed === true;
+    const liveFlushSignal = hasPendingMaterializationOrigin(
+        args.pendingMaterializationSessions,
+        args.sessionId,
+        "user_flush",
+    );
+    const unservedRewrite =
+        unservedRewriteAtStart?.owed === true &&
+        !liveFlushSignal &&
+        args.frozenRecoveryRequest === undefined &&
+        // Only the model this request goes to matters: when its signed
+        // thinking is not bound to the bytes in front of it, keeping it behind
+        // the change is no risk, and the pass replays the last served bytes as
+        // it always has.
+        args.thinkingBindingRecoveryEnabledForModel === true;
     if (unservedRewrite) {
         sessionLog(
             args.sessionId,
-            `saved change not yet served: rebuilding (rewriteEpoch=${unservedRewriteAtStart?.rewriteEpoch} servedEpoch=${unservedRewriteAtStart?.servedEpoch} readable=${unservedRewriteAtStart?.readable})`,
+            `saved change not yet served: rebuilding (rewriteEpoch=${unservedRewriteAtStart?.rewriteEpoch} servedEpoch=${unservedRewriteAtStart?.servedEpoch})`,
         );
         if (args.thinkingBindingRecoveryEnabledForModel === true) releaseThinkingForRewrite();
     }
     // The saved-change counter this pass carries when it is served: the value
     // read at entry, or the one this pass raises before its first save.
     let passRewriteEpoch = unservedRewriteAtStart?.rewriteEpoch ?? 0;
-    let passRewriteRaised = false;
-    // A rebuilding pass records, before its first save of a change to bytes
-    // already sent, that no served request carries that change yet. A pass
-    // refused after such a save then leaves the record behind, and the next
-    // pass rebuilds instead of replaying the change in front of kept thinking.
-    // Once per pass; not needed when the debt is already recorded.
-    // Returns the raised value, null when an unreadable document (which reads
-    // as owed already) took no write, or undefined when nothing is raised.
-    const raiseSavedChangeRecord = (): number | null | undefined => {
-        if (compactionOff || unservedRewriteAtStart === undefined) return undefined;
-        if (unservedRewriteAtStart.readable && unservedRewriteAtStart.owed) return undefined;
-        const raised = raiseRewriteEpoch(args.db, args.sessionId);
-        if (raised === null && unservedRewriteAtStart.readable)
-            throw new Error("Cannot record a saved change before this rebuilding pass saves it");
-        return raised;
-    };
+    // Nothing to raise when the debt is already recorded, or when the document
+    // cannot be read (it is then neither consulted nor written).
+    let passRewriteRaised =
+        unservedRewriteAtStart === undefined ||
+        !unservedRewriteAtStart.readable ||
+        unservedRewriteAtStart.owed;
+    // A rebuilding pass records, before it saves a drop or a cleanup that a
+    // refusal could still follow, that no served request carries that change
+    // yet. A pass refused after such a save then leaves the record behind, and
+    // the next pass rebuilds instead of replaying the change in front of kept
+    // thinking. Once per pass.
+    // The value this pass raised, while its lanes have not yet shown whether
+    // they save anything (see the settle after the lanes).
+    let passRaisedEpoch: number | undefined;
     const raiseBeforeFirstSave = (): void => {
-        if (passRewriteRaised) return;
-        let raised: number | null | undefined;
-        try {
-            raised = raiseSavedChangeRecord();
-        } catch (error) {
-            failPass("saved-change-record-failure", error);
-            return;
-        }
+        if (compactionOff || passRewriteRaised) return;
         passRewriteRaised = true;
-        if (typeof raised === "number") passRewriteEpoch = raised;
+        const raised = raiseRewriteEpoch(args.db, args.sessionId);
+        // A raise that cannot be written is logged by the store; the pass goes
+        // on as before this record existed.
+        if (raised !== null) {
+            passRewriteEpoch = raised;
+            passRaisedEpoch = raised;
+        }
     };
     const foldDueDecision =
         m0M1EnabledForFold && args.m0M1 && !freezeM0M1
@@ -2840,9 +2858,6 @@ export async function runPostTransformPhase(
         let committedFoldChangesHead: boolean | undefined;
         // The thinking strip a compaction-off fold saved in its own transaction.
         let compactionOffFoldStrip: ReturnType<typeof freezeReasoningOnBustingPass> | undefined;
-        // The saved-change record a fold that changes served bytes commits in
-        // its own transaction (see raiseBeforeFirstSave).
-        let foldRaisedEpoch: number | null | undefined;
         try {
             const previousM1 = args.sessionMeta.cachedM1Bytes?.toString("utf8");
             // Omitting messages keeps prefix preparation off-wire. The final
@@ -2888,8 +2903,6 @@ export async function runPostTransformPhase(
                             }
                         }
                         committedFoldBustsServedPrefix = bustsPrefix;
-                        if (!passRewriteRaised && (bustsPrefix || head.changesHead))
-                            foldRaisedEpoch = raiseSavedChangeRecord();
                         compactionOffFoldStrip = compactionOffRenderStrip(db, head);
                     };
                 },
@@ -2933,10 +2946,6 @@ export async function runPostTransformPhase(
                 !foldResult.materializationContentionRetryExhausted &&
                 previousM1 !== args.sessionMeta.cachedM1Bytes?.toString("utf8");
             m0RematerializedThisPass = foldResult.m0RematerializedThisPass;
-            if (foldResult.m0RematerializedThisPass && foldRaisedEpoch !== undefined) {
-                passRewriteRaised = true;
-                if (foldRaisedEpoch !== null) passRewriteEpoch = foldRaisedEpoch;
-            }
             m0MaterializeReason = foldResult.decision.reason;
             // An unknown previous identity is not proof that this request
             // changed before the conversation. Tool-definition adoption is
@@ -3006,10 +3015,6 @@ export async function runPostTransformPhase(
             );
         }
     }
-    // An m[1] refresh saved above changed served bytes outside the fold's own
-    // transaction: record it before anything else this pass saves.
-    if (publishedM1RefreshedThisPass || foldBustsServedPrefixThisPass || foldChangesHeadThisPass)
-        raiseBeforeFirstSave();
     // Fold decision, cached-prefix capture and the m[1] soft refresh run above;
     // time precomputation and commit together so setup has no untimed stretch.
     logTransformTiming(
@@ -3168,7 +3173,6 @@ export async function runPostTransformPhase(
     // Every first-application lane and m[1] refresh uses this same permission.
     // It authorizes mutation; individual lanes may still find no eligible work.
     const isCacheBustingPass = publishedWorkDrainAllowed;
-    if (isCacheBustingPass) raiseBeforeFirstSave();
     if (servedShapeRepair.needsRebuild && !isCacheBustingPass)
         throw new Error("Served-shape repair requires a rebuilding pass");
     servedShapeRepair.apply(isCacheBustingPass);
@@ -3697,6 +3701,7 @@ export async function runPostTransformPhase(
                 args.sessionId,
                 `pending ops WILL APPLY — reason=${applyReason}, pendingOps=${formatPendingOpsDepth()}, context=${args.contextUsage.percentage.toFixed(1)}%`,
             );
+            raiseBeforeFirstSave();
             const tApply = performance.now();
             // P0 perf: don't pass `args.tags` here. applyPendingOperations
             // needs every status of the operations' own tags (dropped and
@@ -3731,6 +3736,7 @@ export async function runPostTransformPhase(
             logTransformTiming(args.sessionId, "applyPendingOperations", tApply);
         }
         if (shouldRunHeuristics) {
+            raiseBeforeFirstSave();
             const t5 = performance.now();
             // Caveman config is only passed through for primary sessions when
             // the experimental flag is true. Caller (transform) wires both
@@ -4171,6 +4177,7 @@ export async function runPostTransformPhase(
                 `targets=${autoReclaimTargetCount}`,
             );
             if (syntheticPendingOps.length > 0) {
+                raiseBeforeFirstSave();
                 const tReclaimApply = performance.now();
                 autoReclaimDidMutate = applyPendingOperations(
                     args.sessionId,
@@ -4252,6 +4259,19 @@ export async function runPostTransformPhase(
         if (shouldRunHeuristics && !freezeM0M1) {
             if (isExplicitFlush) explicitMaterializedSuccessfully = true;
             if (deferredMaterialize) deferredMaterializedSuccessfully = true;
+        }
+        // The lanes are done. When they saved nothing, the raise made for them
+        // is taken back, so a later refusal of this pass leaves no debt.
+        if (
+            passRaisedEpoch !== undefined &&
+            !pendingOpsDidMutate &&
+            !heuristicOrReasoningDidMutate &&
+            !autoReclaimDidMutateThisPass &&
+            lowerRewriteEpoch(args.db, args.sessionId, passRaisedEpoch)
+        ) {
+            passRewriteEpoch = passRaisedEpoch - 1;
+            passRaisedEpoch = undefined;
+            passRewriteRaised = false;
         }
     } catch (error) {
         sessionLog(args.sessionId, "transform failed applying pending operations:", error);
@@ -6017,7 +6037,11 @@ export async function runPostTransformPhase(
         thinkingReleasedForFit,
         pendingHostInstructionDecisions,
         restartHeadChanged,
-        servedRewriteEpoch: compactionOff ? undefined : passRewriteEpoch,
+        // Only a pass that had rebuild permission has carried every saved change.
+        servedRewriteEpoch:
+            compactionOff || !isCacheBustingPass || unservedRewriteAtStart?.readable !== true
+                ? undefined
+                : passRewriteEpoch,
     };
 }
 

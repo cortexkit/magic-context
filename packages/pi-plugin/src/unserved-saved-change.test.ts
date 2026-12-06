@@ -23,6 +23,7 @@ import { bumpProjectMemoryEpoch } from "@magic-context/core/features/magic-conte
 import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import * as savedChangeRecord from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import { dropSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import * as logger from "@magic-context/core/shared/logger";
 import {
 	fixture,
 	type Message,
@@ -558,11 +559,11 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 		expect(owed(s.f, s.session)).toBe(false);
 	});
 
-	test("a counter that cannot be read counts as owed: the pass rebuilds and repairs it", async () => {
+	test("a counter that cannot be read is neither consulted nor written: the session behaves as before", async () => {
 		const s = signedSession("unreadable-counter");
 		await s.f.pass(0, s.prefix);
-		const warm = await s.f.pass(0, s.full);
-		expect(warm.some(hasSigned)).toBe(true);
+		const warm = await serve(s.f, "warm", 0, s.full);
+		expect(warm.messages.some(hasSigned)).toBe(true);
 		expect(
 			updateReplayDocument(s.f.db, s.session, (doc) => {
 				doc.version = 2;
@@ -570,22 +571,56 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 				return true;
 			}),
 		).toBe(true);
-		expect(readUnservedRewrite(s.f.db, s.session)).toMatchObject({
-			owed: true,
-			readable: false,
-		});
-		const first = await serve(s.f, "first", 0, s.full);
-		expect(first.bust).toBe(true);
-		expect(first.messages.some(hasSigned)).toBe(false);
-		expect(readUnservedRewrite(s.f.db, s.session)).toMatchObject({
-			owed: false,
-			readable: true,
-		});
-		const second = await serve(s.f, "second", 0, s.full);
-		expect(second.bust).toBe(false);
-		expect(JSON.stringify(second.messages)).toBe(
-			JSON.stringify(first.messages),
+		const raw = () =>
+			(
+				s.f.db
+					.prepare(
+						"SELECT trailing_blank_decisions AS doc FROM session_meta WHERE session_id = ?",
+					)
+					.get(s.session) as { doc: string | null }
+			).doc;
+		const before = raw();
+		const deferred = await serve(s.f, "defer", 0, s.full);
+		expect(deferred.bust).toBe(false);
+		expect(JSON.stringify(deferred.messages)).toBe(
+			JSON.stringify(warm.messages),
 		);
+		// A rebuilding pass writes no counter to it either.
+		s.dropFirst();
+		await serve(s.f, "rebuild", 90, s.full);
+		expect(raw()).toBe(before);
+	});
+
+	test("a flush under a signed-thinking hold, then a restart: the next pass rebuilds, lifts the hold and removes the thinking", async () => {
+		const first = user("PLAIN DROP SOURCE");
+		const prefix = [first];
+		const full = [...prefix, ...openTurnTail()];
+		const session = "unserved-hold-restart";
+		const f = fixture(session, full, opus, {});
+		await f.pass(0, prefix);
+		await f.pass(0, full);
+		queuePendingOp(
+			f.db,
+			session,
+			messageTag(f, session, first.timestamp as number),
+			"drop",
+		);
+		await f.flush();
+		// A pass under the hold: it may not rebuild, so it records nothing as
+		// served and the debt survives the restart. What this held pass sends is
+		// outside this test.
+		await f.pass(0, full);
+		f.restart();
+		const rebuilt = await serve(f, "rebuilt", 0, full);
+		expect(rebuilt.bust).toBe(true);
+		expect(rebuilt.messages.some(hasSigned)).toBe(false);
+		expect(JSON.stringify(rebuilt.messages)).toContain("[dropped §");
+		const next = await serve(f, "next", 0, full);
+		expect(next.bust).toBe(false);
+		expect(JSON.stringify(next.messages)).toBe(
+			JSON.stringify(rebuilt.messages),
+		);
+		expect(owed(f, session)).toBe(false);
 	});
 
 	test("an Oh My Pi side turn strips its own request, saves no removal and records nothing as served", async () => {
@@ -753,31 +788,99 @@ describe("lanes the trace could not reach (Pi)", () => {
 			}, 30_000);
 });
 
-describe("the pass-time record comes before every lane's save (Pi)", () => {
-	test("a rebuilding pass has raised the counter when the lanes start; a defer pass raises nothing", async () => {
-		const s = signedSession("gate-order");
+describe("the pass-time record comes before a lane's save (Pi)", () => {
+	test("a defer pass and a permitted pass that saves nothing raise nothing; a drain raises once, before it saves, and is served", async () => {
+		const s = signedSession("save-order");
 		await s.f.pass(0, s.prefix);
 		await s.f.pass(0, s.full);
-		const seen: Array<{ lanesSave: boolean; rewriteEpoch: number }> = [];
-		const restore = __test.setMutationGateObserverForTests((gate) => {
-			// Called once per pass, right before the queued-drop drain and the
-			// heuristic lanes (dedup, stale ctx_reduce strip, reminder strip,
-			// old-text compression); the image strip runs after them.
-			seen.push({
-				lanesSave: gate.shouldApplyPendingOps || gate.shouldRunHeuristics,
-				rewriteEpoch: readUnservedRewrite(s.f.db, s.session).rewriteEpoch,
-			});
+		const entry = counters(s.f, s.session).rewriteEpoch;
+		let atDrain: number | undefined;
+		const restore = __test.setPendingDecisionLogObserverForTests((line) => {
+			// Logged right before the queued-drop drain saves anything.
+			if (line.startsWith("pending ops WILL APPLY"))
+				atDrain = readUnservedRewrite(s.f.db, s.session).rewriteEpoch;
 		});
 		try {
-			const entry = counters(s.f, s.session).rewriteEpoch;
 			await s.f.pass(0, s.full);
-			expect(seen.at(-1)).toEqual({ lanesSave: false, rewriteEpoch: entry });
+			expect(counters(s.f, s.session).rewriteEpoch).toBe(entry);
 			s.dropFirst();
 			await s.f.pass(90, s.full);
-			expect(seen.at(-1)).toEqual({ lanesSave: true, rewriteEpoch: entry + 1 });
+			// The observer runs just before the raise; the raise lands before
+			// the drain's own transaction.
+			expect(atDrain).toBe(entry);
+			expect(counters(s.f, s.session)).toEqual({
+				rewriteEpoch: entry + 1,
+				servedEpoch: entry + 1,
+			});
 			expect(owed(s.f, s.session)).toBe(false);
 		} finally {
 			restore();
 		}
 	});
+});
+
+describe("a debt raised on one model and paid on another (Pi)", () => {
+	const notBound = {
+		...opus,
+		id: "claude-sonnet-4-5",
+		name: "claude-sonnet-4-5",
+	};
+	for (const [from, to, acts] of [
+		[notBound, opus, true],
+		[opus, notBound, false],
+	] as const)
+		test(`flush and restart on ${from.id}, then a turn on ${to.id}: the first pass rebuilds and clears the debt`, async () => {
+			const session = `unserved-switch-${from.id}`;
+			const first = user("PLAIN DROP SOURCE");
+			const prefix = [first];
+			const reply = signedReply();
+			Object.assign(reply, { provider: from.provider, model: from.id });
+			const full = [...prefix, reply, user("LATEST")];
+			const f = fixture(session, full, from, {});
+			const birth = await f.pass(0, prefix, from);
+			await f.pass(0, full, from);
+			queuePendingOp(
+				f.db,
+				session,
+				messageTag(f, session, first.timestamp as number),
+				"drop",
+			);
+			await f.flush();
+			f.restart();
+			expect(owed(f, session)).toBe(true);
+			const next = [...full, user("continue on the other model")];
+			const before = f.results.length;
+			const lines: string[] = [];
+			const log = spyOn(logger, "sessionLog").mockImplementation(
+				(...args: unknown[]) => {
+					lines.push(args.slice(1).map(String).join(" "));
+				},
+			);
+			let switched: Message[];
+			try {
+				switched = await f.pass(0, next, to);
+			} finally {
+				log.mockRestore();
+			}
+			const result = f.results.slice(before).at(-1) as {
+				bustedThisPass?: boolean;
+			};
+			// The owed release is asked of the model this request goes to.
+			expect(
+				lines.some((line) => line.startsWith("saved change not yet served")),
+			).toBe(acts);
+			expect(result.bustedThisPass).toBe(true);
+			// Thinking kept for a model whose signed thinking is not bound to the
+			// bytes in front of it is no risk; the oracle applies to a
+			// prefix-bound model only.
+			if (acts) expect(bindingProblem(birth, switched)).toBeNull();
+			const afterIndex = f.results.length;
+			const after = await f.pass(0, next, to);
+			expect(
+				(f.results.slice(afterIndex).at(-1) as { bustedThisPass?: boolean })
+					.bustedThisPass,
+			).toBe(false);
+			expect(JSON.stringify(after)).toBe(JSON.stringify(switched));
+			expect(owed(f, session)).toBe(false);
+		});
 });

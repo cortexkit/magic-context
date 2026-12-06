@@ -52,7 +52,7 @@ describe("unservedRewriteFromRaw", () => {
         expect(unservedRewriteFromRaw(raw(3, 3)).owed).toBe(false);
     });
 
-    it("counts a document or counter it cannot read as owed", () => {
+    it("owes nothing for a document or counter it cannot read", () => {
         for (const raw of [
             "{not json",
             "[]",
@@ -60,7 +60,7 @@ describe("unservedRewriteFromRaw", () => {
             JSON.stringify({ version: 2, trailingBlank: {}, servedEpoch: -1 }),
             JSON.stringify({ version: 2, trailingBlank: {}, rewriteEpoch: 1.5 }),
         ])
-            expect(unservedRewriteFromRaw(raw)).toMatchObject({ owed: true, readable: false });
+            expect(unservedRewriteFromRaw(raw)).toMatchObject({ owed: false, readable: false });
     });
 });
 
@@ -111,20 +111,26 @@ describe("raiseRewriteEpoch and recordServedRewriteEpoch", () => {
         expect(JSON.parse(row.doc)).toMatchObject({ piServedTagNumbers: [1, 2], rewriteEpoch: 1 });
     });
 
-    it("a raise and a record repair malformed counters", () => {
+    it("writes nothing to a document with a malformed counter", () => {
         const db = database();
         updateReplayDocument(db, "s", (doc) => {
             doc.version = 2;
             doc.rewriteEpoch = "x";
-            doc.servedEpoch = "y";
             return true;
         });
-        expect(readUnservedRewrite(db, "s").owed).toBe(true);
-        const raised = raiseRewriteEpoch(db, "s");
-        expect(raised).toBe(1);
-        expect(readUnservedRewrite(db, "s").owed).toBe(true);
-        recordServedRewriteEpoch(db, "s", 1);
-        expect(readUnservedRewrite(db, "s")).toMatchObject({ owed: false, readable: true });
+        const raw = () =>
+            (
+                db
+                    .prepare(
+                        "SELECT trailing_blank_decisions AS doc FROM session_meta WHERE session_id = ?",
+                    )
+                    .get("s") as { doc: string }
+            ).doc;
+        const before = raw();
+        expect(readUnservedRewrite(db, "s")).toMatchObject({ owed: false, readable: false });
+        expect(raiseRewriteEpoch(db, "s")).toBeNull();
+        expect(recordServedRewriteEpoch(db, "s", 1)).toBe(true);
+        expect(raw()).toBe(before);
     });
 
     it("rolls back with the transaction it runs in", () => {

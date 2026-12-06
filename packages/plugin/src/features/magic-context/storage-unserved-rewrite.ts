@@ -20,12 +20,15 @@
  * - `servedEpoch` is the `rewriteEpoch` value the last served main request
  *   carried.
  *
- * While `rewriteEpoch` is greater, the next main pass is a rebuild: it has its
- * own ride (`unservedRewrite`), lifts the signed-thinking hold, removes the
- * kept signed thinking and reports the rewrite. A refused pass writes no
- * `servedEpoch`, so the debt survives refusals and restarts. Counters that
- * cannot be read count as owed: the cost is one extra rewrite, never a request
- * the provider rejects.
+ * While `rewriteEpoch` is greater and nothing in the process still holds the
+ * change back (a live /ctx-flush signal, OpenCode's frozen replay of a refused
+ * fold), the next main pass is a rebuild: it has its own ride
+ * (`unservedRewrite`), lifts the signed-thinking hold, removes the kept signed
+ * thinking and reports the rewrite. Only a served main pass that had rebuild
+ * permission sets `servedEpoch`: a refused pass, or one that served old bytes
+ * while holding the change back, leaves the debt for a later pass or a
+ * restart. A document or counter that cannot be read is neither consulted nor
+ * written: the session then behaves as it did before this record existed.
  */
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
@@ -46,15 +49,15 @@ export interface UnservedRewriteState {
     servedEpoch: number;
     /** A saved change has not been carried by any served main request. */
     owed: boolean;
-    /** False when the document or either counter could not be read (then `owed` is true). */
+    /** False when the document or either counter could not be read (then nothing is owed). */
     readable: boolean;
 }
 
-/** What a pass assumes when the document or a counter cannot be read: owed. */
+/** A document or counter that cannot be read: nothing owed, nothing to write. */
 export const UNREADABLE_UNSERVED_REWRITE: UnservedRewriteState = {
     rewriteEpoch: 0,
     servedEpoch: 0,
-    owed: true,
+    owed: false,
     readable: false,
 };
 
@@ -110,27 +113,44 @@ export function readUnservedRewrite(db: Database, sessionId: string): UnservedRe
 /**
  * Raise `rewriteEpoch` by one and return the new value. Runs inside the
  * caller's transaction when there is one, so the raise commits with the
- * change it records. Returns null when the document cannot be written: an
- * unreadable document already reads as owed, and a caller whose document is
- * readable must not go on to save the change.
+ * change it records. Returns null, writing nothing, when the document or a
+ * counter cannot be read (such a session keeps its old behaviour) or the write
+ * lost every compare-and-swap attempt; `unreadable` tells the two apart.
  */
 export function raiseRewriteEpoch(db: Database, sessionId: string): number | null {
     let raised: number | null = null;
+    let unreadable = false;
     const written = updateReplayDocument(db, sessionId, (doc) => {
         const current = doc.version === 2 ? counter(doc[REWRITE_EPOCH_KEY]) : 0;
-        // A malformed counter restarts above anything the served counter
-        // can hold, so the debt still reads as owed.
-        const served = doc.version === 2 ? (counter(doc[SERVED_EPOCH_KEY]) ?? 0) : 0;
-        raised = Math.max(current ?? 0, served) + 1;
+        const served = doc.version === 2 ? counter(doc[SERVED_EPOCH_KEY]) : 0;
+        if (current === null || served === null) {
+            unreadable = true;
+            return false;
+        }
+        raised = Math.max(current, served) + 1;
         doc.version = 2;
         doc[REWRITE_EPOCH_KEY] = raised;
         return true;
     });
-    if (!written) {
-        sessionLog(sessionId, "saved-change counter: raise not written");
-        return null;
-    }
-    return raised;
+    if (!written) sessionLog(sessionId, "saved-change counter: raise not written");
+    return written && !unreadable ? raised : null;
+}
+
+/**
+ * Take back this pass's raise when its drain and cleanup lanes saved nothing
+ * after all: only `raised` itself is taken back, and only while no served
+ * request has carried it and no other writer raised past it. A pass refused
+ * later then leaves no debt for a change it never saved.
+ */
+export function lowerRewriteEpoch(db: Database, sessionId: string, raised: number): boolean {
+    return updateReplayDocument(db, sessionId, (doc) => {
+        if (doc.version !== 2) return false;
+        const rewriteEpoch = counter(doc[REWRITE_EPOCH_KEY]);
+        const servedEpoch = counter(doc[SERVED_EPOCH_KEY]);
+        if (rewriteEpoch !== raised || servedEpoch === null || servedEpoch >= raised) return false;
+        doc[REWRITE_EPOCH_KEY] = Math.max(raised - 1, servedEpoch);
+        return true;
+    });
 }
 
 /**
@@ -144,10 +164,8 @@ export function recordServedRewriteEpoch(db: Database, sessionId: string, epoch:
     return updateReplayDocument(db, sessionId, (doc) => {
         if (doc.version !== 2) return false;
         const rewriteEpoch = counter(doc[REWRITE_EPOCH_KEY]);
-        if (rewriteEpoch === null) return false;
-        // A malformed served counter is replaced: the pass that read it
-        // counted the debt as owed and rebuilt.
-        const servedEpoch = counter(doc[SERVED_EPOCH_KEY]) ?? -1;
+        const servedEpoch = counter(doc[SERVED_EPOCH_KEY]);
+        if (rewriteEpoch === null || servedEpoch === null) return false;
         const next = Math.min(epoch, rewriteEpoch);
         if (next <= servedEpoch) return false;
         doc[SERVED_EPOCH_KEY] = next;
