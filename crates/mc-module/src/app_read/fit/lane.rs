@@ -452,6 +452,7 @@ impl Shared {
             let Some(flight) = queue.flights.get_mut(&shape) else {
                 return;
             };
+            // Skip queued limits the user has dragged past so they don't delay a live request.
             flight.attached.retain(|pending| pending.reply.waiting());
             let Some(pending) = flight.attached.first() else {
                 queue.flights.remove(&shape);

@@ -210,39 +210,36 @@ impl Replica {
 }
 
 impl Capture {
-    fn context(&self, conn: &Connection) -> Option<MemoryContext> {
+    fn context(&self, conn: &Connection) -> rusqlite::Result<Option<MemoryContext>> {
         if let Some(session) = &self.session {
-            return Store::memory_context_in(conn, session);
+            return Ok(Store::memory_context_in(conn, session));
         }
-        let members = self.project_sessions.as_ref()?;
-        if members.is_empty() {
-            return None;
-        }
+        let Some(members) = self
+            .project_sessions
+            .as_ref()
+            .filter(|keys| !keys.is_empty())
+        else {
+            return Ok(None);
+        };
         // The newest context is the last inserted row among the project's
         // known sessions. Setup may move a session to a different project
         // without changing the saved context's project id.
-        let lookup = || -> rusqlite::Result<Option<MemoryContext>> {
-            let mut query = conn.prepare_cached(
-                "SELECT runner, harness, session, context FROM memory_contexts ORDER BY rowid DESC",
-            )?;
-            let mut rows = query.query([])?;
-            while let Some(row) = rows.next()? {
-                let key = SessionRef::new(
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                );
-                if members.contains(&key) {
-                    let text: String = row.get(3)?;
-                    return Ok(serde_json::from_str(&text).ok());
-                }
+        let mut query = conn.prepare_cached(
+            "SELECT runner, harness, session, context FROM memory_contexts ORDER BY rowid DESC",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let key = SessionRef::new(
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            );
+            if members.contains(&key) {
+                let text: String = row.get(3)?;
+                return Ok(serde_json::from_str(&text).ok());
             }
-            Ok(None)
-        };
-        lookup().unwrap_or_else(|error| {
-            pages::store_error(error);
-            None
-        })
+        }
+        Ok(None)
     }
 
     fn request(
@@ -264,7 +261,11 @@ impl Capture {
             keyset.check(key)?;
         }
         let context = if settings.memory_enabled {
-            store.and_then(|conn| self.context(conn))
+            store
+                .map(|conn| self.context(conn))
+                .transpose()
+                .map_err(pages::store_error)?
+                .flatten()
         } else {
             None
         };

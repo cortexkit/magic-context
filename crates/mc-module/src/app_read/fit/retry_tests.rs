@@ -169,6 +169,32 @@ async fn fit_captures_project_membership_without_any_mailbox_sql() {
 }
 
 #[tokio::test]
+async fn fit_refuses_a_store_error_during_the_newest_context_scan() {
+    let fixture = fit_fixture();
+    let writer = Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
+    let reader = app(&fixture, settings()).await;
+    let request = json!({"project":PROJECT});
+    assert!(ids(&answer(&reader, request.clone()).await, "shown").contains(&7));
+
+    // The scan passes an unrelated row, then fails before it finds a member.
+    writer
+        .execute_batch(
+            "ALTER TABLE memory_contexts RENAME TO saved_contexts;
+             INSERT INTO saved_contexts VALUES ('test','opencode2','lookup-error','{}'),
+                                               ('test','opencode2','not-a-member','{}');
+             CREATE VIEW memory_contexts AS
+               SELECT rowid, CASE WHEN session='lookup-error' THEN abs(-9223372036854775808)
+                                  ELSE runner END AS runner, harness, session, context
+                 FROM saved_contexts;",
+        )
+        .unwrap();
+    assert_eq!(
+        fit(&reader, request).await.unwrap_err(),
+        pages::store_unavailable()
+    );
+}
+
+#[tokio::test]
 async fn two_ranks_hold_a_third_but_not_a_kept_drag_or_parameter_refusals() {
     let fixture = fit_fixture();
     let _context = hold_context(&fixture);
@@ -236,6 +262,46 @@ async fn two_ranks_hold_a_third_but_not_a_kept_drag_or_parameter_refusals() {
 }
 
 #[tokio::test]
+async fn a_queued_rank_does_not_count_after_its_only_caller_times_out() {
+    let fixture = fit_fixture();
+    let _context = hold_context(&fixture);
+    let reader = app(&fixture, settings()).await;
+    let probe = reader.fit_probe(None).await;
+    let mut held = Vec::new();
+    for request in [
+        json!({"project":PROJECT}),
+        json!({"project":PROJECT,"session":head()}),
+    ] {
+        let (entered, release) = gate(&probe);
+        let (reply, caller, rx) = fit::Reply::pair();
+        reader.tx.send(Command::Fit(request, reply)).unwrap();
+        entered.await.unwrap();
+        held.push((release, caller, rx));
+    }
+
+    let request = json!({"project":EMPTY});
+    let queued = tokio::spawn({
+        let (reader, request) = (reader.clone(), request.clone());
+        async move { fit(&reader, request).await }
+    });
+    until(&reader, |stats| stats == (0, 3, 1, 3)).await;
+    tokio::time::pause();
+    tokio::time::advance(APP_READ_DEADLINE).await;
+    assert_eq!(queued.await.unwrap().unwrap_err(), fit::pending());
+    tokio::time::resume();
+    assert_eq!(reader.fit_stats().await, (0, 3, 1, 2));
+
+    for (release, _caller, rx) in held {
+        drop(release);
+        rx.await.unwrap().unwrap();
+    }
+    until(&reader, |stats| stats.1 == 0).await;
+    assert_eq!(probe.builds.load(Ordering::SeqCst), 2);
+    assert_eq!(answer(&reader, request).await["project"], EMPTY);
+    assert_eq!(probe.builds.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn a_dirty_count_is_not_repeated_for_a_timed_out_caller() {
     let fixture = fit_fixture();
     let reader = app(&fixture, settings()).await;
@@ -266,6 +332,32 @@ async fn a_dirty_count_is_not_repeated_for_a_timed_out_caller() {
 
 fn set_keep_clock(probe: &Probe, at: Instant) {
     *probe.keep_time.lock().unwrap() = Some(at);
+}
+
+#[tokio::test]
+async fn the_most_recently_read_ranking_survives_eviction() {
+    let fixture = fit_fixture();
+    let reader = app(&fixture, settings()).await;
+    let probe = reader.fit_probe(None).await;
+    set_keep_clock(&probe, Instant::now());
+    let first = answer(&reader, json!({"project":PROJECT,"limit":1})).await;
+    let second = answer(
+        &reader,
+        json!({"project":PROJECT,"session":head(),"limit":1}),
+    )
+    .await;
+    let first_cursor = json!({"project":PROJECT,"cursor":first["next"]});
+    let second_cursor = json!({"project":PROJECT,"session":head(),"cursor":second["next"]});
+
+    let page = answer(&reader, first_cursor.clone()).await;
+    answer(&reader, json!({"project":EMPTY})).await;
+
+    assert_eq!(answer(&reader, first_cursor).await, page);
+    assert_eq!(
+        fit(&reader, second_cursor).await.unwrap_err(),
+        pages::bad_cursor()
+    );
+    assert_eq!(probe.builds.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -324,6 +416,98 @@ async fn a_cursor_survives_an_equal_recount_but_not_changed_text() {
     answer(&reader, request).await;
     assert_eq!(fit(&reader, after).await.unwrap_err(), pages::bad_cursor());
     assert_eq!(probe.builds.load(Ordering::SeqCst), 3);
+}
+
+async fn assert_cursor_isolated(
+    change: &str,
+    restore: &str,
+    edit_expected: impl FnOnce(&mut Value),
+) {
+    let fixture = fit_fixture();
+    let reader = app(&fixture, settings()).await;
+    let full = json!({"project":PROJECT});
+    let first_page = json!({"project":PROJECT,"limit":1});
+    let original = answer(&reader, full.clone()).await;
+    let original_cursor =
+        json!({"project":PROJECT,"cursor":answer(&reader, first_page.clone()).await["next"]});
+    let original_tail = answer(&reader, original_cursor.clone()).await;
+
+    let write = |sql| {
+        assert_eq!(fixture.context().execute(sql, []).unwrap(), 1);
+        reader.notifier().changed(Change::project_memories(PROJECT));
+    };
+    write(change);
+    let mut expected = original.clone();
+    edit_expected(&mut expected);
+    assert_eq!(answer(&reader, full.clone()).await, expected);
+    let changed_cursor =
+        json!({"project":PROJECT,"cursor":answer(&reader, first_page).await["next"]});
+    answer(&reader, changed_cursor.clone()).await;
+    assert_eq!(
+        fit(&reader, original_cursor.clone()).await.unwrap_err(),
+        pages::bad_cursor()
+    );
+
+    write(restore);
+    assert_eq!(answer(&reader, full).await, original);
+    assert_eq!(answer(&reader, original_cursor).await, original_tail);
+    assert_eq!(
+        fit(&reader, changed_cursor).await.unwrap_err(),
+        pages::bad_cursor()
+    );
+}
+
+fn first_large_candidate(reply: &mut Value) -> &mut Value {
+    let candidate = reply["candidates"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["id"] == 1)
+        .unwrap();
+    assert_eq!(candidate["state"], "left_out");
+    candidate
+}
+
+#[tokio::test]
+async fn a_cursor_refuses_a_ranking_with_only_a_changed_id() {
+    assert_cursor_isolated(
+        "UPDATE memories SET id=9 WHERE id=1",
+        "UPDATE memories SET id=1 WHERE id=9",
+        |expected| first_large_candidate(expected)["id"] = json!(9),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cursor_refuses_a_ranking_with_only_a_changed_category() {
+    assert_cursor_isolated(
+        "UPDATE memories SET origin_category='PROJECT_RULES' WHERE id=1",
+        "UPDATE memories SET origin_category='CONSTRAINTS' WHERE id=1",
+        |expected| first_large_candidate(expected)["category"] = json!("PROJECT_RULES"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cursor_refuses_a_ranking_with_only_a_changed_importance() {
+    assert_cursor_isolated(
+        "UPDATE memories SET importance=99 WHERE id=1",
+        "UPDATE memories SET importance=100 WHERE id=1",
+        |expected| first_large_candidate(expected)["importance"] = json!(99),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cursor_refuses_a_ranking_with_only_a_changed_hidden_count() {
+    assert_cursor_isolated(
+        "UPDATE memories SET owner_id='unrelated' WHERE id=5",
+        &format!("UPDATE memories SET owner_id='{PROJECT}' WHERE id=5"),
+        |expected| {
+            expected["counts"]["hidden"] = json!(expected["counts"]["hidden"].as_u64().unwrap() - 1)
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
