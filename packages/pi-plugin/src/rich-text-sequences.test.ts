@@ -1504,8 +1504,22 @@ const ALL = process.env.MC_RICH_SEQUENCES_ALL === "1";
 const TRACE = process.env.MC_RICH_SEQUENCES_TRACE === "1";
 /** Requests per sequence. */
 const LENGTH = 10;
-// The committed run: a fixed set of seeds, under a minute.
-const COMMITTED_SEEDS = Array.from({ length: 40 }, (_, index) => index + 1);
+// The committed run: a fixed set of seeds, under a minute: 40 consecutive
+// seeds, plus seeds long runs found, kept as regressions (a resent stale copy:
+// 13466, 43871; an id-less row recorded and later sent otherwise: 29767; the
+// saved-change fault's sequences, excused: 8693, 14302, 30736, 50187; an
+// ambiguous id-less drop: 8933).
+const COMMITTED_SEEDS = [
+	...Array.from({ length: 40 }, (_, index) => index + 1),
+	8693,
+	8933,
+	13466,
+	14302,
+	29767,
+	30736,
+	43871,
+	50187,
+];
 const requested = Number(process.env.MC_RICH_SEQUENCES ?? 0);
 const from = Number(process.env.MC_RICH_SEQUENCES_FROM ?? 1);
 const listed = (process.env.MC_RICH_SEQUENCES_SEEDS ?? "")
