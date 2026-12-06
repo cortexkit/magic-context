@@ -18,9 +18,16 @@ fn rank_done(probe: &Probe) -> oneshot::Receiver<()> {
     finished
 }
 
+fn hold_context(fixture: &Fixture) -> crate::context_db::ContextDb {
+    // The module keeps its context writer open before it starts fit workers.
+    // Keep it open here too, so two readers cannot race to recover the WAL index.
+    crate::context_db::ContextDb::open(&fixture.dir.path().join("context.db")).unwrap()
+}
+
 #[tokio::test]
 async fn a_rank_panic_refuses_all_attached_callers_and_two_panics_leave_the_lane_working() {
     let fixture = fit_fixture();
+    let _context = hold_context(&fixture);
     let reader = app(&fixture, settings()).await;
     let probe = reader.fit_probe(None).await;
     let kept = json!({"project":EMPTY});
@@ -164,6 +171,7 @@ async fn fit_captures_project_membership_without_any_mailbox_sql() {
 #[tokio::test]
 async fn two_ranks_hold_a_third_but_not_a_kept_drag_or_parameter_refusals() {
     let fixture = fit_fixture();
+    let _context = hold_context(&fixture);
     let reader = app(&fixture, settings()).await;
     let other = crate::route::Project {
         id: "third".into(),
