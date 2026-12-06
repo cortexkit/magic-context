@@ -1,4 +1,4 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, jest, mock, spyOn, test } from "bun:test";
 import { getCompartmentLeaseBlocker } from "../../features/magic-context/compartment-lease";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
 import {
@@ -13,6 +13,7 @@ import {
 } from "../../features/magic-context/storage-meta-persisted";
 import * as runner from "../../hooks/magic-context/compartment-runner";
 import * as exactRead from "../../hooks/magic-context/raw-exact-ordinal-read";
+import * as historianRead from "../../hooks/magic-context/raw-historian-read";
 import * as rawHistory from "../../hooks/magic-context/read-session-chunk";
 import * as v1Reader from "../../hooks/magic-context/read-session-db";
 import * as hiddenCompletion from "../hidden-completion";
@@ -20,6 +21,40 @@ import { V2StoreReaderPool } from "../store-reader";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 
 type Fixture = Awaited<ReturnType<typeof oc2ContextFixture>>;
+
+test("continues OpenCode 2 disposal when the historian reader does not stop", async () => {
+    const stop = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const create = historianRead.createV2HistorianReader;
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation((...args) => ({
+        ...create(...args),
+        stop: () => {
+            entered.resolve();
+            return stop.promise;
+        },
+    }));
+    const f = await oc2ContextFixture(10654, { area: "historian-dispose", historian: true });
+    try {
+        await f.pass();
+        expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const disposing = f.disposeHook();
+        try {
+            await entered.promise;
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+            jest.advanceTimersByTime(hiddenCompletion.DEFAULT_DISPOSE_DRAIN_MS);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
+        } finally {
+            stop.resolve();
+            jest.useRealTimers();
+            await disposing;
+        }
+    } finally {
+        reader.mockRestore();
+        await f.cleanup();
+    }
+});
 
 function captureScheduledHistorian(f: Fixture) {
     const start = runner.startCompartmentAgent;
