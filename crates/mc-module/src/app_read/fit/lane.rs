@@ -42,7 +42,7 @@ pub(in crate::app_read) fn pending() -> Refusal {
 type Channel = oneshot::Sender<Answer>;
 
 #[derive(Clone)]
-pub(in crate::app_read) struct Reply(Arc<Mutex<Wait>>);
+pub(in crate::app_read) struct Reply(Arc<Mutex<Wait>>, Instant);
 
 struct Wait {
     channel: Option<Channel>,
@@ -56,10 +56,13 @@ pub(in crate::app_read) struct Caller {
 impl Reply {
     pub(in crate::app_read) fn pair() -> (Self, Caller, oneshot::Receiver<Answer>) {
         let (tx, rx) = oneshot::channel();
-        let reply = Self(Arc::new(Mutex::new(Wait {
-            channel: Some(tx),
-            warm: false,
-        })));
+        let reply = Self(
+            Arc::new(Mutex::new(Wait {
+                channel: Some(tx),
+                warm: false,
+            })),
+            tokio::time::Instant::now().into_std(),
+        );
         (reply.clone(), Caller { reply }, rx)
     }
 
@@ -372,35 +375,24 @@ impl Shared {
     }
 
     fn resolve(&self, key: SettingsKey, sessions: Option<&Connection>) {
-        let config = {
+        let (config, now) = {
             let mut queue = self.state.lock().unwrap();
             let Some(waiters) = queue.settings.get_mut(&key) else {
                 return;
             };
             waiters.retain(|(_, reply)| reply.waiting());
-            let Some((capture, _)) = waiters.first() else {
+            let Some((capture, reply)) = waiters.first() else {
                 queue.settings.remove(&key);
                 return;
             };
-            capture.config.clone()
+            (capture.config.clone(), reply.1)
         };
-        // The managed resolver may wait for the daemon's first settings
-        // view. Leave the app mailbox free in that case as well as on a rank.
         let settings = run("settings", || {
             #[cfg(test)]
             self.probe.settings_started();
-            #[cfg(feature = "managed-settings")]
-            if config.loader().is_some_and(|loader| {
-                !loader.prepare_fit_project_settings(&key.project, super::APP_READ_DEADLINE)
-            }) {
-                return Err(pending());
-            }
-            Ok(config.resolve_for_project_with_tier_status(
-                key.root.as_deref(),
-                Some(&key.project),
-                "",
-                0,
-            ))
+            config
+                .resolve_for_fit(key.root.as_deref(), &key.project, now)
+                .ok_or_else(pending)
         });
         let waiters = self
             .state
@@ -625,8 +617,6 @@ pub(crate) struct Probe {
     pub(in crate::app_read) panic_page: std::sync::atomic::AtomicBool,
     pub(in crate::app_read) rank_done: Mutex<Option<oneshot::Sender<()>>>,
     pub(in crate::app_read) settings_resolves: std::sync::atomic::AtomicUsize,
-    #[cfg(feature = "managed-settings")]
-    pub(in crate::app_read) settings_entered: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 #[cfg(test)]
@@ -634,10 +624,6 @@ impl Probe {
     fn settings_started(&self) {
         self.settings_resolves
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(feature = "managed-settings")]
-        if let Some(entered) = self.settings_entered.lock().unwrap().take() {
-            let _ = entered.send(());
-        }
     }
 
     fn rank_done(&self) -> impl Drop + '_ {

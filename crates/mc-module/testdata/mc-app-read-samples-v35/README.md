@@ -36,7 +36,9 @@ The read does not show the current head's text or change any setting.
 - [`memories-fit-worker-session.json`](memories-fit-worker-session.json)
   refuses a worker, which has no history head.
 - [`memories-fit-not-ready.json`](memories-fit-not-ready.json) gives a retry
-  time when the ranking does not finish before the read deadline.
+  time when the ranking does not finish before the read deadline. If a
+  needed managed settings view has not arrived, the fit answers not ready
+  at once and the app asks again with the same retry rule.
 
 All JSON files from [v34](../mc-app-read-samples-v34/README.md) are
 byte-identical. `SHA256SUMS` pins the complete set in filename order.

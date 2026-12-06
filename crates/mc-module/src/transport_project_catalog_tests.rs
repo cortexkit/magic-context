@@ -115,6 +115,14 @@ async fn catalog_fixture_with_user_settings(
     advertise_projects: bool,
     user_settings: Value,
 ) -> CatalogFixture {
+    settings_fixture(advertise_projects, user_settings, false).await
+}
+
+async fn settings_fixture(
+    advertise_projects: bool,
+    user_settings: Value,
+    known_fit_project: bool,
+) -> CatalogFixture {
     let dir = tempfile::tempdir().unwrap();
     let connection = dir.path().join("connection.json");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -131,6 +139,17 @@ async fn catalog_fixture_with_user_settings(
         daemon_ver: "test".into(),
     };
     subc_transport::connection_file::write_atomic(&connection, &info).unwrap();
+    let store = known_fit_project.then(|| {
+        let path = dir.path().join("sessions.db");
+        let store = crate::store::Store::open(&path).unwrap();
+        store.save(&SessionRef::new("old-runner", "old-harness", "old-session"), &crate::store::Durable::default()).unwrap();
+        // A prior process knew the project, without a Setup in this process.
+        rusqlite::Connection::open(path).unwrap().execute(
+            "INSERT INTO memory_contexts (runner, harness, session, context) VALUES ('old-runner', 'old-harness', 'old-session', ?1)",
+            [json!({"project_id":PROJECT}).to_string()],
+        ).unwrap();
+        store
+    });
     let module = Module::new(
         SubcRunnerClient::new(
             connection.clone(),
@@ -141,7 +160,7 @@ async fn catalog_fixture_with_user_settings(
                 .managed(dir.path()),
         ),
         None,
-        None,
+        store,
     );
     let served = Handler::new(module.clone());
     let register = tokio::spawn(async move {
@@ -207,6 +226,14 @@ async fn catalog_fixture_with_user_settings(
         ConfigStatus::Active,
     );
     let handler = Handler::new(module);
+    if known_fit_project {
+        handler
+            .module
+            .config()
+            .loader()
+            .unwrap()
+            .link_fit_project_settings(handle.clone());
+    }
     handler.config_apply(view.clone()).await.unwrap();
     reply(
         &mut wire,
@@ -290,6 +317,289 @@ const APPLIES: &str = "the project's settings apply again";
 
 fn refused(message: &str) -> ConfigError {
     ConfigError::Refused(ErrorBody::new("value_invalid", message))
+}
+
+fn worker_setup() -> Vec<u8> {
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
+
+    wire::encode(
+        ops::COMPACTION_SETUP,
+        &SetupRequest::new(
+            "worker",
+            ModelRef::new("anthropic", "claude-opus-5-5"),
+            200_000,
+            1_000,
+            ProviderRules::new(SignedParts::None, EditCost::Suffix),
+            Vec::new(),
+            1,
+        ),
+    )
+}
+
+async fn project_get(wire: &mut TcpStream, project: &str) -> Frame {
+    let get = next_with_watchdog(wire).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&get.body).unwrap(),
+        json!({"op":"config.get","project_id":project})
+    );
+    get
+}
+
+async fn reply_marker(wire: &mut TcpStream) {
+    let marker = project_get(wire, "zz-marker").await;
+    // The marker is a delivery fence, not a second project refusal to log.
+    reply(
+        wire,
+        &marker,
+        FrameType::Response,
+        ConfigGetReply::new(None, None),
+    )
+    .await;
+}
+
+enum FirstCatalogAnswer {
+    View,
+    Gated,
+    NoView,
+}
+
+async fn assert_catalog_queues_while_first_refresh_is_on_wire(
+    setup_first: bool,
+    answer: FirstCatalogAnswer,
+) {
+    let mut fixture = catalog_fixture(true).await;
+    fixture.bind(3, RouteRole::Compaction, PROJECT);
+    let request = head_catalog();
+    let setup = worker_setup();
+    let view = fixture.project_view(Some(json!({"memory":{"enabled":false}})));
+    let hold = hold_catalog_clock();
+    let start = TestInstant::now();
+    let CatalogFixture {
+        handler,
+        handle,
+        wire,
+        ..
+    } = &mut fixture;
+    let call = |channel, body| handler.dispatch_at(channel, body, Instant::now(), Some(handle));
+    let mut first = if setup_first {
+        call(3, &setup).await.unwrap();
+        None
+    } else {
+        Some(Box::pin(call(1, &request)))
+    };
+    let get = match first.as_mut() {
+        Some(first) => tokio::select! {
+            biased;
+            _ = first => panic!("catalog answered before the project refresh"),
+            get = project_get(wire, PROJECT) => get,
+        },
+        None => project_get(wire, PROJECT).await,
+    };
+    let mut second = Box::pin(call(2, &request));
+    assert!(second.as_mut().now_or_never().is_none());
+    assert!(handle.refresh_project_config("zz-marker"));
+    match answer {
+        FirstCatalogAnswer::View => {
+            reply(
+                wire,
+                &get,
+                FrameType::Response,
+                ConfigGetReply::new(Some(view.clone()), None),
+            )
+            .await
+        }
+        FirstCatalogAnswer::Gated => {
+            reply(
+                wire,
+                &get,
+                FrameType::Error,
+                ErrorBody::new("config_gated", "gated for now"),
+            )
+            .await
+        }
+        FirstCatalogAnswer::NoView => {
+            reply(
+                wire,
+                &get,
+                FrameType::Response,
+                ConfigGetReply::new(None, None),
+            )
+            .await
+        }
+    }
+    let second_get = project_get(wire, PROJECT).await;
+    reply(
+        wire,
+        &second_get,
+        FrameType::Response,
+        ConfigGetReply::new(Some(view), None),
+    )
+    .await;
+    reply_marker(wire).await;
+    assert_memory_tool(second.await, false);
+    if let Some(first) = first {
+        assert_memory_tool(first.await, false);
+    }
+    assert_eq!(TestInstant::now(), start);
+    drop(hold);
+}
+
+#[tokio::test]
+async fn setup_then_catalog_sends_two_refreshes() {
+    assert_catalog_queues_while_first_refresh_is_on_wire(true, FirstCatalogAnswer::View).await;
+}
+
+#[tokio::test]
+async fn two_catalogs_send_two_refreshes() {
+    assert_catalog_queues_while_first_refresh_is_on_wire(false, FirstCatalogAnswer::View).await;
+}
+
+#[tokio::test]
+async fn catalog_uses_second_refresh_immediately_after_config_gated() {
+    assert_catalog_queues_while_first_refresh_is_on_wire(true, FirstCatalogAnswer::Gated).await;
+}
+
+#[tokio::test]
+async fn catalog_uses_second_refresh_immediately_after_no_view() {
+    assert_catalog_queues_while_first_refresh_is_on_wire(true, FirstCatalogAnswer::NoView).await;
+}
+
+async fn fit_settings_fixture() -> CatalogFixture {
+    let fixture = settings_fixture(
+        true,
+        json!({"memory":{"enabled":false,"injection_budget_tokens":733}}),
+        true,
+    )
+    .await;
+    fixture.bind(3, RouteRole::Compaction, PROJECT);
+    fixture
+}
+
+async fn fit_limit(handler: &Handler) -> Result<Value, Refusal> {
+    handler
+        .module
+        .app_request("memories.fit", json!({"project":PROJECT}))
+        .await
+        .map(|response| response["limit"].clone())
+}
+
+#[tokio::test]
+async fn linked_fit_reads_project_settings_and_receives_gate_refusals() {
+    let mut fixture = fit_settings_fixture().await;
+    let view = fixture.project_view(Some(
+        json!({"memory":{"enabled":false,"injection_budget_tokens":1733}}),
+    ));
+    let hold = hold_catalog_clock();
+    let CatalogFixture {
+        handler,
+        handle,
+        wire,
+        ..
+    } = &mut fixture;
+    assert_eq!(fit_limit(handler).await.unwrap_err().code, "transient");
+    let get = project_get(wire, PROJECT).await;
+    assert!(handle.refresh_project_config("zz-marker"));
+    reply(
+        wire,
+        &get,
+        FrameType::Error,
+        ErrorBody::new("config_gated", "gated for now"),
+    )
+    .await;
+    reply_marker(wire).await;
+    assert_eq!(
+        fit_limit(handler).await.unwrap(),
+        json!({"tokens":733,"source":"setting_without_project_folder"})
+    );
+    // Setup can still request settings during the Simulator's backoff.
+    handler
+        .dispatch_at(3, &worker_setup(), Instant::now(), Some(handle))
+        .await
+        .unwrap();
+    let get = project_get(wire, PROJECT).await;
+    assert!(handle.refresh_project_config("zz-marker"));
+    reply(
+        wire,
+        &get,
+        FrameType::Response,
+        ConfigGetReply::new(Some(view), None),
+    )
+    .await;
+    reply_marker(wire).await;
+    assert_eq!(
+        fit_limit(handler).await.unwrap(),
+        json!({"tokens":1733,"source":"setting"})
+    );
+    drop(hold);
+}
+
+async fn assert_fit_refusal_keeps_chat_warning(setup_while_pending: bool) {
+    let mut fixture = fit_settings_fixture().await;
+    let capture = crate::test_log::capture();
+    let hold = hold_catalog_clock();
+    let CatalogFixture {
+        handler,
+        handle,
+        wire,
+        ..
+    } = &mut fixture;
+    let setup = worker_setup();
+    let error = ErrorBody::new("value_invalid", "project settings are malformed");
+    assert_eq!(fit_limit(handler).await.unwrap_err().code, "transient");
+    let get = project_get(wire, PROJECT).await;
+    if setup_while_pending {
+        handler
+            .dispatch_at(3, &setup, Instant::now(), Some(handle))
+            .await
+            .unwrap();
+    } else {
+        assert!(handle.refresh_project_config("zz-marker"));
+    }
+    reply(wire, &get, FrameType::Error, &error).await;
+    if !setup_while_pending {
+        reply_marker(wire).await;
+        assert_eq!(capture.count(IGNORED), 1, "{}", capture.text());
+        handler
+            .dispatch_at(3, &setup, Instant::now(), Some(handle))
+            .await
+            .unwrap();
+    }
+    let after_setup = project_get(wire, PROJECT).await;
+    assert!(handle.refresh_project_config("zz-marker"));
+    reply(wire, &after_setup, FrameType::Error, &error).await;
+    reply_marker(wire).await;
+    let logs = capture.text();
+    let warnings: Vec<_> = logs
+        .lines()
+        .filter(|line| {
+            line.contains("WARN") && (line.contains(IGNORED) || line.contains("memory fit"))
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{logs}");
+    for expected in [
+        IGNORED,
+        PROJECT,
+        "value_invalid",
+        "project settings are malformed",
+    ] {
+        assert!(warnings[0].contains(expected), "missing {expected}: {logs}");
+    }
+    assert_eq!(
+        fit_limit(handler).await.unwrap(),
+        json!({"tokens":733,"source":"setting_without_project_folder"})
+    );
+    drop(hold);
+}
+
+#[tokio::test]
+async fn fit_then_setup_before_refusal_keeps_the_base_warning() {
+    assert_fit_refusal_keeps_chat_warning(true).await;
+}
+
+#[tokio::test]
+async fn fit_only_refusal_logs_once_and_later_setup_deduplicates() {
+    assert_fit_refusal_keeps_chat_warning(false).await;
 }
 
 #[tokio::test]

@@ -489,8 +489,8 @@ async fn a_held_rank_leaves_reads_and_activation_free_and_attaches_dragging_limi
 }
 
 #[cfg(feature = "managed-settings")]
-#[tokio::test]
-async fn a_first_managed_settings_view_does_not_hold_the_mailbox() {
+#[tokio::test(start_paused = true)]
+async fn a_pending_user_view_answers_not_ready_without_holding_the_mailbox() {
     use subc_client_rs::config::{ConfigStatus, ConfigView};
 
     let fixture = fit_fixture();
@@ -504,13 +504,12 @@ async fn a_first_managed_settings_view_does_not_hold_the_mailbox() {
         dreamer: None,
         gate: Arc::default(),
     });
-    let probe = reader.fit_probe(None).await;
-    let (begin, entered) = oneshot::channel();
-    *probe.settings_entered.lock().unwrap() = Some(begin);
     let params = json!({"project":PROJECT});
-    let (reply, _caller, first) = fit::Reply::pair();
-    reader.tx.send(Command::Fit(params.clone(), reply)).unwrap();
-    entered.await.unwrap();
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        fit_work(&reader, params.clone()).await.unwrap_err(),
+        fit::pending()
+    );
     assert_eq!(
         reader
             .read("memories.stats", json!({"level":"global"}))
@@ -518,10 +517,11 @@ async fn a_first_managed_settings_view_does_not_hold_the_mailbox() {
             .unwrap()["total"],
         1
     );
-    let (reply, _caller, repeat) = fit::Reply::pair();
-    reader.tx.send(Command::Fit(params, reply)).unwrap();
-    assert_eq!(reader.fit_stats().await, (0, 1, 0, 0));
-    assert_eq!(probe.settings_resolves.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fit_work(&reader, params.clone()).await.unwrap_err(),
+        fit::pending()
+    );
+    assert_eq!(tokio::time::Instant::now(), start);
     let crate::config::Config::Files(loader) = &*config else {
         unreachable!()
     };
@@ -534,11 +534,45 @@ async fn a_first_managed_settings_view_does_not_hold_the_mailbox() {
             ConfigStatus::Active,
         ))
         .unwrap();
-    for response in [first, repeat] {
-        assert_eq!(response.await.unwrap().unwrap()["limit"]["tokens"], 733);
-    }
-    assert_eq!(probe.settings_resolves.load(Ordering::SeqCst), 1);
-    assert_eq!(probe.builds.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fit_work(&reader, params).await.unwrap()["limit"]["tokens"],
+        733
+    );
+}
+
+#[cfg(feature = "managed-settings")]
+#[tokio::test(start_paused = true)]
+async fn a_silent_user_view_reaches_the_base_default_deadline_without_waiting() {
+    let fixture = fit_fixture();
+    let reader = app(&fixture, settings()).await;
+    let dir = fixture.dir.path();
+    let blank = crate::config::Loader::with_user_path(dir.join("unused.json"));
+    let default_budget = blank.resolve(None, "", 0).memory_budget_tokens;
+    let config = Arc::new(crate::config::Config::Files(blank.managed(dir)));
+    reader.attach(sessions::Attachment {
+        config: config.clone(),
+        dreamer: None,
+        gate: Arc::default(),
+    });
+    let params = json!({"project":PROJECT});
+    assert_eq!(
+        fit_work(&reader, params.clone()).await.unwrap_err(),
+        fit::pending()
+    );
+    tokio::time::advance(std::time::Duration::from_millis(4_999)).await;
+    assert_eq!(
+        fit_work(&reader, params.clone()).await.unwrap_err(),
+        fit::pending()
+    );
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    assert_eq!(
+        fit_work(&reader, params).await.unwrap()["limit"],
+        json!({"tokens":default_budget,"source":"setting_without_project_folder"})
+    );
+    assert!(matches!(
+        config.settings_source(),
+        crate::config::SettingsSource::Defaults
+    ));
 }
 
 #[tokio::test]

@@ -76,9 +76,12 @@ async fn file_settings_keep_the_same_replies_with_and_without_a_folder() {
 #[cfg(feature = "managed-settings")]
 mod managed {
     use super::*;
+    use crate::app_read::fixture_tests::FORMS;
     use subc_client_rs::config::{
-        ConfigError, ConfigLayer, ConfigLayerSnapshot, ConfigStatus, ConfigView,
+        ConfigAvailability, ConfigError, ConfigLayer, ConfigLayerSnapshot, ConfigState,
+        ConfigStatus, ConfigView,
     };
+    use tokio::time::{self, Instant as TestInstant};
 
     fn config(fixture: &Fixture) -> Arc<Config> {
         let dir = fixture.dir.path();
@@ -96,20 +99,22 @@ mod managed {
     }
 
     fn apply_project(config: &Config, project_layer: Value) {
-        let layers = [
-            (ConfigLayer::User, memory_settings(USER_BUDGET)),
-            (ConfigLayer::Project, project_layer),
-        ]
-        .into_iter()
-        .map(|(layer, settings)| {
-            ConfigLayerSnapshot::file(
-                crate::MODULE_ID,
-                layer,
-                "/test/settings.jsonc",
-                Some(serde_json::to_vec(&settings).unwrap()),
-            )
-        })
-        .collect();
+        apply_project_for(config, PROJECT, Some(project_layer));
+    }
+
+    fn apply_project_for(config: &Config, id: &str, project_layer: Option<Value>) {
+        let layers = [(ConfigLayer::User, memory_settings(USER_BUDGET))]
+            .into_iter()
+            .chain(project_layer.map(|layer| (ConfigLayer::Project, layer)))
+            .map(|(layer, settings)| {
+                ConfigLayerSnapshot::file(
+                    crate::MODULE_ID,
+                    layer,
+                    "/test/settings.jsonc",
+                    Some(serde_json::to_vec(&settings).unwrap()),
+                )
+            })
+            .collect();
         let mut view = ConfigView::new(
             1,
             json!({}),
@@ -117,7 +122,7 @@ mod managed {
             layers,
             ConfigStatus::Unstamped,
         );
-        view.project_id = Some(PROJECT.into());
+        view.project_id = Some(id.into());
         config.loader().unwrap().config_apply(&view).unwrap();
     }
 
@@ -198,178 +203,307 @@ mod managed {
         receive
     }
 
-    fn pending_fit(reader: &AppRead) -> tokio::task::JoinHandle<Result<Value, Refusal>> {
-        let reader = reader.clone();
-        tokio::spawn(async move { fit(&reader, json!({"project":PROJECT})).await })
+    fn assert_refresh(refreshes: &mut Refreshes) {
+        let (id, thread) = refreshes
+            .try_recv()
+            .expect("fit queued a refresh before answering");
+        assert_eq!(id, PROJECT);
+        assert!(
+            thread
+                .as_deref()
+                .is_some_and(|name| name.starts_with("mc-fit-")),
+            "project refresh ran on {thread:?}"
+        );
     }
 
-    fn fit_without_caller_timer(
-        reader: &AppRead,
-    ) -> tokio::task::JoinHandle<Result<Value, Refusal>> {
-        let reader = reader.clone();
-        tokio::spawn(async move { fit_work(&reader, json!({"project":PROJECT})).await })
-    }
-
-    async fn queued(
-        task: &mut tokio::task::JoinHandle<Result<Value, Refusal>>,
-        refreshes: &mut Refreshes,
-    ) {
-        tokio::select! {
-            biased;
-            answer = task => panic!("fit answered before requesting the project view: {answer:?}"),
-            request = refreshes.recv() => {
-                let (id, thread) = request.unwrap();
-                assert_eq!(id, PROJECT);
-                assert!(thread.as_deref().is_some_and(|name| name.starts_with("mc-fit-")), "project refresh ran on {thread:?}");
-            },
-        }
-    }
-
-    #[tokio::test]
-    async fn a_held_project_refresh_times_out_but_does_not_hold_other_reads() {
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_project_answers_not_ready_at_once_and_keeps_other_reads_free() {
         let fixture = fit_fixture();
         let config = config(&fixture);
         let mut refreshes = refreshes(&config);
+        apply_project_for(&config, FORMS, Some(memory_settings(PROJECT_BUDGET)));
         let reader = reader(&fixture, config.clone(), false).await;
-        let mut first = pending_fit(&reader);
-        queued(&mut first, &mut refreshes).await;
+        let start = TestInstant::now();
+        let params = json!({"project":PROJECT});
+        assert_eq!(
+            fit_work(&reader, params.clone()).await.unwrap_err(),
+            fit::pending()
+        );
+        assert_eq!(TestInstant::now(), start);
+        assert_refresh(&mut refreshes);
+        let loader = config.loader().unwrap();
+        assert_eq!(loader.fit_project_records(), 1);
         let page = reader
             .read("memories.page", json!({"level":"project","owner":PROJECT}))
             .await
             .unwrap();
         assert_eq!(page["owner"], PROJECT);
-        assert!(!first.is_finished());
-
-        tokio::time::pause();
-        tokio::time::advance(APP_READ_DEADLINE).await;
-        assert_eq!(first.await.unwrap().unwrap_err(), fit::pending());
-        // Even separate resolves after the first deadline share the outstanding
-        // request; the daemon has not answered any of them yet.
-        for _ in 0..4 {
-            let result = fit_work(&reader, json!({"project":PROJECT})).await;
-            assert_eq!(result.unwrap_err(), fit::pending());
-            assert!(refreshes.try_recv().is_err());
-        }
-        tokio::time::resume();
-
-        apply_project(&config, memory_settings(PROJECT_BUDGET));
-        let result = answer(&reader, json!({"project":PROJECT})).await;
+        assert!(reader.read("memories.get", json!({"id":1})).await.is_ok());
+        assert!(reader.read("dreamer.status", params.clone()).await.is_ok());
+        let other = fit_work(&reader, json!({"project":FORMS})).await.unwrap();
         assert_eq!(
-            result["limit"],
+            other["limit"],
+            json!({"tokens":PROJECT_BUDGET,"source":"setting"})
+        );
+        assert_eq!(TestInstant::now(), start);
+        for _ in 0..4 {
+            assert_eq!(
+                fit_work(&reader, params.clone()).await.unwrap_err(),
+                fit::pending()
+            );
+        }
+        assert!(refreshes.try_recv().is_err());
+        apply_project(&config, memory_settings(PROJECT_BUDGET));
+        assert_eq!(loader.fit_project_records(), 0);
+        assert_eq!(
+            fit_work(&reader, params).await.unwrap()["limit"],
             json!({"tokens":PROJECT_BUDGET,"source":"setting"})
         );
         assert!(refreshes.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_without_project_support_sends_no_fit_refresh() {
+        let fixture = fit_fixture();
+        let config = config(&fixture);
+        let mut refreshes = refreshes(&config);
+        let loader = config.loader().unwrap();
+        loader.on_config_error(&ConfigError::Refused(subc_protocol::ErrorBody::new(
+            "capability_not_advertised",
+            "no project settings",
+        )));
+        let reader = reader(&fixture, config.clone(), false).await;
+        let start = TestInstant::now();
+        assert_eq!(
+            fit_work(&reader, json!({"project":PROJECT})).await.unwrap()["limit"],
+            fallback()
+        );
+        assert_eq!(TestInstant::now(), start);
+        assert!(refreshes.try_recv().is_err());
+        assert_eq!(loader.fit_project_records(), 0);
     }
 
     #[tokio::test]
-    async fn simultaneous_fits_and_setup_share_the_pending_project_refresh() {
+    async fn unknown_projects_and_unsolicited_errors_create_no_fit_record() {
         let fixture = fit_fixture();
         let config = config(&fixture);
         let mut refreshes = refreshes(&config);
+        let loader = config.loader().unwrap();
         let reader = reader(&fixture, config.clone(), false).await;
-        let mut first = pending_fit(&reader);
-        queued(&mut first, &mut refreshes).await;
-        let mut later = Vec::new();
-        for _ in 0..4 {
-            let (reply, caller, pending) = fit::Reply::pair();
-            reader
-                .tx
-                .send(Command::Fit(json!({"project":PROJECT}), reply))
-                .unwrap();
-            later.push((caller, pending));
-        }
-        assert!(config.loader().unwrap().queue_fit_test_setup(PROJECT));
-        reader.session_seen(
-            &head(),
-            &crate::route::Project {
-                id: PROJECT.into(),
-                root: fixture.dir.path().display().to_string(),
-            },
-            "head",
-        );
-        let (reply, caller, rooted) = fit::Reply::pair();
-        reader
-            .tx
-            .send(Command::Fit(json!({"project":PROJECT}), reply))
-            .unwrap();
-        later.push((caller, rooted));
-        reader.fit_stats().await;
-        assert!(refreshes.try_recv().is_err());
-
-        apply_project(&config, memory_settings(PROJECT_BUDGET));
-        let first = first.await.unwrap().unwrap();
         assert_eq!(
-            first["limit"],
-            json!({"tokens":PROJECT_BUDGET,"source":"setting"})
+            fit_work(&reader, unknown_project()).await.unwrap_err().code,
+            "project_unknown"
         );
-        for (_caller, pending) in later {
-            assert_eq!(pending.await.unwrap().unwrap()["limit"], first["limit"]);
-        }
+        loader.on_project_config_error(PROJECT.into(), ConfigError::Timeout);
+        assert_eq!(loader.fit_project_records(), 0);
         assert!(refreshes.try_recv().is_err());
     }
 
-    async fn assert_refresh_backoff(code: &str, retry_ms: Option<u64>) {
+    fn fallback() -> Value {
+        json!({"tokens":USER_BUDGET,"source":"setting_without_project_folder"})
+    }
+
+    async fn assert_refresh_backoff(fail: impl FnOnce(&Loader)) {
         let fixture = fit_fixture();
         let config = config(&fixture);
         let mut refreshes = refreshes(&config);
         let reader = reader(&fixture, config.clone(), false).await;
-        let mut initial = fit_without_caller_timer(&reader);
-        queued(&mut initial, &mut refreshes).await;
-        let logs = crate::test_log::capture();
-        tokio::time::pause();
-        // Advance only explicitly while the fit's OS thread finishes its wait.
-        let (release_clock, held) = mpsc::channel::<()>();
-        let clock = tokio::task::spawn_blocking(move || {
-            let _ = held.recv();
-        });
-        let reject = || {
-            let mut error = subc_protocol::ErrorBody::new(code, "project settings not available");
-            if let Some(ms) = retry_ms {
-                error = error.with_detail(json!({"retry_after_ms":ms}));
-            }
-            config
-                .loader()
-                .unwrap()
-                .on_project_config_error(PROJECT.into(), ConfigError::Refused(error));
-        };
-        let fallback = json!({"tokens":USER_BUDGET,"source":"setting_without_project_folder"});
-        reject();
-        assert_eq!(initial.await.unwrap().unwrap()["limit"], fallback);
-        tokio::time::advance(std::time::Duration::from_millis(
-            retry_ms.unwrap_or(60_000) - 1,
-        ))
+        let params = json!({"project":PROJECT});
+        assert_eq!(
+            fit_work(&reader, params.clone()).await.unwrap_err(),
+            fit::pending()
+        );
+        assert_refresh(&mut refreshes);
+        fail(config.loader().unwrap());
+        time::advance(std::time::Duration::from_millis(59_999)).await;
+        for _ in 0..4 {
+            assert_eq!(
+                fit_work(&reader, params.clone()).await.unwrap()["limit"],
+                fallback()
+            );
+        }
+        assert!(refreshes.try_recv().is_err());
+        time::advance(std::time::Duration::from_millis(1)).await;
+        for _ in 0..4 {
+            assert_eq!(
+                fit_work(&reader, params.clone()).await.unwrap()["limit"],
+                fallback()
+            );
+        }
+        assert_refresh(&mut refreshes);
+        assert!(refreshes.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_refresh_uses_user_settings_during_backoff() {
+        assert_refresh_backoff(|loader| {
+            loader.on_project_config_error(
+                PROJECT.into(),
+                ConfigError::Refused(subc_protocol::ErrorBody::new(
+                    "value_invalid",
+                    "project refused",
+                )),
+            )
+        })
         .await;
-        let cached = tokio::select! {
-            request = refreshes.recv() => panic!("fit retried before the refusal's retry time: {request:?}"),
-            result = fit_work(&reader, json!({"project":PROJECT})) => result.unwrap(),
-        };
-        assert_eq!(cached["limit"], fallback);
-        assert!(refreshes.try_recv().is_err());
-
-        tokio::time::advance(std::time::Duration::from_millis(1)).await;
-        let mut retry = fit_without_caller_timer(&reader);
-        queued(&mut retry, &mut refreshes).await;
-        reject();
-        assert_eq!(retry.await.unwrap().unwrap()["limit"], fallback);
-        drop(release_clock);
-        clock.await.unwrap();
-        let warnings: Vec<_> = logs
-            .text()
-            .lines()
-            .filter(|line| line.contains("memory fit could not read project settings"))
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(warnings.len(), 1, "{}", logs.text());
-        assert!(warnings[0].contains("WARN") && warnings[0].contains(code));
     }
 
-    #[tokio::test]
-    async fn a_project_refresh_refusal_uses_the_daemons_retry_time() {
-        assert_refresh_backoff("value_invalid", Some(10_000)).await;
+    #[tokio::test(start_paused = true)]
+    async fn protocol_error_uses_user_settings_during_backoff() {
+        assert_refresh_backoff(|loader| {
+            loader.on_project_config_error(
+                PROJECT.into(),
+                ConfigError::Protocol("missing view".into()),
+            )
+        })
+        .await;
     }
 
-    #[tokio::test]
-    async fn an_unsupported_project_refresh_backs_off_for_sixty_seconds() {
-        assert_refresh_backoff("capability_not_advertised", None).await;
+    #[tokio::test(start_paused = true)]
+    async fn transport_error_uses_user_settings_during_backoff() {
+        assert_refresh_backoff(|loader| {
+            loader.on_project_config_error(PROJECT.into(), ConfigError::ConnectionClosed)
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sdk_timeout_uses_user_settings_during_backoff() {
+        assert_refresh_backoff(|loader| {
+            loader.on_project_config_error(PROJECT.into(), ConfigError::Timeout)
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_apply_uses_user_settings_during_backoff() {
+        assert_refresh_backoff(|loader| {
+            let mut view = ConfigView::new(
+                1,
+                json!({}),
+                Default::default(),
+                vec![ConfigLayerSnapshot::file(
+                    crate::MODULE_ID,
+                    ConfigLayer::Project,
+                    "/test/settings.jsonc",
+                    Some(b"{".to_vec()),
+                )],
+                ConfigStatus::Unstamped,
+            );
+            view.project_id = Some(PROJECT.into());
+            let reasons = loader.config_apply(&view).unwrap_err();
+            loader.on_project_config_state(
+                PROJECT,
+                &ConfigState::Failed {
+                    view: ConfigAvailability::NoApprovedConfig,
+                    reasons,
+                },
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gate_refusals_use_user_settings_during_backoff() {
+        for code in ["config_gated", "not_delivery_target", "anchor_pending"] {
+            let refusal = subc_protocol::ErrorBody::new(code, "project settings not available");
+            let view = ConfigAvailability::NoApprovedConfig;
+            let state = match code {
+                "config_gated" => ConfigState::ConfigGated { view, refusal },
+                "not_delivery_target" => ConfigState::NotDeliveryTarget { view, refusal },
+                _ => ConfigState::AnchorPending { view, refusal },
+            };
+            assert_refresh_backoff(|loader| loader.on_project_config_state(PROJECT, &state)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_cannot_be_queued_answers_not_ready_then_backs_off() {
+        let fixture = fit_fixture();
+        let config = config(&fixture);
+        let refreshes = refreshes(&config);
+        drop(refreshes);
+        let reader = reader(&fixture, config, false).await;
+        let params = json!({"project":PROJECT});
+        let start = TestInstant::now();
+        assert_eq!(
+            fit_work(&reader, params.clone()).await.unwrap_err(),
+            fit::pending()
+        );
+        assert_eq!(
+            fit_work(&reader, params).await.unwrap()["limit"],
+            fallback()
+        );
+        assert_eq!(TestInstant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_labels_follow_the_view_not_the_folder_and_keep_override() {
+        for seen in [false, true] {
+            for state in [
+                "no_link",
+                "pending",
+                "project",
+                "empty",
+                "no_project_layer",
+                "refused",
+                "unsupported",
+            ] {
+                let fixture = fit_fixture();
+                let config = config(&fixture);
+                let loader = config.loader().unwrap();
+                let mut refreshes = (state != "no_link").then(|| refreshes(&config));
+                match state {
+                    "project" => apply_project(&config, memory_settings(PROJECT_BUDGET)),
+                    "empty" => apply_project(&config, json!({})),
+                    "no_project_layer" => apply_project_for(&config, PROJECT, None),
+                    "refused" => loader.on_project_config_error(
+                        PROJECT.into(),
+                        ConfigError::Refused(subc_protocol::ErrorBody::new(
+                            "value_invalid",
+                            "cannot read project",
+                        )),
+                    ),
+                    "unsupported" => {
+                        loader.on_config_error(&ConfigError::Refused(
+                            subc_protocol::ErrorBody::new(
+                                "capability_not_advertised",
+                                "no project settings",
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+                let reader = reader(&fixture, config.clone(), seen).await;
+                for override_budget in [None, Some(2222)] {
+                    let mut params = json!({"project":PROJECT});
+                    if let Some(tokens) = override_budget {
+                        params["budget_tokens"] = json!(tokens);
+                    }
+                    let result = fit_work(&reader, params).await;
+                    if state == "pending" {
+                        assert_eq!(result.unwrap_err(), fit::pending());
+                    } else {
+                        let expected = match (state, override_budget) {
+                            (_, Some(tokens)) => json!({"tokens":tokens,"source":"override"}),
+                            ("project", None) => {
+                                json!({"tokens":PROJECT_BUDGET,"source":"setting"})
+                            }
+                            ("empty" | "no_project_layer", None) => {
+                                json!({"tokens":USER_BUDGET,"source":"setting"})
+                            }
+                            _ => fallback(),
+                        };
+                        assert_eq!(result.unwrap()["limit"], expected, "{state}, folder {seen}");
+                    }
+                }
+                if let Some(refreshes) = &mut refreshes {
+                    if state == "pending" {
+                        assert_refresh(refreshes);
+                    }
+                    assert!(refreshes.try_recv().is_err(), "{state}, folder {seen}");
+                }
+            }
+        }
     }
 }

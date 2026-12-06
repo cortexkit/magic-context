@@ -173,6 +173,7 @@ Otherwise the read uses the current project setting.
   `setting_without_project_folder` when it could not. Managed settings are
   looked up by project ID; with local files, the module needs the project's
   folder. A project tier can count as consulted even if it sets no limit.
+  If the daemon cannot supply a project view, the fit uses the user settings.
 - `tokenizer` gives `kind` (`exact` or `estimate`) and `model` (or null).
 - `pool` gives the shared total, the fixed user-profile share, each level's
   minimum, and the allowance for new and changed memories. `used_tokens`
@@ -209,9 +210,11 @@ again without it. An unknown project gives `project_unknown`. A bad budget
 or a session of another project or without a history head gives
 `invalid_params`. A missing session, or a session that a move to another harness or computer
 holds at that moment, gives the
-same refusal as other session reads. If a managed project view or the
-selection is not ready, the read returns `transient` with `retry_after_ms`
-in the refusal detail. Try again after that time.
+same refusal as other session reads.
+
+While the fit needs a managed settings view that has not arrived, it answers
+not ready at once and the app asks again. The refusal is `transient` with
+`retry_after_ms` in its detail, as when a selection outlasts the read deadline.
 
 ## Settings
 

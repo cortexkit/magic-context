@@ -139,6 +139,7 @@ impl Config {
 
     /// Resolve settings and report whether the project tier was consulted in
     /// the same lookup. A managed view counts even if its project layer is empty.
+    /// Fixed test settings keep their historical folder-based label and read no project tier.
     pub(crate) fn resolve_for_project_with_tier_status(
         &self,
         project_root: Option<&str>,
@@ -168,6 +169,21 @@ impl Config {
                 )
             }
         }
+    }
+
+    /// Fit must not hold its input worker while the daemon prepares any tier.
+    pub(crate) fn resolve_for_fit(
+        &self,
+        root: Option<&str>,
+        id: &str,
+        _now: std::time::Instant,
+    ) -> Option<(Settings, bool)> {
+        #[cfg(feature = "managed-settings")]
+        if let Some(loader) = self.loader().filter(|loader| loader.managed.is_some()) {
+            let (tiers, consulted) = loader.managed_fit_tiers(id, _now)?;
+            return Some((loader.resolve_tiers(tiers, "", 0), consulted));
+        }
+        Some(self.resolve_for_project_with_tier_status(root, Some(id), "", 0))
     }
 
     /// Resolve the settings an app can report without waiting for a view.
