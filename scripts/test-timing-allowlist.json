@@ -8,8 +8,8 @@
     "reason": "The CLI must avoid reading the huge sparse store or walking the private tree, but it exposes no portable count of the reads and directory visits."
   },
   "crates/mc-module/tests/registration_live.rs": {
-    "elapsed-bound": 3,
-    "reason": "The live daemon must acknowledge binds and serve health and route requests through registration, but the fixture cannot hold the live binds at a known phase or drive the upstream deadlines."
+    "elapsed-bound": 1,
+    "reason": "The live tool.catalog read checks the module's frame handler; the fixture has no event it can hold that would establish when this standalone read should complete."
   },
   "packages/e2e-tests/tests/idle-ttl-pending-drops.test.ts": {
     "sleep-before-assert": 1,

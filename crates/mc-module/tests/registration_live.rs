@@ -11,10 +11,10 @@
 //! would time every bind out, and every outbound call with it.
 //!
 //! These tests drive exactly that traffic: compaction routes opened together,
-//! a health probe while their binds are in flight and another after them, a
-//! catalog read on a tool route, and a Setup that makes ck-mc call the
-//! session's runner back on a route of its own. Each answer must arrive well
-//! inside the daemon's own budget.
+//! a health probe as those routes open and another after them, and a catalog
+//! read on a tool route. A Setup makes ck-mc call the session's runner back
+//! on a route of its own; the test withholds the runner's answer until both
+//! Setup and a health probe have answered.
 //!
 //! Each test boots its own daemon in this process, with its data, runtime,
 //! config and module homes, and ck-mc's stores, fenced into a scratch
@@ -45,7 +45,7 @@ use subc_protocol::{
 };
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 /// The module id ck-mc serves as, and the one its routes name.
@@ -59,14 +59,11 @@ const HARNESS: &str = "registration-live";
 /// How many compaction routes open at once, as runners reconnecting after a
 /// restart open them.
 const ROUTES: usize = 4;
-/// The daemon allows a module 12 s to acknowledge `route.bind` and 5 s to
-/// answer `health.check`. A module whose frame reader never waits on its own
-/// handlers answers in milliseconds; this bound leaves ample room for a
-/// loaded build machine while staying far below the point where queued binds
-/// start timing out.
+/// A latency bound for standalone operations where the fixture cannot
+/// hold the module's work at a known step. The daemon enforces its own
+/// deadlines for `route.bind` and `health.check`.
 const ANSWER_BUDGET: Duration = Duration::from_secs(2);
-/// A generous bound that only detects a wait that never ends. Timing claims
-/// are [`ANSWER_BUDGET`]'s.
+/// A watchdog for waits that otherwise have no test deadline.
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
 fn control_flags() -> Flags {
@@ -172,12 +169,37 @@ fn runner_manifest() -> ModuleManifest {
         .build()
 }
 
+type Outgoing = (Frame, Option<oneshot::Sender<()>>);
+
+/// Withhold the first reply without blocking the runner's frame reader.
+/// The test can observe that the reply has not been sent before releasing it.
+struct HeldCall {
+    reply: Option<Frame>,
+    replies: mpsc::UnboundedSender<Outgoing>,
+}
+
+impl HeldCall {
+    async fn release(&mut self) {
+        let (sent, written) = oneshot::channel();
+        self.replies
+            .send((
+                self.reply.take().expect("the runner call is held"),
+                Some(sent),
+            ))
+            .expect("the runner writer is open");
+        timeout(HANG_GUARD, written)
+            .await
+            .expect("the runner writes the released reply before teardown")
+            .expect("the runner writer is open");
+    }
+}
+
 /// The runner, registered by this test with the nonce the daemon handed its
-/// launched stand-in. It acknowledges every bind and records each one,
-/// answers health, and refuses every request on a route, so a call ck-mc
-/// makes back is answered at once rather than left to time out.
+/// launched stand-in. It acknowledges binds, answers health, and refuses
+/// route calls, holding the first refusal until the test releases it.
 struct Registered {
     binds: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+    first_call: tokio::sync::Mutex<oneshot::Receiver<HeldCall>>,
 }
 
 impl Registered {
@@ -212,16 +234,21 @@ impl Registered {
             String::from_utf8_lossy(&ack.body)
         );
         let (mut reader, mut writer_half) = tokio::io::split(stream);
-        let (replies, mut outgoing) = mpsc::unbounded_channel::<Frame>();
+        let (replies, mut outgoing) = mpsc::unbounded_channel::<Outgoing>();
         let (bound, binds) = mpsc::unbounded_channel();
+        let (first_call_arrived, first_call) = oneshot::channel();
         tokio::spawn(async move {
-            while let Some(frame) = outgoing.recv().await {
+            while let Some((frame, sent)) = outgoing.recv().await {
                 if write_frame(&mut writer_half, &frame).await.is_err() {
                     break;
+                }
+                if let Some(sent) = sent {
+                    let _ = sent.send(());
                 }
             }
         });
         tokio::spawn(async move {
+            let mut first_call_arrived = Some(first_call_arrived);
             while let Ok(Some(frame)) = read_frame(&mut reader).await {
                 let header = frame.header;
                 let reply = match (header.ty, header.channel) {
@@ -274,13 +301,24 @@ impl Registered {
                     body,
                 )
                 .unwrap();
-                if replies.send(reply).is_err() {
+                if let Some(arrived) = first_call_arrived
+                    .take_if(|_| header.ty == FrameType::Request && header.channel != 0)
+                {
+                    let held = HeldCall {
+                        reply: Some(reply),
+                        replies: replies.clone(),
+                    };
+                    let _ = arrived.send(held);
+                    continue;
+                }
+                if replies.send((reply, None)).is_err() {
                     break;
                 }
             }
         });
         Self {
             binds: tokio::sync::Mutex::new(binds),
+            first_call: tokio::sync::Mutex::new(first_call),
         }
     }
 }
@@ -632,7 +670,7 @@ async fn serves_binds_health_and_outbound_routes(registration_channel: bool) {
     let probe = {
         let fixture = Arc::clone(&fixture);
         tokio::spawn(async move {
-            // Let the binds reach the module first, so the probe queues behind them.
+            // Give the route opens a head start; the binds are not observable before acknowledgement.
             sleep(Duration::from_millis(100)).await;
             fixture.health().await
         })
@@ -725,14 +763,23 @@ async fn serves_binds_health_and_outbound_routes(registration_channel: bool) {
         1,
     );
     let started = Instant::now();
-    let reply = route_call(
-        client,
-        *channel,
-        *epoch,
-        101,
-        wire::encode(ops::COMPACTION_SETUP, &setup),
+    let reply = timeout(
+        HANG_GUARD,
+        route_call(
+            client,
+            *channel,
+            *epoch,
+            101,
+            wire::encode(ops::COMPACTION_SETUP, &setup),
+        ),
     )
-    .await;
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "compaction.setup did not answer while ck-mc's call to the runner was held\n{}",
+            fixture.captured_logs()
+        )
+    });
     let elapsed = started.elapsed();
     eprintln!("{path} launch: compaction.setup answered in {elapsed:?}");
     assert_eq!(
@@ -740,10 +787,6 @@ async fn serves_binds_health_and_outbound_routes(registration_channel: bool) {
         FrameType::Response,
         "compaction.setup: {}",
         String::from_utf8_lossy(&reply.body)
-    );
-    assert!(
-        elapsed < ANSWER_BUDGET,
-        "compaction.setup answered only after {elapsed:?}"
     );
     let started = Instant::now();
     let bind = timeout(HANG_GUARD, async {
@@ -767,18 +810,39 @@ async fn serves_binds_health_and_outbound_routes(registration_channel: bool) {
         "ck-mc bound its route to the runner to the session it was set up for: {bind}"
     );
 
-    // ck-mc still answers health after its outbound route opened.
-    let (elapsed, health) = fixture.health().await;
+    let mut held = timeout(HANG_GUARD, async {
+        (&mut *fixture.runner.first_call.lock().await).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "ck-mc did not call the runner on its outbound route\n{}",
+            fixture.captured_logs()
+        )
+    })
+    .expect("runner connection open");
+
+    // A health answer must not depend on the session's call to the runner completing.
+    let health_failure = "health was not answered while ck-mc's call to the runner was outstanding";
+    let (elapsed, health) = timeout(HANG_GUARD, fixture.health())
+        .await
+        .unwrap_or_else(|_| panic!("{health_failure}\n{}", fixture.captured_logs()));
     eprintln!(
         "{path} launch: health.check after Setup answered in {elapsed:?} ({} bytes of module log on hand)",
         fixture.captured_logs().len()
     );
-    assert_eq!(health["frame"], "Response", "{health}");
-    assert!(
-        elapsed < ANSWER_BUDGET,
-        "health.check answered only after {elapsed:?}: {health}\n{}",
+    assert_eq!(
+        health["frame"],
+        "Response",
+        "{health_failure}: {health}\n{}",
         fixture.captured_logs()
     );
+    assert!(
+        held.reply.is_some(),
+        "the runner's call reply was no longer held when health answered\n{}",
+        fixture.captured_logs()
+    );
+    held.release().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
