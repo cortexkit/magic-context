@@ -56,6 +56,7 @@ import { clearPersistedLkgSlotStrict, createDbLkgPersistence } from "./lkg-persi
 import * as lkgRecoveryPrefix from "./lkg-recovery-prefix";
 import { dropSlot, registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
 import { onNoteTrigger } from "./note-nudger";
+import * as unservedRewriteStore from "../../features/magic-context/storage-unserved-rewrite";
 import { noteFlushedChange, requestPendingMaterialization } from "./pending-materialization";
 import { providerVisiblePart } from "./provider-visible-parts";
 import { bindSystemDateRequestIdentity, registerSystemDateRefresh } from "./system-date-refresh";
@@ -1064,6 +1065,54 @@ describe("rule S: saves that need no list of lanes (OpenCode 1 and 2)", () => {
                 }
                 s.forgetLastGood();
                 await refusedThenRebuild(s, failThinkingStrip());
+            }, 30_000);
+
+        // The same head written by a pass refused right after the head write,
+        // before it reaches its rebuild permission: only the head's own raise
+        // records the change.
+        for (const lane of ["m0-fold", "m1-refresh-and-cut"] as const)
+            it(`${host}: a ${lane} saved by a pass refused before its permission is not replayed in front of kept thinking`, async () => {
+                const s: Session = session(host, `rule-s-${host}-${lane}-at-head`, {
+                    memory: true,
+                });
+                s.user("an early question that history will cover");
+                await s.pass();
+                s.reply("an early answer");
+                s.user("start the task");
+                await s.pass();
+                s.step(1, 200);
+                s.user("latest question");
+                await s.pass();
+                if (lane === "m0-fold") s.editMemory("Always use Bun for scripts");
+                else {
+                    appendCompartments(s.db, s.sessionId, [
+                        {
+                            sequence: 0,
+                            startMessage: 0,
+                            endMessage: 1,
+                            startMessageId: "u1",
+                            endMessageId: "u1",
+                            title: "early question",
+                            content: "",
+                            p1: "the early question and its answer",
+                            p2: "dense",
+                            p3: "brief",
+                            p4: "anchor",
+                            importance: 50,
+                        },
+                    ] as never);
+                    s.setUsage(70);
+                }
+                s.forgetLastGood();
+                let refusedAtHead = false;
+                const atHead = spyOn(unservedRewriteStore, "peekHeadWriteRaise").mockImplementationOnce(
+                    () => {
+                        refusedAtHead = true;
+                        throw new Error("refused after the head write, before the permission");
+                    },
+                );
+                await refusedThenRebuild(s, () => atHead.mockRestore());
+                expect(refusedAtHead).toBe(true);
             }, 30_000);
 
         // A permitted pass that saved nothing and is refused still leaves its

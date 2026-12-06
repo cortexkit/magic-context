@@ -138,7 +138,12 @@ function bindingProblem(birth: Message[], now: Message[]): string | null {
 }
 
 type Fixture = ReturnType<typeof fixture>;
-type Mode = "control" | "refused" | "lkg" | "restart";
+/**
+ * `refused-at-head`: the pass is refused right after it wrote a new history
+ * head and before it reached its rebuild permission, so only the head's own
+ * raise records the change.
+ */
+type Mode = "control" | "refused" | "lkg" | "restart" | "refused-at-head";
 interface Lane {
 	name: string;
 	prefix: () => Message[];
@@ -278,14 +283,23 @@ async function run(lane: Lane, mode: Mode) {
 	await lane.prepare?.(f, session);
 	const beforeEvent = counters(f, session);
 	if (mode === "restart") f.restart();
-	if (mode === "refused") dropSlot(session, "test-force-refusal");
+	if (mode === "refused" || mode === "refused-at-head")
+		dropSlot(session, "test-force-refusal");
 	if (mode === "refused" || mode === "lkg") f.failNextAfterPipeline();
+	const headRefusal =
+		mode === "refused-at-head"
+			? spyOn(savedChangeRecord, "peekHeadWriteRaise").mockImplementationOnce(() => {
+					throw new Error("refused after the head write, before the permission");
+				})
+			: undefined;
 	const served: Served[] = [];
 	let refused = false;
 	try {
 		served.push(await serve(f, "executing", lane.executingPercent ?? 90, full));
 	} catch {
 		refused = true;
+	} finally {
+		headRefusal?.mockRestore();
 	}
 	const afterExecuting = counters(f, session);
 	const owedAfterExecuting = owed(f, session);
@@ -992,4 +1006,30 @@ describe("rule S: saves that need no list of lanes (Pi)", () => {
 				JSON.stringify(served.messages),
 			);
 		});
+});
+
+// A pass that writes a new history head and is refused before it reaches its
+// rebuild permission: the head's own write raised the counter, so the next
+// pass rebuilds instead of replaying the new head in front of kept thinking.
+describe("a head written by a pass refused before its permission (Pi)", () => {
+	const headLanes = [
+		...lanes.filter((lane) => lane.name === "memory-fold"),
+		...laterLanes.filter(
+			(lane) => lane.name === "m1-refresh" || lane.name === "cut-move",
+		),
+	];
+	test("every head lane is listed", () => {
+		expect(headLanes.map((lane) => lane.name)).toEqual([
+			"memory-fold",
+			"m1-refresh",
+			"cut-move",
+		]);
+	});
+	for (const lane of headLanes)
+		test(`${lane.name}: the head's own raise leaves the debt`, async () => {
+			const result = await run(lane, "refused-at-head");
+			expect(result.reached).toBe(true);
+			expect(result.problems).toEqual([]);
+			expect(result.owedAfterExecuting).toBe(true);
+		}, 30_000);
 });
