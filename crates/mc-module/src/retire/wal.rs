@@ -55,10 +55,24 @@ pub(crate) fn try_reset(conn: &Connection) -> Result<Reset, String> {
 
 /// One checkpoint in `mode`: whether it ran to its end. A lock held by
 /// another connection is a busy answer, not an error.
-fn checkpoint(conn: &Connection, mode: &str) -> Result<bool, String> {
-    match conn.query_row(&format!("PRAGMA main.wal_checkpoint({mode})"), [], |row| {
-        row.get::<_, i64>(0)
-    }) {
+fn checkpoint(conn: &Connection, mode: &'static str) -> Result<bool, String> {
+    #[cfg(test)]
+    let busy_timeout = checkpoint_test::busy_timeout_if_recording(conn);
+    #[cfg(test)]
+    let mut counts = None;
+    let reply = conn.query_row(&format!("PRAGMA main.wal_checkpoint({mode})"), [], |row| {
+        let busy = row.get::<_, i64>(0)?;
+        #[cfg(test)]
+        if busy_timeout.is_some() {
+            counts = Some((busy, row.get(1)?, row.get(2)?));
+        }
+        Ok(busy)
+    });
+    #[cfg(test)]
+    if let Some(busy_timeout) = busy_timeout {
+        checkpoint_test::record(mode, busy_timeout, counts);
+    }
+    match reply {
         Ok(busy) => Ok(busy == 0),
         Err(rusqlite::Error::SqliteFailure(error, _))
             if matches!(
@@ -69,5 +83,53 @@ fn checkpoint(conn: &Connection, mode: &str) -> Result<bool, String> {
             Ok(false)
         }
         Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod checkpoint_test {
+    use std::cell::RefCell;
+
+    use rusqlite::Connection;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct Checkpoint {
+        pub mode: &'static str,
+        pub busy_timeout: i64,
+        // SQLite reports busy, frames in the log, and frames checkpointed.
+        // A checkpoint that returns a SQLite error has no reply row.
+        pub counts: Option<(i64, i64, i64)>,
+    }
+
+    thread_local! {
+        static CHECKPOINT_TRACE: RefCell<Option<Vec<Checkpoint>>> = const { RefCell::new(None) };
+    }
+
+    /// Record the statements on this thread without affecting other tests.
+    pub(crate) fn start() {
+        CHECKPOINT_TRACE.with(|trace| assert!(trace.replace(Some(Vec::new())).is_none()));
+    }
+
+    pub(crate) fn take() -> Vec<Checkpoint> {
+        CHECKPOINT_TRACE.with(|trace| trace.take().unwrap())
+    }
+
+    pub(super) fn busy_timeout_if_recording(conn: &Connection) -> Option<i64> {
+        CHECKPOINT_TRACE.with(|trace| {
+            trace.borrow().as_ref().map(|_| {
+                conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                    .unwrap()
+            })
+        })
+    }
+
+    pub(super) fn record(mode: &'static str, busy_timeout: i64, counts: Option<(i64, i64, i64)>) {
+        CHECKPOINT_TRACE.with(|trace| {
+            trace.borrow_mut().as_mut().unwrap().push(Checkpoint {
+                mode,
+                busy_timeout,
+                counts,
+            });
+        });
     }
 }

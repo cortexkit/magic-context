@@ -1,8 +1,4 @@
 {
-  "crates/mc-module/src/retire/wal_tests.rs": {
-    "elapsed-bound": 2,
-    "reason": "The reset and delete must not block behind a reader, but SQLite exposes neither checkpoint progress nor the temporary busy policy used inside the checkpoint."
-  },
   "crates/mc-module/tests/doctor_cli.rs": {
     "elapsed-bound": 1,
     "reason": "The CLI must avoid reading the huge sparse store or walking the private tree, but it exposes no portable count of the reads and directory visits."

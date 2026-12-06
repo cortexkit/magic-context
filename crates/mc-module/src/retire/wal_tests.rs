@@ -1,10 +1,9 @@
 //! After a delete, each store's write-ahead log is emptied without waiting
 //! for any lock (`retire::wal`): the log's older versions of the deleted
-//! chat's pages go, a reader makes the try return at once, and a writer on
-//! another connection is not held up by it.
+//! chat's pages go, a reader makes the try return busy, and a writer on
+//! another connection can keep writing while resets run.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::read::SessionRef;
@@ -13,7 +12,10 @@ use rusqlite::{params, Connection};
 use super::fixture_tests::{everything, seed_session, store, GONE, HARNESS, OTHER};
 use super::support_tests::{complete, keep_state, opened, Listed, TestHost};
 use crate::retire::delete::delete_session;
-use crate::retire::wal::{try_reset, Reset};
+use crate::retire::wal::{
+    checkpoint_test::{self, Checkpoint},
+    try_reset, Reset, APART, ATTEMPTS,
+};
 use crate::retire::{Retire, REPEAT_AFTER};
 
 const SECRET: &str = "zqwalchattextzq";
@@ -67,25 +69,81 @@ fn a_successful_reset_leaves_no_copy_of_the_chat_in_the_log() {
     assert_eq!(waits, 5_000);
 }
 
-/// A reader in a read transaction: the try returns as busy without waiting
-/// for the reader, and the connection's busy timeout is its own again. The
-/// connection's own timeout is set to a minute, so a try that waited would
-/// take that minute: the check is against half of it, not against a wall
-/// time that depends on the machine.
+/// With no other connection, the nonblocking checkpoint copies the whole
+/// log before the checkpoint that excludes writers runs.
+#[test]
+fn passive_checkpoint_copies_all_frames_before_truncate() {
+    const FRAMES: i64 = 512;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    conn.execute_batch(
+        "PRAGMA page_size = 4096;
+         PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE written (id INTEGER PRIMARY KEY);
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    // These small rows fit on one page. Each autocommit insert adds one
+    // version of that page to the log, without any automatic checkpoint.
+    for id in 1..=FRAMES {
+        conn.execute("INSERT INTO written VALUES (?1)", [id])
+            .unwrap();
+    }
+
+    checkpoint_test::start();
+    assert_eq!(try_reset(&conn).unwrap(), Reset::Done);
+    let trace = checkpoint_test::take();
+    // TRUNCATE returns zero counts after a successful reset even when it
+    // copied pages. The preceding PASSIVE reply shows that it left no work.
+    assert_eq!(
+        trace,
+        [
+            Checkpoint {
+                mode: "PASSIVE",
+                busy_timeout: 0,
+                counts: Some((0, FRAMES, FRAMES)),
+            },
+            Checkpoint {
+                mode: "TRUNCATE",
+                busy_timeout: 0,
+                counts: Some((0, 0, 0)),
+            },
+        ],
+        "PASSIVE must copy all {FRAMES} frames before TRUNCATE excludes the writer"
+    );
+    // Keep SQLite's connection open so closing the last handle cannot empty
+    // the log for us. Reading metadata does not open a second SQLite reader.
+    let wal = dir.path().join("context.db-wal");
+    assert_eq!(std::fs::metadata(wal).unwrap().len(), 0);
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM written", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, FRAMES);
+}
+
+/// A reader in a read transaction makes the reset return busy. The
+/// checkpoints use a zero busy timeout, then the original timeout is restored.
 #[test]
 fn a_reader_makes_the_try_return_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let conn = logged_summaries(dir.path());
-    let own = Duration::from_secs(60);
-    conn.busy_timeout(own).unwrap();
+    conn.busy_timeout(Duration::from_secs(60)).unwrap();
     let reader = Connection::open(dir.path().join("context.db")).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     let _: i64 = reader
         .query_row("SELECT count(*) FROM compartments", [], |row| row.get(0))
         .unwrap();
-    let started = Instant::now();
+    checkpoint_test::start();
     assert_eq!(try_reset(&conn).unwrap(), Reset::Busy);
-    assert!(started.elapsed() < own / 2, "{:?}", started.elapsed());
+    let trace = checkpoint_test::take();
+    assert_eq!(
+        trace
+            .iter()
+            .map(|checkpoint| (checkpoint.mode, checkpoint.busy_timeout))
+            .collect::<Vec<_>>(),
+        [("PASSIVE", 0), ("TRUNCATE", 0)]
+    );
     let waits: i64 = conn
         .pragma_query_value(None, "busy_timeout", |row| row.get(0))
         .unwrap();
@@ -94,85 +152,66 @@ fn a_reader_makes_the_try_return_at_once() {
     assert_eq!(try_reset(&conn).unwrap(), Reset::Done);
 }
 
-/// How many writes the other writer makes in [`a_writer_on_another_connection_is_not_held_up`].
-const WRITES: u64 = 50;
-
-/// Make [`WRITES`] one-row writes on a connection of its own to the store at
-/// `path`, a millisecond apart, numbered from `first`: how long they took
-/// in all, and how many failed.
-fn writes(path: &std::path::Path, first: u64) -> (Duration, u64) {
-    let other = Connection::open(path).unwrap();
-    other.busy_timeout(Duration::from_secs(5)).unwrap();
-    let started = Instant::now();
-    let mut failed = 0;
-    for n in first..first + WRITES {
-        let wrote = other.execute(
-            "INSERT INTO tags (session_id, harness, message_id, type, tag_number, byte_size)
-             VALUES ('ses_busy', 'pi', ?1, 'message', ?2, 1)",
-            params![format!("m{n}"), n as i64],
-        );
-        if wrote.is_err() {
-            failed += 1;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    (started.elapsed(), failed)
-}
-
-/// A writer on another connection makes a fixed number of writes while the
-/// log is reset again and again until the writer is done. No write fails,
-/// and at least one reset empties the log while the writes go on (else the
-/// test would prove nothing). Whether the writer is held up is judged
-/// against itself: the same writes with no reset running give a control
-/// time, and the writes during the resets may take at most ten times as
-/// long. A ratio and not a wall time, because CI machines differ in speed
-/// by far more than that, while a reset that kept writers out across its
-/// copy of the log would hold up every write it overlaps.
-// The test compares real write durations because SQLite does not signal when
-// the active checkpoint overlaps a write on the independent connection.
+/// Writes and resets on separate connections both succeed. Disk and scheduler
+/// speed can change the duration without changing that outcome; the test
+/// [`passive_checkpoint_copies_all_frames_before_truncate`] checks how much
+/// copying is left when the reset excludes writers.
 #[test]
-fn a_writer_on_another_connection_is_not_held_up() {
+fn writes_succeed_and_resets_complete_on_separate_connections() {
+    const WRITES: i64 = 50;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let conn = logged_summaries(dir.path());
-    let (control, failed) = writes(&path, 0);
-    assert_eq!(failed, 0);
-    let finished = Arc::new(AtomicBool::new(false));
-    let writer = {
-        let (path, finished) = (path.clone(), Arc::clone(&finished));
-        std::thread::spawn(move || {
-            let result = writes(&path, WRITES);
-            finished.store(true, Ordering::SeqCst);
-            result
-        })
-    };
+    let (progress, ready) = mpsc::sync_channel(0);
+    let (resume, last_write) = mpsc::sync_channel(0);
+    let writer = std::thread::spawn(move || {
+        let other = Connection::open(path).unwrap();
+        other.busy_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        let mut failed = 0;
+        for n in 1..=WRITES {
+            let wrote = other.execute(
+                "INSERT INTO tags (session_id, harness, message_id, type, tag_number, byte_size)
+                 VALUES ('ses_busy', 'pi', ?1, 'message', ?2, 1)",
+                params![format!("m{n}"), n],
+            );
+            if wrote.is_err() {
+                failed += 1;
+            }
+            if n < WRITES {
+                progress.send(n).unwrap();
+            }
+            if n == WRITES - 1 {
+                // Give one reset a gap between writes even if every reset
+                // that raced a write found the log busy.
+                last_write.recv().unwrap();
+            }
+        }
+        (started.elapsed(), failed)
+    });
     let (mut done_during, mut busy, mut resets) = (0u64, 0u64, 0u64);
-    while !finished.load(Ordering::SeqCst) {
+    // Pace the attempts by writer progress instead of spinning for a lock.
+    // The writer can start its next write while a reset runs, except for the
+    // last write, which keeps all the resets inside the writing run.
+    for n in ready {
         resets += 1;
-        assert!(
-            resets < 100_000,
-            "the writer did not finish its {WRITES} writes within 100,000 resets"
-        );
         match try_reset(&conn).unwrap() {
-            Reset::Done if !finished.load(Ordering::SeqCst) => done_during += 1,
-            Reset::Done => {}
+            Reset::Done => done_during += 1,
             Reset::Busy => busy += 1,
             Reset::NoLog => panic!("the store keeps a log"),
         }
-        std::thread::sleep(Duration::from_millis(1));
+        if n == WRITES - 1 {
+            resume.send(()).unwrap();
+        }
     }
     let (during, failed) = writer.join().unwrap();
     eprintln!(
-        "log resets: {resets} tried, {done_during} done while writing, {busy} busy; {WRITES} writes took {during:?} during the resets and {control:?} without"
+        "log resets: {resets} tried, {done_during} done while writing, {busy} busy; {WRITES} writes took {during:?} during the resets"
     );
     assert_eq!(failed, 0);
     assert!(
         done_during > 0,
         "no reset emptied the log while the writes went on ({busy} busy of {resets})"
-    );
-    assert!(
-        during <= control * 10,
-        "the writes took {during:?} during the resets, {control:?} without"
     );
 }
 
@@ -198,11 +237,24 @@ async fn a_reader_during_the_round_does_not_hold_up_the_delete() {
     )]);
     let retire = Retire::new(listed, Arc::clone(&host));
     let log = crate::test_log::capture();
-    let started = Instant::now();
+    checkpoint_test::start();
     let clock = tokio::time::Instant::now();
     retire.check().await;
     tokio::time::advance(REPEAT_AFTER).await;
     retire.check().await;
+    let trace = checkpoint_test::take();
+    assert!(trace.iter().all(|checkpoint| checkpoint.busy_timeout == 0));
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|checkpoint| {
+                checkpoint.mode == "TRUNCATE"
+                    && checkpoint.counts.is_none_or(|(busy, _, _)| busy != 0)
+            })
+            .count(),
+        ATTEMPTS,
+        "expected three blocked resets: {trace:?}"
+    );
     let state: String = host
         .conn
         .lock()
@@ -222,11 +274,9 @@ async fn a_reader_during_the_round_does_not_hold_up_the_delete() {
         "{text}"
     );
     assert!(text.contains("deleted a retired agent's chat data for one chat"));
-    // Three tries ten seconds apart on the test clock. A round that waited
-    // for the reader in real time would take the 20 s between the tries;
-    // that, not a machine-dependent wall time, is the bound.
-    let between = crate::retire::wal::APART * (crate::retire::wal::ATTEMPTS as u32 - 1);
+    // The retries must give the runtime time to do other work. Paused
+    // Tokio time advances for async timers, not for blocking sleeps.
+    let between = APART * (ATTEMPTS as u32 - 1);
     assert!(clock.elapsed() >= REPEAT_AFTER + between);
-    assert!(started.elapsed() < between, "{:?}", started.elapsed());
     reader.execute_batch("COMMIT").unwrap();
 }
