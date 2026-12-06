@@ -156,7 +156,9 @@ type PromotionResult =
     | "staging-removed"
     | "lease-lost";
 
-function promoteRecompStaging(
+const STOPPED_PROMOTION_PLAN_ATTEMPTS = 3;
+
+export function promoteRecompStaging(
     db: Database,
     sessionId: string,
     holderId: string,
@@ -164,6 +166,33 @@ function promoteRecompStaging(
     carriedRows?: CarriedRowsBySequence,
 ): PromotionResult {
     const now = Date.now();
+    for (let attempt = 0; ; attempt++) {
+        const plan =
+            stopped && attempt < STOPPED_PROMOTION_PLAN_ATTEMPTS
+                ? planStoppedPromotion(db, sessionId, stopped)
+                : undefined;
+        const result = runPromotionAttempt(
+            db,
+            sessionId,
+            holderId,
+            now,
+            stopped,
+            carriedRows,
+            plan,
+        );
+        if (result !== "replan") return result;
+    }
+}
+
+function runPromotionAttempt(
+    db: Database,
+    sessionId: string,
+    holderId: string,
+    now: number,
+    stopped: StoppedRecomp | undefined,
+    carriedRows: CarriedRowsBySequence | undefined,
+    plan: StoppedPromotionPlan | undefined,
+): PromotionResult | "replan" {
     db.exec("BEGIN IMMEDIATE");
     const transactionStartedAt = performance.now();
     let finished = false;
@@ -174,6 +203,11 @@ function promoteRecompStaging(
             return "lease-lost";
         }
 
+        if (plan && !sameStagedIdentity(plan.staged, readStagedIdentity(db, sessionId))) {
+            db.exec("ROLLBACK");
+            finished = true;
+            return "replan";
+        }
         const staging = getRecompStaging(db, sessionId);
         const staged = staging?.compartments.at(-1);
         if (!staging || !staged) {
@@ -182,13 +216,25 @@ function promoteRecompStaging(
             return "staging-removed";
         }
 
-        let carried: ReturnType<typeof readAlignedLiveTail> = null;
+        let carried: ReturnType<typeof carryAlignedLiveTail> = null;
         if (stopped) {
-            const live = readLiveRanges(db, sessionId);
-            const stagedEnd = resolvedOrdinal(sessionId, staged.endMessageId) ?? staged.endMessage;
-            if (live.some((row) => row.end > stagedEnd)) {
-                if (stopped.allowCarry)
-                    carried = readAlignedLiveTail(db, sessionId, live, staging, stagedEnd);
+            const live = readLiveRangeRows(db, sessionId);
+            if (
+                plan &&
+                (plan.staged?.count !== staging.compartments.length ||
+                    !sameLiveRanges(plan.live, live))
+            ) {
+                db.exec("ROLLBACK");
+                finished = true;
+                return "replan";
+            }
+            const planned = plan?.coverage;
+            if (planned && "error" in planned) throw planned.error;
+            const coverage =
+                planned?.value ?? resolveStoppedCoverage(sessionId, stopped, live, staged);
+            if (coverage.wouldShrink) {
+                if (coverage.tail)
+                    carried = carryAlignedLiveTail(db, sessionId, staging, coverage.tail);
                 if (!carried) {
                     if (stopped.discardIfShort) {
                         clearRecompStaging(db, sessionId);
@@ -257,32 +303,121 @@ function resolvedOrdinal(sessionId: string, id: string | null): number | null {
     return id ? readRawSessionMessageOrdinalById(sessionId, id) : null;
 }
 
-function readLiveRanges(db: Database, sessionId: string) {
-    const rows = db
-        .prepare(
+type LiveRangeRow = {
+    sequence: number;
+    start_message: number;
+    start_message_id: string | null;
+    end_message: number;
+    end_message_id: string | null;
+};
+
+function readLiveRangeRows(db: Database, sessionId: string): LiveRangeRow[] {
+    return db
+        .prepare<[string], LiveRangeRow>(
             `SELECT sequence, start_message, start_message_id, end_message, end_message_id FROM compartments
          WHERE session_id = ? ORDER BY sequence`,
         )
-        .all(sessionId) as Array<{
-        sequence: number;
-        start_message: number;
-        start_message_id: string | null;
-        end_message: number;
-        end_message_id: string | null;
-    }>;
-    return rows.map((row) => {
+        .all(sessionId);
+}
+
+function sameLiveRanges(
+    planned: readonly LiveRangeRow[],
+    current: readonly LiveRangeRow[],
+): boolean {
+    return (
+        planned.length === current.length &&
+        planned.every((row, i) => {
+            const other = current[i];
+            return (
+                row.sequence === other.sequence &&
+                row.start_message === other.start_message &&
+                row.start_message_id === other.start_message_id &&
+                row.end_message === other.end_message &&
+                row.end_message_id === other.end_message_id
+            );
+        })
+    );
+}
+
+type StagedIdentity = {
+    lastRowId: number;
+    count: number;
+    endMessage: number;
+    endMessageId: string | null;
+};
+
+function readStagedIdentity(db: Database, sessionId: string): StagedIdentity | undefined {
+    return db
+        .prepare<[string, string], StagedIdentity>(
+            `SELECT id AS lastRowId, end_message AS endMessage, end_message_id AS endMessageId,
+                (SELECT COUNT(*) FROM recomp_compartments WHERE session_id = ?) AS count
+           FROM recomp_compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT 1`,
+        )
+        .get(sessionId, sessionId);
+}
+
+function sameStagedIdentity(left?: StagedIdentity, right?: StagedIdentity): boolean {
+    return (
+        left?.lastRowId === right?.lastRowId &&
+        left?.count === right?.count &&
+        left?.endMessageId === right?.endMessageId &&
+        left?.endMessage === right?.endMessage
+    );
+}
+
+type AlignedTail = { seam: number; count: number; end: number };
+type StoppedCoverage = { wouldShrink: false } | { wouldShrink: true; tail: AlignedTail | null };
+type StoppedPromotionPlan = {
+    staged: StagedIdentity | undefined;
+    live: LiveRangeRow[];
+    coverage: { value: StoppedCoverage } | { error: unknown } | null;
+};
+
+function planStoppedPromotion(
+    db: Database,
+    sessionId: string,
+    stopped: StoppedRecomp,
+): StoppedPromotionPlan {
+    const staged = readStagedIdentity(db, sessionId);
+    if (!staged) return { staged, live: [], coverage: null };
+    const live = readLiveRangeRows(db, sessionId);
+    try {
+        // The host uses a different store, so the shared write lock would not
+        // keep the host's message positions from changing.
+        return {
+            staged,
+            live,
+            coverage: { value: resolveStoppedCoverage(sessionId, stopped, live, staged) },
+        };
+    } catch (error) {
+        // A host read error only matters if the lease and shared rows still call for that read.
+        return { staged, live, coverage: { error } };
+    }
+}
+
+function resolveStoppedCoverage(
+    sessionId: string,
+    stopped: StoppedRecomp,
+    rows: LiveRangeRow[],
+    staged: { endMessageId: string | null; endMessage: number },
+): StoppedCoverage {
+    const live = rows.map((row) => {
         const resolvedEnd = resolvedOrdinal(sessionId, row.end_message_id);
         return { ...row, end: resolvedEnd ?? row.end_message, resolvedEnd };
     });
+    const stagedEnd = resolvedOrdinal(sessionId, staged.endMessageId) ?? staged.endMessage;
+    if (!live.some((row) => row.end > stagedEnd)) return { wouldShrink: false };
+    return {
+        wouldShrink: true,
+        tail: stopped.allowCarry ? findAlignedLiveTail(sessionId, live, stagedEnd) : null,
+    };
 }
 
-function readAlignedLiveTail(
-    db: Database,
+function findAlignedLiveTail(
     sessionId: string,
-    live: ReturnType<typeof readLiveRanges>,
-    staging: RecompStaging,
+    live: Array<LiveRangeRow & { end: number; resolvedEnd: number | null }>,
     stagedEnd: number,
-): { compartments: CandidateCompartment[]; rows: CarriedRowsBySequence; end: number } | null {
+): AlignedTail | null {
     let next = 1;
     let seam: number | undefined;
     for (const row of live) {
@@ -295,15 +430,23 @@ function readAlignedLiveTail(
     }
     if (seam === undefined) return null;
     const seamSequence = seam;
-    const tail = getCompartments(db, sessionId).filter((row) => row.sequence > seamSequence);
-    if (!tail.length || tail.length !== live.filter((row) => row.sequence > seamSequence).length)
-        return null;
+    return { seam, count: live.filter((row) => row.sequence > seamSequence).length, end: next - 1 };
+}
+
+function carryAlignedLiveTail(
+    db: Database,
+    sessionId: string,
+    staging: RecompStaging,
+    plan: AlignedTail,
+): { compartments: CandidateCompartment[]; rows: CarriedRowsBySequence; end: number } | null {
+    const tail = getCompartments(db, sessionId).filter((row) => row.sequence > plan.seam);
+    if (!tail.length || tail.length !== plan.count) return null;
     return {
         compartments: tail.map((row, index) =>
             compartmentToInput(row, staging.compartments.length + index),
         ),
         rows: new Map(tail.map((row, index) => [staging.compartments.length + index, row])),
-        end: next - 1,
+        end: plan.end,
     };
 }
 

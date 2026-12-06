@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import {
 	getCompartments,
@@ -22,6 +22,7 @@ import {
 	clearProducerModelObservations,
 	observeProducerModelsForTest,
 } from "@magic-context/core/hooks/magic-context/producer-window-test-support";
+import * as rawSession from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { Database } from "@magic-context/core/shared/sqlite";
 import {
 	hostTurn,
@@ -1478,6 +1479,98 @@ describe("Pi Magic Context commands", () => {
 			);
 			expect(readStaging()).toEqual([]);
 		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
+	it("reads the Pi snapshot outside the stopped publication write lock", async () => {
+		const db = createDb();
+		const sessionId = "ses-pi-stopped-publication-lock";
+		const ctx = createCtx(sessionId, 22);
+		const { pi, handlers, sent } = createMockPi();
+		const ordinalReads: { id: string; locked: boolean }[] = [];
+		let stopping = false;
+		let committed = false;
+		const register = rawSession.setRawMessageProvider;
+		const providerSpy = spyOn(
+			rawSession,
+			"setRawMessageProvider",
+		).mockImplementation((id, provider) =>
+			id !== sessionId
+				? register(id, provider)
+				: register(id, {
+						...provider,
+						readMessageOrdinalById: (messageId) => {
+							if (stopping && !committed)
+								ordinalReads.push({ id: messageId, locked: db.inTransaction });
+							return (
+								provider
+									.readMessages()
+									.find((message) => message.id === messageId)?.ordinal ?? null
+							);
+						},
+					}),
+		);
+		try {
+			replaceAllCompartmentState(
+				db,
+				sessionId,
+				[
+					{
+						sequence: 0,
+						startMessage: 1,
+						endMessage: 2,
+						startMessageId: "m1",
+						endMessageId: "m2",
+						title: "Original",
+						content: "Published before the rebuild",
+					},
+				],
+				[],
+			);
+			const exec = db.exec.bind(db);
+			const transactions: string[] = [];
+			spyOn(db, "exec").mockImplementation((sql) => {
+				if (stopping && !committed) {
+					transactions.push(sql);
+					if (sql === "COMMIT") committed = true;
+				}
+				return exec(sql);
+			});
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						const first = userMessage.includes("Messages 1-");
+						if (!first) stopping = true;
+						return {
+							ok: true,
+							assistantText: first
+								? '<output><compartment start="1" end="2" title="Rebuilt"><p1>Covered messages 1 and 2.</p1></compartment><unprocessed_from>3</unprocessed_from></output>'
+								: "Invalid history response",
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: 10_000,
+			});
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await awaitInFlightRecomps(sessionId);
+			expect(sent.at(-1)?.data.text).toContain("Magic Recomp — Partial");
+			expect(getCompartments(db, sessionId).map((row) => row.title)).toEqual([
+				"Rebuilt",
+			]);
+			expect(transactions).toEqual(["BEGIN IMMEDIATE", "COMMIT"]);
+			expect(ordinalReads).toEqual([
+				{ id: "m2", locked: false },
+				{ id: "m2", locked: false },
+			]);
+		} finally {
+			providerSpy.mockRestore();
 			consumeDeferredHistoryRefresh(sessionId);
 			consumeDeferredMaterialization(sessionId);
 			db.close();
