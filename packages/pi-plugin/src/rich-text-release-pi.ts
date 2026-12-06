@@ -6,6 +6,7 @@ import {
 	type PiRichTextRowsSnapshot,
 	piRichTextRowLeftLine,
 	piRichTextRowsNeedRelease,
+	piRichTextRowsWithoutField,
 	settlePiRichTextRows,
 } from "./rich-text-rows-pi";
 import {
@@ -125,12 +126,13 @@ export function releasePiRichTextThinkingAtEnd(args: {
 
 /**
  * The end of a context pass for a session with rich-text user rows, on the
- * array the pass serves, after every edit: drops first (a dropped row is sent as its placeholder, on every pass), then
- * the settle step when the pass settles, then the release. Returns whether the
- * bytes the host sends changed in a way the pass's cache-bust result must
- * report: the first settle after requests sent rows unsettled, a row the last
- * main pass left in the host's form now settled, a dropped row changed while
- * no T is stored, or a release here.
+ * array the pass serves, after every edit: drops first (a dropped row is sent
+ * as its placeholder, on every pass), then the settle step when the pass
+ * settles, then the release. Returns whether the bytes the host sends changed
+ * in a way the pass's cache-bust result must report: the first settle after
+ * requests sent rows unsettled, a row sent in another form than the last main
+ * request sent it, a dropped row changed while no T is stored, or a release
+ * here.
  */
 export function finishPiRichTextRows(args: {
 	db: Parameters<typeof applyPiProactiveThinkingStrip>[0]["db"];
@@ -145,7 +147,19 @@ export function finishPiRichTextRows(args: {
 	now: number;
 	log: (line: string) => void;
 }): { busted: boolean } {
-	const richFrom = firstPiRichTextRowIndex(args.messages);
+	// Rows that already lost the field before this step (see
+	// piRichTextRowsWithoutField) count in the record of forms and in where
+	// the rich rows begin.
+	const withoutField = piRichTextRowsWithoutField({
+		messages: args.messages,
+		entryIds: args.entryIds,
+		snapshot: args.snapshot,
+	});
+	const firstWithField = firstPiRichTextRowIndex(args.messages);
+	const richFrom =
+		firstWithField === undefined
+			? withoutField.first
+			: Math.min(firstWithField, withoutField.first ?? firstWithField);
 	const dropped = deletePiRichTextOfDroppedRows(args.messages, args.entryIds);
 	const settled =
 		args.decision?.settle === true
@@ -161,7 +175,10 @@ export function finishPiRichTextRows(args: {
 			: undefined;
 	const changedKeys = [...dropped.keys, ...(settled?.changedKeys ?? [])];
 	const changed = changedKeys.length > 0;
-	const forms = { left: settled?.leftKeys ?? [], changed: changedKeys };
+	const forms = {
+		left: [...(settled?.leftKeys ?? []), ...withoutField.left],
+		changed: [...changedKeys, ...withoutField.changed],
+	};
 	const flips = piRichTextRowFormsFlip(args.db, args.sessionId, forms);
 	if (!args.sideTurn) notePiRichTextRowForms(args.db, args.sessionId, forms);
 	const released = releasePiRichTextThinkingAtEnd({

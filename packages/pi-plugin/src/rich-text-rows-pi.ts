@@ -483,6 +483,41 @@ export function settlePiRichTextRows(args: {
 	return result;
 }
 
+/**
+ * Rows the pass began with as rich-text rows (found by entry id) that reach
+ * the end of the pass without the field: an earlier stage put back bytes this
+ * session already sent (a resent request's raw tail, kept as served). They
+ * are classed like the settle step's rows: sent as the host made them when
+ * their text is still the host's plain copy of a plain list, otherwise in
+ * another form. `first` is the index of the first such row.
+ */
+export function piRichTextRowsWithoutField(args: {
+	messages: readonly unknown[];
+	entryIds: readonly (string | null | undefined)[];
+	snapshot: PiRichTextRowsSnapshot;
+}): { left: string[]; changed: string[]; first: number | undefined } {
+	const result = {
+		left: [] as string[],
+		changed: [] as string[],
+		first: undefined as number | undefined,
+	};
+	for (let index = 0; index < args.messages.length; index += 1) {
+		const source = asRecord(args.messages[index]);
+		const entryId = args.entryIds[index];
+		if (source?.role !== "user" || "richText" in source || !entryId) continue;
+		const original = args.snapshot.byEntryId.get(entryId);
+		if (!original) continue;
+		result.first ??= index;
+		const keys = [entryId, original.valueKey];
+		const asHostMade =
+			!original.kept &&
+			JSON.stringify(textParts(source.content) ?? []) ===
+				JSON.stringify(original.texts);
+		(asHostMade ? result.left : result.changed).push(...keys);
+	}
+	return result;
+}
+
 /*
  * Release of kept signed thinking behind rich rows sent in the host's form.
  *

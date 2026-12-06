@@ -1025,7 +1025,14 @@ const TRACE = process.env.MC_RICH_SEQUENCES_TRACE === "1";
 /** Requests per sequence. */
 const LENGTH = 10;
 // The committed run: a fixed set of seeds, under a minute.
-const COMMITTED_SEEDS = Array.from({ length: 40 }, (_, index) => index + 1);
+// 40 consecutive seeds, plus seeds a long run found, kept as regressions:
+// 6010 and 9149 (a drop, then a replay, then main passes that keep the
+// resent row's bytes, then a side pass that tags that row).
+const COMMITTED_SEEDS = [
+	...Array.from({ length: 40 }, (_, index) => index + 1),
+	6010,
+	9149,
+];
 const requested = Number(process.env.MC_RICH_SEQUENCES ?? 0);
 const from = Number(process.env.MC_RICH_SEQUENCES_FROM ?? 1);
 const listed = (process.env.MC_RICH_SEQUENCES_SEEDS ?? "")
