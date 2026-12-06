@@ -906,6 +906,7 @@ const TEMPLATE_DATA = [
 "[magic-context] partial recomp merged validation failed: gap before message \x01 (expected \x01)",
 "[magic-context] partial recomp merged validation failed: overlap before message \x01 (saw \x01-\x01)",
 "latest-turn thinking recovery: binding rejection handed to the binding recovery (stage=\x01)",
+"saved-change counter: raise not written on a model that is not prefix-bound; going on (\x01)",
 "[magic-context] slow write transaction: site=storage_meta_wrapup_expiry_cleanup held=\x01ms \x01",
 "[magic-context] transform FAILED code=\x01 name=\x01: \x01. No last-good replay; refusing the turn. \x01",
 "ERROR [tail-hygiene-last-writer-check-failed]: structural production guard failed open: \x01",
