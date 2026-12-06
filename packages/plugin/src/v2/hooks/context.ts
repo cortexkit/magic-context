@@ -130,6 +130,7 @@ import {
     snapshotRefusalHistory,
     withProviderRefusalPass,
 } from "../../hooks/magic-context/provider-refusal-count";
+import { createV2HistorianReader } from "../../hooks/magic-context/raw-historian-read";
 import { setBoundedRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
 import {
     estimateTokens,
@@ -1185,6 +1186,7 @@ const contextDisposalOrder = [
     "idle",
     "abortUsage",
     "hidden",
+    "historianReader",
     "joinUsage",
     "rpc",
     "transform",
@@ -1641,6 +1643,15 @@ async function setupContext(
     });
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
+    const historianReads = createV2HistorianReader((path) => {
+        const reader = readerPool.open(path);
+        try {
+            return reader.readRevision();
+        } finally {
+            reader.close();
+        }
+    }, isDisposed);
+    cleanup.historianReader = () => historianReads.stop();
     let poolDrainExpired = false;
     cleanup.readerPool = (_failedSetup, deadlinePassed) => {
         const drain = readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS);
@@ -1974,14 +1985,10 @@ async function setupContext(
     // Commands can precede the first context pass after a restart. Their background
     // historian reads need the same durable v2 source as automatic historian work.
     const prepareHistorySession = (sessionID: string): void => {
-        if (!rawProviders.has(sessionID))
-            rawProviders.set(
-                sessionID,
-                setBoundedRawMessageProvider(
-                    sessionID,
-                    createV2RawMessageProvider(pagedRead, sessionID),
-                ),
-            );
+        if (rawProviders.has(sessionID)) return;
+        const provider = createV2RawMessageProvider(pagedRead, sessionID);
+        if (provider.workerSource) provider.workerSource.historian = historianReads;
+        rawProviders.set(sessionID, setBoundedRawMessageProvider(sessionID, provider));
     };
     if (db && isDatabasePersisted(db)) {
         const backfillDb = db;
@@ -2631,6 +2638,7 @@ async function setupContext(
                                 failures.push(error);
                             }
                             try {
+                                historianReads.forget(sessionID);
                                 rawProviders.get(sessionID)?.();
                                 rawProviders.delete(sessionID);
                                 usage.delete(sessionID);

@@ -567,6 +567,10 @@ export class V2StoreReader {
         return statement;
     }
 
+    withReadSnapshot<T>(read: () => T): T {
+        return this.db.transaction(read).deferred();
+    }
+
     /** Whether this database has OpenCode's `session_part` table. Checked once per
      * connection: the host creates it in a schema migration before plugins load. */
     private hasPartTable(): boolean {

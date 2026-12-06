@@ -24,12 +24,14 @@
  * running until it finishes, so the next attempt cannot start a second scan of
  * the same session; that attempt reads afresh once the first one has finished.
  *
- * Only sessions read straight from the OpenCode 1 store file use the worker.
- * Sessions served by a registered provider (OpenCode 2, Pi, in-memory test
- * stores) return null so the caller keeps its synchronous read: another
- * connection cannot see those stores, and their range reads do not parse each
- * preceding message.
+ * OpenCode 1 supplies its store file. OpenCode 2 supplies a read-only source
+ * and a worker scope. Other providers keep their synchronous reads because
+ * another connection cannot see their store.
  */
+import {
+    getLastCompartmentEndMessage,
+    getLastCompartmentEndMessageId,
+} from "../../features/magic-context/compartment-storage";
 import { sessionLog } from "../../shared/logger";
 import { getSqliteDatabasePath } from "../../shared/sqlite";
 import {
@@ -38,7 +40,7 @@ import {
     validateBoundarySnapshot,
 } from "./protected-tail-boundary";
 import { type RawOrdinalWarmupOptions, runSessionWarmupWorker } from "./raw-ordinal-warmup";
-import { hasRawMessageProvider } from "./read-session-chunk";
+import { hasRawMessageProvider, rawMessageWorkerSource } from "./read-session-chunk";
 import { openCodeDbExists, withReadOnlySessionDb } from "./read-session-db";
 
 /**
@@ -60,7 +62,9 @@ export type ExactOrdinalReadNotReadyReason =
      */
     | "read-outstanding"
     /** The worker could not start or did not answer. */
-    | "worker-failed";
+    | "worker-failed"
+    | "source-changed"
+    | "cancelled";
 
 export type ExactOrdinalIdsAnswer =
     | { kind: "ready"; ids: ReadonlyMap<number, string | null> }
@@ -96,6 +100,22 @@ export function readExactRawMessageIdsOffThread(
     ordinals: readonly number[],
     options: RawOrdinalWarmupOptions = {},
 ): Promise<ExactOrdinalIdsAnswer> | null {
+    const source = rawMessageWorkerSource(sessionId);
+    if (source?.historian) {
+        return source.historian
+            .read(
+                source.path,
+                sessionId,
+                { kind: "ids", ordinals: [...new Set(ordinals)] },
+                () => rawMessageWorkerSource(sessionId) === source,
+            )
+            .then((answer): ExactOrdinalIdsAnswer => {
+                if (answer.kind === "not-ready") return answer;
+                return answer.kind === "ids"
+                    ? { kind: "ready", ids: new Map(answer.ids) }
+                    : { kind: "not-ready", reason: "worker-failed" };
+            });
+    }
     const path = readStorePath(sessionId);
     if (!path) return null;
     const wanted = [...new Set(ordinals)].sort((left, right) => left - right);
@@ -165,6 +185,7 @@ export function readExactRawMessageIdsOffThread(
  * reaches it in this process is logged.
  */
 export function noteTransformPassForExactOrdinalReads(sessionId: string): void {
+    rawMessageWorkerSource(sessionId)?.historian?.notePass(sessionId);
     for (const read of outstanding.values()) {
         if (read.sessionId !== sessionId || read.released) continue;
         read.passes += 1;
@@ -198,6 +219,26 @@ export async function validateBoundarySnapshotOffThread(
     // A changed context limit fails validation before any id is read.
     if (args.currentContextLimit && args.currentContextLimit !== snapshot.contextLimit)
         return { kind: "validated", result: validateBoundarySnapshot(args) };
+    const source = rawMessageWorkerSource(snapshot.sessionId);
+    if (source?.historian) {
+        const getOffset = () =>
+            Math.max(1, getLastCompartmentEndMessage(args.db, snapshot.sessionId) + 1);
+        const getAnchor = () => getLastCompartmentEndMessageId(args.db, snapshot.sessionId);
+        const offset = getOffset();
+        const anchor = getAnchor();
+        const answer = await source.historian.read(
+            source.path,
+            snapshot.sessionId,
+            { kind: "validation", snapshot, offset, currentContextLimit: args.currentContextLimit },
+            () => rawMessageWorkerSource(snapshot.sessionId) === source,
+        );
+        if (answer.kind === "not-ready") return answer;
+        if (offset !== getOffset() || anchor !== getAnchor())
+            return { kind: "not-ready", reason: "source-changed" };
+        return answer.kind === "validation"
+            ? { kind: "validated", result: answer.result }
+            : { kind: "not-ready", reason: "worker-failed" };
+    }
     const request = readExactRawMessageIdsOffThread(
         snapshot.sessionId,
         boundarySnapshotIdChecks(snapshot).map(([ordinal]) => ordinal),

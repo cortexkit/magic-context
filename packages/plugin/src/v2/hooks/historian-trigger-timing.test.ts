@@ -11,9 +11,8 @@ import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { createV2RawMessageProvider, createV2RawMessageReader } from "./store";
 
-it.each(["anchored", "full"] as const)(
-    "logs the %s OpenCode 2 trigger read only above the fixed threshold",
-    async (readPath) => {
+for (const readPath of ["anchored", "full"] as const) {
+    it(`logs the ${readPath} OpenCode 2 trigger read only above the fixed threshold`, async () => {
         const f = await oc2ContextFixture(1089, { area: `historian-trigger-timing-${readPath}` });
         const path = process.env.OPENCODE_DB!;
         const pool = new V2StoreReaderPool();
@@ -72,11 +71,13 @@ it.each(["anchored", "full"] as const)(
                     128_000,
                 );
                 const lines = log.mock.calls
-                    .filter(([session, text]) =>
-                        session === f.session && String(text).startsWith("historian trigger raw read:"),
+                    .filter(
+                        ([session, text]) =>
+                            session === f.session &&
+                            String(text).startsWith("historian trigger raw read:"),
                     )
                     .map(([, text]) => text);
-                expect(rows).toBeGreaterThan(0);
+                expect(rows).toBe(readPath === "anchored" ? 26 : 28);
                 return { result, rows, lines };
             };
             const below = trigger(19);
@@ -86,7 +87,9 @@ it.each(["anchored", "full"] as const)(
             expect(at).toEqual(below);
             expect(above).toEqual({
                 ...below,
-                lines: [`historian trigger raw read: path=${readPath} rows=${below.rows} duration_ms=21.0`],
+                lines: [
+                    `historian trigger raw read: path=${readPath} rows=${below.rows} duration_ms=21.0`,
+                ],
             });
         } finally {
             if (priorEnv === undefined) delete process.env.NODE_ENV;
@@ -98,5 +101,5 @@ it.each(["anchored", "full"] as const)(
             pool.close();
             await f.cleanup();
         }
-    },
-);
+    });
+}

@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MessageChannel, type Worker } from "node:worker_threads";
-import { reuseWorker } from "./reusable-worker";
+import { createReusableWorkerScope, reuseWorker } from "./reusable-worker";
 import { withTestTempDir } from "./test-temp-dir";
 
 const entry = new URL("./reusable-worker.fixture.ts", import.meta.url);
@@ -30,6 +30,26 @@ describe("reusable job workers", () => {
         const second = await result(start(path, { value: "second" }));
         expect(second.threadId).toBe(first.threadId);
         expect(second.value).toBe("second");
+    });
+
+    test("a scoped reader reuses one thread and joins its exit on stop", async () => {
+        const scope = createReusableWorkerScope();
+        try {
+            const first = await result(scope.reuse(entry, { workerData: { path: "source-a" } }));
+            const held = scope.reuse(entry, {
+                workerData: { path: "source-b", hang: true, acknowledgeHang: true },
+            });
+            const events: string[] = [];
+            held.once("exit", () => events.push("exit"));
+            const [reply] = await once(held, "message");
+            expect(reply).toEqual({ threadId: first.threadId, hanging: true });
+            await scope.stop();
+            events.push("stop complete");
+            expect(events).toEqual(["exit", "stop complete"]);
+            expect(() => scope.reuse(entry, {})).toThrow("worker scope is stopped");
+        } finally {
+            await scope.stop();
+        }
     });
 
     test("replaces a crashed worker and fails its job", async () => {

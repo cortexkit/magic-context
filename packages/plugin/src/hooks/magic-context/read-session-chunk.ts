@@ -12,6 +12,7 @@ import { isSystemDirective, removeSystemReminders } from "../../shared/system-di
 import { askAnswerLines } from "./ask-answer-notice";
 import { rawCommitHashes } from "./compartment-commit-hashes";
 import { isHostUnservedRow, markHostUnservedRow } from "./host-served-rows";
+import type { V2HistorianReader } from "./raw-historian-read";
 import { prewarmRawSessionOrdinalsForDb } from "./raw-ordinal-warmup";
 import {
     getMessageTimesFromOpenCodeDb,
@@ -117,6 +118,7 @@ let activeAbsoluteCountCache: Map<string, number> | null = null;
 export interface RawMessageWorkerSource {
     kind: "opencode2";
     path: string;
+    historian?: V2HistorianReader;
 }
 
 /**
@@ -632,7 +634,60 @@ export function getRawSessionMessageOrdinalCount(sessionId: string): number {
 
 const RAW_MESSAGE_RANGE_PAGE_SIZE = 100;
 
+type TriggerReadPath = "anchored" | "full";
+let activeTriggerRead:
+    | { sessionId: string; rows: number; durationMs: number; path: TriggerReadPath }
+    | undefined;
+
+export function withTriggerRawReadMeasurement<T>(sessionId: string, trigger: () => T): T {
+    if (rawMessageWorkerSource(sessionId)?.kind !== "opencode2") return trigger();
+    const prior = activeTriggerRead;
+    const measurement = { sessionId, rows: 0, durationMs: 0, path: "anchored" as TriggerReadPath };
+    activeTriggerRead = measurement;
+    try {
+        return trigger();
+    } finally {
+        activeTriggerRead = prior;
+        if (measurement.durationMs > 20) {
+            const { path, rows, durationMs } = measurement;
+            sessionLog(
+                sessionId,
+                `historian trigger raw read: path=${path} rows=${rows} duration_ms=${durationMs.toFixed(1)}`,
+            );
+        }
+    }
+}
+
+function measureTriggerRead(
+    sessionId: string,
+    path: TriggerReadPath,
+    read: () => RawMessage[],
+): RawMessage[] {
+    const measurement = activeTriggerRead;
+    if (measurement?.sessionId !== sessionId) return read();
+    if (path === "full") measurement.path = path;
+    const start = performance.now();
+    try {
+        const messages = read();
+        measurement.rows += messages.length;
+        return messages;
+    } finally {
+        measurement.durationMs += performance.now() - start;
+    }
+}
+
 export function readRawSessionMessageRangeFromSource(
+    sessionId: string,
+    fromOrdinal: number,
+    toOrdinal: number,
+    triggerPath: TriggerReadPath = "full",
+): RawMessage[] {
+    return measureTriggerRead(sessionId, triggerPath, () =>
+        readRawRangeFromSource(sessionId, fromOrdinal, toOrdinal),
+    );
+}
+
+function readRawRangeFromSource(
     sessionId: string,
     fromOrdinal: number,
     toOrdinal: number,
@@ -914,10 +969,11 @@ export function primeTailRawMessageCache(args: {
     if (provider) {
         if (!provider.readMessagePage || !provider.getMessageCount) return false;
         const absoluteMessageCount = provider.getMessageCount();
-        const messages = readRawSessionMessageRange(
+        const messages = readRawSessionMessageRangeFromSource(
             sessionId,
             lastCompartmentEnd,
             absoluteMessageCount,
+            "anchored",
         );
         if (
             messages.find((message) => message.ordinal === lastCompartmentEnd)?.id !==
@@ -1262,7 +1318,7 @@ readRawSessionMessageById.prepare = prepareRawSessionOrdinals;
 
 function readRawSessionMessagesFromSource(sessionId: string): RawMessage[] {
     const provider = sessionProviders.get(sessionId)?.provider;
-    if (provider) return provider.readMessages();
+    if (provider) return measureTriggerRead(sessionId, "full", () => provider.readMessages());
     // No provider: fall back to OpenCode's session DB — but only if it exists.
     // A Pi-only install has no opencode.db, and a Pi transform whose provider
     // was unregistered out-of-band (e.g. session cleared while an async

@@ -6,6 +6,8 @@ import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment
 import {
     appendCompartments,
     getCompartments,
+    getLastCompartmentEndMessage,
+    getLastCompartmentEndMessageId,
     getNewestCompartmentIds,
 } from "../../features/magic-context/compartment-storage";
 import { externalHistorianFailureReason } from "../../features/magic-context/historian-failure-reason";
@@ -123,19 +125,23 @@ import {
     recordHighPressureNoEligibleHead,
     resolveOpenCodeProtectedTailBoundary,
     selectPerRunCap,
+    validateBoundarySnapshot,
 } from "./protected-tail-boundary";
 import {
     type OffThreadBoundaryValidation,
     validateBoundarySnapshotOffThread,
 } from "./raw-exact-ordinal-read";
+import { decodeHistorianChunk } from "./raw-historian-read";
 import {
     getRawSessionTagKeysThrough,
     hasRawMessageProvider,
     hasRawSessionMessageById,
     prepareRawSessionOrdinals,
+    rawMessageWorkerSource,
     readRawSessionMessageOrdinalById,
     readSessionChunk,
     resolveHistorianChunkStart,
+    type SessionChunk,
 } from "./read-session-chunk";
 import {
     getMessageTimesFromOpenCodeDb,
@@ -322,6 +328,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         return;
     }
     let completedSuccessfully = false;
+    let discardedRead = false;
     // Set at COMMIT of the publish transaction. From then on the new compartments are
     // durable and already signaled, so a later throw is a failed side step, not a
     // failed historian run.
@@ -456,6 +463,17 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         rollbackDrainReservation();
     };
 
+    const workerSource = rawMessageWorkerSource(sessionId);
+    const worker = deps.refreshBoundarySnapshot ? undefined : workerSource?.historian;
+    const isCurrent = () =>
+        !deps.isHistorianInstanceDisposed?.() && rawMessageWorkerSource(sessionId) === workerSource;
+    const deferWorkerRead = (reason: string) => {
+        if (!isCurrent() || reason === "cancelled") return;
+        worker?.defer(sessionId);
+        telemetry.status = "noop";
+        telemetry.failureReason = `historian_read_not_ready: ${reason}`;
+    };
+
     updateSessionMeta(db, sessionId, { compartmentInProgress: true });
 
     try {
@@ -587,6 +605,19 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             return;
         }
         let validation: BoundarySnapshotValidationResult = { ok: true };
+        const useFallback = worker?.useFallback(sessionId) ?? false;
+        if (useFallback) {
+            sessionLog(
+                sessionId,
+                "historian: off-thread read deferred three times without progress; reading on the serving thread for this run",
+            );
+        }
+        const readRevision =
+            !useFallback && workerSource ? worker?.capture(workerSource.path) : undefined;
+        if (worker && !useFallback && !readRevision) {
+            deferWorkerRead("worker-failed");
+            return;
+        }
         if (boundarySnapshot.rawRangeFingerprint.length > 0) {
             // The exact id reads scan the session up to each checked ordinal, so
             // they run on a worker; this run waits for them without blocking the
@@ -596,11 +627,15 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // they defer until the rebuild lands instead of answering half.
             let checked: OffThreadBoundaryValidation;
             try {
-                checked = await validateBoundarySnapshotOffThread({
+                const args = {
                     db,
                     snapshot: boundarySnapshot,
                     currentContextLimit: deps.currentContextLimit ?? boundarySnapshot.contextLimit,
-                });
+                };
+                checked =
+                    useFallback || (workerSource?.historian && !worker)
+                        ? { kind: "validated", result: validateBoundarySnapshot(args) }
+                        : await validateBoundarySnapshotOffThread(args);
             } catch (error) {
                 if (error instanceof RawOrdinalsNotReady) {
                     deferUntilOrdinalsReady("boundary validation unreadable");
@@ -608,16 +643,30 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 }
                 throw error;
             }
+            if (worker && !useFallback && !isCurrent()) {
+                discardedRead = true;
+                return;
+            }
             if (deps.isHistorianInstanceDisposed?.()) {
                 telemetry.status = "noop";
                 telemetry.failureReason = "hidden_instance_disposed";
                 return;
             }
             if (checked.kind === "not-ready") {
-                deferUntilOrdinalsReady(`boundary validation ${checked.reason}`);
+                if (worker) deferWorkerRead(checked.reason);
+                else deferUntilOrdinalsReady(`boundary validation ${checked.reason}`);
                 return;
             }
             validation = checked.result;
+            if (
+                worker &&
+                !useFallback &&
+                !validation.ok &&
+                validation.reason === "stale_snapshot"
+            ) {
+                deferWorkerRead("source-changed");
+                return;
+            }
         }
         // Refuse only a drifted OpenCode 1 file-store snapshot: when the exact
         // read disagrees on a check that never moves by itself (`offset`,
@@ -881,10 +930,47 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         }
         drainReservation = reserve.reservation;
 
-        const chunk = readSessionChunk(sessionId, chunkTokens, offset, eligibleEndOrdinal, {
+        const chunkOptions = {
             expandTools: deps.historianExpandTools,
             captureInputDigests: true,
-        });
+        };
+        let chunk: SessionChunk;
+        if (worker && workerSource && !useFallback) {
+            const lastEnd = getLastCompartmentEndMessage(db, sessionId);
+            const lastEndId = getLastCompartmentEndMessageId(db, sessionId);
+            const answer = await worker.read(
+                workerSource.path,
+                sessionId,
+                { kind: "chunk", args: [chunkTokens, offset, eligibleEndOrdinal, chunkOptions] },
+                isCurrent,
+                readRevision,
+            );
+            if (!isCurrent()) {
+                discardedRead = true;
+                return;
+            }
+            if (answer.kind !== "chunk") {
+                deferWorkerRead(answer.kind === "not-ready" ? answer.reason : "worker-failed");
+                return;
+            }
+            if (
+                lastEnd !== getLastCompartmentEndMessage(db, sessionId) ||
+                lastEndId !== getLastCompartmentEndMessageId(db, sessionId)
+            ) {
+                deferWorkerRead("source-changed");
+                return;
+            }
+            chunk = decodeHistorianChunk(answer.chunk);
+            worker.progress(sessionId);
+        } else {
+            chunk = readSessionChunk(
+                sessionId,
+                chunkTokens,
+                offset,
+                eligibleEndOrdinal,
+                chunkOptions,
+            );
+        }
         const forceKeepLastCompartmentForChunk =
             deps.forceKeepLastCompartment === true && !chunk.hasMore;
         telemetry.chunkStartOrdinal = chunk.startIndex;
@@ -1741,6 +1827,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             `historian publish completed: compartments=${persistedCompartments.length} range=${offset}-${lastCompartmentEnd}`,
         );
     } catch (error: unknown) {
+        if (worker && !isCurrent()) return;
         if (error instanceof RawOrdinalsNotReady && !historianRunStarted) {
             // A bounded read (count, fingerprint or chunk) found its ordinal
             // ranks still warming. Nothing was sent to the historian yet.
@@ -1785,9 +1872,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 // can't retry-thrash every pass under the latch.
                 recordHistorianDrainFailure(db, sessionId);
             }
-            updateSessionMeta(db, sessionId, { compartmentInProgress: false });
+            if (!worker || deps.isHistorianInstanceDisposed?.() || isCurrent())
+                updateSessionMeta(db, sessionId, { compartmentInProgress: false });
         }
-        // Record one historian_runs row for this attempt (every exit path).
-        recordTelemetry();
+        // Count hidden-run cancellation, but not a discarded historian read.
+        if (
+            !discardedRead &&
+            (!workerSource?.historian || deps.isHistorianInstanceDisposed?.() || isCurrent())
+        )
+            recordTelemetry();
     }
 }
