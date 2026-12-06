@@ -1,6 +1,7 @@
 import { expect, jest, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
@@ -9,6 +10,7 @@ import * as notifications from "../../shared/rpc-notifications";
 import * as hiddenCompletion from "../hidden-completion";
 import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { USAGE_EVENT_TYPES } from "./context";
 import { HiddenChildHook } from "./hidden-child";
 import { HEAD_IDS } from "./payload";
 import { V2ContextRefusal } from "./refusal";
@@ -384,6 +386,56 @@ function pauseStorageProbe(barrier: Gate) {
     };
 }
 
+for (const late of [false, true]) {
+    test(`in-flight usage ${late ? "does not write after give-up" : "writes before give-up"}`, async () => {
+        const barrier = gate();
+        const storage = pauseStorageProbe(barrier);
+        const reply = Promise.withResolvers<string>();
+        const workerDone = Promise.withResolvers<void>();
+        const f = await oc2ContextFixture(1088, {
+            area,
+            async *eventStream(options) {
+                if (!("types" in options) || options.types !== USAGE_EVENT_TYPES) return;
+                try {
+                    const sessionID = await reply.promise;
+                    yield { type: "session.execution.succeeded", data: { sessionID } };
+                } finally {
+                    workerDone.resolve();
+                }
+            },
+        });
+        let disposal: Promise<void> | undefined;
+        try {
+            await f.pass();
+            f.respond(1, 120_000);
+            const tokens = () => getOrCreateSessionMeta(f.db, f.session).lastInputTokens;
+            const previous = tokens();
+            storage.arm();
+            reply.resolve(f.session);
+            await barrier.entered;
+            jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+            disposal = f.disposeHook();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (late) {
+                jest.advanceTimersByTime(5000);
+                await disposal;
+            }
+            barrier.release();
+            await workerDone.promise;
+            await disposal;
+            if (late) expect(tokens()).toBe(previous);
+            else expect(tokens()).toBeGreaterThan(previous ?? 0);
+        } finally {
+            reply.resolve(f.session);
+            barrier.release();
+            jest.useRealTimers();
+            await disposal;
+            storage.restore();
+            await f.cleanup();
+        }
+    });
+}
+
 test("compaction holds the pool while waiting for storage", async () => {
     const barrier = gate();
     const storage = pauseStorageProbe(barrier);
@@ -495,6 +547,9 @@ test("a reader drain that outlives shutdown still refuses the held compaction wi
         expect(returned).toBe(true);
         const pool = await drain.started;
         expect(pool.isClosed()).toBe(false);
+        expect(log.mock.calls.map(([line]) => line)).toContain(
+            "[magic-context] v2 readerPool cleanup started after the shutdown deadline",
+        );
         jest.advanceTimersByTime(1000);
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(

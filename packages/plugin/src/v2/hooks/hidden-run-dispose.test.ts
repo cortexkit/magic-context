@@ -235,7 +235,7 @@ test("a stalled usage join gets only the shutdown budget left by hidden cleanup"
     }
 });
 
-test("unstalled disposal keeps the order and does not repeat cleanup", async () => {
+test("unstalled disposal keeps the existing cleanup order", async () => {
     const order: string[] = [];
     const { dispose } = await boot(
         () => {
@@ -276,12 +276,21 @@ test("unstalled disposal keeps the order and does not repeat cleanup", async () 
     });
     try {
         await dispose();
-        await dispose();
         expect(order).toEqual(["abort usage", "hidden", "join usage", "RPC", "pool"]);
     } finally {
         pool.mockRestore();
         rpc.mockRestore();
     }
+});
+
+test("repeated disposal does not repeat hidden cleanup", async () => {
+    let hiddenCalls = 0;
+    const { dispose } = await boot(() => {
+        hiddenCalls++;
+    });
+    await dispose();
+    await dispose();
+    expect(hiddenCalls).toBe(1);
 });
 
 test("the disposer cancels hidden runs first and leaves the reader pool to a run that holds it", async () => {
@@ -348,13 +357,17 @@ function watchShutdown(dispose: () => Promise<void>) {
     };
 }
 
-test("a given-up sweep leaves a failed removal retryable without marking it failed or starting another", async () => {
+test.each([
+    ["before give-up", false],
+    ["after give-up", true],
+] as const)("a sweep handles a failed removal %s", async (_phase, late) => {
     const remove = Promise.withResolvers<void>();
     const removals: string[] = [];
+    const prefix = late ? "sweep-late" : "sweep-in-budget";
     const { db, dispose } = await boot(
         () => {},
         (host, database) => {
-            for (const id of ["sweep-a", "sweep-b"])
+            for (const id of [`${prefix}-a`, `${prefix}-b`])
                 recordHiddenChild(database, {
                     id,
                     directory: host.location.directory,
@@ -370,25 +383,34 @@ test("a given-up sweep leaves a failed removal retryable without marking it fail
     const log = spyOn(logger, "log");
     const rows = () =>
         db
-            .prepare(
-                "SELECT value FROM schema_migrations_meta WHERE key GLOB 'hidden_child:sweep-*' ORDER BY key",
-            )
-            .all();
+            .prepare("SELECT value FROM schema_migrations_meta WHERE key GLOB ? ORDER BY key")
+            .all(`hidden_child:${prefix}-*`);
     const previous = rows();
     jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     const shutdown = watchShutdown(dispose);
     try {
-        expect(removals).toEqual(["sweep-a"]);
-        await shutdown.deadline();
-        expect(drain).toHaveBeenCalledTimes(1);
-        remove.reject(new Error("late native removal failure"));
+        expect(removals).toEqual([`${prefix}-a`]);
+        if (late) await shutdown.deadline();
+        else await new Promise<void>((resolve) => setImmediate(resolve));
+        remove.reject(new Error("native removal failure"));
+        await shutdown.done;
         await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(rows()).toEqual(previous);
-        expect(removals).toEqual(["sweep-a"]);
-        expect(log.mock.calls.some(([line]) => /sweep (deferred|failed)/.test(line))).toBe(false);
+        expect(drain).toHaveBeenCalledTimes(1);
+        if (late) expect(rows()).toEqual(previous);
+        else {
+            expect(rows()[0]).toEqual({
+                value: expect.stringContaining('"failed_at":'),
+            });
+            expect(rows()[1]).toEqual(previous[1]);
+        }
+        expect(removals).toEqual([`${prefix}-a`]);
+        expect(log.mock.calls.some(([line]) => /sweep (deferred|failed)/.test(line))).toBe(!late);
     } finally {
         remove.resolve();
         await shutdown.done;
+        db.prepare("DELETE FROM schema_migrations_meta WHERE key GLOB ?").run(
+            `hidden_child:${prefix}-*`,
+        );
         jest.useRealTimers();
         log.mockRestore();
         drain.mockRestore();

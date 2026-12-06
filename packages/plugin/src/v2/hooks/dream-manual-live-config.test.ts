@@ -199,11 +199,12 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
         "oldest-message": "MIN(time_created) AS time FROM session_message",
         message: "WITH users AS (",
     }[boundary];
-    const prepare = V2StoreReader.prototype["prepare"];
-    const statements = spyOn(
-        V2StoreReader.prototype as unknown as { prepare(sql: string): Statement },
-        "prepare",
-    ).mockImplementation(function (this: V2StoreReader, sql) {
+    const prototype = V2StoreReader.prototype as unknown as { prepare(sql: string): Statement };
+    const prepare = prototype.prepare;
+    const statements = spyOn(prototype, "prepare").mockImplementation(function (
+        this: V2StoreReader,
+        sql,
+    ) {
         const statement = prepare.call(this, sql);
         if (!sql.includes(query)) return statement;
         return {
@@ -272,6 +273,17 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
 }
 
 describe("OpenCode 2 manual /ctx-dream reads the live dreamer configuration", () => {
+    test("a manual dream request after disposal is refused as a reload", async () => {
+        const config = dreamerConfig({ opencode: { model: "provider/model" } });
+        const { dispose, dream, runs } = await bootThenReload(projectDirectory(), config, config);
+        await dispose();
+
+        await expect(
+            dream.execute({ sessionID: "ses_manual", prompt: { text: "" }, delivery: "steer" }),
+        ).rejects.toThrow("plugin was reloading");
+        expect(runs).toHaveLength(0);
+    });
+
     test("a model changed after startup is the model the manual run uses", async () => {
         const directory = projectDirectory();
         const { dream, runs } = await bootThenReload(
