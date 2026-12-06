@@ -11961,30 +11961,56 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// both the planner and the measurement before the drain count them. A
 	// provider refusal may be a body-size limit, so recovery keeps serialized
 	// image credit for reclaim. Admission measures the token window separately.
-	// Only images the request
-	// carries count: one the processed-image strip froze, or one the model cannot
-	// take, goes out as text and is no image mass (piMessagesWithWireImages).
-	const emergencyToolImageTokens = () => {
+	// An image replaced with a text marker, either by a persisted strip decision
+	// or because the model only takes text, adds no image mass to the request.
+	const measureEmergencyToolImages = (trackReplacements: boolean) => {
+		const start = performance.now();
+		const positions: {
+			messageIndex: number;
+			partIndex: number;
+			callId: string;
+			tokens: number;
+		}[] = [];
+		let images = 0;
+		let bytes = 0;
 		const sent = piMessagesWithWireImages(workingMessages, {
 			modelAcceptsImages: args.modelAcceptsImages !== false,
 			strippedMessage: imageStrippedMessage,
 		});
-		return args.providerOverflowRecovery === true
-			? piRecoveryToolImageTokens(sent)
-			: piToolImageCostTokens(sent);
+		const priceImages =
+			args.providerOverflowRecovery === true
+				? piRecoveryToolImageTokens
+				: piToolImageCostTokens;
+		const tokens = priceImages(
+			sent,
+			(messageIndex, partIndex, callId, tokens, size) => {
+				images++;
+				bytes += size;
+				if (trackReplacements)
+					positions.push({ messageIndex, partIndex, callId, tokens });
+			},
+		);
+		sessionLog(
+			args.sessionId,
+			`heuristic cleanup stage: stage=imageAccounting elapsed=${(performance.now() - start).toFixed(1)}ms images=${images} bytes=${bytes}`,
+		);
+		return { tokens, positions };
 	};
-	const emergencyServedBeforeDrain =
+	const imagesBeforeDrain =
 		emergencyPlannerMayRun && shouldApplyPendingOps && queuedDropTags.size > 0
-			? snapshotPiEmergencyServedMass(
-					getPiActiveTagSnapshotView(args.db, args.sessionId).filter(
-						(tag) =>
-							queuedDropTags.has(tag.tagNumber) &&
-							!tagsNewerThanReading?.has(tag.tagNumber),
-					),
-					newTargets,
-					emergencyToolImageTokens(),
-				)
+			? measureEmergencyToolImages(true)
 			: undefined;
+	const emergencyServedBeforeDrain = imagesBeforeDrain
+		? snapshotPiEmergencyServedMass(
+				getPiActiveTagSnapshotView(args.db, args.sessionId).filter(
+					(tag) =>
+						queuedDropTags.has(tag.tagNumber) &&
+						!tagsNewerThanReading?.has(tag.tagNumber),
+				),
+				newTargets,
+				imagesBeforeDrain.tokens,
+			)
+		: undefined;
 	mutationGateObserverForTests?.({
 		foldDue: foldDueDecision.value,
 		foldExecuted: foldExecutedThisPass,
@@ -12418,6 +12444,28 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				rideSignals.explicitFlush ||
 				deferredMaterialize ||
 				independentMutationBeforeHeuristics;
+			let toolImageTokens: ReadonlyMap<string, number> | undefined;
+			if (emergencyPlannerMayRun) {
+				if (imagesBeforeDrain) {
+					// Pending drops and status replay can replace an image with text
+					// before commit. Remove its saved credit without pricing it again.
+					const { tokens, positions } = imagesBeforeDrain;
+					for (const image of positions) {
+						const message = workingMessages[image.messageIndex];
+						if (
+							message?.role === "toolResult" &&
+							message.content[image.partIndex]?.type === "image"
+						)
+							continue;
+						const remaining = (tokens.get(image.callId) ?? 0) - image.tokens;
+						if (remaining > 0) tokens.set(image.callId, remaining);
+						else tokens.delete(image.callId);
+					}
+					toolImageTokens = tokens;
+				} else {
+					toolImageTokens = measureEmergencyToolImages(false).tokens;
+				}
+			}
 			heuristicsResult = applyToolRemovalGroup(() =>
 				applyPiHeuristicCleanup(
 					args.sessionId,
@@ -12445,7 +12493,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 										ceilingTokens: args.emergencyCeilingTokens,
 										usagePercentage: args.contextUsage.percentage,
 										passAlreadyPriced: independentMutationBeforeHeuristics,
-										toolImageTokens: emergencyToolImageTokens(),
+										toolImageTokens,
 										fitCalibration: providerOverflow
 											? piRecoveryFitCalibration(recoveryCalibration)
 											: undefined,

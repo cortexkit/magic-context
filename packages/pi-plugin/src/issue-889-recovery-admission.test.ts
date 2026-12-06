@@ -11,13 +11,18 @@
  */
 
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
-import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
+import {
+	getTagsBySession,
+	queuePendingOp,
+	updateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
 import {
 	getOverflowState,
 	recordOverflowDetected,
 	resetEmergencyRecoveryRegistryForTest,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import { EmergencyFailClosedError } from "@magic-context/core/hooks/magic-context/emergency-fail-closed";
+import * as formatting from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import {
 	_resetHarnessForTesting,
 	setHarness,
@@ -30,12 +35,15 @@ import {
 	registerPiContextHandler,
 } from "./context-handler";
 import { resolvePiWindowGeometry } from "./pi-context-limit";
+import * as recovery from "./pi-overflow-recovery";
 import { handlePiProviderFailure } from "./provider-error-recovery-pi";
 import {
 	assistantMessage,
+	assistantToolCall,
 	createFakePi,
 	createTestDb,
 	fakeContext,
+	toolResultMessage,
 	userMessage,
 } from "./test-utils.test";
 import { tokenizePiMessages } from "./tokenize-pi-messages";
@@ -208,6 +216,140 @@ function logged(log: ReturnType<typeof spyOn>, text: string): string[] {
 		.map(([, line]) => String(line))
 		.filter((line) => line.includes(text));
 }
+
+const recoveryImagePrefix = "iVBORw0KGgoAAAA";
+const recoveryImageLengths = [300_000, 360_000, 420_000];
+
+async function observeRecoveryImageAccounting() {
+	const messages = [userMessage("Compare the images", 1)];
+	for (const [i, length] of recoveryImageLengths.entries()) {
+		const callId = `image-${i}`;
+		messages.push(
+			assistantToolCall(callId, "generate_image", { index: i }, i * 2 + 2),
+			{
+				...toolResultMessage(callId, `Generated image ${i}`, i * 2 + 3),
+				role: "toolResult" as const,
+				toolCallId: callId,
+				toolName: "generate_image",
+				content: [
+					{ type: "text" as const, text: `Generated image ${i}` },
+					{
+						type: "image" as const,
+						mimeType: "image/png",
+						data: recoveryImagePrefix.repeat(
+							length / recoveryImagePrefix.length,
+						),
+					},
+				],
+				isError: false,
+			},
+		);
+	}
+	messages.push(userMessage("Which one is clearer?", 8));
+	const f = fixture(messages);
+	try {
+		await armProviderOverflow(f);
+		const queued = getTagsBySession(f.db, sessionId).find(
+			(tag) => tag.type === "tool" && tag.messageId === "image-0",
+		);
+		if (!queued) throw new Error("missing image tool tag to queue");
+		queuePendingOp(f.db, sessionId, queued.tagNumber, "drop");
+
+		let writeDepth = 0;
+		let begins = 0;
+		let ends = 0;
+		const exec = f.db.exec.bind(f.db);
+		const tx = spyOn(f.db, "exec").mockImplementation((sql) => {
+			const result = exec(sql);
+			if (sql === "BEGIN IMMEDIATE") {
+				begins++;
+				writeDepth++;
+			} else if (writeDepth > 0 && (sql === "COMMIT" || sql === "ROLLBACK")) {
+				ends++;
+				writeDepth--;
+			}
+			return result;
+		});
+		const depths: number[] = [];
+		let pricing = false;
+		let serializedImageParts = 0;
+		let tokenizedImageParts = 0;
+		const stringify = JSON.stringify;
+		const json = spyOn(JSON, "stringify").mockImplementation((...args) => {
+			const value = args[0] as { type?: string } | null;
+			if (pricing && value?.type === "image") serializedImageParts++;
+			return Reflect.apply(stringify, JSON, args);
+		});
+		const estimate = formatting.estimateTokens;
+		const tokenizer = spyOn(formatting, "estimateTokens").mockImplementation(
+			(text) => {
+				if (text.includes(recoveryImagePrefix)) tokenizedImageParts++;
+				return estimate(text);
+			},
+		);
+		const price = recovery.piRecoveryToolImageTokens;
+		const accounting = spyOn(
+			recovery,
+			"piRecoveryToolImageTokens",
+		).mockImplementation((...args) => {
+			depths.push(writeDepth);
+			pricing = true;
+			try {
+				return price(...args);
+			} finally {
+				pricing = false;
+			}
+		});
+		const log = spyOn(logger, "sessionLog");
+		try {
+			await f.run(40_000);
+			return {
+				begins,
+				ends,
+				depths,
+				serializedImageParts,
+				tokenizedImageParts,
+				stages: logged(log, "heuristic cleanup stage: stage=imageAccounting "),
+			};
+		} finally {
+			log.mockRestore();
+			accounting.mockRestore();
+			tokenizer.mockRestore();
+			json.mockRestore();
+			tx.mockRestore();
+		}
+	} finally {
+		f.close();
+	}
+}
+
+it("does not serialize or tokenize tool-result images to price recovery credit", async () => {
+	const { serializedImageParts, tokenizedImageParts } =
+		await observeRecoveryImageAccounting();
+	expect({ serializedImageParts, tokenizedImageParts }).toEqual({
+		serializedImageParts: 0,
+		tokenizedImageParts: 0,
+	});
+});
+
+it("prices recovery tool-result images outside the store write transaction", async () => {
+	const { begins, ends, depths } = await observeRecoveryImageAccounting();
+	expect(begins).toBeGreaterThan(0);
+	expect(ends).toBe(begins);
+	expect(depths).not.toBeEmpty();
+	expect(depths.filter((depth) => depth !== 0)).toEqual([]);
+});
+
+it("prices recovery tool-result images once even with a queued drop", async () => {
+	const { depths } = await observeRecoveryImageAccounting();
+	expect(depths).toHaveLength(1);
+});
+
+it("logs the recovery image-accounting stage with image and byte counts", async () => {
+	const { stages } = await observeRecoveryImageAccounting();
+	expect(stages).toHaveLength(1);
+	expect(stages[0]).toMatch(/elapsed=\d+\.\dms images=3 bytes=1080000$/);
+});
 
 it("refuses a recovery request over the whole window when no historian run can summarize more (issue 889)", async () => {
 	const f = fixture(records(16));

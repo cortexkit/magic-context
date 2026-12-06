@@ -1417,6 +1417,7 @@ const TEMPLATE_DATA = [
 "[magic-context] slow write transaction: site=storage_clone_copy held=\x01ms \x01",
 "[magic-context] WARN: execute_threshold_tokens clamped: \x01 → \x01 (\x01% of \x01) for \x01\x024m",
 "compartment trigger: cheap-gate skipped (falling through to full read): \x01",
+"heuristic cleanup stage: stage=imageAccounting elapsed=\x01ms images=\x01 bytes=\x01",
 "historian publish stage: stage=publish-txn status=started elapsed=0.0ms \x01",
 "historian publish stage: stage=validate status=failed elapsed=\x01ms reason=\x01",
 "lifted reasoning spans removed from stored items: items=\x01 spans=\x01 skipped=\x01",
