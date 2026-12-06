@@ -169,8 +169,16 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
             };
             assert_ne!(answer, running(), "{op}");
             // A finished move is not remembered; a check and a wrap-up are.
-            let remembered = fixture.module.harness_switch().remembers(op);
-            assert_eq!(remembered, op != MOVE_RUN, "{op}");
+            // The work lets its entry go just after it hands out its answer,
+            // on its own task: give that task its turn first.
+            let switch = fixture.module.harness_switch();
+            for _ in 0..10_000 {
+                if !switch.remembers(MOVE_RUN) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(switch.remembers(op), op != MOVE_RUN, "{op}");
             let mut _held = None;
             match event {
                 Event::RetireSource | Event::RetireDestination => {
