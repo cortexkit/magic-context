@@ -79,7 +79,12 @@ export function recordPiSpawnedSession(
 	finishSpawnedIdentity(sessionId, decision);
 }
 
-/** Write inside the admitted transaction; return a receipt to publish only after commit. */
+/**
+ * Store a remembered identity from inside the caller's open write
+ * transaction. The returned function forgets the remembered identity; call it
+ * only after that transaction has committed, so a rollback keeps it for the
+ * next attempt.
+ */
 export function writePendingPiSpawnedSession(
 	db: ContextDatabase,
 	sessionId: string,

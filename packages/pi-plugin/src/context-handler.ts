@@ -12454,8 +12454,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			let toolImageTokens: ReadonlyMap<string, number> | undefined;
 			if (emergencyPlannerMayRun) {
 				if (imagesBeforeDrain) {
-					// Pending drops and status replay can replace an image with text
-					// before commit. Remove its saved credit without pricing it again.
+					// A queued drop, or a drop stored by an earlier pass and applied
+					// again on this one, can replace an image with text before the
+					// planner runs. Remove that image's saved credit without pricing
+					// it again.
 					const { tokens, positions } = imagesBeforeDrain;
 					for (const image of positions) {
 						const message = workingMessages[image.messageIndex];
