@@ -16,16 +16,17 @@ export async function cleanupLegacyHiddenChildren(
     note: (message: string) => void,
     options: { limit?: number; timeoutMs?: number; budgetMs?: number; now?: () => number } = {},
 ): Promise<void> {
-    if (db.prepare("SELECT 1 FROM schema_migrations_meta WHERE key = ?").get(COMPLETE)) return;
-    const rows = db
-        .prepare(
-            "SELECT key, value FROM schema_migrations_meta WHERE key GLOB ? ORDER BY key LIMIT 25",
-        )
-        .all(`${PREFIX}*`) as Array<{ key: string; value: string }>;
-    let remaining = options.limit ?? 25;
     const now = options.now ?? (() => performance.now());
     const deadline = now() + (options.budgetMs ?? 2000);
-    for (const row of rows) {
+    if (db.prepare("SELECT 1 FROM schema_migrations_meta WHERE key = ?").get(COMPLETE)) return;
+    const pattern = `${PREFIX}*`;
+    const page = db.prepare(
+        "SELECT key, value FROM schema_migrations_meta WHERE key GLOB ? AND key > ? ORDER BY key LIMIT 25",
+    );
+    let remaining = options.limit ?? 25;
+    let retainedReadable = false;
+
+    const cleanRecord = async (row: { key: string; value: string }): Promise<boolean> => {
         let record: LegacyRecord;
         try {
             record = JSON.parse(row.value) as LegacyRecord;
@@ -41,14 +42,15 @@ export async function cleanupLegacyHiddenChildren(
                 throw new Error("invalid record");
         } catch {
             note(`[magic-context] legacy hidden-child cleanup cannot read ${row.key}`);
-            continue;
+            return true;
         }
         const children = [
             ...Object.values(record.active ?? {}),
             ...(record.retired_children ?? []),
         ];
         for (const child of children) {
-            if (remaining-- <= 0 || now() >= deadline) return;
+            if (remaining <= 0 || now() >= deadline) return false;
+            remaining--;
             if (typeof child?.id !== "string") {
                 note(
                     `[magic-context] legacy hidden-child cleanup has an invalid child in ${row.key}`,
@@ -92,17 +94,38 @@ export async function cleanupLegacyHiddenChildren(
                 if (timer) clearTimeout(timer);
             }
         }
-        if (
-            Object.keys(record.active ?? {}).length === 0 &&
-            (record.retired_children ?? []).length === 0
-        )
+        if (Object.keys(record.active ?? {}).length || (record.retired_children ?? []).length) {
+            retainedReadable = true;
+        } else {
             db.prepare("DELETE FROM schema_migrations_meta WHERE key = ?").run(row.key);
+        }
+        return true;
+    };
+
+    let after = "";
+    for (;;) {
+        if (now() >= deadline) return;
+        if (remaining <= 0) {
+            // Check the index without reading values after the last removal.
+            if (
+                db
+                    .prepare(
+                        "SELECT 1 FROM schema_migrations_meta WHERE key GLOB ? AND key > ? ORDER BY key LIMIT 1",
+                    )
+                    .get(pattern, after)
+            )
+                return;
+            break;
+        }
+        const rows = page.all(pattern, after) as Array<{ key: string; value: string }>;
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            if (remaining <= 0 || now() >= deadline) return;
+            if (!(await cleanRecord(row))) return;
+            after = row.key;
+        }
     }
-    if (
-        !db
-            .prepare("SELECT 1 FROM schema_migrations_meta WHERE key GLOB ? LIMIT 1")
-            .get(`${PREFIX}*`)
-    )
+    if (!retainedReadable && now() < deadline)
         db.prepare(
             "INSERT OR IGNORE INTO schema_migrations_meta (key, value) VALUES (?, 'true')",
         ).run(COMPLETE);
