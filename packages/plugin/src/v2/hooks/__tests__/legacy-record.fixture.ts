@@ -177,7 +177,7 @@ export async function legacyCheckpoint(f: Fixture, notices: string[], served?: s
         await selectRelease(f, true);
         await f.restart();
     }
-    for (const notice of notices) f.instruction(notice);
+    f.seedInstructions(notices);
     f.user("Covered boundary", 1000);
     f.compartment(f.rows.length - 1);
     f.respond();

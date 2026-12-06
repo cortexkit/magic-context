@@ -77,6 +77,81 @@ export function capturedLastGoodDigest(f: Oc2ContextFixture) {
     return foldDigest(slot.jsonPrefix);
 }
 
+const fixtureEnvKeys = [
+    "HOME",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "MAGIC_CONTEXT_STORAGE_DIR",
+    "MAGIC_CONTEXT_LOG_PATH",
+    "OPENCODE_DB",
+] as const;
+type FixtureEnvironment = Partial<Record<(typeof fixtureEnvKeys)[number], string>>;
+type FixtureTeardown = {
+    stop?: () => Promise<void>;
+    closeRaw?: () => void;
+    removeRoot?: () => void;
+};
+let lastFixtureGeneration = 0;
+let liveFixtures = 0;
+let drainingFixtures = false;
+let originalEnvironment: FixtureEnvironment | undefined;
+const fixtureSpies: { mockRestore(): void }[] = [];
+const pendingTeardowns: FixtureTeardown[] = [];
+
+function restoreFixtureSpies() {
+    for (const spy of fixtureSpies.splice(0).reverse()) spy.mockRestore();
+}
+
+async function drainFixtureTeardowns() {
+    if (drainingFixtures || liveFixtures > 0) return;
+    drainingFixtures = true;
+    const errors: unknown[] = [];
+    try {
+        // A test timeout stops Bun waiting, not the test or its finally block.
+        // Once all overlapping bodies are done, even their deferred disposers
+        // can run without tearing down the next fixture's process-wide state.
+        while (liveFixtures === 0) {
+            const teardown = pendingTeardowns.findLast((fixture) => fixture.stop);
+            if (!teardown?.stop) break;
+            const stop = teardown.stop;
+            teardown.stop = undefined;
+            try {
+                await stop();
+            } catch (error) {
+                errors.push(error);
+            }
+        }
+        if (liveFixtures > 0) return;
+
+        const teardowns = pendingTeardowns.splice(0);
+        restoreFixtureSpies();
+        _resetDreamTimerForTests();
+        const storesClosed = closeDatabase();
+        for (const teardown of teardowns) teardown.closeRaw?.();
+        resetLkgSlotsForTest();
+        resetCtxReduceRegisteredGloballyForTest();
+        if (originalEnvironment) {
+            for (const key of fixtureEnvKeys) {
+                const value = originalEnvironment[key];
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            }
+            originalEnvironment = undefined;
+        }
+        resetOpenCodeDbPathStateForTesting();
+        resetHostMediaForTests();
+        await storesClosed;
+        for (const teardown of teardowns) teardown.removeRoot?.();
+        if (errors.length > 0) throw new AggregateError(errors, "OC2 fixture teardown failed");
+    } finally {
+        drainingFixtures = false;
+        // A newer fixture may have already finished while the prior stores closed.
+        if (pendingTeardowns.length > 0 && liveFixtures === 0) await drainFixtureTeardowns();
+    }
+}
+
 /**
  * A real OpenCode 2 context hook over an isolated store. The seeded rows are
  * spaced 10 minutes apart (so temporal markers render; rows added later can
@@ -86,6 +161,43 @@ export function capturedLastGoodDigest(f: Oc2ContextFixture) {
  */
 export async function oc2ContextFixture(
     seed: number,
+    options?: Parameters<typeof createOc2ContextFixture>[3],
+) {
+    const generation = ++lastFixtureGeneration;
+    liveFixtures++;
+    originalEnvironment ??= Object.fromEntries(
+        fixtureEnvKeys.map((key) => [key, process.env[key]]),
+    );
+    // Install each fixture's spies over the real functions, never over the
+    // preceding fixture's implementations (which may still be awaiting work).
+    restoreFixtureSpies();
+    const teardown: FixtureTeardown = {};
+    let cleaned = false;
+    const cleanup = async () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (generation !== lastFixtureGeneration) {
+            process.stderr.write(
+                "late cleanup of a timed-out test's fixture skipped the shared teardown\n",
+            );
+        }
+        pendingTeardowns.push(teardown);
+        liveFixtures--;
+        await drainFixtureTeardowns();
+    };
+    try {
+        const fixture = await createOc2ContextFixture(seed, generation, teardown, options);
+        return Object.assign(fixture, { cleanup });
+    } catch (error) {
+        await cleanup();
+        throw error;
+    }
+}
+
+async function createOc2ContextFixture(
+    seed: number,
+    generation: number,
+    teardown: FixtureTeardown,
     {
         area = "issue-750",
         provider = "openai",
@@ -110,32 +222,25 @@ export async function oc2ContextFixture(
     const base = join(tmpdir(), "magic-context", area);
     mkdirSync(base, { recursive: true });
     const root = createTestTempDirFromPath(join(base, `seed-${seed}-`));
-    const keys = [
-        "HOME",
-        "XDG_DATA_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "MAGIC_CONTEXT_STORAGE_DIR",
-        "MAGIC_CONTEXT_LOG_PATH",
-        "OPENCODE_DB",
-    ];
-    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-    for (const key of keys) process.env[key] = join(root, key);
+    teardown.removeRoot = () => cleanupTestTempDir(root);
+    for (const key of fixtureEnvKeys) process.env[key] = join(root, key);
     const start = 1770000000000 + seed * 100000000;
     let nowClock = start;
     const clock = spyOn(Date, "now").mockImplementation(() => nowClock);
-    for (const key of keys.filter(
+    fixtureSpies.push(clock);
+    for (const key of fixtureEnvKeys.filter(
         (key) => !["MAGIC_CONTEXT_LOG_PATH", "OPENCODE_DB"].includes(key),
     ))
         mkdirSync(process.env[key]!, { recursive: true });
     resetOpenCodeDbPathStateForTesting();
     const raw = openTestDb(process.env.OPENCODE_DB!);
+    teardown.closeRaw = () => raw.close();
     raw.exec("PRAGMA busy_timeout = 5000");
     raw.exec(
         "CREATE TABLE IF NOT EXISTS session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT); CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, parent_id TEXT, fork_session_id TEXT, fork_boundary TEXT);",
     );
     const db = await openTestDatabase();
+    if (generation !== lastFixtureGeneration) throw new Error("OC2 fixture setup was superseded");
     if (!db) throw new Error("isolated database unavailable");
     const realRoot = realpathSync(root);
     for (const row of db.prepare("PRAGMA database_list").all() as Array<{ file: string }>)
@@ -165,6 +270,8 @@ export async function oc2ContextFixture(
         ? spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValue(db)
         : undefined;
     const logs = spyOn(logger, "sessionLog");
+    fixtureSpies.push(load, logs);
+    if (probe) fixtureSpies.push(probe);
     const storage = new Map<string, unknown>();
     let hooks = new Map<string, (draft: SessionContext) => Promise<void>>();
     let duties: Awaited<ReturnType<typeof registerContext>> | undefined;
@@ -323,6 +430,10 @@ export async function oc2ContextFixture(
         duties = undefined;
         await current?.dispose();
     };
+    teardown.stop = async () => {
+        await disposeHook();
+        for (const cleanup of cleanups.splice(0)) await cleanup();
+    };
     const startHook = async (afterKill = false) => {
         if (afterKill) {
             // Drop the process's state without giving it a chance to publish. The
@@ -338,6 +449,7 @@ export async function oc2ContextFixture(
         if (!hooks.has("context")) throw new Error("real context hook missing");
     };
     await startHook();
+    if (generation !== lastFixtureGeneration) throw new Error("OC2 fixture setup was superseded");
     const ordinalOf = (id: string) => rows.findIndex((row) => row.id === id) + 1;
     let compartments = 0;
     let coveredThrough = -1;
@@ -745,6 +857,12 @@ export async function oc2ContextFixture(
             rows.at(-1)!.metadata = metadata;
             persist();
         },
+        /** Seed a run of notices with no intervening host request or store read. */
+        seedInstructions(notices: readonly string[]) {
+            if (notices.length === 0) return;
+            for (const notice of notices) addRow("system", notice, 1000);
+            persist();
+        },
         /** The host edits a stored message in place (same id, new text). */
         edit(id: string, text: string) {
             const row = rows.find((candidate) => candidate.id === id);
@@ -777,26 +895,6 @@ export async function oc2ContextFixture(
                 seq: at.seq - 1,
             });
             persist();
-        },
-        async cleanup() {
-            await disposeHook();
-            for (const cleanup of cleanups.splice(0)) await cleanup();
-            logs.mockRestore();
-            probe?.mockRestore();
-            load.mockRestore();
-            clock.mockRestore();
-            _resetDreamTimerForTests();
-            closeDatabase();
-            raw.close();
-            resetLkgSlotsForTest();
-            resetCtxReduceRegisteredGloballyForTest();
-            for (const key of keys) {
-                if (saved[key] === undefined) delete process.env[key];
-                else process.env[key] = saved[key];
-            }
-            resetOpenCodeDbPathStateForTesting();
-            resetHostMediaForTests();
-            cleanupTestTempDir(root);
         },
     };
 }
