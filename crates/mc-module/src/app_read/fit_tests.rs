@@ -155,6 +155,20 @@ async fn answer(reader: &AppRead, request: Value) -> Value {
     fit(reader, request).await.unwrap()
 }
 
+/// Ask as an app does when the first count of a large project outlasts the
+/// read's deadline: a `transient` refusal means the count is still running, so
+/// ask again. The count goes on between asks, so a slow machine needs more
+/// asks, never a different answer. Any other refusal fails the test.
+async fn answer_when_ready(reader: &AppRead, request: Value) -> Value {
+    for _ in 0..100 {
+        match fit(reader, request.clone()).await {
+            Ok(value) => return value,
+            Err(refusal) => assert_eq!(refusal.code, "transient", "{refusal:?}"),
+        }
+    }
+    panic!("the count did not finish in 100 asks");
+}
+
 fn ids(value: &Value, state: &str) -> Vec<i64> {
     value["candidates"]
         .as_array()
@@ -756,6 +770,9 @@ async fn fit_refuses_worker_reader_and_unknown_sessions() {
     );
 }
 
+// Windows refuses to rename a store file that a connection holds open, so a
+// running module's store cannot be replaced this way there.
+#[cfg(unix)]
 #[tokio::test]
 async fn fit_refuses_a_replaced_store_even_with_a_kept_rank() {
     let fixture = fit_fixture();

@@ -610,7 +610,9 @@ async fn candidate_text_matches_memory_content_and_sets_the_page_byte_cut() {
     let mut seen = Vec::new();
     let mut short_page = false;
     loop {
-        let page = answer(&reader, params.clone()).await;
+        // 600 large memories: on a slow machine the first count can outlast
+        // the read's deadline.
+        let page = answer_when_ready(&reader, params.clone()).await;
         assert!(super::super::result_bytes(page.clone()).len() <= REPLY_BUDGET);
         let rows = page["candidates"].as_array().unwrap();
         assert!(!rows.is_empty());
