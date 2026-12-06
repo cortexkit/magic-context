@@ -104,6 +104,11 @@ fn chat_name(key: &str) -> Option<(&str, &str)> {
     key.strip_prefix(FENCE_PREFIX)?.split_once(':')
 }
 
+/// A chat's key in the gate's map of harness-switch holds.
+fn switch_key(harness: &str, session: &str) -> (String, String) {
+    (harness.to_owned(), session.to_owned())
+}
+
 fn destination(record: &Value) -> Option<SessionRef> {
     if !matches!(record["state"].as_str(), Some("moving" | "moved")) {
         return None;
@@ -230,10 +235,12 @@ struct Index {
     /// Keyed exactly as in context.db. Only outgoing records count as holds.
     local: HashMap<String, LocalMove>,
     /// Chats a harness switch in this process holds while it checks or
-    /// moves them, keyed like a move fence (harness and session id; the rows
-    /// a move rewrites belong to every runner of that name). They live in
-    /// memory only: after a restart the mover's own records are what holds.
-    switch: HashMap<String, SwitchHold>,
+    /// moves them, by harness and session id (the rows a move rewrites
+    /// belong to every runner of that name). Keyed by the two names, never
+    /// by a joined key that would have to be split again: a harness id may
+    /// hold the fence key's separator. They live in memory only: after a
+    /// restart the mover's own records are what holds.
+    switch: HashMap<(String, String), SwitchHold>,
 }
 
 impl Index {
@@ -493,6 +500,19 @@ impl Gate {
         self.check_with(harness, session, None, true)
     }
 
+    /// What the agent-data journal alone answers for this harness and
+    /// session id under any runner: a move between computers holding it,
+    /// released to another computer, archived, or a journal that can't be
+    /// read. A retire's hold, local moves and harness-switch holds are left
+    /// out: the harness switch asks those in its own words.
+    pub(crate) fn check_journal_any_runner(
+        &self,
+        harness: &str,
+        session: &str,
+    ) -> Result<(), Gated> {
+        self.check_moves(harness, session, None, false)
+    }
+
     /// The harness and session id of every session a move holds, for a
     /// read that lists sessions, or rows of many sessions, instead of
     /// naming one: it leaves out each session [`Self::check_any_runner`]
@@ -537,10 +557,7 @@ impl Gate {
                         .switch
                         .iter()
                         .filter(|(_, hold)| hold.kind == SwitchKind::Run)
-                        .filter_map(|(key, _)| {
-                            chat_name(key)
-                                .map(|(harness, session)| (harness.into(), session.into()))
-                        }),
+                        .map(|(chat, _)| chat.clone()),
                 ),
         );
         Some(held)
@@ -796,7 +813,7 @@ impl Gate {
             // `moving` record will once it is written: nothing serves it.
             if let Some(hold) = index
                 .switch
-                .get(&fence_key(harness, session))
+                .get(&switch_key(harness, session))
                 .filter(|hold| hold.kind == SwitchKind::Run)
             {
                 return Err(Gated {
@@ -1023,7 +1040,7 @@ impl Gate {
             .read()
             .expect("agent-data gate")
             .switch
-            .contains_key(&fence_key(harness, session))
+            .contains_key(&switch_key(harness, session))
     }
 
     /// Whether a harness switch hold other than one `own` took holds the
@@ -1041,7 +1058,7 @@ impl Gate {
             .read()
             .expect("agent-data gate")
             .switch
-            .get(&fence_key(harness, session))
+            .get(&switch_key(harness, session))
             .is_some_and(|hold| own.is_none() || hold.owner != own)
     }
 
@@ -1057,7 +1074,6 @@ impl Gate {
             .expect("agent-data gate")
             .switch
             .keys()
-            .filter_map(|key| chat_name(key))
             .any(|(_, id)| id == session)
     }
 
@@ -1093,13 +1109,13 @@ impl Gate {
         let mut index = self.index.write().expect("agent-data gate");
         if names
             .iter()
-            .any(|(harness, session)| index.switch.contains_key(&fence_key(harness, session)))
+            .any(|(harness, session)| index.switch.contains_key(&switch_key(harness, session)))
         {
             return None;
         }
         for (harness, session) in names {
             index.switch.insert(
-                fence_key(harness, session),
+                switch_key(harness, session),
                 SwitchHold {
                     token,
                     owner,
@@ -1120,8 +1136,7 @@ impl Gate {
             .switch
             .iter()
             .filter(|(_, hold)| which(hold))
-            .filter_map(|(key, _)| chat_name(key))
-            .map(|(harness, session)| (harness.to_owned(), session.to_owned()))
+            .map(|(chat, _)| chat.clone())
             .collect()
     }
 
@@ -1149,7 +1164,7 @@ impl Gate {
         for (harness, session) in names {
             if let Some(hold) = index
                 .switch
-                .get(&fence_key(harness, session))
+                .get(&switch_key(harness, session))
                 .filter(|hold| hold.sticky)
             {
                 if !moves.iter().any(|(token, _)| *token == hold.token) {
@@ -1210,13 +1225,12 @@ impl Gate {
             return true;
         }
         let index = self.index.read().expect("agent-data gate");
-        let name = fence_key(&key.harness, &key.session);
         let switch = index
             .switch
-            .get(&name)
+            .get(&switch_key(&key.harness, &key.session))
             .is_some_and(|hold| hold.kind == SwitchKind::Run);
         let local = matches!(
-            index.local.get(&name),
+            index.local.get(&fence_key(&key.harness, &key.session)),
             Some(LocalMove::Moving { .. } | LocalMove::Away { .. })
         );
         !switch && !local
@@ -1231,7 +1245,7 @@ impl Gate {
         let index = self.index.read().expect("agent-data gate");
         index
             .switch
-            .get(&fence_key(harness, session))
+            .get(&switch_key(harness, session))
             .is_some_and(|hold| hold.kind == SwitchKind::Run)
     }
 

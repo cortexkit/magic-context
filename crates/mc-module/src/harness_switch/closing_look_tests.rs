@@ -384,3 +384,224 @@ async fn a_chat_released_to_another_computer_answers_the_gates_word() {
     assert_eq!(fixture.pages(), pages, "a list page was read");
     assert_eq!(fixture.dump(), before, "something was written");
 }
+
+/// Replace the record at `key` in `context.db` with `edit` applied to it,
+/// and give back the text it held.
+fn edit_record(fixture: &Fixture, key: &str, edit: impl Fn(&mut Value)) -> String {
+    let conn = Connection::open(fixture.path("context.db")).unwrap();
+    let text: String = conn
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    edit(&mut value);
+    put_record(fixture, key, &value.to_string());
+    text
+}
+
+fn put_record(fixture: &Fixture, key: &str, text: &str) {
+    Connection::open(fixture.path("context.db"))
+        .unwrap()
+        .execute(
+            "UPDATE schema_migrations_meta SET value = ?2 WHERE key = ?1",
+            rusqlite::params![key, text],
+        )
+        .unwrap();
+}
+
+/// The same for the new chat's saved state in `sessions.db`, which holds
+/// the move's saved reply.
+fn edit_state(fixture: &Fixture, edit: impl Fn(&mut Value)) -> String {
+    let conn = Connection::open(fixture.path("sessions.db")).unwrap();
+    let text: String = conn
+        .query_row(
+            "SELECT state FROM sessions WHERE runner = 'thalamus-harness' AND harness = 'claude-code' AND session = 'cc-synthetic'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    edit(&mut value);
+    put_state(fixture, &value.to_string());
+    text
+}
+
+fn put_state(fixture: &Fixture, text: &str) {
+    Connection::open(fixture.path("sessions.db"))
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET state = ?1 WHERE runner = 'thalamus-harness' AND harness = 'claude-code' AND session = 'cc-synthetic'",
+            [text],
+        )
+        .unwrap();
+}
+
+/// One way to change a finished move's records: its name, the records'
+/// keys, and the change made to each.
+type Case<'a> = (&'static str, Vec<&'a str>, fn(&mut Value));
+
+fn case<'a>(name: &'static str, keys: Vec<&'a str>, edit: fn(&mut Value)) -> Case<'a> {
+    (name, keys, edit)
+}
+
+/// The store's read of a finished move answers only when every record of
+/// the move agrees: each field it compares, changed alone (and, for a field
+/// both chats' fences carry, changed in both so their equality still
+/// holds), makes it fall back to the full path.
+#[tokio::test]
+async fn the_stored_read_falls_back_when_any_field_of_a_finished_move_differs() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    forward_done(&fixture).await;
+    let params: MoveParams = serde_json::from_value(forward("s1")).unwrap();
+    let read = || {
+        stored_reply(
+            &fixture.path("context.db"),
+            &fixture.path("sessions.db"),
+            &params,
+        )
+        .unwrap()
+    };
+    assert!(read().is_some(), "the finished move is read from the store");
+    let record = record_key("opencode2", "oc-synthetic");
+    let source_fence = crate::move_in::fence_key("opencode2", "oc-synthetic");
+    let destination_fence = crate::move_in::fence_key("claude-code", "cc-synthetic");
+    let progress = crate::move_in::runner_progress_key("opencode2", "oc-synthetic");
+    let record = record.as_str();
+    let source_fence = source_fence.as_str();
+    let destination_fence = destination_fence.as_str();
+    let progress = progress.as_str();
+    let both = || vec![source_fence, destination_fence];
+    let records = [
+        case("record: destination", vec![record], |v| {
+            v["to"]["session"] = "cc-other".into()
+        }),
+        case("record: version", vec![record], |v| v["version"] = 2.into()),
+        case("record: list checksum", vec![record], |v| {
+            v["list_sha256"] = "0".repeat(64).into()
+        }),
+        case("record: messages checksum", vec![record], |v| {
+            v["messages_checksum"] = "other".into()
+        }),
+        case("new chat's fence", vec![destination_fence], |v| {
+            v["extra"] = true.into()
+        }),
+        case("progress: state", vec![progress], |v| {
+            v["state"] = "moving".into()
+        }),
+        case("progress: target", vec![progress], |v| {
+            v["target"]["session"] = "cc-other".into()
+        }),
+        case("progress: checksum", vec![progress], |v| {
+            v["checksum"] = "other".into()
+        }),
+        case("fences: view version", both(), |v| {
+            v["view_version"] = 999_999.into()
+        }),
+        case("fences: view checksum", both(), |v| {
+            v["view_checksum"] = "other".into()
+        }),
+        case("fences: source harness", both(), |v| {
+            v["source_harness"] = "other".into()
+        }),
+        case("fences: source session", both(), |v| {
+            v["source_session"] = "other".into()
+        }),
+        case("fences: source runner entries", both(), |v| {
+            v["source_runner_entries"] = false.into()
+        }),
+    ];
+    for (case, keys, edit) in records {
+        let saved: Vec<(&str, String)> = keys
+            .iter()
+            .map(|key| (*key, edit_record(&fixture, key, edit)))
+            .collect();
+        assert!(read().is_none(), "{case}: the store's read answered");
+        for (key, text) in saved {
+            put_record(&fixture, key, &text);
+        }
+        assert!(read().is_some(), "{case}: not restored");
+    }
+    let saved = edit_state(&fixture, |state| {
+        state["move_reply"]["checksum"] = "other".into()
+    });
+    assert!(
+        read().is_none(),
+        "the reply's checksum: the store's read answered"
+    );
+    put_state(&fixture, &saved);
+    assert!(read().is_some(), "the reply's checksum: not restored");
+}
+
+/// A retire that lands while a repeat of a finished move reads the saved
+/// reply from the store is met before that reply is returned: the repeat
+/// answers what a first call answers now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_during_the_stored_read_meets_the_saved_reply() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    forward_done(&fixture).await;
+    let gate = Arc::clone(fixture.module.journal().gate());
+    *DURING_STORED_READ.lock().unwrap() = Some(Box::new(move || {
+        gate.hold_retired("cc-synthetic", Retired::Deleted);
+    }));
+    let repeat = fixture.call(MOVE_RUN, &forward("s1")).await;
+    assert!(DURING_STORED_READ.lock().unwrap().is_none(), "the hook ran");
+    let fresh = fixture.call(MOVE_RUN, &forward("s9")).await;
+    assert_eq!(
+        repeat, fresh,
+        "the repeat answers what a first call answers now"
+    );
+    assert_eq!(repeat.unwrap_err().code, SESSION_RETIRED);
+}
+
+/// A `move.run` whose store read awaited while an identical call started
+/// the work, and a retire began deciding about the chat: the call is met by
+/// the gate before it attaches to that work, as a first call is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_during_a_runs_store_read_meets_the_work_it_would_attach_to() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    // The second call stops in its store read until `go` sends (or is
+    // dropped, when an assertion fails).
+    let (arrived, in_read) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    *DURING_STORED_READ.lock().unwrap() = Some(Box::new(move || {
+        let _ = arrived.send(());
+        let _ = wait.recv();
+    }));
+    let module = fixture.module.clone();
+    let encoded = wire::encode(MOVE_RUN, &forward("s1"));
+    let second = tokio::spawn(async move { handle(&module, &encoded).await });
+    in_read.await.unwrap();
+    // The identical first call starts the work, which stops holding both
+    // chats.
+    let (release, reached) = stop_store_work();
+    let module = fixture.module.clone();
+    let encoded = wire::encode(MOVE_RUN, &forward("s1"));
+    let first = tokio::spawn(async move { handle(&module, &encoded).await });
+    reached.await.unwrap();
+    fixture
+        .gate()
+        .hold_retired("oc-synthetic", Retired::Deciding);
+    go.send(()).unwrap();
+    let second = second.await.unwrap();
+    let fresh = fixture.call(MOVE_RUN, &forward("s9")).await;
+    fixture.gate().release_retired("oc-synthetic");
+    release.send(()).unwrap();
+    first.await.unwrap().ok();
+    assert_eq!(
+        second, fresh,
+        "the call answers what a first call answers now"
+    );
+    let refusal = second.unwrap_err();
+    assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
+    assert_eq!(refusal.detail, Some(json!({"cause": "retire_deciding"})));
+}

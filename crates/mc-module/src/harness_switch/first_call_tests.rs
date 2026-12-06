@@ -4,9 +4,46 @@
 //! can answer it; a finished move is remembered only by the store, which
 //! answers its repeat without the list.
 
+use super::closing_look_tests::{forward_done, reverse};
 use super::wrapup_service_tests::{cold_chat, settle_wrapup, wrapup_params};
 use super::*;
 use crate::agent_data::gate::Retired;
+
+/// Which move of a chain the move operations are asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hop {
+    /// The old chat's first move (`forward.json`).
+    First,
+    /// After the first move finished, the chat it moved into moved on (back
+    /// to OpenCode 2 under a new name, `reverse.json`): a move back is the
+    /// normal case, and its old chat carries the first move's record.
+    Second,
+}
+
+impl Hop {
+    /// The old and the new chat's session ids.
+    fn sessions(self) -> (&'static str, &'static str) {
+        match self {
+            Hop::First => ("oc-synthetic", "cc-synthetic"),
+            Hop::Second => ("cc-synthetic", "oc-return-synthetic"),
+        }
+    }
+
+    fn destination(self) -> SessionRef {
+        match self {
+            Hop::First => destination(),
+            Hop::Second => SessionRef::new("thalamus-harness", "opencode2", "oc-return-synthetic"),
+        }
+    }
+
+    /// The move request of this hop under `switch_id`.
+    fn request(self, switch_id: &str) -> Value {
+        match self {
+            Hop::First => forward(switch_id),
+            Hop::Second => reverse(switch_id),
+        }
+    }
+}
 
 /// What the service remembers for a request when the event happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +121,9 @@ fn expected(op: &str, memory: Memory, event: Event) -> Expect {
 
 /// Every operation of the service, every remembered-answer kind, against a
 /// retire of either chat and a destination that advanced: the repeat gets
-/// what a first call gets now, never the remembered answer.
+/// what a first call gets now, never the remembered answer. The move
+/// operations are walked for a chat's first move and for the second hop of
+/// a chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers() {
     let _serial = SERIAL.lock().await;
@@ -100,7 +139,15 @@ async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers(
                 "{other} is not walked: a new operation must ask first_call_questions before its memory answers, and be added here"
             ),
         }
-        for memory in [Memory::Answer, Memory::InFlight] {
+        let hops: &[Hop] = if op == WRAPUP_START {
+            &[Hop::First]
+        } else {
+            &[Hop::First, Hop::Second]
+        };
+        for (&hop, memory) in hops
+            .iter()
+            .flat_map(|hop| [(hop, Memory::Answer), (hop, Memory::InFlight)])
+        {
             for event in [
                 Event::RetireSource,
                 Event::RetireDestination,
@@ -108,10 +155,10 @@ async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers(
                 Event::HeldByAnother,
             ] {
                 match expected(op, memory, event) {
-                    Expect::CannotHappen(why) => cannot.push((op, memory, event, why)),
+                    Expect::CannotHappen(why) => cannot.push((op, hop, memory, event, why)),
                     Expect::Refused(code) => {
-                        let (repeat, first) = walk(op, memory, event).await;
-                        let case = format!("{op} {memory:?} {event:?}");
+                        let (repeat, first) = walk(op, memory, event, hop).await;
+                        let case = format!("{op} {hop:?} {memory:?} {event:?}");
                         assert_eq!(repeat.code, code, "{case}: {repeat:?}");
                         // Memory answers nothing a first call would not.
                         assert_eq!(repeat, first, "{case}");
@@ -124,41 +171,48 @@ async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers(
                             ),
                             (_, Event::DestinationAdvanced) if op != WRAPUP_START => assert_eq!(
                                 repeat.detail,
-                                Some(json!({"moved_to": destination_chat()})),
+                                Some(json!({"moved_to": hop.destination()})),
                                 "{case}"
                             ),
                             _ => {}
                         }
-                        walked.push((op, memory, event));
+                        walked.push((op, hop, memory, event));
                     }
                 }
             }
         }
     }
-    assert_eq!(walked.len(), 17, "{walked:?}");
-    assert_eq!(cannot.len(), 7, "{cannot:?}");
+    // 17 and 7 for the first move; the second hop adds the move
+    // operations' 12 walked pairs and 4 that cannot happen.
+    assert_eq!(walked.len(), 29, "{walked:?}");
+    assert_eq!(cannot.len(), 11, "{cannot:?}");
 }
 
-/// The repeat of `op` after `memory` was made and `event` happened, and
-/// what a first call of `op` (another switch id, nothing remembered) gets
-/// at that moment.
-async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
+/// The repeat of `op` for `hop` after `memory` was made and `event`
+/// happened, and what a first call of `op` (another switch id, nothing
+/// remembered) gets at that moment.
+async fn walk(op: &str, memory: Memory, event: Event, hop: Hop) -> (Refusal, Refusal) {
     let fixture = if op == WRAPUP_START {
         cold_chat().await
     } else {
         Fixture::new()
     };
+    if hop == Hop::Second {
+        forward_done(&fixture).await;
+    }
     let params = if op == WRAPUP_START {
         wrapup_params("w1")
     } else {
-        forward("s1")
+        hop.request("h1")
     };
     if op == MOVE_RUN {
-        assert_eq!(fixture.call(MOVE_CHECK, &params).await, Ok(ok_check()));
+        let checked = fixture.call(MOVE_CHECK, &params).await.unwrap();
+        assert_eq!(checked["ok"], true, "{checked}");
     }
+    let (source_session, destination_session) = hop.sessions();
     let session = match event {
-        Event::RetireDestination => "cc-synthetic",
-        _ => "oc-synthetic",
+        Event::RetireDestination => destination_session,
+        _ => source_session,
     };
     match memory {
         Memory::Answer => {
@@ -169,22 +223,16 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
             };
             assert_ne!(answer, running(), "{op}");
             // A finished move is not remembered; a check and a wrap-up are.
-            // The work lets its entry go just after it hands out its answer,
-            // on its own task: give that task its turn first.
+            // The work settles its entry before it hands out its answer, so
+            // this holds at the instant the answer is here.
             let switch = fixture.module.harness_switch();
-            for _ in 0..10_000 {
-                if !switch.remembers(MOVE_RUN) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
             assert_eq!(switch.remembers(op), op != MOVE_RUN, "{op}");
             let mut _held = None;
             match event {
                 Event::RetireSource | Event::RetireDestination => {
                     fixture.gate().hold_retired(session, Retired::Deleted);
                 }
-                Event::HeldByAnother => _held = Some(hold_both(&fixture)),
+                Event::HeldByAnother => _held = Some(hold_both(&fixture, hop)),
                 Event::DestinationAdvanced if op == WRAPUP_START => {
                     // The chat moved away and is served elsewhere now.
                     fixture
@@ -211,13 +259,13 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
                     }
                     fixture
                         .module
-                        .setup(route(destination()), setup_request())
+                        .setup(route(hop.destination()), setup_request())
                         .unwrap();
-                    fixture.module.idle(&destination()).await.unwrap();
+                    fixture.module.idle(&hop.destination()).await.unwrap();
                 }
             }
             let repeat = fixture.call(op, &params).await.unwrap_err();
-            let first = fixture.call(op, &first_call(op)).await.unwrap_err();
+            let first = fixture.call(op, &first_call(op, hop)).await.unwrap_err();
             (repeat, first)
         }
         Memory::InFlight => {
@@ -237,13 +285,13 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
                 (Some(release), first)
             };
             let held = if event == Event::HeldByAnother {
-                Some(hold_both(&fixture))
+                Some(hold_both(&fixture, hop))
             } else {
                 fixture.gate().hold_retired(session, Retired::Deciding);
                 None
             };
             let refusal = fixture.call(op, &params).await.unwrap_err();
-            let first_refusal = fixture.call(op, &first_call(op)).await.unwrap_err();
+            let first_refusal = fixture.call(op, &first_call(op, hop)).await.unwrap_err();
             // The retire or the other hold leaves the chat; the work goes on
             // to its own end.
             drop(held);
@@ -260,29 +308,23 @@ async fn walk(op: &str, memory: Memory, event: Event) -> (Refusal, Refusal) {
     }
 }
 
-/// A hold of both chats by another operation, as another switch's check
-/// takes it.
-fn hold_both(fixture: &Fixture) -> crate::agent_data::gate::SwitchHoldGuard {
+/// A hold of both chats of `hop` by another operation, as another switch's
+/// check takes it.
+fn hold_both(fixture: &Fixture, hop: Hop) -> crate::agent_data::gate::SwitchHoldGuard {
+    let params: MoveParams = serde_json::from_value(hop.request("held")).unwrap();
     fixture
         .module
         .journal()
-        .hold_for_switch(
-            &[
-                ("opencode2".to_owned(), "oc-synthetic".to_owned()),
-                ("claude-code".to_owned(), "cc-synthetic".to_owned()),
-            ],
-            SwitchKind::Check,
-            &destination(),
-        )
+        .hold_for_switch(&params.names(), SwitchKind::Check, &hop.destination())
         .expect("nothing else holds the chats")
 }
 
 /// The same request as the walk's, under a switch id nothing remembers.
-fn first_call(op: &str) -> Value {
+fn first_call(op: &str, hop: Hop) -> Value {
     if op == WRAPUP_START {
         wrapup_params("w9")
     } else {
-        forward("s9")
+        hop.request("h9")
     }
 }
 
@@ -372,6 +414,26 @@ async fn the_stored_answer_of_a_finished_move_is_what_the_full_path_answers() {
     compare(&fixture, &forward("s1"), Way::Stored, "finished, restarted")
         .await
         .unwrap();
+
+    // The second hop of a chain (the chat moved into, moved on), finished,
+    // in this process and after a restart.
+    let mut fixture = Fixture::new();
+    forward_done(&fixture).await;
+    let checked = fixture.call(MOVE_CHECK, &reverse("h1")).await.unwrap();
+    assert_eq!(checked["ok"], true, "{checked}");
+    let moved = fixture.call(MOVE_RUN, &reverse("h1")).await.unwrap();
+    assert_eq!(moved["state"], "done", "{moved}");
+    let again = compare(&fixture, &reverse("h1"), Way::Stored, "second hop").await;
+    assert_eq!(result_bytes(&again.unwrap()), result_bytes(&moved));
+    fixture.restart();
+    compare(
+        &fixture,
+        &reverse("h1"),
+        Way::Stored,
+        "second hop, restarted",
+    )
+    .await
+    .unwrap();
 
     // Finished, and the new chat's first save dropped the reply.
     let fixture = Fixture::new();

@@ -440,19 +440,32 @@ impl Switch {
         Ok((Some((id, sender)), Begin::Attach(outcome)))
     }
 
-    /// The work `id` under `key` ended. A finished `move.run` is let go
-    /// whatever it answered: the store keeps the only copy of a finished
-    /// move's answer, and the move's saved reply ends when the new chat
-    /// first saves, so an answer held here could outlive it. Another
-    /// operation's answer is kept as [`Switch::prune`] allows, which lets a
-    /// refusal go at once.
-    fn settle(&self, key: &(String, Op), id: u64) {
+    /// The work `id` under `key` ended with `outcome`; called before the
+    /// outcome is handed out, so what is remembered is true at the instant
+    /// a caller has it. Only a passed check and an answered wrap-up are
+    /// kept (as [`Switch::prune`] allows):
+    /// - a finished `move.run` is let go whatever it answered: the store
+    ///   keeps the only copy of a finished move's answer, and the move's
+    ///   saved reply ends when the new chat first saves, so an answer held
+    ///   here could outlive it;
+    /// - a check that did not pass (`ok: false`) is let go: its answer rests
+    ///   on store facts step 2 does not ask (the summaries, a free new
+    ///   chat), so a repeat checks again. A passed check is kept because
+    ///   `move.run` needs the pass; it is a replay of the pass, and
+    ///   `move.run` asks everything again itself;
+    /// - a refusal is let go.
+    fn settle(&self, key: &(String, Op), id: u64, outcome: &Outcome) {
         let mut works = self.works.lock().expect("harness switch works");
         if let Some(work) = works.get_mut(key).filter(|work| work.id == id) {
-            if key.1 == Op::Run {
-                works.remove(key);
-            } else {
+            let keep = match (key.1, outcome) {
+                (Op::Run, _) | (_, Err(_)) => false,
+                (Op::Check, Ok(answer)) => answer["ok"] == true,
+                (Op::Wrapup, Ok(_)) => true,
+            };
+            if keep {
                 work.finished_at = Some(tokio::time::Instant::now());
+            } else {
+                works.remove(key);
             }
         }
         Self::prune(&mut works);
@@ -572,16 +585,22 @@ where
         },
     )
     .await?;
+    // No await may come between step 2's last look and this answer.
     let outcome = match switch.begin(op, &params.switch_id, digest)? {
         Begin::Answer(answer) => return Ok(answer),
         Begin::Attach(outcome) => outcome,
         Begin::Start => {
+            let names = params.names();
             // A repeat of a move this service finished for this very list
             // is answered from the store's saved reply, without the list,
             // a hold or the chats' workers; anything else takes the full
             // path below.
             if op == Op::Run {
                 if let Some(answer) = stored_answer(module, &params).await? {
+                    // The store read awaited: the gate is looked at again.
+                    // A work under this call's own key that started
+                    // meanwhile is the call's own.
+                    last_look(module, &names, switch.own_work(op, &params.switch_id))?;
                     return Ok(answer);
                 }
             }
@@ -623,12 +642,29 @@ where
                             Op::Wrapup => unreachable!("wrapup.start is served by serve_wrapup"),
                         };
                         drop(permit);
+                        // The work's entry is settled before its outcome is
+                        // handed out, so what the memory keeps is already
+                        // true at the instant a caller has the outcome. The
+                        // callers that wait hold their own receivers.
+                        module.harness_switch().settle(&key, id, &outcome);
                         let _ = sender.send(Some(outcome));
                         #[cfg(test)]
                         run_hook(&AFTER_ANSWER);
-                        module.harness_switch().settle(&key, id);
                     });
                     outcome
+                }
+                // An identical call started the work meanwhile. For
+                // `move.run`, whose store reads above awaited, the gate is
+                // looked at again before the memory may answer; that work's
+                // hold is this call's own. (A work this call starts asks
+                // the gate itself when it takes its hold.)
+                (_, found) if op == Op::Run => {
+                    last_look(module, &names, switch.own_work(op, &params.switch_id))?;
+                    match found {
+                        Begin::Answer(answer) => return Ok(answer),
+                        Begin::Attach(outcome) => outcome,
+                        Begin::Start => unreachable!("start never answers start"),
+                    }
                 }
                 (_, Begin::Answer(answer)) => return Ok(answer),
                 (_, Begin::Attach(outcome)) => outcome,
@@ -907,7 +943,14 @@ pub(super) enum Asking<'a> {
 /// - either chat held by another operation of this module: another
 ///   switch's check or move, or an install from another computer. The hold
 ///   of the work recorded under the call's own key is not another's;
+/// - for a move, the agent-data journal's word for either chat (released
+///   to another computer, archived);
 /// - for `wrapup.start`, the gate's own word for its chat (moving, moved).
+///
+/// For a move the in-memory questions (retire, other holders, the
+/// journal's word) are asked again last ([`last_look`]), after the store
+/// reads, so the caller's next statement asks its memory with no await in
+/// between.
 ///
 /// Every read here is a point lookup on connections of its own, or the
 /// in-memory journal and gate; none holds a lock a serving path waits on
@@ -929,9 +972,11 @@ where
             // only a read of the mover's records ends one.
             settle_sticky(module, &names).await?;
             refuse_advanced(module, params).await?;
-            if module.journal().held_against_switch_except(&names, own) {
-                return Err(held_by_another());
-            }
+            // The in-memory questions come last, after every await of this
+            // step: the caller asks the memory on its very next statement,
+            // so nothing set in the gate can land between this look and
+            // that answer.
+            last_look(module, &names, own)?;
         }
         Asking::Wrapup { chat } => {
             let key = chat.session_ref();
@@ -950,6 +995,48 @@ where
                 .check(&key)
                 .map_err(|gated| gated.refusal())?;
         }
+    }
+    Ok(())
+}
+
+/// The last of step 2's questions for a move operation, asked in memory
+/// after its store reads, with no await between them and the caller's
+/// [`Switch::begin`] (or [`Switch::start`]). A retire in this process sets
+/// the gate before it deletes anything, so one that lands during the store
+/// reads is met here. For both chats:
+/// - a retire holds the chat id ([`retire_refusal`]);
+/// - another operation of this module holds the chat (another switch's
+///   check or move, an install from another computer, or a journal that
+///   can't be read): `chat_held`. The hold of the work `own` is the call's
+///   own;
+/// - the agent-data journal's word for it: released to another computer or
+///   archived, `session_moved` as every runner surface refuses it.
+///
+/// The gate's whole word ([`crate::agent_data::Gate::check`]) is not asked:
+/// its local-move words (an old chat that is moving or moved away) are the
+/// states `move.run` resumes or answers from the store, and it refuses any
+/// running move's hold, the call's own included.
+fn last_look<C>(
+    module: &Module<C>,
+    names: &[(String, String)],
+    own: Option<u64>,
+) -> Result<(), Refusal>
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let journal = module.journal();
+    let gate = journal.gate();
+    for (_, session) in names {
+        if let Some(state) = gate.retired(session) {
+            return Err(retire_refusal(session, state));
+        }
+    }
+    if journal.held_against_switch_except(names, own) {
+        return Err(held_by_another());
+    }
+    for (harness, session) in names {
+        gate.check_journal_any_runner(harness, session)
+            .map_err(|gated| gated.refusal())?;
     }
     Ok(())
 }
@@ -974,7 +1061,16 @@ where
             &crate::move_in::fence_key(&source.harness, &source.session),
         )
         .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
-        let Some(fence) = fence.filter(|fence| fence["state"] == "moved") else {
+        // A finished move leaves a `moved` record at both chats' keys: at
+        // the old chat's it names the new chat, and at the new chat's it
+        // names the new chat itself. Only the first is an outgoing move; a
+        // chat that was moved into may be moved on (the gate's own test of
+        // a chat that moved away, `SetupMoves::local_hold`).
+        let Some(fence) = fence.filter(|fence| {
+            fence["state"] == "moved"
+                && (fence["harness"].as_str() != Some(source.harness.as_str())
+                    || fence["session"].as_str() != Some(source.session.as_str()))
+        }) else {
             return Ok(());
         };
         if saved_move_reply(&sessions_db, &destination)?.is_some() {
@@ -1044,10 +1140,14 @@ where
         return Ok(None);
     };
     let params = params.clone();
-    tokio::task::spawn_blocking(move || stored_reply(&context_db, &sessions_db, &params))
-        .await
-        .map_err(stopped)?
-        .map(|moved| moved.as_ref().map(run_answer))
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        run_hook(&DURING_STORED_READ);
+        stored_reply(&context_db, &sessions_db, &params)
+    })
+    .await
+    .map_err(stopped)?
+    .map(|moved| moved.as_ref().map(run_answer))
 }
 
 /// [`stored_answer`]'s read: the mover's reply as it would answer it.
@@ -1537,6 +1637,12 @@ pub(crate) static AFTER_RETIRE_LOOK: Mutex<Option<BeforeStoreWork>> = Mutex::new
 /// thread being descheduled at that instant.
 #[cfg(test)]
 pub(crate) static AFTER_ANSWER: Mutex<Option<BeforeStoreWork>> = Mutex::new(None);
+
+/// A test's hook, run once on the blocking thread of a `move.run` call's
+/// read of a finished move's saved reply, before it reads: a retire, or an
+/// identical call, can land there while the call awaits.
+#[cfg(test)]
+pub(crate) static DURING_STORED_READ: Mutex<Option<BeforeStoreWork>> = Mutex::new(None);
 
 #[cfg(test)]
 fn run_hook(slot: &Mutex<Option<BeforeStoreWork>>) {

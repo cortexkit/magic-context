@@ -40,6 +40,8 @@ SHA-256 before it parses anything.
   rows that become messages of the new chat; `summaries` counts the old
   chat's summaries.
 - `move-check-obstacles.json`: it cannot; every obstacle with its count.
+  Only a check that passed is remembered: a repeat of it replays the pass,
+  and a repeat of a check with obstacles checks again.
 - `move-check-running.json`, `move-run-running.json`: the work took more
   than 5 seconds. Not a refusal: send the identical request again after
   `retry_after_ms`; it attaches to the same work.
@@ -103,6 +105,12 @@ Every code below, with every `detail.cause` it can carry:
   own destination means the move is complete and no view is installed
   again; another chat means stop and alert. The same code and detail come
   for a move the operator's command finished.
+- `refusal-session-moved.json`: one of the chats was moved to another
+  computer, or archived, by a move between computers. Both operations
+  answer the word every runner gets for such a chat, before anything is
+  held or read: `detail.holder` names the computer that holds it now (`{}`
+  when the move named none), `detail.archive` names the archive. Not worth
+  repeating.
 - `refusal-not-checked.json`: `move.run` without a successful `move.check`
   of the same list in this module process, and no move of these chats in
   the store. A module restart between check and run also answers this, and
@@ -110,8 +118,8 @@ Every code below, with every `detail.cause` it can carry:
   answers: check again.
 - `refusal-request-conflict.json`: a different request under a
   `switch_id` and operation whose first request is still running or was
-  answered (a refused request is not remembered, so any request may follow
-  it). It is answered by the module process that saw the first request,
+  answered (a refused request, or a check with obstacles, is not
+  remembered, so any request may follow it). It is answered by the module process that saw the first request,
   while that process remembers it (at most eight answers, each for at most
   ten minutes). After that, or after a restart, a request for a move the
   store holds is checked against that move's whole list instead

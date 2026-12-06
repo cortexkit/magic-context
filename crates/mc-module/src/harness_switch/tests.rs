@@ -1345,6 +1345,31 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         samples.push((name, refused(MOVE_CHECK, &params, &refusal)));
     }
 
+    // A chat released to another computer by an agent-data cut: the
+    // gate's own word for it, before anything is held or read.
+    let fixture = Fixture::new();
+    fixture
+        .module
+        .journal()
+        .change(|contents| {
+            contents
+                .session_mut("thalamus", "opencode2", "oc-synthetic")
+                .released = Some(crate::agent_data::journal::Released {
+                cut: "cut-1".into(),
+                holder: "author".into(),
+                holder_box: Some("box-2".into()),
+                archive: None,
+            });
+        })
+        .unwrap();
+    let released = forward("switch-16");
+    let refusal = fixture.call(MOVE_CHECK, &released).await.unwrap_err();
+    assert_eq!(refusal.code, crate::agent_data::SESSION_MOVED);
+    samples.push((
+        "refusal-session-moved.json",
+        refused(MOVE_CHECK, &released, &refusal),
+    ));
+
     // The build server's checkout may sit under another path than the one
     // the crate was compiled at; a writer can name the folder to write.
     let root = std::env::var_os("MC_HARNESS_SWITCH_SAMPLES_DIR")

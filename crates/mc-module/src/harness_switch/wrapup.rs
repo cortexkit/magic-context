@@ -202,8 +202,10 @@ where
                                 "ck-mc: harness switch: wrapup.start answered"
                             );
                         }
+                        // Settled before it is handed out, as a move
+                        // operation's work is ([`Switch::settle`]).
+                        module.harness_switch().settle(&work, id, &outcome);
                         let _ = sender.send(Some(outcome));
-                        module.harness_switch().settle(&work, id);
                     });
                     outcome
                 }
