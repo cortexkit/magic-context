@@ -29,6 +29,50 @@ function fixture() {
     return { db, now, add, ids };
 }
 
+test.each([
+    false,
+    true,
+])("the sweep keeps a row after late success or not-found (%s)", async (missing) => {
+    const state = fixture();
+    try {
+        state.add("old", HIDDEN_CHILD_MAX_AGE_MS + 1);
+        const giveUp = new AbortController();
+        const removal = Promise.withResolvers<void>();
+        const notes: string[] = [];
+        const pass = sweepHiddenChildren(
+            state.db,
+            () => removal.promise,
+            (line) => notes.push(line),
+            {
+                now: state.now,
+                clock: () => 0,
+                giveUpSignal: giveUp.signal,
+            },
+        );
+        giveUp.abort();
+        if (missing) removal.reject(new Error("session not found"));
+        else removal.resolve();
+        await pass;
+        expect(state.ids()).toEqual(["hidden_child:old"]);
+        expect(notes).toEqual([]);
+
+        const retried: string[] = [];
+        await sweepHiddenChildren(
+            state.db,
+            async ({ sessionID }) => {
+                retried.push(sessionID);
+                throw new Error("session not found");
+            },
+            () => {},
+            { now: state.now, clock: () => 0 },
+        );
+        expect(retried).toEqual(["old"]);
+        expect(state.ids()).toEqual([]);
+    } finally {
+        state.db.close();
+    }
+});
+
 test("the sweep removes only children older than one hour, not another instance's younger run", async () => {
     const state = fixture();
     try {

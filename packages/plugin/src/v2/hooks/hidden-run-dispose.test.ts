@@ -167,6 +167,37 @@ test("a pending hidden cleanup cannot prevent RPC stop and reader drain at the s
     }
 });
 
+test("a synchronous cleanup error after the deadline is not recorded", async () => {
+    const hidden = Promise.withResolvers<void>();
+    const { dispose } = await boot(() => hidden.promise);
+    const stopRpc = MagicContextRpcServer.prototype.stop;
+    const stop = spyOn(MagicContextRpcServer.prototype, "stop").mockImplementationOnce(function (
+        this: MagicContextRpcServer,
+    ) {
+        stopRpc.call(this);
+        throw new Error("late synchronous RPC cleanup error");
+    });
+    const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
+    const log = spyOn(logger, "log");
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    const shutdown = watchShutdown(dispose);
+    try {
+        await shutdown.deadline();
+        expect(stop).toHaveBeenCalledTimes(1);
+        expect(drain).toHaveBeenCalledTimes(1);
+        expect(log.mock.calls.map(([line]) => line)).not.toContain(
+            "[magic-context] v2 rpc cleanup failed (Error)",
+        );
+    } finally {
+        hidden.resolve();
+        await shutdown.done;
+        jest.useRealTimers();
+        log.mockRestore();
+        drain.mockRestore();
+        stop.mockRestore();
+    }
+});
+
 test("a stalled usage join gets only the shutdown budget left by hidden cleanup", async () => {
     const hidden = Promise.withResolvers<void>();
     const stream = Promise.withResolvers<void>();

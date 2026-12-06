@@ -82,6 +82,30 @@ afterEach(() => {
 });
 
 describe("ensureProjectRegisteredFromOpenCodeDirectory", () => {
+    it("does not register an untrusted project when bootstrap is already aborted", async () => {
+        const projectDir = tempDir("mc-aborted-bootstrap-");
+        process.env.HOME = tempDir("mc-aborted-home-");
+        const configHome = tempDir("mc-aborted-config-");
+        process.env.XDG_CONFIG_HOME = configHome;
+        process.env.XDG_DATA_HOME = tempDir("mc-aborted-data-");
+        writeUserConfig(configHome, { embedding: { provider: "openai-compatible", model: 123 } });
+        const db = openDatabase();
+        const identity = resolveProjectIdentity(projectDir);
+        const changes = () => db.prepare("SELECT total_changes() AS count").get();
+        const before = changes();
+
+        await ensureProjectRegisteredFromOpenCodeDirectory(projectDir, db, {
+            signal: AbortSignal.abort(),
+        });
+        expect(getProjectEmbeddingSnapshot(identity)).toBeNull();
+        expect(changes()).toEqual(before);
+
+        await ensureProjectRegisteredFromOpenCodeDirectory(projectDir, db);
+        expect(getProjectEmbeddingSnapshot(identity)?.runtimeFingerprint).toStartWith(
+            "observation:",
+        );
+    });
+
     it("keeps memory on at first startup after recovering an out-of-range injection budget", async () => {
         const projectDir = tempDir("mc-budget-boot-");
         process.env.HOME = tempDir("mc-budget-home-");
