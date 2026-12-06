@@ -1260,6 +1260,7 @@ export async function registerContext(context: V2Context) {
     const cleanup: ContextCleanup = {};
     let disposed = false;
     const shutdown = new AbortController();
+    const giveUp = new AbortController();
     let disposal: Promise<void> | undefined;
     const dispose = (failedSetup = false) => {
         if (disposal) return disposal;
@@ -1275,12 +1276,14 @@ export async function registerContext(context: V2Context) {
         const deadlinePassed = () => expired || performance.now() >= deadline;
         const timer = setTimeout(() => {
             expired = true;
+            giveUp.abort();
             elapsed.resolve(false);
         }, CONTEXT_DISPOSE_WAIT_MS);
         disposed = true;
         shutdown.abort();
         try {
             for (const resource of contextDisposalOrder) {
+                const startedAfterDeadline = deadlinePassed();
                 let gaveUp = false;
                 const failed = (error: unknown) => {
                     if (gaveUp) return;
@@ -1305,7 +1308,12 @@ export async function registerContext(context: V2Context) {
                             continue;
                     }
                     gaveUp = true;
-                    log(`[magic-context] v2 ${resource} cleanup reached the shutdown deadline`);
+                    if (startedAfterDeadline)
+                        log(
+                            `[magic-context] v2 ${resource} cleanup started after the shutdown deadline`,
+                        );
+                    else
+                        log(`[magic-context] v2 ${resource} cleanup reached the shutdown deadline`);
                 } catch (error) {
                     failed(error);
                 }
@@ -1323,6 +1331,7 @@ export async function registerContext(context: V2Context) {
             cleanup,
             () => disposed,
             shutdown.signal,
+            giveUp.signal,
         );
     } catch (error) {
         await dispose(true);
@@ -1355,6 +1364,7 @@ async function setupContext(
     cleanup: ContextCleanup,
     isDisposed: () => boolean,
     shutdownSignal: AbortSignal,
+    giveUpSignal: AbortSignal,
 ) {
     const directory = context.location.directory;
     const liveConfigReader = pluginConfigReader(directory, config);
@@ -1452,6 +1462,7 @@ async function setupContext(
     const storageOpenedAtBoot = db !== undefined;
     let legacyCleanupStarted = false;
     const hiddenChildSweep = createHiddenChildSweeper(nativeRemove, log, {
+        giveUpSignal,
         isLive: isLiveHiddenChild,
     });
     let hiddenChildSweepTimer: ReturnType<typeof setInterval> | undefined;
@@ -2657,9 +2668,9 @@ async function setupContext(
                                     model: { providerID: model.providerID, id: model.modelID },
                                 },
                                 false,
-                                usageController.signal,
+                                giveUpSignal,
                             );
-                            if (usageController.signal.aborted) break;
+                            if (giveUpSignal.aborted) break;
                             // Use the TTL already frozen by the served request, not
                             // a live config edit made while its cache is still warm.
                             if (!compactionOff) {
@@ -2675,7 +2686,7 @@ async function setupContext(
                             }
                         }
                     } catch (error) {
-                        if (usageController.signal.aborted) break;
+                        if (giveUpSignal.aborted) break;
                         log(
                             `[magic-context] v2 event handler failed (type=${event.type ?? "unknown"}, session=${event.data?.sessionID ?? "none"})`,
                             error,

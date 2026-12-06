@@ -405,6 +405,14 @@ for (const late of [false, true]) {
             },
         });
         let disposal: Promise<void> | undefined;
+        let releasePool: (() => void) | undefined;
+        const closeWhenIdle = V2StoreReaderPool.prototype.closeWhenIdle;
+        const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(
+            function (this: V2StoreReaderPool, timeout) {
+                if (late) releasePool = this.hold();
+                return closeWhenIdle.call(this, timeout);
+            },
+        );
         try {
             await f.pass();
             f.respond(1, 120_000);
@@ -428,6 +436,8 @@ for (const late of [false, true]) {
         } finally {
             reply.resolve(f.session);
             barrier.release();
+            releasePool?.();
+            drain.mockRestore();
             jest.useRealTimers();
             await disposal;
             storage.restore();

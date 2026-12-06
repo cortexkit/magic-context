@@ -364,6 +364,8 @@ test.each([
     const remove = Promise.withResolvers<void>();
     const removals: string[] = [];
     const prefix = late ? "sweep-late" : "sweep-in-budget";
+    const log = spyOn(logger, "log");
+    cleanups.push(() => log.mockRestore());
     const { db, dispose } = await boot(
         () => {},
         (host, database) => {
@@ -380,7 +382,6 @@ test.each([
         },
     );
     const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
-    const log = spyOn(logger, "log");
     const rows = () =>
         db
             .prepare("SELECT value FROM schema_migrations_meta WHERE key GLOB ? ORDER BY key")
@@ -412,7 +413,6 @@ test.each([
             `hidden_child:${prefix}-*`,
         );
         jest.useRealTimers();
-        log.mockRestore();
         drain.mockRestore();
     }
 });

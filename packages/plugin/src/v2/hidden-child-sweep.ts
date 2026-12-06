@@ -63,6 +63,7 @@ interface SweepOptions {
     clock?: () => number;
     isLive?: (id: string) => boolean;
     shouldStop?: () => boolean;
+    giveUpSignal?: AbortSignal;
 }
 
 /** Start passes off the startup path; shutdown drains only the removal already in flight. */
@@ -81,7 +82,8 @@ export function createHiddenChildSweeper(
                 shouldStop: () => stopped || options.shouldStop?.() === true,
             })
                 .catch((error) => {
-                    if (!stopped) log("[magic-context] hidden-child sweep failed", error);
+                    if (!options.giveUpSignal?.aborted)
+                        log("[magic-context] hidden-child sweep failed", error);
                 })
                 .finally(() => {
                     running = undefined;
@@ -158,7 +160,7 @@ export async function sweepHiddenChildren(
                 ]);
             } catch (error) {
                 if (!isSessionNotFound(error)) {
-                    if (options.shouldStop?.()) return;
+                    if (options.giveUpSignal?.aborted) return;
                     try {
                         markHiddenChildRemovalFailed(db, child.id, now);
                     } catch (markError) {
@@ -171,10 +173,10 @@ export async function sweepHiddenChildren(
                 }
             }
             forgetHiddenChild(db, child.id);
-            if (!options.shouldStop?.())
+            if (!options.giveUpSignal?.aborted)
                 note(`[magic-context] stale hidden child ${child.id} removed`);
         } catch (error) {
-            if (!options.shouldStop?.())
+            if (!options.giveUpSignal?.aborted)
                 note(`[magic-context] hidden-child sweep deferred ${row.key}: ${String(error)}`);
         } finally {
             if (timer) clearTimeout(timer);
