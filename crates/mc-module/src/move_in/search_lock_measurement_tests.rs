@@ -383,7 +383,9 @@ fn measure_appends(base: &std::path::Path, scale: i64) {
         conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
             .unwrap();
         let holds = APPENDS.with_borrow_mut(|(_, samples)| std::mem::take(samples));
-        assert_eq!(holds.len(), 1);
+        // The text cap fits five 50,000-byte entries per write. The ordinary
+        // append still fits in one transaction.
+        assert_eq!(holds.len(), if large { 40 } else { 1 });
         let stored: i64 = conn
             .query_row(
                 "SELECT sum(length(CAST(c4 AS blob))) FROM message_history_fts_content WHERE c0=?1",
@@ -395,6 +397,7 @@ fn measure_appends(base: &std::path::Path, scale: i64) {
             crate::search::messages::watermark(&conn, session).unwrap(),
             200
         );
-        eprintln!("MOVE_SEARCH_APPEND scale={scale} large={large} rows=200 text_bytes={stored} hold_ms={:.3}", holds[0].as_secs_f64()*1000.0);
+        let longest = holds.iter().max().unwrap();
+        eprintln!("MOVE_SEARCH_APPEND scale={scale} large={large} rows=200 text_bytes={stored} transactions={} hold_ms={:.3}", holds.len(), longest.as_secs_f64()*1000.0);
     }
 }
