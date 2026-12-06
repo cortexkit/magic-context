@@ -1324,8 +1324,11 @@ fn preflight_digest(
         "config": config.resolved_json(),
         "text_revision": text_revision()?,
     });
-    // A narrowed reply can choose different text without changing the text
-    // item's own params. Cover the resolved text while preserving legacy bytes.
+    // When the request's `tools` or `direct` removed tools from the reply, the
+    // guidance text is chosen for the tools that remain, so two requests with
+    // the same text params can resolve to different text. Hash the resolved
+    // text into the digest then. A request that removes nothing adds no member,
+    // so its digest keeps the bytes it had before these parameters existed.
     if let Some(digest) = narrowed_text_digest {
         value["item_digest"] = json!(digest);
     }
