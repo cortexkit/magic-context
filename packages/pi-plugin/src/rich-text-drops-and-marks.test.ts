@@ -443,6 +443,54 @@ test("a second warm process after a replay releases the replay's thinking on its
 	expect(await accepted(f, out)).toBe(true);
 });
 
+test("a replayed request sends a dropped rich row as its placeholder", async () => {
+	const session = "drops-in-replay";
+	const original = [
+		user(at(1), "DROP IN REPLAY"),
+		reply(at(2)),
+		user(at(3), "LATEST"),
+	];
+	const rich = original.map((message) =>
+		message.role === "user"
+			? { ...message, richText: [contentText(message)] }
+			: message,
+	);
+	const f = fixture(session, rich, opus, {}, true);
+	// No settle time can be stored, so the saved request holds the rows as the
+	// host made them.
+	const write = spyOn(
+		settledStore,
+		"recordPiRichTextRowsSettledAt",
+	).mockImplementation(() => false);
+	try {
+		const first = await f.pass(0, rich);
+		expect(rowAt(first, at(1)).richText).toEqual(["DROP IN REPLAY"]);
+		await dropAllMessageTags(f, session);
+		// The pass fails after the drop was stored; the saved request is sent
+		// again with the stored drop applied.
+		f.failNextAfterPipeline();
+		const replay = await f.pass(90, rich);
+		sentAsPlaceholder(rowAt(replay, at(1)));
+		expect(JSON.stringify(hostView(replay))).not.toContain("DROP IN REPLAY");
+	} finally {
+		write.mockRestore();
+	}
+});
+
+test("the first settle after a pass that stored the settle time but was refused still reports the rewrite", async () => {
+	const session = "marks-refused-first-settle";
+	const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
+	const f = fixture(session, messages, opus, {}, true);
+	// With no saved request yet, a failed pass is refused: nothing is sent.
+	f.failNextAfterPipeline();
+	await expect(f.pass(0, messages)).rejects.toThrow();
+	expect(settledStore.readPiRichTextRowsSettledAt(f.db, session)).toBeDefined();
+	await f.pass(0, messages);
+	expect(
+		(f.results.at(-1) as unknown as { bustedThisPass: boolean }).bustedThisPass,
+	).toBe(true);
+});
+
 // --- A row that goes back to the host's form ------------------------------
 
 async function rowBackToHostForm(session: string, restart: boolean) {
