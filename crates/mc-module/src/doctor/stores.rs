@@ -1030,3 +1030,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
 #[cfg(test)]
 #[path = "stores_retire_tests.rs"]
 mod retire_tests;
+
+#[cfg(test)]
+#[path = "install_marker_tests.rs"]
+mod install_marker_tests;

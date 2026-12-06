@@ -1956,6 +1956,7 @@ where
 /// line is `move_failed` with its text.
 const MOVER_CODES: &[&str] = &[
     "added_row_first",
+    CHAT_HELD,
     "context_wal_required",
     "fact_link_crosses_publications",
     "harness_conflict",

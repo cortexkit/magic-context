@@ -519,7 +519,7 @@ pub(crate) fn plan_epoch(conn: &Connection) -> rusqlite::Result<i64> {
 
 pub(crate) const PLAN_PREFIX: &str = "retire_plan:";
 
-fn plan_key(session: &str) -> String {
+pub(crate) fn plan_key(session: &str) -> String {
     format!("{PLAN_PREFIX}{session}")
 }
 

@@ -1286,7 +1286,11 @@ fn replay(
     progress["state"] = "done".into();
     writer.transaction("finish", |tx| {
         if check_retire_during_replay && retire_bookkeeping() {
-            crate::retire::rows::unname_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            // The install also clears the destination's runner state. Its
+            // receiver releases the claim only after that separate write.
+            if !key.starts_with(crate::agent_data::install::KEY_PREFIX) {
+                crate::retire::rows::unname_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            }
             crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())?;
         }
         save(tx, key, &progress)

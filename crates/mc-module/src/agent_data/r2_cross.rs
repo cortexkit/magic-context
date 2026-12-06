@@ -14,7 +14,14 @@ fn table_digests(conn: &Connection) -> Vec<(String, String)> {
     tables
         .into_iter()
         .filter_map(|t| {
-            let mut st = conn.prepare(&format!("SELECT * FROM \"{t}\"")).ok()?;
+            let query = if t == "schema_migrations_meta" {
+                // The plain-move-before-neutral-baseline fixture predates
+                // chat_complete. Keep every other member of the progress row.
+                "SELECT key, CASE WHEN key GLOB 'agent_data_install:*' THEN json_remove(value,'$.chat_complete') ELSE value END FROM schema_migrations_meta".into()
+            } else {
+                format!("SELECT * FROM \"{t}\"")
+            };
+            let mut st = conn.prepare(&query).ok()?;
             let w = st.column_count();
             let mut rows: Vec<String> = st
                 .query_map([], |row| {
@@ -164,6 +171,13 @@ async fn plain_move_scenario() -> Vec<String> {
     ));
     out.push(format!("a.commit_orders {:?}", commit_orders(&a.conn())));
     out.push(format!("a.gate {:?}", a.gate("s1")));
+    for (machine, cut) in [(&a, BACK), (&b, CUT)] {
+        let key = crate::agent_data::install::key(cut, HARNESS, "s1");
+        let record = crate::move_batches::record(&machine.conn(), &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record["chat_complete"], true);
+    }
     for (t, d) in table_digests(&a.conn()) {
         out.push(format!("a.table {t} {d}"));
     }

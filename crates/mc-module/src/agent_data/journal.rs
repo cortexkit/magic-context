@@ -470,6 +470,19 @@ impl Journal {
         self.contents.lock().expect("agent-data journal").clone()
     }
 
+    /// The receiving cut holding this chat name. The offline mover uses
+    /// this to give the same refusal as a claim found at its write boundary.
+    pub(super) fn incoming_cut(&self, harness: &str, session: &str) -> Option<String> {
+        let current = self.contents.lock().expect("agent-data journal");
+        current.as_ref()?.sessions.iter().find_map(|entry| {
+            let moving = entry.moving.as_ref()?;
+            (entry.harness == harness
+                && entry.session == session
+                && matches!(moving.state, MovingState::Staged | MovingState::Activating))
+            .then(|| moving.cut.clone())
+        })
+    }
+
     /// Hold the chats named `names` (harness and session id) for one
     /// harness switch operation, under the journal lock, so that an
     /// agent-data freeze or install of the same chat, which checks

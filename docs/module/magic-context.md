@@ -142,6 +142,12 @@ name. To change only the runner, use `ck-mc rekey-runner`. The app's move
 service and `ck-mc move-in` both refuse a runner-only move without changing
 either store.
 
+If an install from another computer or an archive restore holds either chat
+name, the local move answers `chat_held`. Nothing of the chat was changed;
+repeat the same move after the install ends. An install that replaces the
+destination of a completed move also clears its saved reply. Repeating the
+old move then answers `session_already_moved` instead of returning a stale view.
+
 - Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
 - A project's memory pack, which decides the memory categories and maintenance tasks for the project, is used only when it is trusted. A refused pack is reported by `ck doctor`; for that project memories are not saved and nightly tasks do not run.
 - A local app can read from Magic Context only when the daemon confirms it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.

@@ -76,15 +76,21 @@ impl<'a> RunnerMove<'a> {
         if !self.request.changes_name() {
             return Ok(());
         }
-        if !move_batches::record(conn, &self.from_fence)?
-            .is_some_and(|fence| fence["state"] == "moving")
-        {
-            // An already closed name takes precedence over a journal move.
-            // Once started, only finalization checks the retire invariant.
-            move_batches::check_retire_closed(conn, self.session_id)?;
-            if target.session != self.session_id {
-                move_batches::check_retire_closed(conn, &target.session)?;
-            }
+        if self.moving(conn)?.is_some() {
+            let messages = self
+                .request
+                .messages
+                .as_deref()
+                .ok_or("invalid_messages: runner moves require messages with source_entry")?;
+            self.started_progress(conn, messages)?;
+            // An older install may have become Activating during this move.
+            // It waits for the move's fences, not the other way around.
+            return Ok(());
+        }
+        // An already closed name takes precedence over a journal move.
+        move_batches::check_retire_closed(conn, self.session_id)?;
+        if target.session != self.session_id {
+            move_batches::check_retire_closed(conn, &target.session)?;
         }
         crate::agent_data::refuse_offline_move_journal(
             path,
@@ -217,6 +223,21 @@ impl<'a> RunnerMove<'a> {
         Ok(marker)
     }
 
+    fn started_progress(
+        &self,
+        conn: &Connection,
+        messages: &[crate::move_renumber::HostMessage],
+    ) -> Result<Value, String> {
+        let record = move_batches::record(conn, &self.progress_key)?
+            .ok_or("move_progress_invalid: a moving chat has no executable plan")?;
+        if record["checksum"] != Numbering::runner_checksum(messages)
+            || record["target"] != json!(self.request.session)
+        {
+            return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
+        }
+        Ok(record)
+    }
+
     fn check_shared_search_key(&self, conn: &Connection) -> Result<(), String> {
         let target = &self.request.session;
         if self.source == target.harness || self.session_id != target.session {
@@ -281,13 +302,7 @@ impl<'a> RunnerMove<'a> {
             .as_deref()
             .ok_or("invalid_messages: runner moves require messages with source_entry")?;
         if let Some(marker) = moving {
-            let record = move_batches::record(conn, progress_key)?
-                .ok_or("move_progress_invalid: a moving chat has no executable plan")?;
-            if record["checksum"] != Numbering::runner_checksum(messages)
-                || record["target"] != json!(target)
-            {
-                return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
-            }
+            let record = self.started_progress(conn, messages)?;
             move_batches::validate_runner_resume(conn, progress_key, &record)?;
             return Ok(Prepared::Resume {
                 record,
@@ -565,6 +580,11 @@ fn run(
             marker["prepared"] = serde_json::to_value(&view).map_err(|error| error.to_string())?;
             let source_marker = marker.to_string();
             db.with_connection(|conn| plan.stage_guarded(conn,&movement.progress_key,record.clone(),&|tx| {
+                for (harness, session) in [(source, session_id), (&target.harness, &target.session)] {
+                    if let Some(cut) = crate::agent_data::install::owner(tx, harness, session)? {
+                        return Err(crate::agent_data::install::holds_move(harness, session, &cut));
+                    }
+                }
                 movement.check_shared_search_key(tx)?;
                 stamp.revalidate(tx,(source,session_id))?;
                 if check_fences(tx,from_fence,to_fence,source,session_id,&target.runner)? != previous {

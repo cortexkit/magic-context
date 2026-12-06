@@ -150,10 +150,12 @@ pub(crate) fn refuse_offline_move_journal<'a>(
 ) -> Result<(), String> {
     let journal = Journal::load(journal::path(context_db));
     for (harness, session) in sessions {
-        journal
-            .gate()
-            .check_any_runner(harness, session)
-            .map_err(|gated| gated.line())?;
+        if let Err(held) = journal.gate().check_any_runner(harness, session) {
+            return Err(match journal.incoming_cut(harness, session) {
+                Some(cut) => install::holds_move(harness, session, &cut),
+                None => held.line(),
+            });
+        }
     }
     Ok(())
 }
