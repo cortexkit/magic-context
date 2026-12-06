@@ -2,8 +2,8 @@ import { Buffer } from "node:buffer";
 import { getHarness } from "../../shared/harness";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
-import type { SessionMeta } from "./types";
 import { raiseForHeadWrite, readStoredHead } from "./storage-unserved-rewrite";
+import type { SessionMeta } from "./types";
 
 /** Read the boundary's coverage in the same SELECT as the cached summary. */
 export const CACHED_TRIM_PARTIAL_SQL = `EXISTS (
@@ -549,7 +549,7 @@ export function persistCachedM0(
         const before = readStoredHead(db, sessionId);
         writeCachedM0(db, sessionId, payload);
         raiseForHeadWrite(db, sessionId, before);
-    })();
+    }).immediate();
 }
 
 function writeCachedM0(db: Database, sessionId: string, payload: PersistCachedM0Payload): void {
@@ -614,21 +614,23 @@ export function commitStagedHeadColumns(
     staged: Readonly<Record<string, unknown>>,
     expected: Readonly<Record<string, unknown>>,
 ): boolean {
-    return db.transaction(() => {
-        const before = readStoredHead(db, sessionId);
-        const result = db
-            .prepare(
-                `UPDATE session_meta SET ${columns.map((key) => `${key} = ?`).join(", ")} WHERE session_id = ? AND ${columns.map((key) => `${key} IS ?`).join(" AND ")}`,
-            )
-            .run(
-                ...(columns.map((key) => staged[key] ?? null) as never[]),
-                sessionId,
-                ...(columns.map((key) => expected[key] ?? null) as never[]),
-            );
-        if (result.changes !== 1) return false;
-        raiseForHeadWrite(db, sessionId, before);
-        return true;
-    })();
+    return db
+        .transaction(() => {
+            const before = readStoredHead(db, sessionId);
+            const result = db
+                .prepare(
+                    `UPDATE session_meta SET ${columns.map((key) => `${key} = ?`).join(", ")} WHERE session_id = ? AND ${columns.map((key) => `${key} IS ?`).join(" AND ")}`,
+                )
+                .run(
+                    ...(columns.map((key) => staged[key] ?? null) as never[]),
+                    sessionId,
+                    ...(columns.map((key) => expected[key] ?? null) as never[]),
+                );
+            if (result.changes !== 1) return false;
+            raiseForHeadWrite(db, sessionId, before);
+            return true;
+        })
+        .immediate();
 }
 
 export function clearCachedM0M1(db: Database, sessionId: string): void {

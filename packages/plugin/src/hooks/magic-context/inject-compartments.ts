@@ -44,7 +44,10 @@ import {
     queueAutoSearchHintDecisionRetirement,
     readProjectDocsCanonical,
 } from "../../features/magic-context/storage";
-import { raiseForHeadWrite, readStoredHead } from "../../features/magic-context/storage-unserved-rewrite";
+import {
+    raiseForHeadWrite,
+    readStoredHead,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import {
     getActiveUserMemories,
     type UserMemory,

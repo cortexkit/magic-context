@@ -147,8 +147,8 @@ import {
 import {
 	peekHeadWriteRaise,
 	raiseRewriteEpoch,
-	takeHeadWriteRaise,
 	recordServedRewriteEpoch,
+	takeHeadWriteRaise,
 	UNREADABLE_UNSERVED_REWRITE,
 	type UnservedRewriteState,
 	unservedRewriteFromDocument,
@@ -12215,29 +12215,28 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		pendingDecisionLogObserverForTests?.(pendingDecisionLog);
 		try {
 			const tApplyPending = performance.now();
-			pendingOpsDidMutate = applyToolRemovalGroup(
-				() =>
-					applyPendingOperations(
-						args.sessionId,
-						args.db,
-						newTargets,
-						new Set([
-							...(args.contextUsage.percentage >= 95
-								? []
-								: protectedTagNumbersForPass),
-							...protectedToolTags,
-							...identityAdoption.protectedTagNumbers,
-						]),
-						pendingOperationTags,
-						pendingOps,
-						[],
-						new Set(),
-						(reduction) => droppedTokenReductions.push(reduction),
-						undefined,
-						(eligible) => {
-							eligiblePendingDropTagIds = eligible;
-						},
-					),
+			pendingOpsDidMutate = applyToolRemovalGroup(() =>
+				applyPendingOperations(
+					args.sessionId,
+					args.db,
+					newTargets,
+					new Set([
+						...(args.contextUsage.percentage >= 95
+							? []
+							: protectedTagNumbersForPass),
+						...protectedToolTags,
+						...identityAdoption.protectedTagNumbers,
+					]),
+					pendingOperationTags,
+					pendingOps,
+					[],
+					new Set(),
+					(reduction) => droppedTokenReductions.push(reduction),
+					undefined,
+					(eligible) => {
+						eligiblePendingDropTagIds = eligible;
+					},
+				),
 			);
 			if (pendingOpsDidMutate) {
 				droppedCount += pendingOps.length;
@@ -12623,50 +12622,49 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				rideSignals.explicitFlush ||
 				deferredMaterialize ||
 				independentMutationBeforeHeuristics;
-			heuristicsResult = applyToolRemovalGroup(
-				() =>
-					applyPiHeuristicCleanup(
-						args.sessionId,
-						args.db,
-						newTargets,
-						args.messages,
-						{
-							protectedTags: args.protectedTags,
-							protectedToolTags,
-							protectedCutoff: usesTokenProtection
-								? protectionWindowForPass.cutoff
+			heuristicsResult = applyToolRemovalGroup(() =>
+				applyPiHeuristicCleanup(
+					args.sessionId,
+					args.db,
+					newTargets,
+					args.messages,
+					{
+						protectedTags: args.protectedTags,
+						protectedToolTags,
+						protectedCutoff: usesTokenProtection
+							? protectionWindowForPass.cutoff
+							: undefined,
+						routine: routineCleanupApplied,
+						staleReduceStripEnabled: true,
+						onStaleReduceEdit: recordStaleReduceEdit,
+						// Tiered emergency drop fires only at the derived force band AND when the
+						// ceiling is known. For Pi, forceMaterialization already includes
+						// the derived force-band and emergency conditions.
+						emergency:
+							(args.forceMaterialization === true || measuredSizeRefusal) &&
+							args.emergencyCeilingTokens !== undefined &&
+							args.emergencyCeilingTokens > 0
+								? {
+										currentTotalInputTokens: args.contextUsage.inputTokens,
+										ceilingTokens: args.emergencyCeilingTokens,
+										usagePercentage: args.contextUsage.percentage,
+										passAlreadyPriced: independentMutationBeforeHeuristics,
+										toolImageTokens: emergencyToolImageTokens(),
+										fitCalibration: providerOverflow
+											? piRecoveryFitCalibration(recoveryCalibration)
+											: undefined,
+										servedBeforePass: emergencyServedBeforeDrain,
+										sinceReading: tagsNewerThanReading,
+										...(args.refusedInputTokens === undefined
+											? {}
+											: { refusedInputTokens: args.refusedInputTokens }),
+									}
 								: undefined,
-							routine: routineCleanupApplied,
-							staleReduceStripEnabled: true,
-							onStaleReduceEdit: recordStaleReduceEdit,
-							// Tiered emergency drop fires only at the derived force band AND when the
-							// ceiling is known. For Pi, forceMaterialization already includes
-							// the derived force-band and emergency conditions.
-							emergency:
-								(args.forceMaterialization === true || measuredSizeRefusal) &&
-								args.emergencyCeilingTokens !== undefined &&
-								args.emergencyCeilingTokens > 0
-									? {
-											currentTotalInputTokens: args.contextUsage.inputTokens,
-											ceilingTokens: args.emergencyCeilingTokens,
-											usagePercentage: args.contextUsage.percentage,
-											passAlreadyPriced: independentMutationBeforeHeuristics,
-											toolImageTokens: emergencyToolImageTokens(),
-											fitCalibration: providerOverflow
-												? piRecoveryFitCalibration(recoveryCalibration)
-												: undefined,
-											servedBeforePass: emergencyServedBeforeDrain,
-											sinceReading: tagsNewerThanReading,
-											...(args.refusedInputTokens === undefined
-												? {}
-												: { refusedInputTokens: args.refusedInputTokens }),
-										}
-									: undefined,
-							caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
-						},
-						activeTags,
-						stableIdResolver,
-					),
+						caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
+					},
+					activeTags,
+					stableIdResolver,
+				),
 			);
 			if (
 				!routineCleanupApplied &&
@@ -13002,19 +13000,18 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 		autoReclaimTargetCount = syntheticPendingOps.length;
 		if (syntheticPendingOps.length > 0) {
-			autoReclaimDidMutate = applyToolRemovalGroup(
-				() =>
-					applyPendingOperations(
-						args.sessionId,
-						args.db,
-						newTargets,
-						protectedTagNumbersForPass,
-						undefined,
-						[],
-						syntheticPendingOps,
-						editMarkerTagIds,
-						(reduction) => droppedTokenReductions.push(reduction),
-					),
+			autoReclaimDidMutate = applyToolRemovalGroup(() =>
+				applyPendingOperations(
+					args.sessionId,
+					args.db,
+					newTargets,
+					protectedTagNumbersForPass,
+					undefined,
+					[],
+					syntheticPendingOps,
+					editMarkerTagIds,
+					(reduction) => droppedTokenReductions.push(reduction),
+				),
 			);
 			if (autoReclaimDidMutate) {
 				droppedCount += syntheticPendingOps.length;

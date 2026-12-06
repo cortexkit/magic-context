@@ -34,7 +34,12 @@ import {
 import * as persistedMeta from "../../features/magic-context/storage-meta-persisted";
 import { THINKING_BINDING_RECOVERY_FROZEN_PREFIX } from "../../features/magic-context/storage-meta-persisted";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
+import { addNote } from "../../features/magic-context/storage-notes";
 import { bumpProjectMemoryEpoch } from "../../features/magic-context/storage-project-state";
+import {
+    readAllTrailingBlankDecisions,
+    updateReplayDocument,
+} from "../../features/magic-context/storage-replay-document";
 import {
     raiseRewriteEpoch,
     readUnservedRewrite,
@@ -43,19 +48,14 @@ import { createTagger } from "../../features/magic-context/tagger";
 import { createMessagesTransformHandler } from "../../plugin/messages-transform";
 import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { stageManualBaseline } from "../../v2/fold/manual-baseline";
 import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
 import { executeFlushCounted } from "./execute-flush";
 import { noteHostCheckpointCommit } from "./host-checkpoint-ride";
-import { onNoteTrigger } from "./note-nudger";
-import { stageManualBaseline } from "../../v2/fold/manual-baseline";
-import { addNote } from "../../features/magic-context/storage-notes";
-import {
-    readAllTrailingBlankDecisions,
-    updateReplayDocument,
-} from "../../features/magic-context/storage-replay-document";
 import { clearPersistedLkgSlotStrict, createDbLkgPersistence } from "./lkg-persist";
 import * as lkgRecoveryPrefix from "./lkg-recovery-prefix";
 import { dropSlot, registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
+import { onNoteTrigger } from "./note-nudger";
 import { noteFlushedChange, requestPendingMaterialization } from "./pending-materialization";
 import { providerVisiblePart } from "./provider-visible-parts";
 import { bindSystemDateRequestIdentity, registerSystemDateRefresh } from "./system-date-refresh";
@@ -941,16 +941,18 @@ describe("rule S: saves that need no list of lanes (OpenCode 1 and 2)", () => {
         // The late strips save after every drain and cleanup lane; a pass
         // refused at the thinking-strip save used to leave no debt for them.
         for (const lane of ["image", "placeholder", "stale-reduce", "stand-in"] as const)
-            it(
-                lane === "stand-in"
-                    ? `${host}: a stand-in lane that saves under the permission is covered without touching the counters`
-                    : `${host}: a late ${lane} strip saved by a refused pass is not replayed in front of kept thinking`,
-                async () => {
+            it(lane === "stand-in"
+                ? `${host}: a stand-in lane that saves under the permission is covered without touching the counters`
+                : `${host}: a late ${lane} strip saved by a refused pass is not replayed in front of kept thinking`, async () => {
                 const s: Session = session(host, `rule-s-${host}-${lane}`);
                 s.user("seed");
                 await s.pass();
                 if (lane === "placeholder")
-                    s.raw(assistantRow("late-placeholder", [{ type: "text", text: "[dropped §99§]" }]));
+                    s.raw(
+                        assistantRow("late-placeholder", [
+                            { type: "text", text: "[dropped §99§]" },
+                        ]),
+                    );
                 else if (lane === "image" || lane === "stand-in")
                     s.raw({
                         info: { id: "late-image", role: "user", time: { created: 502 } },
@@ -990,8 +992,9 @@ describe("rule S: saves that need no list of lanes (OpenCode 1 and 2)", () => {
                 await s.pass();
                 if (lane === "image" || lane === "stand-in") {
                     const watermark =
-                        Math.max(...getTagsBySession(s.db, s.sessionId).map((tag) => tag.tagNumber)) +
-                        1;
+                        Math.max(
+                            ...getTagsBySession(s.db, s.sessionId).map((tag) => tag.tagNumber),
+                        ) + 1;
                     insertTag(s.db, s.sessionId, "late-off-branch-image", "tool", 10, watermark);
                     updateTagStatus(s.db, s.sessionId, watermark, "dropped");
                 }
@@ -1024,9 +1027,7 @@ describe("rule S: saves that need no list of lanes (OpenCode 1 and 2)", () => {
                     standIn?.mockRestore();
                 });
                 if (lane === "stand-in") expect(standInSaved).toBe(true);
-            },
-                30_000,
-            );
+            }, 30_000);
 
         // A new history head saved by a pass that is then refused, with no last
         // good request to fall back on.

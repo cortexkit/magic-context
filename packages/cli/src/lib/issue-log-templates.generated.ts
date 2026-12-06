@@ -2057,6 +2057,7 @@ const TEMPLATE_DATA = [
 "event message.removed: cleared session injection cache",
 "event session.compacted pending-marker cleanup failed:",
 "historian output discarded: reason=no_forward_progress",
+"saved-change counter: at its largest value, not raised",
 "WARN: message_end: synthetic todowrite capture failed:",
 "wrapup: timed out waiting for the active historian run",
 "stored \x01 primer candidate occurrence(s) (origin-tagged)",

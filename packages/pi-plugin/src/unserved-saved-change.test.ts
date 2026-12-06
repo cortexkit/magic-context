@@ -967,7 +967,9 @@ describe("rule S: saves that need no list of lanes (Pi)", () => {
 			expect(JSON.stringify(next.messages)).toContain(`[dropped §${tag}§]`);
 			expect(next.bust).toBe(true);
 			expect(following.bust).toBe(false);
-			expect(JSON.stringify(following.messages)).toBe(JSON.stringify(next.messages));
+			expect(JSON.stringify(following.messages)).toBe(
+				JSON.stringify(next.messages),
+			);
 			expect(owed(s.f, s.session)).toBe(false);
 		});
 
@@ -986,6 +988,8 @@ describe("rule S: saves that need no list of lanes (Pi)", () => {
 			const first = await serve(s.f, "first", 0, s.full);
 			expect(first.bust).toBe(false);
 			expect(first.messages.some(hasSigned)).toBe(true);
-			expect(JSON.stringify(first.messages)).toBe(JSON.stringify(served.messages));
+			expect(JSON.stringify(first.messages)).toBe(
+				JSON.stringify(served.messages),
+			);
 		});
 });

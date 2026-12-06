@@ -39,9 +39,9 @@ import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import {
+    parseReplayDocument,
     type ReplayDocument,
     ReplayDocumentError,
-    parseReplayDocument,
     readReplayEnvelope,
     updateReplayDocument,
 } from "./storage-replay-document";

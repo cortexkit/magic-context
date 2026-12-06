@@ -58,7 +58,10 @@ import {
 	readProjectDocsCanonical,
 } from "@magic-context/core/features/magic-context/storage";
 import { readSessionMeta } from "@magic-context/core/features/magic-context/storage-meta-session";
-import { raiseForHeadWrite, readStoredHead } from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
+import {
+	raiseForHeadWrite,
+	readStoredHead,
+} from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import {
 	getActiveUserMemories,
 	type UserMemory,
@@ -1037,7 +1040,7 @@ function setCachedBoundary(
 			"UPDATE session_meta SET cached_m0_last_baseline_end_message_id = ? WHERE session_id = ?",
 		).run(boundary, sessionId);
 		raiseForHeadWrite(db, sessionId, before);
-	})();
+	}).immediate();
 }
 
 function getCachedMarkers(
