@@ -696,8 +696,9 @@ describe("a debt raised on one model and paid on another (OpenCode 1 and 2)", ()
                 expect(second.bust).toBe(false);
                 expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
                 // Thinking kept for a model whose signed thinking is not bound to
-                // the bytes in front of it is no risk, and the fold keeps it as on
-                // the base; the oracle applies to a prefix-bound model only.
+                // the bytes in front of it is no risk, and the model-change fold
+                // keeps it as it did before this change; the signed-thinking
+                // binding check applies only to a prefix-bound model.
                 if (acts) expect(s.problems).toEqual([]);
                 expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
                 resetLkgSlotsForTest();

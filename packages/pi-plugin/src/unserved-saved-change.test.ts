@@ -871,8 +871,8 @@ describe("a debt raised on one model and paid on another (Pi)", () => {
 			).toBe(acts);
 			expect(result.bustedThisPass).toBe(true);
 			// Thinking kept for a model whose signed thinking is not bound to the
-			// bytes in front of it is no risk; the oracle applies to a
-			// prefix-bound model only.
+			// bytes in front of it is no risk; the signed-thinking binding check
+			// applies only to a prefix-bound model.
 			if (acts) expect(bindingProblem(birth, switched)).toBeNull();
 			const afterIndex = f.results.length;
 			const after = await f.pass(0, next, to);
