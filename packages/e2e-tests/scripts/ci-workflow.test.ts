@@ -243,7 +243,7 @@ test("remaining Rust crates retain Bun migration oracles and hermetic archives r
     const ci = allWorkflowDocuments.find(({ file }) => file === "ci.yml")!.workflow;
     const remaining = ci.jobs["rust-workspace-crates"]!.steps;
     expect(remaining.some((step) => step.uses === "./.github/actions/setup-bun")).toBe(true);
-    expect(remaining.some((step) => step.run === "bash scripts/ci/install-workspace.sh --frozen-lockfile")).toBe(true);
+    expect(remaining.some((step) => step.uses === "./.github/actions/install-workspace")).toBe(true);
     const hermetic = workflow.jobs["e2e-rust-hermetic"]!;
     const wait = hermetic.steps.find((step) => step.uses === "./.github/actions/wait-ci-artifact")!;
     expect(Number(wait.with!["timeout-minutes"])).toBe(workflow.jobs["e2e-rust-hermetic-build"]!["timeout-minutes"]!);

@@ -1,0 +1,53 @@
+name: Install workspace dependencies
+description: Restore exact-lockfile Bun packages when available, then run the bounded frozen install
+inputs:
+  save-cache:
+    description: Save a successful install on a cache miss; only the preflight job does this
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Identify the installed Bun version
+      id: bun
+      shell: bash
+      run: |
+        version=$(bun --version)
+        printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+    - name: Restore Bun workspace packages
+      id: restore
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      env:
+        # A stalled cache segment should not consume the install's retry budget.
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: "2"
+      with:
+        path: ${{ runner.temp }}/bun-workspace-packages
+        key: bun-workspace-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun.outputs.version }}-${{ hashFiles('bun.lock') }}
+    - name: Install with the retry wrapper
+      id: install
+      shell: bash
+      env:
+        BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-workspace-packages
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        RESTORE_OUTCOME: ${{ steps.restore.outcome }}
+      run: |
+        if [[ "$CACHE_HIT" == true && -d "$BUN_INSTALL_CACHE_DIR" ]]; then
+          echo 'Bun package cache: exact hit; running the frozen install.'
+        elif [[ -e "$BUN_INSTALL_CACHE_DIR" || -L "$BUN_INSTALL_CACHE_DIR" ]]; then
+          # A failed extraction can leave partial files. Use a clean cache instead of exposing them to Bun.
+          echo 'Bun package cache: restore left files without an exact hit; installing from the registry in a clean cache.'
+          export BUN_INSTALL_CACHE_DIR="$RUNNER_TEMP/bun-workspace-packages-fallback"
+        elif [[ "$RESTORE_OUTCOME" == failure ]]; then
+          echo 'Bun package cache: restore failed; installing from the registry.'
+        else
+          echo 'Bun package cache: no exact hit; installing from the registry.'
+          echo 'saveable=true' >> "$GITHUB_OUTPUT"
+        fi
+        bash scripts/ci/install-workspace.sh --frozen-lockfile
+    - name: Save Bun workspace packages
+      if: ${{ inputs.save-cache == 'true' && steps.restore.outputs.cache-hit != 'true' && steps.install.outputs.saveable == 'true' && steps.install.outcome == 'success' }}
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/bun-workspace-packages
+        key: ${{ steps.restore.outputs.cache-primary-key }}
