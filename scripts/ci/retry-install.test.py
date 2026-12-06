@@ -267,6 +267,51 @@ class RetryCleanupTests(unittest.TestCase):
             mock.call.wait1(timeout=30),
         ])
 
+    def test_pause_marks_timeout_and_ordinary_exit_for_retry(self):
+        for waits, expected_status, expected_reason in (
+            ([self.timeout(120), -9], 124, "timeout after 120s"),
+            ([17], 17, "exit code 17"),
+        ):
+            with self.subTest(reason=expected_reason), tempfile.TemporaryDirectory() as temp:
+                self.trace.reset_mock()
+                reason = Path(temp) / "reason"
+                status, lines = self.run_attempts([waits], "--pause-after-first", str(reason))
+                self.assertEqual(status, expected_status)
+                self.assertEqual(reason.read_text(), expected_reason + "\n")
+                self.assertEqual(lines, [])
+                self.trace.launch.assert_called_once()
+                self.trace.sleep.assert_called_once_with(2)
+
+    def test_resume_retries_ordinary_exit_and_reports_third_attempt_status(self):
+        status, lines = self.run_attempts([[17], [42]], "--resume-after-first")
+        self.assertEqual(status, 42)
+        self.assertEqual(lines, [
+            "retry-install: stub install: attempt 2/3 failed (exit code 17); retrying",
+            "retry-install: stub install failed after 3 attempts (exit code 42)",
+        ])
+        self.assertEqual(self.trace.mock_calls, [
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait1(timeout=120),
+            mock.call.sleep(2),
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait2(timeout=120),
+        ])
+
+    def test_pause_does_not_authorize_retries_on_permanent_exit_or_cancellation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            reason = Path(temp) / "reason"
+            status, lines = self.run_attempts([[64]], "--pause-after-first", str(reason), "--no-retry-exit", "64")
+            self.assertEqual((status, lines), (64, []))
+            self.assertFalse(reason.exists())
+            self.trace.sleep.assert_not_called()
+
+            canceled_status = 128 + signal.SIGTERM
+            with self.assertRaises(SystemExit) as canceled:
+                self.run_attempts([[SystemExit(canceled_status), -9]], "--pause-after-first", str(reason))
+            self.assertEqual(canceled.exception.code, canceled_status)
+            self.assertFalse(reason.exists())
+            self.trace.sleep.assert_not_called()
+
 
 def process_alive(pid):
     if os.name == "nt":

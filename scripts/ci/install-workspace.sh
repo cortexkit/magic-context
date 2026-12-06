@@ -10,4 +10,10 @@ if [[ "${RUNNER_OS:-}" == Windows ]]; then
   python=python
   seconds=480
 fi
-exec "$python" scripts/ci/retry-install.py --label 'workspace dependencies' --timeout "$seconds" -- bun install "$@"
+retry_options=()
+case "${1:-}" in
+  --pause-after-first) retry_options=("$1" "$2"); shift 2 ;;
+  --resume-after-first) retry_options=("$1"); shift ;;
+esac
+exec "$python" scripts/ci/retry-install.py --label 'workspace dependencies' --timeout "$seconds" \
+  "${retry_options[@]}" -- bun install "$@"

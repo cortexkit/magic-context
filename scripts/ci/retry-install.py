@@ -86,6 +86,10 @@ def main():
     parser.add_argument("--delay", type=float, default=2, help="seconds between attempts")
     parser.add_argument("--reset", type=Path, action="append", default=[], help="scratch path to remove after failure")
     parser.add_argument("--no-retry-exit", type=int, help="exit code that indicates a permanent failure")
+    phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--pause-after-first", type=Path, metavar="REASON_FILE",
+                       help="run attempt 1 only; write the failure reason if retries should resume")
+    phase.add_argument("--resume-after-first", action="store_true", help="run only attempts 2 and 3")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -95,7 +99,7 @@ def main():
         parser.error("--delay must be finite and nonnegative")
 
     signal.signal(signal.SIGTERM, cancel)
-    for number in range(1, 4):
+    for number in range(2 if args.resume_after_first else 1, 4):
         status, reason, cleanup_error = attempt(command, args.timeout)
         if status == 0:
             return 0
@@ -111,6 +115,10 @@ def main():
             return status
         if number == 3:
             print(f"retry-install: {args.label} failed after 3 attempts ({reason})", file=sys.stderr)
+            return status
+        if number == 1 and args.pause_after_first is not None:
+            time.sleep(args.delay)
+            args.pause_after_first.write_text(f"{reason}\n", encoding="utf-8")
             return status
         print(f"{prefix} failed ({reason}); retrying", file=sys.stderr, flush=True)
         time.sleep(args.delay)
