@@ -226,6 +226,11 @@ test.each([
         await gate.expectReached(f, run);
         expect(readers.v2.mock.calls.length).toBeGreaterThan(0);
 
+        const countRuns = () =>
+            f.db
+                .prepare("SELECT COUNT(*) AS runs FROM historian_runs WHERE session_id = ?")
+                .get(f.session);
+        const beforeRuns = countRuns();
         await f.restart();
         expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
         readers.v1.mockClear();
@@ -237,6 +242,7 @@ test.each([
         readers.expectNoReads();
         expect(runState(f)).toEqual({ ...before, inProgress: false });
         expectNoRunErrors(f, beforeLogs);
+        if (stage === "boundary validation") expect(countRuns()).toEqual(beforeRuns);
     } finally {
         gate.release();
         await f.cleanup();
