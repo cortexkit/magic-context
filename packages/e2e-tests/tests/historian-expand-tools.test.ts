@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { openTestDb } from "../src/test-db";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -9,7 +10,7 @@ import { buildMockHistorianPayload, findHistorianOrdinalRange } from "../src/moc
 import { readSessionChunk, withRawMessageProvider } from "../../plugin/src/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "../../plugin/src/hooks/magic-context/read-session-formatting";
 
-test("real OpenCode historian sees communication answers; expand stays cheap unless verbose", async () => {
+hostTest("real OpenCode historian sees communication answers; expand stays cheap unless verbose", async () => {
     const h = await TestHarness.create({
         magicContextConfig: { execute_threshold_percentage: 40 },
         openCodeConfigExtra: { plugin: [

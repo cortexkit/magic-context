@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,7 @@ import { createOpencodeClient } from "@opencode-ai/sdk";
 import { MockProvider } from "../src/mock-provider/server";
 import { createIsolatedEnv, PLUGIN_ENTRY, spawnOpencode } from "../src/opencode-runner/spawn";
 
-test("OpenCode 1.18.30 custom protected tool keeps newest two through emergency", async () => {
+hostTest("OpenCode 1.18.30 custom protected tool keeps newest two through emergency", async () => {
     const taskRoot = join(tmpdir(), "magic-context", "protected-tools");
     mkdirSync(taskRoot, { recursive: true });
     const previousTmp = process.env.TMPDIR;
@@ -50,7 +51,7 @@ test("OpenCode 1.18.30 custom protected tool keeps newest two through emergency"
             }
             return { text: "Done", usage: { input_tokens: 96000, output_tokens: 10 } };
         });
-        const client = createOpencodeClient({ baseUrl: host.url });
+        const client = createOpencodeClient({ baseUrl: host.url, fetch: host.fetch });
         const session = await client.session.create({ query: { directory: env.workdir } });
         const id = session.data?.id;
         if (!id) throw new Error("Session missing");

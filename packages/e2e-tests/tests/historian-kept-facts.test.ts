@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 
-import { expect, it } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { spawnSync } from "node:child_process";
 import { dirname, sep } from "node:path";
 import { TestHarness } from "../src/harness";
@@ -15,7 +16,7 @@ const facts = [
 ];
 
 forEachHost(import.meta.url, "historian facts from retained summaries", (host) => {
-    it("stores the first two facts when the third summary is discarded", async () => {
+    hostTest("stores the first two facts when the third summary is discarded", async () => {
         const h = await createScenarioHarness(host, {
             magicContextConfig: {
                 execute_threshold_percentage: 40,

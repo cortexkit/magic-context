@@ -316,7 +316,7 @@ export class RustTestHarness {
         }
 
         const sdk = await import("@opencode-ai/sdk");
-        const client = sdk.createOpencodeClient({ baseUrl: opencode.url }) as unknown as SdkClient;
+        const client = sdk.createOpencodeClient({ baseUrl: opencode.url, fetch: opencode.fetch }) as unknown as SdkClient;
 
         return new RustTestHarness({
             mock,
@@ -451,6 +451,7 @@ export class RustTestHarness {
         const sdk = await import("@opencode-ai/sdk");
         this.clientInstance = sdk.createOpencodeClient({
             baseUrl: this.opencodeInstance.url,
+            fetch: this.opencodeInstance.fetch,
         }) as unknown as SdkClient;
     }
 

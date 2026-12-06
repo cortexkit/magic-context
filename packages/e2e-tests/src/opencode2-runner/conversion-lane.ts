@@ -30,6 +30,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { observeHostExit } from "../host-exit";
 import { pinMockAgents } from "../mock-routing";
 import type { MockProvider, MockResponse } from "../mock-provider/server";
 import { configureOfflineOpenCode1Boot, startupDiagnostics, waitForReady } from "../opencode-runner/spawn";
@@ -44,6 +45,7 @@ import {
 	PLUGIN,
 	ROOT_KEYS,
 	inventoryProcessGroup,
+	ProcessGroupGone,
 } from "./spawn";
 
 /** The 1.x host needs a separate config home because the host generations use different config shapes. */
@@ -123,7 +125,7 @@ export function conversionFixture(label: string): ConversionFixture {
  * and every conversion assertion below would pass for the wrong reason, so the
  * version is checked rather than assumed.
  */
-export function resolveOpenCode1CLI(): string {
+function resolveOpenCode1CLI(env: NodeJS.ProcessEnv, cwd: string): { cli: string; version: string } {
 	const override = process.env.MC_E2E_OPENCODE1_CLI;
 	const path = override ? resolve(override) : (Bun.which("opencode") ?? "");
 	if (!path || !existsSync(path)) {
@@ -131,14 +133,14 @@ export function resolveOpenCode1CLI(): string {
 			"No OpenCode 1.x binary found: set MC_E2E_OPENCODE1_CLI or put `opencode` on PATH",
 		);
 	}
-	const probe = spawnSync(path, ["--version"], { encoding: "utf8" });
+	const probe = spawnSync(path, ["--version"], { encoding: "utf8", env, cwd });
 	const version = (probe.stdout ?? "").trim().split("\n").pop()?.trim() ?? "";
 	if (!/^1\.\d+\./.test(version)) {
 		throw new Error(
 			`Expected an OpenCode 1.x binary at ${path}, got version ${JSON.stringify(version)}`,
 		);
 	}
-	return path;
+	return { cli: path, version };
 }
 
 /** Every strict ancestor directory of `path`, from its parent up to the filesystem root. */
@@ -215,6 +217,7 @@ export interface SpawnedOpenCode1 {
 	fixture: ConversionFixture;
 	stdout: () => string;
 	stderr: () => string;
+	fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 	withPromptDiagnostics: <T>(prompt: () => Promise<T>) => Promise<T>;
 	/** Stop the host and leave the mock provider running for the next generation. */
 	stop: () => Promise<void>;
@@ -253,7 +256,6 @@ export async function spawnOpencode1(
 	options: SpawnOpenCode1Options,
 ): Promise<SpawnedOpenCode1> {
 	const { fixture, mockBaseURL } = options;
-	const cli = resolveOpenCode1CLI();
 	const configHome = fixture.env.OPENCODE1_CONFIG_HOME!;
 	const logLabel = options.logLabel ?? "v1";
 	const pluginLogPath = fixture.logPath(logLabel);
@@ -279,6 +281,7 @@ export async function spawnOpencode1(
 	};
 	// Same environment guard the v2 runner applies, against the same root.
 	assertIsolation(fixture.root, env);
+	const { cli, version } = resolveOpenCode1CLI(configureOfflineOpenCode1Boot(env), fixture.cwd);
 	const references = isolateStoreDirectories(fixture.root, fixture.openCodeDbPath, fixture.contextDbPath);
 	fixture.referencedDirectories = [...new Set([...(fixture.referencedDirectories ?? []), ...references])];
 
@@ -353,21 +356,16 @@ export async function spawnOpencode1(
 		{ cwd: fixture.cwd, env: configureOfflineOpenCode1Boot(env), detached: true, stdio: ["ignore", "pipe", "pipe"] },
 	);
 	if (child.pid) liveGroups.add(child.pid);
+	const exit = observeHostExit(child, "OpenCode 1", version);
 	let stdout = "";
-	let stderr = "";
 	let spawnError: Error | undefined;
 	child.once("error", (error) => {
 		spawnError = error;
-		stderr += String(error);
 	});
 	child.stdout?.on("data", (chunk: Buffer) => {
 		stdout += chunk.toString();
 	});
-	child.stderr?.on("data", (chunk: Buffer) => {
-		stderr += chunk.toString();
-	});
-	const exited = new Promise<void>((done) => child.once("close", () => done()));
-	const host = { child, stdout: () => stdout, stderr: () => stderr };
+	const host = { child, stdout: () => stdout, stderr: exit.stderr, failure: exit.failure };
 	const stop = async () => {
 		let safetyError: unknown;
 		try {
@@ -377,11 +375,20 @@ export async function spawnOpencode1(
 		} catch (error) {
 			safetyError = error;
 		}
-		if (child.pid) killGroup(child.pid);
-		await exited;
+		const groupGone = safetyError instanceof ProcessGroupGone;
+		const failure = groupGone ? await exit.confirmExit(safetyError) : undefined;
+		if (child.pid && child.exitCode === null && child.signalCode === null) {
+			exit.beginTeardown();
+			exit.markSignalled();
+			if (groupGone) child.kill("SIGKILL");
+			else killGroup(child.pid);
+		}
+		await exit.closed;
 		if (child.pid) liveGroups.delete(child.pid);
 		assertWriteFenceUnchanged(fence);
-		if (safetyError) throw safetyError;
+		if (failure) {
+			if (!exit.inTestAttempt) throw failure;
+		} else if (safetyError) throw safetyError;
 	};
 
 	try {
@@ -394,7 +401,8 @@ export async function spawnOpencode1(
 				break;
 			}
 			if (spawnError || child.exitCode !== null || child.signalCode !== null) {
-				throw new Error(`v1 exited before reporting its port\n${await startupDiagnostics(host)}`);
+				const error = new Error(`v1 exited before reporting its port\n${await startupDiagnostics(host)}`);
+				throw (await exit.failure(error)) ?? error;
 			}
 			await Bun.sleep(25);
 		}
@@ -414,18 +422,20 @@ export async function spawnOpencode1(
 			env,
 			fixture,
 			stdout: () => stdout,
-			stderr: () => stderr,
+			stderr: exit.stderr,
+			fetch: exit.fetch,
 			withPromptDiagnostics: (prompt) =>
 				withOpenCode1PromptDiagnostics(prompt, {
-					child, url, label: logLabel, stdout: () => stdout, stderr: () => stderr,
+					child, url, label: logLabel, stdout: () => stdout, stderr: exit.stderr,
 					hostLogDirectory: join(fixture.env.XDG_DATA_HOME!, "opencode", "log"),
 					pluginLogPath,
 				}, options.mock),
 			stop,
 		};
 	} catch (error) {
+		const failure = error instanceof ProcessGroupGone ? await exit.confirmExit(error) : undefined;
 		await stop().catch(() => undefined);
-		throw error;
+		throw failure ?? error;
 	}
 }
 

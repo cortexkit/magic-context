@@ -1,11 +1,14 @@
+import { afterAll } from "bun:test";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { reportHostRuntimeReruns } from "./host-test";
 import { e2eTempRoot, snapshotRootEnvironment } from "./root-environment";
 
 // GitHub's Linux runner can start Bun without setting TMPDIR. Establish it
 // before the plugin preload and any test file allocate fixtures.
 process.env.TMPDIR ??= tmpdir();
 e2eTempRoot();
+afterAll(reportHostRuntimeReruns);
 
 const guardImport = JSON.stringify(new URL("./root-environment.ts", import.meta.url).href);
 Bun.plugin({

@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { dirname } from "node:path";
 import { Database } from "../../plugin/src/shared/sqlite";
 import { TestHarness } from "../src/harness";
@@ -9,7 +10,7 @@ import { inspectHostOpenFiles } from "../src/host-open-files";
 const contentBytes = (messages: unknown[]) =>
     JSON.stringify(messages, (key, value) => key === "cache_control" ? undefined : value);
 
-test("OpenCode 1 wrapup replaces covered raw history once on the next request", async () => {
+hostTest("OpenCode 1 wrapup replaces covered raw history once on the next request", async () => {
     const summary = "WRAPUP_SUMMARY preserves older work.";
     const h = await TestHarness.create({
         modelContextLimit: 200_000,
