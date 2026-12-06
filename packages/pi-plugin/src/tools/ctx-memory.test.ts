@@ -1304,6 +1304,55 @@ describe("createCtxMemoryTool", () => {
 				closeQuietly(db);
 			}
 		});
+
+		it("answers several ids with one table, in call order, and the misses after it", async () => {
+			const db = createTestDb();
+			try {
+				const ctx = fakeContext("ses-get-table") as never;
+				const projectIdentity = resolveProjectIdentity(
+					(ctx as { cwd: string }).cwd,
+				);
+				const first = insertMemory(db, {
+					projectPath: projectIdentity,
+					category: "CONSTRAINTS",
+					content: "First constraint asked second.",
+				});
+				const second = insertMemory(db, {
+					projectPath: projectIdentity,
+					category: "CONSTRAINTS",
+					content: "Second constraint asked first.",
+				});
+				const primary = createCtxMemoryTool({
+					db,
+					memoryEnabled: true,
+					embeddingEnabled: false,
+					allowDreamerActions: false,
+				});
+
+				const result = await primary.execute(
+					"call-get-table",
+					{ action: "get", ids: [second.id, 999_001, first.id, 999_002] },
+					new AbortController().signal,
+					undefined,
+					ctx,
+				);
+
+				const text = result.content[0]?.text ?? "";
+				expect(text.startsWith("Found 2 active memories:\n\nID")).toBe(true);
+				expect(text.split("Found ").length - 1).toBe(1);
+				expect(text.split("| CONTENT").length - 1).toBe(1);
+				expect(text.indexOf("Second constraint asked first.")).toBeLessThan(
+					text.indexOf("First constraint asked second."),
+				);
+				expect(
+					text.endsWith(
+						"\n\nid 999001: not found or not visible from this project\nid 999002: not found or not visible from this project",
+					),
+				).toBe(true);
+			} finally {
+				closeQuietly(db);
+			}
+		});
 	});
 
 	describe("required-all filler", () => {

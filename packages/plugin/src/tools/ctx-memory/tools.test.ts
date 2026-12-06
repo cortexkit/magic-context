@@ -2773,6 +2773,37 @@ describe("createCtxMemoryTools", () => {
             expect(result).toContain("Own constraint present.");
             expect(result).toContain(`id ${missing}: not found or not visible from this project`);
         });
+
+        it("answers several ids with one table, in call order, and the misses after it", async () => {
+            const first = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "First constraint asked second.",
+            });
+            const second = insertMemory(db, {
+                projectPath: "/repo/project",
+                category: "CONSTRAINTS",
+                content: "Second constraint asked first.",
+            });
+
+            const result = String(
+                await tools.ctx_memory.execute(
+                    { action: "get", ids: [second.id, 999_001, first.id, 999_002] },
+                    toolContext(),
+                ),
+            );
+            expect(result.startsWith("Found 2 active memories:\n\nID")).toBe(true);
+            expect(result.split("Found ").length - 1).toBe(1);
+            expect(result.split("| CONTENT").length - 1).toBe(1);
+            expect(result.indexOf("Second constraint asked first.")).toBeLessThan(
+                result.indexOf("First constraint asked second."),
+            );
+            expect(
+                result.endsWith(
+                    "\n\nid 999001: not found or not visible from this project\nid 999002: not found or not visible from this project",
+                ),
+            ).toBe(true);
+        });
     });
 
     describe("required-all filler", () => {

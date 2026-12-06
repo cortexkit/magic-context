@@ -175,15 +175,19 @@ function formatGetOutput(args: {
     requestedIds: number[];
     memoriesById: Map<number, Memory>;
 }): string {
-    const parts: string[] = [];
+    // One table for every memory found, in the order asked, so the count line
+    // and the header appear once and not once per id. Ids that gave nothing
+    // follow the table, one per line.
+    const found: Memory[] = [];
+    const missing: string[] = [];
     for (const id of args.requestedIds) {
         const memory = args.memoriesById.get(id);
-        if (!memory) {
-            parts.push(GET_NOT_VISIBLE_MESSAGE(id));
-        } else {
-            parts.push(formatMemoryList([memory]));
-        }
+        if (memory) found.push(memory);
+        else missing.push(GET_NOT_VISIBLE_MESSAGE(id));
     }
+    const parts: string[] = [];
+    if (found.length > 0) parts.push(formatMemoryList(found));
+    if (missing.length > 0) parts.push(missing.join("\n"));
     return parts.join("\n\n");
 }
 
