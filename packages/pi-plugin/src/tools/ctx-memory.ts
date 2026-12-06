@@ -222,7 +222,10 @@ function normalizeLimit(limit?: number): number {
 	return Math.max(1, Math.floor(limit));
 }
 
-function formatMemoryList(memories: Memory[]): string {
+function formatMemoryList(
+	memories: Memory[],
+	dateField: "createdAt" | "updatedAt" = "updatedAt",
+): string {
 	if (memories.length === 0) return "No active memories found.";
 
 	const rows = memories.map((m) => ({
@@ -230,7 +233,7 @@ function formatMemoryList(memories: Memory[]): string {
 		category: m.category,
 		status: m.status,
 		verification: m.verificationStatus,
-		updated: new Date(m.updatedAt).toISOString(),
+		timestamp: new Date(m[dateField]).toISOString(),
 		content: m.content.replace(/\s+/g, " ").trim(),
 	}));
 	const headers = {
@@ -238,7 +241,7 @@ function formatMemoryList(memories: Memory[]): string {
 		category: "CATEGORY",
 		status: "STATUS",
 		verification: "VERIFY",
-		updated: "UPDATED",
+		timestamp: dateField === "createdAt" ? "CREATED" : "UPDATED",
 		content: "CONTENT",
 	};
 	const widths = {
@@ -255,9 +258,9 @@ function formatMemoryList(memories: Memory[]): string {
 			headers.verification.length,
 			...rows.map((r) => r.verification.length),
 		),
-		updated: Math.max(
-			headers.updated.length,
-			...rows.map((r) => r.updated.length),
+		timestamp: Math.max(
+			headers.timestamp.length,
+			...rows.map((r) => r.timestamp.length),
 		),
 	};
 	const fmt = (r: (typeof rows)[number] | typeof headers) =>
@@ -266,7 +269,7 @@ function formatMemoryList(memories: Memory[]): string {
 			r.category.padEnd(widths.category),
 			r.status.padEnd(widths.status),
 			r.verification.padEnd(widths.verification),
-			r.updated.padEnd(widths.updated),
+			r.timestamp.padEnd(widths.timestamp),
 			r.content,
 		].join(" | ");
 	// `get` returns rows of any status; claim "active" only when every row is.
@@ -280,7 +283,7 @@ function formatMemoryList(memories: Memory[]): string {
 			"-".repeat(widths.category),
 			"-".repeat(widths.status),
 			"-".repeat(widths.verification),
-			"-".repeat(widths.updated),
+			"-".repeat(widths.timestamp),
 			"-------",
 		].join("-+-"),
 		...rows.map(fmt),
@@ -324,7 +327,7 @@ function formatGetOutput(args: {
 		else missing.push(getNotVisibleMessage(id));
 	}
 	const parts: string[] = [];
-	if (found.length > 0) parts.push(formatMemoryList(found));
+	if (found.length > 0) parts.push(formatMemoryList(found, "createdAt"));
 	if (missing.length > 0) parts.push(missing.join("\n"));
 	return parts.join("\n\n");
 }

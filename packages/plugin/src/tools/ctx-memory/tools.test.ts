@@ -37,6 +37,7 @@ import type {
 import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
 import { getMemoriesForList } from "../../features/magic-context/memory/storage-memory";
 import * as memoryEmbeddings from "../../features/magic-context/memory/storage-memory-embeddings";
+import { unifiedSearch } from "../../features/magic-context/search";
 import { handleUntrustedLoad } from "../../plugin/embedding-bootstrap-helpers";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -2173,6 +2174,18 @@ describe("createCtxMemoryTools", () => {
                     supersededById: activeMemories[0]?.id,
                 },
             ]);
+            const canonical = activeMemories[0];
+            db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(
+                canonical.createdAt + 1000,
+                canonical.id,
+            );
+            const fetched = await tools.ctx_memory.execute(
+                { action: "get", ids: [canonical.id] },
+                toolContext(),
+            );
+            expect(fetched).toContain(
+                `${new Date(canonical.createdAt).toISOString()} | ${canonical.content}`,
+            );
         });
 
         it("queues an update row when an existing canonical memory content changes", async () => {
@@ -2591,6 +2604,65 @@ describe("createCtxMemoryTools", () => {
     });
 
     describe("#given get action", () => {
+        it("keeps the creation timestamp after a search hit touches the memory", async () => {
+            const created = "2025-01-02T03:04:05.000Z";
+            const retrieved = "2025-04-05T06:07:08.000Z";
+            const clock = spyOn(Date, "now").mockReturnValue(Date.parse(created));
+            try {
+                const memory = insertMemory(db, {
+                    projectPath: "/repo/project",
+                    category: "CONSTRAINTS",
+                    content: "Keep the lantern switch accessible.",
+                });
+                const get = () =>
+                    tools.ctx_memory.execute({ action: "get", ids: [memory.id] }, toolContext());
+                const before = await get();
+
+                clock.mockReturnValue(Date.parse(retrieved));
+                expect(
+                    await unifiedSearch(db, "ses-search", "/repo/project", "lantern", {
+                        sources: ["memory"],
+                        embeddingEnabled: false,
+                        measurementDisabled: true,
+                    }),
+                ).toMatchObject([{ source: "memory", memoryId: memory.id }]);
+                expect(getMemoryById(db, memory.id)).toMatchObject({
+                    retrievalCount: 1,
+                    updatedAt: Date.parse(retrieved),
+                });
+
+                expect(await get()).toBe(before);
+                const lines = String(before).split("\n");
+                const columns = (line: string) => line.split("|").map((column) => column.trim());
+                expect(lines[0]).toBe("Found 1 active memory:");
+                expect(columns(lines[2])).toEqual([
+                    "ID",
+                    "CATEGORY",
+                    "STATUS",
+                    "VERIFY",
+                    "CREATED",
+                    "CONTENT",
+                ]);
+                expect(columns(lines[4])).toEqual([
+                    String(memory.id),
+                    "CONSTRAINTS",
+                    "active",
+                    "unverified",
+                    created,
+                    memory.content,
+                ]);
+
+                const listed = await listTools.ctx_memory_list.execute(
+                    {},
+                    dreamerToolContext("/repo/project"),
+                );
+                expect(listed).toContain("| UPDATED");
+                expect(listed).toContain(`${retrieved} | ${memory.content}`);
+            } finally {
+                clock.mockRestore();
+            }
+        });
+
         it("returns an own-project memory by id", async () => {
             const memory = insertMemory(db, {
                 projectPath: "/repo/project",
@@ -2794,6 +2866,7 @@ describe("createCtxMemoryTools", () => {
             );
             expect(result.startsWith("Found 2 active memories:\n\nID")).toBe(true);
             expect(result.split("Found ").length - 1).toBe(1);
+            expect(result.split("| CREATED").length - 1).toBe(1);
             expect(result.split("| CONTENT").length - 1).toBe(1);
             expect(result.indexOf("Second constraint asked first.")).toBeLessThan(
                 result.indexOf("First constraint asked second."),
