@@ -66,68 +66,59 @@ interface OwedClone extends ClonePlan {
 	hadNoMetaAtBusy: boolean;
 }
 
-interface CloneProgress {
-	settled: Set<string>;
-	owed: Map<string, OwedClone>;
+export interface PiCloneSession {
+	readonly sessionId: string;
+	settled: boolean;
+	owed?: OwedClone;
 }
 
-const cloneProgress: CloneProgress = { settled: new Set(), owed: new Map() };
+const cloneSessions = new Map<string, PiCloneSession>();
 
-function markSettled(progress: CloneProgress, sessionId: string): void {
-	progress.owed.delete(sessionId);
-	progress.settled.add(sessionId);
-}
-
-type ActiveCloneWork = {
-	count: number;
-	shutdown?: ReturnType<typeof Promise.withResolvers<void>>;
-};
-const activeCloneWork = new Map<string, ActiveCloneWork>();
-
-export function beginPiCloneWork(sessionId: string): () => void {
-	let work = activeCloneWork.get(sessionId);
-	if (!work) {
-		work = { count: 0 };
-		activeCloneWork.set(sessionId, work);
+export function beginPiCloneSession(sessionId: string): PiCloneSession {
+	let session = cloneSessions.get(sessionId);
+	if (!session) {
+		session = { sessionId, settled: false };
+		cloneSessions.set(sessionId, session);
 	}
-	const active = work;
-	active.count++;
-	return () => {
-		if (--active.count !== 0) return;
-		activeCloneWork.delete(sessionId);
-		if (!active.shutdown) return;
-		forgetPiCloneSession(sessionId);
-		active.shutdown.resolve();
-	};
+	return session;
 }
 
-function forgetPiCloneSession(sessionId: string): void {
-	cloneProgress.owed.delete(sessionId);
-	cloneProgress.settled.delete(sessionId);
-}
-
-export function clearPiCloneSession(
-	sessionId: string,
-): Promise<void> | undefined {
-	const active = activeCloneWork.get(sessionId);
-	// An in-flight pass may still need the owed copy or publish it on commit.
-	if (active) {
-		active.shutdown ??= Promise.withResolvers();
-		return active.shutdown.promise;
-	}
-	forgetPiCloneSession(sessionId);
-}
-
-function settleNonCloneTransition(ctx: CloneContextLike): void {
-	let sessionId: string | undefined;
+export function beginPiCloneSessionForContext(
+	ctx: CloneContextLike,
+): PiCloneSession | undefined {
 	try {
-		sessionId = ctx.sessionManager?.getSessionId?.();
+		const id = ctx.sessionManager?.getSessionId?.();
+		if (typeof id === "string" && id.length > 0) return beginPiCloneSession(id);
 	} catch {
-		return;
+		// No session id is available to track yet.
 	}
+	return undefined;
+}
+
+export function isCurrentPiCloneSession(session: PiCloneSession): boolean {
+	return cloneSessions.get(session.sessionId) === session;
+}
+
+export function clearPiCloneSession(sessionId: string): void {
+	// The host can reopen this id while an old header read or pass is pending.
+	// Retire its token without waiting for either operation.
+	const session = cloneSessions.get(sessionId);
+	if (session) {
+		session.owed = undefined;
+		session.settled = false;
+	}
+	cloneSessions.delete(sessionId);
+}
+
+function markSettled(session: PiCloneSession): void {
+	if (!isCurrentPiCloneSession(session)) return;
+	session.owed = undefined;
+	session.settled = true;
+}
+
+function settleNonCloneSession(session: PiCloneSession | undefined): void {
 	// A switch is not shutdown: keep a copy already owed by an earlier event.
-	if (sessionId && !cloneProgress.owed.has(sessionId))
-		markSettled(cloneProgress, sessionId);
+	if (session && !session.owed) markSettled(session);
 }
 
 function entryId(entry: unknown): string | null {
@@ -294,30 +285,32 @@ async function resolveStartupParentSessionId(parent: string): Promise<string> {
 	);
 }
 
+function isCloneStartup(event: CloneStartEventLike): boolean {
+	// Oh My Pi omits reason on startup.
+	return event.reason === "startup" || event.reason === undefined;
+}
+
+export function beginPiCloneSessionStart(
+	event: CloneStartEventLike,
+	ctx: CloneContextLike,
+): PiCloneSession | undefined {
+	const session = beginPiCloneSessionForContext(ctx);
+	if (event.reason !== "fork" && !isCloneStartup(event))
+		settleNonCloneSession(session);
+	return session;
+}
+
 /** Attempt the startup copy before any other handler writes destination metadata. */
 export async function handlePiCloneSessionStart(
 	event: CloneStartEventLike,
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
-	trackSessionId?: string,
+	session?: PiCloneSession,
 ): Promise<CopySessionStateForCloneResult | null> {
-	// Oh My Pi omits reason on startup; this session_start hook treats that absence as startup.
-	const isStartup = event.reason === "startup" || event.reason === undefined;
-	const progress = trackSessionId ? cloneProgress : undefined;
-	if (trackSessionId && progress?.settled.has(trackSessionId)) return null;
-	if (event.reason !== "fork" && !isStartup) {
-		if (trackSessionId && progress && !progress.owed.has(trackSessionId))
-			markSettled(progress, trackSessionId);
-		return null;
-	}
-	return inheritPiCloneSession(
-		event,
-		ctx,
-		deps,
-		isStartup,
-		progress,
-		trackSessionId,
-	);
+	const isStartup = isCloneStartup(event);
+	if (event.reason !== "fork" && !isStartup) return null;
+	if (session?.settled) return null;
+	return inheritPiCloneSession(event, ctx, deps, isStartup, session, true);
 }
 
 export function registerPiCloneSessionTransitions(
@@ -325,10 +318,12 @@ export function registerPiCloneSessionTransitions(
 	deps: PiCloneInheritanceDeps,
 ): void {
 	on("session_switch", async (event, ctx) => {
-		if (event.reason !== "fork") return settleNonCloneTransition(ctx);
-		await inheritPiCloneSession(event, ctx, deps, false, cloneProgress);
+		const session = beginPiCloneSessionForContext(ctx);
+		if (event.reason !== "fork") return settleNonCloneSession(session);
+		await inheritPiCloneSession(event, ctx, deps, false, session);
 	});
 	on("session_branch", async (event, ctx) => {
+		const session = beginPiCloneSessionForContext(ctx);
 		// Older Oh My Pi emits the branch without a reason. Its new transcript
 		// still has a parent header, which the first turn can read.
 		if (event.reason === undefined) return;
@@ -337,8 +332,8 @@ export function registerPiCloneSessionTransitions(
 			event.reason !== "branch" &&
 			event.reason !== "btw"
 		)
-			return settleNonCloneTransition(ctx);
-		await inheritPiCloneSession(event, ctx, deps, false, cloneProgress);
+			return settleNonCloneSession(session);
+		await inheritPiCloneSession(event, ctx, deps, false, session);
 	});
 }
 
@@ -346,50 +341,49 @@ export function registerPiCloneSessionTransitions(
 export function preparePiCloneSession(
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
-	sessionId: string,
+	session: PiCloneSession,
 	assertCurrent?: () => void,
 ): ClonePlan | Promise<ClonePlan | null> | null {
-	const progress = cloneProgress;
-	if (progress.settled.has(sessionId)) return null;
-	const owed = progress.owed.get(sessionId);
-	if (owed) return owed;
-	const pending = resolveClonePlan({}, ctx, deps, true, sessionId, true);
+	if (!isCurrentPiCloneSession(session) || session.settled) return null;
+	if (session.owed) return session.owed;
+	const pending = resolveClonePlan(
+		{},
+		ctx,
+		deps,
+		true,
+		session.sessionId,
+		true,
+		session,
+	);
 	if (!pending) {
-		markSettled(progress, sessionId);
+		markSettled(session);
 		return null;
 	}
 	return pending.then((plan) => {
 		assertCurrent?.();
-		if (!plan && !progress.owed.has(sessionId))
-			markSettled(progress, sessionId);
+		if (!isCurrentPiCloneSession(session)) return null;
+		if (!plan && !session.owed) markSettled(session);
 		return plan;
 	});
 }
 
-export function piCloneIsOwed(sessionId: string): boolean {
-	return cloneProgress.owed.has(sessionId);
+export function piCloneIsOwed(session: string | PiCloneSession): boolean {
+	if (typeof session === "string")
+		return cloneSessions.get(session)?.owed !== undefined;
+	return isCurrentPiCloneSession(session) && session.owed !== undefined;
 }
 
 export function retryPiCloneBeforeAgentStart(
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
-	sessionId: string,
+	session: PiCloneSession,
 ): Promise<void> | undefined {
-	const pending = preparePiCloneSession(ctx, deps, sessionId);
+	const pending = preparePiCloneSession(ctx, deps, session);
 	if (!pending) return;
-	const finish = beginPiCloneWork(sessionId);
-	return Promise.resolve(pending)
-		.then((plan) => {
-			const progress = cloneProgress;
-			if (!plan || progress.settled.has(sessionId)) return;
-			attemptStandaloneCopy(
-				progress.owed.get(sessionId) ?? plan,
-				ctx,
-				deps,
-				progress,
-			);
-		})
-		.finally(finish);
+	return Promise.resolve(pending).then((plan) => {
+		if (!plan || !isCurrentPiCloneSession(session) || session.settled) return;
+		attemptStandaloneCopy(session.owed ?? plan, ctx, deps, session);
+	});
 }
 
 /** The writer is held. Publish neither inheritance nor its marker before commit. */
@@ -397,24 +391,23 @@ export function writePiCloneInAdmission(
 	plan: ClonePlan,
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
+	session: PiCloneSession,
 ): (() => boolean) | undefined {
-	const { destinationSessionId } = plan;
-	const progress = cloneProgress;
-	if (progress.settled.has(destinationSessionId)) return;
+	if (session.settled) return;
 	const publish: (() => void)[] = [];
-	const copy = finishCloneCopy(
-		progress.owed.get(destinationSessionId) ?? plan,
-		ctx,
-		deps,
-		{ afterCommit: (fn) => publish.push(fn) },
-	);
+	const copy = finishCloneCopy(session.owed ?? plan, ctx, deps, {
+		afterCommit: (fn) => publish.push(fn),
+	});
 	if (copy.kind === "failure" && isTransientSqliteError(copy.error))
 		throw copy.error;
 	return () => {
-		markSettled(progress, destinationSessionId);
+		const migrated =
+			copy.kind === "complete" && copy.result.kind === "migrated";
+		if (!isCurrentPiCloneSession(session)) return migrated;
+		markSettled(session);
 		for (const effect of publish) effect();
 		publishCloneCopy(plan, deps, copy);
-		return copy.kind === "complete" && copy.result.kind === "migrated";
+		return migrated;
 	};
 }
 
@@ -423,18 +416,22 @@ async function inheritPiCloneSession(
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
 	isStartup: boolean,
-	progress?: CloneProgress,
-	trackSessionId?: string,
+	session?: PiCloneSession,
+	respectSettled = false,
 ): Promise<CopySessionStateForCloneResult | null> {
 	let destinationSessionId = "unknown";
 	try {
-		const manager = ctx.sessionManager;
-		if (typeof manager?.getSessionId !== "function") {
-			throw new Error("Pi session manager does not expose getSessionId");
-		}
-		destinationSessionId = manager.getSessionId() ?? "";
-		if (destinationSessionId.length === 0) {
-			throw new Error("Pi clone session id is empty");
+		if (session) {
+			destinationSessionId = session.sessionId;
+		} else {
+			const manager = ctx.sessionManager;
+			if (typeof manager?.getSessionId !== "function") {
+				throw new Error("Pi session manager does not expose getSessionId");
+			}
+			destinationSessionId = manager.getSessionId() ?? "";
+			if (destinationSessionId.length === 0) {
+				throw new Error("Pi clone session id is empty");
+			}
 		}
 	} catch (error) {
 		logCloneFailure(
@@ -446,31 +443,26 @@ async function inheritPiCloneSession(
 		);
 		return null;
 	}
-	const finish = progress && beginPiCloneWork(destinationSessionId);
-	try {
-		const plan =
-			progress?.owed.get(destinationSessionId) ??
-			(await resolveClonePlan(
-				event,
-				ctx,
-				deps,
-				isStartup,
-				destinationSessionId,
-			));
-		if (trackSessionId && progress?.settled.has(trackSessionId)) return null;
-		if (plan)
-			return attemptStandaloneCopy(
-				progress?.owed.get(destinationSessionId) ?? plan,
-				ctx,
-				deps,
-				progress,
-			);
-		if (progress && !progress.owed.has(destinationSessionId))
-			markSettled(progress, destinationSessionId);
+	const plan =
+		session?.owed ??
+		(await resolveClonePlan(
+			event,
+			ctx,
+			deps,
+			isStartup,
+			destinationSessionId,
+			false,
+			session,
+		));
+	if (
+		session &&
+		(!isCurrentPiCloneSession(session) || (respectSettled && session.settled))
+	)
 		return null;
-	} finally {
-		finish?.();
-	}
+	if (plan)
+		return attemptStandaloneCopy(session?.owed ?? plan, ctx, deps, session);
+	if (session && !session.owed) markSettled(session);
+	return null;
 }
 
 function resolveClonePlan(
@@ -480,6 +472,7 @@ function resolveClonePlan(
 	isStartup: boolean,
 	destinationSessionId: string,
 	allowNullParent = false,
+	session?: PiCloneSession,
 ): Promise<ClonePlan | null> | null {
 	const writeLog = deps.writeLog ?? log;
 	try {
@@ -513,6 +506,7 @@ function resolveClonePlan(
 				reason: event.reason,
 			}),
 			(error: unknown) => {
+				if (session && !isCurrentPiCloneSession(session)) return null;
 				logCloneFailure(
 					deps,
 					"unknown",
@@ -587,32 +581,28 @@ function attemptStandaloneCopy(
 	plan: ClonePlan,
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,
-	progress: CloneProgress | undefined,
+	session: PiCloneSession | undefined,
 ): CopySessionStateForCloneResult | null {
 	const copy = finishCloneCopy(plan, ctx, deps);
-	const { destinationSessionId } = plan;
 	if (
-		progress &&
+		session &&
 		copy.kind === "failure" &&
 		copy.stage === "copy-state" &&
 		isTransientSqliteError(copy.error) &&
-		rememberBusyCopy(plan, deps, progress)
+		rememberBusyCopy(plan, deps, session)
 	)
 		return null;
-	if (progress) markSettled(progress, destinationSessionId);
+	if (session) markSettled(session);
 	return publishCloneCopy(plan, deps, copy);
 }
 
 function rememberBusyCopy(
 	plan: ClonePlan,
 	deps: PiCloneInheritanceDeps,
-	progress: CloneProgress,
+	session: PiCloneSession,
 ): boolean {
 	const { destinationSessionId, sourceSessionId } = plan;
-	if (
-		progress.settled.has(destinationSessionId) ||
-		progress.owed.has(destinationSessionId)
-	)
+	if (!isCurrentPiCloneSession(session) || session.settled || session.owed)
 		return true;
 	let hadNoMetaAtBusy: boolean;
 	try {
@@ -625,9 +615,9 @@ function rememberBusyCopy(
 		return false;
 	}
 	if (hadNoMetaAtBusy || !plan.isStartup) {
-		progress.owed.set(destinationSessionId, { ...plan, hadNoMetaAtBusy });
+		session.owed = { ...plan, hadNoMetaAtBusy };
 	} else {
-		markSettled(progress, destinationSessionId);
+		markSettled(session);
 		const writeLog = deps.writeLog ?? log;
 		logCloneStartFailureOnce(destinationSessionId, () =>
 			writeLog(
@@ -642,10 +632,11 @@ function rememberBusyCopy(
 export function recordPiCloneAdmissionBusy(
 	plan: ClonePlan,
 	deps: PiCloneInheritanceDeps,
+	session: PiCloneSession,
 	error: unknown,
 ): void {
-	if (rememberBusyCopy(plan, deps, cloneProgress)) return;
-	markSettled(cloneProgress, plan.destinationSessionId);
+	if (rememberBusyCopy(plan, deps, session)) return;
+	markSettled(session);
 	publishCloneCopy(plan, deps, { kind: "failure", stage: "copy-state", error });
 }
 

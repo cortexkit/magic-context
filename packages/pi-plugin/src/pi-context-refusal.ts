@@ -485,7 +485,7 @@ export function registerPiGuardedContext(
 		| Promise<void>,
 	options: {
 		compactionOff?: (ctx: ExtensionContext) => boolean;
-		onPassStart?: (sessionId: string) => () => void;
+		onPassStart?: (sessionId: string, budget: PiContextBudget) => void;
 		onRefusal?: (
 			ctx: ExtensionContext,
 			budget: PiContextBudget,
@@ -1112,8 +1112,7 @@ export function registerPiGuardedContext(
 			owner,
 		);
 		budget.assertOwner = assertOwner;
-		const finishPass =
-			typeof key === "string" ? options.onPassStart?.(key) : undefined;
+		if (typeof key === "string") options.onPassStart?.(key, budget);
 		try {
 			// Do not start storage work for the post-tool context hook that Pi may
 			// invoke while the cancelled run is unwinding.
@@ -1274,7 +1273,6 @@ export function registerPiGuardedContext(
 			active.refusalMessage = refuse(ctx, budget, error, isOwned);
 			return { messages: event.messages };
 		} finally {
-			finishPass?.();
 			// Side turns have no dispatch receipt. Native Pi has no dispatch
 			// fence; only OMP's live main operation needs these payload snapshots.
 			if (!fenceEnabled || budget.sideTurn) releasePiOperationPayloads(active);

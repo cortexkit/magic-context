@@ -140,6 +140,8 @@ import { registerStandalonePluginMarker } from "@magic-context/core/standalone-p
 import { startHostStallProfilerSwitch } from "../../plugin/src/shared/host-stall-profiler";
 import packageMetadata from "../package.json";
 import {
+	beginPiCloneSessionForContext,
+	beginPiCloneSessionStart,
 	clearPiCloneSession,
 	handlePiCloneSessionStart,
 	type PiCloneInheritanceDeps,
@@ -1990,6 +1992,7 @@ async function startPiMagicContextRuntime(
 		cloneInheritance,
 	);
 	pi.on("session_start", async (event, ctx) => {
+		const cloneSession = beginPiCloneSessionStart(event, ctx);
 		bindStaleBuildNotice(ctx, import.meta.url);
 		// Pi emits session_start for new, resumed, and reloaded sessions. Re-read
 		// this cwd's config before setting the active tools so a memory.enabled
@@ -2020,12 +2023,17 @@ async function startPiMagicContextRuntime(
 		// Inherit before saving cache-TTL preferences creates the child's metadata
 		// row: the clone guard uses that row to distinguish first open from resume.
 		const sessionId = resolveSessionId(ctx);
-		await handlePiCloneSessionStart(event, ctx, cloneInheritance, sessionId);
+		await handlePiCloneSessionStart(event, ctx, cloneInheritance, cloneSession);
 		// After clone inheritance, which may write the session's metadata row
 		// first: a spawned Oh My Pi session is recorded as a subagent before its
 		// first request.
 		if (sessionId)
-			recordPiSpawnedSession(db, sessionId, ctx, piCloneIsOwed(sessionId));
+			recordPiSpawnedSession(
+				db,
+				sessionId,
+				ctx,
+				cloneSession?.sessionId === sessionId && piCloneIsOwed(cloneSession),
+			);
 		if (
 			!piMarkerRehydrationLogged &&
 			pendingPiMarkerSessions.length > 0 &&
@@ -2370,6 +2378,7 @@ async function startPiMagicContextRuntime(
 	// `experimental.chat.system.transform` handler in
 	// `system-prompt-hash.ts`.
 	pi.on("before_agent_start", async (event, ctx) => {
+		const cloneSession = beginPiCloneSessionForContext(ctx);
 		// Match OpenCode's first-prompt lazy-load boundary so synchronous token
 		// estimates below never depend on a virtual bundled-module resolution base.
 		await preloadTokenizer();
@@ -2468,13 +2477,16 @@ async function startPiMagicContextRuntime(
 				}
 			}
 			if (sessionId) {
-				const inheritance = retryPiCloneBeforeAgentStart(
-					ctx,
-					cloneInheritance,
-					sessionId,
-				);
+				const inheritance =
+					cloneSession?.sessionId === sessionId &&
+					retryPiCloneBeforeAgentStart(ctx, cloneInheritance, cloneSession);
 				if (inheritance) await inheritance;
-				recordPiSpawnedSession(db, sessionId, ctx, piCloneIsOwed(sessionId));
+				recordPiSpawnedSession(
+					db,
+					sessionId,
+					ctx,
+					cloneSession?.sessionId === sessionId && piCloneIsOwed(cloneSession),
+				);
 				trackSessionForProject(currentProject.projectIdentity, sessionId);
 
 				// Re-arm a pending Pi compaction-marker drain on session ACTIVATION,
@@ -3230,10 +3242,7 @@ async function startPiMagicContextRuntime(
 		// Headless runs do not launch background maintenance.
 		const SHUTDOWN_DRAIN_MS = 5_000;
 		const sessionId = resolveSessionId(ctx);
-		if (sessionId) {
-			const cloneDrain = clearPiCloneSession(sessionId);
-			if (cloneDrain) await cloneDrain;
-		}
+		if (sessionId) clearPiCloneSession(sessionId);
 		// Stop this owner from admitting new Dreamer runs before snapshotting its
 		// in-flight work. A command that already started remains owner-tracked and
 		// is drained below; a later command fails instead of outliving shutdown.

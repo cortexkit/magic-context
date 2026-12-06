@@ -358,8 +358,10 @@ import {
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
 import {
-	beginPiCloneWork,
+	beginPiCloneSession,
+	isCurrentPiCloneSession,
 	type PiCloneInheritanceDeps,
+	type PiCloneSession,
 	preparePiCloneSession,
 	recordPiCloneAdmissionBusy,
 	writePiCloneInAdmission,
@@ -469,6 +471,7 @@ import { adaptPiAppendCompaction } from "./pi-append-compaction";
 import {
 	PI_CONTEXT_BUDGET,
 	PI_LATE_LKG_RECOVERY,
+	type PiContextBudget,
 	PiContextDeadlineError,
 	PiHistorianJoinDeadlineError,
 } from "./pi-context-budget";
@@ -4828,6 +4831,8 @@ export function registerPiContextHandler(
 ): ProviderRefusalCounts {
 	const refusalCounts = new ProviderRefusalCounts();
 	const tagger = createTagger();
+	// Capture the lifetime before the guarded hook can wait for foreground admission.
+	const cloneSessionsByPass = new WeakMap<PiContextBudget, PiCloneSession>();
 	const lkgCoordinator = createPiLkgCoordinator(
 		baseOptions.db,
 		undefined,
@@ -5117,12 +5122,14 @@ export function registerPiContextHandler(
 				);
 				if (hydration) await guardAwait(hydration);
 			}
+			const cloneSession = cloneSessionsByPass.get(budget);
 			const pendingClone =
 				cloneInheritance &&
+				cloneSession?.sessionId === sessionId &&
 				preparePiCloneSession(
 					ctx,
 					cloneInheritance,
-					sessionId,
+					cloneSession,
 					assertCurrentPass,
 				);
 			const clone =
@@ -5295,13 +5302,15 @@ export function registerPiContextHandler(
 			let inheritedInAdmission = false;
 			let publishSpawnedIdentity: (() => void) | undefined;
 			let admissionBusy: unknown;
+			let admissionCommitted = false;
 			const waitForAdmission =
-				clone && cloneInheritance
+				clone && cloneInheritance && cloneSession
 					? async <T>(admission: Promise<T>) => {
 							try {
 								return await guardAwait(
 									admission.then(
 										(meta) => {
+											admissionCommitted = true;
 											inheritedInAdmission = publishClone?.() ?? false;
 											return meta;
 										},
@@ -5314,9 +5323,9 @@ export function registerPiContextHandler(
 							} catch (error) {
 								if (
 									admissionBusy &&
-									(isTransientSqliteError(error) ||
-										error instanceof PiLkgAdmissionReplay ||
-										error instanceof PiContextDeadlineError)
+									!admissionCommitted &&
+									!budget.isCancelled(error) &&
+									!(error instanceof PiContextSupersededError)
 								) {
 									// The refusal may create session_meta. Take the read-only
 									// witness now, outside the expired admission budget.
@@ -5324,6 +5333,7 @@ export function registerPiContextHandler(
 										recordPiCloneAdmissionBusy(
 											clone,
 											cloneInheritance,
+											cloneSession,
 											admissionBusy,
 										),
 									);
@@ -5336,17 +5346,23 @@ export function registerPiContextHandler(
 				withAsyncPrivilegedWriter(
 					options.db,
 					() => {
-						admissionBusy = undefined;
 						assertCurrentPass();
 						// Keep BEGIN held through the session-meta read/create. Acquiring and
 						// releasing an empty transaction would let another writer win before
 						// this write. Subsequent tagging/materialization failures refuse the
 						// turn rather than rerunning already committed work.
-						if (clone && cloneInheritance) {
+						// An ended lifetime cannot start a copy in the reopened session's store.
+						if (
+							clone &&
+							cloneInheritance &&
+							cloneSession &&
+							isCurrentPiCloneSession(cloneSession)
+						) {
 							publishClone = writePiCloneInAdmission(
 								clone,
 								ctx,
 								cloneInheritance,
+								cloneSession,
 							);
 							recordPiSpawnedSession(options.db, sessionId, ctx, true);
 						}
@@ -8642,7 +8658,11 @@ export function registerPiContextHandler(
 			async () => (await runHandler(...args)) ?? undefined,
 		);
 	registerPiGuardedContext(pi, contextHandler, {
-		onPassStart: cloneInheritance && beginPiCloneWork,
+		onPassStart:
+			cloneInheritance &&
+			((sessionId, budget) => {
+				cloneSessionsByPass.set(budget, beginPiCloneSession(sessionId));
+			}),
 		compactionOff: (ctx) =>
 			(baseOptions.resolveForProject?.(ctx.cwd) ?? baseOptions)
 				.compactionOff === true,
