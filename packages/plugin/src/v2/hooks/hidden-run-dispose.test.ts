@@ -358,12 +358,14 @@ function watchShutdown(dispose: () => Promise<void>) {
 }
 
 test.each([
-    ["before give-up", false],
-    ["after give-up", true],
-] as const)("a sweep handles a failed removal %s", async (_phase, late) => {
+    ["before give-up", "budget"],
+    ["after give-up", "timer"],
+    ["after give-up before timer delivery", "clock"],
+] as const)("a sweep handles a failed removal %s", async (_phase, boundary) => {
+    const late = boundary !== "budget";
     const remove = Promise.withResolvers<void>();
     const removals: string[] = [];
-    const prefix = late ? "sweep-late" : "sweep-in-budget";
+    const prefix = `sweep-${boundary}`;
     const log = spyOn(logger, "log");
     cleanups.push(() => log.mockRestore());
     const { db, dispose } = await boot(
@@ -388,10 +390,15 @@ test.each([
             .all(`hidden_child:${prefix}-*`);
     const previous = rows();
     jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    const clock =
+        boundary === "clock"
+            ? spyOn(performance, "now").mockReturnValue(5001).mockReturnValueOnce(0)
+            : undefined;
     const shutdown = watchShutdown(dispose);
     try {
         expect(removals).toEqual([`${prefix}-a`]);
-        if (late) await shutdown.deadline();
+        if (boundary === "timer") await shutdown.deadline();
+        else if (clock) await shutdown.done;
         else await new Promise<void>((resolve) => setImmediate(resolve));
         remove.reject(new Error("native removal failure"));
         await shutdown.done;
@@ -412,6 +419,7 @@ test.each([
         db.prepare("DELETE FROM schema_migrations_meta WHERE key GLOB ?").run(
             `hidden_child:${prefix}-*`,
         );
+        clock?.mockRestore();
         jest.useRealTimers();
         drain.mockRestore();
     }

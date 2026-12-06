@@ -386,8 +386,13 @@ function pauseStorageProbe(barrier: Gate) {
     };
 }
 
-for (const late of [false, true]) {
-    test(`in-flight usage ${late ? "does not write after give-up" : "writes before give-up"}`, async () => {
+for (const phase of [
+    "before give-up",
+    "after give-up",
+    "after give-up before timer delivery",
+] as const) {
+    const late = phase !== "before give-up";
+    test(`in-flight usage ${late ? `does not write ${phase}` : "writes before give-up"}`, async () => {
         const barrier = gate();
         const storage = pauseStorageProbe(barrier);
         const reply = Promise.withResolvers<string>();
@@ -406,6 +411,7 @@ for (const late of [false, true]) {
         });
         let disposal: Promise<void> | undefined;
         let releasePool: (() => void) | undefined;
+        let clock: ReturnType<typeof spyOn<typeof performance, "now">> | undefined;
         const closeWhenIdle = V2StoreReaderPool.prototype.closeWhenIdle;
         const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(
             function (this: V2StoreReaderPool, timeout) {
@@ -422,10 +428,13 @@ for (const late of [false, true]) {
             reply.resolve(f.session);
             await barrier.entered;
             jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+            if (phase === "after give-up before timer delivery") {
+                clock = spyOn(performance, "now").mockReturnValue(5001).mockReturnValueOnce(0);
+            }
             disposal = f.disposeHook();
             await new Promise<void>((resolve) => setImmediate(resolve));
             if (late) {
-                jest.advanceTimersByTime(5000);
+                if (!clock) jest.advanceTimersByTime(5000);
                 await disposal;
             }
             barrier.release();
@@ -438,6 +447,7 @@ for (const late of [false, true]) {
             barrier.release();
             releasePool?.();
             drain.mockRestore();
+            clock?.mockRestore();
             jest.useRealTimers();
             await disposal;
             storage.restore();
