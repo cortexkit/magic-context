@@ -242,7 +242,8 @@ interface PiAssistantMessage {
 	content?: unknown;
 }
 
-function hasThinkingPart(message: unknown): boolean {
+/** An assistant message that still carries a thinking or redacted-thinking part. */
+export function hasThinkingPart(message: unknown): boolean {
 	if (!message || typeof message !== "object") return false;
 	const assistant = message as PiAssistantMessage;
 	return (
@@ -277,6 +278,23 @@ function stripThinkingParts(message: unknown): number {
 	});
 	assistant.content = strippedContent;
 	return before - strippedContent.length;
+}
+
+/**
+ * Remove every thinking block from one request without recording the removal.
+ * A side turn serves a temporary conversation, not the session's request, so
+ * it must not save a removal the session's own next request would replay; it
+ * still must not send thinking behind bytes that changed since it was made.
+ */
+export function stripPiThinkingUnrecorded(
+	messages: readonly unknown[],
+	provider?: string,
+	model?: string,
+): number {
+	if (!isPrefixBoundThinkingModel(provider, model)) return 0;
+	let removed = 0;
+	for (const message of messages) removed += stripThinkingParts(message);
+	return removed;
 }
 
 export interface PiThinkingBindingApplication {

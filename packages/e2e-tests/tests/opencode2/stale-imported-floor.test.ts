@@ -1,5 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { rmSync } from "node:fs";
 import { createOpencodeClient } from "@opencode-ai/sdk";
+import { hostTest } from "../../src/host-test";
 import { buildMockHistorianPayload } from "../../src/mock-historian";
 import { MockProvider } from "../../src/mock-provider/server";
 import {
@@ -72,7 +74,7 @@ async function withConvertedSession(label: string, turns: number, scenario: (s: 
         const old = await spawnOpencode1({ fixture, mock, mockBaseURL: provider.baseURL, magicContextConfig, modelContextLimit: CONTEXT_LIMIT, modelOutputLimit: OUTPUT_LIMIT });
         let sessionId: string;
         try {
-            const client = createOpencodeClient({ baseUrl: old.url });
+            const client = createOpencodeClient({ baseUrl: old.url, fetch: old.fetch });
             const created = await client.session.create({ query: { directory: fixture.cwd } });
             if (!created.data?.id) throw new Error(`OpenCode 1 session create failed: ${JSON.stringify(created.error)}`);
             sessionId = created.data.id;
@@ -129,7 +131,11 @@ async function withConvertedSession(label: string, turns: number, scenario: (s: 
             await host.stopHost();
         }
     } finally {
-        await mock.stop();
+        try {
+            await mock.stop();
+        } finally {
+            if (process.env.MC_E2E_KEEP !== "1") rmSync(fixture.root, { recursive: true, force: true });
+        }
     }
 }
 
@@ -138,7 +144,7 @@ async function shrink(s: Session, seedPartial: () => Promise<void>, label: strin
     return [await probe(s, `${label}-partial-first`), await probe(s, `${label}-partial-next`)] as const;
 }
 
-test("a partial rebuild of converted history keeps rows below the imported checkpoint visible", async () => {
+hostTest("a partial rebuild of converted history keeps rows below the imported checkpoint visible", async () => {
     await withConvertedSession("imported-partial", 30, async (s, seedPartial) => {
         const [first, next] = await shrink(s, seedPartial, "imported");
         const after = state(s);
@@ -199,10 +205,10 @@ async function rebuildAndRevert(s: Session, label: string, keepsSummary: boolean
     }
 }
 
-test("a revert after a completed rebuild restores rows between the surviving summary and imported checkpoint", async () => {
+hostTest("a revert after a completed rebuild restores rows between the surviving summary and imported checkpoint", async () => {
     await withConvertedSession("imported-reanchor", 30, (s) => rebuildAndRevert(s, "imported-reanchor", true));
 }, 600_000);
 
-test("a revert of all summary ends in converted history no longer serves the reverted summaries", async () => {
+hostTest("a revert of all summary ends in converted history no longer serves the reverted summaries", async () => {
     await withConvertedSession("imported-retire-all", 10, (s) => rebuildAndRevert(s, "imported-retire-all", false));
 }, 600_000);

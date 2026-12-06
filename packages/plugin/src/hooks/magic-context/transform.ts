@@ -53,6 +53,11 @@ import {
     retryBindingRecoveryClear,
 } from "../../features/magic-context/storage-meta-persisted";
 import { isTagOwnerSummaryReady } from "../../features/magic-context/storage-tags";
+import {
+    passSawForeignRaise,
+    recordServedRewriteEpoch,
+    takeHeadWriteRaise,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import type { CoordinateGeneration } from "../../features/magic-context/store-generation-rebase";
 import {
     readCoordinateGeneration,
@@ -1572,6 +1577,8 @@ export function createTransform(deps: TransformDeps) {
             logTransformTiming(sessionId, "tagOwners.prepare", tOwners);
         }
 
+        // The model changed since the last measured turn (set below).
+        let modelChangedSinceLastUsage = false;
         const tModelDetect = performance.now();
         // Snapshot persisted usage BEFORE any reset this pass. Both the
         // model-change clear (just below) and the first-pass reset (further down)
@@ -1653,6 +1660,7 @@ export function createTransform(deps: TransformDeps) {
                     clearEmergencyRecovery(db, sessionId);
                     forgetHistoryBoundaryRecovery(sessionId);
                 }
+                modelChangedSinceLastUsage = modelChangedSinceUsage;
                 if (modelChangedSinceUsage) {
                     const preserveOutgoingOverflow =
                         storedOverflow.detectedContextLimit > 0 &&
@@ -4064,6 +4072,7 @@ export function createTransform(deps: TransformDeps) {
             forceSignedRebuildForFit: thinkingFitRetries.has(sessionId) || !!recovery.rebuildReason,
             compactionModeTransition: compactionModeTransitionPending.has(sessionId),
             requestToolsChange: requestToolsRelease?.change ?? null,
+            modelChangedOntoPrefixBound: modelChangedSinceLastUsage,
             readLastServedMessages: () => {
                 const slot = getInMemorySlot(sessionId) ?? loadPersistedLkgSlot(db, sessionId);
                 try {
@@ -5021,6 +5030,26 @@ export function createTransform(deps: TransformDeps) {
                 `lkg_capture_declined degradations=${passOutcome.degradations.map((item) => item.site).join(",")}`,
             );
         }
+
+        // The request is decided and goes out carrying the saved-change counter
+        // its pass read at entry or raised before its first save. Record that, so
+        // the next pass does not rebuild for a change this request serves. A
+        // failure here leaves the debt, which costs the next pass one rewrite.
+        // A head this pass wrote raised the counter in the head's own write;
+        // the request carries that head too.
+        const headRaise = takeHeadWriteRaise(sessionId);
+        // Unless another writer raised meanwhile: the postprocess phase then
+        // already chose the value read at entry (see servedRewriteEpoch there).
+        const servedRewriteEpoch =
+            postTransformResult.servedRewriteEpoch === undefined
+                ? undefined
+                : passSawForeignRaise(sessionId)
+                  ? postTransformResult.servedRewriteEpoch
+                  : Math.max(postTransformResult.servedRewriteEpoch, headRaise ?? 0);
+        if (servedRewriteEpoch !== undefined)
+            afterCapture(sessionId, "served saved-change record", () =>
+                recordServedRewriteEpoch(db, sessionId, servedRewriteEpoch),
+            );
 
         // An idle-expired request makes the provider re-read the whole prefix
         // even when this pass changed no message bytes, so record the expiry on

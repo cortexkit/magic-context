@@ -78,12 +78,18 @@ describe("/ctx-recomp post-completion signal contract", () => {
 		// The snapshot is numbered in the session's stored coordinate space
 		// (pi-ordinal-alignment.ts), so the read takes an offset source.
 		expect(codeOnly).toMatch(
-			/const snapshot = readPiSessionSnapshot\(\s*ctx,\s*piRawOrdinalOffsetSource\(currentDeps\.db, sessionId\),?\s*\)/,
+			/const offsetSource = piRawOrdinalOffsetSource\(currentDeps\.db, sessionId\);\s*const snapshot = readPiSessionSnapshot\(ctx, offsetSource\);/,
+		);
+		expect(codeOnly.indexOf("const snapshot =")).toBeLessThan(
+			codeOnly.indexOf("spawnPiRecompRun({"),
 		);
 		expect(codeOnly).toContain("readMessages: () => snapshot.rawMessages");
 		expect(codeOnly).toContain("branchEntries: snapshot.branchEntries");
 		expect(codeOnly).toContain("work: async (signal)");
 		expect(codeOnly).toContain("signal,");
+		expect(codeOnly).toMatch(
+			/readRecompPublicationInput: \(from, to\) =>\s*signal\.aborted\s*\? \[\]\s*:\s*readPiSessionMessagePage\(\s*ctx,\s*from - 1,\s*to - from \+ 1,\s*to,\s*offsetSource,/,
+		);
 		expect(codeOnly).not.toContain("readPiSessionMessages(ctx)");
 	});
 });

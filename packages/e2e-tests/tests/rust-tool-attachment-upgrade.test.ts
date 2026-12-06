@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +14,7 @@ function screenshot(body: { messages?: Array<{ content: unknown }> }): Block {
         .find(b => b.type === "tool_result" && b.tool_use_id === "upgrade-screen")!;
 }
 
-test("Rust real-host adapter upgrade defers losslessly then restores once on flush", async () => {
+hostTest("Rust real-host adapter upgrade defers losslessly then restores once on flush", async () => {
     const taskRoot = join(tmpdir(), "magic-context", "rust-tool-attachment-upgrade");
     mkdirSync(taskRoot, { recursive: true });
     const previousTmp = process.env.TMPDIR;

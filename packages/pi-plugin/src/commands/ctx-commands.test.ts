@@ -1,9 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
-import { replaceAllCompartmentState } from "@magic-context/core/features/magic-context/compartment-storage";
+import {
+	getCompartments,
+	getRecompStaging,
+	replaceAllCompartmentState,
+} from "@magic-context/core/features/magic-context/compartment-storage";
 import { writeTaskScheduleState } from "@magic-context/core/features/magic-context/dreamer/storage-task-schedule";
+import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
+import { getMemoriesByProject } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import {
+	getHistorianFailureState,
+	getPendingOps,
 	getPendingPiCompactionMarkerState,
 	insertTag,
 } from "@magic-context/core/features/magic-context/storage";
@@ -102,9 +110,9 @@ function createMockPi(onAppend?: (count: number) => void) {
 	};
 }
 
-function createCtx(sessionId = "ses-1"): MockCommandContext {
+function createCtx(sessionId = "ses-1", messageCount = 12): MockCommandContext {
 	const customCalls: Array<{ factory: unknown; options: unknown }> = [];
-	const entries = Array.from({ length: 12 }, (_, index) => ({
+	const entries = Array.from({ length: messageCount }, (_, index) => ({
 		id: `m${index + 1}`,
 		type: "message",
 		message: {
@@ -937,6 +945,393 @@ describe("Pi Magic Context commands", () => {
 		expect(
 			sent.some((entry) => entry.data.text.includes("Magic Recomp — Complete")),
 		).toBe(true);
+	});
+
+	it("keeps nested tool arguments frozen in the /ctx-recomp prompt", async () => {
+		const sessionId = "ses-recomp-frozen-tool-arguments";
+		const db = createDb();
+		const ctx = createCtx(sessionId, 20);
+		const original = "Ship it?";
+		const edited = "Rollback instead?";
+		const question = { question: original };
+		ctx.sessionManager.getBranch?.().splice(
+			3,
+			1,
+			{
+				id: "m4",
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "call-1",
+							name: "question",
+							arguments: { questions: [question] },
+						},
+					],
+				},
+			},
+			{
+				id: "tool-result",
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolCallId: "call-1",
+					toolName: "question",
+					content: [{ type: "text", text: "Yes" }],
+				},
+			},
+		);
+		// The active status is rendered after the snapshot, before detached work starts.
+		ctx.ui.setStatus = (_key, text) => {
+			if (text?.endsWith(" · recomp")) question.question = edited;
+		};
+		const { pi, handlers } = createMockPi();
+		let modelInput:
+			| { preview: string | undefined; liveQuestion: string }
+			| undefined;
+		try {
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						modelInput = {
+							preview: userMessage
+								.split("\n")
+								.find((line) => line.includes("TC: Asked user:")),
+							liveQuestion: question.question,
+						};
+						return {
+							ok: true,
+							assistantText: validCompartmentForPrompt(userMessage),
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: 100_000,
+				memoryEnabled: false,
+				autoPromote: false,
+			});
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await awaitInFlightRecomps(sessionId);
+
+			expect(modelInput?.liveQuestion).toBe(edited);
+			expect(modelInput?.preview).toContain(
+				`TC: Asked user: ${original} → Yes`,
+			);
+			expect(modelInput?.preview).not.toContain(edited);
+		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
+	for (const range of ["", "3-6"]) {
+		const path = range ? "range" : "full";
+		it.each([
+			["unchanged input", null, "", true, undefined],
+			["same-length edit in new history", 4, "message X", false, undefined],
+			[
+				"edit to the first message of the summary",
+				"start",
+				"Changed first message",
+				false,
+				undefined,
+			],
+			[
+				"edit to the last message of the summary",
+				"end",
+				"Changed last message",
+				false,
+				undefined,
+			],
+			[
+				"same text at the same ordinal with a different id",
+				4,
+				null,
+				false,
+				undefined,
+			],
+			[
+				"different-length edit in new history",
+				4,
+				"a longer edited message",
+				false,
+				undefined,
+			],
+			[
+				"edit outside new history",
+				range ? 2 : 20,
+				"edited outside new history",
+				true,
+				undefined,
+			],
+			["released split question rendering", null, "", true, "question"],
+			[
+				"rewritten rendered question result",
+				null,
+				"different answer",
+				false,
+				"question",
+			],
+			[
+				"rewrite of unrendered tool output, thinking and image",
+				null,
+				"rewritten output",
+				true,
+				"read",
+			],
+		] as const)(`${path} recomp handles %s`, async (_case, ordinal, replacement, publishes, tool) => {
+			const db = createDb();
+			const sessionId = `ses-recomp-input-${path}`;
+			const ctx = createCtx(sessionId, 20);
+			const branch = ctx.sessionManager.getBranch?.() as Array<{
+				id: string;
+				type: string;
+				message: {
+					content: unknown;
+					role: string;
+					toolCallId?: string;
+					toolName?: string;
+				};
+			}>;
+			const toolResult = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: tool,
+				content: [{ type: "text", text: "YES_FROM_RESULT" }],
+			};
+			const thinking = { type: "thinking", thinking: "initial reasoning" };
+			const image = {
+				type: "image",
+				mimeType: "image/png",
+				data: "initial image",
+			};
+			if (tool) {
+				branch[3].message.content = [
+					{ type: "text", text: "message 4" },
+					thinking,
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: tool,
+						arguments: {
+							questions: [{ question: "Ship it?" }],
+							path: "test.txt",
+						},
+					},
+				];
+				branch[4].message.content = [
+					{ type: "text", text: "message 5" },
+					image,
+				];
+				branch.splice(4, 0, {
+					id: "tool-result",
+					type: "message",
+					message: toolResult,
+				});
+			}
+			const { pi, handlers, sent } = createMockPi();
+			try {
+				replaceAllCompartmentState(
+					db,
+					sessionId,
+					[1, 3, 5].map((start, sequence) => ({
+						sequence,
+						startMessage: start,
+						endMessage: start + 1,
+						startMessageId: `m${start}`,
+						endMessageId: `m${start + 1}`,
+						title: `Original ${start}`,
+						content: `Original history ${start}`,
+					})),
+					[],
+				);
+				insertTag(db, sessionId, "m4:p0", "message", 9, 1);
+				const readPublished = () => ({
+					compartments: getCompartments(db, sessionId),
+					memories: getMemoriesByProject(db, resolveProjectIdentity(ctx.cwd)),
+					drops: getPendingOps(db, sessionId),
+					marker: getPendingPiCompactionMarkerState(db, sessionId),
+				});
+				const before = readPublished();
+				let modelCalls = 0;
+				let prompt = "";
+				let undoEdit: (() => void) | undefined;
+				registerCtxRecompCommand(pi as never, {
+					db,
+					runner: {
+						run: async (args) => {
+							modelCalls++;
+							prompt = args.userMessage;
+							const assistantText = validCompartmentForPrompt(prompt);
+							if (tool && replacement) {
+								toolResult.content = [{ type: "text", text: replacement }];
+								thinking.thinking = "cleared";
+								image.data = "new image";
+							}
+							if (ordinal !== null) {
+								const editedOrdinal =
+									typeof ordinal === "number"
+										? ordinal
+										: Number(
+												assistantText.match(
+													new RegExp(`${ordinal}="(\\d+)"`),
+												)?.[1],
+											);
+								const entry = branch[editedOrdinal - 1];
+								const {
+									id,
+									message: { content },
+								} = entry;
+								undoEdit = () => {
+									entry.id = id;
+									entry.message.content = content;
+								};
+								if (replacement === null) entry.id = "replacement-id";
+								else
+									entry.message.content = [{ type: "text", text: replacement }];
+							}
+							return {
+								ok: true,
+								assistantText,
+								durationMs: 1,
+							};
+						},
+					},
+					historianModel: "anthropic/claude",
+					historianChunkTokens: 100_000,
+					memoryEnabled: true,
+					autoPromote: true,
+				});
+				const attempts = publishes ? 1 : 3;
+				for (let attempt = 1; attempt <= attempts; attempt++) {
+					toolResult.content = [{ type: "text", text: "YES_FROM_RESULT" }];
+					undoEdit?.();
+					await handlers.get("ctx-recomp")?.(range, ctx);
+					await handlers.get("ctx-recomp")?.(range, ctx);
+					await awaitInFlightRecomps(sessionId);
+					expect(modelCalls).toBe(attempt);
+					if (tool === "question")
+						expect(prompt).toContain(
+							"TC: Asked user: Ship it? → YES_FROM_RESULT",
+						);
+					if (tool === "read") expect(prompt).not.toContain("YES_FROM_RESULT");
+					if (publishes) {
+						expect(
+							readPublished().compartments.some(
+								(row) => row.title === "Test history",
+							),
+						).toBe(true);
+						expect(consumeDeferredHistoryRefresh(sessionId)).toBe(true);
+						expect(consumeDeferredMaterialization(sessionId)).toBe(true);
+					} else {
+						expect(readPublished()).toEqual(before);
+						expect(consumeDeferredHistoryRefresh(sessionId)).toBe(false);
+						expect(consumeDeferredMaterialization(sessionId)).toBe(false);
+						expect(sent.at(-1)?.data.text).toContain(
+							attempt === 3
+								? "Magic Recomp — Failed"
+								: "Magic Recomp — Deferred",
+						);
+						expect(getHistorianFailureState(db, sessionId).failureCount).toBe(
+							attempt === 3 ? 1 : 0,
+						);
+					}
+				}
+			} finally {
+				consumeDeferredHistoryRefresh(sessionId);
+				consumeDeferredMaterialization(sessionId);
+				db.close();
+			}
+		});
+	}
+
+	it.each([
+		false,
+		true,
+	])("rechecks rewritten staging after a failed range promote (edited: %s)", async (edit) => {
+		const db = createDb();
+		const sessionId = `ses-recomp-rewritten-staging-${edit}`;
+		const ctx = createCtx(sessionId, 20);
+		const entries = ctx.sessionManager.getBranch?.() as Array<{
+			message: { content: unknown };
+		}>;
+		const { pi, handlers, sent } = createMockPi();
+		let modelCalls = 0;
+		try {
+			replaceAllCompartmentState(
+				db,
+				sessionId,
+				[
+					{
+						sequence: 0,
+						startMessage: 1,
+						endMessage: 6,
+						startMessageId: "m1",
+						endMessageId: "m6",
+						title: "Original",
+						content: "Original history",
+					},
+				],
+				[],
+			);
+			const before = getCompartments(db, sessionId);
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						modelCalls++;
+						return {
+							ok: true,
+							assistantText: validCompartmentForPrompt(userMessage),
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: 100_000,
+			});
+			db.exec(`CREATE TEMP TRIGGER fail_promote BEFORE INSERT ON compartments
+				BEGIN SELECT RAISE(ABORT, 'force promote failure'); END`);
+			const rebuild = async () => {
+				await handlers.get("ctx-recomp")?.("1-6", ctx);
+				await handlers.get("ctx-recomp")?.("1-6", ctx);
+				await awaitInFlightRecomps(sessionId);
+			};
+			await rebuild();
+			expect(sent.at(-1)?.data.text).toContain("Magic Recomp — Failed");
+			expect(getCompartments(db, sessionId)).toEqual(before);
+			expect(getRecompStaging(db, sessionId)?.passCount).toBe(2);
+			expect(modelCalls).toBe(1);
+			db.exec("DROP TRIGGER fail_promote");
+			if (edit)
+				entries[3].message.content = [
+					{ type: "text", text: "Edited while staged" },
+				];
+			await rebuild();
+			expect(modelCalls).toBe(1);
+			expect(getRecompStaging(db, sessionId)).toBeNull();
+			if (edit) {
+				expect(sent.at(-1)?.data.text).toContain("Magic Recomp — Deferred");
+				expect(getCompartments(db, sessionId)).toEqual(before);
+			} else {
+				expect(sent.at(-1)?.data.text).toContain(
+					"Magic Recomp — Partial Complete",
+				);
+				expect(getCompartments(db, sessionId).map((row) => row.title)).toEqual([
+					"Test history",
+				]);
+			}
+		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
 	});
 
 	it("fences /ctx-recomp side effects when an aborted runner settles late", async () => {

@@ -1,11 +1,12 @@
 import { openTestDb } from "../src/test-db";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { dirname, join } from "node:path";
 import { TestHarness } from "../src/harness";
 import { inspectHostOpenFiles } from "../src/host-open-files";
 import { CHILD_SYSTEM, subagentWriteScenario } from "../src/subagent-write-scenario";
 
-test("OC1 task child cannot write memories or notes; primary tools and bytes survive", async () => {
+hostTest("OC1 task child cannot write memories or notes; primary tools and bytes survive", async () => {
     const h = await TestHarness.create({
         magicContextConfig: { dreamer: { disable: true }, memory: { enabled: true } },
         openCodeConfigExtra: { agent: { "write-worker": { mode: "subagent", prompt: CHILD_SYSTEM, description: "Write policy worker", permission: { "*": "allow" } } } },

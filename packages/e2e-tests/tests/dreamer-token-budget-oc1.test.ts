@@ -9,7 +9,8 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import {
     formatDreamRunFailure,
     type DreamRunFailureDetail,
@@ -100,7 +101,7 @@ function mappedRows(h: TestHarness, memoryId: number): number {
     }
 }
 
-test.skipIf(process.env.MC_E2E_OC1_BUDGET_PROBE !== "1")(
+hostTest.skipIf(process.env.MC_E2E_OC1_BUDGET_PROBE !== "1")(
     "OpenCode 1.18.30 keeps tools across abort/finalize, banks manifest, and records MC-D11",
     async () => {
         const original = {

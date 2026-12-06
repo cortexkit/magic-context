@@ -1,5 +1,6 @@
 import { HISTORIAN_RECOMP_AGENT } from "../../agents/historian";
 import { embedAndStoreCompartmentChunks } from "../../features/magic-context/compartment-embedding";
+import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment-lease";
 import type {
     Compartment,
     CompartmentInput,
@@ -21,6 +22,7 @@ import {
 } from "../../features/magic-context/storage-meta";
 import { normalizeSDKResponse } from "../../shared";
 import { getErrorMessage } from "../../shared/error-message";
+import { harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
 import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
 import { updateCompactionMarkerAfterPublication } from "./compaction-marker-manager";
@@ -35,8 +37,24 @@ import {
     validateStoredCompartments,
 } from "./compartment-runner-validation";
 import { describeHistorianPromptTrim, fitRecompHistorianPrompt } from "./historian-prompt-fit";
+import {
+    beginHistorianInputAttempt,
+    createHistorianInputCheck,
+    discardStaleRecompInput,
+    forgetStagedHistorianInput,
+    loadStagedHistorianInput,
+    loadStagedHistorianInputWindows,
+    matchesHistorianInputWindows,
+    rememberStagedHistorianInput,
+    retainHistorianInputDigests,
+    retainHistorianInputWindow,
+} from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
-import { readSessionChunk } from "./read-session-chunk";
+import {
+    RAW_SESSION_TAG_KEY_PAGE_SIZE,
+    readSessionChunk,
+    visitRawSessionMessagesAsync,
+} from "./read-session-chunk";
 import { sendStatusNotification } from "./send-session-notification";
 
 export interface PartialRecompRange {
@@ -231,6 +249,12 @@ export async function executePartialRecompInternal(
 
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
+        const readPublicationInput = deps.readRecompPublicationInput;
+        const inputWindows = readPublicationInput
+            ? loadStagedHistorianInputWindows(db, sessionId)
+            : null;
+        const expectedInput = inputWindows ? new Map() : loadStagedHistorianInput(db, sessionId);
+        const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
         await sendStatusNotification(
             client,
@@ -298,7 +322,11 @@ export async function executePartialRecompInternal(
             // Save a final staging pass containing prior + new + tail. Promote
             // replaces the real tables atomically with this set.
             saveRecompStagingPass(db, sessionId, passCount + 1, merged, stagedFacts);
+            if (expectedInput.size > 0) rememberStagedHistorianInput(db, sessionId, expectedInput);
             wroteStaging = true;
+            // The rewrite assigns new row IDs even if promotion fails. Keep the
+            // rendered input bound to those rows so a same-process retry checks it.
+            if (inputWindows) rememberStagedHistorianInput(db, sessionId, inputWindows);
             // Read the flags from the live flanks, including on resume: the staging
             // tables describe the replacement summaries, not their live row metadata.
             const carriedRows = new Map([
@@ -317,6 +345,7 @@ export async function executePartialRecompInternal(
                 log("[magic-context] partial recomp promote returned null");
                 return null;
             }
+            forgetStagedHistorianInput(db, sessionId);
 
             // Clear partial-range marker — staging is now empty.
             setRecompPartialRange(db, sessionId, null);
@@ -408,7 +437,10 @@ export async function executePartialRecompInternal(
                 promptFit.chunkTokens,
                 offset,
                 snapEnd + 1, // exclusive upper bound — readSessionChunk stops before this ordinal
-                { expandTools: deps.historianExpandTools },
+                {
+                    expandTools: deps.historianExpandTools,
+                    captureInputDigests: inputWindows ? "rendered" : harnessOwnsOpenCodeStore(),
+                },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 return `## Magic Recomp — Failed\n\nRecomp stopped because raw history ${offset}-${snapEnd} could not be turned into a valid historian chunk. Partial recomp preserved original state (staging kept for retry).`;
@@ -519,6 +551,23 @@ export async function executePartialRecompInternal(
 
             saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, stagedFacts);
             wroteStaging = true;
+            if (inputWindows) {
+                inputWindows.push(
+                    retainHistorianInputWindow(
+                        chunk,
+                        validatedPass.compartments,
+                        deps.historianExpandTools,
+                    ),
+                );
+            } else {
+                retainHistorianInputDigests(
+                    expectedInput,
+                    chunk,
+                    validatedPass.compartments,
+                    deps.historianExpandTools,
+                );
+            }
+            rememberStagedHistorianInput(db, sessionId, inputWindows ?? expectedInput);
 
             const nextOffset =
                 (validatedPass.compartments?.[validatedPass.compartments.length - 1]?.endMessage ??
@@ -530,6 +579,23 @@ export async function executePartialRecompInternal(
         }
 
         // ── Final promote ──────────────────────────────────────────────────
+        if (inputWindows && readPublicationInput) {
+            if (!(await matchesHistorianInputWindows(readPublicationInput, inputWindows))) {
+                return discardStaleRecompInput(db, sessionId, leaseHolderId, countInputMismatch);
+            }
+        } else if (expectedInput.size > 0) {
+            const inputCheck = createHistorianInputCheck(expectedInput);
+            await visitRawSessionMessagesAsync(sessionId, snapStart, snapEnd, inputCheck.observe, {
+                pageSize: RAW_SESSION_TAG_KEY_PAGE_SIZE,
+                yieldBetweenPages: true,
+            });
+            if (!inputCheck.matches()) {
+                return discardStaleRecompInput(db, sessionId, leaseHolderId, countInputMismatch);
+            }
+        }
+        if (!isCompartmentLeaseHeld(db, sessionId, leaseHolderId)) {
+            return "## Magic Recomp — Skipped\n\nThe rebuild no longer holds its publication lease. No history was replaced.";
+        }
         const finalResult = promoteFinal();
         if (!finalResult) {
             return `## Magic Recomp — Failed\n\nPartial recomp completed historian passes but the final compartment set failed validation. Original state preserved (staging kept for inspection).`;

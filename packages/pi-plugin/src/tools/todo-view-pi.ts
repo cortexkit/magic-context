@@ -10,6 +10,8 @@ import {
 	TODO_PRIORITIES,
 	TODO_STATUSES,
 } from "@magic-context/core/hooks/magic-context/todo-view";
+import { sessionLog } from "@magic-context/core/shared/logger";
+import { isTransientSqliteError } from "@magic-context/core/shared/sqlite";
 import { canRenderPiRows, truncateToWidth } from "../pi-tui-compat";
 
 export const TODO_TOOL_NAME = "todowrite";
@@ -158,6 +160,26 @@ export function seedTodoSnapshotFromStateJson(
 	}
 	snapshotsBySession.set(sessionId, { todos: parsed });
 	return true;
+}
+
+type TodoStateReader = (sessionId: string) => string | null | undefined;
+
+function restoreTodoSnapshotOnSessionStart(
+	sessionId: string,
+	readLastTodoState: TodoStateReader,
+): void {
+	let state: ReturnType<TodoStateReader>;
+	try {
+		state = readLastTodoState(sessionId);
+	} catch (error) {
+		if (!isTransientSqliteError(error)) throw error;
+		sessionLog(
+			sessionId,
+			"session_start: todo state read skipped (storage busy)",
+		);
+		return;
+	}
+	seedTodoSnapshotFromStateJson(sessionId, state);
 }
 
 export function getTodoSnapshot(sessionId: string | undefined): TodoSnapshot {
@@ -583,14 +605,14 @@ export class TodoOverlay {
 
 export function registerTodoOverlay(
 	pi: Pick<ExtensionAPI, "on">,
-	deps: { readLastTodoState: (sessionId: string) => string | null | undefined },
+	deps: { readLastTodoState: TodoStateReader },
 ): TodoOverlay {
 	const overlay = new TodoOverlay();
 
 	pi.on("session_start", async (_event, ctx) => {
 		const sessionId = getSessionId(ctx);
 		if (!sessionId) return;
-		seedTodoSnapshotFromStateJson(sessionId, deps.readLastTodoState(sessionId));
+		restoreTodoSnapshotOnSessionStart(sessionId, deps.readLastTodoState);
 		if (!ctx.hasUI) return;
 		overlay.setUICtx(sessionId, ctx.ui);
 		overlay.update(sessionId);
@@ -621,12 +643,12 @@ export function registerTodoOverlay(
 
 export function registerTodoStateLifecycle(
 	pi: Pick<ExtensionAPI, "on">,
-	deps: { readLastTodoState: (sessionId: string) => string | null | undefined },
+	deps: { readLastTodoState: TodoStateReader },
 ): void {
 	pi.on("session_start", async (_event, ctx) => {
 		const sessionId = getSessionId(ctx);
 		if (!sessionId) return;
-		seedTodoSnapshotFromStateJson(sessionId, deps.readLastTodoState(sessionId));
+		restoreTodoSnapshotOnSessionStart(sessionId, deps.readLastTodoState);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {

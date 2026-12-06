@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import {
 	existsSync,
@@ -387,7 +388,7 @@ async function scenario(tightLimit: number): Promise<void> {
 	}
 }
 
-test(
+hostTest(
 	"a recovery sent with no older history left does not promise that another resend will help",
 	() => scenario(9_000),
 	180_000,

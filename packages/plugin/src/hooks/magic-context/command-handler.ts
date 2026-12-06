@@ -40,7 +40,7 @@ import {
     snapRangeToCompartments,
 } from "./compartment-runner-partial-recomp";
 import { resolveContextWindowGeometry } from "./event-resolvers";
-import { executeFlush } from "./execute-flush";
+import { executeFlushCounted } from "./execute-flush";
 import { executeStatus } from "./execute-status";
 import { RUST_PARTIAL_RECOMP_REFUSAL } from "./maintenance-authority";
 import { MAX_WRAPUP_REQUEST_BUDGET_MS } from "./module-transport";
@@ -500,6 +500,8 @@ export function createMagicContextCommandHandler(deps: {
     /** Cached U/T token measurement of the final rendered conversation tail, shared by both nudge mechanisms. */
     getTailHygiene?: (sessionId: string) => import("./ctx-reduce-nudge").Channel1State | undefined;
     onFlush?: (sessionId: string) => void;
+    /** /ctx-flush saved at least one drop; called after onFlush. */
+    onFlushedChange?: (sessionId: string) => void;
     /** Runs /ctx-recomp. When `range` is provided, runs partial recomp over
      *  that range (snapped to enclosing compartment boundaries). When omitted,
      *  runs full recomp from message 1 to the protected tail. */
@@ -675,6 +677,7 @@ export function createMagicContextCommandHandler(deps: {
             }
 
             if (isFlush) {
+                let flushedChange = false;
                 if (rustMode) {
                     try {
                         const value = await callRust("session.flush", {
@@ -695,9 +698,12 @@ export function createMagicContextCommandHandler(deps: {
                         result = renderCapabilityRefusal("context_cleanup");
                     }
                 } else {
-                    result = executeFlush(deps.db, sessionId);
+                    const flushed = executeFlushCounted(deps.db, sessionId);
+                    result = flushed.message;
+                    flushedChange = flushed.dropped > 0;
                 }
                 deps.onFlush?.(sessionId);
+                if (flushedChange) deps.onFlushedChange?.(sessionId);
                 if (isTuiConnected(sessionId)) {
                     pushNotification(
                         "action",

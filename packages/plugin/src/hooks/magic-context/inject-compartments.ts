@@ -45,6 +45,10 @@ import {
     readProjectDocsCanonical,
 } from "../../features/magic-context/storage";
 import {
+    raiseForHeadWrite,
+    readStoredHead,
+} from "../../features/magic-context/storage-unserved-rewrite";
+import {
     getActiveUserMemories,
     type UserMemory,
 } from "../../features/magic-context/user-memory/storage-user-memory";
@@ -2847,6 +2851,9 @@ export function materializeM0(
     const transactionStartedAt = performance.now();
     steps.reset();
     try {
+        // The head this write replaces: a changed head raises the saved-change
+        // counter in this same transaction (raiseForHeadWrite).
+        const headBefore = readStoredHead(options.db, options.sessionId);
         const currentWorkspace = resolveWorkspaceRenderContext({
             db: options.db,
             projectPath,
@@ -2987,6 +2994,7 @@ export function materializeM0(
         commitFold?.(options.db, { m0Bytes, m1Bytes, muralDataUrl: frozenMuralDataUrl });
 
         steps.mark("onFoldCommit");
+        raiseForHeadWrite(options.db, options.sessionId, headBefore);
         options.db.exec("COMMIT");
         steps.mark("commit");
         logSlowWriteTransaction(
@@ -3481,6 +3489,7 @@ function softRefreshCachedM1(options: M0M1RenderOptions): RenderM1Result {
     const transactionStartedAt = performance.now();
     steps.reset();
     try {
+        const headBefore = readStoredHead(options.db, options.sessionId);
         const row = readCachedM0M1Row(options.db, options.sessionId);
         if (!row || !cachedRowMatchesState(row, options.state)) {
             options.db.exec("ROLLBACK");
@@ -3546,6 +3555,7 @@ function softRefreshCachedM1(options: M0M1RenderOptions): RenderM1Result {
                 options.sessionId,
             );
         steps.mark("sessionMeta");
+        raiseForHeadWrite(options.db, options.sessionId, headBefore);
         options.db.exec("COMMIT");
         steps.mark("commit");
         logSlowWriteTransaction(

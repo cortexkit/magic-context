@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { TestHarness } from "../src/harness";
 
 const contentBytes = (value: unknown) => JSON.stringify(value, (key, item) => key === "cache_control" ? undefined : item);
 
-test("OpenCode 1 reasoning budget rides rebuilds and replays the frozen thinking prefix on defer", async () => {
+hostTest("OpenCode 1 reasoning budget rides rebuilds and replays the frozen thinking prefix on defer", async () => {
     const taskRoot = join(tmpdir(), "magic-context", "bg_1aa2a2de119894ed", "reasoning-budget-host");
     mkdirSync(taskRoot, { recursive: true });
     const previousTmp = process.env.TMPDIR;

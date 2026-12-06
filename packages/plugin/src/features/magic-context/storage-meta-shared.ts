@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { getHarness } from "../../shared/harness";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
+import { raiseForHeadWrite, readStoredHead } from "./storage-unserved-rewrite";
 import type { SessionMeta } from "./types";
 
 /** Read the boundary's coverage in the same SELECT as the cached summary. */
@@ -543,6 +544,15 @@ export function persistCachedM0(
     payload: PersistCachedM0Payload,
 ): void {
     ensureSessionMetaRow(db, sessionId);
+    // The new head and the saved-change raise it may need commit together.
+    db.transaction(() => {
+        const before = readStoredHead(db, sessionId);
+        writeCachedM0(db, sessionId, payload);
+        raiseForHeadWrite(db, sessionId, before);
+    }).immediate();
+}
+
+function writeCachedM0(db: Database, sessionId: string, payload: PersistCachedM0Payload): void {
     db.prepare(
         `UPDATE session_meta SET
             cached_m0_bytes = ?,
@@ -587,6 +597,40 @@ export function persistCachedM0(
         payload.projectIdentity ?? null,
         sessionId,
     );
+}
+
+/**
+ * Store head columns that were staged earlier (OpenCode 2's compaction hook
+ * renders a head, puts the old one back, and commits the staged one once the
+ * host admits the compaction). Writes only while every column still holds
+ * `expected`, so a head changed meanwhile is not overwritten; returns whether
+ * it wrote. A changed head raises the saved-change counter in the same
+ * transaction, like every other head write.
+ */
+export function commitStagedHeadColumns(
+    db: Database,
+    sessionId: string,
+    columns: readonly string[],
+    staged: Readonly<Record<string, unknown>>,
+    expected: Readonly<Record<string, unknown>>,
+): boolean {
+    return db
+        .transaction(() => {
+            const before = readStoredHead(db, sessionId);
+            const result = db
+                .prepare(
+                    `UPDATE session_meta SET ${columns.map((key) => `${key} = ?`).join(", ")} WHERE session_id = ? AND ${columns.map((key) => `${key} IS ?`).join(" AND ")}`,
+                )
+                .run(
+                    ...(columns.map((key) => staged[key] ?? null) as never[]),
+                    sessionId,
+                    ...(columns.map((key) => expected[key] ?? null) as never[]),
+                );
+            if (result.changes !== 1) return false;
+            raiseForHeadWrite(db, sessionId, before);
+            return true;
+        })
+        .immediate();
 }
 
 export function clearCachedM0M1(db: Database, sessionId: string): void {

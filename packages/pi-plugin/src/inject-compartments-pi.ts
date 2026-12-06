@@ -59,6 +59,10 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { readSessionMeta } from "@magic-context/core/features/magic-context/storage-meta-session";
 import {
+	raiseForHeadWrite,
+	readStoredHead,
+} from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
+import {
 	getActiveUserMemories,
 	type UserMemory,
 } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
@@ -1028,9 +1032,15 @@ function setCachedBoundary(
 	sessionId: string,
 	boundary: string | null,
 ): void {
-	db.prepare(
-		"UPDATE session_meta SET cached_m0_last_baseline_end_message_id = ? WHERE session_id = ?",
-	).run(boundary, sessionId);
+	// The cut is part of the served head: moving it raises the saved-change
+	// counter in the same transaction (raiseForHeadWrite).
+	db.transaction(() => {
+		const before = readStoredHead(db, sessionId);
+		db.prepare(
+			"UPDATE session_meta SET cached_m0_last_baseline_end_message_id = ? WHERE session_id = ?",
+		).run(boundary, sessionId);
+		raiseForHeadWrite(db, sessionId, before);
+	}).immediate();
 }
 
 function getCachedMarkers(
@@ -1936,6 +1946,9 @@ export function materializeM0Pi(
 	const transactionStartedAt = performance.now();
 	steps.reset();
 	try {
+		// The head this write replaces: a changed head raises the saved-change
+		// counter in this same transaction (raiseForHeadWrite).
+		const headBefore = readStoredHead(db, state.sessionId);
 		// The lock-time marker check must describe the bytes rendered above. Reusing
 		// that HARD-fold document snapshot avoids a second stat/read pair and prevents
 		// pairing the first render with a later on-disk hash.
@@ -2040,6 +2053,7 @@ export function materializeM0Pi(
 			});
 			steps.mark("onFoldCommit");
 		}
+		raiseForHeadWrite(db, state.sessionId, headBefore);
 		db.exec("COMMIT");
 		steps.mark("commit");
 		logSlowWriteTransaction(
@@ -2649,6 +2663,7 @@ function softRefreshCachedM1Pi(args: {
 	const transactionStartedAt = performance.now();
 	steps.reset();
 	try {
+		const headBefore = readStoredHead(args.db, args.state.sessionId);
 		const row = readCachedPiM0M1Row(args.db, args.state.sessionId);
 		if (
 			!row ||
@@ -2739,6 +2754,7 @@ function softRefreshCachedM1Pi(args: {
 				args.state.sessionId,
 			);
 		steps.mark("sessionMeta");
+		raiseForHeadWrite(args.db, args.state.sessionId, headBefore);
 		args.db.exec("COMMIT");
 		steps.mark("commit");
 		logSlowWriteTransaction(

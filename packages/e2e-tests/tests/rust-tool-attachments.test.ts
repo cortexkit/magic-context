@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { hostTest } from "../src/host-test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +17,7 @@ function result(request: { messages?: Array<{ content: unknown }> }, id: string)
 
 // This is a real OpenCode 1 host, plugin, daemon and module. The provider only records
 // requests and scripts tool calls; it never fabricates the tool's resulting media.
-test("Rust OpenCode 1 preserves tagged mock and read image/PDF attachments on first sight and defer replays", async () => {
+hostTest("Rust OpenCode 1 preserves tagged mock and read image/PDF attachments on first sight and defer replays", async () => {
     const taskRoot = join(tmpdir(), "magic-context", "rust-tool-attachments");
     mkdirSync(taskRoot, { recursive: true });
     const previousTmp = process.env.TMPDIR;

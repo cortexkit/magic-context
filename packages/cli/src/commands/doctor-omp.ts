@@ -54,6 +54,13 @@ import { compareSemverPrecedence } from "./doctor-opencode2-cache";
 
 const MIN_OMP_VERSION = "17.1.7";
 const MIN_OMP_CODEX_WEBSOCKET_VERSION = "18.4.4";
+/**
+ * First Oh My Pi release whose extension context carries the agent identity
+ * (`ctx.agent`), which Magic Context reads to tell spawned task agents from a
+ * person's session. The host's changelog for 18.3.2 lists the addition of
+ * `ctx.agent`; 18.3.1 and older do not have the field.
+ */
+const MIN_OMP_EXTENSION_AGENT_IDENTITY_VERSION = "18.3.2";
 const OMP_PLUGIN_UPGRADE = `Run \`omp plugin install ${OMP_PLUGIN_PACKAGE}@latest\`, then restart running Oh My Pi sessions.`;
 type Status = "pass" | "warn" | "fail" | "info";
 interface PluginVersions {
@@ -225,6 +232,16 @@ async function runHealthChecks(options: {
                 results,
                 "warn",
                 `Oh My Pi ${version}: Magic Context refuses ChatGPT (Codex) WebSocket follow-ups on this version. Run \`omp update\` or turn off WebSockets with \`omp config set providers.openaiWebsockets off\`.`,
+            );
+        }
+        if (
+            !isOlderThan(version, MIN_OMP_VERSION) &&
+            isOlderThan(version, MIN_OMP_EXTENSION_AGENT_IDENTITY_VERSION)
+        ) {
+            add(
+                results,
+                "warn",
+                `Oh My Pi ${version}: this version does not tell extensions which sessions are spawned task agents, so Magic Context manages every spawned agent as a full session, with its own history summaries and memory. Run \`omp update\` to get ${MIN_OMP_EXTENSION_AGENT_IDENTITY_VERSION} or newer.`,
             );
         }
         const plugins = options.deps.listOmpPlugins(omp.path);
