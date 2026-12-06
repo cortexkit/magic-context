@@ -530,11 +530,22 @@ const OPEN_FAULTS = {
  * runs after the refusal, so the test reads the dropped rows by timestamp.)
  */
 const REPLAY_REFUSALS = {
-	unplacedDrop: (input: readonly Message[], dropped: readonly number[]) =>
+	unplacedDrop: (
+		input: readonly Message[],
+		dropped: readonly number[],
+		reported: readonly { time: number; count: number }[],
+	) =>
 		dropped.some(
 			(time) =>
 				input.filter((row) => row.role === "user" && row.timestamp === time)
 					.length >= 2,
+		) ||
+		// The resent request is the saved request with the host's newest
+		// messages behind it, so it can hold a message the pass's input holds
+		// once in two places; the refusal names the timestamp and the count.
+		reported.some(
+			({ time, count }) =>
+				count >= 2 && input.some((row) => row.timestamp === time),
 		),
 };
 
@@ -1081,7 +1092,16 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 						? [Number(/(\d{13})/.exec(tag.messageId)?.[1])]
 						: [],
 				);
-				if (!REPLAY_REFUSALS.unplacedDrop(input, fallbackDropped))
+				const reported = [...result.logs, ...result.sessionLogs].flatMap(
+					(line) =>
+						[...line.matchAll(/(\d{13})\/user: (\d+) messages/g)].map(
+							(match) => ({
+								time: Number(match[1]),
+								count: Number(match[2]),
+							}),
+						),
+				);
+				if (!REPLAY_REFUSALS.unplacedDrop(input, fallbackDropped, reported))
 					return fail(
 						"a resent request is refused for a drop it could place",
 						step,

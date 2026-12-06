@@ -61,9 +61,9 @@ export class PiReplayStoreUnreadableError extends Error {
  * id): the request is not resent.
  */
 export class PiReplayUnattributedDropError extends Error {
-	constructor(count: number) {
+	constructor(count: number, detail = "") {
 		super(
-			`${count} stored drop(s) cannot be attributed to a message of the saved request`,
+			`${count} stored drop(s) cannot be attributed to a message of the saved request${detail}`,
 		);
 	}
 }
@@ -86,9 +86,10 @@ function placeFallbackDrops(
 	tags: ReturnType<typeof getPiPassTagSnapshotView>,
 	messages: readonly unknown[],
 	entryIds: readonly (string | null | undefined)[],
-): { addresses: (string | undefined)[]; unplaced: number } {
+): { addresses: (string | undefined)[]; unplaced: number; detail: string } {
 	const addresses = entryIds.map((id) => id ?? undefined);
 	let unplaced = 0;
+	const counts: string[] = [];
 	for (const tag of tags) {
 		if (tag.type !== "message" || tag.status !== "dropped") continue;
 		const id = /^(pi-msg-.*-(\d+)-([a-zA-Z]+)):p\d+$/.exec(tag.messageId);
@@ -116,9 +117,16 @@ function placeFallbackDrops(
 		// Timestamp and role are the message's address until its tag is
 		// re-keyed to the host's entry id; the transcript reads the tag by it.
 		if (only !== undefined) addresses[only] = address;
-		else unplaced += 1;
+		else {
+			unplaced += 1;
+			counts.push(`${stamp}/${role}: ${same.length} messages`);
+		}
 	}
-	return { addresses, unplaced };
+	return {
+		addresses,
+		unplaced,
+		detail: counts.length > 0 ? ` (${counts.join(", ")})` : "",
+	};
 }
 
 export function applyPiStoredStateToReplay(args: {
@@ -212,7 +220,7 @@ export function applyPiStoredStateToReplay(args: {
 		(stored.row_version ?? null) !== (own.rowVersion ?? null);
 	const placed = placeFallbackDrops(tags, args.messages, entryIds);
 	if (placed.unplaced > 0)
-		throw new PiReplayUnattributedDropError(placed.unplaced);
+		throw new PiReplayUnattributedDropError(placed.unplaced, placed.detail);
 	const transcript = createPiTranscript(
 		args.messages,
 		sessionId,
