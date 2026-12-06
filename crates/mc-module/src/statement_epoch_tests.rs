@@ -349,16 +349,40 @@ async fn epoch_a_setup_is_recorded_and_queued_under_one_lock() {
             .and_then(|durable| durable.compaction)
             .map(|(_, conditions)| conditions.model.model)
     };
-    let held = f.module.inner.set_up.lock().unwrap();
-    let setup = std::thread::spawn(move || module.setup(route, request));
-    // Long enough for the Setup's job to be handled, had it been queued.
-    std::thread::sleep(Duration::from_millis(300));
+    let (holding, held) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let locker = std::thread::spawn({
+        let module = f.module.clone();
+        move || {
+            let _lock = module.inner.set_up.lock().unwrap();
+            holding.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), held)
+        .await
+        .unwrap()
+        .unwrap();
+    let (attempted, attempt) = oneshot::channel();
+    let setup = std::thread::spawn(move || {
+        SETUP_LOCK_ATTEMPT.set(Some(attempted));
+        module.setup(route, request)
+    });
+    tokio::time::timeout(Duration::from_secs(10), attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    // Drain any wrongly queued Setup while its caller is still blocked.
+    tokio::time::timeout(Duration::from_secs(10), f.module.retry_test_barrier(&f.key))
+        .await
+        .unwrap();
     assert_eq!(
         saved_model().as_deref(),
         Some("model"),
         "the Setup was queued while another thread held the lock"
     );
-    drop(held);
+    release.send(()).unwrap();
+    locker.join().unwrap();
     assert_eq!(setup.join().unwrap().unwrap(), SetupAnswer::Ready);
     assert_eq!(f.held_epoch(), Some(Some("second".to_owned())));
     assert_eq!(f.taken_model().await, "second-model");

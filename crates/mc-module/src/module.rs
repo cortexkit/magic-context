@@ -184,6 +184,11 @@ enum Dropped {
     Retired,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SETUP_LOCK_ATTEMPT: std::cell::RefCell<Option<oneshot::Sender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
 enum Job {
     Command {
         request: crate::user_commands::Request,
@@ -1269,6 +1274,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         // The same lock protects forgetting Setup data when a session is
         // dropped or moved away, or its idle transcript and view expire.
         // Register the new project and folder under that lock too.
+        #[cfg(test)]
+        if let Some(attempted) = SETUP_LOCK_ATTEMPT.take() {
+            // Confirm contention at the lock itself, not just at thread start.
+            assert!(matches!(
+                self.inner.set_up.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            let _ = attempted.send(());
+        }
         let mut set_up = self.inner.set_up.lock().expect("setup sessions");
         if let Some(local) = local {
             for source in gate.learn_setup_moves(local) {

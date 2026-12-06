@@ -3,10 +3,6 @@
     "elapsed-bound": 2,
     "reason": "The reset and delete must not block behind a reader, but SQLite exposes neither checkpoint progress nor the temporary busy policy used inside the checkpoint."
   },
-  "crates/mc-module/src/statement_epoch_tests.rs": {
-    "sleep-before-assert": 1,
-    "reason": "Setup must not queue work while the setup lock is held, but the test has no signal that the concurrent Setup has actually attempted the lock."
-  },
   "crates/mc-module/tests/doctor_cli.rs": {
     "elapsed-bound": 1,
     "reason": "The CLI must avoid reading the huge sparse store or walking the private tree, but it exposes no portable count of the reads and directory visits."
