@@ -902,6 +902,81 @@ describe("what a saved request vouches for on a process's first pass", () => {
 		).toBe(true);
 	});
 
+	// The reply to the saved request vouches only when the provider accepted
+	// that request: a block in it can only come from the provider's stream.
+	test("an aborted reply vouches only when it holds a block the provider sent", () => {
+		const aborted = (content: unknown[]) => ({
+			role: "assistant",
+			stopReason: "aborted",
+			content,
+		});
+		const streamed = aborted([
+			{ type: "thinking", thinking: "t", thinkingSignature: "s2" },
+		]);
+		expect(
+			piRichTextFirstUnvouched([...saved, streamed, user("c")], saved).index,
+		).toBe(4);
+		expect(
+			piRichTextFirstUnvouched([...saved, aborted([]), user("c")], saved)
+				.index,
+		).toBe(0);
+		// An error reply vouches for nothing, whatever it holds.
+		expect(
+			piRichTextFirstUnvouched(
+				[...saved, { ...streamed, stopReason: "error" }, user("c")],
+				saved,
+			).index,
+		).toBe(0);
+	});
+
+	// Oh My Pi keeps fields on a reply that its conversion never sends, and
+	// not always both in memory and in the session file: a successful reply
+	// holds `errorId: 0` in memory only, so after a restart the same reply
+	// lacks it. Such fields do not count; every other byte does.
+	test("fields the request never carries do not count, one changed byte does", () => {
+		const inMemory = {
+			...answer("s1"),
+			errorId: 0,
+			usage: { input: 100, output: 8 },
+			duration: 62.02,
+			ttft: 57.01,
+			completedAt: 1_796_575_918_481,
+			contextSnapshot: { promptTokens: 100 },
+		};
+		const savedInMemory = [user("a"), inMemory, user("b")];
+		const reread = {
+			...answer("s1"),
+			usage: { input: 100, output: 9 },
+			duration: 61,
+			completedAt: 1_796_575_918_482,
+		};
+		const afterRestart = [user("a"), reread, user("b"), answer("s2"), user("c")];
+		expect(piRichTextFirstUnvouched(afterRestart, savedInMemory).index).toBe(4);
+		// One byte of what the request carries differs: nothing from there on.
+		const changed = [
+			user("a"),
+			{ ...reread, content: [{ type: "thinking", thinking: "T", thinkingSignature: "s1" }] },
+			user("b"),
+			answer("s2"),
+			user("c"),
+		];
+		expect(piRichTextFirstUnvouched(changed, savedInMemory).index).toBe(1);
+		// An error id that sets a flag is compared.
+		expect(
+			piRichTextFirstUnvouched(
+				[user("a"), { ...reread, errorId: 400 }, user("b"), answer("s2")],
+				savedInMemory,
+			).index,
+		).toBe(1);
+		// A field the plugin does not know still counts.
+		expect(
+			piRichTextFirstUnvouched(
+				[user("a"), { ...reread, newHostField: 1 }, user("b"), answer("s2")],
+				savedInMemory,
+			).index,
+		).toBe(1);
+	});
+
 	test("a plain rich list compares as its plain copy", () => {
 		const plain = {
 			role: "user",

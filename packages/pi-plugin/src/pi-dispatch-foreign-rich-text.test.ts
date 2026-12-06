@@ -242,15 +242,42 @@ for (const api of ["google-generative-ai", "anthropic-messages"] as const)
 		test("a secret mention has no outline: a row holding the message's strings in order is refused", () => {
 			const s = scenario(api, {
 				role: "user",
-				content: [{ type: "text", text: "use @s:made-up-key here" }],
-				richText: ["use ", secret, " here"],
+				content: [
+					{ type: "text", text: "please deploy with @s:made-up-key tonight" },
+				],
+				richText: ["please deploy with ", secret, " tonight"],
 			});
-			const wire = "§3§ use $$MADEUPKEY_ABC:L$$ here";
-			expect(
-				s.check(s.settled, wire, "use $$MADEUPKEY_ABC:L$$ here").mismatch,
-			).toBeDefined();
+			const copy = "please deploy with $$MADEUPKEY_ABC:L$$ tonight";
+			const wire = `§3§ ${copy}`;
+			expect(s.check(s.settled, wire, copy).mismatch).toBeDefined();
+			expect(JSON.stringify(s.check(s.settled, wire, copy))).toContain(
+				"session-content",
+			);
 			expect(s.check(s.settled, wire).mismatch).toBeUndefined();
 		});
+		// Strings that short occur in almost any text; matched alone they would
+		// make every row another extension adds session content for the rest of
+		// the session. Sixteen characters that are not white space is where a
+		// message starts to identify a row.
+		for (const [name, richText, plain, copy, refused] of [
+			["15 characters", ["deploy with ", secret, " tonig"], "deploy with @s:made-up-key tonig", "deploy with $$MADEUPKEY_ABC:L$$ tonig", false],
+			["16 characters", ["deploy with ", secret, " tonigh"], "deploy with @s:made-up-key tonigh", "deploy with $$MADEUPKEY_ABC:L$$ tonigh", true],
+		] as const)
+			test(`a secret mention with ${name} around it: its own copy as an added row is ${refused ? "refused" : "accepted (the stated limit)"}`, () => {
+				const s = scenario(api, {
+					role: "user",
+					content: [{ type: "text", text: plain }],
+					richText: [...richText],
+				});
+				const result = s.check(s.settled, `§3§ ${copy}`, copy);
+				if (refused) {
+					expect(result.mismatch).toBeDefined();
+					expect(JSON.stringify(result)).toContain("session-content");
+				} else {
+					expect(result.mismatch).toBeUndefined();
+					expect(result.foreign?.count).toBe(1);
+				}
+			});
 	});
 
 describe("rendered session forms come from the stored entries and from the hook input", () => {

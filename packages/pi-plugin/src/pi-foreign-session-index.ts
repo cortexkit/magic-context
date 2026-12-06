@@ -179,6 +179,13 @@ type PiRichSessionForm =
 
 const richForms = new WeakMap<object, PiRichSessionForm | null>();
 
+/**
+ * How many characters that are not white space a rich message's exact strings
+ * must hold together before the message is matched by them alone (a list with
+ * an atom that has no outline).
+ */
+export const PI_RICH_SESSION_CONTENT_MIN_CHARACTERS = 16;
+
 function richSessionForm(message: unknown): PiRichSessionForm | undefined {
 	if (!piUserRowFromRichText(message)) return undefined;
 	const list = (message as Record<string, unknown>).richText;
@@ -202,7 +209,17 @@ function richSessionForm(message: unknown): PiRichSessionForm | undefined {
 				}
 			}
 			if (run) strings.push(run);
-			form = { strings };
+			// Strings this short (or none at all, a message that is only a secret
+			// mention) occur in almost any text, so they would mark every row
+			// another extension adds as session content, for the rest of the
+			// session. Such a message identifies no row. The cost: an unprepared
+			// copy of it would pass as another extension's row.
+			const identifying = strings.reduce(
+				(count, string) => count + Array.from(string.replace(/\s/gu, "")).length,
+				0,
+			);
+			if (identifying >= PI_RICH_SESSION_CONTENT_MIN_CHARACTERS)
+				form = { strings };
 		}
 	}
 	if (typeof list === "object") richForms.set(list as object, form);
@@ -222,8 +239,9 @@ function collectRichForm(evidence: PiForeignEvidence, message: unknown): void {
  * steering notice, with or without the tag label and one time marker the
  * plugin puts in front), with any text behind it (the plugin's hints and reminders). A list
  * whose atom has no outline cannot be read exactly; a candidate holding all
- * of its exact strings in order counts as session content, which fails closed
- * (with no string at all, every candidate does).
+ * of its exact strings in order counts as session content, which fails closed;
+ * a list whose strings are too short to identify anything is not matched
+ * (richSessionForm).
  */
 function richSessionContent(
 	evidence: PiForeignEvidence,

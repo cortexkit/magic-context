@@ -38,18 +38,58 @@ function carriesSignedThinking(message: unknown): boolean {
 	);
 }
 
+/**
+ * Whether `message` is a reply showing that the provider accepted the request
+ * it answers: it is not an error, and it holds at least one block, which only
+ * the provider's stream puts there. An aborted reply with a block was being
+ * streamed, so the provider had accepted the request; an aborted reply with no
+ * block may have been stopped before the provider looked at the request.
+ */
 function successfulReply(message: unknown): boolean {
 	const source = asRecord(message);
 	return (
 		source?.role === "assistant" &&
 		source.stopReason !== "error" &&
-		source.stopReason !== "aborted" &&
-		source.errorMessage === undefined
+		source.errorMessage === undefined &&
+		Array.isArray(source.content) &&
+		source.content.length > 0
 	);
 }
 
 /**
- * A message as compared with the saved request. A user message whose rich
+ * Fields Oh My Pi keeps on a message object that its conversion to a request
+ * never reads: timing, usage and the context-size note of a reply. The host
+ * keeps them in memory and in the session file, but not always both (a
+ * successful reply holds `errorId: 0` in memory only, so the same reply read
+ * back after a restart lacks it). Comparing them would make a restart look
+ * like a changed request although the bytes sent are the same. The host lane
+ * (omp-rich-text-host-only-fields.test.ts) runs the installed host's own
+ * conversion and serializers to show that each of them leaves the request
+ * unchanged. Any other field still counts, so a field a later host adds can
+ * only remove more kept reasoning, never keep too much.
+ */
+export const PI_HOST_ONLY_MESSAGE_FIELDS = [
+	"usage",
+	"duration",
+	"ttft",
+	"completedAt",
+	"contextSnapshot",
+] as const;
+
+function withoutHostOnlyFields(
+	source: Record<string, unknown>,
+): Record<string, unknown> {
+	const rest = { ...source };
+	for (const field of PI_HOST_ONLY_MESSAGE_FIELDS) delete rest[field];
+	// An error id is a set of error flags; 0 sets none, so it reads the same as
+	// no id at all. Any other value is compared.
+	if (rest.errorId === 0) delete rest.errorId;
+	return rest;
+}
+
+/**
+ * A message as compared with the saved request, in the form the request
+ * carries it: without the host-only fields above. A user message whose rich
  * copy holds only plain parts, rendered exactly as its single text part, is
  * sent by Oh My Pi 19.4.2 to 19.4.4 as that text whether or not the field is
  * there (the host lane's rich-text tests check it on every pinned version
@@ -57,7 +97,9 @@ function successfulReply(message: unknown): boolean {
  * request an older build served without settling such rows still vouches.
  */
 function comparable(message: unknown): string {
-	const source = asRecord(message);
+	const record = asRecord(message);
+	if (!record) return JSON.stringify(message ?? null);
+	const source = withoutHostOnlyFields(record);
 	if (source?.role === "user" && source.richText) {
 		const rendering = piPlainRichTextRendering(source.richText);
 		const content = source.content;
@@ -79,7 +121,7 @@ function comparable(message: unknown): string {
 			return JSON.stringify(rest);
 		}
 	}
-	return JSON.stringify(message ?? null);
+	return JSON.stringify(source);
 }
 
 /**

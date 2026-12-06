@@ -597,6 +597,7 @@ import {
 	finishPiRichTextReplay,
 	finishPiRichTextRows,
 } from "./rich-text-release-pi";
+import { reportPiResendThinkingRemoved } from "./resend-thinking-report-pi";
 import {
 	type PiRichTextRowsSnapshot,
 	piRichTextPlainMismatchLine,
@@ -1184,6 +1185,8 @@ class PiLkgAdmissionReplay extends Error {
 		readonly messages: unknown[],
 		readonly recovery = "fitting LKG before writer retries",
 		readonly trigger: "writer_busy" | "held_identity_repair" = "writer_busy",
+		/** Kept signed reasoning was removed from the saved request. */
+		readonly thinkingReleased = false,
 	) {
 		super("Saved request served before writer wait");
 	}
@@ -5319,8 +5322,9 @@ export function registerPiContextHandler(
 								// a request that cannot be brought up safely is not resent, and
 								// the pass waits for the writer instead.
 								let storeChanged = false;
+								let thinkingReleased = false;
 								try {
-									storeChanged = applyPiStoredStateToReplay({
+									const state = applyPiStoredStateToReplay({
 										db: options.db,
 										sessionId,
 										messages,
@@ -5332,7 +5336,9 @@ export function registerPiContextHandler(
 										flushedToolTags: pendingFlushedToolTags.get(sessionId),
 										cause: error,
 										onStage: timing.start,
-									}).changed;
+									});
+									storeChanged = state.changed;
+									thinkingReleased = state.thinkingReleased;
 								} catch (stateError) {
 									if (!(stateError instanceof PiReplayStoreUnreadableError)) {
 										logPiLkgRecovery(
@@ -5345,11 +5351,11 @@ export function registerPiContextHandler(
 										sessionId,
 										`LKG replay before writer retries: ${stateError.message}; resending the saved request as this process saved it`,
 									);
-									finishPiRichTextReplay({
+									thinkingReleased = finishPiRichTextReplay({
 										messages,
 										provider: ctx.model?.provider,
 										model: ctx.model?.id,
-									});
+									}).released;
 								}
 								try {
 									timing.start("envelopeRead");
@@ -5377,7 +5383,12 @@ export function registerPiContextHandler(
 									sessionId,
 									`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${messages.length} messages instead of raw ${rawMessageCount}`,
 								);
-								throw new PiLkgAdmissionReplay(messages);
+								throw new PiLkgAdmissionReplay(
+									messages,
+									undefined,
+									undefined,
+									thinkingReleased,
+								);
 							} finally {
 								timing.finish();
 							}
@@ -6633,8 +6644,10 @@ export function registerPiContextHandler(
 						// kept reasoning stops this replay; the declared rebuild serves.
 						const messages = structuredClone(replay.messages);
 						let storeChanged = false;
+						let thinkingReleased = false;
 						try {
-							storeChanged = applyPiStoredStateToReplay({
+							({ changed: storeChanged, thinkingReleased } =
+								applyPiStoredStateToReplay({
 								db: options.db,
 								sessionId,
 								messages,
@@ -6647,7 +6660,7 @@ export function registerPiContextHandler(
 								byAddress: true,
 								cause: undefined,
 								onStage: timing.start,
-							}).changed;
+							}));
 						} catch (error) {
 							timing.end();
 							sessionLog(
@@ -6691,6 +6704,7 @@ export function registerPiContextHandler(
 							messages,
 							"held tag-identity rebuild: replaying the served prefix",
 							"held_identity_repair",
+							thinkingReleased,
 						);
 					} finally {
 						timing.finish();
@@ -8383,6 +8397,19 @@ export function registerPiContextHandler(
 				budget.recovery = err.recovery;
 				recordServedSystemHash();
 				noteServedReplay(sessionIdForError);
+				const resentSession = sessionIdForError;
+				if (err.thinkingReleased)
+					reportPiResendThinkingRemoved({
+						sessionId: resentSession,
+						readBranchEntries: () =>
+							readPiBranchEntriesForContext(ctx, resentSession),
+						path:
+							err.trigger === "writer_busy"
+								? "writer admission"
+								: "held tag-identity repair",
+						log: (line) => logPiLkgRecovery(resentSession, line),
+						publicationGuard: budget.assertDecisionPublication,
+					});
 				// The replay's newest rows go out unsettled; the next settling pass
 				// moves T so thinking produced behind them is released. Only a main
 				// pass gets here: a side request always carries Oh My Pi's developer
@@ -8462,7 +8489,8 @@ export function registerPiContextHandler(
 							timing.start,
 						);
 						// A store that cannot be read refuses this replay, as before.
-						const { changed, recoveryIds } = applyPiStoredStateToReplay({
+						const { changed, recoveryIds, thinkingReleased } =
+							applyPiStoredStateToReplay({
 							db: lkgOptions.db,
 							sessionId: sessionIdForError,
 							messages: replay.messages,
@@ -8518,6 +8546,16 @@ export function registerPiContextHandler(
 						budget.recovery = "fitting LKG replay";
 						recordServedSystemHash();
 						noteServedReplay(sessionIdForError);
+						const resentSession = sessionIdForError;
+						if (thinkingReleased)
+							reportPiResendThinkingRemoved({
+								sessionId: resentSession,
+								readBranchEntries: () =>
+									readPiBranchEntriesForContext(ctx, resentSession),
+								path: "failed pass",
+								log: (line) => logPiLkgRecovery(resentSession, line),
+								publicationGuard: budget.assertDecisionPublication,
+							});
 						// The replay's newest rows go out unsettled; the next settling pass
 						// moves T so thinking produced behind them is released. A side
 						// pass never gets here (see the writer-admission replay above).

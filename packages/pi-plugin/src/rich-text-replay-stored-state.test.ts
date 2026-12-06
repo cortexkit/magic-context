@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import * as storage from "@magic-context/core/features/magic-context/storage";
+import * as decisionLog from "@magic-context/core/features/magic-context/transform-decision-log";
 import {
 	getTagsBySession,
 	queuePendingOp,
@@ -22,6 +23,7 @@ import {
 } from "./__tests__/kept-call-fixture";
 import { contentText, hostText } from "./__tests__/rich-text-host-view";
 import { projectPiReplayDrops } from "./pass-tag-projection-pi";
+import { queuePiIdentityRebuild } from "./pi-tag-identity-repair";
 import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import {
 	applyPiStoredStateToReplay,
@@ -472,3 +474,291 @@ test("while tag numbers are being repaired, a stored drop is matched by its own 
 	// Outside a repair the number in the text matches every row with it.
 	expect(projectPiReplayDrops(transcript, [own, other])).toEqual([own, other]);
 });
+
+/*
+ * Every resend that goes out without kept signed reasoning changes bytes the
+ * provider has cached, and records that as a cache-rewriting decision, as a
+ * pass that changes cached bytes does. One test per resend path; each uses a
+ * copy of the saved request that another process superseded (the store's
+ * saved request was captured later), which is resent without reasoning.
+ */
+const reasoned = (stamp: number, signature: string): Message =>
+	assistantMessage("answer", stamp, {
+		api: opus.api,
+		provider: opus.provider,
+		model: opus.id,
+		usage: heavyReasoningUsage(),
+		content: [
+			{ type: "thinking", thinking: "reason", thinkingSignature: signature },
+			{ type: "text", text: "answer" },
+		],
+	}) as Message;
+const tail: Message = {
+	role: "user",
+	timestamp: start + 9,
+	content: [{ type: "text", text: "NEW TAIL" }],
+};
+const hasThinking = (messages: readonly Message[]) =>
+	JSON.stringify(messages).includes('"thinking"');
+
+async function supersededCopy(name: string) {
+	const { dir, cleanup } = createTestTempDir(`${name}-`);
+	const path = join(dir, "context.db");
+	const session = name;
+	const input = [rich(1, "ONE"), reasoned(start + 2, "sig"), rich(3, "TWO")];
+	const f = fixture(session, input, opus, {}, true, path);
+	expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+		true,
+	);
+	await f.pass(0, input.slice(0, 1));
+	expect(hasThinking(await f.pass(0, input))).toBe(true);
+	// Another process captures a newer saved request on its own connection.
+	const other = new Database(path);
+	other
+		.prepare(
+			"UPDATE lkg_slots SET captured_at = captured_at + 1 WHERE session_id = ?",
+		)
+		.run(session);
+	closeQuietly(other);
+	return { f, path, session, input, cleanup };
+}
+
+/** Rewrite decisions recorded for `session` by a resend while `run` runs. */
+async function resendDecisions<T>(session: string, run: () => Promise<T>) {
+	const record = spyOn(decisionLog, "recordPendingPiTransformDecision");
+	try {
+		const out = await run();
+		const decisions = record.mock.calls.filter(
+			([id, decision]) =>
+				id === session &&
+				decision.bustedThisPass &&
+				decision.decision === "unknown",
+		);
+		return { out, decisions: decisions.length };
+	} finally {
+		record.mockRestore();
+	}
+}
+
+const REWRITE_LINE = "goes out without kept signed reasoning; the provider cache is rewritten from the first removed block";
+
+test("a writer-admission resend that goes out without kept reasoning reports the cache rewrite", async () => {
+	const s = await supersededCopy("rich-resend-report-admission");
+	try {
+		const { out, decisions } = await resendDecisions(s.session, () =>
+			underWriterLock(s.f, s.path, () => s.f.pass(0, [...s.input, tail])),
+		);
+		const logs = s.f.logs.join("\n");
+		expect(logs).toContain("LKG replay served");
+		expect(hasThinking(out)).toBe(false);
+		expect(logs).toContain(`resent request (writer admission) ${REWRITE_LINE}`);
+		expect(decisions).toBe(1);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("a held tag-identity resend that goes out without kept reasoning reports the cache rewrite", async () => {
+	const s = await supersededCopy("rich-resend-report-held");
+	try {
+		queuePiIdentityRebuild(s.f.db, s.session, {
+			key: "held-resend-report",
+			kept: tagOf(s.f, s.session, 1).tagNumber,
+			removed: [],
+			kind: "message",
+		});
+		// The held replay runs on a pass that keeps signed thinking: an active
+		// tool turn whose reply reasoned.
+		const turn: Message[] = [
+			assistantMessage("calling", start + 4, {
+				api: opus.api,
+				provider: opus.provider,
+				model: opus.id,
+				usage: heavyReasoningUsage(),
+				stopReason: "toolUse",
+				content: [
+					{ type: "thinking", thinking: "turn", thinkingSignature: "turn-sig" },
+					{ type: "toolCall", id: "call-held", name: "read", arguments: {} },
+				],
+			}) as Message,
+			{
+				role: "toolResult",
+				timestamp: start + 5,
+				toolCallId: "call-held",
+				toolName: "read",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+			},
+		];
+		const { out, decisions } = await resendDecisions(s.session, () =>
+			s.f.pass(0, [...s.input, ...turn]),
+		);
+		const logs = s.f.logs.join("\n");
+		expect(logs).toContain("replaying the served prefix");
+		expect(hasThinking(out)).toBe(false);
+		expect(logs).toContain(
+			`resent request (held tag-identity repair) ${REWRITE_LINE}`,
+		);
+		expect(decisions).toBe(1);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("a failed pass's resend that goes out without kept reasoning reports the cache rewrite; one that keeps it reports none", async () => {
+	const s = await supersededCopy("rich-resend-report-failed");
+	try {
+		s.f.failNextAfterPipeline();
+		const { out, decisions } = await resendDecisions(s.session, () =>
+			s.f.pass(0, [...s.input, tail]),
+		);
+		const logs = s.f.logs.join("\n");
+		expect(logs).toContain("LKG replay served");
+		expect(hasThinking(out)).toBe(false);
+		expect(logs).toContain(`resent request (failed pass) ${REWRITE_LINE}`);
+		expect(decisions).toBe(1);
+	} finally {
+		s.cleanup();
+	}
+	// The same resend from the newest saved request keeps its reasoning and
+	// reports nothing.
+	const { dir, cleanup } = createTestTempDir("rich-resend-report-kept-");
+	const session = "rich-resend-report-kept";
+	const input = [rich(1, "ONE"), reasoned(start + 2, "sig"), rich(3, "TWO")];
+	const f = fixture(session, input, opus, {}, true, join(dir, "context.db"));
+	try {
+		expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+			true,
+		);
+		await f.pass(0, input.slice(0, 1));
+		await f.pass(0, input);
+		f.failNextAfterPipeline();
+		const { out, decisions } = await resendDecisions(session, () =>
+			f.pass(0, [...input, tail]),
+		);
+		expect(f.logs.join("\n")).toContain("LKG replay served");
+		expect(hasThinking(out)).toBe(true);
+		expect(f.logs.join("\n")).not.toContain(REWRITE_LINE);
+		expect(decisions).toBe(0);
+	} finally {
+		cleanup();
+	}
+});
+
+// A saved request that an older build captured can still hold the rich copy
+// of a row it sent as a drop placeholder. While the store cannot be read the
+// request goes out as saved, but the rich copy is removed first, or the host
+// would build the row from it and send the dropped text.
+test("a resend while the store cannot be read removes the rich copy of a row its saved request sent dropped, and reports the rewrite", async () => {
+	const { dir, cleanup } = createTestTempDir("rich-resend-unreadable-copy-");
+	const path = join(dir, "context.db");
+	const session = "rich-resend-unreadable-copy";
+	const input = [
+		rich(1, "OLD DROPPED TEXT"),
+		reasoned(start + 2, "sig"),
+		rich(3, "TWO"),
+	];
+	const f = fixture(session, input, opus, {}, true, path);
+	try {
+		expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+			true,
+		);
+		await f.pass(0, input.slice(0, 1));
+		await f.pass(0, input);
+		const slot = getSlot(session);
+		if (!slot) throw new Error("missing slot");
+		const number = tagOf(f, session, 1).tagNumber;
+		const saved = JSON.parse(slot.jsonPrefix) as Message[];
+		const row = rowAt(saved, 1);
+		row.content = [{ type: "text", text: `[dropped §${number}§]` }];
+		row.richText = ["OLD DROPPED TEXT"];
+		expect(
+			captureSlot(session, { ...slot, jsonPrefix: JSON.stringify(saved) }),
+		).toBe(true);
+		const read = tagSnapshot.getPiPassTagSnapshotView;
+		const unreadable = spyOn(
+			tagSnapshot,
+			"getPiPassTagSnapshotView",
+		).mockImplementation((db, id) => {
+			if ((new Error().stack ?? "").includes("applyPiStoredStateToReplay"))
+				throw new Error("disk I/O error");
+			return read(db, id);
+		});
+		let result: Awaited<ReturnType<typeof resendDecisions<Message[]>>>;
+		try {
+			result = await resendDecisions(session, () =>
+				underWriterLock(f, path, () => f.pass(0, [...input, tail])),
+			);
+		} finally {
+			unreadable.mockRestore();
+		}
+		const logs = f.logs.join("\n");
+		expect(logs).toContain("resending the saved request as this process saved it");
+		expect(logs).toContain("LKG replay served");
+		const sent = rowAt(result.out, 1);
+		expect("richText" in sent).toBe(false);
+		expect(hostText(sent)).toBe(`[dropped §${number}§]`);
+		expect(JSON.stringify(result.out)).not.toContain("OLD DROPPED TEXT");
+		expect(hasThinking(result.out)).toBe(false);
+		expect(logs).toContain(`resent request (writer admission) ${REWRITE_LINE}`);
+		expect(result.decisions).toBe(1);
+	} finally {
+		cleanup();
+	}
+});
+
+/*
+ * A process's copy of the saved request is stale when the store's saved
+ * request differs from it in any of its capture fields. Two processes can
+ * capture in the same millisecond, so the capture sequence and the row
+ * version are compared too. Each test writes the newer capture on a second
+ * connection to the same store file, as another process would.
+ */
+for (const field of ["capture_sequence", "row_version"] as const)
+	test(`a saved request captured by another connection in the same millisecond (a newer ${field}) makes this process's copy stale`, async () => {
+		const { dir, cleanup } = createTestTempDir(`rich-replay-${field}-`);
+		const path = join(dir, "context.db");
+		const session = `rich-replay-${field}`;
+		const input = [rich(1, "ONE"), reasoned(start + 2, "sig"), rich(3, "TWO")];
+		const f = fixture(session, input, opus, {}, true, path);
+		try {
+			expect(
+				settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1),
+			).toBe(true);
+			await f.pass(0, input.slice(0, 1));
+			const served = await f.pass(0, input);
+			const replay = () => {
+				const messages = structuredClone(served);
+				const result = applyPiStoredStateToReplay({
+					db: f.db,
+					sessionId: session,
+					messages,
+					entryIds: messages.map((message) =>
+						typeof message.timestamp === "number" && message.timestamp > start
+							? `entry-${String(message.timestamp)}`
+							: null,
+					),
+					model: opus,
+					flushedToolTags: undefined,
+					cause: undefined,
+				});
+				return { messages, result };
+			};
+			expect(replay().result.thinkingReleased).toBe(false);
+			const other = new Database(path);
+			try {
+				other
+					.prepare(
+						`UPDATE lkg_slots SET ${field} = COALESCE(${field}, 0) + 1 WHERE session_id = ?`,
+					)
+					.run(session);
+			} finally {
+				closeQuietly(other);
+			}
+			const stale = replay();
+			expect(stale.result.thinkingReleased).toBe(true);
+			expect(hasThinking(stale.messages)).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});

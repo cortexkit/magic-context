@@ -246,3 +246,49 @@ test("a warm process's resent request is brought up to a drop another process ma
 		cleanup();
 	}
 });
+
+// Oh My Pi wraps a user message whose `steering` flag is set in its
+// interjection notice (session/messages.ts in 19.4.3 and 19.4.4), so the flag
+// changes the bytes sent for the row: a row whose flag changes between two
+// requests is a changed row, and reasoning made behind the first bytes goes.
+test("a rich row whose steering flag changes releases the thinking made behind its earlier bytes", async () => {
+	const session = "rich-steering-flag-change";
+	const image = { type: "image", n: 1, ref: 1, dims: { w: 1, h: 1 } };
+	const steered: Message = {
+		role: "user",
+		timestamp: start + 1,
+		content: [{ type: "text", text: "STEERED LOOK" }, png],
+		richText: ["STEERED LOOK", image],
+		steering: true,
+	};
+	const f = fixture(session, [steered], opus, {}, true);
+	expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+		true,
+	);
+	const layout = { idOf: (message: Message) => `entry-${message.timestamp}` };
+	const first = await f.pass(0, [steered], opus, undefined, layout);
+	expect(rowAt(first, start + 1).steering).toBe(true);
+	const stamp = Date.now() + 1_000;
+	const { steering: _steering, ...unsteered } = steered;
+	const second = await f.pass(
+		0,
+		[
+			unsteered as Message,
+			reply(stamp, "steering-signature"),
+			{
+				role: "user",
+				timestamp: stamp + 1,
+				content: [{ type: "text", text: "next" }],
+			},
+		],
+		opus,
+		undefined,
+		layout,
+	);
+	expect(rowAt(second, start + 1).steering).toBeUndefined();
+	expect(thinkingOf(second)).not.toContain("reason");
+	expect(
+		(f.results.at(-1) as { bustedThisPass?: boolean } | undefined)
+			?.bustedThisPass,
+	).toBe(true);
+});
