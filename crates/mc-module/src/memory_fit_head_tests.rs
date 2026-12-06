@@ -84,7 +84,7 @@ async fn fit_at_its_as_of_time_matches_a_real_head_and_mural() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     let as_of_ms = result["as_of_ms"].as_i64().unwrap();
-    Session::at_fold_time(as_of_ms, || session.render_head(&settings));
+    Session::at_fold_time(as_of_ms, || session.history_ops(&settings, false));
     let baseline = session.next_baseline.take().unwrap();
     assert_eq!(baseline.chosen_at_ms, Some(as_of_ms));
     let text_ids = baseline
@@ -114,4 +114,47 @@ async fn fit_at_its_as_of_time_matches_a_real_head_and_mural() {
         ids("on_mural")
     );
     assert_eq!(ids("on_mural"), [11].into_iter().collect());
+}
+
+#[tokio::test]
+async fn fit_reports_no_fold_time_after_a_move_until_an_ordinary_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = head(dir.path());
+    let times = [1_700_000_000_000_i64, 1_700_000_000_001];
+    Session::at_fold_time(times[0], || session.first_view_after_move(&settings, None)).unwrap();
+    assert_eq!(session.baseline.as_ref().unwrap().chosen_at_ms, None);
+
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    store.save(&session.key, &session.durable()).unwrap();
+    let app = crate::app_read::AppRead::new(
+        Some(store.path.clone()),
+        Some(session.db.as_ref().unwrap().path.clone()),
+    );
+    app.attach(crate::app_read::sessions::Attachment {
+        config: Arc::new(settings.clone().into()),
+        dreamer: None,
+        gate: Arc::default(),
+    });
+    app.session_seen(&session.key, session.project.as_ref().unwrap(), "head");
+    let params = json!({"project":"own","session":session.key});
+    let after_move = app.read("memories.fit", params.clone()).await.unwrap();
+    assert_eq!(after_move["current"], json!({"chosen_at_ms":null}));
+
+    execute(
+        &session,
+        "UPDATE memories SET content='Run the gate on Linux.' WHERE id=1",
+    );
+    app.notifier()
+        .changed(crate::app_read::Change::project_memories("own"));
+    session.fold_due = true;
+    let (view, _) = Session::at_fold_time(times[1], || session.build(&settings, None, false, None));
+    let view = view.expect("the changed memory gives the ordinary fold new head bytes");
+    session.accept(view.clone());
+    session.settle_unconfirmed(
+        Some(&AppliedView::new(view.version, view.checksum.clone())),
+        &[],
+    );
+    store.save(&session.key, &session.durable()).unwrap();
+    let after_fold = app.read("memories.fit", params).await.unwrap();
+    assert_eq!(after_fold["current"], json!({"chosen_at_ms":times[1]}));
 }

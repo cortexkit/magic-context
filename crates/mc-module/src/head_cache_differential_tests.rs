@@ -286,8 +286,10 @@ fn scenario(run: &mut Run) {
 fn kept_newer_summaries_give_the_bytes_a_fresh_computation_gives() {
     let mut kept = Run::new("head-cache-kept", true);
     let mut fresh = Run::new("head-cache-fresh", false);
-    scenario(&mut kept);
-    scenario(&mut fresh);
+    Session::at_fold_time(1_700_000_000_000, || {
+        scenario(&mut kept);
+        scenario(&mut fresh);
+    });
     assert_eq!(kept.records.len(), fresh.records.len());
     for (kept, fresh) in kept.records.iter().zip(&fresh.records) {
         for field in [

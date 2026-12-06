@@ -175,9 +175,10 @@ Otherwise the read uses the current project setting.
 - `mural` reports `off`, `drawn`, `model_without_images`, or `model_unknown`.
   With no session, `on_mural` means that the mural would show the row on a
   model that accepts images.
-- `current.chosen_at_ms` gives the time the session's current head was built,
-  if known. Without a session, `current` is null. `as_of_ms` gives the time
-  the read ranked the memories.
+- `current.chosen_at_ms` gives the time the session's current head was built.
+  A head built before this version, or built by a move, has a null time until
+  the session rebuilds it. Without a session, `current` is null. `as_of_ms`
+  gives the time the read ranked the memories.
 - `candidates` lists rows in rank order across the global, workspace and
   project levels. Each row gives `id`, `level`, `category`, `importance`,
   `tokens` and `state`. The state is `shown`, `left_out`, or `on_mural`.

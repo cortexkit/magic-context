@@ -104,6 +104,10 @@ fn record(
     store: &crate::store::Store,
     dir: &std::path::Path,
 ) -> Value {
+    let clock_required = session
+        .baseline
+        .as_ref()
+        .is_none_or(|baseline| baseline.chosen_at_ms.is_some());
     let (view, _) =
         Session::at_fold_time(FOLD_CLOCK, || session.build(settings, None, false, None));
     if let Some(view) = &view {
@@ -119,12 +123,15 @@ fn record(
     let mut stored = stored(dir);
     assert!(durable.unconfirmed.is_empty());
     let baseline = Arc::make_mut(durable.baseline.as_mut().unwrap());
-    assert_eq!(baseline.chosen_at_ms.take(), Some(FOLD_CLOCK));
+    let chosen_at_ms = baseline.chosen_at_ms.take();
+    if clock_required || chosen_at_ms.is_some() {
+        assert_eq!(chosen_at_ms, Some(FOLD_CLOCK));
+    }
     let baseline = serde_json::to_string(&durable.baseline).unwrap();
     let encode =
         |state: &crate::store::Durable| crate::store_text::encode(state, &mut Default::default()).0;
     let without_time = encode(&durable);
-    Arc::make_mut(durable.baseline.as_mut().unwrap()).chosen_at_ms = Some(FOLD_CLOCK);
+    Arc::make_mut(durable.baseline.as_mut().unwrap()).chosen_at_ms = chosen_at_ms;
     assert_eq!(&*encode(&durable), stored["state"].as_str().unwrap());
     assert_eq!(durable.baseline, session.baseline);
     stored["state"] = serde_json::json!(without_time);

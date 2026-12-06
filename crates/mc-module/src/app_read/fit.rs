@@ -133,7 +133,11 @@ impl Replica {
         if let Some(key) = &session {
             self.identity(key)?;
             if !self.apps.projects[project].sessions.contains(key)
-                || self.preset(key).as_deref() != Some("head")
+                || !self
+                    .preset(key)
+                    .as_deref()
+                    .and_then(crate::preset::features)
+                    .is_some_and(|features| features.summarizer)
             {
                 return Err(invalid("session"));
             }

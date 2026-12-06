@@ -159,11 +159,11 @@ impl Session {
     /// it: an empty read would otherwise state every shown memory as removed,
     /// and the next good read as updated again.
     pub(super) fn render_head(&mut self, settings: &Settings) -> Vec<EditOp> {
-        self.render_head_for(settings, false)
+        self.render_head_with_stretches(settings, false, None)
     }
 
     fn render_head_for(&mut self, settings: &Settings, flush: bool) -> Vec<EditOp> {
-        self.render_head_with_stretches(settings, flush, None)
+        self.render_head_inner(settings, flush, None, true)
     }
 
     pub(super) fn render_head_with_stretches(
@@ -171,6 +171,18 @@ impl Session {
         settings: &Settings,
         flush: bool,
         prepared_stretches: Option<&[crate::summary::stretch::HistoryStretch]>,
+    ) -> Vec<EditOp> {
+        // Offline moves keep the old saved-state bytes. Only a rebuild
+        // while serving the session records the fold time.
+        self.render_head_inner(settings, flush, prepared_stretches, false)
+    }
+
+    fn render_head_inner(
+        &mut self,
+        settings: &Settings,
+        flush: bool,
+        prepared_stretches: Option<&[crate::summary::stretch::HistoryStretch]>,
+        record_fold_time: bool,
     ) -> Vec<EditOp> {
         let _timing = crate::notice_cost_timing::span("head.render");
         self.release_summary_bodies();
@@ -340,6 +352,7 @@ impl Session {
                 self.summaries.counts(),
                 run,
             );
+            base.chosen_at_ms = record_fold_time.then_some(now);
             base.shape = Some(shape.clone());
             Ok(base)
         };

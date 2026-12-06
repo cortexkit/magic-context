@@ -110,7 +110,8 @@ pub struct Committed {
 /// and the memory changes shown in `m[1]` since.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
-    /// When the frozen head was last rebuilt. Older baselines did not record it.
+    /// When an ordinary session rebuild chose this head. Older baselines and
+    /// heads built by a move have no fold time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_at_ms: Option<i64>,
     /// Per-summary attribution for the frozen baseline and its current delta.
@@ -531,7 +532,7 @@ pub(crate) fn fold_with_run(
     }
     let shown_rows = || inputs.rows.iter().filter(|row| shown.contains(&row.id));
     Baseline {
-        chosen_at_ms: Some(inputs.now_ms),
+        chosen_at_ms: None,
         summary_items: SummaryItems::new(
             history
                 .summary_items
