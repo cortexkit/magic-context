@@ -324,6 +324,9 @@ export async function executePartialRecompInternal(
             saveRecompStagingPass(db, sessionId, passCount + 1, merged, stagedFacts);
             if (expectedInput.size > 0) rememberStagedHistorianInput(db, sessionId, expectedInput);
             wroteStaging = true;
+            // The rewrite assigns new row IDs even if promotion fails. Keep the
+            // rendered input bound to those rows so a same-process retry checks it.
+            if (inputWindows) rememberStagedHistorianInput(db, sessionId, inputWindows);
             // Read the flags from the live flanks, including on resume: the staging
             // tables describe the replacement summaries, not their live row metadata.
             const carriedRows = new Map([

@@ -1466,7 +1466,12 @@ export function readSessionChunk(
     options: {
         expandTools?: ToolExpansionMap;
         expand?: boolean;
-        /** "rendered" captures the existing expanded rendering, including split tool previews. */
+        /**
+         * OpenCode uses `true` to capture per-message digests for a streamed comparison:
+         * it stores a tool call and its result in the same part. Pi and Oh My Pi use
+         * `"rendered"` to capture the paired window because rendering their separate
+         * call and result messages alone would miss the preview shown on the call.
+         */
         captureInputDigests?: boolean | "rendered";
     } = {},
 ): SessionChunk {

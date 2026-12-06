@@ -29,6 +29,7 @@ import {
 	getHistorianFailureState,
 	getPendingOps,
 	insertTag,
+	loadProtectedTailMeta,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
@@ -753,6 +754,27 @@ describe("Pi /ctx-wrapup", () => {
 		],
 		["edit outside the requested range", 8, "edited live tail", true, false],
 		[
+			"edit to the first message of the summary",
+			1,
+			"Changed first message",
+			false,
+			false,
+		],
+		[
+			"edit to the last message of the summary",
+			2,
+			"Changed last message",
+			false,
+			false,
+		],
+		[
+			"same text at the same ordinal with a different id",
+			4,
+			null,
+			false,
+			false,
+		],
+		[
 			"OMP rewrites unrendered tool output, thinking and image",
 			null,
 			"",
@@ -818,7 +840,11 @@ describe("Pi /ctx-wrapup", () => {
 			const end = Number(
 				[...options.userMessage.matchAll(/Messages (\d+)-(\d+):/g)].at(-1)?.[2],
 			);
-			if (ordinal !== null) entries[ordinal - 1].message.content = replacement;
+			if (ordinal !== null) {
+				const entry = entries[ordinal - 1];
+				if (replacement === null) entry.id = "replacement-id";
+				else entry.message.content = replacement;
+			}
 			if (rewritesOmpContent) {
 				thinking.thinking = "cleared";
 				image.data = "new image";
@@ -835,10 +861,14 @@ describe("Pi /ctx-wrapup", () => {
 			insertTag(db, sessionId, "m-1:p0", "message", 10, 1);
 			const before = readPublished();
 			const original =
-				ordinal === null ? "" : entries[ordinal - 1].message.content;
+				ordinal === null ? undefined : { ...entries[ordinal - 1].message };
+			const originalId = ordinal === null ? undefined : entries[ordinal - 1].id;
 			const attempts = publishes ? 1 : 3;
 			for (let attempt = 1; attempt <= attempts; attempt++) {
-				if (ordinal !== null) entries[ordinal - 1].message.content = original;
+				if (ordinal !== null && original && originalId) {
+					entries[ordinal - 1].id = originalId;
+					entries[ordinal - 1].message.content = original.content;
+				}
 				await runPiWrapup(
 					pi().api,
 					deps(db, {
@@ -870,6 +900,10 @@ describe("Pi /ctx-wrapup", () => {
 					expect(getHistorianFailureState(db, sessionId).failureCount).toBe(
 						attempt === 3 ? 1 : 0,
 					);
+					const drain = loadProtectedTailMeta(db, sessionId);
+					expect(drain.protectedTailDrainTokens).toBe(0);
+					if (attempt < 3) expect(drain.historianDrainFailureAt).toBe(0);
+					else expect(drain.historianDrainFailureAt).toBeGreaterThan(0);
 				}
 			}
 		} finally {

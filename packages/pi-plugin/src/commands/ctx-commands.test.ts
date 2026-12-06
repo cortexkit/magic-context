@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import {
 	getCompartments,
+	getRecompStaging,
 	replaceAllCompartmentState,
 } from "@magic-context/core/features/magic-context/compartment-storage";
 import { writeTaskScheduleState } from "@magic-context/core/features/magic-context/dreamer/storage-task-schedule";
@@ -952,6 +953,27 @@ describe("Pi Magic Context commands", () => {
 			["unchanged input", null, "", true, undefined],
 			["same-length edit in new history", 4, "message X", false, undefined],
 			[
+				"edit to the first message of the summary",
+				"start",
+				"Changed first message",
+				false,
+				undefined,
+			],
+			[
+				"edit to the last message of the summary",
+				"end",
+				"Changed last message",
+				false,
+				undefined,
+			],
+			[
+				"same text at the same ordinal with a different id",
+				4,
+				null,
+				false,
+				undefined,
+			],
+			[
 				"different-length edit in new history",
 				4,
 				"a longer edited message",
@@ -1056,24 +1078,44 @@ describe("Pi Magic Context commands", () => {
 				const before = readPublished();
 				let modelCalls = 0;
 				let prompt = "";
+				let undoEdit: (() => void) | undefined;
 				registerCtxRecompCommand(pi as never, {
 					db,
 					runner: {
 						run: async (args) => {
 							modelCalls++;
 							prompt = args.userMessage;
+							const assistantText = validCompartmentForPrompt(prompt);
 							if (tool && replacement) {
 								toolResult.content = [{ type: "text", text: replacement }];
 								thinking.thinking = "cleared";
 								image.data = "new image";
 							}
-							if (ordinal !== null)
-								branch[ordinal - 1].message.content = [
-									{ type: "text", text: replacement },
-								];
+							if (ordinal !== null) {
+								const editedOrdinal =
+									typeof ordinal === "number"
+										? ordinal
+										: Number(
+												assistantText.match(
+													new RegExp(`${ordinal}="(\\d+)"`),
+												)?.[1],
+											);
+								const entry = branch[editedOrdinal - 1];
+								const {
+									id,
+									message: { content },
+								} = entry;
+								undoEdit = () => {
+									entry.id = id;
+									entry.message.content = content;
+								};
+								if (replacement === null) entry.id = "replacement-id";
+								else
+									entry.message.content = [{ type: "text", text: replacement }];
+							}
 							return {
 								ok: true,
-								assistantText: validCompartmentForPrompt(args.userMessage),
+								assistantText,
 								durationMs: 1,
 							};
 						},
@@ -1086,10 +1128,7 @@ describe("Pi Magic Context commands", () => {
 				const attempts = publishes ? 1 : 3;
 				for (let attempt = 1; attempt <= attempts; attempt++) {
 					toolResult.content = [{ type: "text", text: "YES_FROM_RESULT" }];
-					if (ordinal !== null)
-						branch[ordinal - 1].message.content = [
-							{ type: "text", text: `message ${ordinal}` },
-						];
+					undoEdit?.();
 					await handlers.get("ctx-recomp")?.(range, ctx);
 					await handlers.get("ctx-recomp")?.(range, ctx);
 					await awaitInFlightRecomps(sessionId);
@@ -1128,6 +1167,89 @@ describe("Pi Magic Context commands", () => {
 			}
 		});
 	}
+
+	it.each([
+		false,
+		true,
+	])("rechecks rewritten staging after a failed range promote (edited: %s)", async (edit) => {
+		const db = createDb();
+		const sessionId = `ses-recomp-rewritten-staging-${edit}`;
+		const ctx = createCtx(sessionId, 20);
+		const entries = ctx.sessionManager.getBranch?.() as Array<{
+			message: { content: unknown };
+		}>;
+		const { pi, handlers, sent } = createMockPi();
+		let modelCalls = 0;
+		try {
+			replaceAllCompartmentState(
+				db,
+				sessionId,
+				[
+					{
+						sequence: 0,
+						startMessage: 1,
+						endMessage: 6,
+						startMessageId: "m1",
+						endMessageId: "m6",
+						title: "Original",
+						content: "Original history",
+					},
+				],
+				[],
+			);
+			const before = getCompartments(db, sessionId);
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						modelCalls++;
+						return {
+							ok: true,
+							assistantText: validCompartmentForPrompt(userMessage),
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: 100_000,
+			});
+			db.exec(`CREATE TEMP TRIGGER fail_promote BEFORE INSERT ON compartments
+				BEGIN SELECT RAISE(ABORT, 'force promote failure'); END`);
+			const rebuild = async () => {
+				await handlers.get("ctx-recomp")?.("1-6", ctx);
+				await handlers.get("ctx-recomp")?.("1-6", ctx);
+				await awaitInFlightRecomps(sessionId);
+			};
+			await rebuild();
+			expect(sent.at(-1)?.data.text).toContain("Magic Recomp — Failed");
+			expect(getCompartments(db, sessionId)).toEqual(before);
+			expect(getRecompStaging(db, sessionId)?.passCount).toBe(2);
+			expect(modelCalls).toBe(1);
+			db.exec("DROP TRIGGER fail_promote");
+			if (edit)
+				entries[3].message.content = [
+					{ type: "text", text: "Edited while staged" },
+				];
+			await rebuild();
+			expect(modelCalls).toBe(1);
+			expect(getRecompStaging(db, sessionId)).toBeNull();
+			if (edit) {
+				expect(sent.at(-1)?.data.text).toContain("Magic Recomp — Deferred");
+				expect(getCompartments(db, sessionId)).toEqual(before);
+			} else {
+				expect(sent.at(-1)?.data.text).toContain(
+					"Magic Recomp — Partial Complete",
+				);
+				expect(getCompartments(db, sessionId).map((row) => row.title)).toEqual([
+					"Test history",
+				]);
+			}
+		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
 
 	it("fences /ctx-recomp side effects when an aborted runner settles late", async () => {
 		const sessionId = "ses-recomp-late";

@@ -1693,6 +1693,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					db.exec("COMMIT");
 					committed = true;
 					if (failed) {
+						retainDrainReservationForRetryThrottle = true;
 						await notifyCountedFailure(
 							failCount,
 							buildHistorianFailureNotice(failCount, HISTORIAN_INPUT_CHANGED),
