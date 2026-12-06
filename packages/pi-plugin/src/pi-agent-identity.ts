@@ -14,9 +14,16 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { BoundedSessionMap } from "@magic-context/core/shared/bounded-session-map";
 import { sessionLog } from "@magic-context/core/shared/logger";
+import { isTransientSqliteError } from "@magic-context/core/shared/sqlite";
 
-/** Sessions whose first event this process has already checked. */
+/** Sessions whose first observation did not require a write or is already durable. */
 const checkedSessions = new BoundedSessionMap<true>(1000);
+const spawnedIdentity = { isSubagent: true } as const;
+type SpawnedIdentity = typeof spawnedIdentity;
+// Keep pending identities until the store accepts them. Forgetting one can let
+// a session run as primary even though the host already identified it as a child.
+const pendingIdentities = new Map<string, SpawnedIdentity>();
+type SpawnDecision = "already-recorded" | "keep-primary" | "recorded";
 
 function readAgentKind(ctx: unknown): unknown {
 	try {
@@ -29,9 +36,10 @@ function readAgentKind(ctx: unknown): unknown {
 /**
  * Record an Oh My Pi spawned session as a subagent, from the first event this
  * process sees for it (session_start, or before_agent_start when the extension
- * was loaded after the session started). Later events are not consulted: Oh My
- * Pi also reports an advisor's tool calls to the advising session's handlers
- * with kind "sub", and those must not reclassify the advising session.
+ * was loaded after the session started). Retry a busy write with the original
+ * identity, not with the current event's kind: Oh My Pi also reports an
+ * advisor's tool calls to the advising session's handlers with kind "sub",
+ * and those must not reclassify the advising session.
  *
  * Oh My Pi also runs forks of a session as "sub": a `/tan` clone of the
  * current session, and a task child forked from an earlier session (Oh My
@@ -49,21 +57,68 @@ export function recordPiSpawnedSession(
 	ctx: unknown,
 ): void {
 	if (checkedSessions.has(sessionId)) return;
+	const identity =
+		pendingIdentities.get(sessionId) ??
+		(readAgentKind(ctx) === "sub" ? spawnedIdentity : undefined);
+	if (!identity) {
+		checkedSessions.set(sessionId, true);
+		return;
+	}
+	let decision: SpawnDecision;
+	try {
+		decision = persistSpawnedIdentity(db, sessionId, identity);
+	} catch (error) {
+		if (!isTransientSqliteError(error)) throw error;
+		pendingIdentities.set(sessionId, identity);
+		sessionLog(
+			sessionId,
+			"Oh My Pi spawned session: identity write deferred (storage busy)",
+		);
+		return;
+	}
+	finishSpawnedIdentity(sessionId, decision);
+}
+
+/** Write inside the admitted transaction; return a receipt to publish only after commit. */
+export function writePendingPiSpawnedSession(
+	db: ContextDatabase,
+	sessionId: string,
+): (() => void) | undefined {
+	const identity = pendingIdentities.get(sessionId);
+	if (!identity) return;
+	const decision = persistSpawnedIdentity(db, sessionId, identity);
+	return () => finishSpawnedIdentity(sessionId, decision);
+}
+
+function persistSpawnedIdentity(
+	db: ContextDatabase,
+	sessionId: string,
+	identity: SpawnedIdentity,
+): SpawnDecision {
+	if (getOrCreateSessionMeta(db, sessionId).isSubagent)
+		return "already-recorded";
+	if (hasCompartments(db, sessionId)) return "keep-primary";
+	updateSessionMeta(db, sessionId, identity);
+	return "recorded";
+}
+
+function finishSpawnedIdentity(
+	sessionId: string,
+	decision: SpawnDecision,
+): void {
+	pendingIdentities.delete(sessionId);
 	checkedSessions.set(sessionId, true);
-	if (readAgentKind(ctx) !== "sub") return;
-	if (getOrCreateSessionMeta(db, sessionId).isSubagent) return;
-	if (hasCompartments(db, sessionId)) {
+	if (decision === "keep-primary") {
 		sessionLog(
 			sessionId,
 			"Oh My Pi spawned session (agent kind sub) has compartments from its source session: kept primary",
 		);
-		return;
+	} else if (decision === "recorded") {
+		sessionLog(
+			sessionId,
+			"Oh My Pi spawned session (agent kind sub): recorded as a subagent",
+		);
 	}
-	updateSessionMeta(db, sessionId, { isSubagent: true });
-	sessionLog(
-		sessionId,
-		"Oh My Pi spawned session (agent kind sub): recorded as a subagent",
-	);
 }
 
 function hasCompartments(db: ContextDatabase, sessionId: string): boolean {

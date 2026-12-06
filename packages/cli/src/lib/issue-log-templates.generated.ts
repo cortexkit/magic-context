@@ -1673,6 +1673,7 @@ const TEMPLATE_DATA = [
 "[session-projects] backfill lease changed before failure cleanup",
 "ignored notification held before append (session active); queued",
 "note-nudge: trigger fired (commit_detected), triggerPending=true",
+"Oh My Pi spawned session: identity write deferred (storage busy)",
 "rust parked health probe failed; refusing without a full request",
 "transform refused degraded pass site=rust-transform-unavailable:",
 "Subagent temperature sent for \x01: models.dev cache entry \x01 says yes\x020m",

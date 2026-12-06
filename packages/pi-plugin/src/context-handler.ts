@@ -438,6 +438,7 @@ import {
 	projectPiReplayDrops,
 	protectedPiPassTagNumbers,
 } from "./pass-tag-projection-pi";
+import { writePendingPiSpawnedSession } from "./pi-agent-identity";
 import { adaptPiAppendCompaction } from "./pi-append-compaction";
 import {
 	PI_CONTEXT_BUDGET,
@@ -5239,6 +5240,7 @@ export function registerPiContextHandler(
 			let checkedReplay = false;
 			budget.stage = "writer admission";
 			assertCurrentPass();
+			let publishSpawnedIdentity: (() => void) | undefined;
 			const sessionMetaForUsage = await guardAwait(
 				withAsyncPrivilegedWriter(
 					options.db,
@@ -5248,6 +5250,10 @@ export function registerPiContextHandler(
 						// releasing an empty transaction would let another writer win before
 						// this write. Subsequent tagging/materialization failures refuse the
 						// turn rather than rerunning already committed work.
+						publishSpawnedIdentity = writePendingPiSpawnedSession(
+							options.db,
+							sessionId,
+						);
 						return getOrCreateSessionMeta(options.db, sessionId);
 					},
 					{
@@ -5319,6 +5325,7 @@ export function registerPiContextHandler(
 					},
 				),
 			);
+			publishSpawnedIdentity?.();
 			assertCurrentPass();
 			// A subagent has no history head: no m[0]/m[1], so no summaries, project
 			// docs, user profile or memories (ARCHITECTURE.md, Session modes). Time

@@ -27,6 +27,7 @@ async function withSession(
 		messages: ReturnType<typeof userMessage>[];
 		notify: ReturnType<typeof mock>;
 	}) => Promise<void>,
+	agent?: { kind: "sub" },
 ) {
 	const root = createTestTempDir("pi-start-cache-ttl-").dir;
 	const originalConfigHome = process.env.XDG_CONFIG_HOME;
@@ -52,6 +53,7 @@ async function withSession(
 	const fake = fakeContext(sessionId, root, ["entry-1"], messages);
 	const ctx = {
 		...fake,
+		agent,
 		model: {
 			provider: "anthropic",
 			id: "claude-sonnet-5.5",
@@ -144,4 +146,40 @@ it("still rejects Pi session_start when the TTL seed hits a non-busy SQLite erro
 			db.exec("DROP TRIGGER fail_pi_ttl_seed");
 		}
 	});
+});
+
+it("retries a spawned session's busy startup identity write at before_agent_start", async () => {
+	const sessionId = "pi-start-busy-spawned-identity";
+	await withSession(
+		sessionId,
+		async ({ db, emit, messages }) => {
+			const writer = new Database(resolveDatabasePath().dbPath);
+			const { timeout } = db.prepare("PRAGMA busy_timeout").get() as {
+				timeout: number;
+			};
+			const role = () =>
+				db
+					.prepare("SELECT is_subagent FROM session_meta WHERE session_id = ?")
+					.get(sessionId);
+			try {
+				db.exec("PRAGMA busy_timeout=1");
+				writer.exec("BEGIN IMMEDIATE");
+				await emit("session_start", { reason: "startup" });
+				expect(role()).toBeNull();
+				writer.exec("ROLLBACK");
+
+				await emit("before_agent_start", {
+					systemPrompt: "Fixture system prompt",
+				});
+				expect(role()).toEqual({ is_subagent: 1 });
+				const [prepared] = await emit("context", { messages });
+				expect(prepared).toEqual({ messages: expect.any(Array) });
+				expect(JSON.stringify(prepared)).not.toContain("<session-history");
+			} finally {
+				writer.close();
+				db.exec(`PRAGMA busy_timeout=${timeout}`);
+			}
+		},
+		{ kind: "sub" },
+	);
 });
