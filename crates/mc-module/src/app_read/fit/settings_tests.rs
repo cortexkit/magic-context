@@ -8,25 +8,38 @@ fn memory_settings(budget: u64) -> Value {
     json!({"memory":{"injection_budget_tokens":budget}})
 }
 
-async fn reader(fixture: &Fixture, config: Arc<Config>, seen: bool) -> AppRead {
+async fn fixture_reader(fixture: &Fixture) -> AppRead {
     let dir = fixture.dir.path();
     let reader = AppRead::new(Some(dir.join("sessions.db")), Some(dir.join("context.db")));
+    reader.fit_probe(Some(T as u64)).await;
+    reader
+}
+
+fn attach_config(reader: &AppRead, config: Arc<Config>) {
     reader.attach(sessions::Attachment {
         config,
         dreamer: None,
         gate: Arc::default(),
     });
+}
+
+fn see_project(reader: &AppRead, fixture: &Fixture) {
+    reader.session_seen(
+        &head(),
+        &crate::route::Project {
+            id: PROJECT.into(),
+            root: fixture.dir.path().display().to_string(),
+        },
+        "head",
+    );
+}
+
+async fn reader(fixture: &Fixture, config: Arc<Config>, seen: bool) -> AppRead {
+    let reader = fixture_reader(fixture).await;
+    attach_config(&reader, config);
     if seen {
-        reader.session_seen(
-            &head(),
-            &crate::route::Project {
-                id: PROJECT.into(),
-                root: dir.display().to_string(),
-            },
-            "head",
-        );
+        see_project(&reader, fixture);
     }
-    reader.fit_probe(Some(T as u64)).await;
     reader
 }
 
@@ -83,9 +96,13 @@ mod managed {
     };
     use tokio::time::{self, Instant as TestInstant};
 
-    fn config(fixture: &Fixture) -> Arc<Config> {
+    fn managed_loader(fixture: &Fixture) -> Loader {
         let dir = fixture.dir.path();
-        let loader = Loader::with_user_path(dir.join("unused.json")).managed(dir);
+        Loader::with_user_path(dir.join("unused.json")).managed(dir)
+    }
+
+    fn config(fixture: &Fixture) -> Arc<Config> {
+        let loader = managed_loader(fixture);
         loader
             .config_apply(&ConfigView::new(
                 1,
@@ -305,12 +322,20 @@ mod managed {
 
     async fn assert_refresh_backoff(fail: impl FnOnce(&Loader)) {
         let fixture = fit_fixture();
-        let config = config(&fixture);
+        let reader = fixture_reader(&fixture).await;
+        check_refresh_backoff(&reader, config(&fixture), fail).await;
+    }
+
+    async fn check_refresh_backoff(
+        reader: &AppRead,
+        config: Arc<Config>,
+        fail: impl FnOnce(&Loader),
+    ) {
         let mut refreshes = refreshes(&config);
-        let reader = reader(&fixture, config.clone(), false).await;
+        attach_config(reader, config.clone());
         let params = json!({"project":PROJECT});
         assert_eq!(
-            fit_work(&reader, params.clone()).await.unwrap_err(),
+            fit_work(reader, params.clone()).await.unwrap_err(),
             fit::pending()
         );
         assert_refresh(&mut refreshes);
@@ -318,7 +343,7 @@ mod managed {
         time::advance(std::time::Duration::from_millis(59_999)).await;
         for _ in 0..4 {
             assert_eq!(
-                fit_work(&reader, params.clone()).await.unwrap()["limit"],
+                fit_work(reader, params.clone()).await.unwrap()["limit"],
                 fallback()
             );
         }
@@ -326,7 +351,7 @@ mod managed {
         time::advance(std::time::Duration::from_millis(1)).await;
         for _ in 0..4 {
             assert_eq!(
-                fit_work(&reader, params.clone()).await.unwrap()["limit"],
+                fit_work(reader, params.clone()).await.unwrap()["limit"],
                 fallback()
             );
         }
@@ -405,6 +430,10 @@ mod managed {
 
     #[tokio::test(start_paused = true)]
     async fn gate_refusals_use_user_settings_during_backoff() {
+        let fixture = fit_fixture();
+        let reader = fixture_reader(&fixture).await;
+        // Save the common user view once; each refusal needs its own refresh state.
+        drop(config(&fixture));
         for code in ["config_gated", "not_delivery_target", "anchor_pending"] {
             let refusal = subc_protocol::ErrorBody::new(code, "project settings not available");
             let view = ConfigAvailability::NoApprovedConfig;
@@ -413,7 +442,11 @@ mod managed {
                 "not_delivery_target" => ConfigState::NotDeliveryTarget { view, refusal },
                 _ => ConfigState::AnchorPending { view, refusal },
             };
-            assert_refresh_backoff(|loader| loader.on_project_config_state(PROJECT, &state)).await;
+            let config = Arc::new(Config::Files(managed_loader(&fixture)));
+            check_refresh_backoff(&reader, config, |loader| {
+                loader.on_project_config_state(PROJECT, &state)
+            })
+            .await;
         }
     }
 
@@ -439,7 +472,15 @@ mod managed {
 
     #[tokio::test(start_paused = true)]
     async fn managed_labels_follow_the_view_not_the_folder_and_keep_override() {
+        let fixture = fit_fixture();
+        let reader = fixture_reader(&fixture).await;
+        // Reuse the stores and the user view; a fresh loader isolates project
+        // views, refusals, and outstanding refreshes between cases.
+        drop(config(&fixture));
         for seen in [false, true] {
+            if seen {
+                see_project(&reader, &fixture);
+            }
             for state in [
                 "no_link",
                 "pending",
@@ -449,8 +490,7 @@ mod managed {
                 "refused",
                 "unsupported",
             ] {
-                let fixture = fit_fixture();
-                let config = config(&fixture);
+                let config = Arc::new(Config::Files(managed_loader(&fixture)));
                 let loader = config.loader().unwrap();
                 let mut refreshes = (state != "no_link").then(|| refreshes(&config));
                 match state {
@@ -474,7 +514,7 @@ mod managed {
                     }
                     _ => {}
                 }
-                let reader = reader(&fixture, config.clone(), seen).await;
+                attach_config(&reader, config);
                 for override_budget in [None, Some(2222)] {
                     let mut params = json!({"project":PROJECT});
                     if let Some(tokens) = override_budget {
