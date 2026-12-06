@@ -117,8 +117,16 @@ struct FitProject {
 const FIT_PROJECT_RETRY: Duration = Duration::from_secs(60);
 
 impl FitRefresh {
-    /// Only a fit admitted by the replica adds a record. Callbacks for other
-    /// projects leave the map alone.
+    /// Called for a memory-fit request whose project settings are not
+    /// loaded. Returns true when the request should answer from the person's
+    /// user settings: an earlier ask to the daemon for this project failed or
+    /// was refused, or the daemon cannot serve project settings at all.
+    /// Returns false while no ask has failed yet; the caller then tells the
+    /// app to ask again. Either way it starts an ask when none is outstanding
+    /// and the last failure is more than a minute old.
+    ///
+    /// The map gains a project only here, so only a memory-fit request can
+    /// add one. Settings answers for other projects leave the map alone.
     fn use_fallback(&self, id: &str, now: Instant, refused: bool) -> bool {
         let Some(queue) = self.queue.get() else {
             return true;
