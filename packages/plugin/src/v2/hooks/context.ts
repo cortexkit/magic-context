@@ -1308,6 +1308,7 @@ export async function registerContext(context: V2Context) {
                             continue;
                     }
                     gaveUp = true;
+                    giveUp.abort();
                     if (startedAfterDeadline)
                         log(
                             `[magic-context] v2 ${resource} cleanup started after the shutdown deadline`,
@@ -1319,6 +1320,7 @@ export async function registerContext(context: V2Context) {
                 }
             }
         } finally {
+            if (deadlinePassed()) giveUp.abort();
             clearTimeout(timer);
         }
     };
