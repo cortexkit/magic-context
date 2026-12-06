@@ -66,6 +66,12 @@ interface OwedClone extends ClonePlan {
 	hadNoMetaAtBusy: boolean;
 }
 
+/**
+ * What one opening of a session in this process knows about its clone copy:
+ * whether the question is settled, and a copy that a busy store postponed.
+ * A session that closes and reopens gets a new record; holders of the old one
+ * compare identity with the current record before they act.
+ */
 export interface PiCloneSession {
 	readonly sessionId: string;
 	settled: boolean;
@@ -101,7 +107,8 @@ export function isCurrentPiCloneSession(session: PiCloneSession): boolean {
 
 export function clearPiCloneSession(sessionId: string): void {
 	// The host can reopen this id while an old header read or pass is pending.
-	// Retire its token without waiting for either operation.
+	// End this opening's record now, without waiting for either: work that
+	// still holds the old record can no longer mark or copy for the new one.
 	const session = cloneSessions.get(sessionId);
 	if (session) {
 		session.owed = undefined;
@@ -337,7 +344,7 @@ export function registerPiCloneSessionTransitions(
 	});
 }
 
-/** Resolve the transcript header's parent ID before taking the writer. An owed copy already knows its parent. */
+/** Resolve the transcript header's parent ID before taking the writer. A copy that a busy store postponed already knows its parent. */
 export function preparePiCloneSession(
 	ctx: CloneContextLike,
 	deps: PiCloneInheritanceDeps,

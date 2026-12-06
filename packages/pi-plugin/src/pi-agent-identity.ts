@@ -66,7 +66,8 @@ export function recordPiSpawnedSession(
 		checkedSessions.set(sessionId, true);
 		return;
 	}
-	// An owed copy may still give this child history. Save its original kind
+	// A copy of the parent's state that a busy store postponed may still give
+	// this child history. Save its original kind
 	// without classifying an empty destination that has not inherited yet.
 	if (deferUntilAdmission) {
 		pendingIdentities.set(sessionId, identity);

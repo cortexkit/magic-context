@@ -5327,8 +5327,10 @@ export function registerPiContextHandler(
 									!budget.isCancelled(error) &&
 									!(error instanceof PiContextSupersededError)
 								) {
-									// The refusal may create session_meta. Take the read-only
-									// witness now, outside the expired admission budget.
+									// The refusal may create session_meta. Read now, before it
+									// does, whether this session has no metadata row yet: only
+									// then is the postponed copy still allowed later. The read
+									// runs outside the expired admission budget.
 									withoutSqliteTransformPass(() =>
 										recordPiCloneAdmissionBusy(
 											clone,
