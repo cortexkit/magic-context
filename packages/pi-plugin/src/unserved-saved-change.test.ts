@@ -795,7 +795,7 @@ describe("lanes the trace could not reach (Pi)", () => {
 });
 
 describe("the pass-time record comes before a lane's save (Pi)", () => {
-	test("a defer pass and a permitted pass that saves nothing raise nothing; a drain raises once, before it saves, and is served", async () => {
+	test("a defer pass raises nothing; a permitted pass raises once, at its permission and before its drain saves, and is served", async () => {
 		const s = signedSession("save-order");
 		await s.f.pass(0, s.prefix);
 		await s.f.pass(0, s.full);
@@ -811,9 +811,9 @@ describe("the pass-time record comes before a lane's save (Pi)", () => {
 			expect(counters(s.f, s.session).rewriteEpoch).toBe(entry);
 			s.dropFirst();
 			await s.f.pass(90, s.full);
-			// The observer runs just before the raise; the raise lands before
-			// the drain's own transaction.
-			expect(atDrain).toBe(entry);
+			// The raise is made when the pass gets rebuild permission, in its
+			// own write, so it is in the store before the drain saves anything.
+			expect(atDrain).toBe(entry + 1);
 			expect(counters(s.f, s.session)).toEqual({
 				rewriteEpoch: entry + 1,
 				servedEpoch: entry + 1,

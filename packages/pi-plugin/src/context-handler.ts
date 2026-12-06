@@ -145,7 +145,7 @@ import {
 	PiTagIdentityConflictError,
 } from "@magic-context/core/features/magic-context/storage-tags";
 import {
-	lowerRewriteEpoch,
+	takeHeadWriteRaise,
 	raiseRewriteEpoch,
 	recordServedRewriteEpoch,
 	UNREADABLE_UNSERVED_REWRITE,
@@ -8115,7 +8115,11 @@ export function registerPiContextHandler(
 				!budget.sideTurn &&
 				!options.compactionOff &&
 				savedChangeServed?.state?.readable === true &&
-				result.prefixBustPermitted === true &&
+				// A pass that only wrote a changed head carried that head, and
+				// records it when nothing older was owed.
+				(result.prefixBustPermitted === true ||
+					(savedChangeServed.headRaised === true &&
+						!savedChangeServed.state.owed)) &&
 				!(recovery.prefix && !result.recoveryNormalized)
 			)
 				afterCapture(sessionId, "served saved-change record", () =>
@@ -9676,6 +9680,8 @@ interface PiSavedChangePass {
 	heldBack?: boolean;
 	/** The counter value the event's request carries when it is served. */
 	epoch: number;
+	/** The event wrote a changed history head, whose write raised the counter. */
+	headRaised?: boolean;
 }
 
 interface RunPipelineArgs {
@@ -10399,6 +10405,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				? unservedRewriteFromDocument(passEnvelope)
 				: UNREADABLE_UNSERVED_REWRITE;
 		savedChange.epoch = savedChange.state.rewriteEpoch;
+		// A head written before this event (another pass that was refused, or
+		// a write outside any pass) raised in its own transaction; the
+		// counters just read carry it.
+		takeHeadWriteRaise(args.sessionId);
 		// Nothing to raise when the debt is already recorded, or when the
 		// document cannot be written safely.
 		savedChange.raised = !savedChange.state.readable || savedChange.state.owed;
@@ -10428,29 +10438,22 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			args.sessionId,
 			`saved change not yet served: ${args.sideTurn ? "side turn strips its own request" : "rebuilding"} (rewriteEpoch=${savedChange.state.rewriteEpoch} servedEpoch=${savedChange.state.servedEpoch})`,
 		);
-	// A rebuilding pass records, before it saves a history head, a drop or a
-	// cleanup that a refusal could still follow, that no served request carries
-	// that change yet. A pass refused after such a save then leaves the record
-	// behind, and the next pass rebuilds instead of replaying the change in
-	// front of kept thinking.
-	// The lane calls run it inside their own write transaction, so the raise
-	// commits with the lane's save and rolls back with it. It returns
-	// undefined so a call site can chain the lane after it.
-	const raiseBeforeFirstSave = (): undefined => {
-		if (!savedChange || savedChange.raised) return undefined;
+	// Once per context event, at the decision that the pass may change bytes an
+	// earlier request served, and before any lane can save: one raise in its
+	// own write, never taken back. A pass refused afterwards leaves the debt,
+	// so the next pass rebuilds instead of replaying a saved change in front of
+	// kept thinking. One that saved nothing costs the next pass one needless
+	// removal of kept thinking, never a wrong request. A changed history head
+	// raises in its own write transaction instead (raiseForHeadWrite), and that
+	// raise is this pass's.
+	const raiseForPermission = (): void => {
+		if (!savedChange || savedChange.raised) return;
 		const raised = raiseRewriteEpoch(args.db, args.sessionId);
 		// A raise that cannot be written is logged by the store; the pass goes
 		// on as before this record existed.
 		savedChange.raised = true;
-		if (raised !== null) {
-			savedChange.epoch = raised;
-			passRaisedEpoch = raised;
-		}
-		return undefined;
+		if (raised !== null) savedChange.epoch = raised;
 	};
-	// The value this pass raised, while its lanes have not yet shown whether
-	// they save anything (see the settle after the lanes).
-	let passRaisedEpoch: number | undefined;
 	const dropBranchEntries = args.dropBranchEntries;
 	const dropBranchIds = dropBranchEntries
 		? piDropBranchIds(dropBranchEntries)
@@ -11014,18 +11017,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				`pi m[0] HARD fold pre-execution failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
-		// The preflight saved a head that changes served bytes before the pass's
-		// permission exists (the save is what grants the fold or history ride):
-		// record it before anything else this pass saves.
-		if (
-			foldBustsServedPrefixThisPass ||
-			publishedM1RefreshedThisPass ||
-			(firstRenderBust && foldExecutedThisPass)
-		) {
-			raiseBeforeFirstSave();
-			// The head is saved already: this raise is never taken back.
-			passRaisedEpoch = undefined;
-		}
 		const mismatch = foldDueDecision.mismatch
 			? ` mismatch=${JSON.stringify(foldDueDecision.mismatch)}`
 			: "";
@@ -11033,6 +11024,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			args.sessionId,
 			`pi m[0] HARD fold decision: reason=${preFoldInjectionResult?.m0Reason ?? foldDueDecision.reason ?? "soft_refresh"}${mismatch} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
 		);
+	}
+	// A changed head written above raised the counter in its own transaction:
+	// that is this pass's raise.
+	const headRaise = takeHeadWriteRaise(args.sessionId);
+	if (savedChange && headRaise !== undefined) {
+		savedChange.raised = true;
+		savedChange.headRaised = true;
+		savedChange.epoch = Math.max(savedChange.epoch, headRaise);
 	}
 	// A held signed turn whose system prompt changed (mid-turn, as Pi's
 	// setActiveTools rebuilds it) is invalid behind the new prompt, and the
@@ -11121,12 +11120,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const applyToolRemovalGroup = <T>(edit: () => T): T => {
 		const savedRemovalInputs = nativeRemovalInputs;
 		nativeRemovalInputs = savedRemovalInputs && new Map(savedRemovalInputs);
-		// A saved-change raise made inside the group rolls back with it.
-		const raiseBefore = savedChange && {
-			raised: savedChange.raised,
-			epoch: savedChange.epoch,
-			pending: passRaisedEpoch,
-		};
 		try {
 			return args.db
 				.transaction(() =>
@@ -11139,11 +11132,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				.immediate();
 		} catch (cause) {
 			nativeRemovalInputs = savedRemovalInputs;
-			if (savedChange && raiseBefore) {
-				savedChange.raised = raiseBefore.raised;
-				savedChange.epoch = raiseBefore.epoch;
-				passRaisedEpoch = raiseBefore.pending;
-			}
 			// A failed group cannot expose transcript edits whose tag writes rolled back.
 			throw cause instanceof PiToolRemovalBatchError
 				? cause
@@ -11377,8 +11365,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// The served check (served-check.ts) compares the request this pass returns
 	// with the one served before it and needs the pass's permission to say
 	// whether a change was allowed. A memory note only; every later write of
-	// the permission below notes it again, so the last value wins.
-	const noteServedPermission = () =>
+	// the permission below notes it again, so the last value wins. Each write of
+	// the permission is also where the pass raises the saved-change counter
+	// once, before any lane that the permission opens can save.
+	const noteServedPermission = () => {
 		noteServedPassPermission(args.sessionId, {
 			permitted: isCacheBustingPass,
 			rides: reclaimRideLabel(rideSignals),
@@ -11388,6 +11378,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			emergency: emergencyDropEligible,
 			schedulerDecision: args.schedulerDecision,
 		});
+		if (isCacheBustingPass) raiseForPermission();
+	};
 	noteServedPermission();
 	stripUnheldSignedTurnOnBust();
 	const usesTokenProtection =
@@ -11432,6 +11424,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		stripForPrefixRewrite();
 		unavoidableCarriedIdentityRebuild = true;
 		prefixMutationAllowed = true;
+		raiseForPermission();
 		args.tagger.cleanup(args.sessionId);
 		args.tagger.initFromDb(args.sessionId, args.db);
 	}
@@ -12213,7 +12206,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			const tApplyPending = performance.now();
 			pendingOpsDidMutate = applyToolRemovalGroup(
 				() =>
-					raiseBeforeFirstSave() ??
 					applyPendingOperations(
 						args.sessionId,
 						args.db,
@@ -12622,7 +12614,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				independentMutationBeforeHeuristics;
 			heuristicsResult = applyToolRemovalGroup(
 				() =>
-					raiseBeforeFirstSave() ??
 					applyPiHeuristicCleanup(
 						args.sessionId,
 						args.db,
@@ -13002,7 +12993,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		if (syntheticPendingOps.length > 0) {
 			autoReclaimDidMutate = applyToolRemovalGroup(
 				() =>
-					raiseBeforeFirstSave() ??
 					applyPendingOperations(
 						args.sessionId,
 						args.db,
@@ -13022,21 +13012,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		}
 	}
 
-	// The drain and cleanup lanes are done. When they saved nothing, the raise
-	// made for them is taken back, so a later refusal of this pass leaves no
-	// debt for a change it never saved.
-	if (
-		savedChange &&
-		passRaisedEpoch !== undefined &&
-		!pendingOpsDidMutate &&
-		!heuristicOrReasoningDidMutate &&
-		!autoReclaimDidMutateThisPass &&
-		lowerRewriteEpoch(args.db, args.sessionId, passRaisedEpoch)
-	) {
-		savedChange.epoch = passRaisedEpoch - 1;
-		savedChange.raised = false;
-		passRaisedEpoch = undefined;
-	}
 	// 4c. Replace answered images at/below the dropped-tag watermark with
 	// non-empty text markers. Discover new message ids only when this pass is
 	// already allowed to rewrite the prefix, and persist them before editing.

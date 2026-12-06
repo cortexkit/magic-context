@@ -1,3 +1,5 @@
+import { commitStagedHeadColumns } from "../../features/magic-context/storage-meta-shared";
+import { stagingHeadWrite } from "../../features/magic-context/storage-unserved-rewrite";
 import {
     type HostCheckpointCommit,
     type ServedHead,
@@ -45,27 +47,21 @@ export function stageManualBaseline(db: Database, sessionID: string, render: () 
     let staged: typeof before;
     let committed = false;
     try {
-        summary = render();
+        // The staged render is put back below and committed later, so it
+        // raises nothing; the commit raises when it changes the head.
+        summary = stagingHeadWrite(sessionID, render);
         staged = read();
     } finally {
         // No await occurs between the materializer's commit and this restoration,
         // so another callback cannot observe a baseline without an admitted fold.
         restore(before);
     }
-    const commit = db.prepare(
-        `UPDATE session_meta SET ${columns.map((key) => `${key} = ?`).join(", ")} WHERE session_id = ? AND ${columns.map((key) => `${key} IS ?`).join(" AND ")}`,
-    );
     return {
         summary,
         boundaryID: staged.cached_m0_last_baseline_end_message_id as string | null,
         commit() {
             // Do not overwrite cache metadata changed while host storage yielded.
-            const result = commit.run(
-                ...columns.map((key) => staged[key] ?? null),
-                sessionID,
-                ...columns.map((key) => before[key] ?? null),
-            );
-            if (result.changes !== 1)
+            if (!commitStagedHeadColumns(db, sessionID, columns, staged, before))
                 throw new Error("Manual compaction baseline changed during admission");
             committed = true;
         },

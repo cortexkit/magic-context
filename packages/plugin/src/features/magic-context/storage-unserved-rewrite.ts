@@ -15,26 +15,33 @@
  * The record is two counters in the replay document (no schema change):
  *
  * - `rewriteEpoch` goes up, in the same transaction as the save, whenever such
- *   a change is saved (by the command, or by a rebuilding pass before its
- *   first save);
+ *   a change is saved by a command (/ctx-flush) or with a new history head
+ *   (raiseForHeadWrite); a pass that gets rebuild permission raises it once,
+ *   in its own write, before its first lane can save anything. A raise is
+ *   never taken back: a permitted pass that saves nothing and is refused costs
+ *   the next pass one needless removal of kept thinking, never a wrong request;
  * - `servedEpoch` is the `rewriteEpoch` value the last served main request
  *   carried.
  *
  * While `rewriteEpoch` is greater and nothing in the process still holds the
- * change back (a live /ctx-flush signal, OpenCode's frozen replay of a refused
- * fold), the next main pass is a rebuild: it has its own ride
+ * change back (a live /ctx-flush that dropped something, whose own pass
+ * carries it, or OpenCode's frozen replay of a refused fold), the next main
+ * pass is a rebuild: it has its own ride
  * (`unservedRewrite`), lifts the signed-thinking hold, removes the kept signed
  * thinking and reports the rewrite. Only a served main pass that had rebuild
- * permission sets `servedEpoch`: a refused pass, or one that served old bytes
+ * permission, or that raised the counter itself, sets `servedEpoch`: a refused
+ * pass, or one that served old bytes
  * while holding the change back, leaves the debt for a later pass or a
  * restart. A document or counter that cannot be read is neither consulted nor
  * written: the session then behaves as it did before this record existed.
  */
+import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import {
     type ReplayDocument,
     ReplayDocumentError,
+    parseReplayDocument,
     readReplayEnvelope,
     updateReplayDocument,
 } from "./storage-replay-document";
@@ -79,25 +86,16 @@ export function unservedRewriteFromDocument(doc: ReplayDocument): UnservedRewrit
 
 /**
  * The counters held by a raw `trailing_blank_decisions` value a caller already
- * selected with other columns.
+ * selected with other columns. It accepts exactly what the document reader
+ * accepts: anything the strict parser refuses is unreadable, never owed.
  */
 export function unservedRewriteFromRaw(raw: string | null | undefined): UnservedRewriteState {
-    if (raw === null || raw === undefined || raw === "")
-        return { rewriteEpoch: 0, servedEpoch: 0, owed: false, readable: true };
-    let parsed: unknown;
     try {
-        parsed = JSON.parse(raw);
-    } catch {
-        return UNREADABLE_UNSERVED_REWRITE;
+        return unservedRewriteFromDocument(parseReplayDocument(raw));
+    } catch (error) {
+        if (error instanceof ReplayDocumentError) return UNREADABLE_UNSERVED_REWRITE;
+        throw error;
     }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-        return UNREADABLE_UNSERVED_REWRITE;
-    const record = parsed as Record<string, unknown>;
-    // The version 1 flat map keys assistants by id, and an assistant id is
-    // never a number, so only a version 2 envelope can hold the counters.
-    if (record.version !== 2)
-        return { rewriteEpoch: 0, servedEpoch: 0, owed: false, readable: true };
-    return unservedRewriteFromDocument(record as ReplayDocument);
 }
 
 /** Read the counters on their own (callers without a per-pass envelope read). */
@@ -120,6 +118,7 @@ export function readUnservedRewrite(db: Database, sessionId: string): UnservedRe
 export function raiseRewriteEpoch(db: Database, sessionId: string): number | null {
     let raised: number | null = null;
     let unreadable = false;
+    let atLimit = false;
     const written = updateReplayDocument(db, sessionId, (doc) => {
         const current = doc.version === 2 ? counter(doc[REWRITE_EPOCH_KEY]) : 0;
         const served = doc.version === 2 ? counter(doc[SERVED_EPOCH_KEY]) : 0;
@@ -127,30 +126,124 @@ export function raiseRewriteEpoch(db: Database, sessionId: string): number | nul
             unreadable = true;
             return false;
         }
+        // One more would not be a safe integer, and the next read would find
+        // the counter unreadable: write nothing instead.
+        if (Math.max(current, served) >= Number.MAX_SAFE_INTEGER) {
+            atLimit = true;
+            return false;
+        }
         raised = Math.max(current, served) + 1;
         doc.version = 2;
         doc[REWRITE_EPOCH_KEY] = raised;
         return true;
     });
+    if (atLimit) {
+        if (!counterLimitLogged.has(sessionId)) {
+            counterLimitLogged.set(sessionId, true);
+            sessionLog(sessionId, "saved-change counter: at its largest value, not raised");
+        }
+        return null;
+    }
     if (!written) sessionLog(sessionId, "saved-change counter: raise not written");
     return written && !unreadable ? raised : null;
 }
 
+const counterLimitLogged = new BoundedSessionMap<true>(100);
+
 /**
- * Take back this pass's raise when its drain and cleanup lanes saved nothing
- * after all: only `raised` itself is taken back, and only while no served
- * request has carried it and no other writer raised past it. A pass refused
- * later then leaves no debt for a change it never saved.
+ * The history head a session stores for its requests: `m[0]`, `m[1]`, the
+ * mural image and the cut (the last message the history head covers, after
+ * which the conversation is sent as it is).
  */
-export function lowerRewriteEpoch(db: Database, sessionId: string, raised: number): boolean {
-    return updateReplayDocument(db, sessionId, (doc) => {
-        if (doc.version !== 2) return false;
-        const rewriteEpoch = counter(doc[REWRITE_EPOCH_KEY]);
-        const servedEpoch = counter(doc[SERVED_EPOCH_KEY]);
-        if (rewriteEpoch !== raised || servedEpoch === null || servedEpoch >= raised) return false;
-        doc[REWRITE_EPOCH_KEY] = Math.max(raised - 1, servedEpoch);
-        return true;
-    });
+export interface StoredHead {
+    m0: string | null;
+    m1: string | null;
+    mural: string | null;
+    cut: string | null;
+}
+
+const asText = (value: unknown): string | null =>
+    value == null
+        ? null
+        : typeof value === "string"
+          ? value
+          : Buffer.from(value as Uint8Array).toString("utf8");
+
+/** Read the stored head (all null when the session has no row). */
+export function readStoredHead(db: Database, sessionId: string): StoredHead {
+    const row = db
+        .prepare(
+            "SELECT cached_m0_bytes, cached_m1_bytes, cached_m0_mural_data_url, cached_m0_last_baseline_end_message_id FROM session_meta WHERE session_id = ?",
+        )
+        .get(sessionId) as Record<string, unknown> | null | undefined;
+    return {
+        m0: asText(row?.cached_m0_bytes),
+        m1: asText(row?.cached_m1_bytes),
+        mural: asText(row?.cached_m0_mural_data_url),
+        cut: asText(row?.cached_m0_last_baseline_end_message_id),
+    };
+}
+
+// Raises made by a head write, kept until the pass that wrote the head (or the
+// next pass, for a head written outside any pass) takes them.
+const headWriteRaises = new BoundedSessionMap<number>(100);
+
+/**
+ * Every function that stores a new history head calls this inside its own
+ * write transaction, after the write: when the stored head now differs from
+ * `before`, the head that earlier requests served has changed, so the counter
+ * is raised in the same transaction (it commits and rolls back with the head).
+ * The head is the first thing every request sends, so a head written by a pass
+ * that is later refused, or outside any pass (OpenCode 2's compaction hook),
+ * must never be replayed in front of signed thinking produced behind the old
+ * one. A write that stores the same bytes raises nothing.
+ */
+export function raiseForHeadWrite(db: Database, sessionId: string, before: StoredHead): void {
+    if (stagingSessions.has(sessionId)) return;
+    const after = readStoredHead(db, sessionId);
+    if (
+        after.m0 === before.m0 &&
+        after.m1 === before.m1 &&
+        after.mural === before.mural &&
+        after.cut === before.cut
+    )
+        return;
+    // One head write often stores the head and then its cut in a second
+    // statement: a raise this head write made already, still in the store and
+    // not yet taken by a pass, covers both.
+    const pending = headWriteRaises.peek(sessionId);
+    if (pending !== undefined && readUnservedRewrite(db, sessionId).rewriteEpoch === pending)
+        return;
+    const raised = raiseRewriteEpoch(db, sessionId);
+    if (raised !== null) headWriteRaises.set(sessionId, raised);
+}
+
+/**
+ * The raise a head write made since the last call, if any. The pass that wrote
+ * the head takes it as its own raise, so it raises only once.
+ */
+export function takeHeadWriteRaise(sessionId: string): number | undefined {
+    const raised = headWriteRaises.peek(sessionId);
+    headWriteRaises.delete(sessionId);
+    return raised;
+}
+
+const stagingSessions = new Set<string>();
+
+/**
+ * Run `stage`, which renders a head into the store only to read it back and
+ * then puts the old head back by hand (OpenCode 2's compaction hook stages its
+ * head this way). Nothing it writes is a served change, so it raises nothing;
+ * the later commit of the staged head goes through a head persistence
+ * function and raises there.
+ */
+export function stagingHeadWrite<T>(sessionId: string, stage: () => T): T {
+    stagingSessions.add(sessionId);
+    try {
+        return stage();
+    } finally {
+        stagingSessions.delete(sessionId);
+    }
 }
 
 /**

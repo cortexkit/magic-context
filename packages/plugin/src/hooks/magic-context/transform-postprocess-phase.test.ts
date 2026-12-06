@@ -69,7 +69,10 @@ import {
     markWhitespaceAssistantTagInert,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
-import { recordServedRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
+import {
+    readUnservedRewrite,
+    recordServedRewriteEpoch,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import { createTagger } from "../../features/magic-context/tagger";
 import * as loggerModule from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
@@ -12596,7 +12599,7 @@ describe("proactive strip of thinking on busting passes", () => {
         );
     });
 
-    it("refuses and remembers nothing when the proactive frozen set cannot be written", async () => {
+    it("refuses and saves no strip when the proactive frozen set cannot be written; the next pass rebuilds once", async () => {
         openDb();
         const sessionId = "ses-proactive-persist-failure";
         await serve(sessionId, buildSession(sessionId), { busting: false });
@@ -12612,13 +12615,22 @@ describe("proactive strip of thinking on busting passes", () => {
         expect(JSON.stringify(failed)).toBe(before);
         expect(getMergedReasoningStrippedIds(db, sessionId)).toEqual(new Set());
 
-        // With the store writable again, a defer pass serves the same bytes: no
-        // strip decision survived the failed write anywhere.
+        // With the store writable again: the refused pass had rebuild
+        // permission, so it raised the saved-change counter before any lane
+        // could save, and nothing settled it. It saved nothing else, so the
+        // pass after it removes the kept thinking once without need: one
+        // declared rebuild, then a cache hit.
         db.exec("DROP TRIGGER refuse_freeze");
-        const defer = buildSession(sessionId, "re-rendered first user message");
-        const deferResult = await serve(sessionId, defer, { busting: false });
-        expect(deferResult.proactiveThinkingStrip).toBeNull();
-        expect(JSON.stringify(defer)).toBe(before);
+        expect(readUnservedRewrite(db, sessionId).owed).toBe(true);
+        const next = buildSession(sessionId, "re-rendered first user message");
+        const nextResult = await serve(sessionId, next, { busting: false });
+        expect(nextResult.bustedThisPass).toBe(true);
+        for (const id of ALL_ASSISTANTS) expect(reasoningCount(findMessage(next, id))).toBe(0);
+        const hit = buildSession(sessionId, "re-rendered first user message");
+        const hitResult = await serve(sessionId, hit, { busting: false });
+        expect(hitResult.bustedThisPass).toBe(false);
+        expect(JSON.stringify(hit)).toBe(JSON.stringify(next));
+        expect(readUnservedRewrite(db, sessionId).owed).toBe(false);
     });
 
     it("leaves sessions on other models byte-identical on a busting pass", async () => {
@@ -14343,6 +14355,22 @@ describe("execute rebuild while the force ride waits on a local count", () => {
     }
 });
 
+/**
+ * Seed a history head that a request already carried. A head stored outside
+ * any pass and never carried by a served request is exactly what the
+ * saved-change counters call owed (storage-unserved-rewrite.ts), so the next
+ * main pass on a prefix-bound model would be a rebuild. The tests that use
+ * this are about a session whose head was served, so the seed records it.
+ */
+function seedServedHead(options: Parameters<typeof injectM0M1>[0]): void {
+    injectM0M1(options);
+    recordServedRewriteEpoch(
+        options.db,
+        options.sessionId,
+        readUnservedRewrite(options.db, options.sessionId).rewriteEpoch,
+    );
+}
+
 describe("signed-prefix riders on unavoidable busts", () => {
     for (const cause of ["first render", "idle expiry"] as const) {
         it(
@@ -14361,7 +14389,7 @@ describe("signed-prefix riders on unavoidable busts", () => {
                     historyBudgetTokens: 1000,
                 };
                 if (cause === "idle expiry")
-                    injectM0M1({
+                    seedServedHead({
                         db,
                         sessionId,
                         state: getOrCreateSessionMeta(db, sessionId),
@@ -14482,7 +14510,7 @@ it("an already-cold held pass runs no routine cleanup and keeps every signed blo
         injectDocs: false,
         historyBudgetTokens: 1000,
     };
-    injectM0M1({
+    seedServedHead({
         db,
         sessionId,
         state: getOrCreateSessionMeta(db, sessionId),

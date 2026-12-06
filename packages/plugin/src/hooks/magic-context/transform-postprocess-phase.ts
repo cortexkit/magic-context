@@ -81,7 +81,7 @@ import {
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
 import {
-    lowerRewriteEpoch,
+    takeHeadWriteRaise,
     raiseRewriteEpoch,
 } from "../../features/magic-context/storage-unserved-rewrite";
 import type { Tagger } from "../../features/magic-context/tagger";
@@ -2701,7 +2701,7 @@ export async function runPostTransformPhase(
         if (args.thinkingBindingRecoveryEnabledForModel === true) releaseThinkingForRewrite();
     }
     // The saved-change counter this pass carries when it is served: the value
-    // read at entry, or the one this pass raises before its first save.
+    // read at entry, or the one this pass raised itself.
     let passRewriteEpoch = unservedRewriteAtStart?.rewriteEpoch ?? 0;
     // Nothing to raise when the debt is already recorded, or when the document
     // cannot be read (it is then neither consulted nor written).
@@ -2709,24 +2709,25 @@ export async function runPostTransformPhase(
         unservedRewriteAtStart === undefined ||
         !unservedRewriteAtStart.readable ||
         unservedRewriteAtStart.owed;
-    // A rebuilding pass records, before it saves a drop or a cleanup that a
-    // refusal could still follow, that no served request carries that change
-    // yet. A pass refused after such a save then leaves the record behind, and
-    // the next pass rebuilds instead of replaying the change in front of kept
-    // thinking. Once per pass.
-    // The value this pass raised, while its lanes have not yet shown whether
-    // they save anything (see the settle after the lanes).
-    let passRaisedEpoch: number | undefined;
-    const raiseBeforeFirstSave = (): void => {
+    // This pass wrote a changed history head, and the head write raised the
+    // counter (raiseForHeadWrite): the pass serves that head, so it records it.
+    let passHeadRaised = false;
+    // A head written before this pass (OpenCode 2's compaction hook) raised in
+    // its own transaction; the counters read at entry already carry it.
+    takeHeadWriteRaise(args.sessionId);
+    // Once per pass, at the decision that the pass may change bytes an earlier
+    // request served, and before any lane can save: one raise in its own
+    // write, never taken back. A pass refused afterwards leaves the debt, so
+    // the next pass rebuilds instead of replaying a saved change in front of
+    // kept thinking. One that saved nothing costs the next pass one needless
+    // removal of kept thinking, never a wrong request.
+    const raiseForPermission = (): void => {
         if (compactionOff || passRewriteRaised) return;
         passRewriteRaised = true;
         const raised = raiseRewriteEpoch(args.db, args.sessionId);
         // A raise that cannot be written is logged by the store; the pass goes
         // on as before this record existed.
-        if (raised !== null) {
-            passRewriteEpoch = raised;
-            passRaisedEpoch = raised;
-        }
+        if (raised !== null) passRewriteEpoch = raised;
     };
     const foldDueDecision =
         m0M1EnabledForFold && args.m0M1 && !freezeM0M1
@@ -3028,6 +3029,14 @@ export async function runPostTransformPhase(
             );
         }
     }
+    // A changed head written above raised the counter in its own transaction:
+    // that is this pass's raise.
+    const headRaise = takeHeadWriteRaise(args.sessionId);
+    if (headRaise !== undefined) {
+        passHeadRaised = true;
+        passRewriteRaised = true;
+        passRewriteEpoch = Math.max(passRewriteEpoch, headRaise);
+    }
     // Fold decision, cached-prefix capture and the m[1] soft refresh run above;
     // time precomputation and commit together so setup has no untimed stretch.
     logTransformTiming(
@@ -3186,6 +3195,7 @@ export async function runPostTransformPhase(
     // Every first-application lane and m[1] refresh uses this same permission.
     // It authorizes mutation; individual lanes may still find no eligible work.
     const isCacheBustingPass = publishedWorkDrainAllowed;
+    if (isCacheBustingPass) raiseForPermission();
     if (servedShapeRepair.needsRebuild && !isCacheBustingPass)
         throw new Error("Served-shape repair requires a rebuilding pass");
     servedShapeRepair.apply(isCacheBustingPass);
@@ -3714,7 +3724,6 @@ export async function runPostTransformPhase(
                 args.sessionId,
                 `pending ops WILL APPLY — reason=${applyReason}, pendingOps=${formatPendingOpsDepth()}, context=${args.contextUsage.percentage.toFixed(1)}%`,
             );
-            raiseBeforeFirstSave();
             const tApply = performance.now();
             // P0 perf: don't pass `args.tags` here. applyPendingOperations
             // needs every status of the operations' own tags (dropped and
@@ -3749,7 +3758,6 @@ export async function runPostTransformPhase(
             logTransformTiming(args.sessionId, "applyPendingOperations", tApply);
         }
         if (shouldRunHeuristics) {
-            raiseBeforeFirstSave();
             const t5 = performance.now();
             // Caveman config is only passed through for primary sessions when
             // the experimental flag is true. Caller (transform) wires both
@@ -4190,7 +4198,6 @@ export async function runPostTransformPhase(
                 `targets=${autoReclaimTargetCount}`,
             );
             if (syntheticPendingOps.length > 0) {
-                raiseBeforeFirstSave();
                 const tReclaimApply = performance.now();
                 autoReclaimDidMutate = applyPendingOperations(
                     args.sessionId,
@@ -4272,19 +4279,6 @@ export async function runPostTransformPhase(
         if (shouldRunHeuristics && !freezeM0M1) {
             if (isExplicitFlush) explicitMaterializedSuccessfully = true;
             if (deferredMaterialize) deferredMaterializedSuccessfully = true;
-        }
-        // The lanes are done. When they saved nothing, the raise made for them
-        // is taken back, so a later refusal of this pass leaves no debt.
-        if (
-            passRaisedEpoch !== undefined &&
-            !pendingOpsDidMutate &&
-            !heuristicOrReasoningDidMutate &&
-            !autoReclaimDidMutateThisPass &&
-            lowerRewriteEpoch(args.db, args.sessionId, passRaisedEpoch)
-        ) {
-            passRewriteEpoch = passRaisedEpoch - 1;
-            passRaisedEpoch = undefined;
-            passRewriteRaised = false;
         }
     } catch (error) {
         sessionLog(args.sessionId, "transform failed applying pending operations:", error);
@@ -6052,9 +6046,13 @@ export async function runPostTransformPhase(
         thinkingReleasedForFit,
         pendingHostInstructionDecisions,
         restartHeadChanged,
-        // Only a pass that had rebuild permission has carried every saved change.
+        // A pass that had rebuild permission has carried every saved change. A
+        // pass that only wrote a changed head carried that head, and records it
+        // when nothing older was owed.
         servedRewriteEpoch:
-            compactionOff || !isCacheBustingPass || unservedRewriteAtStart?.readable !== true
+            (compactionOff && !passHeadRaised) ||
+            unservedRewriteAtStart?.readable !== true ||
+            !(isCacheBustingPass || (passHeadRaised && !unservedRewriteAtStart.owed))
                 ? undefined
                 : passRewriteEpoch,
     };
