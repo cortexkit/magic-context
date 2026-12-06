@@ -150,6 +150,8 @@ interface Lane {
 	saves?: boolean;
 	/** The control pass changes bytes without reporting a rewrite (a separate, older gap). */
 	controlUnreported?: boolean;
+	/** The lane drops messages or tool outputs: every stored drop must be rendered. */
+	drops?: boolean;
 }
 
 interface Served {
@@ -173,6 +175,53 @@ async function serve(
 			? (f.results.at(-1) as { bustedThisPass?: boolean }).bustedThisPass
 			: undefined;
 	return { label, messages, bust };
+}
+
+const textOf = (message: Message): string =>
+	typeof message.content === "string"
+		? message.content
+		: Array.isArray(message.content)
+			? (message.content as Part[])
+					.map((part) => (part.type === "text" ? String(part.text) : ""))
+					.join("\n")
+			: "";
+
+/**
+ * Every tag the store holds as dropped is rendered as dropped in `messages`: a
+ * dropped message part is sent as its placeholder, never its text, and a
+ * dropped tool output is sent as its placeholder or not at all.
+ */
+function dropRenderProblems(
+	f: Fixture,
+	session: string,
+	messages: Message[],
+	checked: { drops: number },
+): string[] {
+	const problems: string[] = [];
+	for (const tag of getTagsBySession(f.db, session)) {
+		if (tag.status !== "dropped") continue;
+		checked.drops++;
+		const placeholder = `[dropped §${tag.tagNumber}§]`;
+		if (tag.type === "tool") {
+			const result = messages.find(
+				(message) => message.toolCallId === tag.messageId,
+			);
+			if (result && textOf(result).trim() !== placeholder)
+				problems.push(
+					`tool tag ${tag.tagNumber} is dropped in the store but its output is sent: ${textOf(result).slice(0, 60)}`,
+				);
+			continue;
+		}
+		const timestamp = Number(/^entry-(\d+)/.exec(tag.messageId)?.[1]);
+		const message = messages.find((row) => row.timestamp === timestamp);
+		if (!message) continue;
+		const text = textOf(message);
+		if (!text.includes(placeholder))
+			problems.push(
+				`message tag ${tag.tagNumber} is dropped in the store but sent as: ${text.slice(0, 60)}`,
+			);
+	}
+	return problems;
 }
 
 const owed = (f: Fixture, session: string) =>
@@ -237,8 +286,24 @@ async function run(lane: Lane, mode: Mode) {
 	}
 	const afterExecuting = counters(f, session);
 	const owedAfterExecuting = owed(f, session);
-	for (let i = 1; i <= 2; i++)
-		served.push(await serve(f, `next ${i}`, 0, full));
+	// Each request is checked against the drops the store holds right after it.
+	const checked = { drops: 0 };
+	const checkDrops = (request: Served) => {
+		if (!lane.drops) return;
+		for (const problem of dropRenderProblems(
+			f,
+			session,
+			request.messages,
+			checked,
+		))
+			problems.push(`${request.label}: ${problem}`);
+	};
+	for (const request of served) checkDrops(request);
+	for (let i = 1; i <= 2; i++) {
+		const next = await serve(f, `next ${i}`, 0, full);
+		served.push(next);
+		checkDrops(next);
+	}
 	for (const request of served) {
 		const problem = bindingProblem(birth, request.messages);
 		if (problem) problems.push(`${request.label}: ${problem}`);
@@ -256,6 +321,8 @@ async function run(lane: Lane, mode: Mode) {
 	if (owed(f, session)) problems.push("a release is still owed at the end");
 	const warmVisible = JSON.stringify(warm.map(visible));
 	return {
+		/** How many stored drops the served requests were checked against. */
+		dropsChecked: checked.drops,
 		/** Some served request changed bytes in front of the reply: the lane acted. */
 		reached: served.some(
 			(request) =>
@@ -286,6 +353,7 @@ function dropLane(name: string, flush: boolean, omp = false): Lane {
 		name,
 		omp,
 		saves: true,
+		drops: true,
 		prefix: () => {
 			const first = user("PLAIN DROP SOURCE");
 			target = first.timestamp as number;
@@ -332,6 +400,7 @@ const lanes: Lane[] = [
 	{
 		name: "emergency-tool-drop",
 		saves: true,
+		drops: true,
 		options: { protectedTags: 2, heuristics: {} },
 		executingPercent: 92,
 		prefix: () => [
@@ -368,6 +437,10 @@ describe("a saved change no served request carried (Pi, Oh My Pi)", () => {
 			test(`${lane.name} ${mode}: no kept thinking behind the change; the rewrite is reported once`, async () => {
 				const result = await run(lane, mode);
 				expect(result.problems).toEqual([]);
+				// The drop assertion is not vacuous: the store held drops to check
+				// (a restart before a queued drop is drained drops nothing).
+				if (lane.drops && mode !== "restart")
+					expect(result.dropsChecked).toBeGreaterThan(0);
 				if (lane.saves && (mode === "refused" || mode === "lkg")) {
 					// A refused pass leaves the debt and records nothing as served;
 					// a replay of the last good request changes neither number.
@@ -604,6 +677,7 @@ const laterLanes: Lane[] = [
 	{
 		name: "heuristic-dedup",
 		saves: true,
+		drops: true,
 		options: { heuristics: {} },
 		executingPercent: 0,
 		prepare: flushRide,
