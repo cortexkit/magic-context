@@ -4,7 +4,6 @@
 // changes a request; a pass that saw another writer's raise never settles it;
 // the final head check also covers a permitted pass whose head was not saved,
 // and stays silent when it was.
-import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import { expect, spyOn, test } from "bun:test";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
@@ -14,6 +13,7 @@ import {
 	queuePendingOp,
 } from "@magic-context/core/features/magic-context/storage";
 import { bumpProjectMemoryEpoch } from "@magic-context/core/features/magic-context/storage-project-state";
+import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import * as rec from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import { executeFlushCounted } from "@magic-context/core/hooks/magic-context/execute-flush";
 import { dropSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
@@ -536,11 +536,12 @@ for (const host of HOSTS)
 
 // A pass without rebuild permission and without a hold (the kept signed block
 // is a completed turn) on a session whose saved-change counters cannot be
-// read, so no record makes the pass owed. Another writer has stored a new
-// history head, which this pass replays as it stands in the store. The head it
-// sends is the stored head, yet no served request has carried it: only the
-// final head check stands between the kept thinking and the changed bytes, so
-// its skip for a saved head must stay limited to permitted passes.
+// read, so no saved-change record requires the pass to rebuild. Another
+// writer has stored a new history head, which this pass replays as it stands
+// in the store. The head it sends is the stored head, yet no served request
+// has carried it: only the final head check stands between the kept thinking
+// and the changed bytes, so its skip for a saved head must stay limited to
+// permitted passes.
 for (const host of HOSTS)
 	test(`${host}: an unpermitted unheld pass sending a stored head no request served keeps no thinking behind it`, async () => {
 		try {
