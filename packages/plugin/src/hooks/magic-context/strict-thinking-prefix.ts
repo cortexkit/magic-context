@@ -39,3 +39,46 @@ export function servedPrefixMatches(args: {
               : undefined;
     return url === args.muralDataUrl;
 }
+
+/**
+ * The m[0]/m[1] text and mural image of a head pair as a request carries it,
+ * read the way servedPrefixMatches reads the served pair. Null when either
+ * message carries no text.
+ */
+export function headPairOf(
+    messages: readonly unknown[],
+): { m0Text: string; m1Text: string; muralDataUrl: string | null } | null {
+    if (messages.length !== 2) return null;
+    const text = (message: unknown): string | undefined => {
+        if (!isRecord(message)) return undefined;
+        if (typeof message.content === "string") return message.content;
+        const parts = Array.isArray(message.parts) ? message.parts : message.content;
+        if (!Array.isArray(parts)) return undefined;
+        return parts
+            .filter(isRecord)
+            .filter((part) => part.type === "text")
+            .map((part) => String(part.text ?? ""))
+            .join("");
+    };
+    const m0Text = text(messages[0]);
+    const m1Text = text(messages[1]);
+    if (m0Text === undefined || m1Text === undefined) return null;
+    const head = messages[0];
+    const parts = isRecord(head)
+        ? Array.isArray(head.parts)
+            ? head.parts
+            : head.content
+        : undefined;
+    const image = Array.isArray(parts)
+        ? parts.filter(isRecord).find((part) => part.type === "image" || part.type === "file")
+        : undefined;
+    const muralDataUrl =
+        image === undefined
+            ? null
+            : typeof image.url === "string"
+              ? image.url
+              : typeof image.data === "string" && typeof image.mimeType === "string"
+                ? `data:${image.mimeType};base64,${image.data}`
+                : null;
+    return { m0Text, m1Text, muralDataUrl };
+}

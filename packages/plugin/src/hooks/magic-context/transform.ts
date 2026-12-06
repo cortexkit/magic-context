@@ -54,6 +54,7 @@ import {
 } from "../../features/magic-context/storage-meta-persisted";
 import { isTagOwnerSummaryReady } from "../../features/magic-context/storage-tags";
 import {
+    passSawForeignRaise,
     recordServedRewriteEpoch,
     takeHeadWriteRaise,
 } from "../../features/magic-context/storage-unserved-rewrite";
@@ -1576,6 +1577,8 @@ export function createTransform(deps: TransformDeps) {
             logTransformTiming(sessionId, "tagOwners.prepare", tOwners);
         }
 
+        // The model changed since the last measured turn (set below).
+        let modelChangedSinceLastUsage = false;
         const tModelDetect = performance.now();
         // Snapshot persisted usage BEFORE any reset this pass. Both the
         // model-change clear (just below) and the first-pass reset (further down)
@@ -1657,6 +1660,7 @@ export function createTransform(deps: TransformDeps) {
                     clearEmergencyRecovery(db, sessionId);
                     forgetHistoryBoundaryRecovery(sessionId);
                 }
+                modelChangedSinceLastUsage = modelChangedSinceUsage;
                 if (modelChangedSinceUsage) {
                     const preserveOutgoingOverflow =
                         storedOverflow.detectedContextLimit > 0 &&
@@ -4068,6 +4072,7 @@ export function createTransform(deps: TransformDeps) {
             forceSignedRebuildForFit: thinkingFitRetries.has(sessionId) || !!recovery.rebuildReason,
             compactionModeTransition: compactionModeTransitionPending.has(sessionId),
             requestToolsChange: requestToolsRelease?.change ?? null,
+            modelChangedOntoPrefixBound: modelChangedSinceLastUsage,
             readLastServedMessages: () => {
                 const slot = getInMemorySlot(sessionId) ?? loadPersistedLkgSlot(db, sessionId);
                 try {
@@ -5033,10 +5038,15 @@ export function createTransform(deps: TransformDeps) {
         // A head this pass wrote raised the counter in the head's own write;
         // the request carries that head too.
         const headRaise = takeHeadWriteRaise(sessionId);
+        // Unless another writer raised meanwhile and the pass kept signed
+        // thinking: the postprocess phase then already chose the value read at
+        // entry (see servedRewriteEpoch there).
         const servedRewriteEpoch =
             postTransformResult.servedRewriteEpoch === undefined
                 ? undefined
-                : Math.max(postTransformResult.servedRewriteEpoch, headRaise ?? 0);
+                : passSawForeignRaise(sessionId)
+                  ? postTransformResult.servedRewriteEpoch
+                  : Math.max(postTransformResult.servedRewriteEpoch, headRaise ?? 0);
         if (servedRewriteEpoch !== undefined)
             afterCapture(sessionId, "served saved-change record", () =>
                 recordServedRewriteEpoch(db, sessionId, servedRewriteEpoch),

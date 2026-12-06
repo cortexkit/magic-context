@@ -109,16 +109,57 @@ export function readUnservedRewrite(db: Database, sessionId: string): UnservedRe
 }
 
 /**
+ * A raise that lost every compare-and-swap attempt against other writers of
+ * the replay document. The write it belongs to must fail as it would on a
+ * busy store: going on would let the caller save changes that no counter
+ * records (none of the document's other writers raises the counter).
+ */
+export class RewriteEpochRaiseLost extends Error {
+    constructor(sessionId: string) {
+        super(`saved-change counter raise lost every compare-and-swap attempt (${sessionId})`);
+        this.name = "RewriteEpochRaiseLost";
+    }
+}
+
+/**
+ * What the running pass of each session knows of `rewriteEpoch`: the value it
+ * read at entry, then each value it raised itself (a raise inside a head write
+ * that rolled back included, so a later raise does not mistake the old value
+ * for another writer's). A raise that finds any other stored value means
+ * another writer (another process's /ctx-flush, for example) raised since the
+ * pass read its state. That pass must not settle the other raise with its own
+ * record unless it removed the kept thinking: its request may show the other
+ * change in front of it.
+ */
+const passEpochs = new BoundedSessionMap<{ known: Set<number>; foreign: boolean }>(100);
+
+/** Called once per pass, with the counters it read at entry. */
+export function beginPassRewriteEpoch(sessionId: string, entryEpoch: number): void {
+    passEpochs.set(sessionId, { known: new Set([entryEpoch]), foreign: false });
+}
+
+/** Another writer raised the counter after this pass read it (see passEpochs). */
+export function passSawForeignRaise(sessionId: string): boolean {
+    return passEpochs.peek(sessionId)?.foreign === true;
+}
+
+/**
  * Raise `rewriteEpoch` by one and return the new value. Runs inside the
  * caller's transaction when there is one, so the raise commits with the
  * change it records. Returns null, writing nothing, when the document or a
- * counter cannot be read (such a session keeps its old behaviour) or the write
- * lost every compare-and-swap attempt; `unreadable` tells the two apart.
+ * counter cannot be read (such a session keeps its old behaviour) or the
+ * counter is at its largest value. Throws `RewriteEpochRaiseLost` when the
+ * write lost every compare-and-swap attempt. `byPass`: the running pass of
+ * this session raises (its permission or a head it writes), so the raise is
+ * compared with what that pass knows; a command such as /ctx-flush is another
+ * writer to that pass and leaves its record alone.
  */
-export function raiseRewriteEpoch(db: Database, sessionId: string): number | null {
+export function raiseRewriteEpoch(db: Database, sessionId: string, byPass = false): number | null {
     let raised: number | null = null;
     let unreadable = false;
     let atLimit = false;
+    let foreign = false;
+    const pass = byPass ? passEpochs.peek(sessionId) : undefined;
     const written = updateReplayDocument(db, sessionId, (doc) => {
         const current = doc.version === 2 ? counter(doc[REWRITE_EPOCH_KEY]) : 0;
         const served = doc.version === 2 ? counter(doc[SERVED_EPOCH_KEY]) : 0;
@@ -126,6 +167,9 @@ export function raiseRewriteEpoch(db: Database, sessionId: string): number | nul
             unreadable = true;
             return false;
         }
+        // Compared with what the running pass knows, at the moment of the
+        // write (a retry reads the document again).
+        foreign = pass !== undefined && !pass.known.has(current);
         // One more would not be a safe integer, and the next read would find
         // the counter unreadable: write nothing instead.
         if (Math.max(current, served) >= Number.MAX_SAFE_INTEGER) {
@@ -144,8 +188,19 @@ export function raiseRewriteEpoch(db: Database, sessionId: string): number | nul
         }
         return null;
     }
-    if (!written) sessionLog(sessionId, "saved-change counter: raise not written");
-    return written && !unreadable ? raised : null;
+    if (!written) {
+        sessionLog(sessionId, "saved-change counter: raise not written");
+        // The mutation ran and the document stayed readable: only the
+        // compare-and-swap was lost (a missing column never reaches it).
+        if (raised !== null && !unreadable) throw new RewriteEpochRaiseLost(sessionId);
+        return null;
+    }
+    if (unreadable || raised === null) return null;
+    if (pass) {
+        pass.known.add(raised);
+        if (foreign) pass.foreign = true;
+    }
+    return raised;
 }
 
 const counterLimitLogged = new BoundedSessionMap<true>(100);
@@ -211,10 +266,14 @@ export function raiseForHeadWrite(db: Database, sessionId: string, before: Store
     // One head write often stores the head and then its cut in a second
     // statement: a raise this head write made already, still in the store and
     // not yet taken by a pass, covers both.
+    // Only while that raise is still owed: once a served request (of this or
+    // another process) has settled it, a new head is a new unserved change.
     const pending = headWriteRaises.peek(sessionId);
-    if (pending !== undefined && readUnservedRewrite(db, sessionId).rewriteEpoch === pending)
-        return;
-    const raised = raiseRewriteEpoch(db, sessionId);
+    if (pending !== undefined) {
+        const state = readUnservedRewrite(db, sessionId);
+        if (state.rewriteEpoch === pending && state.servedEpoch < pending) return;
+    }
+    const raised = raiseRewriteEpoch(db, sessionId, true);
     if (raised !== null) headWriteRaises.set(sessionId, raised);
 }
 

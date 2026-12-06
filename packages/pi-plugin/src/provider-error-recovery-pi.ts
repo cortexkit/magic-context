@@ -242,7 +242,8 @@ interface PiAssistantMessage {
 	content?: unknown;
 }
 
-function hasThinkingPart(message: unknown): boolean {
+/** An assistant message that still carries a thinking or redacted-thinking part. */
+export function hasThinkingPart(message: unknown): boolean {
 	if (!message || typeof message !== "object") return false;
 	const assistant = message as PiAssistantMessage;
 	return (

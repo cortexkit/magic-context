@@ -51,6 +51,7 @@ import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { stageManualBaseline } from "../../v2/fold/manual-baseline";
 import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
+import { resolveModelKey } from "./event-resolvers";
 import { executeFlushCounted } from "./execute-flush";
 import { noteHostCheckpointCommit } from "./host-checkpoint-ride";
 import { clearPersistedLkgSlotStrict, createDbLkgPersistence } from "./lkg-persist";
@@ -1258,4 +1259,479 @@ describe("rule S: heads written outside a pass, the upgrade case, and writes on 
             closeDatabase();
         }, 30_000);
     }
+});
+
+// ---------------------------------------------------------------------------
+// Generated sequences (OpenCode 1 and 2), from an independent check. The
+// harness above records, for every signed step, the request served last before
+// the provider produced it, and flags any later served request that shows
+// different bytes in front of it. The generator only decides what happens; it
+// never states expected bytes. The seeds below once sent such a request.
+// ---------------------------------------------------------------------------
+const GEN_UNBOUND = { providerID: "anthropic", modelID: "claude-sonnet-4-5" };
+/** What the host's usage event stores when a reply finishes (the model that answered). */
+function observedModel(s: Session, model: { providerID: string; modelID: string }) {
+    updateSessionMeta(s.db, s.sessionId, {
+        lastInputTokens: 1000,
+        lastObservedModelKey: resolveModelKey(model.providerID, model.modelID),
+    });
+}
+function genRng(seed: number) {
+    let s = (seed * 2654435761) >>> 0 || 1;
+    return () => {
+        s ^= s << 13;
+        s >>>= 0;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        s >>>= 0;
+        return s / 4294967296;
+    };
+}
+type GenRefusal = "none" | "late" | "late-nolkg" | "strip" | "head" | "raise-throws" | "cas-lost";
+const GEN_REFUSALS: GenRefusal[] = [
+    "late",
+    "late-nolkg",
+    "strip",
+    "head",
+    "raise-throws",
+    "cas-lost",
+];
+const GEN_SKIP = new Set<string>();
+
+function genArm(s: Session, refusal: GenRefusal): () => void {
+    if (refusal === "late") return failLate();
+    if (refusal === "late-nolkg") {
+        s.forgetLastGood();
+        return failLate();
+    }
+    if (refusal === "strip") return failThinkingStrip();
+    if (refusal === "head") {
+        const spy = spyOn(unservedRewriteStore, "peekHeadWriteRaise").mockImplementationOnce(() => {
+            throw new Error("generated refusal after the head write, before the permission");
+        });
+        return () => spy.mockRestore();
+    }
+    if (refusal === "raise-throws") {
+        const spy = spyOn(unservedRewriteStore, "raiseRewriteEpoch").mockImplementationOnce(() => {
+            throw new Error("SQLITE_BUSY: generated busy store at the raise");
+        });
+        return () => spy.mockRestore();
+    }
+    if (refusal === "cas-lost") {
+        const spy = spyOn(unservedRewriteStore, "raiseRewriteEpoch").mockImplementationOnce(
+            () => null,
+        );
+        return () => spy.mockRestore();
+    }
+    return () => {};
+}
+
+interface GenResult {
+    host: string;
+    seed: number;
+    requests: number;
+    refused: number;
+    replayed: number;
+    owedRebuilds: number;
+    maxOwedRun: number;
+    maxServedOwedRun: number;
+    violations: string[];
+    trace: string[];
+}
+
+async function genSequence(
+    host: "opencode1" | "opencode2",
+    seed: number,
+    steps: number,
+): Promise<GenResult> {
+    const r = genRng(seed);
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
+    const s: Session = session(host, `gen-${host}-${seed}`, { memory: true });
+    const trace: string[] = [];
+    const unboundSigs = new Set<string>();
+    const passBound = new Map<number, boolean>();
+    let bound = true;
+    let sig = 0;
+    let requests = 0;
+    let refused = 0;
+    let replayed = 0;
+    let owedRebuilds = 0;
+    let owedRun = 0;
+    let maxOwedRun = 0;
+    let servedOwedRun = 0;
+    let maxServedOwedRun = 0;
+    const servedOwedRepeats: string[] = [];
+    const userIds: string[] = [];
+    const callIds: string[] = [];
+    const addUser = (text: string) => {
+        s.user(text);
+        userIds.push(`u${userIds.length}`);
+    };
+    try {
+        addUser(`seed question ${seed}: please look at the repository and report`);
+        for (let i = 0; i < steps; i++) {
+            const events = r() < 0.45 ? 0 : r() < 0.7 ? 1 : 2;
+            for (let e = 0; e < events; e++) {
+                const ev = pick([
+                    "drop",
+                    "drop",
+                    "tooldrop",
+                    "flush",
+                    "flush",
+                    "restart",
+                    "restart",
+                    "memory",
+                    "usage",
+                    "usage",
+                    "usage",
+                    "forget",
+                    "clearhead",
+                    "model",
+                    "compact",
+                    "note",
+                ] as const);
+                if (GEN_SKIP.has(ev)) continue;
+                try {
+                    if (ev === "drop") {
+                        const tags = getTagsBySession(s.db, s.sessionId).filter(
+                            (t) => t.type === "message" && t.status === "active",
+                        );
+                        if (tags.length) {
+                            const t = pick(tags);
+                            queuePendingOp(s.db, s.sessionId, t.tagNumber, "drop");
+                            trace.push(`${i}:drop#${t.tagNumber}`);
+                        }
+                    } else if (ev === "tooldrop") {
+                        const tags = getTagsBySession(s.db, s.sessionId).filter(
+                            (t) => t.type === "tool" && t.status === "active",
+                        );
+                        if (tags.length) {
+                            const t = pick(tags);
+                            queuePendingOp(s.db, s.sessionId, t.tagNumber, "drop");
+                            trace.push(`${i}:tooldrop#${t.tagNumber}`);
+                        }
+                    } else if (ev === "flush") {
+                        trace.push(`${i}:flush(${s.flush().slice(0, 20)})`);
+                    } else if (ev === "restart") {
+                        s.restart();
+                        trace.push(`${i}:restart`);
+                    } else if (ev === "memory") {
+                        s.editMemory(`generated directive ${seed}-${i}`);
+                        trace.push(`${i}:memory`);
+                    } else if (ev === "usage") {
+                        const u = pick([30, 30, 30, 70, 82, 90, 92] as const);
+                        s.setUsage(u);
+                        trace.push(`${i}:usage${u}`);
+                    } else if (ev === "forget") {
+                        s.forgetLastGood();
+                        trace.push(`${i}:forgetLkg`);
+                    } else if (ev === "clearhead") {
+                        s.clearHead();
+                        trace.push(`${i}:clearHead`);
+                    } else if (ev === "model") {
+                        bound = !bound;
+                        s.setModel(bound ? MODEL : GEN_UNBOUND);
+                        trace.push(`${i}:model=${bound ? "bound" : "unbound"}`);
+                    } else if (ev === "compact" && host === "opencode2") {
+                        const staged = stageManualBaseline(s.db, s.sessionId, () => {
+                            s.db
+                                .prepare(
+                                    "UPDATE session_meta SET cached_m1_bytes = ? WHERE session_id = ?",
+                                )
+                                .run(
+                                    Buffer.from(
+                                        `<session-history-since>compacted by the host ${i}</session-history-since>`,
+                                    ),
+                                    s.sessionId,
+                                );
+                            return "summary";
+                        });
+                        staged.commit();
+                        noteHostCheckpointCommit(s.sessionId, staged.headCommit());
+                        requestPendingMaterialization(s.pending, s.sessionId, "host_compaction");
+                        trace.push(`${i}:compact`);
+                    } else if (ev === "note") {
+                        addNote(s.db, "session", {
+                            sessionId: s.sessionId,
+                            content: `generated note ${i}`,
+                        });
+                        onNoteTrigger(s.db, s.sessionId, "todos_complete" as never);
+                        trace.push(`${i}:note`);
+                    }
+                } catch (error) {
+                    trace.push(
+                        `${i}:${ev}-threw(${String((error as Error).message).slice(0, 40)})`,
+                    );
+                }
+            }
+            const refusal: GenRefusal = r() < 0.3 ? pick(GEN_REFUSALS) : "none";
+            const restore = genArm(s, refusal);
+            passBound.set(s.passNumber + 1, bound);
+            let result: Awaited<ReturnType<Session["pass"]>>;
+            try {
+                result = await s.pass();
+            } finally {
+                restore();
+            }
+            const owedLine = s.logs.some((l) => /saved change not yet served: rebuilding/.test(l));
+            if (result.messages && owedLine && !s.logs.some((l) => /lkg_replay_served/.test(l))) {
+                servedOwedRun++;
+                maxServedOwedRun = Math.max(maxServedOwedRun, servedOwedRun);
+                if (servedOwedRun > 1) servedOwedRepeats.push(`${seed}@${i}`);
+            } else if (result.messages) servedOwedRun = 0;
+            if (owedLine) {
+                owedRebuilds++;
+                owedRun++;
+                maxOwedRun = Math.max(maxOwedRun, owedRun);
+            } else if (result.messages) owedRun = 0;
+            const replay = s.logs.some((l) => /lkg_replay_served/.test(l));
+            if (!result.messages) refused++;
+            else if (replay) replayed++;
+            trace.push(
+                `${i}:pass${s.passNumber}[${refusal}] ${result.messages ? (replay ? "replay" : `served bust=${result.bust}`) : "REFUSED"}${owedLine ? " owed" : ""} sigs=${result.messages ? signedSignatures(result.messages).join(",") : "-"}`,
+            );
+            if (!result.messages) continue;
+            requests++;
+            const o = r();
+            if (o < 0.45) {
+                sig++;
+                if (!bound) unboundSigs.add(`sig-${sig}`);
+                s.step(sig, pick([200, 4000, 20000] as const));
+                // The host records the model that answered with the reply's usage.
+                observedModel(s, bound ? MODEL : GEN_UNBOUND);
+                callIds.push(`call-${sig}`);
+                trace.push(`${i}:step sig-${sig}`);
+            } else if (o < 0.75) {
+                s.reply(`answer ${i}`);
+                // The host records the model that answered with the reply's usage.
+                observedModel(s, bound ? MODEL : GEN_UNBOUND);
+                addUser(`follow-up ${i}: continue with the next part of the task`);
+                trace.push(`${i}:reply+user`);
+            }
+        }
+    } finally {
+        resetLkgSlotsForTest();
+        closeDatabase();
+        for (const dir of tempDirs) cleanupTestTempDir(dir);
+        tempDirs.length = 0;
+    }
+    const violations = s.problems.filter((p) => {
+        const m = /^pass (\d+): (sig-\d+):/.exec(p);
+        if (!m) return true;
+        if (unboundSigs.has(m[2]!)) return false;
+        return passBound.get(Number(m[1])) !== false;
+    });
+    if (servedOwedRepeats.length)
+        console.log(`GENOWEDREPEAT ${JSON.stringify({ host, seed, servedOwedRepeats, trace })}`);
+    return {
+        host,
+        seed,
+        requests,
+        refused,
+        replayed,
+        owedRebuilds,
+        maxOwedRun,
+        maxServedOwedRun,
+        violations,
+        trace,
+    };
+}
+
+describe("generated sequences that once sent kept thinking behind a changed head (OpenCode)", () => {
+    // OpenCode 1 seed 173: thinking born on a prefix-bound model, a switch to a
+    // model that is not, a head change served there, and the switch back.
+    for (const [host, seed] of [["opencode1", 173]] as const)
+        it(`${host} seed ${seed}: no served request shows changed bytes in front of kept thinking`, async () => {
+            const result = await genSequence(host, seed, 30);
+            expect(result.requests).toBeGreaterThan(0);
+            expect(result.violations, result.trace.join("\n")).toEqual([]);
+        }, 60_000);
+});
+
+// Lets every compare-and-swap of a replay-document write lose for the
+// duration of `run`, as other writers of the document winning every race would.
+function withLostReplayCas<T>(db: Session["db"], run: () => T): T {
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+        const statement = prepare(sql);
+        if (
+            !/SET trailing_blank_decisions = \? WHERE session_id = \? AND trailing_blank_decisions IS \?/.test(
+                sql,
+            )
+        )
+            return statement;
+        return new Proxy(statement, {
+            get: (target, key) =>
+                key === "run"
+                    ? () => ({ changes: 0, lastInsertRowid: 0 })
+                    : Reflect.get(target, key),
+        });
+    }) as typeof db.prepare;
+    try {
+        return run();
+    } finally {
+        db.prepare = prepare as typeof db.prepare;
+    }
+}
+
+describe("rule T: what a pass may settle, and a raise that cannot be written (OpenCode)", () => {
+    for (const host of HOSTS)
+        for (const late of ["late-nolkg", "strip-nolkg"] as const)
+            it(`${host}: a permission raise that loses every compare-and-swap ends the pass before any lane saves (then ${late})`, async () => {
+                const s: Session = session(host, `rule-t-cas-${host}-${late}`);
+                s.user("PLAIN DROP SOURCE with enough words to be tagged");
+                await s.pass();
+                s.step(1, 200);
+                s.user("latest question");
+                await s.pass();
+                s.queueDrop("u1");
+                s.setUsage(90);
+                s.forgetLastGood();
+                const original = unservedRewriteStore.raiseRewriteEpoch;
+                let lostRaise = 0;
+                const lost = spyOn(
+                    unservedRewriteStore,
+                    "raiseRewriteEpoch",
+                ).mockImplementationOnce(((
+                    db: Session["db"],
+                    sessionId: string,
+                    byPass?: boolean,
+                ) => {
+                    lostRaise++;
+                    return withLostReplayCas(db, () => original(db, sessionId, byPass));
+                }) as never);
+                const restore = late === "late-nolkg" ? failLate() : failThinkingStrip();
+                let refusedPass: Awaited<ReturnType<Session["pass"]>>;
+                try {
+                    refusedPass = await s.pass();
+                } finally {
+                    restore();
+                    lost.mockRestore();
+                }
+                expect(lostRaise).toBe(1);
+                expect(refusedPass.messages).toBeNull();
+                // Nothing after the raise ran: the queued drop is still queued.
+                expect(
+                    getTagsBySession(s.db, s.sessionId).some((t) => t.status === "dropped"),
+                ).toBe(false);
+                s.setUsage(30);
+                await s.pass();
+                await s.pass();
+                expect(s.problems).toEqual([]);
+                resetLkgSlotsForTest();
+                closeDatabase();
+            }, 30_000);
+
+    for (const host of HOSTS)
+        for (const where of ["another process", "this process"] as const)
+            it(`${host}: a /ctx-flush from ${where} that lands before the pass's permission raise is not settled by it`, async () => {
+                const s: Session = session(
+                    host,
+                    `rule-t-flush-mid-${host}-${where.replace(" ", "-")}`,
+                );
+                s.user("PLAIN DROP SOURCE with enough words to be tagged");
+                await s.pass();
+                s.step(1, 200);
+                s.user("latest question");
+                const warm = await s.pass();
+                expect(signedSignatures(warm.messages ?? [])).toEqual(["sig-1"]);
+                const target = getTagsBySession(s.db, s.sessionId).find(
+                    (row) => row.type === "message" && row.messageId.startsWith("u1:"),
+                );
+                if (!target) throw new Error("no tag for the first user message");
+                // The pass gets permission from the force band. The flush runs at
+                // the pass's own permission raise: after the pass read the
+                // session's tags and counters, just before its raise is written.
+                s.setUsage(92);
+                const original = unservedRewriteStore.raiseRewriteEpoch;
+                let gateRan = 0;
+                const gate = spyOn(unservedRewriteStore, "raiseRewriteEpoch").mockImplementation(((
+                    ...args: Parameters<typeof original>
+                ) => {
+                    if (gateRan++ === 0) {
+                        queuePendingOp(s.db, s.sessionId, target.tagNumber, "drop");
+                        if (where === "another process") executeFlushCounted(s.db, s.sessionId);
+                        else s.flush();
+                    }
+                    return original(...args);
+                }) as never);
+                let during: Awaited<ReturnType<Session["pass"]>>;
+                try {
+                    during = await s.pass();
+                } finally {
+                    gate.mockRestore();
+                }
+                expect(gateRan).toBeGreaterThan(0);
+                // The gated pass is the flush's owed rebuild: no kept thinking.
+                expect(during.messages).not.toBeNull();
+                expect(signedSignatures(during.messages ?? [])).toEqual([]);
+                s.step(2, 200);
+                s.setUsage(30);
+                await s.pass();
+                await s.pass();
+                await s.pass();
+                expect(s.problems).toEqual([]);
+                resetLkgSlotsForTest();
+                closeDatabase();
+            }, 30_000);
+
+    it("opencode2: a head raise this process remembers stops covering new heads once another process settled it", async () => {
+        const s: Session = session("opencode2", "rule-t-stale-head", { memory: true });
+        s.user("PLAIN DROP SOURCE with enough words to be tagged");
+        await s.pass();
+        s.step(1, 200);
+        s.user("latest question");
+        await s.pass();
+        // A pass writes a new head (a memory fold) and is refused right after
+        // the head write: the raise stays remembered in this process.
+        s.editMemory("a directive added before the refusal");
+        s.forgetLastGood();
+        const atHead = spyOn(unservedRewriteStore, "peekHeadWriteRaise").mockImplementationOnce(
+            () => {
+                throw new Error("refused after the head write");
+            },
+        );
+        try {
+            await s.pass();
+        } finally {
+            atHead.mockRestore();
+        }
+        const remembered = unservedRewriteStore.peekHeadWriteRaise(s.sessionId);
+        expect(remembered).toBeDefined();
+        // Another process (nothing remembered there) serves the owed rebuild
+        // and settles it.
+        const take = spyOn(unservedRewriteStore, "takeHeadWriteRaise").mockImplementation(
+            () => undefined,
+        );
+        const peek = spyOn(unservedRewriteStore, "peekHeadWriteRaise").mockImplementation(
+            () => undefined,
+        );
+        try {
+            await s.pass();
+        } finally {
+            take.mockRestore();
+            peek.mockRestore();
+        }
+        expect(readUnservedRewrite(s.db, s.sessionId).owed).toBe(false);
+        s.step(2, 200);
+        // Back in this process: the /compact hook commits a new head.
+        const staged = stageManualBaseline(s.db, s.sessionId, () => {
+            s.db
+                .prepare("UPDATE session_meta SET cached_m1_bytes = ? WHERE session_id = ?")
+                .run(
+                    Buffer.from(
+                        "<session-history-since>compacted by the host</session-history-since>",
+                    ),
+                    s.sessionId,
+                );
+            return "summary";
+        });
+        staged.commit();
+        expect(readUnservedRewrite(s.db, s.sessionId).owed).toBe(true);
+        s.restart();
+        await s.pass();
+        expect(s.problems).toEqual([]);
+        resetLkgSlotsForTest();
+        closeDatabase();
+    }, 30_000);
 });
