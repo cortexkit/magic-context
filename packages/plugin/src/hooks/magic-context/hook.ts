@@ -697,6 +697,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         historyBudgetPercentage: deps.config.history_budget_percentage,
         executeThresholdPercentage: deps.config.execute_threshold_percentage,
         executeThresholdTokens: deps.config.execute_threshold_tokens,
+        language: deps.config.language,
         historianTimeoutMs: bootHistorian.timeoutMs,
         historianModel: bootHistorian.model,
         historianContextLimit: bootHistorian.contextLimit,

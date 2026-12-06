@@ -13,9 +13,14 @@ export function createV2EmbeddingScope(initialProject?: string) {
     };
     if (initialProject) claim(initialProject);
     return {
-        ensureRegistered(directory: string, db: Database): Promise<void> {
+        ensureRegistered(
+            directory: string,
+            db: Database,
+            options?: { preflightLocalPooling?: boolean },
+        ): Promise<void> {
             if (disposed) return Promise.resolve();
             const registration = ensureProjectRegisteredFromOpenCodeDirectory(directory, db, {
+                ...options,
                 onRegistered: claim,
             });
             pending.add(registration);

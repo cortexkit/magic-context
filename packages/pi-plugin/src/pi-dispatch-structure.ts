@@ -44,6 +44,7 @@ import {
 	piWireRoleDiffers,
 	piWireRoleKind,
 } from "./pi-dispatch-leading-rows";
+import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import {
 	type PiResponsesTextAlternatives,
 	type PiResponsesTextChoices,
@@ -839,16 +840,28 @@ export function piPreparedStructure(
 	messages: readonly unknown[],
 	model?: PiChatHistoryModel,
 	host: PiDispatchHost = "omp",
+	ompHostVersion?: string,
 ): PiPreparedStructure | undefined {
-	return buildPiPreparedStructure(messages, model, undefined, host);
+	return buildPiPreparedStructure(
+		messages,
+		model,
+		undefined,
+		host,
+		ompHostVersion,
+	);
 }
 
-/** Prepare the returned OMP messages and their dispatch receipt in one walk. */
+/**
+ * Prepare the returned OMP messages and their dispatch receipt in one walk.
+ * `ompHostVersion` is the running Oh My Pi's version, for the rows whose
+ * conversion changed between host versions; unreadable means a current host.
+ */
 export function preparePiDispatch<T>(
 	messages: T[],
 	model: PiChatHistoryModel | undefined,
 	omp: boolean,
 	cwd?: string,
+	ompHostVersion?: string,
 ): {
 	messages: T[];
 	structure: PiPreparedStructure | undefined;
@@ -871,6 +884,7 @@ export function preparePiDispatch<T>(
 				}
 			: undefined,
 		omp ? "omp" : "pi",
+		ompHostVersion,
 	);
 	const reminders = structure && dateReminderPlans.get(structure);
 	if (reminders) reminders.cwd = cwd;
@@ -888,6 +902,7 @@ function buildPiPreparedStructure(
 	model?: PiChatHistoryModel,
 	prepareUser?: (index: number, source: Record<string, unknown>) => void,
 	host: PiDispatchHost = "omp",
+	ompHostVersion?: string,
 ): PiPreparedStructure | undefined {
 	if (!messages.length || messages.length > MAX_MESSAGES) return undefined;
 	for (let index = 0; index < messages.length; index++) {
@@ -897,7 +912,11 @@ function buildPiPreparedStructure(
 	}
 	const projectedMessages = projectMissingToolResults(
 		model?.api && host === "omp"
-			? piAgentHistory(messages, model.api)
+			? piAgentHistory(
+					piOmpVoiceRows(messages, ompHostVersion),
+					model.api,
+					ompHostVersion,
+				)
 			: messages,
 		model,
 		host,

@@ -62,7 +62,9 @@ export async function runEmbedHistoryDrain(
     let sessionProjectIdentity: string;
     let outcome: Awaited<ReturnType<typeof embedSessionCompartmentChunks>>;
     try {
-        await ensureProjectRegisteredFromOpenCodeDirectory(directory, deps.db);
+        await ensureProjectRegisteredFromOpenCodeDirectory(directory, deps.db, {
+            preflightLocalPooling: true,
+        });
         const identity = resolveProjectIdentityForSession(directory, deps.allowHomeProject);
         if (!identity) return "No project identity is bound for the home directory.";
         sessionProjectIdentity = identity;

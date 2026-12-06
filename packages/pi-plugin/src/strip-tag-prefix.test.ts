@@ -4,6 +4,7 @@ import {
 	stripPersistedAssistantText,
 } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
 import {
+	ompHookCleanedText,
 	registerOmpAssistantMessageStrip,
 	strippedAssistantContent,
 	stripTagPrefixFromAssistantMessage,
@@ -315,5 +316,24 @@ describe("Oh My Pi assistant_message strip", () => {
 		expect(register(() => false)({ message: tagged })).toBeUndefined();
 		expect(register()(null)).toBeUndefined();
 		expect(strippedAssistantContent("§4§ legacy string")).toBeUndefined();
+	});
+
+	it("a part that is only copied notation: emptied for Anthropic, kept for every other provider", () => {
+		// The request check reads an unsigned block through this same cleanup
+		// (`ompHookCleanedText`), so the provider rule must hold there too.
+		const notationOnly = "§5§ ";
+		const reply = (provider: string) => ({
+			role: "assistant",
+			provider,
+			content: [{ type: "text", text: notationOnly, textSignature: "sig" }],
+		});
+		expect(ompHookCleanedText(notationOnly, "anthropic")).toBe("");
+		expect(register()({ message: reply("anthropic") })?.content).toEqual([
+			{ type: "text", text: "", textSignature: "sig" },
+		]);
+		for (const provider of ["openai", "gateway", "unknown", ""]) {
+			expect(ompHookCleanedText(notationOnly, provider)).toBe(notationOnly);
+			expect(register()({ message: reply(provider) })).toBeUndefined();
+		}
 	});
 });

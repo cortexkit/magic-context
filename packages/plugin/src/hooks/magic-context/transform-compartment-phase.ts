@@ -125,6 +125,8 @@ interface RunCompartmentPhaseArgs {
     resolvedSessionId: string;
     historianChunkTokens: number;
     historyBudgetTokens?: number;
+    /** User-level output language for historian prose; undefined keeps the model's mirroring behavior. */
+    language?: string;
     historianTimeoutMs?: number;
     historianModel?: ModelInput;
     historianContextLimit?: number;
@@ -492,6 +494,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             recoveryTriggerReason,
             currentContextLimit: args.boundaryContextLimit,
             historyBudgetTokens: args.historyBudgetTokens,
+            language: args.language,
             historianTimeoutMs: args.historianTimeoutMs,
             model: args.historianModel,
             historianContextLimit: args.historianContextLimit,
@@ -730,6 +733,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     reportDrainSkip: args.reportDrainSkip,
                     currentContextLimit: args.boundaryContextLimit,
                     historyBudgetTokens: args.historyBudgetTokens,
+                    language: args.language,
                     historianTimeoutMs: args.historianTimeoutMs,
                     model: args.historianModel,
                     historianContextLimit: args.historianContextLimit,

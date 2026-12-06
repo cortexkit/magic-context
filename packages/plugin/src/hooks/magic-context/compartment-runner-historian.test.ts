@@ -9,7 +9,7 @@ import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/mod
 import { recordPromptSessionError } from "../../shared/prompt-async-transport";
 import { startSqliteRetryClock } from "../../shared/sqlite-busy-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
+import { COMPARTMENT_AGENT_SYSTEM_PROMPT, historianSystem } from "./compartment-prompt";
 import {
     resolveHiddenCompletionExecutor,
     runValidatedHistorianPass,
@@ -108,6 +108,50 @@ test("historian ledger distinguishes empty, reasoning-only, length-capped and va
         expect(rows[0]?.status).toBe(item.expected);
         if (item.expected === "empty") expect(rows[0]?.error).toBeTruthy();
     }
+});
+
+test("historian pass carries the user language into its system prompt", async () => {
+    const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-language-"));
+    tempDirs.push(directory);
+    process.env.XDG_DATA_HOME = directory;
+    const db = openDatabase();
+    let system = "";
+    const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const executor: HiddenCompletionExecutor = {
+        capabilities: { tools: false, harness: "opencode" },
+        open: async (run) => {
+            system = run.system;
+            return { id: "child-language", childSessionId: "child-language" };
+        },
+        attempt: async () => {},
+        collect: async () => ({
+            text: '<output><compartment start="1" end="1" title="History"><p1>Preserve this.</p1></compartment></output>',
+            reasoning: null,
+            lengthCapped: false,
+            usage,
+        }),
+        close: async () => {},
+    };
+
+    await runValidatedHistorianPass({
+        client: undefined,
+        hiddenCompletionExecutor: executor,
+        db,
+        parentSessionId: "parent-language",
+        sessionDirectory: directory,
+        prompt: "Messages 1-1:\n1: U: preserve this",
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "language",
+        language: "zh",
+    });
+
+    // The historian prompt is built by historianSystem, which also adds the
+    // line that keeps quoted user text in its source language (as Pi does).
+    expect(system).toBe(historianSystem(false, "zh"));
+    expect(system?.split("## Output language")).toHaveLength(2);
+    expect(system?.split("Write human-readable prose you author in: Chinese")).toHaveLength(2);
 });
 
 test("OpenCode 1 records the configured model and session.error when a child has no assistant", async () => {

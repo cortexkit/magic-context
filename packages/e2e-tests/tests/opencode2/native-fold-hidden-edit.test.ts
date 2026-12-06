@@ -300,6 +300,7 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
         const wire = (value: unknown) => JSON.stringify(value, (key, item) => key === "cache_control" ? undefined : item);
         const hostVersion = spawnSync(CLI, ["--version"], { encoding: "utf8", env: fixture.env }).stdout.trim();
         const deltas = hostUsesCatalogDeltas(hostVersion);
+        const catalogShowsNamespaceCounts = Bun.semver.satisfies(host.version, ">=2.4.5");
         const served: Record<string, number> = {};
         const updates: Record<string, string[]> = {};
         const record = (key: string, request: { body: { input?: unknown } }) => {
@@ -423,7 +424,13 @@ test(`MCP catalog replay keeps the newest restatement or the ordered deltas acro
                 expect(body).not.toContain(notice);
             expect(body).toContain("# Code Mode");
             expect(body).toContain("STABLE_SERVER_GUIDANCE");
-            expect(body).toContain("lookup_00");
+            // Starting in OpenCode 2.4.5, the catalog lists each fixture server and its tool count instead of expanding its tools inline.
+            if (catalogShowsNamespaceCounts) {
+                expect(body).toContain("- stable (60 tools, none shown)");
+                expect(body.includes("- toggle (1 tool, none shown)")).toBe(endConnected);
+            } else {
+                expect(body).toContain("lookup_00");
+            }
             // The catalog lists the toggle server's tool: with its description
             // on hosts that show it, as a namespace entry where the catalog is
             // partial ("- toggle (1 tool, none shown)" on 2.4.3).

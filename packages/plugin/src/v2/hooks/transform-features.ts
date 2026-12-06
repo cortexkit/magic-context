@@ -69,7 +69,9 @@ export function createV2AutoEmbedSession(
                 db: deps.db,
                 projectIdentity,
                 ensureRegistered: async () => {
-                    await ensureProjectRegistered(directory, deps.db);
+                    await ensureProjectRegistered(directory, deps.db, {
+                        preflightLocalPooling: true,
+                    });
                     deps.onDirectoryResolved?.(sessionId, directory);
                 },
             },

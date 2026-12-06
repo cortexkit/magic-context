@@ -479,8 +479,9 @@ export async function oc2ContextFixture(
             return draft;
         },
         /** A pass whose refusal is returned rather than thrown. */
-        async attempt() {
+        async attempt(editInput?: (draft: SessionContext) => void) {
             const draft = inputDraft();
+            editInput?.(draft);
             const inputIds = draft.messages.flatMap((message) => (message.id ? [message.id] : []));
             const input = structuredClone(draft.messages);
             const before = logs.mock.calls.length;
@@ -541,8 +542,9 @@ export async function oc2ContextFixture(
          * background after a high-usage reply. Nothing is stored and nothing
          * is cut; the hook's answer is returned.
          */
-        async prepareCompaction() {
+        async prepareCompaction(editInput?: (draft: SessionContext) => void) {
             const draft = structuredClone(lastDraft ?? inputDraft());
+            editInput?.(draft);
             await hooks.get("compaction")!(draft);
             return draft.result;
         },

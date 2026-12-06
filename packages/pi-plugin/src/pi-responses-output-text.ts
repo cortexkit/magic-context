@@ -36,3 +36,10 @@ export function concatenateOutputText(
 	}
 	return texts.join("");
 }
+
+const DROP_PLACEHOLDER = /^\[dropped §\d+§\]$/u;
+
+/** The exact text a dropped part is sent as: `[dropped §N§]` and nothing else. */
+export function isPiDropPlaceholder(text: string): boolean {
+	return DROP_PLACEHOLDER.test(text);
+}

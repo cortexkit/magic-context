@@ -569,18 +569,56 @@ describe("explicit shared storage resolution", () => {
 
         expect(db).not.toBeNull();
         expect(openDatabase({ busyTimeoutMs: 0 })).toBe(db);
-        expect(processListProbeCalls).toHaveLength(3);
-        expect(processListProbeCalls[0]).toBe("ps -axo pid=,command=");
-        expect(processListProbeCalls.slice(1)).toHaveLength(2);
-        expect(
-            processListProbeCalls.slice(1).every((call) => /^ps -o ppid= -p \d+$/.test(call)),
-        ).toBe(true);
+        // A fresh store has nothing for the migration guard to protect, so the
+        // first open reads no process list (the used-store case is below).
+        expect(processListProbeCalls).toEqual([]);
         const timeout = db!.prepare("PRAGMA busy_timeout").get() as { timeout: number };
         expect(timeout.timeout).toBe(0);
         const dbPath = join(override, "shared", "context.db");
         expect(existsSync(dbPath)).toBe(true);
         expect(statSync(join(override, "shared")).mode & 0o777).toBe(0o700);
         expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+        closeDatabase();
+    });
+
+    it("runs the machine-wide Pi process probe once when an absolute override holds a used store", () => {
+        if (process.platform === "win32") return;
+        const override = makeTempDir("storage-db-explicit-used-");
+        process.env.MAGIC_CONTEXT_TEST_DATA_DIR = "";
+        process.env.NODE_ENV = "development";
+        process.env.XDG_DATA_HOME = override;
+        process.env.MAGIC_CONTEXT_STORAGE_DIR = join(override, "shared");
+        // A store an older build has used: current schema with the newest
+        // upstream migration removed, so this open has one to apply.
+        openDatabase();
+        closeDatabase();
+        const used = new Database(join(override, "shared", "context.db"));
+        used.prepare("DELETE FROM schema_migrations WHERE version = ?").run(
+            LATEST_SUPPORTED_VERSION,
+        );
+        used.exec("DROP TABLE single_store_state");
+        closeQuietly(used);
+        __setRpcDiscoveryFsForTests({
+            readdirSync: (_path, options) => (options?.withFileTypes ? [] : []),
+        });
+        const processListProbeCalls: string[] = [];
+        __setRpcIdentityTestHooks({
+            processListExecFileSync: ((file: unknown, args?: readonly unknown[]) => {
+                processListProbeCalls.push([String(file), ...(args ?? []).map(String)].join(" "));
+                return "";
+            }) as typeof execFileSync,
+        });
+
+        const db = openDatabase({ busyTimeoutMs: 0 });
+
+        expect(db).not.toBeNull();
+        expect(openDatabase({ busyTimeoutMs: 0 })).toBe(db);
+        expect(processListProbeCalls).toHaveLength(3);
+        expect(processListProbeCalls[0]).toBe("ps -axo pid=,command=");
+        expect(processListProbeCalls.slice(1)).toHaveLength(2);
+        expect(
+            processListProbeCalls.slice(1).every((call) => /^ps -o ppid= -p \d+$/.test(call)),
+        ).toBe(true);
         closeDatabase();
     });
 });
@@ -1048,6 +1086,15 @@ describe("storage-db", () => {
             const dbPath = join(isolatedRoot, "profile", "context.db");
             const portDir = join(dirname(dbPath), "rpc", "test-project");
             mkdirSync(portDir, { recursive: true });
+            // A store an older build has used: it holds a ledger with a row. Only a
+            // store that holds no tables, read under its write lock, opens without
+            // the guard (storage-db-new-store-guard.test.ts).
+            const used = new Database(dbPath);
+            used.exec(`
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                INSERT INTO schema_migrations(version) VALUES (${LATEST_SUPPORTED_VERSION - 1});
+            `);
+            closeQuietly(used);
             writeFileSync(
                 join(portDir, `port-${process.pid}.json`),
                 JSON.stringify({ port: 43123, pid: process.pid, started_at: 1_200_000 }),
@@ -1056,11 +1103,11 @@ describe("storage-db", () => {
 
             expect(openDatabase(dbPath)).toBeNull();
             expect(getMigrationOnOpenRefusal()).toMatchObject({
-                persistedVersion: 0,
+                persistedVersion: LATEST_SUPPORTED_VERSION - 1,
                 supportedVersion: LATEST_SUPPORTED_VERSION,
                 serverPids: [process.pid],
             });
-            expect(readPersistedVersion(dbPath)).toBe(0);
+            expect(readPersistedVersion(dbPath)).toBe(LATEST_SUPPORTED_VERSION - 1);
         });
 
         it("#when a Windows omp.exe command line has no Pi arc #then allows a pending migration", () => {

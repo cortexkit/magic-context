@@ -1,6 +1,8 @@
 import {
 	type LiftedItemMatch,
 	matchLiftedMessage,
+	matchLiftedReplyWithoutText,
+	matchLiftedSpanAcrossItems,
 } from "./lifted-reasoning-pi";
 import {
 	hookCleanedTextMatchesBlock,
@@ -210,13 +212,28 @@ export function piResponsesAssistantTexts(
 		!Array.isArray(payload.items)
 	)
 		return texts;
-	// Codex rejects hidden-only native replay, then sanitizes its block fallback
-	// too. Empty output_text parts need not bind one-to-one to prepared blocks:
+	// Oh My Pi never replays a turn whose stored items hold no visible output
+	// (only reasoning and white-space messages), whether the request replays
+	// stored items (warm) or rebuilds turns from their blocks (cold): its replay
+	// sanitizer returns nothing for such a hidden-empty turn, and the turn is
+	// rebuilt from its blocks through a fallback sanitizer that drops every
+	// message without visible text. Codex does the same. The rule is the same
+	// in every version read: pi-ai utils.ts
+	// sanitizeOpenAIResponsesAssistantHistoryItemsForReplay and
+	// sanitizeOpenAIResponsesAssistantFallbackItemsForReplay, used by
+	// buildResponsesInput in openai-shared.ts (17.1.7 :1679-1740, 18.2.6
+	// :2058-2128, 18.19.0 :2370-2475, 19.4.3 :2502-2609). Another model
+	// receives the rebuilt white-space message and never reaches this point.
+	// Empty output_text parts need not bind one-to-one to prepared blocks:
 	// neither representation produces a visible row. Include demoted thinking in
 	// the visible check so reasoning converted into text is not treated as blank.
 	if (
 		host === "omp" &&
-		model.api === "openai-codex-responses" &&
+		[
+			"openai-responses",
+			"azure-openai-responses",
+			"openai-codex-responses",
+		].includes(model.api ?? "") &&
 		texts.every((text) => !/\S/u.test(JSON.parse(text)[0])) &&
 		payload.items.every((value) => {
 			const item = object(value);
@@ -269,8 +286,45 @@ export function piResponsesAssistantTexts(
 	// rebuilt forms differ from the native one in their number of rows.
 	let severalBlocks = false;
 	let lifted: readonly LiftedItemMatch[] | undefined | null = null;
+	let liftedReply: LiftedItemMatch | undefined | null = null;
+	// Set when the stored text is read as lifted reasoning of a message with no
+	// text block: only a warm request sends it.
+	let liftedOnly = false;
+	// Set when a white-space-only text block's stored item was left out of the
+	// native replay below.
+	let blankSkipped = false;
 	let nativeChoices: Map<number, readonly string[]> | undefined;
 	let rebuiltChoices: Map<number, readonly string[]> | undefined;
+	const storedItems: unknown[] = payload.items;
+	// A model that opened an inline reasoning tag in one stored message item
+	// and did not close it there: Oh My Pi keeps the span open into the next
+	// item and may append a provider summary to the open block, so neither
+	// reading above can bind the items (see `matchLiftedSpanAcrossItems`).
+	// Tried only where the loop below gives up on an item, so a reply either
+	// reading accepts never gets here. A warm request sends every stored
+	// message item; a cold one rebuilds the visible blocks only. That is the
+	// same pair of whole-request plans as a reply with no text block.
+	const acrossItems = (): readonly string[] | undefined => {
+		if (!allowUnsigned) return undefined;
+		const reading = matchLiftedSpanAcrossItems(
+			message.content as unknown[],
+			storedItems,
+		);
+		if (!reading) return undefined;
+		const rows: string[] = [];
+		for (const match of reading.matches) {
+			const itemPhase = object(storedItems[match.itemIndex])?.phase;
+			if (!readablePhase(itemPhase)) return undefined;
+			rows.push(textIdentity(wellFormed(match.itemText), itemPhase));
+		}
+		if (alternatives) {
+			alternatives.primaryChoices = undefined;
+			alternatives.rebuiltChoices = typedChoices;
+			alternatives.fallback = texts;
+			alternatives.cold = piResponsesColdReplayable(storedItems) ? rows : texts;
+		}
+		return rows;
+	};
 	for (let itemIndex = 0; itemIndex < payload.items.length; itemIndex++) {
 		const item = object(payload.items[itemIndex]);
 		if (item?.type === "reasoning") continue;
@@ -290,8 +344,32 @@ export function piResponsesAssistantTexts(
 		if (!Array.isArray(item.content)) return texts;
 		if (item.content.length === 0) continue;
 		const text = concatenateOutputText(item.content);
+		// A model that writes its reasoning inline and then calls a tool with
+		// nothing visible in between leaves a message with no text block at all,
+		// while the stored reply keeps a message item with the original text
+		// (`<think>R</think>`), which every warm request sends. Accept that text
+		// only as the message's lifted reasoning written back out (see
+		// `matchLiftedReplyWithoutText`). A cold rebuild sends no text for it,
+		// which the fallback plan below keeps.
+		if (blocks.length === 0) {
+			if (!allowUnsigned || text === undefined) return texts;
+			if (liftedReply === null)
+				liftedReply = matchLiftedReplyWithoutText(
+					message.content,
+					payload.items,
+				);
+			if (!liftedReply) return acrossItems() ?? texts;
+			liftedOnly = true;
+			output = true;
+			replay.push(textIdentity(wellFormed(text), phase));
+			continue;
+		}
 		const block = blocks[bound];
-		if (!block || text === undefined) return texts;
+		// No text block left for this item: an earlier item took them all, as
+		// when visible text and an inline reasoning tag that is not closed yet
+		// share the first item and the next item holds only the rest of that
+		// reasoning.
+		if (!block || text === undefined) return acrossItems() ?? texts;
 		let signature: Record<string, unknown> | undefined;
 		try {
 			if (typeof block.textSignature === "string")
@@ -314,15 +392,31 @@ export function piResponsesAssistantTexts(
 		// with this item's id. They are always blocks[bound] onward: the match
 		// needs every text block signed and each id and phase to form one
 		// contiguous run naming one item, and every earlier item consumed only
-		// blocks carrying its own id and phase.
+		// blocks carrying its own id and phase. A block with no signature at all
+		// lost it to Oh My Pi's assistant-message hook; when the reading binds
+		// such blocks to the one stored message item, the item stands for all
+		// of them in the same way, and the turn offers the same two
+		// whole-request plans as any unsigned block (the stored item replayed,
+		// or the blocks rebuilt; see the end of this function).
 		let blockCount = 1;
-		if (!signed && identityMatches && allowUnsigned) {
+		const noSignature = !("textSignature" in block);
+		if (!signed && (identityMatches || noSignature) && allowUnsigned) {
 			if (lifted === null)
-				lifted = matchLiftedMessage(message.content, payload.items);
+				lifted = matchLiftedMessage(
+					message.content,
+					payload.items,
+					typeof message.provider === "string" ? message.provider : undefined,
+				);
 			const match = lifted?.find((entry) => entry.itemIndex === itemIndex);
-			if (match) {
+			// One unsigned block that holds no lifted span is left to the
+			// single-block relation below (`hookCleanedTextMatchesBlock`), as before.
+			if (
+				match &&
+				(identityMatches || match.textBlocks.length > 1 || match.spans.size > 0)
+			) {
 				signed = true;
 				blockCount = match.textBlocks.length;
+				if (match.pieces) unsigned = true;
 			}
 		}
 		if (blockCount > 1) {
@@ -355,11 +449,14 @@ export function piResponsesAssistantTexts(
 				(!droppedPlaceholder &&
 					!hookCleanedTextMatchesBlock(text, block.text as string))
 			)
-				return texts;
+				return acrossItems() ?? texts;
 			unsigned = true;
 		}
 		const blockIndex = bound++;
-		if (!/\S/u.test(text)) continue;
+		if (!/\S/u.test(text)) {
+			blankSkipped ||= allowUnsigned;
+			continue;
+		}
 		output = true;
 		// Phase belongs to the item, not its parts, and still distinguishes entries
 		// with the same visible text.
@@ -414,8 +511,19 @@ export function piResponsesAssistantTexts(
 	//
 	// A stored item that stands for several text blocks is replayed as one row
 	// but rebuilt as one row per block, which per-row choices cannot express;
-	// it offers the same two whole-request plans.
-	if ((unsigned || severalBlocks) && alternatives) {
+	// it offers the same two whole-request plans. So does a message with no
+	// text block whose stored text is its lifted reasoning: replayed as one
+	// row, rebuilt as none.
+	//
+	// A white-space-only text block beside other output (blank lines before a
+	// tool call) is the same: Oh My Pi 18.2.1 and later drop its stored item
+	// from a warm replay (`dropEmptyAssistantMessagesForReplay`, pi-ai
+	// utils.ts), so the native plan has no row for it, while a cold rebuild
+	// sends the block as a message item, which only the block texts hold.
+	if (
+		(unsigned || severalBlocks || liftedOnly || blankSkipped) &&
+		alternatives
+	) {
 		alternatives.fallback = texts;
 		alternatives.cold = piResponsesColdReplayable(payload.items)
 			? replay

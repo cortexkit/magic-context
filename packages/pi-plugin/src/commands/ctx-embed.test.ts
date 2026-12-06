@@ -1,4 +1,10 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+} from "@earendil-works/pi-coding-agent";
 import type { EmbeddingConfig } from "@magic-context/core/config/schema/magic-context";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import type { EmbeddingFailure } from "@magic-context/core/features/magic-context/memory/embedding-failure";
@@ -6,6 +12,13 @@ import type {
 	EmbeddingProvider,
 	EmbeddingPurpose,
 } from "@magic-context/core/features/magic-context/memory/embedding-provider";
+import {
+	__resetLocalEmbeddingPoolingForTests,
+	__setLocalEmbeddingPoolingForTests,
+	getCachedLocalEmbeddingPooling,
+	UNRESOLVED_LOCAL_EMBEDDING_POOLING,
+} from "@magic-context/core/features/magic-context/memory/local-embedding-pooling";
+import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import { backfillMessageFtsRowidMapBatch } from "@magic-context/core/features/magic-context/message-fts-rowid-map";
 import {
@@ -20,10 +33,15 @@ import {
 	embedRunStateBySession,
 } from "@magic-context/core/hooks/magic-context/embed-session-state";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
 import { createTestDb } from "../test-utils.test";
 import {
 	clearPiEmbedSessionState,
 	maybeAutoEmbedPiSession,
+	registerCtxEmbedCommand,
 	runEmbedDrain,
 } from "./ctx-embed";
 
@@ -151,6 +169,71 @@ describe("Pi /ctx-embed progress", () => {
 		autoEmbedAttemptedBySession.clear();
 		_resetProjectEmbeddingRegistryForTests();
 		_setTestProviderFactoryForProject(null);
+	});
+
+	it("only preflights a manual start and still embeds when the metadata fetch fails", async () => {
+		const { dir } = createTestTempDir("pi-embed-offline-");
+		const db = createTestDb();
+		const model = "fixtures/pi-offline-pooling";
+		const sessionId = "pi-manual-offline-pooling";
+		const projectIdentity = resolveProjectIdentity(dir);
+		mkdirSync(join(dir, ".cortexkit"));
+		writeFileSync(
+			join(dir, ".cortexkit", "magic-context.jsonc"),
+			JSON.stringify({ embedding: { provider: "local", model } }),
+		);
+		__setLocalEmbeddingPoolingForTests(
+			model,
+			UNRESOLVED_LOCAL_EMBEDDING_POOLING,
+		);
+		const fetchMetadata = spyOn(globalThis, "fetch").mockRejectedValue(
+			new Error("offline"),
+		);
+		_setTestProviderFactoryForProject(() => new FakeEmbeddingProvider());
+		const registerCommand = mock<ExtensionAPI["registerCommand"]>(() => {});
+		const appendEntry = mock<ExtensionAPI["appendEntry"]>(() => {});
+		try {
+			seedCompartments(db, sessionId, 1);
+			registerCtxEmbedCommand(
+				{ registerCommand, appendEntry } as ExtensionAPI,
+				{
+					db,
+					projectDir: dir,
+					projectIdentity,
+				},
+			);
+			const handler = registerCommand.mock.calls[0][1].handler;
+			const ctx = {
+				cwd: dir,
+				hasUI: false,
+				sessionManager: { getSessionId: () => sessionId },
+			} as ExtensionCommandContext;
+			for (const other of ["", "pause", "invalid"]) await handler(other, ctx);
+			expect(fetchMetadata).not.toHaveBeenCalled();
+
+			await handler("start", ctx);
+
+			expect(fetchMetadata).toHaveBeenCalledTimes(1);
+			expect(getCachedLocalEmbeddingPooling(model)).toMatchObject({
+				status: "unresolved",
+				pooling: "mean",
+			});
+			expect(
+				getEmbeddingCoverageStatus(db, projectIdentity, sessionId),
+			).toMatchObject({
+				session: { total: 1, embedded: 1 },
+			});
+			expect(appendEntry.mock.calls.at(-1)?.[1]).toMatchObject({
+				level: "success",
+				text: "## /ctx-embed\n\nEmbedded 1 compartment of history for semantic search.",
+			});
+		} finally {
+			clearPiEmbedSessionState(sessionId);
+			fetchMetadata.mockRestore();
+			__resetLocalEmbeddingPoolingForTests();
+			closeQuietly(db);
+			cleanupTestTempDir(dir);
+		}
 	});
 
 	it.each([

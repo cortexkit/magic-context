@@ -1,10 +1,15 @@
 /// <reference types="bun-types" />
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import * as localPooling from "../../features/magic-context/memory/local-embedding-pooling";
 import * as projectIdentity from "../../features/magic-context/memory/project-identity";
 import * as registry from "../../features/magic-context/project-embedding-registry";
+import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import * as bootstrap from "../../plugin/embedding-bootstrap";
 import type { Database } from "../../shared/sqlite";
+import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import type { RecompProgress } from "./compartment-runner-types";
 import { runEmbedHistoryDrain } from "./embed-history-runner";
 import { embedRunStateBySession } from "./embed-session-state";
@@ -51,6 +56,51 @@ function deps(progress: Map<string, RecompProgress>) {
 }
 
 describe("runEmbedHistoryDrain", () => {
+    it("starts with legacy mean pooling when the local metadata fetch fails", async () => {
+        const { dir } = createTestTempDir("oc-embed-offline-");
+        const model = "fixtures/oc-offline-pooling";
+        const db = openDatabase(join(dir, "context.db"));
+        writeFileSync(
+            join(dir, "magic-context.jsonc"),
+            JSON.stringify({ embedding: { provider: "local", model } }),
+        );
+        localPooling.__setLocalEmbeddingPoolingForTests(
+            model,
+            localPooling.UNRESOLVED_LOCAL_EMBEDDING_POOLING,
+        );
+        const fetchMetadata = spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+        const embed = spyOn(registry, "embedSessionCompartmentChunks").mockImplementation(
+            async (_db, identity) => {
+                expect(fetchMetadata).toHaveBeenCalledTimes(1);
+                expect(registry.getProjectEmbeddingSnapshot(identity)).toMatchObject({
+                    provider: "local",
+                    historyEnabled: true,
+                });
+                expect(localPooling.getCachedLocalEmbeddingPooling(model)).toMatchObject({
+                    status: "unresolved",
+                    pooling: "mean",
+                });
+                return { status: "done", embedded: 1, total: 1, failed: 0 };
+            },
+        );
+        try {
+            expect(
+                await runEmbedHistoryDrain(
+                    { db, resolveDirectory: () => dir, recompProgressBySession: new Map() },
+                    "oc-offline-pooling-session",
+                ),
+            ).toBe("Embedded 1 compartment of history for semantic search.");
+            expect(embed).toHaveBeenCalledTimes(1);
+        } finally {
+            embed.mockRestore();
+            fetchMetadata.mockRestore();
+            registry._resetProjectEmbeddingRegistryForTests();
+            localPooling.__resetLocalEmbeddingPoolingForTests();
+            closeDatabase();
+            cleanupTestTempDir(dir);
+        }
+    });
+
     it("leaves a failed progress entry, not a running one, when the drain throws", async () => {
         stubProjectResolution();
         const embed = spyOn(registry, "embedSessionCompartmentChunks");

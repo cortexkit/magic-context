@@ -98,6 +98,25 @@ export function resolveOmpHostVersion(): string | undefined {
 	return undefined;
 }
 
+/**
+ * Whether the running Oh My Pi is older than `cutoff`. An unreadable version
+ * counts as current: the cutoffs guard old hosts, and assuming "old" would
+ * disable behavior a current host needs.
+ */
+export function ompVersionBefore(
+	version: string | undefined,
+	cutoff: readonly [number, number, number],
+): boolean {
+	if (version === undefined) return false;
+	const parts = version.split(".").map(Number);
+	for (let index = 0; index < cutoff.length; index++) {
+		const part = parts[index] ?? 0;
+		const bound = cutoff[index] ?? 0;
+		if (part !== bound) return part < bound;
+	}
+	return false;
+}
+
 function packageNameDetection(
 	entries: readonly HostEntry[],
 ): PiHarnessDetection | undefined {

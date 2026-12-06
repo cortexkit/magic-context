@@ -13,6 +13,10 @@ import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
+import {
+    __resetRpcIdentityTestHooks,
+    __setRpcIdentityTestHooks,
+} from "@magic-context/core/shared/rpc-utils";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { loadPiConfig } from "@magic-context/pi-core/config";
 import { parse as parseJsonc } from "comment-json";
@@ -395,6 +399,63 @@ describe("Pi doctor", () => {
         );
         expect(output).toContain("Summary: PASS");
         expect(output).toContain("FAIL 0");
+    });
+
+    it("reports a shared store that holds no tables as new while a Pi process is live", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        // A store that holds no tables, as a first start leaves it before it
+        // creates any.
+        options.deps.openExistingContextDatabase = () => new Database(":memory:");
+        __setRpcIdentityTestHooks({
+            processListExecFileSync: (() =>
+                " 41001 node /opt/node_modules/@mariozechner/pi-coding-agent/dist/cli.js\n") as never,
+        });
+        try {
+            await runDoctor(options);
+
+            const output = prompts.messages.join("\n");
+            expect(output).toContain(
+                `New store: context.db holds no tables yet; this build creates it at v${LATEST_SUPPORTED_VERSION} on first start.`,
+            );
+            expect(output).not.toContain("cannot migrate the shared database");
+            expect(output).not.toContain("PID 41001");
+        } finally {
+            __resetRpcIdentityTestHooks();
+        }
+    });
+
+    it("reports a blocked upgrade for a used shared store at upstream version 0 while a Pi process is live", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        const agentDir = setEnv(root, cwd);
+        writeHealthyFiles(agentDir, cwd);
+        const prompts = new MockPrompts();
+        // The mocked store holds tables but no schema_migrations table, so it
+        // reads as upstream version 0 although it has been used.
+        const options = baseOptions(root, cwd, prompts);
+        __setRpcIdentityTestHooks({
+            processListExecFileSync: (() =>
+                " 41001 node /opt/node_modules/@mariozechner/pi-coding-agent/dist/cli.js\n") as never,
+        });
+        try {
+            const code = await runDoctor(options);
+
+            const output = prompts.messages.join("\n");
+            expect(output).toContain("cannot migrate the shared database");
+            expect(output).toContain("Pi (PID 41001)");
+            expect(output).toContain(
+                `The database is at upstream migration v0; this build needs v${LATEST_SUPPORTED_VERSION}.`,
+            );
+            expect(output).not.toContain("New store:");
+            expect(code).not.toBe(0);
+        } finally {
+            __resetRpcIdentityTestHooks();
+        }
     });
 
     it("does not fail or run Pi checks when Magic Context is not installed", async () => {

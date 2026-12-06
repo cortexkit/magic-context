@@ -10,12 +10,27 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
-
 import {
 	__setPiHarnessKindForTesting,
+	ompVersionBefore,
 	resolvePiHarnessDetection,
 	resolvePiHarnessKind,
 } from "./pi-harness-kind";
+
+describe("ompVersionBefore", () => {
+	it("compares each numeric part in order", () => {
+		expect(ompVersionBefore("18.18.8", [18, 18, 9])).toBe(true);
+		expect(ompVersionBefore("18.18.9", [18, 18, 9])).toBe(false);
+		expect(ompVersionBefore("18.19.0", [18, 18, 9])).toBe(false);
+		expect(ompVersionBefore("19.4.3", [18, 18, 9])).toBe(false);
+		expect(ompVersionBefore("18.4.3", [18, 4, 4])).toBe(true);
+		expect(ompVersionBefore("18.4.4", [18, 4, 4])).toBe(false);
+	});
+	it("treats an unreadable version as current", () => {
+		expect(ompVersionBefore(undefined, [18, 18, 9])).toBe(false);
+		expect(ompVersionBefore(undefined, [18, 4, 4])).toBe(false);
+	});
+});
 
 const originalArgv1 = process.argv[1];
 const originalProcessTitle = process.title;

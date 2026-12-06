@@ -673,6 +673,8 @@ export interface TransformDeps {
     historyBudgetPercentage?: number;
     executeThresholdPercentage?: number | { default: number; [modelKey: string]: number };
     executeThresholdTokens?: { default?: number; [modelKey: string]: number | undefined };
+    /** User-level output language for historian prose; undefined keeps the model's mirroring behavior. */
+    language?: string;
     historianTimeoutMs?: number;
     /** Active OpenCode historian entry, including its outbound request variant. */
     historianModel?: ModelInput;
@@ -2634,6 +2636,7 @@ export function createTransform(deps: TransformDeps) {
                     boundarySnapshot: boundarySnapshot ?? undefined,
                     drainBudgetUsagePercentage,
                     reportDrainSkip,
+                    language: deps.language,
                     recoveryTriggerReason: emergencyRecoveryArmed
                         ? "overflow_recovery"
                         : urgent
@@ -3527,6 +3530,7 @@ export function createTransform(deps: TransformDeps) {
             historianChunkTokens:
                 historianRun?.chunkTokens ?? deps.getHistorianChunkTokens?.() ?? 20_000,
             historyBudgetTokens,
+            language: deps.language,
             historianTimeoutMs: historianRun?.timeoutMs ?? deps.historianTimeoutMs,
             historianModel: historianRun?.model ?? deps.historianModel,
             historianContextLimit: historianRun?.contextLimit ?? deps.historianContextLimit,

@@ -264,6 +264,7 @@ function createLiveHistorianConfig(targetMaxTokens: number | undefined) {
         writeFileSync(
             configPath,
             JSON.stringify({
+                language: "zh",
                 historian: {
                     ...(maxTokens === undefined ? {} : { maxTokens }),
                     opencode: { model: "test/rpc-historian" },
@@ -321,13 +322,17 @@ function terminalAwareLiveSessionState(sessionId: string) {
     return { liveSessionState, terminal };
 }
 
-function outputCapExecutor(caps: Array<number | undefined>): HiddenCompletionExecutor {
+function outputCapExecutor(
+    caps: Array<number | undefined>,
+    systems: string[],
+): HiddenCompletionExecutor {
     let promptJson = "";
     let childNumber = 0;
     return {
         capabilities: { tools: false, harness: "opencode" },
         open: async (run) => {
             caps.push(run.maxOutputTokens);
+            systems.push(run.system);
             childNumber += 1;
             return {
                 id: `rpc-cap-child-${childNumber}`,
@@ -371,6 +376,7 @@ async function exerciseManagedOutputCap(args: {
     });
     const { liveSessionState, terminal } = terminalAwareLiveSessionState(sessionId);
     const caps: Array<number | undefined> = [];
+    const systems: string[] = [];
     const rpc = new MagicContextRpcServer(join(liveConfig.root, "storage"), liveConfig.directory);
     try {
         _resetHarnessForTesting();
@@ -383,7 +389,7 @@ async function exerciseManagedOutputCap(args: {
             directory: liveConfig.directory,
             config: liveConfig.bootConfig,
             client: undefined,
-            hiddenCompletionExecutor: outputCapExecutor(caps),
+            hiddenCompletionExecutor: outputCapExecutor(caps, systems),
             liveSessionState,
             getDatabase: () => db,
         });
@@ -428,6 +434,14 @@ async function exerciseManagedOutputCap(args: {
         expect(caps.length, `${args.surface} ${args.method}`).toBeGreaterThan(0);
         expect(
             caps.every((cap) => cap === args.maxTokens),
+            `${args.surface} ${args.method}`,
+        ).toBe(true);
+        expect(systems.length, `${args.surface} ${args.method}`).toBeGreaterThan(0);
+        expect(
+            systems.every(
+                (system) =>
+                    system.includes("## Output language") && system.includes("Chinese (中文)"),
+            ),
             `${args.surface} ${args.method}`,
         ).toBe(true);
     } finally {

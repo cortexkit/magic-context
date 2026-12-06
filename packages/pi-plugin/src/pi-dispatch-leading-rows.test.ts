@@ -124,35 +124,61 @@ describe("rows the prepared side expects as leading developer items", () => {
 		expect(k([skill(1, { content: "" }), skill(2), prompt()])).toBe(1);
 	});
 
-	test("an excludeFromContext row ends the count, and the rows from it on are compared as on the base", () => {
-		// 19.4.x omits such a custom row; older hosts send it.
-		expect(
-			k([skill(1, { excludeFromContext: true }), skill(2), prompt()]),
-		).toBe(0);
-		const plan = prepare([
+	test("an excludeFromContext row is not prepared from 19.0.0 and counts as a sent row before it", () => {
+		// From 19.0.0 the host leaves such a custom row out; older hosts send it
+		// like any other custom row. An unreadable version is a current host.
+		const at = (version: string | undefined, messages: unknown[]) =>
+			preparePiDispatch(
+				messages,
+				{ provider: "test", id: "test", ...codex },
+				true,
+				undefined,
+				version,
+			).structure as PiPreparedStructure;
+		const leading = [
+			skill(1, { excludeFromContext: true }),
+			skill(2),
+			prompt(),
+		];
+		expect(k(leading)).toBe(1);
+		expect(at("19.0.0", leading).leadingSessionRows).toBe(1);
+		expect(at("18.22.2", leading).leadingSessionRows).toBe(2);
+		const messages = [
 			skill(1),
 			skill(2),
 			skill(3, { excludeFromContext: true }),
 			prompt(),
-		]);
-		expect(plan.leadingSessionRows).toBe(2);
-		// 19.4.x leaves the excluded row out while it is still prepared, so the
-		// count differs exactly as it does for that row anywhere else.
-		expect(
-			check(
-				[
-					instructions(),
-					dev("skill body 1"),
-					dev("skill body 2"),
-					user("task"),
-				],
-				plan,
-			),
-		).toContain("row=3 expectedRows=4 actualRows=3");
+		];
+		const omitted = [
+			instructions(),
+			dev("skill body 1"),
+			dev("skill body 2"),
+			user("task"),
+		];
+		const sent = [
+			instructions(),
+			dev("skill body 1"),
+			dev("skill body 2"),
+			dev("skill body 3"),
+			user("task"),
+		];
+		// A leading row added or lost cannot be told from an instruction item
+		// (see piLeadingSessionStart), so only the admitted shapes are asserted
+		// here; pi-dispatch-omp-custom-rows.test.ts checks positioned rows.
+		for (const version of [undefined, "19.0.0", "19.4.3"]) {
+			const plan = at(version, messages);
+			expect(plan.leadingSessionRows).toBe(2);
+			expect(check(omitted, plan)).toBeUndefined();
+		}
+		for (const version of ["18.2.6", "18.22.2"]) {
+			const plan = at(version, messages);
+			expect(plan.leadingSessionRows).toBe(3);
+			expect(check(sent, plan)).toBeUndefined();
+		}
 	});
 
 	test("an irc:incoming row ends the count, and the rows from it on are compared as on the base", () => {
-		// 18.22.0 and later send it as user; earlier hosts send it as developer.
+		// 18.18.9 and later send it as user; earlier hosts send it as developer.
 		expect(k([skill(1, { customType: "irc:incoming" }), prompt()])).toBe(0);
 		const plan = prepare([
 			skill(1),

@@ -47,9 +47,8 @@ import * as logger from "../../shared/logger";
 import { MagicContextRpcServer } from "../../shared/rpc-server";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
-import * as hostMedia from "../fold/host-media";
 import { CHECKPOINT_NOTE } from "../fold/summary";
-import { gaDatabasePath } from "../store-reader";
+import { gaDatabasePath, V2StoreReaderPool } from "../store-reader";
 import { registerContext } from "./context";
 import * as manualDream from "./dream-manual";
 import * as dreamTimer from "./dream-timer";
@@ -339,17 +338,26 @@ test("resumed v2 context awaits its decision before managed readers and renders 
     expect(resolveProjectIdentityForSession(directory)).toBe(fallbackIdentity);
     host.memory(projectId, "registered session memory");
     host.memory(fallbackIdentity, "wrong fallback memory");
+    // Every store reader a pass opens records the decision it would read by:
+    // none may open before the session's decision is settled.
     const entries: (SessionIdentityDecision | undefined)[] = [];
-    const remember = hostMedia.rememberHostMedia;
-    spyOn(hostMedia, "rememberHostMedia").mockImplementation((messages) => {
+    const open = V2StoreReaderPool.prototype.open;
+    spyOn(V2StoreReaderPool.prototype, "open").mockImplementation(function (
+        this: V2StoreReaderPool,
+        ...args: Parameters<V2StoreReaderPool["open"]>
+    ) {
         entries.push(readSessionIdentityDecision(session, directory));
-        remember(messages);
+        return open.apply(this, args);
+    });
+    const resolveReceived = new Promise<void>((resolve) => {
+        fake.onResolve = resolve;
     });
     const first = draft(session);
     const pending = host.context(first);
-    // The held reply cannot complete before this release, so the pass is
-    // provably still waiting on its decision here without first serializing
-    // behind the multi-hop handshake inside the 500ms resolve deadline.
+    // The held reply cannot complete before this release, so once the resolve
+    // request has arrived the pass is provably still waiting on its decision,
+    // and no reader has opened in the meantime.
+    await resolveReceived;
     expect(entries).toEqual([]);
     expect(host.row(session)).toBeUndefined();
     fake.release();

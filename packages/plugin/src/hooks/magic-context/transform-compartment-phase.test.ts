@@ -169,6 +169,7 @@ describe("runCompartmentPhase boundary handoff", () => {
                 sessionId,
                 resolvedSessionId: sessionId,
                 historianChunkTokens: 20_000,
+                language: "zh",
                 compartmentDirectory: "/tmp",
                 messages,
                 coveredInstructions: [],
@@ -206,6 +207,7 @@ describe("runCompartmentPhase boundary handoff", () => {
             expect(resumed.shouldFire).toBe(true);
             await phase(resumed.shouldFire);
             expect(start).toHaveBeenCalledTimes(1);
+            expect(start.mock.calls[0]?.[0]?.language).toBe("zh");
         } finally {
             start.mockRestore();
             prime.mockRestore();
@@ -439,6 +441,48 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
         expect(notifText).toBeDefined();
         expect(notifText).toContain("Context at 97%");
     });
+    it("passes language to the emergency historian start", async () => {
+        const sessionId = "ses-emergency-language";
+        createOpenCodeDb(
+            sessionId,
+            Array.from({ length: 12 }, (_, i) => ({
+                id: `m-${i + 1}`,
+                role: i % 2 === 0 ? "user" : "assistant",
+                text: `message ${i + 1}`,
+            })),
+        );
+        const db = openDatabase();
+        const start = spyOn(runner, "startCompartmentAgent").mockImplementation(() => {});
+        try {
+            await runCompartmentPhase({
+                canRunCompartments: true,
+                fullFeatureMode: true,
+                sessionMeta: { compartmentInProgress: false },
+                contextUsage: { percentage: 97 },
+                boundaryContextLimit: 200_000,
+                boundaryExecuteThresholdPercentage: 65,
+                boundaryUsage: { percentage: 97, inputTokens: 194_000 },
+                boundaryUsageSource: "live",
+                language: "zh",
+                preResolvedBoundarySnapshot: createDefaultBoundarySnapshotForTests(sessionId),
+                client: {} as PluginContext["client"],
+                db,
+                sessionId,
+                resolvedSessionId: sessionId,
+                historianChunkTokens: 25_000,
+                compartmentDirectory: "/tmp",
+                messages: [],
+                coveredInstructions: [],
+                pendingCompartmentInjection: null,
+                deferredHistoryRefreshSessions: new Set<string>(),
+            });
+            expect(start).toHaveBeenCalled();
+            expect(start.mock.calls[0]?.[0]?.language).toBe("zh");
+        } finally {
+            start.mockRestore();
+        }
+    });
+
     it("bounds a stuck historian join at 60 seconds and adopts its later publication", async () => {
         jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));

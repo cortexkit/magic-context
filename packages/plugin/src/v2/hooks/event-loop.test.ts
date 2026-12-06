@@ -12,6 +12,10 @@ import {
     snapshotSessionRows,
 } from "../../features/magic-context/session-retention.fixture";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
+import {
+    getOverflowState,
+    loadPersistedUsage,
+} from "../../features/magic-context/storage-meta-persisted";
 import * as sessionStorage from "../../features/magic-context/storage-meta-session";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage-meta-session";
 import {
@@ -38,7 +42,10 @@ import { registerContext, USAGE_EVENT_TYPES } from "./context";
 import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
 
-type Event = { type: string; data: { sessionID: string; assistantMessageID?: string } };
+type Event = {
+    type: string;
+    data: { sessionID: string; assistantMessageID?: string; error?: unknown };
+};
 const sessionID = "ses-event-usage";
 const succeeded: Event = { type: "session.execution.succeeded", data: { sessionID } };
 const deleted: Event = { type: "session.deleted", data: { sessionID: "ses-deleted" } };
@@ -89,7 +96,11 @@ function controlledBackoff(realRetries = 0) {
 }
 
 async function fixture(
-    stream: (signal: AbortSignal, subscription: number) => AsyncIterable<Event>,
+    stream: (
+        signal: AbortSignal,
+        subscription: number,
+        types: readonly string[] | undefined,
+    ) => AsyncIterable<Event>,
     failDeletion = false,
 ) {
     const dir = createTestTempDir("mc-v2-event-loop-").dir;
@@ -159,7 +170,7 @@ async function fixture(
                     starts.push(Date.now());
                     signals.push(signal);
                     filters.push(types);
-                    return stream(signal, starts.length);
+                    return stream(signal, starts.length, types);
                 },
             },
             tool: { hook: async () => {} },
@@ -243,6 +254,68 @@ test("v2 usage passes its complete event filter to the host subscription", async
         await f.start();
         expect(f.filters).toEqual([USAGE_EVENT_TYPES]);
     } finally {
+        await f.cleanup();
+    }
+});
+
+test("v2 host filtering delivers usage and failed-step overflow recovery", async () => {
+    const turnReady = Promise.withResolvers<void>();
+    const stepReady = Promise.withResolvers<void>();
+    const usage = Promise.withResolvers<ReturnType<typeof loadPersistedUsage>>();
+    const overflow = Promise.withResolvers<ReturnType<typeof getOverflowState>>();
+    const failed: Event = {
+        type: "session.step.failed",
+        data: {
+            sessionID,
+            assistantMessageID: "a2",
+            error: { message: "This model's maximum context length is 100000 tokens." },
+        },
+    };
+    const f = await fixture(async function* (signal, _subscription, types) {
+        await turnReady.promise;
+        if (signal.aborted) return;
+        if (types?.includes(succeeded.type)) yield succeeded;
+        // The consumer asks for the next event after it finishes handling the last one.
+        usage.resolve(loadPersistedUsage(f.db, sessionID));
+        await stepReady.promise;
+        if (signal.aborted) return;
+        if (types?.includes(failed.type)) yield failed;
+        overflow.resolve(getOverflowState(f.db, sessionID));
+        await aborted(signal);
+    });
+    try {
+        await f.start();
+        expect(loadPersistedUsage(f.db, sessionID)).toBeNull();
+        expect(getOverflowState(f.db, sessionID)).toMatchObject({
+            needsEmergencyRecovery: false,
+            detectedContextLimit: 0,
+        });
+        turnReady.resolve();
+        expect(await usage.promise).toMatchObject({ usage: { inputTokens: 12345 } });
+
+        f.hostDb
+            .prepare(
+                "INSERT INTO session_message(id, session_id, type, seq, time_created, data) VALUES (?, ?, 'assistant', 2, 3000, ?)",
+            )
+            .run(
+                failed.data.assistantMessageID,
+                sessionID,
+                JSON.stringify({
+                    model: { providerID: "test-provider", id: "test-model" },
+                    time: { created: 3000, completed: 4000 },
+                    error: failed.data.error,
+                }),
+            );
+        stepReady.resolve();
+        expect(await overflow.promise).toMatchObject({
+            needsEmergencyRecovery: true,
+            detectedContextLimit: 100000,
+            detectedContextLimitModelKey: "test-provider/test-model",
+        });
+        expect(f.starts).toHaveLength(1);
+    } finally {
+        turnReady.resolve();
+        stepReady.resolve();
         await f.cleanup();
     }
 });

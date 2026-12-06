@@ -7952,7 +7952,7 @@ export function registerPiContextHandler(
 					clearPiChannel1State(sessionId);
 				}
 			} else finishPrefix(false);
-			reconcileLifted(outputMessages);
+			reconcileLifted(outputMessages, result.rewrittenNativeItems);
 			publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
@@ -10028,6 +10028,11 @@ interface RunPipelineResult {
 	prefixPass?: PiPrefixPass;
 	prefixStableIds?: ReadonlyMap<object, string>;
 	recoveryNormalized?: boolean;
+	/**
+	 * Keys of the stored native items this pass's transcript commit replaced
+	 * while mirroring edited assistant text; read by the lifted-span strip.
+	 */
+	rewrittenNativeItems?: ReadonlySet<string>;
 	lkgFrozenReleaseReason?: string;
 	/** Shared permission for first applications in the pipeline and host-side lanes. */
 	prefixBustPermitted: boolean;
@@ -15213,6 +15218,7 @@ function runSynchronousPipeline(
 		hostTokenPass,
 		prefixStableIds: postCommitStableIdByRef,
 		messages: outputMessages,
+		rewrittenNativeItems: transcript.getRewrittenNativeItems(),
 		recoveryNormalized,
 		lkgFrozenReleaseReason:
 			args.recoveryRebuildReason ??

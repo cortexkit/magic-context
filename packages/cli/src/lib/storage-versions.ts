@@ -14,8 +14,10 @@ import {
     formatFailClosedBlockingMessage,
 } from "@magic-context/core/features/magic-context/fail-closed-block";
 import {
+    getLiveMigrationBlockingProcesses,
     getPersistedSchemaVersion,
     LATEST_SUPPORTED_VERSION,
+    storeHoldsNoTables,
 } from "@magic-context/core/features/magic-context/storage-db";
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 
@@ -38,10 +40,22 @@ export const STALE_BUILD_RESTART_INSTRUCTION =
  * Classify storage_versions for doctor. A database below this build's upstream
  * lane fence only means migrations are pending; only a database above the fence strands a stale
  * long-running server and is therefore an alarm.
+ *
+ * `blockingProcesses` may be a function so the process probe runs only when its
+ * answer matters. `storeHoldsNoTables` is the runtime's classification of the
+ * store (`storeHoldsNoTables` in storage-db.ts): a store that holds no tables is
+ * created without the live-process migration guard, so doctor neither reads
+ * processes nor reports a blocked upgrade for it. Any other store below this
+ * build's version, version 0 included, gets the guard and the alarm.
  */
 export function checkStorageVersionFence(
     versions: StorageVersions,
-    options: { blockingProcesses?: readonly FailClosedBlockingProcess[] } = {},
+    options: {
+        blockingProcesses?:
+            | readonly FailClosedBlockingProcess[]
+            | (() => readonly FailClosedBlockingProcess[]);
+        storeHoldsNoTables?: boolean;
+    } = {},
 ): StorageVersionFenceCheck {
     const {
         context_db_schema_version: databaseVersion,
@@ -55,15 +69,25 @@ export function checkStorageVersionFence(
                 `${STALE_BUILD_RESTART_INSTRUCTION}.`,
         };
     }
+    if (options.storeHoldsNoTables === true) {
+        return {
+            alarm: false,
+            message: `New store: context.db holds no tables yet; this build creates it at v${supportedVersion} on first start.`,
+        };
+    }
     if (databaseVersion < supportedVersion) {
-        if (options.blockingProcesses && options.blockingProcesses.length > 0) {
+        const blockingProcesses =
+            typeof options.blockingProcesses === "function"
+                ? options.blockingProcesses()
+                : options.blockingProcesses;
+        if (blockingProcesses && blockingProcesses.length > 0) {
             return {
                 alarm: true,
                 message: formatFailClosedBlockingMessage({
                     kind: "migration_guard",
                     persistedVersion: databaseVersion,
                     supportedVersion,
-                    blockingProcesses: options.blockingProcesses,
+                    blockingProcesses,
                 }),
             };
         }
@@ -76,6 +100,22 @@ export function checkStorageVersionFence(
         alarm: false,
         message: `Upstream migration fence: context.db and this build are both v${supportedVersion}.`,
     };
+}
+
+/**
+ * The doctor's fence check for the store open on `db` in `storageDir`, with the
+ * live processes that would block an upgrade read only when the runtime would
+ * run the migration guard on this store. The Pi and OpenCode doctors both use it.
+ */
+export function checkLiveStorageVersionFence(
+    db: DatabaseType,
+    versions: StorageVersions,
+    storageDir: string,
+): StorageVersionFenceCheck {
+    return checkStorageVersionFence(versions, {
+        blockingProcesses: () => getLiveMigrationBlockingProcesses(storageDir),
+        storeHoldsNoTables: storeHoldsNoTables(db),
+    });
 }
 
 /** Read the persisted upstream-lane version and pair it with this build's supported-version fence. Read-only. */

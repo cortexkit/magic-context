@@ -273,12 +273,17 @@ describe("lifted reasoning: item grouping", () => {
 		).toBeUndefined();
 	});
 
-	test("an unsigned text block leaves the message to the existing paths", () => {
+	test("an unsigned text block is read only against a reply with one stored message item", () => {
+		// Oh My Pi's assistant-message hook removes the signature of a text
+		// block whose text it changed; such a block is read against the one
+		// stored message item (lifted-reasoning-unsigned.test.ts), and with
+		// two stored message items there is no telling which one it came from.
+		const unsigned = [providerSummary, lifted(R), { type: "text", text: V }];
 		expect(
-			matchLiftedMessage(
-				[providerSummary, lifted(R), { type: "text", text: V }],
-				items(`<thinking>${R}</thinking>${V}`),
-			),
+			matchLiftedMessage(unsigned, items(`<thinking>${R}</thinking>${V}`)),
+		).toHaveLength(1);
+		expect(
+			matchLiftedMessage(unsigned, twoItems(`<thinking>${R}</thinking>`, V)),
 		).toBeUndefined();
 	});
 });

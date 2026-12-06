@@ -61,11 +61,11 @@ export function stripTagPrefixFromAssistantMessage(message: {
 }
 
 /**
- * Content for an Oh My Pi `assistant_message` result: a copy of `content` with
- * each text part stripped by the same rule as
- * {@link stripTagPrefixFromAssistantMessage}, or undefined when nothing changes.
- * Parts stay in their positions and keep every other field, because Oh My Pi
- * rejects a replacement that changes anything except text.
+ * The text Oh My Pi's `assistant_message` hook (registered below) leaves in one
+ * text part of a finished reply: the same rule as
+ * {@link stripTagPrefixFromAssistantMessage}. The request check reads a text
+ * block that lost its signature to this hook through this same function
+ * (`matchLiftedMessage`), so the two cannot drift apart.
  *
  * A text part with no `§` in it is left exactly as the model wrote it. The
  * shared cleanup also trims surrounding whitespace, and Oh My Pi treats any
@@ -73,6 +73,17 @@ export function stripTagPrefixFromAssistantMessage(message: {
  * of the text to its native OpenAI Responses item and phase) and, from 18.19.0,
  * copies the trimmed text into the stored native item. A whitespace-only trim
  * removes no tag notation, so it is not worth losing that binding.
+ */
+export function ompHookCleanedText(text: string, provider: string): string {
+	if (!text.includes("§")) return text;
+	return stripPersistedAssistantText(text, provider === "anthropic");
+}
+
+/**
+ * Content for an Oh My Pi `assistant_message` result: a copy of `content` with
+ * each text part cleaned by {@link ompHookCleanedText}, or undefined when
+ * nothing changes. Parts stay in their positions and keep every other field,
+ * because Oh My Pi rejects a replacement that changes anything except text.
  */
 export function strippedAssistantContent(
 	content: unknown,
@@ -85,11 +96,8 @@ export function strippedAssistantContent(
 		if (part === null || typeof part !== "object" || part.type !== "text") {
 			continue;
 		}
-		if (typeof part.text !== "string" || !part.text.includes("§")) continue;
-		const stripped = stripPersistedAssistantText(
-			part.text,
-			provider === "anthropic",
-		);
+		if (typeof part.text !== "string") continue;
+		const stripped = ompHookCleanedText(part.text, provider);
 		if (stripped === part.text) continue;
 		copy ??= content.slice();
 		copy[index] = { ...part, text: stripped };

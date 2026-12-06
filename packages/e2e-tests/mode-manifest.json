@@ -108,6 +108,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-new-store-beside-live-host.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "While a real OMP 19.4.3 host stays alive on its own store, a second real OMP host and an OMP 18.12.3 hidden child each start on a store that holds no tables and answer; a first open is not refused by unrelated live Pi processes. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["S2-MIGRATION"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-mounted-todowrite.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
@@ -128,6 +136,14 @@
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
             "rationale": "Real OMP replays a Responses message with two output_text parts unchanged, then sends one placeholder after ctx_reduce and /ctx-flush. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
+            "path": "tests/omp-lifted-unsigned-text.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP lifts inline reasoning from a reply whose visible pieces echo tag notation; after Magic Context's assistant_message hook removes it and OMP drops the text signatures, the same-model requests that replay the stored item are sent, with and without a tool call and after a restart. Later reasoning clearing, a drop of a visible block, old-text compression, and a drop and a clear in either order each reach the replayed copy: every later request is sent without the removed text, reasoning or copied notation, also after a restart. PID lsof verifies throwaway-store containment.",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["omp"]
         },

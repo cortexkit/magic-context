@@ -29,7 +29,6 @@ import {
     listShadowBackfillStalls,
 } from "@magic-context/core/features/magic-context/shadow-backfill-state";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
-import { getLiveMigrationBlockingProcesses } from "@magic-context/core/features/magic-context/storage-db";
 import { isValidSemver } from "@magic-context/core/hooks/auto-update-checker/semver";
 import {
     getMagicContextStorageDir,
@@ -107,6 +106,7 @@ import { type PromptIO, promptIO } from "../lib/prompts";
 import { sanitizeDiagnosticEndpoint, sanitizeDiagnosticText } from "../lib/redaction";
 import { rerankConfigSummary } from "../lib/rerank-summary";
 import {
+    checkLiveStorageVersionFence,
     checkStorageVersionFence,
     formatStorageVersions,
     readStorageVersions,
@@ -873,9 +873,7 @@ async function runHealthChecks(options: {
                 // Stable storage-version probe: live DB schema vs this binary's fence.
                 const storageVersions = readStorageVersions(db);
                 add(results, "info", formatStorageVersions(storageVersions));
-                const fenceCheck = checkStorageVersionFence(storageVersions, {
-                    blockingProcesses: getLiveMigrationBlockingProcesses(storageDir),
-                });
+                const fenceCheck = checkLiveStorageVersionFence(db, storageVersions, storageDir);
                 add(results, fenceCheck.alarm ? "fail" : "info", fenceCheck.message);
 
                 const integrity = db.prepare("PRAGMA integrity_check").get() as {
