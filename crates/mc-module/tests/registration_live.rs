@@ -327,7 +327,7 @@ fn fenced_module_env(scratch: &Path) -> BTreeMap<String, PathBuf> {
 struct Fixture {
     /// Removed when the test passes; kept, with the daemon's and ck-mc's
     /// logs, when it fails.
-    _directory: ScratchDir,
+    directory: ScratchDir,
     daemon: tokio::task::JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>,
     connection: subc_transport::ConnectionInfo,
     runner_nonce: String,
@@ -417,7 +417,7 @@ impl Fixture {
         let runner_nonce = read_nonce(directory.path(), RUNNER).await;
         let runner = Registered::register(&connection, &runner_nonce, runner_manifest()).await;
         let fixture = Self {
-            _directory: directory,
+            directory,
             daemon,
             connection,
             runner_nonce,
@@ -574,6 +574,39 @@ impl Fixture {
         let mut body: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
         body["frame"] = json!(format!("{:?}", reply.header.ty));
         (elapsed, body)
+    }
+
+    /// The last lines of every log under the test's folder (the daemon's
+    /// capture of what its modules print, and ck-mc's own log), for a failure
+    /// message: a late answer on a CI runner cannot be looked at afterwards,
+    /// so the test has to say what ck-mc was doing.
+    fn captured_logs(&self) -> String {
+        let mut out = String::new();
+        let mut pending = vec![self.directory.path().to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "log") {
+                    continue;
+                }
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                let tail = &lines[lines.len().saturating_sub(60)..];
+                out.push_str(&format!(
+                    "\n== {} ==\n{}\n",
+                    path.display(),
+                    tail.join("\n")
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -736,10 +769,15 @@ async fn serves_binds_health_and_outbound_routes(registration_channel: bool) {
 
     // ck-mc still answers health after its outbound route opened.
     let (elapsed, health) = fixture.health().await;
+    eprintln!(
+        "{path} launch: health.check after Setup answered in {elapsed:?} ({} bytes of module log on hand)",
+        fixture.captured_logs().len()
+    );
     assert_eq!(health["frame"], "Response", "{health}");
     assert!(
         elapsed < ANSWER_BUDGET,
-        "health.check answered only after {elapsed:?}: {health}"
+        "health.check answered only after {elapsed:?}: {health}\n{}",
+        fixture.captured_logs()
     );
 }
 
