@@ -540,7 +540,8 @@ async function resendDecisions<T>(session: string, run: () => Promise<T>) {
 	}
 }
 
-const REWRITE_LINE = "goes out without kept signed reasoning; the provider cache is rewritten from the first removed block";
+const REWRITE_LINE =
+	"goes out without kept signed reasoning; the provider cache is rewritten from the first removed block";
 
 test("a writer-admission resend that goes out without kept reasoning reports the cache rewrite", async () => {
 	const s = await supersededCopy("rich-resend-report-admission");
@@ -693,7 +694,9 @@ test("a resend while the store cannot be read removes the rich copy of a row its
 			unreadable.mockRestore();
 		}
 		const logs = f.logs.join("\n");
-		expect(logs).toContain("resending the saved request as this process saved it");
+		expect(logs).toContain(
+			"resending the saved request as this process saved it",
+		);
 		expect(logs).toContain("LKG replay served");
 		const sent = rowAt(result.out, 1);
 		expect("richText" in sent).toBe(false);
@@ -722,9 +725,9 @@ for (const field of ["capture_sequence", "row_version"] as const)
 		const input = [rich(1, "ONE"), reasoned(start + 2, "sig"), rich(3, "TWO")];
 		const f = fixture(session, input, opus, {}, true, path);
 		try {
-			expect(
-				settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1),
-			).toBe(true);
+			expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+				true,
+			);
 			await f.pass(0, input.slice(0, 1));
 			const served = await f.pass(0, input);
 			const replay = () => {

@@ -215,7 +215,8 @@ function richSessionForm(message: unknown): PiRichSessionForm | undefined {
 			// session. Such a message identifies no row. The cost: an unprepared
 			// copy of it would pass as another extension's row.
 			const identifying = strings.reduce(
-				(count, string) => count + Array.from(string.replace(/\s/gu, "")).length,
+				(count, string) =>
+					count + Array.from(string.replace(/\s/gu, "")).length,
 				0,
 			);
 			if (identifying >= PI_RICH_SESSION_CONTENT_MIN_CHARACTERS)

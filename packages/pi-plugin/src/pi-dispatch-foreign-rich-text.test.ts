@@ -260,8 +260,20 @@ for (const api of ["google-generative-ai", "anthropic-messages"] as const)
 		// the session. Sixteen characters that are not white space is where a
 		// message starts to identify a row.
 		for (const [name, richText, plain, copy, refused] of [
-			["15 characters", ["deploy with ", secret, " tonig"], "deploy with @s:made-up-key tonig", "deploy with $$MADEUPKEY_ABC:L$$ tonig", false],
-			["16 characters", ["deploy with ", secret, " tonigh"], "deploy with @s:made-up-key tonigh", "deploy with $$MADEUPKEY_ABC:L$$ tonigh", true],
+			[
+				"15 characters",
+				["deploy with ", secret, " tonig"],
+				"deploy with @s:made-up-key tonig",
+				"deploy with $$MADEUPKEY_ABC:L$$ tonig",
+				false,
+			],
+			[
+				"16 characters",
+				["deploy with ", secret, " tonigh"],
+				"deploy with @s:made-up-key tonigh",
+				"deploy with $$MADEUPKEY_ABC:L$$ tonigh",
+				true,
+			],
 		] as const)
 			test(`a secret mention with ${name} around it: its own copy as an added row is ${refused ? "refused" : "accepted (the stated limit)"}`, () => {
 				const s = scenario(api, {

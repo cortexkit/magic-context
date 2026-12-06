@@ -6648,19 +6648,19 @@ export function registerPiContextHandler(
 						try {
 							({ changed: storeChanged, thinkingReleased } =
 								applyPiStoredStateToReplay({
-								db: options.db,
-								sessionId,
-								messages,
-								entryIds: lkgCoordinator.recoveryEntryIds(
-									snapshot,
-									timing.start,
-								),
-								model: ctx.model,
-								flushedToolTags: pendingFlushedToolTags.get(sessionId),
-								byAddress: true,
-								cause: undefined,
-								onStage: timing.start,
-							}));
+									db: options.db,
+									sessionId,
+									messages,
+									entryIds: lkgCoordinator.recoveryEntryIds(
+										snapshot,
+										timing.start,
+									),
+									model: ctx.model,
+									flushedToolTags: pendingFlushedToolTags.get(sessionId),
+									byAddress: true,
+									cause: undefined,
+									onStage: timing.start,
+								}));
 						} catch (error) {
 							timing.end();
 							sessionLog(
@@ -8491,15 +8491,15 @@ export function registerPiContextHandler(
 						// A store that cannot be read refuses this replay, as before.
 						const { changed, recoveryIds, thinkingReleased } =
 							applyPiStoredStateToReplay({
-							db: lkgOptions.db,
-							sessionId: sessionIdForError,
-							messages: replay.messages,
-							entryIds,
-							model: ctx.model,
-							flushedToolTags: pendingFlushedToolTags.get(sessionIdForError),
-							cause: err,
-							onStage: timing.start,
-						});
+								db: lkgOptions.db,
+								sessionId: sessionIdForError,
+								messages: replay.messages,
+								entryIds,
+								model: ctx.model,
+								flushedToolTags: pendingFlushedToolTags.get(sessionIdForError),
+								cause: err,
+								onStage: timing.start,
+							});
 						// A valid stored prefix does not bound the newly appended raw tail.
 						timing.start("envelopeRead");
 						const envelope = readPiLkgFitEnvelope(

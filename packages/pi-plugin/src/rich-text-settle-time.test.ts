@@ -917,8 +917,7 @@ describe("what a saved request vouches for on a process's first pass", () => {
 			piRichTextFirstUnvouched([...saved, streamed, user("c")], saved).index,
 		).toBe(4);
 		expect(
-			piRichTextFirstUnvouched([...saved, aborted([]), user("c")], saved)
-				.index,
+			piRichTextFirstUnvouched([...saved, aborted([]), user("c")], saved).index,
 		).toBe(0);
 		// An error reply vouches for nothing, whatever it holds.
 		expect(
@@ -950,12 +949,21 @@ describe("what a saved request vouches for on a process's first pass", () => {
 			duration: 61,
 			completedAt: 1_796_575_918_482,
 		};
-		const afterRestart = [user("a"), reread, user("b"), answer("s2"), user("c")];
+		const afterRestart = [
+			user("a"),
+			reread,
+			user("b"),
+			answer("s2"),
+			user("c"),
+		];
 		expect(piRichTextFirstUnvouched(afterRestart, savedInMemory).index).toBe(4);
 		// One byte of what the request carries differs: nothing from there on.
 		const changed = [
 			user("a"),
-			{ ...reread, content: [{ type: "thinking", thinking: "T", thinkingSignature: "s1" }] },
+			{
+				...reread,
+				content: [{ type: "thinking", thinking: "T", thinkingSignature: "s1" }],
+			},
 			user("b"),
 			answer("s2"),
 			user("c"),

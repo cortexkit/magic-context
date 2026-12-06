@@ -66,7 +66,9 @@ function check(
 		});
 	const google = api === "google-generative-ai";
 	const user = (text: string) =>
-		google ? { role: "user", parts: [{ text }] } : { role: "user", content: text };
+		google
+			? { role: "user", parts: [{ text }] }
+			: { role: "user", content: text };
 	const branch = raw.map((message, index) => ({
 		type: "message",
 		id: `e${index}`,
@@ -84,7 +86,10 @@ function check(
 		user(typedWire),
 		google
 			? { role: "model", parts: [{ text: "first answer" }] }
-			: { role: "assistant", content: [{ type: "text", text: "first answer" }] },
+			: {
+					role: "assistant",
+					content: [{ type: "text", text: "first answer" }],
+				},
 		user("§3§ a later ordinary question"),
 		user(FOREIGN),
 	];
@@ -131,7 +136,9 @@ const CASES: [string, Message, string][] = [
 		"control: a secret mention inside ordinary words",
 		{
 			role: "user",
-			content: [{ type: "text", text: "please deploy with @s:made-up-key tonight" }],
+			content: [
+				{ type: "text", text: "please deploy with @s:made-up-key tonight" },
+			],
 			richText: ["please deploy with ", secret, " tonight"],
 		},
 		"§1§ please deploy with $$MADEUPKEY_ABC:L$$ tonight",
