@@ -117,7 +117,11 @@ import { setHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { recordHostSqliteRuntime } from "@magic-context/core/shared/host-sqlite-runtime";
 import { setKeepSubagents } from "@magic-context/core/shared/keep-subagents";
-import { flushLogger, log } from "@magic-context/core/shared/logger";
+import {
+	flushLogger,
+	log,
+	sessionLog,
+} from "@magic-context/core/shared/logger";
 import {
 	type ModelInput,
 	resolveHistorianModel,
@@ -130,6 +134,7 @@ import {
 	isSuccessfulProviderCompletion,
 	providerResponseFailed,
 } from "@magic-context/core/shared/provider-response-completion";
+import { isTransientSqliteError } from "@magic-context/core/shared/sqlite";
 import { setStoragePrivatePermissionEnforcement } from "@magic-context/core/shared/storage-permissions";
 import { registerStandalonePluginMarker } from "@magic-context/core/standalone-plugin-marker";
 import { startHostStallProfilerSwitch } from "../../plugin/src/shared/host-stall-profiler";
@@ -2026,12 +2031,21 @@ async function startPiMagicContextRuntime(
 		}
 		const model = ctx.model;
 		if (sessionId && model?.provider && model.id) {
-			seedSessionCacheTtlIfUnsynced({
-				db,
-				sessionId,
-				configured: current.config.cache_ttl,
-				modelKey: canonicalPiModelKey(model.provider, model.id),
-			});
+			try {
+				seedSessionCacheTtlIfUnsynced({
+					db,
+					sessionId,
+					configured: current.config.cache_ttl,
+					modelKey: canonicalPiModelKey(model.provider, model.id),
+				});
+			} catch (error) {
+				if (!isTransientSqliteError(error)) throw error;
+				// Normal context preparation resolves and persists the TTL again.
+				sessionLog(
+					sessionId,
+					"session_start: cache TTL seed skipped (storage busy)",
+				);
+			}
 		}
 		if (sessionId) prewarmPiTagSnapshot(db, sessionId, "pass");
 	});

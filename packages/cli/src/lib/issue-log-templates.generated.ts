@@ -2145,6 +2145,7 @@ const TEMPLATE_DATA = [
 "historian two-pass: editor accepted, replacing draft",
 "latest-turn thinking recovery: removal write failed:",
 "rust transform unavailable; not serving raw messages",
+"session_start: cache TTL seed skipped (storage busy)",
 "store projection rebase failed (retrying next pass):",
 "unchanged-boundary LKG restoration failed; refusing:",
 "v2 host fold: cache unavailable; restoring host rows",
