@@ -1,8 +1,4 @@
 {
-  "crates/mc-module/src/bus_renewal_tests.rs": {
-    "timed-negative": 1,
-    "reason": "Discard must leave the old connection open for its pending acknowledgement, but the close decision is not observable before the socket closes."
-  },
   "crates/mc-module/src/caveman.rs": {
     "elapsed-bound": 2,
     "reason": "The whitespace scan and path restoration must stay linear, but neither operation exposes a work count that would reveal repeated scans."

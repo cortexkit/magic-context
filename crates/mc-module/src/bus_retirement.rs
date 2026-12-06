@@ -21,6 +21,16 @@ pub(super) struct Retirements {
     runtime: Option<Handle>,
     stopping: watch::Sender<bool>,
     jobs: Mutex<Vec<JoinHandle<()>>>,
+    #[cfg(test)]
+    controlled_grace: Mutex<Option<std::sync::Arc<ControlledGrace>>>,
+}
+
+/// Observe the actual retirement plan and hold its grace independently of real socket I/O.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ControlledGrace {
+    pub(super) plans: Mutex<Vec<Option<Duration>>>,
+    pub(super) release: watch::Sender<bool>,
 }
 
 impl Retirements {
@@ -29,7 +39,16 @@ impl Retirements {
             runtime: Handle::try_current().ok(),
             stopping: watch::channel(false).0,
             jobs: Mutex::default(),
+            #[cfg(test)]
+            controlled_grace: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn control_grace(&self) -> std::sync::Arc<ControlledGrace> {
+        let grace = std::sync::Arc::new(ControlledGrace::default());
+        *self.controlled_grace.lock().unwrap() = Some(grace.clone());
+        grace
     }
 
     pub(super) fn park(&self, connection: NatsConnection, expires: i64) {
@@ -56,10 +75,34 @@ impl Retirements {
         let safe_time = remaining.saturating_sub(EXPIRY_MARGIN);
         let grace = now + GRACE.min(safe_time.saturating_sub(CLOSE_BUDGET));
         let deadline = now + safe_time;
+        #[cfg(test)]
+        let controlled = self
+            .controlled_grace
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|fixture| {
+                fixture
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .push((!stopping).then_some(grace - now));
+                fixture.release.subscribe()
+            });
         let close = async move {
             if !stopping {
+                let grace = tokio::time::sleep_until(grace);
+                #[cfg(test)]
+                let grace = async {
+                    match controlled {
+                        Some(mut release) => {
+                            let _ = release.wait_for(|ready| *ready).await;
+                        }
+                        None => grace.await,
+                    }
+                };
                 tokio::select! {
-                    () = tokio::time::sleep_until(grace) => {}
+                    () = grace => {}
                     _ = stop.changed() => {}
                 }
             }

@@ -3523,6 +3523,7 @@ async fn discarding_the_new_session_leaves_the_old_ack_in_its_grace() {
     };
     let jetstream = run_end_stream(&server).await;
     let bus = local_bus(server.addr);
+    let grace = bus.retirements.control_grace();
     let mut reader = bind_reader(&bus).await;
     publish_run_end(&jetstream, "in-hand").await;
     let delivery = reader.next().await.unwrap().unwrap();
@@ -3535,19 +3536,18 @@ async fn discarding_the_new_session_leaves_the_old_ack_in_its_grace() {
     let mut second_state = holder.connection_state();
     second.discard();
 
-    // Give an incorrectly expedited close a turn to reach the real socket.
-    // This observes half a second of the four-second grace before the ack.
-    let went_early = tokio::time::timeout(
-        Duration::from_millis(500),
-        first.wait_for(|state| *state == NatsConnectionState::Closed),
-    )
-    .await
-    .is_ok();
+    assert!(
+        !bus.retirements.is_stopping(),
+        "discard expedited older retirements"
+    );
+    assert_eq!(
+        *grace.plans.lock().unwrap(),
+        [Some(Duration::from_secs(4)), Some(Duration::from_secs(4))]
+    );
     reader
         .ack()
         .await
         .expect("discarding the next session must not interrupt this ack");
-    assert!(!went_early, "the older connection lost its grace");
     let stream = jetstream
         .get_stream(&account().streams().event)
         .await
@@ -3559,6 +3559,7 @@ async fn discarding_the_new_session_leaves_the_old_ack_in_its_grace() {
         1
     );
 
+    grace.release.send_replace(true);
     closed(&mut first).await;
     closed(&mut second_state).await;
     drop(holder);
