@@ -112,14 +112,16 @@ function createStore() {
                 )
                 .run(JSON.stringify({ type: "text", text })).changes,
         editInline: (ordinal: number) =>
-            raw.prepare("UPDATE session_message SET data = ?, time_updated = 21 WHERE id = ?").run(
-                JSON.stringify(
-                    ordinal % 2
-                        ? { text: editedText }
-                        : { content: [{ type: "text", text: editedText }] },
-                ),
-                `m-${ordinal}`,
-            ).changes,
+            raw
+                .prepare("UPDATE session_message SET data = ?, time_updated = 21 WHERE id = ?")
+                .run(
+                    JSON.stringify(
+                        ordinal % 2
+                            ? { text: editedText }
+                            : { content: [{ type: "text", text: editedText }] },
+                    ),
+                    `m-${ordinal}`,
+                ).changes,
         editToolResult: () =>
             raw
                 .prepare("UPDATE session_message SET data = ?, time_updated = 21 WHERE id = 'm-6'")
@@ -133,7 +135,7 @@ function createStore() {
     };
 }
 
-function historianExecutor(afterRead?: () => void, split = false) {
+function historianExecutor(afterRead?: () => void, shape: "full" | "split" | "prefix" = "full") {
     const prompts: string[] = [];
     const executor: HiddenCompletionExecutor = {
         capabilities: { tools: false, harness: "opencode2" },
@@ -148,12 +150,16 @@ function historianExecutor(afterRead?: () => void, split = false) {
             afterRead?.();
             const compartment = (first: number, last: number, title: string) =>
                 `<compartment start="${first}" end="${last}" title="${title}"><p1>${originalText}</p1></compartment>`;
-            const compartments = split
-                ? compartment(Number(start), 6, publishedTitle) +
-                  compartment(7, Number(end), "Provisional summary")
-                : compartment(Number(start), Number(end), publishedTitle);
+            const last = shape === "prefix" ? 6 : Number(end);
+            const compartments =
+                shape === "split"
+                    ? compartment(Number(start), 6, publishedTitle) +
+                      compartment(7, Number(end), "Provisional summary")
+                    : Number(start) <= last
+                      ? compartment(Number(start), last, publishedTitle)
+                      : "";
             return {
-                text: `<output>${compartments}<unprocessed_from>${Number(end) + 1}</unprocessed_from><facts><CONFIG_VALUES>\n* [at_compartment=1] Use the blue configuration by default.\n</CONFIG_VALUES></facts></output>`,
+                text: `<output>${compartments}<unprocessed_from>${last + 1}</unprocessed_from><facts><CONFIG_VALUES>\n* [at_compartment=1] Use the blue configuration by default.\n</CONFIG_VALUES></facts></output>`,
                 reasoning: null,
                 lengthCapped: false,
                 usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -305,7 +311,7 @@ describe("OpenCode 2 history publication", () => {
             let edits = 0;
             const { executor, prompts } = historianExecutor(() => {
                 edits += editInline(8);
-            }, true);
+            }, "split");
             startCompartmentAgent({
                 ...deps,
                 hiddenCompletionExecutor: executor,
@@ -314,9 +320,9 @@ describe("OpenCode 2 history publication", () => {
             await getActiveCompartmentRun(sessionId)?.promise;
             expectOriginalInput(prompts);
             expect(edits).toBe(1);
-            expect(getCompartments(deps.db, sessionId).map(({ endMessage }) => endMessage)).toEqual([
-                6,
-            ]);
+            expect(getCompartments(deps.db, sessionId).map(({ endMessage }) => endMessage)).toEqual(
+                [6],
+            );
             expect(getMemoryCount(deps.db)).toBe(1);
             expect(getPendingOps(deps.db, sessionId)).toHaveLength(1);
         }));
@@ -338,6 +344,62 @@ describe("OpenCode 2 history publication", () => {
             expect(getCompartments(deps.db, sessionId)).toHaveLength(0);
             expect(getPendingOps(deps.db, sessionId)).toHaveLength(0);
             expect(getMemoryCount(deps.db)).toBe(0);
+        }));
+
+    it.each([
+        "staged summary",
+        "unprocessed suffix",
+    ] as const)("checks only the staged prefix when a full rebuild stops after an edit to the %s", (changed) =>
+        withStore(async ({ deps, edit, editInline }) => {
+            let edits = 0;
+            const { executor, prompts } = historianExecutor(undefined, "prefix");
+            const result = await executeContextRecompWithResult({
+                ...deps,
+                hiddenCompletionExecutor: executor,
+                onRecompProgress: ({ passCount }) => {
+                    if (passCount !== 1 || edits !== 0) return;
+                    edits += changed === "staged summary" ? edit(editedText) : editInline(8);
+                },
+            });
+            expect(prompts[0]).toContain(originalText);
+            expect(prompts[1]).toContain("Messages 7-10:");
+            expect(edits).toBe(1);
+            const publishes = changed === "unprocessed suffix";
+            expect(result.published, result.message).toBe(publishes);
+            const rows = getCompartments(deps.db, sessionId);
+            expect(rows.map(({ endMessage }) => endMessage)).toEqual(publishes ? [6] : []);
+            expect(getPendingOps(deps.db, sessionId)).toHaveLength(publishes ? 1 : 0);
+        }));
+
+    it.each([
+        "full",
+        "range",
+    ] as const)("checks a summary from the previous attempt when a %s rebuild resumes in the same process", (kind) =>
+        withStore(async (fixture) => {
+            const { deps, edit } = fixture;
+            const previous = seedPublishedHistory(fixture);
+            const options = kind === "range" ? { range: { start: 3, end: 6 } } : {};
+            const first = historianExecutor(undefined, "prefix");
+            const stopped = await executeContextRecompWithResult(
+                { ...deps, hiddenCompletionExecutor: first.executor },
+                options,
+            );
+            expect(stopped.published).toBe(false);
+            const staging = getRecompStaging(deps.db, sessionId);
+            expect(staging?.lastEndMessage, stopped.message).toBe(6);
+            expect(edit(editedText)).toBe(1);
+
+            const resumed = historianExecutor();
+            const result = await executeContextRecompWithResult(
+                { ...deps, hiddenCompletionExecutor: resumed.executor },
+                options,
+            );
+            expect(resumed.prompts).toHaveLength(1);
+            expect(resumed.prompts[0]).toContain("Messages 7-10:");
+            expect(result.published, result.message).toBe(false);
+            expect(result.message).toContain("Deferred");
+            expect(getCompartments(deps.db, sessionId)).toEqual(previous);
+            expect(getRecompStaging(deps.db, sessionId)).toBeNull();
         }));
 
     it("counts only the third consecutive stale input as a failure and reads current input next", () =>

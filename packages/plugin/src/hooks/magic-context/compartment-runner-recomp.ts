@@ -58,6 +58,15 @@ import {
 } from "./compartment-runner-validation";
 import { invalidateAutoEmbedSession } from "./embed-session-state";
 import { describeHistorianPromptTrim, fitRecompHistorianPrompt } from "./historian-prompt-fit";
+import {
+    beginHistorianInputAttempt,
+    createHistorianInputCheck,
+    discardStaleRecompInput,
+    forgetStagedHistorianInput,
+    loadStagedHistorianInput,
+    rememberStagedHistorianInput,
+    retainHistorianInputDigests,
+} from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
 import {
     createDefaultBoundarySnapshotForTests,
@@ -432,6 +441,30 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         let passAttempt = 1;
         let hadModelFailureOrBudgetReduction = false;
         const resumed = existingStaging !== null;
+        const expectedInput = loadStagedHistorianInput(db, sessionId);
+        const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
+
+        async function checkPromotionInput(end: number) {
+            const inputCheck = createHistorianInputCheck(expectedInput);
+            const tagKeys =
+                end > 0
+                    ? await getRawSessionTagKeysThrough(sessionId, end, {
+                          db,
+                          onMessage: inputCheck.observe,
+                      })
+                    : null;
+            return inputCheck.matches()
+                ? { ok: true as const, tagKeys }
+                : {
+                      ok: false as const,
+                      message: discardStaleRecompInput(
+                          db,
+                          sessionId,
+                          leaseHolderId,
+                          countInputMismatch,
+                      ),
+                  };
+        }
 
         if (resumed) {
             await sendStatusNotification(
@@ -484,10 +517,9 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
 
             const lastCompartmentEnd =
                 candidateCompartments[candidateCompartments.length - 1]?.endMessage ?? 0;
-            const compartmentTagKeys =
-                lastCompartmentEnd > 0
-                    ? await getRawSessionTagKeysThrough(sessionId, lastCompartmentEnd, { db })
-                    : null;
+            const checkedInput = await checkPromotionInput(lastCompartmentEnd);
+            if (!checkedInput.ok) return checkedInput.message;
+            const compartmentTagKeys = checkedInput.tagKeys;
 
             // Check the live boundary under the same transaction and lease as publication:
             // the normal historian could have added summaries while this rebuild was paused.
@@ -511,6 +543,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     ...(failure !== "historian_window_too_small" ? { action: "" } : {}),
                 });
                 if (promoted === "discarded") {
+                    forgetStagedHistorianInput(db, sessionId);
                     return [
                         "## Magic Recomp — Failed",
                         "",
@@ -534,6 +567,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             }
             if (promoted === "lease-lost") return PUBLISH_LEASE_LOST;
             if (promoted === "staging-removed") return STAGING_REMOVED;
+            forgetStagedHistorianInput(db, sessionId);
 
             // Rebuilt summaries start again at depth zero. Carried ordinals keep
             // their depth, just as they do outside a range rebuild.
@@ -694,7 +728,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 promptFit.chunkTokens,
                 offset,
                 protectedTailStart,
-                { expandTools: deps.historianExpandTools },
+                { expandTools: deps.historianExpandTools, captureInputDigests: true },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 // Remaining messages before the protected tail are too few or all noise.
@@ -938,6 +972,13 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 })
                 .immediate();
             if (!saved) return STAGING_REMOVED;
+            retainHistorianInputDigests(
+                expectedInput,
+                chunk,
+                validatedPass.compartments,
+                deps.historianExpandTools,
+            );
+            rememberStagedHistorianInput(db, sessionId, expectedInput);
 
             offset = nextOffset;
             emitProgress();
@@ -947,6 +988,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         if (mergedValidationError) {
             // Clean up staging on final validation failure
             clearRecompStaging(db, sessionId);
+            forgetStagedHistorianInput(db, sessionId);
             sessionLog(
                 sessionId,
                 `recomp failed code=${userFacingFailureCode("recomp_unavailable")} reason="${mergedValidationError}"`,
@@ -957,10 +999,9 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         // Final success: promote staging → real tables
         const lastCompartmentEnd =
             candidateCompartments[candidateCompartments.length - 1]?.endMessage ?? 0;
-        const compartmentTagKeys =
-            lastCompartmentEnd > 0
-                ? await getRawSessionTagKeysThrough(sessionId, lastCompartmentEnd, { db })
-                : null;
+        const checkedInput = await checkPromotionInput(lastCompartmentEnd);
+        if (!checkedInput.ok) return checkedInput.message;
+        const compartmentTagKeys = checkedInput.tagKeys;
         const promoted = promoteRecompStaging(db, sessionId, leaseHolderId);
         if (promoted === "staging-removed") {
             return candidateCompartments.length > 0 ? STAGING_REMOVED : PUBLISH_LEASE_LOST;
@@ -969,6 +1010,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             sessionLog(sessionId, "recomp publish skipped: compartment lease no longer held");
             return PUBLISH_LEASE_LOST;
         }
+        forgetStagedHistorianInput(db, sessionId);
         // Full recomp rebuilds every compartment, so all pre-existing depth
         // rows are stale. Matches partial recomp's behavior for rebuilt ranges.
         afterPublish("compression-depth", () => clearCompressionDepth(db, sessionId));

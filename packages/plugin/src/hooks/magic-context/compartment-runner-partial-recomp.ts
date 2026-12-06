@@ -35,8 +35,17 @@ import {
     validateStoredCompartments,
 } from "./compartment-runner-validation";
 import { describeHistorianPromptTrim, fitRecompHistorianPrompt } from "./historian-prompt-fit";
+import {
+    beginHistorianInputAttempt,
+    createHistorianInputCheck,
+    discardStaleRecompInput,
+    forgetStagedHistorianInput,
+    loadStagedHistorianInput,
+    rememberStagedHistorianInput,
+    retainHistorianInputDigests,
+} from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
-import { readSessionChunk } from "./read-session-chunk";
+import { readSessionChunk, visitRawSessionMessages } from "./read-session-chunk";
 import { sendStatusNotification } from "./send-session-notification";
 
 export interface PartialRecompRange {
@@ -231,6 +240,8 @@ export async function executePartialRecompInternal(
 
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
+        const expectedInput = loadStagedHistorianInput(db, sessionId);
+        const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
         await sendStatusNotification(
             client,
@@ -317,6 +328,7 @@ export async function executePartialRecompInternal(
                 log("[magic-context] partial recomp promote returned null");
                 return null;
             }
+            forgetStagedHistorianInput(db, sessionId);
 
             // Clear partial-range marker — staging is now empty.
             setRecompPartialRange(db, sessionId, null);
@@ -408,7 +420,7 @@ export async function executePartialRecompInternal(
                 promptFit.chunkTokens,
                 offset,
                 snapEnd + 1, // exclusive upper bound — readSessionChunk stops before this ordinal
-                { expandTools: deps.historianExpandTools },
+                { expandTools: deps.historianExpandTools, captureInputDigests: true },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 return `## Magic Recomp — Failed\n\nRecomp stopped because raw history ${offset}-${snapEnd} could not be turned into a valid historian chunk. Partial recomp preserved original state (staging kept for retry).`;
@@ -519,6 +531,13 @@ export async function executePartialRecompInternal(
 
             saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, stagedFacts);
             wroteStaging = true;
+            retainHistorianInputDigests(
+                expectedInput,
+                chunk,
+                validatedPass.compartments,
+                deps.historianExpandTools,
+            );
+            rememberStagedHistorianInput(db, sessionId, expectedInput);
 
             const nextOffset =
                 (validatedPass.compartments?.[validatedPass.compartments.length - 1]?.endMessage ??
@@ -530,6 +549,13 @@ export async function executePartialRecompInternal(
         }
 
         // ── Final promote ──────────────────────────────────────────────────
+        if (expectedInput.size > 0) {
+            const inputCheck = createHistorianInputCheck(expectedInput);
+            visitRawSessionMessages(sessionId, snapStart, snapEnd, inputCheck.observe);
+            if (!inputCheck.matches()) {
+                return discardStaleRecompInput(db, sessionId, leaseHolderId, countInputMismatch);
+            }
+        }
         const finalResult = promoteFinal();
         if (!finalResult) {
             return `## Magic Recomp — Failed\n\nPartial recomp completed historian passes but the final compartment set failed validation. Original state preserved (staging kept for inspection).`;

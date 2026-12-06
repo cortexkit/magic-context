@@ -95,6 +95,13 @@ import {
     resolveHistorianProducerWindow,
 } from "./historian-prompt-fit";
 import {
+    beginHistorianInputAttempt,
+    createHistorianInputCheck,
+    HISTORIAN_INPUT_CHANGED,
+    type MessageInputDigests,
+    retainHistorianInputDigests,
+} from "./historian-publication-input";
+import {
     finishHistorianPublishStage,
     logWeakTailFactPromotion,
     startHistorianPublishStage,
@@ -876,6 +883,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
 
         const chunk = readSessionChunk(sessionId, chunkTokens, offset, eligibleEndOrdinal, {
             expandTools: deps.historianExpandTools,
+            captureInputDigests: true,
         });
         const forceKeepLastCompartmentForChunk =
             deps.forceKeepLastCompartment === true && !chunk.hasMore;
@@ -1052,6 +1060,19 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 claim: true,
             });
         }
+        const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "incremental");
+        const reportInputMismatch = async (reason: string): Promise<void> => {
+            const failed = countInputMismatch();
+            telemetry.status = failed ? "failed" : "noop";
+            telemetry.failureReason = reason;
+            if (failed) {
+                const failCount = incrementHistorianFailure(db, sessionId, reason);
+                await notifyCountedFailure(
+                    failCount,
+                    buildHistorianFailureNotice(failCount, reason),
+                );
+            }
+        };
         const validatedPass = await runValidatedHistorianPass({
             client,
             hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
@@ -1296,7 +1317,6 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const danglingBoundary = findDanglingPublicationBoundary(sessionId, newCompartments);
         if (danglingBoundary) {
             const reason = `compartment boundary disappeared before publication (sequence=${danglingBoundary.sequence} side=${danglingBoundary.side} missing_id=${danglingBoundary.messageId})`;
-            telemetry.failureReason = `publish-boundary: ${reason}`;
             finishHistorianPublishStage(
                 sessionId,
                 "dangling-boundary-check",
@@ -1309,9 +1329,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 `historian publish refused: sequence=${danglingBoundary.sequence} side=${danglingBoundary.side} missing_id=${danglingBoundary.messageId}; raw snapshot changed during the historian run`,
             );
             sessionLog(sessionId, "historian output discarded: reason=dangling_boundary");
-            const failCount = incrementHistorianFailure(db, sessionId, reason);
-            await notifyCountedFailure(failCount, buildHistorianFailureNotice(failCount, reason));
-            rollbackDrainReservation();
+            await reportInputMismatch(`publish-boundary: ${reason}`);
             return;
         }
         finishHistorianPublishStage(
@@ -1320,6 +1338,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             boundaryCheckStarted,
             "completed",
         );
+        const expectedInput: MessageInputDigests = new Map();
+        retainHistorianInputDigests(
+            expectedInput,
+            chunk,
+            newCompartments,
+            deps.historianExpandTools,
+        );
+        const inputCheck = createHistorianInputCheck(expectedInput);
         const dropsStarted = startHistorianPublishStage(
             sessionId,
             "post-publish-drops",
@@ -1328,8 +1354,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const compartmentTagKeys = await getRawSessionTagKeysThrough(
             sessionId,
             lastCompartmentEnd,
-            { db, fromMessageIndex: offset },
+            { db, fromMessageIndex: offset, onMessage: inputCheck.observe },
         );
+        if (!inputCheck.matches()) {
+            finishHistorianPublishStage(sessionId, "post-publish-drops", dropsStarted, "discarded");
+            await reportInputMismatch(HISTORIAN_INPUT_CHANGED);
+            return;
+        }
         const preparedDrops = prepareCompartmentDrops(
             db,
             sessionId,
