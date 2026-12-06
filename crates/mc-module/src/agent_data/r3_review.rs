@@ -228,19 +228,16 @@ async fn r3_legacy_migration_then_join_keeps_at_cut_and_reports_where_a_restore_
                 "approval": {"state": "approved", "journalSeq": null}
             }]}]
     }}));
-    let capture = crate::test_log::capture();
     let wake = a.module.legacy_wake().clone();
-    let worker = tokio::spawn({
-        let (client, db, wake) = (Mover(a.shared.clone()), db.clone(), wake.clone());
-        async move { legacy_projects::run_for_installs(&client, db, wake).await }
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while capture.count("no legacy project rows are left") == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let client = Mover(a.shared.clone());
+    let worker = legacy_projects::run_for_installs(&client, db.clone(), wake.clone());
+    tokio::pin!(worker);
+    tokio::select! {
+        () = &mut worker => panic!("the mover stopped"),
+        entered = tokio::time::timeout(Duration::from_secs(10), wake.install_wait_entered.notified()) => {
+            entered.expect("the empty scan must enter the install wait");
         }
-    })
-    .await
-    .expect("the worker is idle before the restore");
+    }
     assert_eq!(a.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
     a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
         .await
@@ -251,16 +248,15 @@ async fn r3_legacy_migration_then_join_keeps_at_cut_and_reports_where_a_restore_
     activated.unwrap();
     assert!(!log.contains(MISMATCH), "{log}");
     assert_project(&a, &old, "the id in the file");
-    let started = tokio::time::Instant::now();
-    // The real join task waits on this same notification or its backstop.
-    // Run its next round only after the old-key worker sends that wake.
-    assert!(wake.join_woke(Duration::from_secs(5)).await);
+    // Poll the mover again only after inspecting the installed rows. Its
+    // install notification must drive the migration and then wake the join.
+    tokio::select! {
+        () = &mut worker => panic!("the mover stopped"),
+        woke = wake.join_woke(Duration::from_secs(10)) => assert!(woke, "the mover did not wake the join"),
+    }
     assert_project(&a, P1, "after the old-key worker");
     assert!(joins::round(&history, db).await);
     assert_project(&a, P2, "after the join wake");
-    assert!(started.elapsed() < Duration::from_secs(3600));
-    worker.abort();
-    assert!(worker.await.unwrap_err().is_cancelled());
     assert_eq!(
         a.entry("s1").unwrap().baseline,
         Some(a.marked_fingerprint("s1"))

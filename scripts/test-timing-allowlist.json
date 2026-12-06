@@ -1,8 +1,4 @@
 {
-  "crates/mc-module/src/agent_data/r3_review.rs": {
-    "elapsed-bound": 1,
-    "reason": "The restore must wake a settled mover before the next join, but the mover does not signal when its empty scan enters the install wait."
-  },
   "crates/mc-module/src/bus_renewal_tests.rs": {
     "timed-negative": 1,
     "reason": "Discard must leave the old connection open for its pending acknowledgement, but the close decision is not observable before the socket closes."

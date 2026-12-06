@@ -479,6 +479,8 @@ pub struct Wake {
     installed: Notify,
     #[cfg(test)]
     active_round_completed: Notify,
+    #[cfg(test)]
+    pub(crate) install_wait_entered: Notify,
 }
 
 impl Wake {
@@ -584,6 +586,9 @@ pub(crate) async fn run_for_installs<C: RunnerClient>(
 ) {
     loop {
         run(client, Arc::clone(&db), Arc::clone(&wake)).await;
+        // A restore test needs the empty scan to finish before adding rows.
+        #[cfg(test)]
+        wake.install_wait_entered.notify_one();
         wake.installed.notified().await;
     }
 }
