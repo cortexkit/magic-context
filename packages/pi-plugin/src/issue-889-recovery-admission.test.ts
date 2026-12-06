@@ -429,8 +429,9 @@ it("subtracts only the middle image's credit when it is replaced during the drai
 			"drop",
 		);
 		let replaced = false;
-		// Queued drops replace whole results. Edit one real result slot at the
-		// same seam to exercise the planner with its other images still present.
+		// Queued drops replace whole results. To have the planner run with one
+		// image of a result gone and its other images still present, replace
+		// one image of a real result right after the queued drops are applied.
 		drain.mockImplementation((...args) => {
 			const applied = apply(...args);
 			const images = args[2]
