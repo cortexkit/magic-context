@@ -30,6 +30,8 @@ import {
 	type WriterMutation,
 } from "./__tests__/rich-text-model-process";
 import {
+	PI_RICH_TEXT_OPEN_FAULTS,
+	PI_RICH_TEXT_RESEND_REFUSALS,
 	PI_RICH_TEXT_STATED_LIMITS,
 	type PiRichTextStatedLimit,
 } from "./__tests__/rich-text-stated-limits";
@@ -489,7 +491,8 @@ const ACC_LIMITS: Partial<
 };
 
 /*
- * An open fault of the plugin, not a limit of the rich-row handling: a queued
+ * An open fault of the plugin, not a limit of the rich-row handling, worded
+ * for a person in PI_RICH_TEXT_OPEN_FAULTS: a queued
  * drop that is first executed by a pass that is not the next served main pass
  * (that pass is refused, or is a side pass, or a restart or a switch to the
  * other process loses the flush's signal) is first sent by a later main
@@ -522,7 +525,8 @@ const OPEN_FAULTS = {
 
 /*
  * A resent request is always served when the handler can build one, except
- * where the plugin refuses on purpose. One such case belongs to the rich-row
+ * where the plugin refuses on purpose (worded for a person in
+ * PI_RICH_TEXT_RESEND_REFUSALS). One such case belongs to the rich-row
  * handling's resent request: a stored drop of a message without an entry id
  * that the saved request carries, when several of its messages share that
  * message's timestamp and role, cannot be placed, so the request is not
@@ -570,6 +574,10 @@ interface Outcome {
 	failure?: Failure;
 	/** Exceptions used, once per occurrence (stated limits and open faults). */
 	limits: string[];
+	/** Each excused break, as "<assertion> <key>". */
+	excused: string[];
+	/** A second process served a request in this sequence. */
+	twoProcesses: boolean;
 	requests: number;
 	/** The exception triggers this sequence generated (whether or not one was needed). */
 	had: Set<string>;
@@ -698,6 +706,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 		`seed ${seed}${caveman ? ", caveman on" : ""}${shared ? ", store file" : ""}`,
 	];
 	const limits: string[] = [];
+	const excused: string[] = [];
 	const had = new Set<string>();
 	let droppedRows = 0;
 	const blocks = new Map<string, Block>();
@@ -752,6 +761,8 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 	const fail = (assertion: string, step: number, detail: string): Outcome => ({
 		failure: { assertion, seed, step, events: [...events], detail },
 		limits,
+		excused,
+		twoProcesses: secondOpen,
 		requests,
 		had,
 		droppedRows,
@@ -1119,6 +1130,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				);
 				had.add("replayRefused (unplacedDrop)");
 				limits.push("replayRefused (unplacedDrop)");
+				excused.push("REFUSE replayRefused (unplacedDrop)");
 			}
 			if (result.replayed) {
 				if (kind !== "replay")
@@ -1251,6 +1263,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				if (!problem) continue;
 				if (g1Limit) {
 					limits.push(g1Limit);
+					excused.push(`G1 ${g1Limit}`);
 					continue;
 				}
 				// The open fault of a drop first sent late, for every message alike:
@@ -1278,6 +1291,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 						: (lateDrops.get(time) ?? "held served bytes");
 					had.add(`queuedDropFirstSentLater (${reason})`);
 					limits.push(`queuedDropFirstSentLater (${reason})`);
+					excused.push(`G1 queuedDropFirstSentLater (${reason})`);
 					continue;
 				}
 				return fail(
@@ -1349,6 +1363,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					).find(([, applies]) => applies(row.timestamp as number, facts))?.[0];
 					if (limit) {
 						limits.push(limit);
+						excused.push(`ACC ${limit}`);
 						continue;
 					}
 					return fail(
@@ -1417,6 +1432,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 							`block ${sig} (made at step ${block.step} behind the ${block.process} process) is sent behind other bytes of rich row ${changedRow}: now ${nowIndex < 0 ? "gone" : (wires[nowIndex] ?? "").slice(0, 100)} | was ${(was ?? "").slice(0, 100)}`,
 						);
 					limits.push(limit);
+					excused.push(`G2 ${limit}`);
 					rejectedNow ??= sig;
 				}
 			}
@@ -1459,8 +1475,10 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 						)
 							? `queuedDropFirstSentLater (${facts.lateDrops.get(source?.timestamp as number)})`
 							: undefined);
-					if (limit) limits.push(limit);
-					else
+					if (limit) {
+						limits.push(limit);
+						excused.push(`BUST ${limit}`);
+					} else
 						return fail(
 							"BUST",
 							step,
@@ -1493,7 +1511,14 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 		runCleanups();
 		temp?.cleanup();
 	}
-	return { limits, requests, had, droppedRows };
+	return {
+		limits,
+		excused,
+		twoProcesses: secondOpen,
+		requests,
+		had,
+		droppedRows,
+	};
 }
 
 // --- The runs --------------------------------------------------------------
@@ -1538,6 +1563,9 @@ test(
 	async () => {
 		const shortest = new Map<string, Failure>();
 		const limitCounts = new Map<string, number>();
+		// Each excused break by assertion and key, and how many of them came
+		// from a sequence in which a second process never served.
+		const excusedCounts = new Map<string, { all: number; single: number }>();
 		const triggers = new Map<string, { sequences: number; fired: number }>();
 		let droppedRows = 0;
 		let requests = 0;
@@ -1553,6 +1581,12 @@ test(
 			}
 			for (const limit of outcome.limits)
 				limitCounts.set(limit, (limitCounts.get(limit) ?? 0) + 1);
+			for (const key of outcome.excused ?? []) {
+				const counts = excusedCounts.get(key) ?? { all: 0, single: 0 };
+				counts.all += 1;
+				if (!outcome.twoProcesses) counts.single += 1;
+				excusedCounts.set(key, counts);
+			}
 			const failure = outcome.failure;
 			if (!failure) continue;
 			if (ALL)
@@ -1567,6 +1601,7 @@ test(
 		const lines = [
 			`sequences ${seeds.length} (seeds ${seeds[0]}..${seeds.at(-1)}), requests ${requests}`,
 			`exceptions used: ${JSON.stringify(Object.fromEntries(limitCounts))}`,
+			`excused breaks by assertion and key (all / single-process): ${JSON.stringify(Object.fromEntries([...excusedCounts].sort()))}`,
 			`G1: dropped rows checked ${droppedRows} (every request, exceptions included), dropped text sent 0 unless listed below`,
 			`exception triggers (sequences that generated the trigger / sequences in which the exception was needed): ${JSON.stringify(Object.fromEntries(triggers))}`,
 			...[...shortest.entries()].flatMap(([key, failure]) => [
@@ -1582,14 +1617,22 @@ test(
 );
 
 // The limits the generated test may excuse are exactly the stated limits,
-// and the architecture page and the release notes carry each one's wording.
+// the open fault and the resend refusal, and the architecture page and the
+// release notes carry each one's wording word for word.
 test("the generated test's exceptions, the limits table and the release notes name the same limits", () => {
 	expect([...SEQUENCE_TEST_LIMITS].sort()).toEqual(
 		Object.keys(PI_RICH_TEXT_STATED_LIMITS).sort(),
 	);
-	// The open fault is not a stated limit of the rich-row handling.
+	// The open fault is not a stated limit of the rich-row handling, and the
+	// open fault and the resend refusal each have one wording too.
 	for (const fault of Object.keys(OPEN_FAULTS))
 		expect(Object.keys(PI_RICH_TEXT_STATED_LIMITS)).not.toContain(fault);
+	expect(Object.keys(OPEN_FAULTS)).toEqual(
+		Object.keys(PI_RICH_TEXT_OPEN_FAULTS),
+	);
+	expect(Object.keys(REPLAY_REFUSALS)).toEqual(
+		Object.keys(PI_RICH_TEXT_RESEND_REFUSALS),
+	);
 	const root = join(import.meta.dir, "..", "..", "..");
 	const page = readFileSync(join(root, "docs/architecture/pi.md"), "utf8");
 	const notesDir = join(root, ".cortexkit/release-notes");
@@ -1600,7 +1643,11 @@ test("the generated test's exceptions, the limits table and the release notes na
 			text.includes(PI_RICH_TEXT_STATED_LIMITS.warmProcess.wording),
 		);
 	expect(notes.length).toBeGreaterThan(0);
-	for (const { wording } of Object.values(PI_RICH_TEXT_STATED_LIMITS)) {
+	for (const { wording } of [
+		...Object.values(PI_RICH_TEXT_STATED_LIMITS),
+		...Object.values(PI_RICH_TEXT_OPEN_FAULTS),
+		...Object.values(PI_RICH_TEXT_RESEND_REFUSALS),
+	]) {
 		expect(page).toContain(wording);
 		for (const text of notes) expect(text).toContain(wording);
 	}

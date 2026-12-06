@@ -171,6 +171,22 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-rich-text-host-only-fields.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "The installed OMP host's own conversion and Anthropic, Google, Responses and Codex serializers: each message field that Magic Context's first-pass comparison leaves out (usage, timing, context-size note, an error id of 0) leaves every request byte unchanged, a changed byte of a user message or a reply changes every request, and on 19.4.3 and later the steering flag changes the bytes sent for a row.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
+            "path": "tests/omp-rich-text-processes.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP on Anthropic Messages with a model whose signed thinking is bound to the bytes in front of it: a second process opened on a session another live process owns continues in its own copy from 19.4.3 (a drop there does not apply to the first), while on 18.2.6 both share the session and the other process sends the placeholder; after a host restart the first request keeps every kept block when the bytes in front of it equal the saved request, and removes them from the first message whose bytes differ. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-codex-leading-skills.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
