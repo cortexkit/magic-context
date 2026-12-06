@@ -82,7 +82,7 @@ import {
     resolveOpenCodeWrapupWindow,
     WRAPUP_WINDOW_UNAVAILABLE,
 } from "../hooks/magic-context/event-resolvers";
-import { executeFlush } from "../hooks/magic-context/execute-flush";
+import { executeFlushCounted } from "../hooks/magic-context/execute-flush";
 import { formatEmbedStatusText } from "../hooks/magic-context/format-embed-status";
 import type { RunnerRefusalCanonicalCause } from "../hooks/magic-context/historian-no-fire-cause";
 import { getLiveNotificationParams } from "../hooks/magic-context/hook-handlers";
@@ -1821,6 +1821,7 @@ export function registerRpcHandlers(
         if (!sessionId) return { ok: false, error: "no session" };
         if (!compactionEnabled) return { ok: true, message: compactionOffRefusal("ctx-flush") };
         let message: string;
+        let flushedChange = false;
         if (config.transform_mode === "rust" && rustModeModuleClient) {
             try {
                 const response = await rustModeModuleClient.call({
@@ -1841,7 +1842,9 @@ export function registerRpcHandlers(
         } else {
             const db = readDatabase();
             if (!db) return { ok: false, error: "db unavailable" };
-            message = executeFlush(db, sessionId);
+            const flushed = executeFlushCounted(db, sessionId);
+            message = flushed.message;
+            flushedChange = flushed.dropped > 0;
         }
         // The user asked for a full refresh, so signal all three one-shot sets:
         // rebuild <session-history>, re-read the system-prompt adjuncts, and force
@@ -1854,6 +1857,10 @@ export function registerRpcHandlers(
             sessionId,
             "user_flush",
         );
+        // Saved drops are rendered by every pass, so the pass carrying this
+        // flush is not held for signed thinking.
+        if (flushedChange)
+            noteFlushedChange(liveSessionState.pendingMaterializationSessions, sessionId);
         return { ok: true, message };
     });
 
@@ -2000,4 +2007,7 @@ export function registerRpcHandlers(
     });
 }
 
-import { requestPendingMaterialization } from "../hooks/magic-context/pending-materialization";
+import {
+    noteFlushedChange,
+    requestPendingMaterialization,
+} from "../hooks/magic-context/pending-materialization";
