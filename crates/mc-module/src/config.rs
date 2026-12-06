@@ -133,6 +133,19 @@ impl Config {
         model_key: &str,
         usable: u64,
     ) -> Settings {
+        self.resolve_for_project_with_tier_status(project_root, project_id, model_key, usable)
+            .0
+    }
+
+    /// Resolve settings and report whether the project tier was consulted in
+    /// the same lookup. A managed view counts even if its project layer is empty.
+    pub(crate) fn resolve_for_project_with_tier_status(
+        &self,
+        project_root: Option<&str>,
+        project_id: Option<&str>,
+        model_key: &str,
+        usable: u64,
+    ) -> (Settings, bool) {
         match self {
             Self::Fixed(settings) => {
                 let mut settings = settings.as_ref().clone();
@@ -142,14 +155,18 @@ impl Config {
                     .embedding
                     .as_ref()
                     .map(embedding::Provider::unbound);
-                settings
+                (settings, project_root.is_some())
             }
-            Self::Files(loader) => loader.resolve_for_project(
-                project_root.map(Path::new),
-                project_id,
-                model_key,
-                usable,
-            ),
+            Self::Files(loader) => {
+                let (tiers, project_consulted) =
+                    loader.tiers_with_user(project_root.map(Path::new), project_id, || {
+                        loader.user_tier()
+                    });
+                (
+                    loader.resolve_tiers(tiers, model_key, usable),
+                    project_consulted,
+                )
+            }
         }
     }
 
@@ -544,7 +561,7 @@ impl Loader {
         project_root: Option<&Path>,
         project_id: Option<&str>,
     ) -> crate::catalog::CatalogConfig {
-        let tiers = self.tiers_with_user(project_root, project_id, || {
+        let (tiers, _) = self.tiers_with_user(project_root, project_id, || {
             if project_id.is_some() {
                 // After the project wait, don't start a second wait for the
                 // user tier. This fallback can still offer a tool the missing
@@ -563,6 +580,7 @@ impl Loader {
 
     fn tiers(&self, project_root: Option<&Path>, project_id: Option<&str>) -> Tiers {
         self.tiers_with_user(project_root, project_id, || self.user_tier())
+            .0
     }
 
     fn tiers_with_user(
@@ -570,25 +588,32 @@ impl Loader {
         project_root: Option<&Path>,
         _project_id: Option<&str>,
         user_tier: impl FnOnce() -> Option<UserTier>,
-    ) -> Tiers {
+    ) -> (Tiers, bool) {
         #[cfg(feature = "managed-settings")]
         if let Some(managed) = &self.managed {
-            return _project_id
-                .and_then(|id| managed.project_tiers(id))
-                .unwrap_or_else(|| Tiers {
+            if let Some(tiers) = _project_id.and_then(|id| managed.project_tiers(id)) {
+                return (tiers, true);
+            }
+            return (
+                Tiers {
                     user: user_tier(),
                     overlays: [None, None],
-                });
+                },
+                false,
+            );
         }
-        Tiers {
-            user: user_tier(),
-            overlays: [
-                None,
-                project_root
-                    .map(|root| detect_config_file(&root.join(".cortexkit")))
-                    .and_then(|path| self.read(&path)),
-            ],
-        }
+        (
+            Tiers {
+                user: user_tier(),
+                overlays: [
+                    None,
+                    project_root
+                        .map(|root| detect_config_file(&root.join(".cortexkit")))
+                        .and_then(|path| self.read(&path)),
+                ],
+            },
+            project_root.is_some(),
+        )
     }
 
     fn read(&self, path: &Path) -> Option<Value> {

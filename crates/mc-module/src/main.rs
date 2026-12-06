@@ -594,6 +594,10 @@ async fn serve(
         Handler::new(module.clone()).with_bus(Arc::clone(&bus)),
     )
     .await?;
+    #[cfg(feature = "managed-settings")]
+    if let Some(loader) = module.config().loader() {
+        loader.link_fit_project_settings(handle.clone());
+    }
     // ck-mc's child scopes are published through its serving connection.
     child_scopes.install(handle);
     // Registered, so the connection the vault reads go over can be bound.

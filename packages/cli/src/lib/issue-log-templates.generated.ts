@@ -1492,6 +1492,7 @@ const TEMPLATE_DATA = [
 "ck-mc: a summarizer run was waiting without a reader; cancelling it failed",
 "ck-mc: bus: attribution fact events wait unsent until the bus is reachable",
 "ck-mc: historian: a followed first turn's send record could not be updated",
+"ck-mc: memory fit could not read project settings; using the user settings",
 "ck-mc: queued summarizer submission timed out without confirmed withdrawal",
 "ck-mc: session: reading an entry to place it against the move floor failed",
 "ck-mc: session: summary check answered by the runner after it was stood in",

@@ -30,7 +30,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -89,6 +89,7 @@ impl State {
 }
 
 enum ProjectState {
+    Missing,
     /// The first catalog to find the project missing starts its fallback clock.
     Waiting {
         fallback_at: AsyncInstant,
@@ -99,6 +100,35 @@ enum ProjectState {
         message: String,
     },
 }
+
+struct ProjectEntry {
+    state: ProjectState,
+    refresh: ProjectRefresh,
+}
+
+impl Default for ProjectEntry {
+    fn default() -> Self {
+        Self {
+            state: ProjectState::Missing,
+            refresh: ProjectRefresh::Idle,
+        }
+    }
+}
+
+enum ProjectRefresh {
+    Idle,
+    Queued { fit_waiting: bool },
+    Refused { retry_at: AsyncInstant },
+}
+
+type QueueProject = dyn Fn(&str) -> bool + Send + Sync;
+
+struct FitProjectRefresh {
+    runtime: tokio::runtime::Handle,
+    queue: Box<QueueProject>,
+}
+
+const FIT_PROJECT_RETRY: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
@@ -119,7 +149,9 @@ struct FirstWaitClock {
 /// The user tier's source under managed settings.
 pub struct Managed {
     state: Mutex<State>,
-    projects: Mutex<HashMap<String, ProjectState>>,
+    projects: Mutex<HashMap<String, ProjectEntry>>,
+    fit_refresh: OnceLock<FitProjectRefresh>,
+    fit_warned: Mutex<HashSet<String>>,
     projects_unsupported: AtomicBool,
     projects_advertised: AtomicBool,
     // Health probes cannot wait for settings resolution or view delivery.
@@ -163,6 +195,8 @@ impl Managed {
             source: AtomicU8::new(state.source() as u8),
             state: Mutex::new(state),
             projects: Mutex::new(HashMap::new()),
+            fit_refresh: OnceLock::new(),
+            fit_warned: Mutex::new(HashSet::new()),
             projects_unsupported: AtomicBool::new(false),
             projects_advertised: AtomicBool::new(false),
             changed: Condvar::new(),
@@ -394,6 +428,7 @@ impl Managed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
+            .map(|entry| &entry.state)
         {
             Some(ProjectState::View(tiers)) => Some(tiers.clone()),
             _ => None,
@@ -410,10 +445,10 @@ impl Managed {
             && !self.projects_unsupported.load(Ordering::Relaxed)
         {
             let projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
-            match projects.get(id) {
+            match projects.get(id).map(|entry| &entry.state) {
                 Some(ProjectState::View(tiers)) => return Some(tiers.clone()),
                 Some(ProjectState::Refused { .. }) => {}
-                Some(ProjectState::Waiting { .. }) | None => return None,
+                Some(ProjectState::Missing | ProjectState::Waiting { .. }) | None => return None,
             }
         }
         Some(Tiers {
@@ -427,25 +462,91 @@ impl Managed {
             self.projects
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .get(id),
+                .get(id)
+                .map(|entry| &entry.state),
             Some(ProjectState::View(_) | ProjectState::Refused { .. })
         )
     }
 
     fn project_fallback_deadline(&self, id: &str, now: AsyncInstant) -> Option<AsyncInstant> {
-        match self
-            .projects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(id.to_owned())
-            .or_insert_with(|| ProjectState::Waiting {
-                fallback_at: now + FIRST_STATE_WAIT,
-            }) {
+        let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = projects.entry(id.to_owned()).or_default();
+        match entry.state {
             ProjectState::View(_) => None,
             // Use the user settings for now, but still queue another project read.
             ProjectState::Refused { .. } => Some(now),
-            ProjectState::Waiting { fallback_at } => Some(*fallback_at),
+            ProjectState::Waiting { fallback_at } => Some(fallback_at),
+            ProjectState::Missing => {
+                let fallback_at = now + FIRST_STATE_WAIT;
+                entry.state = ProjectState::Waiting { fallback_at };
+                Some(fallback_at)
+            }
         }
+    }
+
+    fn queue_project(&self, id: &str, queue: impl FnOnce(&str) -> bool) -> bool {
+        let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = projects.entry(id.to_owned()).or_default();
+        if matches!(entry.refresh, ProjectRefresh::Queued { .. }) {
+            return true;
+        }
+        if !queue(id) {
+            return false;
+        }
+        if !matches!(entry.state, ProjectState::View(_)) {
+            entry.refresh = ProjectRefresh::Queued { fit_waiting: false };
+        }
+        true
+    }
+
+    async fn await_fit_project(
+        &self,
+        id: &str,
+        refresh: &FitProjectRefresh,
+        bound: Duration,
+    ) -> bool {
+        let deadline = AsyncInstant::now() + bound;
+        {
+            let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = projects.entry(id.to_owned()).or_default();
+            if matches!(entry.state, ProjectState::View(_))
+                || matches!(entry.refresh, ProjectRefresh::Refused { retry_at } if AsyncInstant::now() < retry_at)
+            {
+                return true;
+            }
+            if !matches!(entry.refresh, ProjectRefresh::Queued { .. }) {
+                // The SDK's serial worker also handles refreshes queued by
+                // runner Setup. A slow answer delays later refreshes; a chat's
+                // catalog can still wait up to five seconds for its own view.
+                if !(refresh.queue)(id) {
+                    return false;
+                }
+            }
+            entry.refresh = ProjectRefresh::Queued { fit_waiting: true };
+        }
+        let wait = async {
+            loop {
+                let changed = self.project_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+                    let entry = &projects[id];
+                    if matches!(entry.state, ProjectState::View(_))
+                        || matches!(entry.refresh, ProjectRefresh::Refused { .. })
+                    {
+                        return true;
+                    }
+                    if matches!(entry.refresh, ProjectRefresh::Idle) {
+                        return false;
+                    }
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout_at(deadline, wait)
+            .await
+            .unwrap_or(false)
     }
 
     fn apply_project(&self, id: &str, view: &ConfigView) -> Result<(), Vec<String>> {
@@ -471,12 +572,15 @@ impl Managed {
                 }
             }
         }
-        let previous = self
-            .projects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_owned(), ProjectState::View(tiers));
-        if matches!(previous, Some(ProjectState::Refused { .. })) {
+        let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = projects.entry(id.to_owned()).or_default();
+        if matches!(entry.refresh, ProjectRefresh::Queued { fit_waiting: true }) {
+            self.projects_unsupported.store(false, Ordering::Relaxed);
+        }
+        entry.refresh = ProjectRefresh::Idle;
+        let previous = std::mem::replace(&mut entry.state, ProjectState::View(tiers));
+        drop(projects);
+        if matches!(previous, ProjectState::Refused { .. }) {
             tracing::info!(project_id = %id, "ck-mc: the project's settings apply again");
         }
         self.project_changed.notify_waiters();
@@ -497,33 +601,88 @@ impl Managed {
     }
 
     fn project_config_error(&self, id: String, error: ConfigError) {
-        if self.config_error(&error) {
-            return;
-        }
-        let ConfigError::Refused(body) = error else {
-            return;
-        };
+        let unsupported = self.config_error(&error);
         let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(projects.get(&id), Some(ProjectState::Refused { code, message })
-            if code == &body.code && message == &body.message)
-        {
-            return;
+        let entry = projects.entry(id.clone()).or_default();
+        if let ConfigError::Refused(body) = error {
+            let fit_waiting = self.refuse_project_refresh(entry, &body);
+            if !fit_waiting
+                && !unsupported
+                && !matches!(&entry.state, ProjectState::Refused { code, message }
+                if code == &body.code && message == &body.message)
+            {
+                tracing::warn!(
+                    project_id = %id,
+                    code = %body.code,
+                    daemon_message = %body.message,
+                    "ck-mc: the project's settings file is ignored until it is fixed"
+                );
+            }
+            if !unsupported {
+                entry.state = ProjectState::Refused {
+                    code: body.code,
+                    message: body.message,
+                };
+            }
+        } else if matches!(entry.refresh, ProjectRefresh::Queued { .. }) {
+            entry.refresh = ProjectRefresh::Idle;
         }
-        tracing::warn!(
-            project_id = %id,
-            code = %body.code,
-            daemon_message = %body.message,
-            "ck-mc: the project's settings file is ignored until it is fixed"
-        );
-        projects.insert(
-            id,
-            ProjectState::Refused {
-                code: body.code,
-                message: body.message,
-            },
-        );
         drop(projects);
         self.project_changed.notify_waiters();
+    }
+
+    fn project_config_state(&self, id: &str, state: &ConfigState) {
+        let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = projects.get_mut(id) else {
+            return;
+        };
+        if !matches!(entry.refresh, ProjectRefresh::Queued { .. }) {
+            return;
+        }
+        match state {
+            ConfigState::ConfigGated { refusal, .. }
+            | ConfigState::NotDeliveryTarget { refusal, .. }
+            | ConfigState::AnchorPending { refusal, .. } => {
+                self.refuse_project_refresh(entry, refusal);
+            }
+            // A view could not be applied. Let the app retry rather than
+            // present the user limit as if the daemon had refused the project.
+            ConfigState::Failed { .. } => entry.refresh = ProjectRefresh::Idle,
+            _ => return,
+        }
+        drop(projects);
+        self.project_changed.notify_waiters();
+    }
+
+    fn refuse_project_refresh(
+        &self,
+        entry: &mut ProjectEntry,
+        body: &subc_protocol::ErrorBody,
+    ) -> bool {
+        let fit_waiting = matches!(entry.refresh, ProjectRefresh::Queued { fit_waiting: true });
+        let delay = body
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["retry_after_ms"].as_u64())
+            .map_or(FIT_PROJECT_RETRY, Duration::from_millis);
+        entry.refresh = ProjectRefresh::Refused {
+            retry_at: AsyncInstant::now() + delay,
+        };
+        if fit_waiting {
+            self.warn_fit_refusal(&body.code);
+        }
+        fit_waiting
+    }
+
+    fn warn_fit_refusal(&self, code: &str) {
+        if self
+            .fit_warned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(code.to_owned())
+        {
+            tracing::warn!(%code, "ck-mc: memory fit could not read project settings; using the user settings");
+        }
     }
 
     /// The daemon has no config gate: read the user file.
@@ -770,6 +929,49 @@ impl Loader {
         Ok(())
     }
 
+    /// Let the fit worker request a missing view over ck-mc's own daemon
+    /// connection. No app or runner request route is needed.
+    pub fn link_fit_project_settings(&self, handle: subc_client_rs::ModuleHandle) {
+        if handle.daemon_supports("config.gate") {
+            if let Some(managed) = &self.managed {
+                if handle.daemon_supports("config.settings.projects/v1") {
+                    managed.projects_advertised.store(true, Ordering::Relaxed);
+                }
+            }
+            self.link_fit_project_queue(move |id| handle.refresh_project_config(id));
+        }
+    }
+
+    pub(crate) fn link_fit_project_queue(
+        &self,
+        queue: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) {
+        if let Some(managed) = &self.managed {
+            let _ = managed.fit_refresh.set(FitProjectRefresh {
+                runtime: tokio::runtime::Handle::current(),
+                queue: Box::new(queue),
+            });
+        }
+    }
+
+    /// Called only from the fit input worker, which is not a Tokio thread.
+    pub(crate) fn prepare_fit_project_settings(&self, id: &str, bound: Duration) -> bool {
+        let Some(managed) = &self.managed else {
+            return true;
+        };
+        let Some(link) = managed.fit_refresh.get() else {
+            return true;
+        };
+        link.runtime
+            .block_on(managed.await_fit_project(id, link, bound))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_fit_test_setup(&self, id: &str) -> bool {
+        let managed = self.managed.as_ref().unwrap();
+        managed.queue_project(id, &*managed.fit_refresh.get().unwrap().queue)
+    }
+
     pub(crate) fn refresh_project_config(
         &self,
         handle: &subc_client_rs::ModuleHandle,
@@ -781,7 +983,7 @@ impl Loader {
                 managed.projects_advertised.store(true, Ordering::Relaxed);
             }
             if advertised || self.project_settings_available() {
-                return handle.refresh_project_config(id);
+                return managed.queue_project(id, |id| handle.refresh_project_config(id));
             }
         }
         false
@@ -846,6 +1048,13 @@ impl Loader {
         if let Some(managed) = &self.managed {
             managed.project_config_error(id, error);
         }
+    }
+
+    pub(crate) fn on_project_config_state(&self, id: &str, state: &ConfigState) {
+        if let Some(managed) = &self.managed {
+            managed.project_config_state(id, state);
+        }
+        self.on_config_state(state);
     }
 
     /// The daemon has no config gate: read the user file as before.

@@ -245,12 +245,13 @@ impl Capture {
     fn request(
         self,
         settings: &crate::pass::Settings,
+        project_consulted: bool,
         store: Option<&Connection>,
     ) -> Result<Request, Refusal> {
         let budget = self.budget;
         let source = if budget.is_some() {
             "override"
-        } else if self.root.is_some() {
+        } else if project_consulted {
             "setting"
         } else {
             "setting_without_project_folder"

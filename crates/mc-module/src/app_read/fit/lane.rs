@@ -389,7 +389,18 @@ impl Shared {
         let settings = run("settings", || {
             #[cfg(test)]
             self.probe.settings_started();
-            Ok(config.resolve_for_project(key.root.as_deref(), Some(&key.project), "", 0))
+            #[cfg(feature = "managed-settings")]
+            if config.loader().is_some_and(|loader| {
+                !loader.prepare_fit_project_settings(&key.project, super::APP_READ_DEADLINE)
+            }) {
+                return Err(pending());
+            }
+            Ok(config.resolve_for_project_with_tier_status(
+                key.root.as_deref(),
+                Some(&key.project),
+                "",
+                0,
+            ))
         });
         let waiters = self
             .state
@@ -403,7 +414,9 @@ impl Shared {
             .filter(|(_, reply)| reply.waiting())
             .filter_map(|(capture, reply)| {
                 let request = match &settings {
-                    Ok(settings) => run("settings", || capture.request(settings, sessions)),
+                    Ok((settings, project_consulted)) => run("settings", || {
+                        capture.request(settings, *project_consulted, sessions)
+                    }),
                     Err(error) => Err(error.clone()),
                 };
                 match request {

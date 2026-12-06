@@ -23,6 +23,8 @@ use std::sync::atomic::Ordering;
 
 #[path = "fit/retry_tests.rs"]
 mod retry_tests;
+#[path = "fit/settings_tests.rs"]
+mod settings_tests;
 
 const WORKSPACE: &str = "ws-fit";
 

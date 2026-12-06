@@ -168,9 +168,11 @@ Otherwise the read uses the current project setting.
 
 - `project` and `session` identify the scope. `session` is null when you omit it.
 - `memory` is `on` or `off`. With memory off, the candidate list is empty.
-- `limit` gives the tokens and their source: `override`, `setting`, or
-  `setting_without_project_folder`. The last source means the module resolved
-  the setting without the project's folder.
+- `limit` gives the tokens and their source: `override` for a caller-supplied
+  budget, `setting` when the module consulted the project's settings, or
+  `setting_without_project_folder` when it could not. Managed settings are
+  looked up by project ID; with local files, the module needs the project's
+  folder. A project tier can count as consulted even if it sets no limit.
 - `tokenizer` gives `kind` (`exact` or `estimate`) and `model` (or null).
 - `pool` gives the shared total, the fixed user-profile share, each level's
   minimum, and the allowance for new and changed memories. `used_tokens`
@@ -207,9 +209,9 @@ again without it. An unknown project gives `project_unknown`. A bad budget
 or a session of another project or without a history head gives
 `invalid_params`. A missing session, or a session that a move to another harness or computer
 holds at that moment, gives the
-same refusal as other session reads. If the selection is not ready, the read
-returns `transient` with `retry_after_ms` in the refusal detail. Try again
-after that time.
+same refusal as other session reads. If a managed project view or the
+selection is not ready, the read returns `transient` with `retry_after_ms`
+in the refusal detail. Try again after that time.
 
 ## Settings
 
