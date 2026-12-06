@@ -36,6 +36,7 @@
       "title": "Execute threshold",
       "description": "How full the context window gets, in percent, before Magic Context shrinks the prompt.",
       "x-ck-key-kind": "model_ref",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -67,6 +68,7 @@
       "title": "Execute threshold in tokens",
       "description": "Execute thresholds in tokens for the models a key names; one that applies wins over every percentage.",
       "x-ck-key-kind": "model_ref",
+      "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -100,6 +102,7 @@
       "title": "Kept reasoning tokens",
       "description": "Reasoning tokens the newest assistant messages keep: `default`, provider/* and model keys.",
       "x-ck-key-kind": "model_ref",
+      "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -187,6 +190,7 @@
       ],
       "title": "Protected tokens",
       "description": "How many tokens of the newest tool output routine cleanup leaves alone; unset picks a size from the window.",
+      "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -216,6 +220,7 @@
       "default": {},
       "title": "Protected tools",
       "description": "Tools whose newest results are never dropped automatically, with how many results each keeps.",
+      "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -230,6 +235,7 @@
       "maximum": 0.5,
       "title": "History budget",
       "description": "The history head's budget, as a share of the window up to the execute threshold, 0.05 to 0.5.",
+      "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -246,6 +252,7 @@
           "default": true,
           "title": "Enable memory",
           "description": "Project memories, primers and their search.",
+          "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -258,6 +265,7 @@
           "default": true,
           "title": "Automatic memory promotion",
           "description": "Facts a summary finds become project memories.",
+          "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -272,6 +280,7 @@
           "maximum": 20000,
           "title": "Memory injection budget",
           "description": "Tokens for memories in the history head, 500 to 20,000. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -288,6 +297,7 @@
               "default": true,
               "title": "Enable automatic search",
               "description": "Add a memory hint to a person's message when a search finds something related.",
+              "x-ck-level": "simple",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -302,6 +312,7 @@
               "maximum": 0.95,
               "title": "Search score threshold",
               "description": "The relevance a fragment needs to appear in the hint, 0.3 to 0.95.",
+              "x-ck-level": "expert",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -316,6 +327,7 @@
               "maximum": 500,
               "title": "Minimum prompt length",
               "description": "Shorter messages get no hint, 5 to 500 characters.",
+              "x-ck-level": "expert",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -326,6 +338,7 @@
           },
           "title": "Automatic memory search",
           "description": "Memory hints on a person's message.",
+          "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -342,6 +355,7 @@
               "default": false,
               "title": "Enable commit indexing",
               "description": "Index the project's commits for search.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -356,6 +370,7 @@
               "maximum": 3650,
               "title": "Commit indexing lookback",
               "description": "How far back commits are indexed, 7 to 3,650 days.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -370,6 +385,7 @@
               "maximum": 20000,
               "title": "Maximum indexed commits",
               "description": "Commits kept per project, oldest evicted first, 100 to 20,000.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -380,6 +396,7 @@
           },
           "title": "Commit indexing",
           "description": "Commit search.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -390,6 +407,7 @@
       },
       "title": "Memory",
       "description": "Project memories.",
+      "x-ck-level": "simple",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -406,6 +424,7 @@
           "default": false,
           "title": "Enable memory mural",
           "description": "The history head carries an image of the project memories its memory budget left out, on models that read images.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -416,6 +435,7 @@
       },
       "title": "Memory mural",
       "description": "The memory mural.",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -432,6 +452,7 @@
           "default": true,
           "title": "Enable commit cluster summaries",
           "description": "The summarizer runs, at any usage, once enough stretches of work ended in commits.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -445,6 +466,7 @@
           "minimum": 1,
           "title": "Minimum commit clusters",
           "description": "How many such stretches, at least 1.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -455,6 +477,7 @@
       },
       "title": "Summaries after commit clusters",
       "description": "Summaries triggered by finished work.",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -471,6 +494,7 @@
           "default": false,
           "title": "Enable text compression",
           "description": "Compress older long text, for sessions with a summarizer.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -485,6 +509,7 @@
           "maximum": 10000,
           "title": "Minimum text length",
           "description": "Shorter text stays as it is, 100 to 10,000 characters.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -495,6 +520,7 @@
       },
       "title": "Text compression",
       "description": "Older long text compressed by age.",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -507,6 +533,7 @@
       "default": "",
       "title": "Summary language",
       "description": "The language the summarizer writes its prose in, as a language code; empty writes English.",
+      "x-ck-level": "simple",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -517,6 +544,7 @@
       "default": false,
       "title": "Keep summary sessions",
       "description": "Keep a summary's child sessions for inspection instead of deleting them once their hold ends.",
+      "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -531,6 +559,7 @@
           "default": true,
           "title": "Enable context management",
           "description": "Whether Magic Context manages the context window, or only keeps memories, notes and search.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -539,6 +568,7 @@
       },
       "title": "Context management",
       "description": "Context management.",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -550,6 +580,7 @@
       "pattern": "^(off|[1-9][0-9]*[mh])$",
       "title": "Clock note interval",
       "description": "How often an agent is told the time: \"off\", or a whole number of minutes or hours such as \"30m\" or \"1h\".",
+      "x-ck-level": "simple",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -568,6 +599,7 @@
           ],
           "title": "Default prompt preset",
           "description": "The wording every model gets unless a model key says otherwise.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -601,6 +633,7 @@
           "title": "Model prompt presets",
           "description": "The wording for the models a provider/model or model key names.",
           "x-ck-key-kind": "model_ref",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -627,6 +660,7 @@
           "default": {},
           "title": "Tool description overrides",
           "description": "Replacement descriptions for Magic Context's tools, by tool name.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -637,6 +671,7 @@
           "default": "",
           "title": "Guidance override file",
           "description": "A file whose text replaces the built-in guidance section of the prompt.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -647,6 +682,7 @@
           "default": "",
           "title": "Guidance override text",
           "description": "Text that replaces the built-in guidance section when no override file is named; empty keeps the built-in guidance.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -655,6 +691,7 @@
       },
       "title": "Prompt presets",
       "description": "What the model is told about Magic Context.",
+      "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -676,6 +713,7 @@
           ],
           "title": "Embedding provider",
           "description": "Who embeds text: the Local AI Engine (synapse), an OpenAI-compatible endpoint, or off (search by words only).",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -686,6 +724,7 @@
           "default": "synapse",
           "title": "Embedding module",
           "description": "The Local AI Engine module that serves embeddings, on this computer or a paired one.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -696,6 +735,7 @@
           "default": "",
           "title": "Embedding endpoint",
           "description": "The OpenAI-compatible endpoint's base URL.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -706,6 +746,7 @@
           "default": "",
           "title": "Embedding model",
           "description": "The embedding model; empty uses the provider's default.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -780,6 +821,7 @@
           ],
           "title": "Embedding API key",
           "description": "The vault credential that holds the embedding endpoint's API key.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -790,6 +832,7 @@
           "default": "",
           "title": "Document input type",
           "description": "The endpoint's input_type for documents; empty sends none.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -800,6 +843,7 @@
           "default": "",
           "title": "Query input type",
           "description": "The endpoint's input_type for queries; empty sends none.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -899,6 +943,7 @@
           ],
           "title": "Query instruction",
           "description": "The instruction sent with a search query; unset uses the wording the model family calls for.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -972,6 +1017,7 @@
           ],
           "title": "Document prefix",
           "description": "Text put before each document when it is embedded; unset uses what the model family calls for.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -982,6 +1028,7 @@
           "default": "",
           "title": "Truncation mode",
           "description": "The endpoint's truncate setting; empty sends none.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -994,6 +1041,7 @@
           "maximum": 8192,
           "title": "Embedding dimensions",
           "description": "The vector width to ask for, 1 to 8,192; 0 keeps the model's own.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1005,6 +1053,7 @@
           "minimum": 0,
           "title": "Maximum input tokens",
           "description": "The most tokens one input may hold; 0 uses the provider's limit.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1013,6 +1062,7 @@
       },
       "title": "Embeddings",
       "description": "Embeddings for search by meaning.",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -1027,6 +1077,7 @@
           "default": true,
           "title": "Enable search reranking",
           "description": "Rerank explicit prose searches.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -1041,6 +1092,7 @@
           "maximum": 15000,
           "title": "Reranking timeout",
           "description": "How long the hosted reranker may take, 50 to 15,000 ms.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1053,6 +1105,7 @@
           "maximum": 20,
           "title": "Reranking candidate count",
           "description": "The most candidates sent, 1 to 20.",
+          "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1061,6 +1114,7 @@
       },
       "title": "Search reranking",
       "description": "Reranking an explicit prose search's best candidates.",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -1081,6 +1135,7 @@
           ],
           "title": "Reranker provider",
           "description": "Who reranks: the Local AI Engine (synapse), or a hosted /rerank endpoint.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1091,6 +1146,7 @@
           "default": "synapse",
           "title": "Reranker module",
           "description": "The Local AI Engine module that serves reranking, on this computer or a paired one.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1101,6 +1157,7 @@
           "default": "",
           "title": "Reranker endpoint",
           "description": "The hosted reranker's base URL.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1111,6 +1168,7 @@
           "default": "",
           "title": "Reranker model",
           "description": "The hosted reranker's model.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1185,6 +1243,7 @@
           ],
           "title": "Reranker API key",
           "description": "The vault credential that holds the hosted reranker's API key.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1193,6 +1252,7 @@
       },
       "title": "Reranker backend",
       "description": "Where the reranker sends search text, and the key it uses.",
+      "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -1207,6 +1267,7 @@
           "default": true,
           "title": "Enable background maintenance",
           "description": "Run the dreamer's tasks.",
+          "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1218,6 +1279,7 @@
           "minimum": 1,
           "title": "Maintenance token budget",
           "description": "The most input and output tokens one task run may spend.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1301,6 +1363,7 @@
           ],
           "title": "Maintenance projects",
           "description": "The projects background maintenance runs for; unset means every project with a session.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1335,6 +1398,7 @@
           "default": {},
           "title": "Other live branches",
           "description": "Each project's live branches besides its default branch, by project id.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1353,6 +1417,7 @@
                   "default": "0 6 * * *",
                   "title": "Memory classification schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1361,6 +1426,7 @@
               },
               "title": "Memory classification",
               "description": "The classify-memories task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1375,6 +1441,7 @@
                   "default": "0 4 * * *",
                   "title": "Memory cue compression schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1383,6 +1450,7 @@
               },
               "title": "Memory cue compression",
               "description": "The compress-cues task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1397,6 +1465,7 @@
                   "default": "0 4 * * 0",
                   "title": "Memory curation schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1405,6 +1474,7 @@
               },
               "title": "Memory curation",
               "description": "The curate task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1419,6 +1489,7 @@
                   "default": "0 4 * * 0",
                   "title": "Workspace memory curation schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1427,6 +1498,7 @@
               },
               "title": "Workspace memory curation",
               "description": "The curate-workspace task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1441,6 +1513,7 @@
                   "default": "",
                   "title": "Workspace memory promotion schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1449,6 +1522,7 @@
               },
               "title": "Workspace memory promotion",
               "description": "The lift-workspace task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1463,6 +1537,7 @@
                   "default": "30 5 * * *",
                   "title": "Documentation maintenance schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1471,6 +1546,7 @@
               },
               "title": "Documentation maintenance",
               "description": "The maintain-docs task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1485,6 +1561,7 @@
                   "default": "0 2 * * *",
                   "title": "Memory file mapping schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1493,6 +1570,7 @@
               },
               "title": "Memory file mapping",
               "description": "The map-memories task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1507,6 +1585,7 @@
                   "default": "0 5 * * *",
                   "title": "Recurring mistake review schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1515,6 +1594,7 @@
               },
               "title": "Recurring mistake review",
               "description": "The reflect-events task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1529,6 +1609,7 @@
                   "default": "0 3 * * *",
                   "title": "Primer refresh schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1537,6 +1618,7 @@
               },
               "title": "Primer refresh",
               "description": "The refresh-primers task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1551,6 +1633,7 @@
                   "default": "0 3 * * *",
                   "title": "User memory review schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1559,6 +1642,7 @@
               },
               "title": "User memory review",
               "description": "The review-user-memories task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1573,6 +1657,7 @@
                   "default": "0 3 * * *",
                   "title": "Memory verification schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1581,6 +1666,7 @@
               },
               "title": "Memory verification",
               "description": "The verify task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1595,6 +1681,7 @@
                   "default": "0 4 * * 0",
                   "title": "Full memory verification schedule",
                   "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "x-ck-level": "advanced",
                   "x-ck-apply": "live",
                   "x-ck-layers": [
                     "user"
@@ -1603,6 +1690,7 @@
               },
               "title": "Full memory verification",
               "description": "The verify-broad task.",
+              "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user"
@@ -1611,6 +1699,7 @@
           },
           "title": "Maintenance task schedules",
           "description": "Each task's schedule.",
+          "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"
@@ -1619,6 +1708,7 @@
       },
       "title": "Background maintenance",
       "description": "The dreamer's scheduled background tasks.",
+      "x-ck-level": "simple",
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"

@@ -73,6 +73,160 @@ fn walk<'a>(node: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>) {
     }
 }
 
+const LEVEL: &str = "x-ck-level";
+
+#[test]
+fn daemon_rules_refuse_a_simpler_child_and_an_unknown_level() {
+    for level in ["simple", "intermediate"] {
+        let mut declaration = schema_value().clone();
+        declaration["properties"]["mural"]["properties"]["enabled"][LEVEL] = json!(level);
+        let refusal = subc_client_rs::config::Schema::new(declaration)
+            .expect_err("the daemon's rules refuse this level");
+        assert_eq!(refusal.code, subc_config::RefusalCode::SchemaInvalid);
+        assert_eq!(refusal.path, "/mural/enabled");
+        println!("{level}: {:?} at {}", refusal.code, refusal.path);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SettingsLevel {
+    Simple,
+    Advanced,
+    Expert,
+}
+
+fn settings_level(node: &Value) -> Option<SettingsLevel> {
+    match node[LEVEL].as_str()? {
+        "simple" => Some(SettingsLevel::Simple),
+        "advanced" => Some(SettingsLevel::Advanced),
+        "expert" => Some(SettingsLevel::Expert),
+        _ => None,
+    }
+}
+
+fn is_settings_group(node: &Value) -> bool {
+    node["type"] == "object"
+        && node.get("x-ck-kind").is_none()
+        && node.get("patternProperties").is_none()
+        && node.get("oneOf").is_none()
+}
+
+/// Walk the named settings and groups, without entering a setting's value schema.
+fn settings_level_nodes() -> BTreeMap<String, &'static Value> {
+    fn add_children<'a>(node: &'a Value, path: &str, nodes: &mut BTreeMap<String, &'a Value>) {
+        for (key, child) in node["properties"].as_object().into_iter().flatten() {
+            let pointer = super::edit::child(path, key);
+            if is_settings_group(child) {
+                add_children(child, &pointer, nodes);
+            }
+            nodes.insert(pointer, child);
+        }
+    }
+
+    let mut nodes = BTreeMap::new();
+    add_children(schema_value(), "", &mut nodes);
+    nodes
+}
+
+#[test]
+fn only_settings_and_groups_declare_valid_levels() {
+    let settings = settings_level_nodes();
+    let mut all_nodes = Vec::new();
+    walk(schema_value(), String::new(), &mut all_nodes);
+    for (path, node) in all_nodes {
+        if settings.contains_key(&path) {
+            assert!(
+                settings_level(node).is_some(),
+                "{path}: missing or invalid {LEVEL} ({})",
+                node[LEVEL]
+            );
+        } else {
+            assert!(node.get(LEVEL).is_none(), "{path}: unexpected {LEVEL}");
+        }
+    }
+}
+
+#[test]
+fn settings_group_levels_match_their_simplest_child() {
+    let nodes = settings_level_nodes();
+    let mut simplest = BTreeMap::new();
+    for (path, node) in &nodes {
+        let (parent, _) = path.rsplit_once('/').unwrap();
+        if let (Some(level), Some(parent_level)) = (
+            settings_level(node),
+            nodes.get(parent).and_then(|node| settings_level(node)),
+        ) {
+            assert!(
+                level >= parent_level,
+                "{path}: {level:?} is simpler than {parent} ({parent_level:?})"
+            );
+            simplest
+                .entry(parent)
+                .and_modify(|minimum: &mut SettingsLevel| *minimum = (*minimum).min(level))
+                .or_insert(level);
+        }
+    }
+    for (parent, minimum) in simplest {
+        assert_eq!(
+            settings_level(nodes[parent]),
+            Some(minimum),
+            "{parent}: the group must match its simplest child"
+        );
+    }
+}
+
+#[test]
+fn simple_and_expert_settings_are_pinned() {
+    let nodes = settings_level_nodes();
+    let paths_at = |level| {
+        nodes
+            .iter()
+            .filter(|(_, node)| !is_settings_group(node) && settings_level(node) == Some(level))
+            .map(|(path, _)| path.as_str())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        paths_at(SettingsLevel::Simple),
+        BTreeSet::from([
+            "/clock_note",
+            "/dreamer/enabled",
+            "/language",
+            "/memory/auto_promote",
+            "/memory/auto_search/enabled",
+            "/memory/enabled",
+        ])
+    );
+    assert_eq!(
+        paths_at(SettingsLevel::Expert),
+        BTreeSet::from([
+            "/caveman_text_compression/min_chars",
+            "/commit_cluster_trigger/min_clusters",
+            "/embedding/dimensions",
+            "/embedding/document_prefix",
+            "/embedding/input_type",
+            "/embedding/max_input_tokens",
+            "/embedding/query_input_type",
+            "/embedding/query_instruction",
+            "/embedding/truncate",
+            "/execute_threshold_tokens",
+            "/history_budget_percentage",
+            "/keep_reasoning_tokens",
+            "/keep_subagents",
+            "/memory/auto_search/min_prompt_chars",
+            "/memory/auto_search/score_threshold",
+            "/prompt_surface/default",
+            "/prompt_surface/guidance_override_path",
+            "/prompt_surface/guidance_override_text",
+            "/prompt_surface/models",
+            "/prompt_surface/tool_descriptions",
+            "/protected_tokens",
+            "/protected_tools",
+            "/rerank/timeout_ms",
+            "/rerank/top_n",
+        ])
+    );
+}
+
 #[test]
 fn every_schema_node_has_a_title() {
     let mut nodes = Vec::new();

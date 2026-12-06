@@ -213,6 +213,8 @@ after that time.
 
 ## Settings
 
+In desktop Settings, Simple shows the basics, Advanced adds more controls, and Expert shows every setting.
+
 Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The desktop app's Settings screen edits the same keys.
 
 A key that names models, such as the execute threshold, takes `default` for every model plus entries for a provider and model (`anthropic/claude-opus-5-5`) or a model alone.
@@ -223,37 +225,37 @@ Several settings mention the *history head*: the block at the very start of the 
 
 **Execute threshold.** Context usage, as a percentage of the usable window, at which Magic Context starts to shrink the prompt: `default` for every model, plus entries for provider/model or model keys.
 
-Default: `65` for every model. Set by: you, a workspace or a project.
+Default: `65` for every model. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/execute_threshold_tokens`
 
 **Execute threshold in tokens.** Execute thresholds in tokens for the models a key names; one that applies wins over every percentage.
 
-Default: none. Set by: you, a workspace or a project.
+Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/keep_reasoning_tokens`
 
 **Kept reasoning tokens.** Reasoning tokens the newest assistant messages keep: `default`, provider/* and model keys.
 
-Default: `10000` for every model. Set by: you, a workspace or a project.
+Default: `10000` for every model. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/protected_tokens`
 
 **Protected tokens.** Tokens of the newest tool output the routine heuristics leave alone. Absent means auto: a size derived from the usable window.
 
-Default: not set. Set by: you, a workspace or a project.
+Default: not set. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/protected_tools`
 
 **Protected tools.** Tools whose newest results are never dropped automatically, by tool name, with how many results each keeps; added to the built-in todowrite (1) and ctx_reduce (3).
 
-Default: none. Set by: you, a workspace or a project.
+Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/history_budget_percentage`
 
 **History budget.** The history head's budget, as a share of the window up to the execute threshold, 0.05 to 0.5.
 
-Default: `0.15`. Set by: you, a workspace or a project.
+Default: `0.15`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/memory`
 
@@ -263,19 +265,19 @@ Default: `0.15`. Set by: you, a workspace or a project.
 
 **Enable memory.** Project memories, primers and their search.
 
-Default: on. Set by: you, a workspace or a project.
+Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/auto_promote`
 
 **Automatic memory promotion.** Facts a summary finds become project memories.
 
-Default: on. Set by: you, a workspace or a project.
+Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/injection_budget_tokens`
 
 **Memory injection budget.** Tokens for memories in the history head, 500 to 20,000. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total.
 
-Default: `4000`. Set by: you, a workspace or a project.
+Default: `4000`. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/memory/auto_search`
 
@@ -285,19 +287,19 @@ Default: `4000`. Set by: you, a workspace or a project.
 
 **Enable automatic search.** Add a memory hint to a person's message when a search finds something related.
 
-Default: on. Set by: you, a workspace or a project.
+Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/auto_search/score_threshold`
 
 **Search score threshold.** The relevance a fragment needs to appear in the hint, 0.3 to 0.95.
 
-Default: `0.6`. Set by: you, a workspace or a project.
+Default: `0.6`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/memory/auto_search/min_prompt_chars`
 
 **Minimum prompt length.** Shorter messages get no hint, 5 to 500 characters.
 
-Default: `20`. Set by: you, a workspace or a project.
+Default: `20`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/memory/git_commit_indexing`
 
@@ -307,19 +309,19 @@ Default: `20`. Set by: you, a workspace or a project.
 
 **Enable commit indexing.** Index the project's commits for search.
 
-Default: off. Set by: you, a workspace or a project.
+Default: off. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/memory/git_commit_indexing/since_days`
 
 **Commit indexing lookback.** How far back commits are indexed, 7 to 3,650 days.
 
-Default: `365`. Set by: you, a workspace or a project.
+Default: `365`. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/memory/git_commit_indexing/max_commits`
 
 **Maximum indexed commits.** Commits kept per project, oldest evicted first, 100 to 20,000.
 
-Default: `2000`. Set by: you, a workspace or a project.
+Default: `2000`. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/mural`
 
@@ -329,7 +331,7 @@ Default: `2000`. Set by: you, a workspace or a project.
 
 **Enable memory mural.** The history head carries an image of the project memories its memory budget left out, on models that read images.
 
-Default: off. Set by: you, a workspace or a project.
+Default: off. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/commit_cluster_trigger`
 
@@ -339,13 +341,13 @@ Default: off. Set by: you, a workspace or a project.
 
 **Enable commit cluster summaries.** The summarizer runs, at any usage, once enough stretches of work ended in commits.
 
-Default: on. Set by: you, a workspace or a project.
+Default: on. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/commit_cluster_trigger/min_clusters`
 
 **Minimum commit clusters.** How many such stretches, at least 1.
 
-Default: `3`. Set by: you, a workspace or a project.
+Default: `3`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/caveman_text_compression`
 
@@ -355,25 +357,25 @@ Default: `3`. Set by: you, a workspace or a project.
 
 **Enable text compression.** Compress older long text, for sessions with a summarizer.
 
-Default: off. Set by: you, a workspace or a project.
+Default: off. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/caveman_text_compression/min_chars`
 
 **Minimum text length.** Shorter text stays as it is, 100 to 10,000 characters.
 
-Default: `500`. Set by: you, a workspace or a project.
+Default: `500`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/language`
 
 **Summary language.** The language the summarizer writes its prose in, as a language code; empty writes English.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Simple.
 
 ### `/keep_subagents`
 
 **Keep summary sessions.** Keep a summary's child sessions for inspection instead of deleting them once their hold ends.
 
-Default: off. Set by: you.
+Default: off. Set by: you. Level: Expert.
 
 ### `/compaction`
 
@@ -383,13 +385,13 @@ Default: off. Set by: you.
 
 **Enable context management.** Magic Context manages the context window. Off, it keeps only memories, notes, search and expand, and leaves the context window to the host.
 
-Default: on. Set by: you.
+Default: on. Set by: you. Level: Advanced.
 
 ### `/clock_note`
 
 **Clock note interval.** How often an agent is told the time: "off", or a whole number of minutes or hours such as "30m" or "1h".
 
-Default: `"30m"`. Set by: you.
+Default: `"30m"`. Set by: you. Level: Simple.
 
 ### `/prompt_surface`
 
@@ -399,31 +401,31 @@ Default: `"30m"`. Set by: you.
 
 **Default prompt preset.** The wording every model gets unless a model key says otherwise.
 
-Default: `"full"`. Values: `full`, `light`. Set by: you, a workspace or a project.
+Default: `"full"`. Values: `full`, `light`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/prompt_surface/models`
 
 **Model prompt presets.** The wording for the models a provider/model or model key names.
 
-Default: none. Set by: you, a workspace or a project.
+Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/prompt_surface/tool_descriptions`
 
 **Tool description overrides.** Replacement descriptions for Magic Context's tools, by tool name.
 
-Default: none. Set by: you.
+Default: none. Set by: you. Level: Expert.
 
 ### `/prompt_surface/guidance_override_path`
 
 **Guidance override file.** A file that replaces the built-in guidance section, relative to this settings file; it must hold exactly one "## Magic Context" heading. Empty keeps the built-in guidance.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Expert.
 
 ### `/prompt_surface/guidance_override_text`
 
 **Guidance override text.** Text that replaces the built-in guidance section when no override file is named; empty keeps the built-in guidance.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding`
 
@@ -433,73 +435,73 @@ Default: empty. Set by: you.
 
 **Embedding provider.** Who embeds text: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
 
-Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you.
+Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you. Level: Advanced.
 
 ### `/embedding/module`
 
 **Embedding module.** The Local AI Engine module that embedding calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
 
-Default: `"synapse"`. Set by: you.
+Default: `"synapse"`. Set by: you. Level: Advanced.
 
 ### `/embedding/endpoint`
 
 **Embedding endpoint.** The OpenAI-compatible endpoint's base URL.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Advanced.
 
 ### `/embedding/model`
 
 **Embedding model.** The embedding model; empty uses the provider's default.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Advanced.
 
 ### `/embedding/api_key`
 
 **Embedding API key.** The API key the embedding endpoint sends, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here.
 
-Default: not set. Set by: you.
+Default: not set. Set by: you. Level: Advanced.
 
 ### `/embedding/input_type`
 
 **Document input type.** The endpoint's input_type for documents; empty sends none.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding/query_input_type`
 
 **Query input type.** The endpoint's input_type for queries; empty sends none.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding/query_instruction`
 
 **Query instruction.** The query instruction. Absent means auto: the wording the model family calls for.
 
-Default: not set. Set by: you.
+Default: not set. Set by: you. Level: Expert.
 
 ### `/embedding/document_prefix`
 
 **Document prefix.** The document prefix. Absent means auto: the prefix the model family calls for (empty text for none).
 
-Default: not set. Set by: you.
+Default: not set. Set by: you. Level: Expert.
 
 ### `/embedding/truncate`
 
 **Truncation mode.** The endpoint's truncate setting; empty sends none.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding/dimensions`
 
 **Embedding dimensions.** The vector width to ask for, 1 to 8,192; 0 keeps the model's own.
 
-Default: `0`. Set by: you.
+Default: `0`. Set by: you. Level: Expert.
 
 ### `/embedding/max_input_tokens`
 
 **Maximum input tokens.** The most tokens one input may hold; 0 uses the provider's limit.
 
-Default: `0`. Set by: you.
+Default: `0`. Set by: you. Level: Expert.
 
 ### `/rerank`
 
@@ -511,19 +513,19 @@ Magic Context sends at most the Local AI Engine's per-call candidate limit. If t
 
 **Enable search reranking.** Rerank explicit prose searches.
 
-Default: on. Set by: you, a workspace or a project.
+Default: on. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/rerank/timeout_ms`
 
 **Reranking timeout.** How long the hosted reranker may take, 50 to 15,000 ms.
 
-Default: `1500`. Set by: you.
+Default: `1500`. Set by: you. Level: Expert.
 
 ### `/rerank/top_n`
 
 **Reranking candidate count.** The most candidates sent, 1 to 20.
 
-Default: `20`. Set by: you.
+Default: `20`. Set by: you. Level: Expert.
 
 ### `/rerank_backend`
 
@@ -533,31 +535,31 @@ Default: `20`. Set by: you.
 
 **Reranker provider.** Who reranks: the Local AI Engine (`synapse`), or a hosted /rerank endpoint.
 
-Default: `"synapse"`. Values: `synapse`, `remote`. Set by: you.
+Default: `"synapse"`. Values: `synapse`, `remote`. Set by: you. Level: Advanced.
 
 ### `/rerank_backend/module`
 
 **Reranker module.** The Local AI Engine module that reranking calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
 
-Default: `"synapse"`. Set by: you.
+Default: `"synapse"`. Set by: you. Level: Advanced.
 
 ### `/rerank_backend/endpoint`
 
 **Reranker endpoint.** The hosted reranker's base URL.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Advanced.
 
 ### `/rerank_backend/model`
 
 **Reranker model.** The hosted reranker's model.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Advanced.
 
 ### `/rerank_backend/api_key`
 
 **Reranker API key.** The API key the hosted reranker sends, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here.
 
-Default: not set. Set by: you.
+Default: not set. Set by: you. Level: Advanced.
 
 ### `/dreamer`
 
@@ -567,25 +569,25 @@ Default: not set. Set by: you.
 
 **Enable background maintenance.** Run the dreamer's tasks.
 
-Default: on. Set by: you.
+Default: on. Set by: you. Level: Simple.
 
 ### `/dreamer/max_tokens`
 
 **Maintenance token budget.** The most input and output tokens one task run may spend.
 
-Default: `20000000`. Set by: you.
+Default: `20000000`. Set by: you. Level: Advanced.
 
 ### `/dreamer/projects`
 
 **Maintenance projects.** The projects the dreamer runs for. Absent means every project with a session. To name them, set `{"kind": "listed", "projects": ["<project id>", …]}`.
 
-Default: not set. Set by: you.
+Default: not set. Set by: you. Level: Advanced.
 
 ### `/dreamer/branches`
 
 **Other live branches.** Each project's live branches besides its default branch, by project id. Background maintenance never rewrites or archives a memory of a project with more than one live branch, since the memory may describe another line.
 
-Default: none. Set by: you.
+Default: none. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks`
 
@@ -599,7 +601,7 @@ Default: none. Set by: you.
 
 **Memory classification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 6 * * *"`. Set by: you.
+Default: `"0 6 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/compress-cues`
 
@@ -609,7 +611,7 @@ Default: `"0 6 * * *"`. Set by: you.
 
 **Memory cue compression schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 4 * * *"`. Set by: you.
+Default: `"0 4 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/curate`
 
@@ -619,7 +621,7 @@ Default: `"0 4 * * *"`. Set by: you.
 
 **Memory curation schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 4 * * 0"`. Set by: you.
+Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/curate-workspace`
 
@@ -629,7 +631,7 @@ Default: `"0 4 * * 0"`. Set by: you.
 
 **Workspace memory curation schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 4 * * 0"`. Set by: you.
+Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/lift-workspace`
 
@@ -639,7 +641,7 @@ Default: `"0 4 * * 0"`. Set by: you.
 
 **Workspace memory promotion schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: empty. Set by: you.
+Default: empty. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/maintain-docs`
 
@@ -649,7 +651,7 @@ Default: empty. Set by: you.
 
 **Documentation maintenance schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"30 5 * * *"`. Set by: you.
+Default: `"30 5 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/map-memories`
 
@@ -659,7 +661,7 @@ Default: `"30 5 * * *"`. Set by: you.
 
 **Memory file mapping schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 2 * * *"`. Set by: you.
+Default: `"0 2 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/reflect-events`
 
@@ -669,7 +671,7 @@ Default: `"0 2 * * *"`. Set by: you.
 
 **Recurring mistake review schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 5 * * *"`. Set by: you.
+Default: `"0 5 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/refresh-primers`
 
@@ -679,7 +681,7 @@ Default: `"0 5 * * *"`. Set by: you.
 
 **Primer refresh schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 3 * * *"`. Set by: you.
+Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/review-user-memories`
 
@@ -689,7 +691,7 @@ Default: `"0 3 * * *"`. Set by: you.
 
 **User memory review schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 3 * * *"`. Set by: you.
+Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/verify`
 
@@ -699,7 +701,7 @@ Default: `"0 3 * * *"`. Set by: you.
 
 **Memory verification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 3 * * *"`. Set by: you.
+Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/verify-broad`
 
@@ -709,7 +711,7 @@ Default: `"0 3 * * *"`. Set by: you.
 
 **Full memory verification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
 
-Default: `"0 4 * * 0"`. Set by: you.
+Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ## Commands
 
