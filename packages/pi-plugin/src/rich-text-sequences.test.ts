@@ -1,16 +1,19 @@
-import { insertMemory } from "@magic-context/core/features/magic-context/memory";
-import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
-import { bumpProjectMemoryEpoch } from "@magic-context/core/features/magic-context/storage-project-state";
-import { readStoredHead, readUnservedRewrite } from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { insertMemory } from "@magic-context/core/features/magic-context/memory";
+import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import { freezePiContentDecision } from "@magic-context/core/features/magic-context/pi-content-decisions";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import {
 	getTagsBySession,
 	queuePendingOp,
 } from "@magic-context/core/features/magic-context/storage";
+import { bumpProjectMemoryEpoch } from "@magic-context/core/features/magic-context/storage-project-state";
+import {
+	readStoredHead,
+	readUnservedRewrite,
+} from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	fixture,
@@ -1438,19 +1441,16 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					const hostFormBefore =
 						source !== undefined &&
 						was === block.found[block.keys.indexOf(changedRow)];
-					const limit =
-						(
-							Object.entries(G2_LIMITS) as [
-								PiRichTextStatedLimit,
-								(
-									block: Block,
-									pass: PassFacts,
-									hostFormBefore: boolean,
-								) => boolean,
-							][]
-						).find(([, applies]) =>
-							applies(block, facts, hostFormBefore),
-						)?.[0];
+					const limit = (
+						Object.entries(G2_LIMITS) as [
+							PiRichTextStatedLimit,
+							(
+								block: Block,
+								pass: PassFacts,
+								hostFormBefore: boolean,
+							) => boolean,
+						][]
+					).find(([, applies]) => applies(block, facts, hostFormBefore))?.[0];
 					if (!limit)
 						return fail(
 							source === undefined
@@ -1488,13 +1488,12 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					const hostFormBefore =
 						source !== undefined &&
 						was === prevServed.found[prevServed.keys.indexOf(changed)];
-					const limit =
-						(
-							Object.entries(BUST_LIMITS) as [
-								PiRichTextStatedLimit,
-								(pass: PassFacts, hostFormBefore: boolean) => boolean,
-							][]
-						).find(([, applies]) => applies(facts, hostFormBefore))?.[0];
+					const limit = (
+						Object.entries(BUST_LIMITS) as [
+							PiRichTextStatedLimit,
+							(pass: PassFacts, hostFormBefore: boolean) => boolean,
+						][]
+					).find(([, applies]) => applies(facts, hostFormBefore))?.[0];
 					if (limit) {
 						limits.push(limit);
 						excused.push(`BUST ${limit}`);

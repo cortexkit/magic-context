@@ -47,7 +47,11 @@ const reply = (time: number): Message =>
 		model: opus.id,
 		usage: heavyReasoningUsage(),
 		content: [
-			{ type: "thinking", thinking: `THINK${time}`, thinkingSignature: `sig${time}` },
+			{
+				type: "thinking",
+				thinking: `THINK${time}`,
+				thinkingSignature: `sig${time}`,
+			},
 			{ type: "text", text: `ANSWER${time}` },
 		],
 	}) as Message;
@@ -105,10 +109,12 @@ test("a pass that settles rich rows for the first time and owes a saved change r
 	const decisions = spyOn(decisionLog, "recordPendingPiTransformDecision");
 	const lines: string[] = [];
 	const sessionLog = logger.sessionLog;
-	const logs = spyOn(logger, "sessionLog").mockImplementation((id, ...parts) => {
-		lines.push(parts.map(String).join(" "));
-		return sessionLog(id, ...parts);
-	});
+	const logs = spyOn(logger, "sessionLog").mockImplementation(
+		(id, ...parts) => {
+			lines.push(parts.map(String).join(" "));
+			return sessionLog(id, ...parts);
+		},
+	);
 	let out: Message[];
 	try {
 		out = await f.pass(0);
@@ -119,12 +125,16 @@ test("a pass that settles rich rows for the first time and owes a saved change r
 		// Both mechanisms saw the pass.
 		expect(
 			lines.some((line) =>
-				line.includes("rich text rows: a rich user row stands in front of signed thinking"),
+				line.includes(
+					"rich text rows: a rich user row stands in front of signed thinking",
+				),
 			),
 		).toBe(true);
-		expect(lines.some((line) => line.includes("saved change not yet served: rebuilding"))).toBe(
-			true,
-		);
+		expect(
+			lines.some((line) =>
+				line.includes("saved change not yet served: rebuilding"),
+			),
+		).toBe(true);
 		// The rich-row release removed every kept block before any lane ran;
 		// the owed rebuild found nothing left to remove and made no strip of
 		// its own (the pipeline's declared-rebuild strips are the persisting
@@ -175,11 +185,12 @@ test("a first settling pass whose removal of kept thinking cannot be saved sends
 	expect(thinkingOf(older)).toEqual([`THINK${at(4)}`]);
 	// The release must save its removal before any lane runs; here every
 	// such write fails.
-	const writes = spyOn(persisted, "addMergedReasoningStrippedIds").mockImplementation(
-		() => {
-			throw new Error("disk I/O error");
-		},
-	);
+	const writes = spyOn(
+		persisted,
+		"addMergedReasoningStrippedIds",
+	).mockImplementation(() => {
+		throw new Error("disk I/O error");
+	});
 	let out: Message[] | undefined;
 	try {
 		out = await f.pass(0);
