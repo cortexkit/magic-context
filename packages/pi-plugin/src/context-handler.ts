@@ -588,12 +588,12 @@ import {
 	stripInlineThinkingPi,
 } from "./reasoning-replay-pi";
 import { replayPiReminderStrips } from "./reminder-strip-pi";
+import { finishPiRichTextRows } from "./rich-text-release-pi";
 import {
+	deletePiRichTextOfDroppedRows,
 	type PiRichTextRowsSnapshot,
 	piRichTextPlainMismatchLine,
-	piRichTextRowLeftLine,
 	piRichTextRowsNeedRelease,
-	settlePiRichTextRows,
 	snapshotPiRichTextRows,
 	withoutRichTextRenderedTargets,
 } from "./rich-text-rows-pi";
@@ -7901,41 +7901,37 @@ export function registerPiContextHandler(
 			// Every edit of a user message has been made, and the accounting, the
 			// saved request and the request check read the messages after this:
 			// carry the edits of rich-text user messages into the field Oh My Pi
-			// builds their rows from.
-			const richTextSettled =
-				richTextRows && richTextRowsSettle
-					? settlePiRichTextRows({
-							messages: outputMessages,
-							entryIds: resolvePiLkgOutputEntryIds(
-								outputMessages,
-								result.syntheticLeadingCount,
-								(message) =>
-									result.postCommitEntryIdByRef.get(message) ??
-									result.lkgEntryIdByRef.get(message) ??
-									bindingEntryIdByRef.get(message),
-							),
-							snapshot: richTextRows,
-							report: (reason) => {
-								const line = piRichTextRowLeftLine(sessionId, reason);
-								if (line) sessionLog(sessionId, line);
-							},
-						})
-					: undefined;
-			// The bytes the session sends changed when this pass is the first main
-			// pass to settle after requests that sent rich rows unsettled (it wrote
-			// or moved T, or released as if it had) and the settle step changed what
-			// the host sends for some row. That
-			// joins the pass's cache-bust result for the final accounting, the
-			// decision record and the saved request, and permits nothing else: every
-			// other lane has already run. It over-reports once for a session whose
-			// first rich row arrives after plain-only passes (that row was never
-			// served in another form); accepted, since the plugin cannot know whether
-			// a row was served unsettled before T was first written.
-			if (
-				richTextSettle?.firstAfterUnsettled === true &&
-				richTextSettled?.changed === true &&
-				!result.bustedThisPass
-			) {
+			// builds their rows from, and release kept signed thinking that no
+			// longer stands behind its bytes (rich-text-release-pi.ts).
+			const richTextFinish = richTextRows
+				? finishPiRichTextRows({
+						db: options.db,
+						sessionId,
+						sideTurn: budget.sideTurn,
+						provider: ctx.model?.provider,
+						model: ctx.model?.id,
+						messages: outputMessages,
+						entryIds: resolvePiLkgOutputEntryIds(
+							outputMessages,
+							result.syntheticLeadingCount,
+							(message) =>
+								result.postCommitEntryIdByRef.get(message) ??
+								result.lkgEntryIdByRef.get(message) ??
+								bindingEntryIdByRef.get(message),
+						).map((entryId) => entryId ?? undefined),
+						snapshot: richTextRows,
+						decision: richTextSettle,
+						now: Date.now(),
+						log: (line) => sessionLog(sessionId, line),
+					})
+				: undefined;
+			// What that step changed joins the pass's cache-bust result for the
+			// final accounting, the decision record and the saved request, and
+			// permits nothing else: every other lane has already run. It
+			// over-reports once for a session whose first rich row arrives after
+			// plain-only passes (that row was never served in another form), and on
+			// each pass that sends a dropped rich row while no T is stored.
+			if (richTextFinish?.busted === true && !result.bustedThisPass) {
 				result.bustedThisPass = true;
 				publishTransformDecision ??= transformDecisionPublisher(
 					findNewestPiAssistantEntryId(branchEntries),
@@ -8270,6 +8266,8 @@ export function registerPiContextHandler(
 				// path dirty would make an ordinary restart change a held prefix.
 				if (lkgPassSnapshot && err.trigger === "writer_busy")
 					lkgCoordinator.noteRecovery(lkgPassSnapshot, err.messages);
+				// A dropped row goes out as its placeholder in a replay too.
+				deletePiRichTextOfDroppedRows(err.messages);
 				if (!budget.sideTurn)
 					captureServedEvidence(sessionIdForError, err.messages, {
 						recoveryWithoutTagState: true,
@@ -8498,6 +8496,8 @@ export function registerPiContextHandler(
 							`${failureLabel} ${reason}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
 						);
 						budget.assertOutcome();
+						// A dropped row goes out as its placeholder in a replay too.
+						deletePiRichTextOfDroppedRows(replay.messages);
 						timing.start("recoveryPublication");
 						lkgCoordinator.noteRecovery(
 							lkgPassSnapshot,

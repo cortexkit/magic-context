@@ -31,16 +31,35 @@ import type { Database } from "@magic-context/core/shared/sqlite";
  * that thinking; the move clears the mark. A pass with the mark set that does
  * not move T (a side pass, which never writes T, or a main pass whose move
  * failed) settles and releases as if T were the present, which is what a
- * successful move releases, and keeps the mark. A restart loses the mark: the
- * thinking is then kept behind the changed rows, the provider can reject that
- * one request, and the thinking-binding recovery releases it on the next pass.
+ * successful move releases, and keeps the mark. A first write whose outcome is
+ * unknown (it may have committed, but the read that confirms it failed) sets
+ * the same mark: the pass goes out unsettled while a T may exist.
+ *
+ * The session also remembers in which form each main request sent each rich
+ * row (as the host made it, or settled or dropped), so the end of the pass
+ * (rich-text-release-pi.ts) can release thinking and report a cache rewrite
+ * when a row changes form from one request to the next, for example a row the
+ * pass could not find and then can. All of this is in memory: after a restart,
+ * or in another process already warm on the session, the first main pass (and
+ * a side pass before it) can keep thinking produced behind a row that then
+ * changes form. The provider rejects that one request, which arms the
+ * thinking-binding recovery, and the next request goes out without it.
  */
 
 interface PiRichTextSessionState {
 	/** T as stored; absent until read or written. */
 	settledAt?: number;
-	/** A replay was served since T was last written. */
+	/**
+	 * A request went out with rich rows unsettled since T was last written: a
+	 * replay was served, or a first write whose outcome is unknown.
+	 */
 	replayed?: boolean;
+	/** Rows the last main pass sent as the host made them (row keys). */
+	leftRows?: ReadonlySet<string>;
+	/** Rows the last main pass sent in another form than the host's (row keys). */
+	settledRows?: ReadonlySet<string>;
+	/** T was written or moved by a main pass that has not reached its end yet. */
+	settleUnserved?: boolean;
 }
 
 const sessionsByDb = new WeakMap<
@@ -88,6 +107,42 @@ export function piRichTextReplayMarked(
 	return sessionState(db, sessionId).replayed === true;
 }
 
+/**
+ * The form in which a main pass sent its rich rows: as the host made them
+ * (`left`: a row the settle step left alone) or in another form (`changed`:
+ * settled, or dropped), replacing what the pass before recorded. Thinking
+ * produced behind that request stands behind those forms, so a later pass
+ * that sends one of those rows in the other form releases it and reports a
+ * cache rewrite. Side passes do not record: the answer to a side question is
+ * not kept in the session.
+ */
+export function notePiRichTextRowForms(
+	db: Database,
+	sessionId: string,
+	forms: { left: readonly string[]; changed: readonly string[] },
+): void {
+	const state = sessionState(db, sessionId);
+	state.leftRows = forms.left.length > 0 ? new Set(forms.left) : undefined;
+	state.settledRows =
+		forms.changed.length > 0 ? new Set(forms.changed) : undefined;
+	state.settleUnserved = false;
+}
+
+/** Whether a row changes form since the last main pass (see notePiRichTextRowForms). */
+export function piRichTextRowFormsFlip(
+	db: Database,
+	sessionId: string,
+	forms: { left: readonly string[]; changed: readonly string[] },
+): boolean {
+	const state = sessionState(db, sessionId);
+	const left = state.leftRows;
+	const settled = state.settledRows;
+	return (
+		(left !== undefined && forms.changed.some((key) => left.has(key))) ||
+		(settled !== undefined && forms.left.some((key) => settled.has(key)))
+	);
+}
+
 /** Tests only: forget the in-memory state, as a process restart does. */
 export function forgetPiRichTextSettleStateForTests(db: Database): void {
 	sessionsByDb.delete(db);
@@ -131,9 +186,16 @@ export function decidePiRichTextSettle(args: {
 			firstAfterUnsettled: false,
 		};
 	if (stored !== undefined && !state.replayed)
-		return { settle: true, settledAt: stored, firstAfterUnsettled: false };
+		return {
+			settle: true,
+			settledAt: stored,
+			// The pass that wrote or moved T was not served (it failed later and
+			// sent nothing): the last request sent is still the unsettled one.
+			firstAfterUnsettled: state.settleUnserved === true,
+		};
 	let settledAt: number | undefined;
 	let failure = "the stored value did not read back";
+	let uncertain = false;
 	try {
 		const written =
 			stored === undefined
@@ -143,20 +205,32 @@ export function decidePiRichTextSettle(args: {
 			settledAt = readPiRichTextRowsSettledAt(args.db, args.sessionId);
 	} catch (error) {
 		failure = error instanceof Error ? error.message : String(error);
+		// The write may have committed before something after it failed (its
+		// confirmation read, say), so a T may exist while this pass's request
+		// goes out unsettled: thinking produced behind it must not count as
+		// produced behind settled rows.
+		uncertain = true;
 	}
 	if (settledAt !== undefined) {
 		state.settledAt = settledAt;
 		state.replayed = false;
+		state.settleUnserved = true;
 		return { settle: true, settledAt, firstAfterUnsettled: true };
 	}
-	// Nothing was ever settled: the pass stays a pass before T.
-	if (stored === undefined)
+	// Nothing was ever settled: the pass stays a pass before T (a dropped row
+	// still goes out as its placeholder, and that change releases all kept
+	// thinking at the end of the pass). An unknown outcome sets the mark, so a
+	// T that did commit is moved by the next main pass and a side pass before
+	// that releases as if T were now.
+	if (stored === undefined) {
+		if (uncertain) state.replayed = true;
 		return {
 			settle: false,
 			settledAt: undefined,
 			firstAfterUnsettled: false,
 			writeFailure: failure,
 		};
+	}
 	// Earlier requests were settled, so this one settles too; with T not
 	// moved it releases as a moved T would, and the mark stays for the next.
 	return {

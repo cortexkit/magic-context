@@ -50,6 +50,17 @@ describe("the moment a Pi session's rich-text rows were first settled", () => {
         expect(readPiRichTextRowsSettledAt(db, "s2")).toBeUndefined();
     });
 
+    test("a move is confirmed only when its own value reads back", () => {
+        const db = setup();
+        expect(movePiRichTextRowsSettledAt(db, "s1", 3_000)).toBe(true);
+        // Another process writes its own moment right after this one's write.
+        db.exec(
+            `CREATE TRIGGER other_process AFTER UPDATE ON schema_migrations_meta WHEN NEW.key = '${piRichTextRowsSettledAtKey("s1")}' AND NEW.value = '5000' BEGIN UPDATE schema_migrations_meta SET value = '7000' WHERE key = NEW.key; END`,
+        );
+        expect(movePiRichTextRowsSettledAt(db, "s1", 5_000)).toBe(false);
+        expect(readPiRichTextRowsSettledAt(db, "s1")).toBe(7_000);
+    });
+
     test("an unreadable value counts as none", () => {
         const db = setup();
         db.prepare("INSERT INTO schema_migrations_meta (key, value) VALUES (?, 'x')").run(

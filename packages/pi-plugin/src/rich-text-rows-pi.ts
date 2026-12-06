@@ -266,7 +266,6 @@ function frontSplits(current: string): number[] {
 
 type Settled =
 	| { kind: "unchanged" }
-	| { kind: "drop" }
 	| { kind: "list"; front: string; back: string }
 	| { kind: "inner" };
 
@@ -303,55 +302,153 @@ function settleRendered(
 			? { kind: "list", front, back }
 			: { kind: "unchanged" };
 	}
-	if (splits.some((split) => DROP_PLACEHOLDER.test(first.slice(split))))
-		return { kind: "drop" };
 	return { kind: "inner" };
 }
 
 /**
- * Settle every user message the pass returns that carries `richText`. Messages
+ * The row a dropped message is sent as: Magic Context replaced its text with
+ * the drop placeholder in `content` (after its tag label or time marker), so
+ * its rich copy, which the host would build the row from, still holds the
+ * dropped text. Read from the row alone, with no snapshot, so no lookup can
+ * stand in the way. A list whose own text holds the same placeholder is text
+ * the user typed, not a drop.
+ */
+function piRichTextRowDropped(source: Record<string, unknown>): boolean {
+	const first = textParts(source.content)?.[0];
+	if (first === undefined) return false;
+	const listText = flattenPiRichText(source.richText)
+		.filter((part): part is string => typeof part === "string")
+		.join("");
+	return frontSplits(first).some((split) => {
+		const placeholder = DROP_PLACEHOLDER.exec(first.slice(split))?.[0];
+		return placeholder !== undefined && !listText.includes(placeholder);
+	});
+}
+
+/**
+ * A row's keys across copies and passes: its entry id when it has one, and
+ * its own value (which survives an entry id the host assigns later).
+ */
+function piRichTextRowKeys(
+	source: Record<string, unknown>,
+	entryId: string | null | undefined,
+): string[] {
+	const value = piRichTextValueKey(source);
+	return entryId ? [entryId, value] : [value];
+}
+
+/**
+ * Dropped text never reaches the model: every user row whose plain copy is a
+ * drop placeholder loses its rich copy, so the host sends the placeholder from
+ * `content` (an attached image stays until the old-image lane removes it).
+ * Runs on every pass of every kind before any other question is asked about
+ * the row (found or not, kept or not, settled or not), and on a replayed
+ * request. Returns how many rows it changed and their keys.
+ */
+export function deletePiRichTextOfDroppedRows(
+	messages: readonly unknown[],
+	entryIds: readonly (string | null | undefined)[] = [],
+): { rows: number; keys: string[] } {
+	const changed = { rows: 0, keys: [] as string[] };
+	for (let index = 0; index < messages.length; index += 1) {
+		if (!piUserRowFromRichText(messages[index])) continue;
+		const source = asRecord(messages[index]) as Record<string, unknown>;
+		if (!piRichTextRowDropped(source)) continue;
+		changed.rows += 1;
+		changed.keys.push(...piRichTextRowKeys(source, entryIds[index]));
+		delete source.richText;
+	}
+	return changed;
+}
+
+/**
+ * Settle every user message the pass returns that carries `richText` (a
+ * dropped one has already lost it, see deletePiRichTextOfDroppedRows). Messages
  * are edited in place so the maps the pass keeps by message object still find
  * them. `report` is called with the reason for a message the step leaves as
  * the host made it (PI_RICH_TEXT_LEFT_REASONS): it then behaves as before this
  * step existed. `changed` says whether the bytes the host sends for some row
- * now differ from the row it would build from the message it handed over.
+ * now differ from the row it would build from the message it handed over;
+ * `changedKeys` names those rows and `leftKeys` the rows sent as the host made
+ * them (by entry id, else by the row's own value).
  */
 export function settlePiRichTextRows(args: {
 	messages: readonly unknown[];
 	entryIds: readonly (string | null | undefined)[];
 	snapshot: PiRichTextRowsSnapshot;
 	report: (reason: string) => void;
-}): { deleted: number; listed: number; left: number; changed: boolean } {
-	const result = { deleted: 0, listed: 0, left: 0, changed: false };
+}): {
+	deleted: number;
+	listed: number;
+	left: number;
+	changed: boolean;
+	changedKeys: string[];
+	leftKeys: string[];
+} {
+	const result = {
+		deleted: 0,
+		listed: 0,
+		left: 0,
+		changed: false,
+		changedKeys: [] as string[],
+		leftKeys: [] as string[],
+	};
+	// Drops first, whoever calls this step (the end of the pass has already
+	// done it, so there it finds nothing).
+	const dropped = deletePiRichTextOfDroppedRows(args.messages, args.entryIds);
+	if (dropped.rows > 0) {
+		result.changed = true;
+		result.changedKeys.push(...dropped.keys);
+		result.deleted += dropped.rows;
+	}
 	for (let index = 0; index < args.messages.length; index += 1) {
 		const message = args.messages[index];
 		if (!piUserRowFromRichText(message)) continue;
 		const source = asRecord(message) as Record<string, unknown>;
 		const richText = source.richText;
+		const keys = piRichTextRowKeys(source, args.entryIds[index]);
+		const changed = () => {
+			result.changed = true;
+			result.changedKeys.push(...keys);
+		};
+		const leave = (reason: string) => {
+			result.left += 1;
+			result.leftKeys.push(...keys);
+			args.report(reason);
+		};
 		const found = lookupPiRichTextRow(
 			args.snapshot,
 			source,
 			args.entryIds[index],
 		);
-		if (found.kind === "saved") continue;
+		// A list the host no longer holds is sent as this pass found it (a saved
+		// request the pass restored, or another writer's change during the pass);
+		// it is not settled by this pass, so it counts among the rows left as
+		// they came, without a log line.
+		if (found.kind === "saved") {
+			result.leftKeys.push(...keys);
+			continue;
+		}
 		if (found.kind === "left") {
-			result.left += 1;
-			args.report(found.reason);
+			leave(found.reason);
 			continue;
 		}
 		const { original } = found;
 		if (!original.texts) {
-			result.left += 1;
-			args.report("its content held no text the step can read");
+			leave("its content held no text the step can read");
 			continue;
 		}
 		const texts = textParts(source.content) ?? [];
+		// A row whose bytes stay those of the host's form counts with the rows
+		// sent as the host made them.
+		const asHostMade = () => result.leftKeys.push(...keys);
 		// An empty list would make the host send no row at all, so it is
 		// deleted whatever `content` holds: never an empty list.
 		if (flattenPiRichText(richText).length === 0) {
 			delete source.richText;
 			result.deleted += 1;
-			if (texts.join("") !== "") result.changed = true;
+			if (texts.join("") !== "") changed();
+			else asHostMade();
 			continue;
 		}
 		if (!original.kept) {
@@ -360,23 +457,17 @@ export function settlePiRichTextRows(args: {
 			// field gone the host sends `content`, the pass's edits included.
 			delete source.richText;
 			result.deleted += 1;
-			if (JSON.stringify(texts) !== JSON.stringify(original.texts))
-				result.changed = true;
+			if (JSON.stringify(texts) !== JSON.stringify(original.texts)) changed();
+			else asHostMade();
 			continue;
 		}
 		const settled = settleRendered(source.content, original.texts);
-		if (settled.kind === "unchanged") continue;
-		if (settled.kind === "drop") {
-			// A dropped message's text is the placeholder in `content`; its images
-			// stay there until the old-image lane removes them.
-			delete source.richText;
-			result.deleted += 1;
-			result.changed = true;
+		if (settled.kind === "unchanged") {
+			asHostMade();
 			continue;
 		}
 		if (settled.kind === "inner") {
-			result.left += 1;
-			args.report(PI_RICH_TEXT_LEFT_REASONS.inner);
+			leave(PI_RICH_TEXT_LEFT_REASONS.inner);
 			continue;
 		}
 		// The list is kept (an atom the host renders, or `content` that was not
@@ -387,7 +478,7 @@ export function settlePiRichTextRows(args: {
 			...(settled.back ? [settled.back] : []),
 		];
 		result.listed += 1;
-		result.changed = true;
+		changed();
 	}
 	return result;
 }
@@ -435,20 +526,30 @@ function carriesThinking(message: unknown): boolean {
 }
 
 /**
- * True when a rich user row stands in front of kept signed thinking (not
- * stripped by a persisted decision, `stripped` holds those entry ids) in an
- * assistant message stamped before `settledAt`, or when nothing is stored yet.
+ * The one release rule (signed thinking is sent only behind the bytes it was
+ * produced behind), asked twice per pass: at the start, before any stage, of
+ * a pass that will settle, and at the end on the array the pass serves (see
+ * rich-text-release-pi.ts). True when a rich user row stands in front of kept
+ * signed thinking (not stripped by a persisted decision, `stripped` holds
+ * those entry ids) in an assistant message stamped before `settledAt`, or
+ * when nothing is stored yet. `richFrom`, when given, is the index of the
+ * first rich row; the rows themselves may then have lost the field already.
  */
 export function piRichTextRowsNeedRelease(args: {
 	messages: readonly unknown[];
 	entryIds: readonly (string | null | undefined)[];
 	stripped: ReadonlySet<string>;
 	settledAt: number | undefined;
+	richFrom?: number;
 }): boolean {
 	let rich = false;
 	for (let index = 0; index < args.messages.length; index += 1) {
 		const message = args.messages[index];
-		if (piUserRowFromRichText(message)) {
+		if (
+			args.richFrom === undefined
+				? piUserRowFromRichText(message)
+				: index === args.richFrom
+		) {
 			rich = true;
 			continue;
 		}

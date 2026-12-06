@@ -22,7 +22,7 @@ import {
 	registerPiContextHandler,
 	signalPiPendingMaterialization,
 } from "./context-handler";
-import * as richRows from "./rich-text-rows-pi";
+import * as release from "./rich-text-release-pi";
 import {
 	assistantMessage,
 	assistantToolCall,
@@ -45,15 +45,16 @@ afterEach(runCleanups);
 
 // The kept-list answer for a row without an entry id is read by the row's
 // own `timestamp` and `richText`, which rests on no lane writing either field
-// of a user message before the settle step. Every pass of every test in this
-// file (each edit lane on rich rows) checks that at the settle step: each row
-// the pass began with still has the value it had then.
-const realSettle = richRows.settlePiRichTextRows;
+// of a user message before the end-of-pass step (drops, then the settle
+// step). Every pass of every test in this file (each edit lane on rich rows)
+// checks that when that step begins: each row the pass began with still has
+// the value it had then.
+const realFinish = release.finishPiRichTextRows;
 const premiseViolations: string[] = [];
 let settledRows = 0;
 let settleSpy: ReturnType<typeof spyOn> | undefined;
 beforeEach(() => {
-	settleSpy = spyOn(richRows, "settlePiRichTextRows").mockImplementation(
+	settleSpy = spyOn(release, "finishPiRichTextRows").mockImplementation(
 		(args) => {
 			args.messages.forEach((message, index) => {
 				const id = args.entryIds[index];
@@ -68,7 +69,7 @@ beforeEach(() => {
 				if (value !== original.valueKey)
 					premiseViolations.push(`${id}: ${original.valueKey} -> ${value}`);
 			});
-			return realSettle(args);
+			return realFinish(args);
 		},
 	);
 });

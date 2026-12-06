@@ -475,7 +475,7 @@ describe("a pass that changes only rich rows changes bytes", () => {
 // settles them in front of thinking produced behind their host form, stamped
 // after T: that thinking is kept, the provider can reject that one request,
 // and the thinking-binding recovery releases it on the next pass.
-test("stated limit: rows left alone for a shared value, settled later, keep the thinking behind them until the provider's rejection", async () => {
+test("rows left alone for a shared value and settled later release the thinking made behind them", async () => {
 	const session = "rich-shared-value";
 	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
 	expect(
@@ -503,18 +503,10 @@ test("stated limit: rows left alone for a shared value, settled later, keep the 
 	const kept = await f.pass(0, next, opus, undefined, { idOf });
 	const settledRows = kept.filter((message) => message.timestamp === at(21));
 	expect(settledRows.some((row) => !("richText" in row))).toBe(true);
-	// The stated limit: rows in front of it changed and the thinking is kept.
-	expect(thinkingOf(kept)).toContain(`THINK${at(30)}`);
-	expect(
-		recovery.handlePiProviderFailure({
-			db: f.db,
-			sessionId: session,
-			message: bindingRejection,
-		}),
-	).toEqual({ kind: "thinking_binding", armed: true });
-	expect(
-		thinkingOf(await f.pass(0, next, opus, undefined, { idOf })),
-	).not.toContain(`THINK${at(30)}`);
+	// The rows changed form since the request that produced the thinking (the
+	// session remembers they were sent as the host made them), so the thinking
+	// is released in the same pass; no provider rejection is needed.
+	expect(thinkingOf(kept)).not.toContain(`THINK${at(30)}`);
 });
 
 describe("the side-release end-order record", () => {
