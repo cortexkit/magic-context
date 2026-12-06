@@ -12,16 +12,23 @@ import sys
 import time
 
 
+# SIGKILL cannot be ignored, but a child in a kernel call is reaped only after the call returns.
+REAP_TIMEOUT = 30
+
+
 def terminate(process):
     # Installers can spawn postinstall scripts and downloaders. Stop the tree
     # before the next attempt touches the same files.
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            check=True,
-            timeout=5,
-            stdout=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                check=True,
+                timeout=5,
+                stdout=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"taskkill failed: {error}"
     else:
         # SIGKILL goes to the attempt's process group; wait below reaps only
         # the direct child. Descendants can still be in kernel teardown when
@@ -31,25 +38,34 @@ def terminate(process):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    process.wait(timeout=5)
+        except OSError as error:
+            return f"could not kill installer process group: {error}"
+    try:
+        process.wait(timeout=REAP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return f"installer child not reaped after {REAP_TIMEOUT}s"
+    except OSError as error:
+        return f"could not reap installer child: {error}"
+    return None
 
 
 def attempt(command, seconds):
     try:
         process = subprocess.Popen(command, start_new_session=os.name != "nt")
     except OSError as error:
-        return 1, f"could not start command: {error.strerror}"
+        return 1, f"could not start command: {error.strerror}", None
     try:
         status = process.wait(timeout=seconds)
     except subprocess.TimeoutExpired:
-        terminate(process)
-        return 124, f"timeout after {seconds:g}s"
+        return 124, f"timeout after {seconds:g}s", terminate(process)
+    except OSError as error:
+        return 1, f"could not wait for command: {error}", terminate(process)
     except BaseException:
         terminate(process)
         raise
     if status < 0:
-        return 128 - status, f"signal {-status}"
-    return status, f"exit code {status}"
+        return 128 - status, f"signal {-status}", None
+    return status, f"exit code {status}", None
 
 
 def reset(path):
@@ -80,21 +96,23 @@ def main():
 
     signal.signal(signal.SIGTERM, cancel)
     for number in range(1, 4):
-        try:
-            status, reason = attempt(command, args.timeout)
-            if status == 0:
-                return 0
-            for path in args.reset:
+        status, reason, cleanup_error = attempt(command, args.timeout)
+        if status == 0:
+            return 0
+        prefix = f"retry-install: {args.label}: attempt {number}/3"
+        if cleanup_error:
+            print(f"{prefix}: {cleanup_error}", file=sys.stderr)
+        for path in args.reset:
+            try:
                 reset(path)
-        except (OSError, subprocess.SubprocessError) as error:
-            print(f"retry-install: {args.label}: attempt {number}/3 could not be cleaned up: {error}", file=sys.stderr)
-            return 1
+            except OSError as error:
+                print(f"{prefix}: could not reset {path}: {error.strerror}", file=sys.stderr)
         if status == args.no_retry_exit:
             return status
         if number == 3:
             print(f"retry-install: {args.label} failed after 3 attempts ({reason})", file=sys.stderr)
             return status
-        print(f"retry-install: {args.label}: attempt {number}/3 failed ({reason}); retrying", file=sys.stderr, flush=True)
+        print(f"{prefix} failed ({reason}); retrying", file=sys.stderr, flush=True)
         time.sleep(args.delay)
 
 
