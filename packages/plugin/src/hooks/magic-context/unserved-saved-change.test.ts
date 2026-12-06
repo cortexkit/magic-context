@@ -23,31 +23,30 @@ import { createScheduler } from "../../features/magic-context/scheduler";
 import {
     closeDatabase,
     getOrCreateSessionMeta,
+    getTagsBySession,
     openDatabase,
+    queuePendingOp,
     updateSessionMeta,
 } from "../../features/magic-context/storage";
+import * as persistedMeta from "../../features/magic-context/storage-meta-persisted";
+import { THINKING_BINDING_RECOVERY_FROZEN_PREFIX } from "../../features/magic-context/storage-meta-persisted";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { bumpProjectMemoryEpoch } from "../../features/magic-context/storage-project-state";
+import { readUnservedRewrite } from "../../features/magic-context/storage-unserved-rewrite";
 import { createTagger } from "../../features/magic-context/tagger";
 import { createMessagesTransformHandler } from "../../plugin/messages-transform";
 import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
-import { createDbLkgPersistence } from "./lkg-persist";
+import { executeFlush } from "./execute-flush";
+import { clearPersistedLkgSlotStrict, createDbLkgPersistence } from "./lkg-persist";
 import * as lkgRecoveryPrefix from "./lkg-recovery-prefix";
-import { registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
+import { dropSlot, registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
+import { requestPendingMaterialization } from "./pending-materialization";
 import { providerVisiblePart } from "./provider-visible-parts";
 import { bindSystemDateRequestIdentity, registerSystemDateRefresh } from "./system-date-refresh";
 import { createSystemPromptHashHandler } from "./system-prompt-hash";
 import { createTransform } from "./transform";
-import { getTagsBySession, queuePendingOp } from "../../features/magic-context/storage";
-import * as persistedMeta from "../../features/magic-context/storage-meta-persisted";
-import { THINKING_BINDING_RECOVERY_FROZEN_PREFIX } from "../../features/magic-context/storage-meta-persisted";
-import { readUnservedRewrite } from "../../features/magic-context/storage-unserved-rewrite";
-import { executeFlush } from "./execute-flush";
-import { requestPendingMaterialization } from "./pending-materialization";
-import { clearPersistedLkgSlotStrict } from "./lkg-persist";
-import { dropSlot } from "./lkg-slot";
 import * as postprocessPhase from "./transform-postprocess-phase";
 
 const VERBOSE = process.env.MC_SIGNED_THINKING_VERBOSE === "1";
@@ -351,7 +350,10 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
             clearPersistedLkgSlotStrict(db, sessionId);
         },
         signalState() {
-            return { pending: pending.has(sessionId), history: historyRefreshSessions.has(sessionId) };
+            return {
+                pending: pending.has(sessionId),
+                history: historyRefreshSessions.has(sessionId),
+            };
         },
         clearHead() {
             clearCachedM0M1(db, sessionId);
@@ -453,7 +455,6 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
     };
 }
 
-
 const HOSTS = ["opencode1", "opencode2"] as const;
 type Session = ReturnType<typeof session>;
 type Served = { label: string; messages: Message[]; bust?: boolean };
@@ -507,9 +508,7 @@ const visibleOnly = (messages: Message[]) =>
  */
 function rewriteThenCacheHit(warm: Message[], served: Served[]): string[] {
     const problems: string[] = [];
-    let index = served.findIndex(
-        (request) => visibleOnly(request.messages) !== visibleOnly(warm),
-    );
+    let index = served.findIndex((request) => visibleOnly(request.messages) !== visibleOnly(warm));
     if (index < 0) return problems;
     let changed = served[index] as Served;
     if (changed.bust === undefined) {
@@ -524,7 +523,8 @@ function rewriteThenCacheHit(warm: Message[], served: Served[]): string[] {
     if (next) {
         if (JSON.stringify(next.messages) !== JSON.stringify(changed.messages))
             problems.push(`${next.label}: not the same bytes as ${changed.label}`);
-        if (next.bust !== false) problems.push(`${next.label}: reported a rewrite after the rewrite`);
+        if (next.bust !== false)
+            problems.push(`${next.label}: reported a rewrite after the rewrite`);
     }
     return problems;
 }
@@ -535,7 +535,12 @@ async function ocScenario(
     host: (typeof HOSTS)[number],
     mode: OcMode,
     flush: boolean,
-): Promise<{ problems: string[]; owedAfterExecuting: boolean; servedBefore: number; servedAfter: number }> {
+): Promise<{
+    problems: string[];
+    owedAfterExecuting: boolean;
+    servedBefore: number;
+    servedAfter: number;
+}> {
     const sessionId = `unserved-oc-${host}-${mode}-${flush ? "flush" : "force"}`;
     const s: Session = session(host, sessionId);
     s.user("PLAIN DROP SOURCE long task");
@@ -569,11 +574,13 @@ async function ocScenario(
     if (!flush) s.setUsage(30);
     for (let i = 1; i <= 2; i++) {
         const next = await s.pass();
-        if (next.messages) served.push({ label: `next ${i}`, messages: next.messages, bust: next.bust });
+        if (next.messages)
+            served.push({ label: `next ${i}`, messages: next.messages, bust: next.bust });
         else s.problems.push(`next ${i}: refused`);
     }
     const problems = [...s.problems, ...rewriteThenCacheHit(warm.messages ?? [], served)];
-    if (readUnservedRewrite(s.db, sessionId).owed) problems.push("a release is still owed at the end");
+    if (readUnservedRewrite(s.db, sessionId).owed)
+        problems.push("a release is still owed at the end");
     resetLkgSlotsForTest();
     closeDatabase();
     return { problems, owedAfterExecuting, servedBefore, servedAfter };
@@ -592,7 +599,11 @@ describe("a saved change no served request carried (OpenCode 1 and 2)", () => {
                 it(`${host} ${flush ? "flushed" : "queued (force band)"} drop, ${mode}: no kept thinking behind the change; the rewrite is reported once`, async () => {
                     const result = await ocScenario(host, mode, flush);
                     expect(result.problems).toEqual([]);
-                    if (mode === "late-replay" || mode === "late-refusal" || mode === "strip-refused") {
+                    if (
+                        mode === "late-replay" ||
+                        mode === "late-refusal" ||
+                        mode === "strip-refused"
+                    ) {
                         // A refused pass leaves the debt; neither a refusal nor a
                         // replay of the last good request records anything as served.
                         expect(result.owedAfterExecuting).toBe(true);

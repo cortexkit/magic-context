@@ -80,6 +80,7 @@ import {
     tryGetReasoningTokenEstimatesByMessage,
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
+import { raiseRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
 import type { Tagger } from "../../features/magic-context/tagger";
 import {
     freezeTemporalDecisions,
@@ -189,7 +190,6 @@ import { isLatestThinkingRecoveryTarget } from "./latest-thinking-recovery";
 import { markNoteNudgeDelivered, observeNoteNudgeServe, peekNoteNudgeText } from "./note-nudger";
 import { hasVisibleNoteReadCall } from "./note-visibility";
 import type { PassDegradationKind, PassDegradationSite, PassOutcome } from "./pass-outcome";
-import { raiseRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
 import {
     postprocessOldestTags,
     postprocessReplaySnapshot,

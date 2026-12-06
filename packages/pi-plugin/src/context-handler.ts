@@ -139,13 +139,6 @@ import {
 	ReplayDocumentError,
 	readReplayEnvelope,
 } from "@magic-context/core/features/magic-context/storage-replay-document";
-import {
-	raiseRewriteEpoch,
-	recordServedRewriteEpoch,
-	UNREADABLE_UNSERVED_REWRITE,
-	type UnservedRewriteState,
-	unservedRewriteFromDocument,
-} from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import { getSourceContents } from "@magic-context/core/features/magic-context/storage-source";
 import { tagIdentityRevisionKey } from "@magic-context/core/features/magic-context/storage-tag-identity-revision";
 import {
@@ -156,6 +149,13 @@ import {
 	hasPiFallbackToolOwnerTags as hasPersistedPiFallbackToolOwnerTags,
 	PiTagIdentityConflictError,
 } from "@magic-context/core/features/magic-context/storage-tags";
+import {
+	raiseRewriteEpoch,
+	recordServedRewriteEpoch,
+	UNREADABLE_UNSERVED_REWRITE,
+	type UnservedRewriteState,
+	unservedRewriteFromDocument,
+} from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import {
 	createTagger,
 	type Tagger,

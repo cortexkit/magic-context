@@ -87,11 +87,13 @@ export function unservedRewriteFromRaw(raw: string | null | undefined): Unserved
     } catch {
         return UNREADABLE_UNSERVED_REWRITE;
     }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return UNREADABLE_UNSERVED_REWRITE;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+        return UNREADABLE_UNSERVED_REWRITE;
     const record = parsed as Record<string, unknown>;
     // The version 1 flat map keys assistants by id, and an assistant id is
     // never a number, so only a version 2 envelope can hold the counters.
-    if (record.version !== 2) return { rewriteEpoch: 0, servedEpoch: 0, owed: false, readable: true };
+    if (record.version !== 2)
+        return { rewriteEpoch: 0, servedEpoch: 0, owed: false, readable: true };
     return unservedRewriteFromDocument(record as ReplayDocument);
 }
 
@@ -138,11 +140,7 @@ export function raiseRewriteEpoch(db: Database, sessionId: string): number | nul
  * writer while the pass ran stays owed. Writes nothing when the stored value
  * already covers `epoch`, which is every pass that is not a rebuild.
  */
-export function recordServedRewriteEpoch(
-    db: Database,
-    sessionId: string,
-    epoch: number,
-): boolean {
+export function recordServedRewriteEpoch(db: Database, sessionId: string, epoch: number): boolean {
     return updateReplayDocument(db, sessionId, (doc) => {
         if (doc.version !== 2) return false;
         const rewriteEpoch = counter(doc[REWRITE_EPOCH_KEY]);

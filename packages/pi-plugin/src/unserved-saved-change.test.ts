@@ -12,6 +12,7 @@
 // the reply (thinking parts aside). A request that changes them and keeps the
 // thinking is what Anthropic rejects on a prefix-bound model.
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
@@ -86,7 +87,8 @@ function toolArc(
 
 type Part = Record<string, unknown>;
 const visiblePart = (part: Part): string | null => {
-	if (part.type === "thinking" || part.type === "redacted_thinking") return null;
+	if (part.type === "thinking" || part.type === "redacted_thinking")
+		return null;
 	if (part.type === "text") return `text:${String(part.text)}`;
 	if (part.type === "toolCall")
 		return `call:${String(part.id)}:${String(part.name)}:${JSON.stringify(part.arguments)}`;
@@ -146,6 +148,8 @@ interface Lane {
 	tail?: () => Message[];
 	/** The lane saves a change to served bytes before the executing pass serves it. */
 	saves?: boolean;
+	/** The control pass changes bytes without reporting a rewrite (a separate, older gap). */
+	controlUnreported?: boolean;
 }
 
 interface Served {
@@ -192,7 +196,9 @@ function rewriteThenCacheHit(warm: Message[], served: Served[]): string[] {
 	if (index < 0) return problems;
 	const changed = served[index] as Served;
 	if (changed.bust !== true)
-		problems.push(`${changed.label}: changed bytes without reporting a rewrite`);
+		problems.push(
+			`${changed.label}: changed bytes without reporting a rewrite`,
+		);
 	const next = served[index + 1];
 	if (next) {
 		if (JSON.stringify(next.messages) !== JSON.stringify(changed.messages))
@@ -225,22 +231,36 @@ async function run(lane: Lane, mode: Mode) {
 	const served: Served[] = [];
 	let refused = false;
 	try {
-		served.push(
-			await serve(f, "executing", lane.executingPercent ?? 90, full),
-		);
+		served.push(await serve(f, "executing", lane.executingPercent ?? 90, full));
 	} catch {
 		refused = true;
 	}
 	const afterExecuting = counters(f, session);
 	const owedAfterExecuting = owed(f, session);
-	for (let i = 1; i <= 2; i++) served.push(await serve(f, `next ${i}`, 0, full));
+	for (let i = 1; i <= 2; i++)
+		served.push(await serve(f, `next ${i}`, 0, full));
 	for (const request of served) {
 		const problem = bindingProblem(birth, request.messages);
 		if (problem) problems.push(`${request.label}: ${problem}`);
 	}
-	problems.push(...rewriteThenCacheHit(warm, served));
+	problems.push(
+		...rewriteThenCacheHit(warm, served).filter(
+			(problem) =>
+				!(
+					mode === "control" &&
+					lane.controlUnreported &&
+					problem.endsWith("changed bytes without reporting a rewrite")
+				),
+		),
+	);
 	if (owed(f, session)) problems.push("a release is still owed at the end");
+	const warmVisible = JSON.stringify(warm.map(visible));
 	return {
+		/** Some served request changed bytes in front of the reply: the lane acted. */
+		reached: served.some(
+			(request) =>
+				JSON.stringify(request.messages.map(visible)) !== warmVisible,
+		),
 		problems,
 		refused,
 		beforeEvent,
@@ -284,7 +304,12 @@ function openTurnTail(): Message[] {
 	step.stopReason = "toolUse";
 	step.content = [
 		{ type: "thinking", thinking: SIGNED, thinkingSignature: "sig-probe" },
-		{ type: "toolCall", id: "open-1", name: "bash", arguments: { command: "ls" } },
+		{
+			type: "toolCall",
+			id: "open-1",
+			name: "bash",
+			arguments: { command: "ls" },
+		},
 	];
 	return [
 		step,
@@ -423,7 +448,9 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 			expect(bindingProblem(birth, request.messages)).toBeNull();
 		expect(second.bust).toBe(true);
 		expect(third.bust).toBe(false);
-		expect(JSON.stringify(third.messages)).toBe(JSON.stringify(second.messages));
+		expect(JSON.stringify(third.messages)).toBe(
+			JSON.stringify(second.messages),
+		);
 		expect(owed(s.f, s.session)).toBe(false);
 	});
 
@@ -483,7 +510,9 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 		});
 		const second = await serve(s.f, "second", 0, s.full);
 		expect(second.bust).toBe(false);
-		expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
+		expect(JSON.stringify(second.messages)).toBe(
+			JSON.stringify(first.messages),
+		);
 	});
 
 	test("an Oh My Pi side turn strips its own request, saves no removal and records nothing as served", async () => {
@@ -518,7 +547,9 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 		]);
 		expect(side.some(hasSigned)).toBe(false);
 		expect(strips()).toBe(stripsBefore);
-		expect(counters(s.f, s.session).servedEpoch).toBe(countersBefore.servedEpoch);
+		expect(counters(s.f, s.session).servedEpoch).toBe(
+			countersBefore.servedEpoch,
+		);
 		expect(owed(s.f, s.session)).toBe(true);
 		const main = await serve(s.f, "main", 0, s.full);
 		expect(bindingProblem(birth, main.messages)).toBeNull();
@@ -549,5 +580,125 @@ describe("who raises and who records the saved-change counter (Pi)", () => {
 		}
 		expect(raw()).toBe(documentBefore);
 		expect(owed(s.f, s.session)).toBe(false);
+	});
+});
+
+/** Large outputs after the subject push it out of the protected window. */
+const padding = (): Message[] => [
+	...toolArc("pad-1", "bash", { command: "seq 8" }, BULK.repeat(700)),
+	...toolArc("pad-2", "bash", { command: "seq 9" }, BULK.repeat(700)),
+	plainAssistant("padded"),
+	user("continue"),
+];
+/** No queued drops: the flush only gives the pass its ride, as a person's /ctx-flush does. */
+const flushRide = async (f: Fixture) => {
+	await f.flush();
+};
+
+/**
+ * Lanes the trace could not reach: heuristic dedup, an m[1] refresh and a cut
+ * move. Each saves its change on a rebuilding pass after that pass recorded
+ * it, so a refusal after the save leaves the debt.
+ */
+const laterLanes: Lane[] = [
+	{
+		name: "heuristic-dedup",
+		saves: true,
+		options: { heuristics: {} },
+		executingPercent: 0,
+		prepare: flushRide,
+		prefix: () => [
+			user("read the file twice"),
+			...toolArc("dup-a", "read", { path: "a.ts" }, BULK.repeat(700)),
+			...toolArc("dup-b", "read", { path: "a.ts" }, BULK.repeat(700)),
+			plainAssistant("read it"),
+			...padding(),
+		],
+	},
+	{
+		name: "m1-refresh",
+		saves: true,
+		options: {
+			injection: { injectionBudgetTokens: 10_000, memoryEnabled: true },
+		},
+		// An execute pass below the force band refreshes m[1] when it has new
+		// content: a memory written in the session, without an epoch change.
+		executingPercent: 82,
+		// The refresh itself changes m[1] without reporting a rewrite, before
+		// and after this change; only what follows a refused refresh is checked.
+		controlUnreported: true,
+		prefix: () => [user("start the task")],
+		prepare: async (f) => {
+			insertMemory(f.db, {
+				projectPath: resolveProjectIdentity(process.cwd()),
+				category: "USER_DIRECTIVES",
+				content: "Run the linter before every commit",
+			} as never);
+		},
+	},
+	{
+		name: "cut-move",
+		saves: true,
+		executingPercent: 82,
+		prefix: () => {
+			const first = user("an early question that history now covers");
+			coveredEntry = `entry-${first.timestamp}`;
+			return [first, plainAssistant("an early answer"), user("start the task")];
+		},
+		prepare: async (f, session) => {
+			appendCompartments(f.db, session, [
+				{
+					sequence: 0,
+					startMessage: 0,
+					endMessage: 1,
+					startMessageId: coveredEntry,
+					endMessageId: coveredEntry,
+					title: "Covered",
+					content: "The early question was answered.",
+				},
+			]);
+		},
+	},
+];
+let coveredEntry = "";
+
+describe("lanes the trace could not reach (Pi)", () => {
+	for (const lane of laterLanes)
+		for (const mode of ["control", "refused", "lkg"] as Mode[])
+			test(`${lane.name} ${mode}: no kept thinking behind the change; the rewrite is reported once`, async () => {
+				const result = await run(lane, mode);
+				// The lane acted: some served request changed bytes in front of the reply.
+				expect(result.reached).toBe(true);
+				expect(result.problems).toEqual([]);
+				if (mode !== "control") expect(result.owedAfterExecuting).toBe(true);
+			}, 30_000);
+});
+
+describe("the pass-time record comes before every lane's save (Pi)", () => {
+	test("a rebuilding pass has raised the counter when the lanes start; a defer pass raises nothing", async () => {
+		const s = signedSession("gate-order");
+		await s.f.pass(0, s.prefix);
+		await s.f.pass(0, s.full);
+		const seen: Array<{ lanesSave: boolean; rewriteEpoch: number }> = [];
+		const restore = __test.setMutationGateObserverForTests((gate) => {
+			// Called once per pass, right before the queued-drop drain and the
+			// heuristic lanes (dedup, stale ctx_reduce strip, reminder strip,
+			// old-text compression); the image strip runs after them.
+			seen.push({
+				lanesSave: gate.shouldApplyPendingOps || gate.shouldRunHeuristics,
+				rewriteEpoch: readUnservedRewrite(s.f.db, s.session).rewriteEpoch,
+			});
+		});
+		try {
+			const entry = counters(s.f, s.session).rewriteEpoch;
+			await s.f.pass(0, s.full);
+			expect(seen.at(-1)).toEqual({ lanesSave: false, rewriteEpoch: entry });
+			s.dropFirst();
+			await s.f.pass(90, s.full);
+			expect(seen.at(-1)).toEqual({ lanesSave: true, rewriteEpoch: entry + 1 });
+			expect(owed(s.f, s.session)).toBe(false);
+		} finally {
+			restore();
+		}
 	});
 });

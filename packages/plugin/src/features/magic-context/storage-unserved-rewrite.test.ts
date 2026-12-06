@@ -1,6 +1,9 @@
 /// <reference types="bun-types" />
 import { afterEach, describe, expect, it } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Database } from "../../shared/sqlite";
+import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { closeDatabase, getOrCreateSessionMeta, openDatabase } from "./storage";
 import { updateReplayDocument } from "./storage-replay-document";
 import {
@@ -9,9 +12,6 @@ import {
     recordServedRewriteEpoch,
     unservedRewriteFromRaw,
 } from "./storage-unserved-rewrite";
-import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 const dirs: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
@@ -40,9 +40,9 @@ describe("unservedRewriteFromRaw", () => {
                 owed: false,
                 readable: true,
             });
-        expect(
-            unservedRewriteFromRaw(JSON.stringify({ version: 2, trailingBlank: {} })).owed,
-        ).toBe(false);
+        expect(unservedRewriteFromRaw(JSON.stringify({ version: 2, trailingBlank: {} })).owed).toBe(
+            false,
+        );
     });
 
     it("owes a release only while rewriteEpoch is greater than servedEpoch", () => {
@@ -104,7 +104,9 @@ describe("raiseRewriteEpoch and recordServedRewriteEpoch", () => {
         });
         raiseRewriteEpoch(db, "s");
         const row = db
-            .prepare("SELECT trailing_blank_decisions AS doc FROM session_meta WHERE session_id = ?")
+            .prepare(
+                "SELECT trailing_blank_decisions AS doc FROM session_meta WHERE session_id = ?",
+            )
             .get("s") as { doc: string };
         expect(JSON.parse(row.doc)).toMatchObject({ piServedTagNumbers: [1, 2], rewriteEpoch: 1 });
     });
