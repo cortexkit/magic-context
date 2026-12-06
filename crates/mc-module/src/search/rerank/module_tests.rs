@@ -14,6 +14,9 @@ use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+#[path = "search_notice_tests.rs"]
+mod search_notice_tests;
+
 const REMOTE: &str = "fed:0123456789abcdef0123456789abcdef:synapse";
 const METAL: &str = "gte-reranker-modernbert-base-metal";
 const CUDA: &str = "gte-reranker-modernbert-base-cuda";
@@ -382,6 +385,10 @@ fn search_session(dir: &std::path::Path) -> Session {
 }
 
 pub(super) fn search_session_with_memories(dir: &std::path::Path, memories: &[&str]) -> Session {
+    setup_search_session(dir, memories, true)
+}
+
+fn setup_search_session(dir: &std::path::Path, memories: &[&str], project: bool) -> Session {
     let path = dir.join("context.db");
     ContextDb::create_for_tests(&path).unwrap();
     let db = Arc::new(ContextDb::open(&path).unwrap());
@@ -401,7 +408,7 @@ pub(super) fn search_session_with_memories(dir: &std::path::Path, memories: &[&s
     Session::tools_only(
         &Route {
             session: SessionRef::new("test", "mock", "rerank-module"),
-            project: Some(Project {
+            project: project.then(|| Project {
                 id: "test-project".into(),
                 root: dir.to_string_lossy().into_owned(),
             }),

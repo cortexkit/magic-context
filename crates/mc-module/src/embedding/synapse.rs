@@ -1271,4 +1271,4 @@ impl Synapse {
 
 #[cfg(test)]
 #[path = "synapse_tests.rs"]
-mod tests;
+pub(crate) mod tests;

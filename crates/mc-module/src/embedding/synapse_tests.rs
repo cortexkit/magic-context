@@ -18,7 +18,7 @@ const REMOTE: &str = "fed:0123456789abcdef0123456789abcdef:synapse";
 /// A Synapse module named `module`. `models.list` answers with `catalog`
 /// (refused as an unregistered module is while it is `None`); each vector
 /// is `[bytes of the text, 1]`, so a test can tell which text it came from.
-struct Fake {
+pub(crate) struct Fake {
     module: &'static str,
     catalog: Mutex<Option<Vec<Value>>>,
     details: Mutex<Option<Value>>,
@@ -44,7 +44,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn serving(rows: Vec<Value>) -> Arc<Self> {
+    pub(crate) fn serving(rows: Vec<Value>) -> Arc<Self> {
         Arc::new(Self {
             module: "synapse",
             catalog: Mutex::new(Some(rows)),
@@ -61,7 +61,7 @@ impl Fake {
         })
     }
 
-    fn refuse(&self, method: &'static str, refusal: Refusal) {
+    pub(crate) fn refuse(&self, method: &'static str, refusal: Refusal) {
         self.refusals
             .lock()
             .unwrap()
@@ -81,7 +81,7 @@ impl Fake {
     }
 
     /// The params of every call to `method`.
-    fn params(&self, method: &str) -> Vec<Value> {
+    pub(crate) fn params(&self, method: &str) -> Vec<Value> {
         self.calls
             .lock()
             .unwrap()
@@ -313,7 +313,7 @@ fn lane(id: &str, admitted: bool, fingerprint: char) -> Value {
 
 /// Lanes `-ane`, `-metal`, `-cuda` and `-vulkan` of `model`, admitted as
 /// `admitted` says, with fingerprints `a` to `d`.
-fn lanes(model: &str, admitted: [bool; 4]) -> Vec<Value> {
+pub(crate) fn lanes(model: &str, admitted: [bool; 4]) -> Vec<Value> {
     LANE_ORDER
         .iter()
         .zip(admitted)
@@ -336,7 +336,7 @@ fn synapse(provider: Option<Provider>) -> Synapse {
 }
 
 /// The default provider, calling `fake` through `link`.
-fn linked(link: &Arc<Link>) -> Provider {
+pub(crate) fn linked(link: &Arc<Link>) -> Provider {
     resolve(json!({}), json!({}))
         .unwrap()
         .with_synapse_link(link)
