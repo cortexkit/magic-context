@@ -10,10 +10,11 @@ beforeEach(() => jest.useFakeTimers());
 afterEach(() => jest.useRealTimers());
 
 const id = (index: number) => String(index).padStart(2, "0");
-const readable = (index: number) => ({
+const readable = (index: number, child = id(index)) => ({
     key: `${prefix}${id(index)}`,
-    value: JSON.stringify({ active: { historian: { id: id(index) } } }),
+    value: JSON.stringify({ active: { historian: { id: child } } }),
 });
+const empty = (index: number) => ({ key: `${prefix}${id(index)}`, value: "{}" });
 const unreadable = (index: number) => ({ key: `${prefix}${id(index)}`, value: ` {\n${index}` });
 
 function fixture(rows: readonly { key: string; value: string }[]) {
@@ -26,6 +27,9 @@ function fixture(rows: readonly { key: string; value: string }[]) {
 
 const records = (db: Database) =>
     db.prepare("SELECT key, value FROM schema_migrations_meta ORDER BY key").all();
+
+const put = (db: Database, { key, value }: ReturnType<typeof readable>) =>
+    db.prepare("INSERT OR REPLACE INTO schema_migrations_meta VALUES (?, ?)").run(key, value);
 
 function store() {
     const db = new Database(":memory:");
@@ -370,7 +374,7 @@ test("legacy cleanup marks completion when the last removal reaches the deadline
     }
 });
 
-test("legacy cleanup keeps master's host calls and rows for 60 readable records", async () => {
+test("legacy cleanup matches master's per-start calls and rows for 60 single-child records", async () => {
     const rows = Array.from({ length: 60 }, (_, index) => readable(index));
     const unrelated = { key: "unrelated", value: "untouched" };
     const db = fixture([...rows, unrelated]);
@@ -398,6 +402,232 @@ test("legacy cleanup keeps master's host calls and rows for 60 readable records"
             );
             expect({ calls: calls.join(" "), rows: records(db) }).toEqual(expected);
         }
+    } finally {
+        db.close();
+    }
+});
+
+test.each([
+    { position: "behind the cursor", count: 26, removeIndex: 24, suffix: "00a" },
+    { position: "beyond a fetched short page", count: 2, removeIndex: 1, suffix: "02" },
+])("legacy cleanup does not mark over a record inserted $position", async (scenario) => {
+    const { count, removeIndex, suffix } = scenario;
+    const inserted = { ...readable(0, "inserted"), key: `${prefix}${suffix}` };
+    const db = fixture(
+        Array.from({ length: count }, (_, index) =>
+            index === removeIndex ? readable(index) : empty(index),
+        ),
+    );
+    const calls: string[] = [];
+    const run = () =>
+        cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+                await Promise.resolve();
+                if (sessionID === id(removeIndex)) put(db, inserted);
+            },
+            () => {},
+            fixedClock,
+        );
+    try {
+        await run();
+        expect(calls).toEqual([id(removeIndex)]);
+        expect(records(db)).toEqual([inserted]);
+        await run();
+        expect(calls).toEqual([id(removeIndex), "inserted"]);
+        expect(records(db)).toEqual([completion]);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup does not mark over a record written again at the cursor key", async () => {
+    const replacement = readable(24, "replacement");
+    const db = fixture([...Array.from({ length: 24 }, (_, index) => empty(index)), readable(24)]);
+    const calls: string[] = [];
+    const run = () =>
+        cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+            },
+            () => {},
+            fixedClock,
+        );
+    try {
+        db.exec(`CREATE TRIGGER rewrite_cursor AFTER DELETE ON schema_migrations_meta
+            WHEN OLD.key = '${replacement.key}' BEGIN
+                INSERT INTO schema_migrations_meta VALUES (OLD.key, '${replacement.value}');
+            END`);
+        await run();
+        expect(calls).toEqual(["24"]);
+        expect(records(db)).toEqual([replacement]);
+        db.exec("DROP TRIGGER rewrite_cursor");
+        await run();
+        expect(calls).toEqual(["24", "replacement"]);
+        expect(records(db)).toEqual([completion]);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup does not mark over a repaired unreadable record", async () => {
+    const broken = unreadable(0);
+    const repaired = readable(0, "repaired");
+    const db = fixture([broken, readable(1)]);
+    const calls: string[] = [];
+    const logs: string[] = [];
+    const run = () =>
+        cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+                if (sessionID === "01") put(db, repaired);
+            },
+            (line) => logs.push(line),
+            fixedClock,
+        );
+    try {
+        await run();
+        expect(logs[0]).toBe(
+            `[magic-context] legacy hidden-child cleanup cannot read ${broken.key}`,
+        );
+        expect(calls).toEqual(["01"]);
+        expect(records(db)).toEqual([repaired]);
+        await run();
+        expect(calls).toEqual(["01", "repaired"]);
+        expect(records(db)).toEqual([completion]);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup does not mark over changed unreadable bytes", async () => {
+    const db = fixture([unreadable(0)]);
+    const changed = db.prepare(
+        "SELECT hex(value) AS bytes FROM schema_migrations_meta WHERE key = ?",
+    );
+    try {
+        db.exec("UPDATE schema_migrations_meta SET value = CAST(X'80' AS TEXT)");
+        await cleanupLegacyHiddenChildren(
+            db,
+            async () => {},
+            () => db.exec("UPDATE schema_migrations_meta SET value = CAST(X'81' AS TEXT)"),
+            fixedClock,
+        );
+        expect(changed.get(`${prefix}00`)).toEqual({ bytes: "81" });
+        expect(records(db)).toHaveLength(1);
+        await cleanupLegacyHiddenChildren(
+            db,
+            async () => {},
+            () => {},
+            fixedClock,
+        );
+        expect(changed.get(`${prefix}00`)).toEqual({ bytes: "81" });
+        expect(records(db)).toHaveLength(2);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup removes the child on the first start after 25 empty records", async () => {
+    const db = fixture([...Array.from({ length: 25 }, (_, index) => empty(index)), readable(25)]);
+    const calls: string[] = [];
+    try {
+        await cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+            },
+            () => {},
+            fixedClock,
+        );
+        // Master needs a second start to reach the child. The final rows are the same.
+        expect(calls).toEqual(["25"]);
+        expect(records(db)).toEqual([completion]);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup calls first, last, first when the first removal fails once", async () => {
+    const db = fixture([
+        readable(0, "first"),
+        ...Array.from({ length: 24 }, (_, index) => empty(index + 1)),
+        readable(25, "last"),
+    ]);
+    const calls: string[] = [];
+    const run = () =>
+        cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+                if (calls.length === 1) throw new Error("removal unavailable");
+            },
+            () => {},
+            fixedClock,
+        );
+    try {
+        await run();
+        await run();
+        // Master calls first, first, last. The last child waits until its second start.
+        expect(calls).toEqual(["first", "last", "first"]);
+        expect(records(db)).toEqual([completion]);
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup logs the first 25 unreadable records and summarizes the rest per start", async () => {
+    const malformed = Array.from({ length: 28 }, (_, index) => unreadable(index));
+    const db = fixture([...malformed, readable(28)]);
+    try {
+        for (let start = 0; start < 2; start++) {
+            const logs: string[] = [];
+            await cleanupLegacyHiddenChildren(
+                db,
+                async () => {
+                    throw new Error("removal unavailable");
+                },
+                (line) => logs.push(line),
+                fixedClock,
+            );
+            expect(logs).toEqual([
+                ...malformed
+                    .slice(0, 25)
+                    .map(
+                        ({ key }) =>
+                            `[magic-context] legacy hidden-child cleanup cannot read ${key}`,
+                    ),
+                "[magic-context] legacy hidden child 28 cleanup deferred: Error: removal unavailable",
+                "[magic-context] legacy hidden-child cleanup skipped 3 more unreadable records",
+            ]);
+            expect(records(db)).toEqual([...malformed, readable(28)]);
+        }
+    } finally {
+        db.close();
+    }
+});
+
+test("legacy cleanup fetches the 25th but not the 26th record with the first page", async () => {
+    const malformed = Array.from({ length: 26 }, (_, index) => unreadable(index));
+    const db = fixture(malformed);
+    const calls: string[] = [];
+    try {
+        await cleanupLegacyHiddenChildren(
+            db,
+            async ({ sessionID }) => {
+                calls.push(sessionID);
+            },
+            (line) => {
+                if (!line.endsWith(`${prefix}00`)) return;
+                put(db, readable(24));
+                put(db, readable(25));
+            },
+            fixedClock,
+        );
+        expect(calls).toEqual(["25"]);
     } finally {
         db.close();
     }
