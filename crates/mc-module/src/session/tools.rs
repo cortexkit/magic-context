@@ -466,6 +466,11 @@ impl Session {
         let Some(db) = &self.db else {
             return answer;
         };
+        // The separate SQLite reader is real in tests, but both deadline
+        // checks need to follow the fixture clock rather than its scheduling.
+        #[cfg(test)]
+        let started = tokio::time::Instant::now();
+        #[cfg(not(test))]
         let started = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(crate::pre_user::AUTO_SEARCH_TIMEOUT_MS);
         let embed_budget = std::time::Duration::from_millis(200);

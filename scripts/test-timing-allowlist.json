@@ -11,10 +11,6 @@
     "elapsed-bound": 3,
     "reason": "The live daemon must acknowledge binds and serve health and route requests through registration, but the fixture cannot hold the live binds at a known phase or drive the upstream deadlines."
   },
-  "crates/mc-module/tests/support/agent_surface.rs": {
-    "elapsed-bound": 1,
-    "reason": "The hint must return from its separate reader while the shared connection is held, but the real deadline after the SQLite search cannot be controlled by the fixture clock."
-  },
   "packages/e2e-tests/tests/idle-ttl-pending-drops.test.ts": {
     "sleep-before-assert": 1,
     "reason": "Real-host setup spaces two prompt requests; the first assertion reads the clock from a response that has already been served."

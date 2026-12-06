@@ -540,8 +540,10 @@ fn surface_hint_deadline_includes_waiting_for_the_database() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn surface_hint_reads_while_the_shared_connection_is_busy() {
+    use std::time::Duration;
+
     let (dir, db) = database();
     let mut session = session("head");
     session.project = Some(Project {
@@ -550,32 +552,33 @@ async fn surface_hint_reads_while_the_shared_connection_is_busy() {
     });
     session.db = Some(db.clone());
     db.with_connection(|conn| conn.execute("INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at) VALUES ('aaaaaaa', 'p', 'aaaaaaa', 'Fix zebra parser crash on empty input', 'a', 1, 1)", [])).unwrap();
-    // Another call holds the shared connection for longer than the deadline.
+    // Holding the connection in a blocking task also prevents Tokio's clock
+    // from auto-advancing while the independent read is in flight.
     let (ready, held) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
     let holder = db.clone();
-    let handle = std::thread::spawn(move || {
+    let handle = tokio::task::spawn_blocking(move || {
         holder.with_connection(|_| {
             ready.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(1300));
+            resume.recv_timeout(Duration::from_secs(10))
         })
     });
-    held.recv().unwrap();
+    held.recv_timeout(Duration::from_secs(10)).unwrap();
     let settings = Settings {
         git_commits_enabled: true,
         ..Settings::default()
     };
-    let start = std::time::Instant::now();
     let answer = session
         .pre_user(&settings, "Fix zebra parser crash on empty input", 1000)
         .await;
-    let elapsed = start.elapsed();
-    handle.join().unwrap();
+    let released = release.send(());
+    handle
+        .await
+        .unwrap()
+        .expect("the hint must return while the shared connection is still held");
+    released.unwrap();
     let hint = answer.append.unwrap_or_default();
-    assert!(hint.contains("zebra parser"), "{hint}; took {elapsed:?}");
-    assert!(
-        elapsed < std::time::Duration::from_millis(1200),
-        "{elapsed:?}"
-    );
+    assert!(hint.contains("zebra parser"), "{hint}");
     drop((session, db));
     std::fs::remove_dir_all(dir).unwrap();
 }
