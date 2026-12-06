@@ -5038,9 +5038,8 @@ export function createTransform(deps: TransformDeps) {
         // A head this pass wrote raised the counter in the head's own write;
         // the request carries that head too.
         const headRaise = takeHeadWriteRaise(sessionId);
-        // Unless another writer raised meanwhile and the pass kept signed
-        // thinking: the postprocess phase then already chose the value read at
-        // entry (see servedRewriteEpoch there).
+        // Unless another writer raised meanwhile: the postprocess phase then
+        // already chose the value read at entry (see servedRewriteEpoch there).
         const servedRewriteEpoch =
             postTransformResult.servedRewriteEpoch === undefined
                 ? undefined

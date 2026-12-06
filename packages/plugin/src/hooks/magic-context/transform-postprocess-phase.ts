@@ -84,7 +84,6 @@ import {
     beginPassRewriteEpoch,
     passSawForeignRaise,
     peekHeadWriteRaise,
-    RewriteEpochRaiseLost,
     raiseRewriteEpoch,
     takeHeadWriteRaise,
 } from "../../features/magic-context/storage-unserved-rewrite";
@@ -2766,20 +2765,21 @@ export async function runPostTransformPhase(
         passRewriteRaised = true;
         // A counter that cannot be read or is at its largest value returns null
         // and the pass goes on as before this record existed. A raise that lost
-        // every compare-and-swap throws and ends the pass, as a busy store at
-        // this write does: nothing after it runs or saves.
+        // every compare-and-swap, or met a busy store, throws and ends the pass:
+        // nothing after it runs or saves.
         let raised: number | null = null;
         try {
             raised = raiseRewriteEpoch(args.db, args.sessionId, true);
         } catch (error) {
             // Only a model whose signed thinking is bound to the bytes in front
             // of it acts on the record (the owed rule's own test), so only there
-            // is a lost raise a reason to end the pass.
-            if (
-                !(error instanceof RewriteEpochRaiseLost) ||
-                args.thinkingBindingRecoveryEnabledForModel === true
-            )
-                throw error;
+            // is a raise that cannot be written a reason to end the pass.
+            // Elsewhere the request goes out as it did before the record existed.
+            if (args.thinkingBindingRecoveryEnabledForModel === true) throw error;
+            sessionLog(
+                args.sessionId,
+                `saved-change counter: raise not written on a model that is not prefix-bound; going on (${error instanceof Error ? error.message : String(error)})`,
+            );
         }
         if (raised !== null) passRewriteEpoch = raised;
     };
@@ -6122,16 +6122,16 @@ export async function runPostTransformPhase(
         // A pass that had rebuild permission has carried every saved change. A
         // pass that only wrote a changed head carried that head, and records it
         // when nothing older was owed.
-        // Another writer raised the counter while this pass ran, and this
-        // request kept signed thinking: it may show that change in front of the
-        // thinking, so the pass settles only what it read at entry and the next
-        // pass rebuilds.
+        // Another writer raised the counter while this pass ran: the pass settles
+        // only what it read at entry, even when it removed the kept thinking,
+        // because it may not carry the other change (a head written by another
+        // process after this pass read its own); the next pass rebuilds.
         servedRewriteEpoch:
             (compactionOff && !passHeadRaised) ||
             unservedRewriteAtStart?.readable !== true ||
             !(isCacheBustingPass || (passHeadRaised && !unservedRewriteAtStart.owed))
                 ? undefined
-                : passSawForeignRaise(args.sessionId) && !rewritingSignedPrefix
+                : passSawForeignRaise(args.sessionId)
                   ? unservedRewriteAtStart.rewriteEpoch
                   : passRewriteEpoch,
     };

@@ -1550,7 +1550,7 @@ describe("generated sequences that once sent kept thinking behind a changed head
 
 // Lets every compare-and-swap of a replay-document write lose for the
 // duration of `run`, as other writers of the document winning every race would.
-function withLostReplayCas<T>(db: Session["db"], run: () => T): T {
+function withLostReplayCas<T>(db: Session["db"], run: () => T, kind: "lost" | "busy" = "lost"): T {
     const prepare = db.prepare.bind(db);
     db.prepare = ((sql: string) => {
         const statement = prepare(sql);
@@ -1563,7 +1563,16 @@ function withLostReplayCas<T>(db: Session["db"], run: () => T): T {
         return new Proxy(statement, {
             get: (target, key) =>
                 key === "run"
-                    ? () => ({ changes: 0, lastInsertRowid: 0 })
+                    ? () => {
+                          // A store another process holds too long, as SQLite reports it.
+                          if (kind === "busy")
+                              throw Object.assign(new Error("database is locked"), {
+                                  name: "SQLiteError",
+                                  code: "SQLITE_BUSY",
+                                  errno: 5,
+                              });
+                          return { changes: 0, lastInsertRowid: 0 };
+                      }
                     : Reflect.get(target, key),
         });
     }) as typeof db.prepare;
@@ -1626,51 +1635,117 @@ describe("rule T: what a pass may settle, and a raise that cannot be written (Op
     // acts on the record, so a lost raise there changes nothing: the pass goes
     // on as before, with the same request as a pass whose raise was written.
     for (const host of HOSTS)
-        it(`${host}: on a model that is not prefix-bound a lost permission raise lets the pass go on`, async () => {
-            const unbound = { providerID: "anthropic", modelID: "claude-sonnet-4-5" };
-            const run = async (loseRaise: boolean) => {
-                const s: Session = session(host, `rule-t-cas-unbound-${host}`, { model: unbound });
-                s.user("PLAIN DROP SOURCE with enough words to be tagged");
-                await s.pass();
-                s.step(1, 200);
-                s.user("latest question");
-                await s.pass();
-                s.queueDrop("u1");
-                s.setUsage(90);
-                const before = readUnservedRewrite(s.db, s.sessionId);
-                const original = unservedRewriteStore.raiseRewriteEpoch;
-                const lost = loseRaise
-                    ? spyOn(unservedRewriteStore, "raiseRewriteEpoch").mockImplementationOnce(((
-                          db: Session["db"],
-                          sessionId: string,
-                          byPass?: boolean,
-                      ) => withLostReplayCas(db, () => original(db, sessionId, byPass))) as never)
-                    : undefined;
-                let served: Awaited<ReturnType<Session["pass"]>>;
-                try {
-                    served = await s.pass();
-                } finally {
-                    lost?.mockRestore();
+        for (const fault of ["lost", "busy"] as const)
+            for (const lkg of ["with-lkg", "no-lkg"] as const)
+                it(`${host}: on a model that is not prefix-bound a ${fault} permission raise lets the pass go on (${lkg})`, async () => {
+                    const unbound = { providerID: "anthropic", modelID: "claude-sonnet-4-5" };
+                    const run = async (loseRaise: boolean) => {
+                        const s: Session = session(host, `rule-t-cas-unbound-${host}-${lkg}`, {
+                            model: unbound,
+                        });
+                        s.user("PLAIN DROP SOURCE with enough words to be tagged");
+                        await s.pass();
+                        s.step(1, 200);
+                        s.user("latest question");
+                        await s.pass();
+                        s.queueDrop("u1");
+                        s.setUsage(90);
+                        if (lkg === "no-lkg") s.forgetLastGood();
+                        const before = readUnservedRewrite(s.db, s.sessionId);
+                        const original = unservedRewriteStore.raiseRewriteEpoch;
+                        let faulted = 0;
+                        const lost = loseRaise
+                            ? spyOn(
+                                  unservedRewriteStore,
+                                  "raiseRewriteEpoch",
+                              ).mockImplementationOnce(((
+                                  db: Session["db"],
+                                  sessionId: string,
+                                  byPass?: boolean,
+                              ) => {
+                                  faulted++;
+                                  return withLostReplayCas(
+                                      db,
+                                      () => original(db, sessionId, byPass),
+                                      fault,
+                                  );
+                              }) as never)
+                            : undefined;
+                        let served: Awaited<ReturnType<Session["pass"]>>;
+                        try {
+                            served = await s.pass();
+                        } finally {
+                            lost?.mockRestore();
+                        }
+                        const result = {
+                            faulted,
+                            messages: JSON.stringify(served.messages),
+                            dropped: getTagsBySession(s.db, s.sessionId).some(
+                                (t) => t.status === "dropped",
+                            ),
+                            raised:
+                                readUnservedRewrite(s.db, s.sessionId).rewriteEpoch >
+                                before.rewriteEpoch,
+                        };
+                        resetLkgSlotsForTest();
+                        closeDatabase();
+                        return result;
+                    };
+                    const written = await run(false);
+                    const lostRun = await run(true);
+                    expect(lostRun.faulted).toBe(1);
+                    expect(lostRun.messages).not.toBe("null");
+                    expect(lostRun.messages).toBe(written.messages);
+                    expect(lostRun.dropped).toBe(true);
+                    expect(written.raised).toBe(true);
+                    expect(lostRun.raised).toBe(false);
+                }, 30_000);
+
+    // Another process stores a new history head (and raises as another writer)
+    // at a permitted pass's own raise. The pass strips, but it does not carry
+    // that head, so it must not settle the other raise: the next pass rebuilds.
+    for (const host of HOSTS)
+        it(`${host}: a foreign head at the permission raise stays owed until a pass carries it`, async () => {
+            const s: Session = session(host, `rule-u-foreign-head-${host}`);
+            s.user("PLAIN DROP SOURCE with enough words to be tagged");
+            await s.pass();
+            s.step(1, 200);
+            s.user("latest question");
+            await s.pass();
+            s.setUsage(92);
+            const original = unservedRewriteStore.raiseRewriteEpoch;
+            let gate = 0;
+            const spy = spyOn(unservedRewriteStore, "raiseRewriteEpoch").mockImplementation(((
+                ...a: Parameters<typeof original>
+            ) => {
+                if (gate++ === 0 && a[2] === true) {
+                    s.db
+                        .prepare(
+                            "UPDATE session_meta SET cached_m1_bytes = CAST(COALESCE(CAST(cached_m1_bytes AS TEXT), '') || '\n<foreign-process-note/>' AS BLOB) WHERE session_id = ?",
+                        )
+                        .run(s.sessionId);
+                    original(a[0], a[1], false);
                 }
-                const result = {
-                    messages: JSON.stringify(served.messages),
-                    dropped: getTagsBySession(s.db, s.sessionId).some(
-                        (t) => t.status === "dropped",
-                    ),
-                    raised:
-                        readUnservedRewrite(s.db, s.sessionId).rewriteEpoch > before.rewriteEpoch,
-                };
-                resetLkgSlotsForTest();
-                closeDatabase();
-                return result;
-            };
-            const written = await run(false);
-            const lostRun = await run(true);
-            expect(lostRun.messages).not.toBe("null");
-            expect(lostRun.messages).toBe(written.messages);
-            expect(lostRun.dropped).toBe(true);
-            expect(written.raised).toBe(true);
-            expect(lostRun.raised).toBe(false);
+                return original(...a);
+            }) as never);
+            let gated: Awaited<ReturnType<Session["pass"]>>;
+            try {
+                gated = await s.pass();
+            } finally {
+                spy.mockRestore();
+            }
+            expect(gate).toBeGreaterThan(0);
+            expect(gated.messages).not.toBeNull();
+            expect(readUnservedRewrite(s.db, s.sessionId).owed).toBe(true);
+            s.step(2, 200);
+            s.setUsage(30);
+            const next = await s.pass();
+            await s.pass();
+            expect(next.bust).toBe(true);
+            expect(s.problems).toEqual([]);
+            expect(readUnservedRewrite(s.db, s.sessionId).owed).toBe(false);
+            resetLkgSlotsForTest();
+            closeDatabase();
         }, 30_000);
 
     for (const host of HOSTS)
