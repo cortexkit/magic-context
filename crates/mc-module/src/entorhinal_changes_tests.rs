@@ -119,20 +119,6 @@ fn setup(module: &Module<Client>, session: &str, project: &str, folder: &str) {
     module.setup(route, request).unwrap();
 }
 
-/// Wait until Entorhinal was asked `method` `count` times.
-async fn asked(client: &Client, method: &str, count: usize) {
-    for _ in 0..500 {
-        if client.asked(method) >= count {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!(
-        "Entorhinal was asked {method} {} times, not {count}",
-        client.asked(method)
-    );
-}
-
 fn marker(generation: u64) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"generation": generation, "incarnation": "inc-1"}))
         .unwrap()
@@ -145,18 +131,29 @@ async fn a_registry_change_reads_each_folder_again_and_wakes_a_legacy_round() {
     setup(&module, "s1", "pj-a", "/work/a");
     setup(&module, "s2", "pj-a", "/work/a");
     setup(&module, "s3", "pj-b", "/work/b");
-    // Each Setup read the session's memory context, workspace included.
-    asked(&client, "context.project", 3).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Let each Setup finish reading the session's memory context, workspace included.
+    for session in ["s1", "s2", "s3"] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            module.idle_foreground(&SessionRef::new("runner", "mock", session)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
     let before = client.asked("context.project");
-    // Swallow the wake the Setups' new project ids left.
-    while module.legacy_wake().woken(Duration::from_millis(50)).await {}
+    assert_eq!(before, 3);
+    // A Notify retains only one permit from the Setups' new project ids.
+    assert!(module.legacy_wake().woken(Duration::from_secs(10)).await);
 
     let test_bus = TestBus::new();
+    module.observe_workspace_reads();
     test_bus.kv.put(KEY, marker(7)).await.unwrap();
     let _watch = module.spawn_entorhinal_follow(test_bus.bus());
+    let processed =
+        || tokio::time::timeout(Duration::from_secs(10), module.registry_marker_processed());
     // One read per folder, not per session, and one legacy round.
-    asked(&client, "context.project", before + 2).await;
+    processed().await.unwrap();
     assert!(
         module.legacy_wake().woken(Duration::from_secs(1)).await,
         "a registry change wakes a legacy project round"
@@ -166,15 +163,15 @@ async fn a_registry_change_reads_each_folder_again_and_wakes_a_legacy_round() {
         *test_bus.watched.lock().unwrap(),
         ["CK_BOX_TEST_ENTORHINAL_CHANGES"]
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(client.asked("context.project"), before + 2);
 
     // A new value reads again; the same value put again doesn't.
     test_bus.kv.put(KEY, marker(8)).await.unwrap();
-    asked(&client, "context.project", before + 4).await;
-    test_bus.kv.put(KEY, marker(8)).await.unwrap();
+    processed().await.unwrap();
+    assert_eq!(client.asked("context.project"), before + 4);
     test_bus.kv.put("other", marker(9)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    test_bus.kv.put(KEY, marker(8)).await.unwrap();
+    processed().await.unwrap();
     assert_eq!(client.asked("context.project"), before + 4);
 }
 

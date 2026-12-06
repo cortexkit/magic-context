@@ -1,8 +1,4 @@
 {
-  "crates/mc-module/src/entorhinal_changes_tests.rs": {
-    "sleep-before-assert": 2,
-    "reason": "Duplicate registry markers must not start more workspace reads, but no acknowledgement shows that the marker and all detached reads it could start have been processed."
-  },
   "crates/mc-module/src/lifecycle_tests.rs": {
     "elapsed-bound": 1,
     "reason": "The session-store save must fail rather than wait behind another writer, but the test cannot observe the busy policy on the actual save connection."

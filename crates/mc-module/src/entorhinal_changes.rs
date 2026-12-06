@@ -79,6 +79,8 @@ pub(crate) struct WatchState {
     /// Some consumers need to hear a new revision even when it republishes
     /// the same bytes.
     on_revision: bool,
+    #[cfg(test)]
+    pub(crate) observed: tokio::sync::Notify,
 }
 
 impl WatchState {
@@ -427,6 +429,10 @@ pub(crate) fn observe(
     if state.observe(entry, snapshot) {
         changed();
     }
+    // Include unchanged values: callers need to know their callback has
+    // either queued its work or been skipped before checking for no reads.
+    #[cfg(test)]
+    state.observed.notify_one();
 }
 
 /// The pause before the next try, and the one after it.

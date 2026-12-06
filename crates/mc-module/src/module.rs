@@ -158,6 +158,8 @@ struct Inner<C> {
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
     /// The `mc-harness-switch/v1` service's checks and moves, by switch id.
     harness_switch: crate::harness_switch::Switch,
+    #[cfg(test)]
+    workspace_reads: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
     /// Passes of every session worker's loop, so a test can show an idle
     /// worker does not spin.
     #[cfg(test)]
@@ -545,6 +547,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
                 harness_switch: Default::default(),
+                #[cfg(test)]
+                workspace_reads: Mutex::default(),
                 #[cfg(test)]
                 worker_passes: AtomicUsize::new(0),
                 #[cfg(test)]
@@ -1949,6 +1953,22 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     #[cfg(test)]
     pub(crate) fn entorhinal_watch_up(&self) -> bool {
         self.inner.entorhinal_watch.is_up()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_workspace_reads(&self) {
+        *self.inner.workspace_reads.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Once the marker is processed, all reads it dispatched have registered
+    /// completion receivers, even the ones that have not yet started.
+    #[cfg(test)]
+    pub(crate) async fn registry_marker_processed(&self) {
+        self.inner.entorhinal_watch.observed.notified().await;
+        let reads = std::mem::take(self.inner.workspace_reads.lock().unwrap().as_mut().unwrap());
+        for read in reads {
+            read.await.expect("the workspace read must finish");
+        }
     }
 
     /// The module's `context.db`, for tests that watch its writers.
@@ -4162,6 +4182,12 @@ fn read_workspaces<C: RunnerClient + Router + Send + Sync + 'static>(
         inner: Arc::clone(inner),
         stretch_lifetime: None,
     };
+    #[cfg(test)]
+    let done = inner.workspace_reads.lock().unwrap().as_mut().map(|reads| {
+        let (done, read) = oneshot::channel();
+        reads.push(read);
+        done
+    });
     tokio::spawn(async move {
         for (folder, (session, sessions)) in folders {
             let Some((project, workspace)) = crate::memory_context::read_workspace(
@@ -4183,6 +4209,10 @@ fn read_workspaces<C: RunnerClient + Router + Send + Sync + 'static>(
                     },
                 );
             }
+        }
+        #[cfg(test)]
+        if let Some(done) = done {
+            let _ = done.send(());
         }
     });
 }
