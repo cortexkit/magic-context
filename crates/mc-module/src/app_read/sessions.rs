@@ -95,18 +95,15 @@ impl Apps {
         })
     }
 
-    /// The model id the project's memories are embedded under now, when
-    /// its folder is known in this process, its settings embed memories, and
-    /// (for Synapse) a lane serves.
+    /// The current embedding model id, if the project's folder and settings
+    /// are known and the provider can serve the model. Do not wait for the
+    /// daemon to deliver settings: this mailbox also serves watches and activation.
     pub(super) fn embedding_model(&self, project: &str) -> Option<String> {
         let root = self.projects.get(project)?.root.as_deref()?;
         let config = &self.attached.as_ref()?.config;
-        let plan = crate::upkeep::Plan::from_settings(&config.resolve_for_project(
-            Some(root),
-            Some(project),
-            "",
-            0,
-        ));
+        let plan = crate::upkeep::Plan::from_settings(
+            &config.resolve_for_project_now(root, project, "", 0)?,
+        );
         plan.memory
             .then_some(plan.embedding)
             .flatten()

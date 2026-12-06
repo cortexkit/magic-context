@@ -1730,3 +1730,5 @@ mod pack_tests;
 
 #[cfg(test)]
 mod fit_tests;
+#[cfg(all(test, feature = "managed-settings"))]
+mod managed_read_tests;

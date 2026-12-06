@@ -329,14 +329,23 @@ impl Managed {
         &self,
         read_file: impl FnOnce() -> Option<UserTier>,
     ) -> Option<UserTier> {
+        self.user_tier_if_ready(read_file).flatten()
+    }
+
+    /// Outer `None` means still waiting; inner `None` means no user tier.
+    pub(super) fn user_tier_if_ready(
+        &self,
+        read_file: impl FnOnce() -> Option<UserTier>,
+    ) -> Option<Option<UserTier>> {
         let state = self.lock();
-        if matches!(*state, State::Files) {
-            drop(state);
-            return read_file();
-        }
         match &*state {
-            State::View { tier, .. } => Some(tier.clone()),
-            State::Waiting { .. } | State::Defaults { .. } | State::Files => None,
+            State::Files => {
+                drop(state);
+                Some(read_file())
+            }
+            State::View { tier, .. } => Some(Some(tier.clone())),
+            State::Waiting { .. } => None,
+            State::Defaults { .. } => Some(None),
         }
     }
 
@@ -389,6 +398,28 @@ impl Managed {
             Some(ProjectState::View(tiers)) => Some(tiers.clone()),
             _ => None,
         }
+    }
+
+    /// Use the user tier only when the daemon has ruled out a project view.
+    pub(super) fn project_tiers_if_ready(
+        &self,
+        id: &str,
+        read_file: impl FnOnce() -> Option<UserTier>,
+    ) -> Option<Tiers> {
+        if self.source() != SettingsSource::File
+            && !self.projects_unsupported.load(Ordering::Relaxed)
+        {
+            let projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+            match projects.get(id) {
+                Some(ProjectState::View(tiers)) => return Some(tiers.clone()),
+                Some(ProjectState::Refused { .. }) => {}
+                Some(ProjectState::Waiting { .. }) | None => return None,
+            }
+        }
+        Some(Tiers {
+            user: self.user_tier_if_ready(read_file)?,
+            overlays: [None, None],
+        })
     }
 
     fn project_answered(&self, id: &str) -> bool {

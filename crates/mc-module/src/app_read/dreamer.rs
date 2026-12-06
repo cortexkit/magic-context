@@ -325,8 +325,12 @@ impl Replica {
             .map_err(pages::store_error)
         };
         let mut reply = json!({"project": project, "config_source": "user"});
-        if let Some(attached) = &self.apps.attached {
-            let (enabled, included) = attached.config.dreamer_status(project);
+        if let Some((enabled, included)) = self
+            .apps
+            .attached
+            .as_ref()
+            .and_then(|attached| attached.config.dreamer_status(project))
+        {
             reply["enabled"] = json!(enabled);
             reply["included"] = json!(included);
         }

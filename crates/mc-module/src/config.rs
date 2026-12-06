@@ -153,6 +153,28 @@ impl Config {
         }
     }
 
+    /// Resolve the settings an app can report without waiting for a view.
+    pub(crate) fn resolve_for_project_now(
+        &self,
+        project_root: &str,
+        project_id: &str,
+        model_key: &str,
+        usable: u64,
+    ) -> Option<Settings> {
+        match self {
+            Self::Fixed(_) => Some(self.resolve_for_project(
+                Some(project_root),
+                Some(project_id),
+                model_key,
+                usable,
+            )),
+            Self::Files(loader) => {
+                let tiers = loader.project_tiers_if_ready(Path::new(project_root), project_id)?;
+                Some(loader.resolve_tiers(tiers, model_key, usable))
+            }
+        }
+    }
+
     /// Call Synapse through `link` for the embedding providers these
     /// settings resolve to. The module links its own configuration once, over
     /// its runner client.
@@ -216,16 +238,19 @@ impl Config {
         }
     }
 
-    /// Read the machine switch and project list from the same user tier.
+    /// Read the machine switch and project list without waiting for the user tier.
     /// Turning the dreamer off does not change which projects the list covers.
-    pub(crate) fn dreamer_status(&self, project: &str) -> (bool, bool) {
-        let tier = self.loader().and_then(Loader::user_tier);
+    pub(crate) fn dreamer_status(&self, project: &str) -> Option<(bool, bool)> {
+        let tier = match self.loader() {
+            Some(loader) => loader.user_tier_if_ready()?,
+            None => None,
+        };
         let user = tier.as_ref().map(UserTier::value);
         let settings = crate::dreamer::engine::Settings {
             projects: dreamer_projects(user.and_then(|user| user.get("dreamer"))),
             ..Default::default()
         };
-        (dreamer_enabled(user), settings.runs_for(project))
+        Some((dreamer_enabled(user), settings.runs_for(project)))
     }
 
     /// The startup setting, before the first scheduled dreamer round reads it again.
@@ -456,6 +481,22 @@ impl Loader {
         self.user_file_tier()
     }
 
+    fn user_tier_if_ready(&self) -> Option<Option<UserTier>> {
+        #[cfg(feature = "managed-settings")]
+        if let Some(managed) = &self.managed {
+            return managed.user_tier_if_ready(|| self.user_file_tier());
+        }
+        Some(self.user_file_tier())
+    }
+
+    fn project_tiers_if_ready(&self, project_root: &Path, id: &str) -> Option<Tiers> {
+        #[cfg(feature = "managed-settings")]
+        if let Some(managed) = &self.managed {
+            return managed.project_tiers_if_ready(id, || self.user_file_tier());
+        }
+        Some(self.tiers(Some(project_root), Some(id)))
+    }
+
     /// The user file, read the way this build reads it ([`UserTier::from_file`]).
     fn user_file_tier(&self) -> Option<UserTier> {
         self.read(&self.user_path)
@@ -473,7 +514,10 @@ impl Loader {
         model_key: &str,
         usable: u64,
     ) -> Settings {
-        let tiers = self.tiers(project_root, project_id);
+        self.resolve_tiers(self.tiers(project_root, project_id), model_key, usable)
+    }
+
+    fn resolve_tiers(&self, tiers: Tiers, model_key: &str, usable: u64) -> Settings {
         let mut settings = resolve_layers(
             tiers.user.as_ref().map(UserTier::value),
             &tiers.overlays.iter().flatten().collect::<Vec<_>>(),
