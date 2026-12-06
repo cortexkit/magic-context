@@ -28,6 +28,7 @@ import {
 	PiReplayUnattributedDropError,
 } from "./replay-stored-state-pi";
 import { finishPiRichTextReplay } from "./rich-text-release-pi";
+import { forgetPiRichTextSettleStateForTests } from "./rich-text-settle-time-pi";
 import * as tagSnapshot from "./tag-snapshot-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
@@ -407,8 +408,19 @@ test("a resent copy of a saved request that is not the newest one captured, or b
 	expect(
 		replay([answer(start + 4), rich(5, "THREE")]).result.thinkingReleased,
 	).toBe(false);
-	// A turn answered after that reply was answered behind a request that was
-	// not captured (a resent one): nothing in this copy vouches for it.
+	const twoTurns = [
+		answer(start + 4),
+		rich(5, "THREE"),
+		answer(start + 6),
+		rich(7, "FOUR"),
+	];
+	// This process knows of its own resent requests (it has a record of what
+	// it sent), so a further answered turn is its own concern.
+	expect(replay(twoTurns).result.thinkingReleased).toBe(false);
+	// A process with no record yet (it just started): a turn answered after
+	// that reply was answered behind a request that was not captured (a resent
+	// one, possibly by another process); nothing in this copy vouches for it.
+	forgetPiRichTextSettleStateForTests(f.db);
 	expect(
 		replay([
 			answer(start + 4),

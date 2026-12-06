@@ -1,3 +1,4 @@
+import { readPiRichTextRowsSettledAt } from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import { getNativeReplayState } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { applyFlushedStatuses } from "@magic-context/core/hooks/magic-context/apply-operations";
 import { DegradedPassRefusalError } from "@magic-context/core/hooks/magic-context/degraded-pass-refusal";
@@ -18,7 +19,9 @@ import {
 	piMessageTagNumbersByEntryId,
 	projectPiReplayDrops,
 } from "./pass-tag-projection-pi";
+import { piUserRowFromRichText } from "./rich-text-parts-pi";
 import { finishPiRichTextReplay } from "./rich-text-release-pi";
+import { piRichTextBytesRecorded } from "./rich-text-settle-time-pi";
 import {
 	assertPiTagSnapshotReady,
 	getPiPassTagSnapshotView,
@@ -235,9 +238,13 @@ export function applyPiStoredStateToReplay(args: {
 	// for example after a provider rejection of its reasoning), or holds one
 	// that another process captured since, this copy is stale: a request sent
 	// after it may have carried other bytes in front of the reasoning this copy
-	// holds, so every signed block is removed for this request. The same holds
-	// when a turn behind the copy was answered after the reply to it: that
-	// answer was produced behind a resent request this copy does not hold.
+	// holds, so every signed block is removed for this request. The same holds,
+	// in a session with rich-text rows, when this process has no record of the
+	// requests it sent (its first pass since it started) and a turn behind the
+	// copy was answered after the reply to it: that answer was produced behind
+	// a resent request this copy does not hold, possibly by another process.
+	// A process with its own record knows of its own resent requests (the
+	// replay mark), and sessions without rich-text rows are not affected.
 	const own = getSlot(sessionId);
 	const stale =
 		!stored ||
@@ -245,7 +252,10 @@ export function applyPiStoredStateToReplay(args: {
 		Number(stored.captured_at) !== own.capturedAt ||
 		(stored.capture_sequence ?? null) !== (own.captureSequence ?? null) ||
 		(stored.row_version ?? null) !== (own.rowVersion ?? null) ||
-		answeredBehindUncaptured(args.messages, own);
+		(!piRichTextBytesRecorded(db, sessionId) &&
+			(readPiRichTextRowsSettledAt(db, sessionId) !== undefined ||
+				args.messages.some(piUserRowFromRichText)) &&
+			answeredBehindUncaptured(args.messages, own));
 	const placed = placeFallbackDrops(tags, args.messages, entryIds);
 	if (placed.unplaced > 0)
 		throw new PiReplayUnattributedDropError(placed.unplaced, placed.detail);
