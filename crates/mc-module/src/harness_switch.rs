@@ -624,6 +624,8 @@ where
                         };
                         drop(permit);
                         let _ = sender.send(Some(outcome));
+                        #[cfg(test)]
+                        run_hook(&AFTER_ANSWER);
                         module.harness_switch().settle(&key, id);
                     });
                     outcome
@@ -921,6 +923,8 @@ where
         Asking::Move { params, own } => {
             let names = params.names();
             refuse_retired(module, &names).await?;
+            #[cfg(test)]
+            run_hook(&AFTER_RETIRE_LOOK);
             // A sticky hold is settled before anything else is answered:
             // only a read of the mover's records ends one.
             settle_sticky(module, &names).await?;
@@ -1519,7 +1523,24 @@ pub(crate) static BEFORE_STORE_WORK: Mutex<Option<BeforeStoreWork>> = Mutex::new
 
 #[cfg(test)]
 fn before_store_work() {
-    let hook = BEFORE_STORE_WORK.lock().unwrap().take();
+    run_hook(&BEFORE_STORE_WORK);
+}
+
+/// A test's hook, run once by a move operation's next call right after its
+/// first question (is either chat retired) has passed, while the call's
+/// store reads are still ahead: a retire set here lands after that look.
+#[cfg(test)]
+pub(crate) static AFTER_RETIRE_LOOK: Mutex<Option<BeforeStoreWork>> = Mutex::new(None);
+
+/// A test's hook, run once on a finished work's own task right after it
+/// handed its outcome to its callers: holding it there stands for that
+/// thread being descheduled at that instant.
+#[cfg(test)]
+pub(crate) static AFTER_ANSWER: Mutex<Option<BeforeStoreWork>> = Mutex::new(None);
+
+#[cfg(test)]
+fn run_hook(slot: &Mutex<Option<BeforeStoreWork>>) {
+    let hook = slot.lock().unwrap().take();
     if let Some(hook) = hook {
         hook();
     }
