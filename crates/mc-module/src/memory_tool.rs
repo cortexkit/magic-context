@@ -12,7 +12,9 @@
 //! Update, archive, merge and get take ids of the project's memories and of
 //! the workspace's; any other memory is not the session's to read or change.
 
-use rusqlite::Connection;
+use std::collections::HashMap;
+
+use rusqlite::{params_from_iter, Connection};
 use serde_json::Value;
 
 use crate::app_read::Change;
@@ -115,11 +117,8 @@ fn inactive(id: i64, verb: &str) -> String {
     format!("Error: Memory with ID {id} is archived or superseded; restore it before {verb}.")
 }
 
-fn iso(ms: i64) -> String {
-    let seconds = ms.div_euclid(1000);
-    let millis = ms.rem_euclid(1000);
-    let days = seconds.div_euclid(86_400);
-    let secs = seconds.rem_euclid(86_400);
+fn utc_date(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -130,12 +129,7 @@ fn iso(ms: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// A memory's verification as the `get` table shows it. A confirmation that
@@ -152,30 +146,60 @@ fn shown_verification(memory: &memory_writes::MemoryRow) -> String {
     memory.verification_status.clone()
 }
 
-/// The `get` table, as the TypeScript tool lays it out.
-fn format_list(memories: &[memory_writes::MemoryRow]) -> String {
+fn memory_dates_sql(count: usize) -> String {
+    let ids = vec!["?"; count].join(", ");
+    // Revision zero records a creation, not an edit. Older history that did
+    // not record after_text cannot tell us whether the text changed.
+    format!(
+        "SELECT m.id, m.created_at, MAX(h.applied_at)
+           FROM memories AS m
+           LEFT JOIN memory_history AS h ON h.memory_id = m.id
+            AND h.revision > 0 AND h.after_text <> h.previous_text
+          WHERE m.id IN ({ids})
+          GROUP BY m.id"
+    )
+}
+
+fn format_list(
+    conn: &Connection,
+    memories: &[memory_writes::MemoryRow],
+) -> rusqlite::Result<String> {
     if memories.is_empty() {
-        return "No active memories found.".into();
+        return Ok("No active memories found.".into());
     }
-    let rows: Vec<[String; 6]> = memories
+    let dates: HashMap<i64, (i64, Option<i64>)> = conn
+        .prepare(&memory_dates_sql(memories.len()))?
+        .query_map(params_from_iter(memories.iter().map(|m| m.id)), |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<[String; 7]> = memories
         .iter()
         .map(|memory| {
-            [
+            let &(created, changed) = dates
+                .get(&memory.id)
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok([
                 memory.id.to_string(),
                 memory.category.clone(),
                 memory.status.clone(),
                 shown_verification(memory),
-                iso(memory.updated_at),
+                utc_date(created),
+                changed.map_or_else(|| "-".into(), utc_date),
                 memory
                     .content
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" "),
-            ]
+            ])
         })
-        .collect();
-    let headers = ["ID", "CATEGORY", "STATUS", "VERIFY", "UPDATED", "CONTENT"].map(str::to_owned);
-    let widths: Vec<usize> = (0..5)
+        .collect::<rusqlite::Result<_>>()?;
+    let headers = [
+        "ID", "CATEGORY", "STATUS", "VERIFY", "CREATED", "CHANGED", "CONTENT",
+    ]
+    .map(str::to_owned);
+    let content_col = headers.len() - 1;
+    let widths: Vec<usize> = (0..content_col)
         .map(|column| {
             rows.iter()
                 .map(|row| row[column].chars().count())
@@ -184,11 +208,11 @@ fn format_list(memories: &[memory_writes::MemoryRow]) -> String {
                 .unwrap_or(0)
         })
         .collect();
-    let format_row = |row: &[String; 6]| {
-        let mut cells: Vec<String> = (0..5)
+    let format_row = |row: &[String; 7]| {
+        let mut cells: Vec<String> = (0..content_col)
             .map(|column| format!("{:<width$}", row[column], width = widths[column]))
             .collect();
-        cells.push(row[5].clone());
+        cells.push(row[content_col].clone());
         cells.join(" | ")
     };
     let all_active = memories.iter().all(|memory| memory.status == "active");
@@ -213,7 +237,7 @@ fn format_list(memories: &[memory_writes::MemoryRow]) -> String {
             .join("-+-"),
     ];
     lines.extend(rows.iter().map(format_row));
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// One `ctx_memory` call's reply, and the owners whose memories or pending
@@ -301,11 +325,13 @@ pub(crate) fn call(
                     requested.len()
                 ));
             }
+            // Read the text and its history from the same store snapshot.
+            let tx = conn.transaction().map_err(store)?;
             let mut seen = std::collections::HashSet::new();
             let mut found = Vec::new();
             let mut missing = Vec::new();
             for id in requested.into_iter().filter(|id| seen.insert(*id)) {
-                match memory_writes::get_memory(conn, id).map_err(store)? {
+                match memory_writes::get_memory(&tx, id).map_err(store)? {
                     Some(memory) if who.owns(&memory) => found.push(memory),
                     _ => missing.push(format!(
                         "id {id}: not found or not visible from this project"
@@ -317,8 +343,9 @@ pub(crate) fn call(
             // Ids that gave nothing follow the table, one per line.
             let mut parts = Vec::new();
             if !found.is_empty() {
-                parts.push(format_list(&found));
+                parts.push(format_list(&tx, &found).map_err(store)?);
             }
+            tx.commit().map_err(store)?;
             if !missing.is_empty() {
                 parts.push(missing.join("\n"));
             }
@@ -573,6 +600,7 @@ mod category_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_writes::person::{self, OwnerRef, Target};
     use serde_json::json;
 
     const WRITER: Writer<'static> = Writer {
@@ -582,6 +610,54 @@ mod tests {
         authority: None,
         line: None,
     };
+
+    const DAY: i64 = 86_400_000;
+
+    fn test_store(dir: &tempfile::TempDir) -> Connection {
+        let path = dir.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        Connection::open(path).unwrap()
+    }
+
+    fn set_created(conn: &Connection, id: i64, at: i64) {
+        conn.execute(
+            "UPDATE memories SET created_at = ?2 WHERE id = ?1",
+            [id, at],
+        )
+        .unwrap();
+    }
+
+    // Pin the latest writer-generated entry to a known time without waiting
+    // for the clock to tick or changing the history the writer generated.
+    fn set_latest_applied(conn: &Connection, id: i64, at: i64) {
+        assert_eq!(
+            conn.execute(
+                "UPDATE memory_history SET applied_at = ?2
+                  WHERE id = (SELECT MAX(id) FROM memory_history WHERE memory_id = ?1)",
+                [id, at],
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    fn dates_shown(conn: &mut Connection, id: i64) -> (String, String) {
+        let table = run(conn, &WRITER, &json!({"action": "get", "ids": [id]})).unwrap();
+        let mut cells = table.lines().last().unwrap().split('|').skip(4);
+        (
+            cells.next().unwrap().trim().into(),
+            cells.next().unwrap().trim().into(),
+        )
+    }
+
+    fn edit_text(conn: &mut Connection, id: i64, content: &str) {
+        run(
+            conn,
+            &WRITER,
+            &json!({"action": "update", "ids": [id], "content": content}),
+        )
+        .unwrap();
+    }
 
     fn write_memory(conn: &mut Connection, content: &str, category: &str) -> i64 {
         let reply = run(
@@ -948,9 +1024,209 @@ mod tests {
     }
 
     #[test]
-    fn dates_print_as_javascript_iso_strings() {
-        assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(iso(1_790_789_964_781), "2026-09-30T17:39:24.781Z");
+    fn dates_print_as_utc_calendar_dates() {
+        assert_eq!(utc_date(-1), "1969-12-31");
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_790_789_964_781), "2026-09-30");
+    }
+
+    #[test]
+    fn table_shows_each_memorys_own_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = test_store(&dir);
+        let first = write_memory(&mut conn, "Retries are disabled.", "ARCHITECTURE");
+        let second = write_memory(&mut conn, "Ask before every push.", "PROJECT_RULES");
+        let third = write_memory(&mut conn, "Use exact names.", "NAMING");
+        set_created(&conn, first, 0);
+        set_created(&conn, second, DAY);
+        set_created(&conn, third, DAY * 2);
+        edit_text(&mut conn, first, "Retries are mandatory.");
+        set_latest_applied(&conn, first, DAY * 3);
+        edit_text(&mut conn, third, "Use names from the glossary.");
+        set_latest_applied(&conn, third, DAY * 4);
+
+        let table = run(
+            &mut conn,
+            &WRITER,
+            &json!({"action": "get", "ids": [third, second, first]}),
+        )
+        .unwrap();
+        assert_eq!(table, concat!(
+            "Found 3 active memories:\n\n",
+            "ID | CATEGORY      | STATUS | VERIFY     | CREATED    | CHANGED    | CONTENT\n",
+            "---+---------------+--------+------------+------------+------------+--------\n",
+            "3  | NAMING        | active | unverified | 1970-01-03 | 1970-01-05 | Use names from the glossary.\n",
+            "2  | PROJECT_RULES | active | unverified | 1970-01-02 | -          | Ask before every push.\n",
+            "1  | ARCHITECTURE  | active | unverified | 1970-01-01 | 1970-01-04 | Retries are mandatory."
+        ));
+    }
+
+    #[test]
+    fn retrieval_touches_updated_at_but_neither_table_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = test_store(&dir);
+        let id = write_memory(&mut conn, "Retries are disabled.", "ARCHITECTURE");
+        set_created(&conn, id, 0);
+        assert_eq!(
+            dates_shown(&mut conn, id),
+            ("1970-01-01".into(), "-".into())
+        );
+
+        edit_text(&mut conn, id, "Retries are mandatory.");
+        set_latest_applied(&conn, id, DAY);
+        conn.execute(
+            "UPDATE memories SET updated_at = ?2 WHERE id = ?1",
+            [id, DAY],
+        )
+        .unwrap();
+        let expected = ("1970-01-01".into(), "1970-01-02".into());
+        assert_eq!(dates_shown(&mut conn, id), expected);
+
+        crate::search::sources::count_retrievals(&mut conn, &[id]).unwrap();
+        let row = memory_writes::get_memory(&conn, id).unwrap().unwrap();
+        assert_eq!(row.retrieval_count, 1);
+        assert!(row.updated_at > DAY);
+        assert_eq!(dates_shown(&mut conn, id), expected);
+    }
+
+    #[test]
+    fn metadata_changes_and_archive_leave_the_text_date_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = test_store(&dir);
+        let id = write_memory(&mut conn, "Retries are disabled.", "ARCHITECTURE");
+        set_created(&conn, id, 0);
+        edit_text(&mut conn, id, "Retries are mandatory.");
+        set_latest_applied(&conn, id, DAY);
+        let expected = ("1970-01-01".into(), "1970-01-02".into());
+
+        run(&mut conn, &WRITER, &json!({"action": "update", "ids": [id], "content": "Retries are mandatory.", "category": "PROJECT_RULES"})).unwrap();
+        set_latest_applied(&conn, id, DAY * 2);
+        assert_eq!(dates_shown(&mut conn, id), expected, "category-only edit");
+
+        run(
+            &mut conn,
+            &WRITER,
+            &json!({"action": "archive", "ids": [id]}),
+        )
+        .unwrap();
+        set_latest_applied(&conn, id, DAY * 3);
+        assert_eq!(dates_shown(&mut conn, id), expected, "archive");
+
+        let row = memory_writes::get_memory(&conn, id).unwrap().unwrap();
+        let entry = person::entry(&conn, id, row.revision).unwrap().unwrap();
+        let owner = OwnerRef {
+            level: "project".into(),
+            owner_id: WRITER.project.into(),
+        };
+        person::undo(
+            &mut conn,
+            &owner,
+            Target {
+                id,
+                revision: row.revision,
+            },
+            &entry,
+        )
+        .unwrap();
+        set_latest_applied(&conn, id, DAY * 4);
+        assert_eq!(dates_shown(&mut conn, id), expected, "status-only restore");
+    }
+
+    #[test]
+    fn a_rewritten_merge_survivor_and_its_undo_each_move_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = test_store(&dir);
+        let original = "Retries are mandatory.";
+        let rewritten = "Retries are Mandatory.";
+        let a = write_memory(&mut conn, original, "ARCHITECTURE");
+        let b = write_memory(&mut conn, "Always retry.", "ARCHITECTURE");
+        set_created(&conn, a, 0);
+        set_created(&conn, b, 0);
+        // The text has the same normalized hash, so merge reuses `a` but
+        // still changes its stored text.
+        run(
+            &mut conn,
+            &WRITER,
+            &json!({"action": "merge", "ids": [a, b], "content": rewritten}),
+        )
+        .unwrap();
+        set_latest_applied(&conn, a, DAY);
+        set_latest_applied(&conn, b, DAY);
+        let row = memory_writes::get_memory(&conn, a).unwrap().unwrap();
+        assert_eq!(row.content, rewritten);
+        assert_eq!(
+            dates_shown(&mut conn, a),
+            ("1970-01-01".into(), "1970-01-02".into())
+        );
+        assert_eq!(dates_shown(&mut conn, b), ("1970-01-01".into(), "-".into()));
+
+        let entry = person::entry(&conn, a, row.revision).unwrap().unwrap();
+        let owner = OwnerRef {
+            level: "project".into(),
+            owner_id: WRITER.project.into(),
+        };
+        person::undo(
+            &mut conn,
+            &owner,
+            Target {
+                id: a,
+                revision: row.revision,
+            },
+            &entry,
+        )
+        .unwrap();
+        set_latest_applied(&conn, a, DAY * 2);
+        assert_eq!(
+            memory_writes::get_memory(&conn, a)
+                .unwrap()
+                .unwrap()
+                .content,
+            original
+        );
+        assert_eq!(
+            dates_shown(&mut conn, a),
+            ("1970-01-01".into(), "1970-01-03".into())
+        );
+    }
+
+    #[test]
+    fn a_merge_creation_and_legacy_unknown_after_text_do_not_count_as_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = test_store(&dir);
+        let a = write_memory(&mut conn, "The cache expires by time.", "ARCHITECTURE");
+        let b = write_memory(&mut conn, "The cache expires by size.", "ARCHITECTURE");
+        let merged = "The cache expires by time or size.";
+        run(
+            &mut conn,
+            &WRITER,
+            &json!({"action": "merge", "ids": [a, b], "content": merged}),
+        )
+        .unwrap();
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM memories WHERE content = ?1",
+                [merged],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(id, a);
+        assert_ne!(id, b);
+        set_created(&conn, id, 0);
+        set_latest_applied(&conn, id, 0);
+        assert_eq!(
+            dates_shown(&mut conn, id),
+            ("1970-01-01".into(), "-".into())
+        );
+
+        conn.execute(
+            "INSERT INTO memory_history(memory_id, revision, previous_text, applied_at, reason, evidence_json, source_ids_json, decision_key)
+              VALUES (?1, 1, ?2, ?3, 'legacy', '[]', '[]', 'legacy')",
+            rusqlite::params![id, merged, DAY],
+        ).unwrap();
+        assert_eq!(
+            dates_shown(&mut conn, id),
+            ("1970-01-01".into(), "-".into())
+        );
     }
 
     /// A confirmation recorded without the lines it rests on shows as
