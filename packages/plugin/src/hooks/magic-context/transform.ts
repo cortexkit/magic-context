@@ -53,6 +53,7 @@ import {
     retryBindingRecoveryClear,
 } from "../../features/magic-context/storage-meta-persisted";
 import { isTagOwnerSummaryReady } from "../../features/magic-context/storage-tags";
+import { recordServedRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
 import type { CoordinateGeneration } from "../../features/magic-context/store-generation-rebase";
 import {
     readCoordinateGeneration,
@@ -5021,6 +5022,16 @@ export function createTransform(deps: TransformDeps) {
                 `lkg_capture_declined degradations=${passOutcome.degradations.map((item) => item.site).join(",")}`,
             );
         }
+
+        // The request is decided and goes out carrying the saved-change counter
+        // its pass read at entry or raised before its first save. Record that, so
+        // the next pass does not rebuild for a change this request serves. A
+        // failure here leaves the debt, which costs the next pass one rewrite.
+        const servedRewriteEpoch = postTransformResult.servedRewriteEpoch;
+        if (servedRewriteEpoch !== undefined)
+            afterCapture(sessionId, "served saved-change record", () =>
+                recordServedRewriteEpoch(db, sessionId, servedRewriteEpoch),
+            );
 
         // An idle-expired request makes the provider re-read the whole prefix
         // even when this pass changed no message bytes, so record the expiry on

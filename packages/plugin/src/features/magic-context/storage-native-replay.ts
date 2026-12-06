@@ -146,6 +146,14 @@ export function getNativeReplayState(db: Database, sessionId: string): NativeRep
     return parseNativeReplayState(readReplayEnvelope(db, sessionId), sessionId);
 }
 
+/** Both native replay lanes from a replay document the caller already read this pass. */
+export function nativeReplayStateFromDocument(
+    doc: ReplayDocument,
+    sessionId: string,
+): NativeReplayState {
+    return parseNativeReplayState(doc, sessionId);
+}
+
 /**
  * Return frozen native tool inputs. Missing legacy state is empty; malformed
  * stored native state is rejected so replay never silently authorizes new bytes.

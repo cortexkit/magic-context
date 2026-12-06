@@ -131,8 +131,21 @@ import {
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
 import {
 	getNativeReplayState,
+	nativeReplayStateFromDocument,
 	removeNativeToolInputs,
 } from "@magic-context/core/features/magic-context/storage-native-replay";
+import {
+	type ReplayDocument,
+	ReplayDocumentError,
+	readReplayEnvelope,
+} from "@magic-context/core/features/magic-context/storage-replay-document";
+import {
+	raiseRewriteEpoch,
+	recordServedRewriteEpoch,
+	UNREADABLE_UNSERVED_REWRITE,
+	type UnservedRewriteState,
+	unservedRewriteFromDocument,
+} from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import { getSourceContents } from "@magic-context/core/features/magic-context/storage-source";
 import { tagIdentityRevisionKey } from "@magic-context/core/features/magic-context/storage-tag-identity-revision";
 import {
@@ -564,6 +577,7 @@ import {
 	resolvePiBindingStripOrder,
 	shouldRunPiProactiveThinkingStrip,
 	stripPiThinkingOfIds,
+	stripPiThinkingUnrecorded,
 } from "./provider-error-recovery-pi";
 import {
 	convertEntriesToRawMessagePage,
@@ -6346,6 +6360,8 @@ export function registerPiContextHandler(
 			if (!ctxReduceCallable && !budget.sideTurn)
 				clearPiChannel1State(sessionId);
 			const pipelineArgs: RunPipelineArgs = {
+				savedChange: { raised: false, epoch: 0 },
+				sideTurn: budget.sideTurn,
 				ctxReduceCallable,
 				servedCtxReduceCallable,
 				...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
@@ -7817,6 +7833,14 @@ export function registerPiContextHandler(
 					sessionId,
 					`lifted reasoning spans removed from stored items: items=${liftedStrip.items} spans=${liftedStrip.spans} skipped=${liftedStrip.skipped}`,
 				);
+			// A side turn that finds a saved change no served request carried
+			// removes the thinking from its own request only, and saves nothing.
+			if (budget.sideTurn && result.unservedRewrite)
+				stripPiThinkingUnrecorded(
+					outputMessages,
+					lkgProviderKey ?? undefined,
+					ctx.model?.id,
+				);
 			publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
@@ -8075,6 +8099,25 @@ export function registerPiContextHandler(
 						options.db,
 						sessionId,
 						ctxReduceCallable,
+					),
+				);
+			// The request is decided and goes out carrying the saved-change counter
+			// its event read at entry or raised before its first save. Record that,
+			// so the next pass does not rebuild for a change this request serves. A
+			// request that replays the last served prefix carries none of it, and a
+			// failure here leaves the debt, which costs the next pass one rewrite.
+			const savedChangeServed = pipelineArgs.savedChange;
+			if (
+				!budget.sideTurn &&
+				!options.compactionOff &&
+				savedChangeServed?.state !== undefined &&
+				!(recovery.prefix && !result.recoveryNormalized)
+			)
+				afterCapture(sessionId, "served saved-change record", () =>
+					recordServedRewriteEpoch(
+						options.db,
+						sessionId,
+						savedChangeServed.epoch,
 					),
 				);
 			// Pi can send while its background summarizer is still running. The
@@ -9614,7 +9657,25 @@ function maybeFireHistorian(args: {
 		if (!triggered) unregister();
 	}
 }
+/**
+ * The saved-change record (storage-unserved-rewrite.ts) for one context event.
+ * Every run of the event's pipeline shares it: an outgoing-fit rerun must see
+ * the debt as it stood when the event began, not the raise its first run made.
+ */
+interface PiSavedChangePass {
+	/** The counters read by the event's first pipeline run. */
+	state?: UnservedRewriteState;
+	/** This event already raised the counter (or found the debt recorded). */
+	raised: boolean;
+	/** The counter value the event's request carries when it is served. */
+	epoch: number;
+}
+
 interface RunPipelineArgs {
+	/** Shared by every pipeline run of one context event; absent in compaction-off. */
+	savedChange?: PiSavedChangePass;
+	/** An Oh My Pi side request: it serves a temporary conversation, not the session's request. */
+	sideTurn?: boolean;
 	providerOverflowRecovery?: boolean;
 	refusedInputTokens?: number;
 	dropBranchEntries?: readonly unknown[];
@@ -9904,6 +9965,11 @@ interface RunPipelineResult {
 	 * the arguments the model wrote (absent: none).
 	 */
 	keptRealArgumentBytes?: number;
+	/**
+	 * A saved change no served request carried was owed when the event began:
+	 * this pass rebuilt for it (a side turn strips its own request instead).
+	 */
+	unservedRewrite?: boolean;
 }
 
 function pendingPiMarkerCoveredByRenderedBoundary(
@@ -10292,6 +10358,52 @@ function resolvePiSignedThinkingHold(args: {
 async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	args.assertCurrentPass?.();
 	if (args.compactionOff) return runCompactionOffPipeline(args);
+	// One read of the replay document per pass carries both the saved-change
+	// counters (here) and the native replay inputs (further down). A busy or
+	// locked store fails the pass like any failed store read; a document that
+	// reads but does not parse leaves the counters owed and is handled below as
+	// before.
+	let passEnvelope: ReplayDocument | undefined;
+	let passEnvelopeError: unknown;
+	try {
+		passEnvelope = readReplayEnvelope(args.db, args.sessionId);
+	} catch (error) {
+		if (!(error instanceof ReplayDocumentError)) throw error;
+		passEnvelopeError = error;
+	}
+	const savedChange = args.savedChange;
+	if (savedChange && savedChange.state === undefined) {
+		savedChange.state = passEnvelope
+			? unservedRewriteFromDocument(passEnvelope)
+			: UNREADABLE_UNSERVED_REWRITE;
+		savedChange.epoch = savedChange.state.rewriteEpoch;
+		// The debt is already recorded: this event has nothing to raise.
+		savedChange.raised = savedChange.state.readable && savedChange.state.owed;
+	}
+	// A change to bytes already sent was saved and no served main request has
+	// carried it: a /ctx-flush before a restart, or a rebuilding pass that saved
+	// its change and was refused. This pass replays that change as old state, so
+	// its bytes differ from the last served request whatever it decides.
+	const unservedRewrite = savedChange?.state?.owed === true;
+	if (unservedRewrite && savedChange?.state)
+		sessionLog(
+			args.sessionId,
+			`saved change not yet served: ${args.sideTurn ? "side turn strips its own request" : "rebuilding"} (rewriteEpoch=${savedChange.state.rewriteEpoch} servedEpoch=${savedChange.state.servedEpoch} readable=${savedChange.state.readable})`,
+		);
+	// A rebuilding pass records, before its first save of a change to bytes
+	// already sent, that no served request carries that change yet. A pass
+	// refused after such a save then leaves the record behind, and the next
+	// pass rebuilds instead of replaying the change in front of kept thinking.
+	const raiseBeforeFirstSave = (): void => {
+		if (!savedChange || savedChange.raised) return;
+		const raised = raiseRewriteEpoch(args.db, args.sessionId);
+		if (raised === null && savedChange.state?.readable !== false)
+			throw new Error(
+				"Cannot record a saved change before this rebuilding pass saves it",
+			);
+		savedChange.raised = true;
+		if (raised !== null) savedChange.epoch = raised;
+	};
 	const dropBranchEntries = args.dropBranchEntries;
 	const dropBranchIds = dropBranchEntries
 		? piDropBranchIds(dropBranchEntries)
@@ -10431,7 +10543,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// ledger write refuses the pass instead of serving thinking bound to
 			// the old list and recording the new one.
 			requirePersistence:
-				!!args.recoveryRebuildReason || !!args.requestToolsChange,
+				!!args.recoveryRebuildReason ||
+				!!args.requestToolsChange ||
+				(unservedRewrite && !args.sideTurn),
 		});
 		if (activeThinkingTurn && isCacheBustingPass && !result)
 			throw new Error(
@@ -10453,6 +10567,18 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// and let queued work ride the rewrite. The m[0] fold decision is unaffected.
 	if (args.requestToolsChange && !rewritingSignedPrefix)
 		stripForPrefixRewrite();
+	// A saved change no served request carried makes this pass a rebuild (see
+	// unservedRewrite above): remove every signed block, completed turns
+	// included, and save the removal before any stage saves anything. The hold
+	// keeps nothing unchanged any more, so it is lifted. A side turn removes the
+	// thinking from its own request only, without saving it (its caller).
+	if (unservedRewrite && !args.sideTurn) {
+		if (
+			isPrefixBoundThinkingModel(args.resolvedProviderID, args.resolvedModelID)
+		) {
+			if (!rewritingSignedPrefix) stripForPrefixRewrite();
+		} else isCacheBustingPass = true;
+	}
 	// An unheld bust invalidates the signed thinking still kept in the turn.
 	// Strip every block before any lane edits, so latest-turn protection is
 	// lifted and queued drops and cleanup land on this bust as on any other
@@ -10827,6 +10953,15 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				`pi m[0] HARD fold pre-execution failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
+		// The preflight saved a head that changes served bytes before the pass's
+		// permission exists (the save is what grants the fold or history ride):
+		// record it before anything else this pass saves.
+		if (
+			foldBustsServedPrefixThisPass ||
+			publishedM1RefreshedThisPass ||
+			(firstRenderBust && foldExecutedThisPass)
+		)
+			raiseBeforeFirstSave();
 		const mismatch = foldDueDecision.mismatch
 			? ` mismatch=${JSON.stringify(foldDueDecision.mismatch)}`
 			: "";
@@ -10913,8 +11048,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		: piUndecidedFlushTags(args.db, args.sessionId);
 	let probingExecuteRemoval = false;
 	try {
-		nativeRemovalInputs = getNativeReplayState(
-			args.db,
+		if (passEnvelopeError !== undefined || !passEnvelope)
+			throw passEnvelopeError;
+		nativeRemovalInputs = nativeReplayStateFromDocument(
+			passEnvelope,
 			args.sessionId,
 		).toolInputs;
 	} catch (error) {
@@ -11159,6 +11296,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					args.sessionId,
 				)),
 		publishedHistory: !prefixPreflightContended && publishedM1RefreshedThisPass,
+		unservedRewrite: unservedRewrite && !args.sideTurn,
 	};
 	// Thinking holds defer every new prefix edit, whether or not the provider
 	// cache is still warm. First render and pressure relief can admit work, but
@@ -11169,10 +11307,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const ridePermissionGate = {
 		signedThinkingHold: protectedSignedPrefix,
 		firstRender: firstRenderBust,
+		unservedRewrite: unservedRewrite && !args.sideTurn,
 		emergency: emergencyDropEligible,
 	};
 	let prefixMutationAllowed = prefixMutationPermitted(ridePermissionGate);
 	isCacheBustingPass = reclaimRidePermitted(rideSignals, ridePermissionGate);
+	if (isCacheBustingPass) raiseBeforeFirstSave();
 	let publishedWorkDrainAllowed = isCacheBustingPass;
 	// The served check (served-check.ts) compares the request this pass returns
 	// with the one served before it and needs the pass's permission to say
@@ -11885,6 +12025,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	});
 	if (rideSignals.executeReclaim) {
 		isCacheBustingPass = reclaimRidePermitted(rideSignals, ridePermissionGate);
+		if (isCacheBustingPass) raiseBeforeFirstSave();
 		publishedWorkDrainAllowed = isCacheBustingPass;
 		noteServedPermission();
 		shouldRunHeuristics ||= isCacheBustingPass && args.heuristics !== undefined;
@@ -13583,6 +13724,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		? PI_TAG_IDENTITY_REPAIR_REASON
 		: (injectionResult?.m0Reason ?? null);
 	const bustedThisPass =
+		(unservedRewrite && !args.sideTurn) ||
 		!!args.recoveryRebuildReason ||
 		recoveryNormalized ||
 		identityRebuild ||
@@ -13736,6 +13878,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		postCommitEntryIdByRef,
 		lkgEntryIdByRef,
 		keptRealArgumentBytes: transcript.getKeptRealArgumentBytes(),
+		unservedRewrite,
 	};
 }
 

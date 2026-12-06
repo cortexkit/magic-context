@@ -50,6 +50,12 @@ export interface ReclaimRideSignals {
     subagentExecute?: boolean;
     executeReclaim?: boolean;
     servedShapeRepair?: boolean;
+    /**
+     * A change to bytes already sent was saved and no served main request has
+     * carried it (storage-unserved-rewrite.ts). This pass's bytes differ from
+     * the last served request whatever it decides, so it is a rebuild.
+     */
+    unservedRewrite?: boolean;
 }
 
 /** Primary execute reclaim must first satisfy the bounded queue/historian admission policy. */
@@ -61,7 +67,8 @@ export function hasReclaimRide(signals: ReclaimRideSignals): boolean {
         signals.publishedHistory ||
         signals.subagentExecute === true ||
         signals.executeReclaim === true ||
-        signals.servedShapeRepair === true
+        signals.servedShapeRepair === true ||
+        signals.unservedRewrite === true
     );
 }
 
@@ -69,8 +76,9 @@ export function hasReclaimRide(signals: ReclaimRideSignals): boolean {
  * What decides whether a pass held for recent signed thinking may still take a
  * ride. Such a pass keeps its prefix unchanged, so only a first render (which
  * rebuilds the prefix anyway), a history head that a host checkpoint already
- * replaced outside the pass (host-checkpoint-ride.ts) and emergency pressure
- * admit work on it. An expired provider cache does not: resending the same
+ * replaced outside the pass (host-checkpoint-ride.ts), a saved change no served
+ * request carried yet (the bytes in front of the thinking already differ) and
+ * emergency pressure admit work on it. An expired provider cache does not: resending the same
  * bytes keeps the signed thinking valid, so the hold stands.
  */
 export interface ReclaimRidePermissionGate {
@@ -78,6 +86,8 @@ export interface ReclaimRidePermissionGate {
     firstRender: boolean;
     /** A proven head change committed outside the pass (OpenCode 2's compaction hook). */
     hostCheckpointHead?: boolean;
+    /** A saved change no served request carried: the bytes in front of the thinking already differ. */
+    unservedRewrite?: boolean;
     emergency: boolean;
 }
 
@@ -87,6 +97,7 @@ export function prefixMutationPermitted(gate: ReclaimRidePermissionGate): boolea
         !gate.signedThinkingHold ||
         gate.firstRender ||
         gate.hostCheckpointHead === true ||
+        gate.unservedRewrite === true ||
         gate.emergency
     );
 }
@@ -111,6 +122,7 @@ const RECLAIM_RIDE_NAMES = [
     "subagentExecute",
     "executeReclaim",
     "servedShapeRepair",
+    "unservedRewrite",
 ] as const;
 
 /**

@@ -4,6 +4,7 @@ import {
     removePendingOp,
     updateTagStatus,
 } from "../../features/magic-context/storage";
+import { raiseRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
 import { getErrorMessage } from "../../shared/error-message";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
@@ -40,6 +41,11 @@ export function executeFlush(
                     removePendingOp(db, sessionId, op.tagId);
                     dropped++;
                 }
+                // The drops are saved now, but only an in-memory signal says the
+                // next pass must rewrite, and a restart loses it. Record in the
+                // same transaction that no served request carries them yet, so
+                // the next pass rebuilds and releases kept signed thinking.
+                if (dropped > 0) raiseRewriteEpoch(db, sessionId);
                 return toolDrops;
             })
             .immediate();

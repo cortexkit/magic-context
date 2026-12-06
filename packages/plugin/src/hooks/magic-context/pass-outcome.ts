@@ -72,6 +72,9 @@ export const PASS_DEGRADATION_EFFECTS = {
     // could not save it: which instruction rows are served is unknown.
     "host-instruction-retention-read-failure": "changes-request",
     "host-instruction-retention-persistence-failure": "changes-request",
+    // A rebuilding pass could not record that no served request carries the
+    // change it is about to save: refuse before saving it.
+    "saved-change-record-failure": "changes-request",
 } as const satisfies Record<string, "changes-request" | "served">;
 
 export type PassDegradationSite = keyof typeof PASS_DEGRADATION_EFFECTS;
