@@ -40,6 +40,7 @@ import {
     readAllTrailingBlankDecisions,
     updateReplayDocument,
 } from "../../features/magic-context/storage-replay-document";
+import * as unservedRewriteStore from "../../features/magic-context/storage-unserved-rewrite";
 import {
     raiseRewriteEpoch,
     readUnservedRewrite,
@@ -56,7 +57,6 @@ import { clearPersistedLkgSlotStrict, createDbLkgPersistence } from "./lkg-persi
 import * as lkgRecoveryPrefix from "./lkg-recovery-prefix";
 import { dropSlot, registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
 import { onNoteTrigger } from "./note-nudger";
-import * as unservedRewriteStore from "../../features/magic-context/storage-unserved-rewrite";
 import { noteFlushedChange, requestPendingMaterialization } from "./pending-materialization";
 import { providerVisiblePart } from "./provider-visible-parts";
 import { bindSystemDateRequestIdentity, registerSystemDateRefresh } from "./system-date-refresh";
@@ -1105,12 +1105,13 @@ describe("rule S: saves that need no list of lanes (OpenCode 1 and 2)", () => {
                 }
                 s.forgetLastGood();
                 let refusedAtHead = false;
-                const atHead = spyOn(unservedRewriteStore, "peekHeadWriteRaise").mockImplementationOnce(
-                    () => {
-                        refusedAtHead = true;
-                        throw new Error("refused after the head write, before the permission");
-                    },
-                );
+                const atHead = spyOn(
+                    unservedRewriteStore,
+                    "peekHeadWriteRaise",
+                ).mockImplementationOnce(() => {
+                    refusedAtHead = true;
+                    throw new Error("refused after the head write, before the permission");
+                });
                 await refusedThenRebuild(s, () => atHead.mockRestore());
                 expect(refusedAtHead).toBe(true);
             }, 30_000);

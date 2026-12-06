@@ -288,9 +288,13 @@ async function run(lane: Lane, mode: Mode) {
 	if (mode === "refused" || mode === "lkg") f.failNextAfterPipeline();
 	const headRefusal =
 		mode === "refused-at-head"
-			? spyOn(savedChangeRecord, "peekHeadWriteRaise").mockImplementationOnce(() => {
-					throw new Error("refused after the head write, before the permission");
-				})
+			? spyOn(savedChangeRecord, "peekHeadWriteRaise").mockImplementationOnce(
+					() => {
+						throw new Error(
+							"refused after the head write, before the permission",
+						);
+					},
+				)
 			: undefined;
 	const served: Served[] = [];
 	let refused = false;

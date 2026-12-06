@@ -26,8 +26,8 @@
  * While `rewriteEpoch` is greater and nothing in the process still holds the
  * change back (a live /ctx-flush that dropped something, whose own pass
  * carries it, or OpenCode's frozen replay of a refused fold), the next main
- * pass is a rebuild: it has its own ride
- * (`unservedRewrite`), lifts the signed-thinking hold, removes the kept signed
+ * pass is a rebuild: it takes the `unservedRewrite` ride signal (a reason
+ * the pass may rewrite already-sent bytes), lifts the signed-thinking hold, removes the kept signed
  * thinking and reports the rewrite. Only a served main pass that had rebuild
  * permission, or that raised the counter itself, sets `servedEpoch`: a refused
  * pass, or one that served old bytes
