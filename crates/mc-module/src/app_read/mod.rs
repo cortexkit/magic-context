@@ -562,13 +562,13 @@ impl AppRead {
                 // report a failure.
                 crate::thread_protection::protect_or_abort("app read");
                 let store_expected = store.is_some();
+                let fit_lane = fit::Lane::new(context.clone(), store.clone());
                 let store = store.and_then(|path| {
                     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
                 });
                 if let Some(conn) = &store {
                     let _ = conn.busy_timeout(std::time::Duration::ZERO);
                 }
-                let fit_lane = fit::Lane::new(context.clone());
                 let context = context.and_then(|path| {
                     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
                 });

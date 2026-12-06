@@ -33,7 +33,8 @@ pub(crate) struct Attachment {
 pub(super) struct Project {
     /// Its folder, once a session of it was set up in this process.
     pub root: Option<String>,
-    pub sessions: HashSet<SessionRef>,
+    /// Fit captures this membership without copying it on the mailbox.
+    pub sessions: Arc<HashSet<SessionRef>>,
 }
 
 pub(super) struct Apps {
@@ -68,15 +69,18 @@ impl Apps {
         // A session belongs to one project: Setup may name a project its
         // stored context didn't.
         for (id, other) in &mut self.projects {
-            if id != project {
-                other.sessions.remove(&key);
+            if id != project && other.sessions.contains(&key) {
+                Arc::make_mut(&mut other.sessions).remove(&key);
             }
         }
-        self.projects
+        let sessions = &mut self
+            .projects
             .entry(project.to_owned())
             .or_default()
-            .sessions
-            .insert(key);
+            .sessions;
+        if !sessions.contains(&key) {
+            Arc::make_mut(sessions).insert(key);
+        }
     }
 
     /// Whether a list may show session `key`: no move holds it. Every

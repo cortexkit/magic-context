@@ -72,6 +72,11 @@ pub(super) struct Keyset {
     filters: String,
 }
 
+pub(super) struct PageKey {
+    filters: String,
+    pub(super) columns: Vec<Sql>,
+}
+
 impl Keyset {
     pub(super) fn new(read: &'static str, filters: &Value) -> Self {
         let digest = Sha256::digest(filters.to_string().as_bytes());
@@ -108,6 +113,20 @@ impl Keyset {
         p: &Map<String, Value>,
         shape: &str,
     ) -> Result<Option<Vec<Sql>>, Refusal> {
+        Self::parse(p, self.read, shape)?
+            .map(|key| {
+                self.check(&key)?;
+                Ok(key.columns)
+            })
+            .transpose()
+    }
+
+    /// Decode the cursor before the read resolves its effective filters.
+    pub(super) fn parse(
+        p: &Map<String, Value>,
+        read: &str,
+        shape: &str,
+    ) -> Result<Option<PageKey>, Refusal> {
         let text = match p.get("cursor") {
             None | Some(Value::Null) => return Ok(None),
             Some(value) => value.as_str().ok_or_else(bad_cursor)?,
@@ -122,9 +141,10 @@ impl Keyset {
             })
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .ok_or_else(bad_cursor)?;
-        if body[0] != self.read || body[1] != self.filters.as_str() {
+        if body[0] != read {
             return Err(bad_cursor());
         }
+        let filters = body[1].as_str().ok_or_else(bad_cursor)?;
         let key = body[2].as_array().ok_or_else(bad_cursor)?;
         if key.len() != shape.len() || body.as_array().map(Vec::len) != Some(3) {
             return Err(bad_cursor());
@@ -136,8 +156,21 @@ impl Keyset {
                 _ => value.as_str().map(|text| Sql::Text(text.to_owned())),
             })
             .collect::<Option<Vec<_>>>()
-            .map(Some)
+            .map(|columns| {
+                Some(PageKey {
+                    filters: filters.into(),
+                    columns,
+                })
+            })
             .ok_or_else(bad_cursor)
+    }
+
+    pub(super) fn check(&self, key: &PageKey) -> Result<(), Refusal> {
+        if key.filters == self.filters {
+            Ok(())
+        } else {
+            Err(bad_cursor())
+        }
     }
 }
 

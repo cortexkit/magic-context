@@ -267,7 +267,8 @@ impl Replica {
         if level == "project" {
             let context = self.store.as_ref().and_then(|conn| {
                 let project = self.apps.projects.get(&owner)?;
-                let key = crate::store::Store::latest_memory_context_in(conn, &project.sessions)?;
+                let key =
+                    crate::store::Store::latest_memory_context_in(conn, project.sessions.iter())?;
                 crate::store::Store::memory_context_in(conn, &key)
             });
             reply["memory_packs"] = super::memory_packs(context.as_ref());
@@ -621,7 +622,7 @@ impl Replica {
         // The publish record names the harness and id, not the current
         // runner. Its sender can still be the old runner after a move.
         let mut origins = HashMap::new();
-        for key in sessions {
+        for key in sessions.iter() {
             if !key.session.is_empty() && !key.harness.is_empty() && !key.runner.is_empty() {
                 origins
                     .entry((key.harness.as_str(), key.session.as_str()))

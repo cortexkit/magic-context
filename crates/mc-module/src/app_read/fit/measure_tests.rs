@@ -53,13 +53,15 @@ fn fit_cost_at_sixty_thousand_candidates() {
         let first = Instant::now();
         let rows = StoredRows::read(&path, &request.shape(), T).unwrap();
         let sql = first.elapsed();
-        let stage = rows.rank(None, counter, T as u64, 1, || true).unwrap();
+        let stage = rows.rank(None, counter, T as u64, || true).unwrap();
         let stage1 = first.elapsed();
         let second = Instant::now();
         let reply = request.answer(Some(&stage), T as u64).unwrap();
         let stage2 = second.elapsed();
         let bytes = size_of_val(&stage)
             + stage.ranked.heap_bytes()
+            + stage.text.capacity() * size_of::<(i64, String)>()
+            + stage.text.values().map(String::capacity).sum::<usize>()
             + stage.candidates.capacity() * size_of::<Candidate>()
             + stage
                 .candidates

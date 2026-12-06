@@ -2,7 +2,7 @@
 //! (a fold) makes, for a limit the caller names. The app-read replica
 //! captures the inputs. The fit workers read the store and run the selection.
 
-use super::pages::{self, Keyset, Page};
+use super::pages::{self, Keyset, Page, PageKey};
 use super::*;
 use crate::count::Counter;
 use crate::head_memories;
@@ -16,6 +16,8 @@ use rusqlite::OptionalExtension;
 mod lane;
 #[cfg(test)]
 mod measure_tests;
+#[cfg(test)]
+pub(super) use lane::HoldRank;
 #[cfg(test)]
 pub(crate) use lane::Probe;
 pub(super) use lane::{pending, Lane, Reply};
@@ -65,8 +67,30 @@ struct Request {
 
 struct Cursor {
     offset: usize,
-    generation: i64,
     digest: String,
+}
+
+impl Cursor {
+    fn parse(key: &PageKey) -> Result<Self, Refusal> {
+        let [Sql::Integer(offset), Sql::Text(digest)] = key.columns.as_slice() else {
+            return Err(pages::bad_cursor());
+        };
+        let offset = usize::try_from(*offset)
+            .ok()
+            .filter(|offset| *offset > 0)
+            .ok_or_else(pages::bad_cursor)?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(pages::bad_cursor());
+        }
+        Ok(Self {
+            offset,
+            digest: digest.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -105,13 +129,15 @@ struct Capture {
     config: Arc<crate::config::Config>,
     session: Option<SessionRef>,
     session_inputs: Option<SessionInputs>,
-    context: Option<MemoryContext>,
-    params: Map<String, Value>,
+    project_sessions: Option<Arc<HashSet<SessionRef>>>,
+    budget: Option<u64>,
+    limit: usize,
+    after: Option<(PageKey, Cursor)>,
 }
 
 impl Replica {
     pub(super) fn fit(&mut self, params: &Value, lane: &Lane, reply: Reply) {
-        if !reply.wanted() {
+        if !reply.waiting() {
             return;
         }
         match self.fit_inputs(params) {
@@ -143,16 +169,26 @@ impl Replica {
                 return Err(invalid("session"));
             }
         }
+        let budget = p
+            .get("budget_tokens")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|n| (500..=20_000).contains(n))
+                    .ok_or_else(|| invalid("budget_tokens"))
+            })
+            .transpose()?;
+        let limit = pages::limit(p, 200)?;
+        let after = Keyset::parse(p, METHOD, "is")?
+            .map(|key| Cursor::parse(&key).map(|cursor| (key, cursor)))
+            .transpose()?;
         let session_inputs = session
             .as_ref()
             .map(|key| self.fit_session_inputs(key))
             .transpose()?;
-        let context = self.store.as_ref().and_then(|conn| {
-            let key = session.as_ref().cloned().or_else(|| {
-                Store::latest_memory_context_in(conn, &self.apps.projects[project].sessions)
-            })?;
-            Store::memory_context_in(conn, &key)
-        });
+        let project_sessions = session
+            .is_none()
+            .then(|| self.apps.projects[project].sessions.clone());
         Ok(Capture {
             project: project.into(),
             root: self.apps.projects[project].root.clone(),
@@ -165,60 +201,81 @@ impl Replica {
                 .clone(),
             session,
             session_inputs,
-            context,
-            params: p.clone(),
+            project_sessions,
+            budget,
+            limit,
+            after,
         })
     }
 }
 
 impl Capture {
-    fn request(self, settings: &crate::pass::Settings) -> Result<Request, Refusal> {
-        let Self {
-            project,
-            root,
-            session,
-            session_inputs,
-            context,
-            params: p,
-            ..
-        } = self;
-        let budget = p
-            .get("budget_tokens")
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|n| (500..=20_000).contains(n))
-                    .ok_or_else(|| invalid("budget_tokens"))
-            })
-            .transpose()?;
-        let limit = pages::limit(&p, 200)?;
+    fn context(&self, conn: &Connection) -> Option<MemoryContext> {
+        if let Some(session) = &self.session {
+            return Store::memory_context_in(conn, session);
+        }
+        let members = self.project_sessions.as_ref()?;
+        if members.is_empty() {
+            return None;
+        }
+        // The newest context is the last inserted row among the project's
+        // known sessions. Setup may move a session to a different project
+        // without changing the saved context's project id.
+        let lookup = || -> rusqlite::Result<Option<MemoryContext>> {
+            let mut query = conn.prepare_cached(
+                "SELECT runner, harness, session, context FROM memory_contexts ORDER BY rowid DESC",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let key = SessionRef::new(
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                );
+                if members.contains(&key) {
+                    let text: String = row.get(3)?;
+                    return Ok(serde_json::from_str(&text).ok());
+                }
+            }
+            Ok(None)
+        };
+        lookup().unwrap_or_else(|error| {
+            pages::store_error(error);
+            None
+        })
+    }
+
+    fn request(
+        self,
+        settings: &crate::pass::Settings,
+        store: Option<&Connection>,
+    ) -> Result<Request, Refusal> {
+        let budget = self.budget;
         let source = if budget.is_some() {
             "override"
-        } else if root.is_some() {
+        } else if self.root.is_some() {
             "setting"
         } else {
             "setting_without_project_folder"
         };
         let tokens = budget.unwrap_or(settings.memory_budget_tokens);
-        let keyset = Keyset::new(METHOD, &json!([project, budget, session, tokens]));
-        let after = keyset
-            .after(&p, "iis")?
-            .map(|key| {
-                let [Sql::Integer(offset), Sql::Integer(generation), Sql::Text(digest)] =
-                    key.as_slice()
-                else {
-                    unreachable!("key shape was checked")
-                };
-                Ok(Cursor {
-                    offset: usize::try_from(*offset)
-                        .ok()
-                        .filter(|offset| *offset > 0)
-                        .ok_or_else(pages::bad_cursor)?,
-                    generation: *generation,
-                    digest: digest.clone(),
-                })
-            })
-            .transpose()?;
+        let keyset = Keyset::new(METHOD, &json!([self.project, budget, self.session, tokens]));
+        if let Some((key, _)) = &self.after {
+            keyset.check(key)?;
+        }
+        let context = if settings.memory_enabled {
+            store.and_then(|conn| self.context(conn))
+        } else {
+            None
+        };
+        let Self {
+            project,
+            session,
+            session_inputs,
+            limit,
+            after,
+            ..
+        } = self;
         let mural = if !settings.memory_enabled || !settings.mural_enabled {
             Mural::Off
         } else if let Some(inputs) = &session_inputs {
@@ -248,7 +305,7 @@ impl Capture {
             profile_tokens: settings.profile_budget_tokens,
             limit,
             keyset,
-            after,
+            after: after.map(|(_, cursor)| cursor),
         })
     }
 }
@@ -331,9 +388,9 @@ impl Request {
                 HashSet::new()
             };
             let mut digest = Sha256::new();
+            digest.update(stage.content_digest);
             for candidate in rows() {
                 let state = State::of(candidate.id, &shown, &drawn);
-                digest.update(candidate.id.to_be_bytes());
                 digest.update([state as u8]);
                 match state {
                     State::Shown => shown_count += 1,
@@ -344,8 +401,7 @@ impl Request {
             let digest = format!("{:x}", digest.finalize());
             let offset = match &self.after {
                 Some(cursor)
-                    if cursor.generation == stage.generation
-                        && cursor.digest == digest
+                    if cursor.digest == digest
                         && cursor.offset < shown_count + left_out_count + mural_count =>
                 {
                     cursor.offset
@@ -359,15 +415,12 @@ impl Request {
                     "id": candidate.id,
                     "level": level_name(candidate.level),
                     "category": candidate.category,
+                    "text": stage.text[&candidate.id],
                     "importance": candidate.importance,
                     "tokens": candidate.line_tokens,
                     "state": state.as_str(),
                 });
-                let key = vec![
-                    Sql::Integer((index + 1) as i64),
-                    Sql::Integer(stage.generation),
-                    Sql::Text(digest.clone()),
-                ];
+                let key = vec![Sql::Integer((index + 1) as i64), Sql::Text(digest.clone())];
                 if !page.push(row, key)? {
                     break;
                 }
@@ -444,9 +497,10 @@ impl State {
 
 struct Stage {
     as_of_ms: u64,
-    generation: i64,
+    content_digest: [u8; 32],
     candidates: Vec<Candidate>,
     ranked: Ranked,
+    text: HashMap<i64, String>,
     not_live: u64,
     mural: Vec<crate::mural::Entry>,
 }
@@ -486,7 +540,6 @@ impl StoredRows {
         context: Option<&MemoryContext>,
         counter: Counter,
         at: u64,
-        generation: i64,
         mut wanted: impl FnMut() -> bool,
     ) -> Option<Stage> {
         let classes = head_memories::classes_for(context);
@@ -511,11 +564,31 @@ impl StoredRows {
             mural = crate::mural::covered_entries(&project_rows, &self.cues, None, &categories);
             mural.retain(|entry| ranked.hidden.binary_search(&entry.id).is_err());
         }
+        let text: HashMap<_, _> = self
+            .rows
+            .into_iter()
+            .map(|row| (row.id, row.content))
+            .collect();
+        // A recount can continue an old page if its visible rows are the
+        // same. Hash the row data here so a new limit only hashes its states.
+        let mut digest = Sha256::new();
+        digest.update((self.not_live + ranked.hidden.len() as u64).to_be_bytes());
+        for row in ranked.rows(&candidates) {
+            digest.update(row.id.to_be_bytes());
+            digest.update([row.level as u8, u8::from(row.importance.is_some())]);
+            digest.update(row.importance.unwrap_or_default().to_be_bytes());
+            digest.update(row.line_tokens.to_be_bytes());
+            for value in [&row.category, &text[&row.id]] {
+                digest.update((value.len() as u64).to_be_bytes());
+                digest.update(value.as_bytes());
+            }
+        }
         Some(Stage {
             as_of_ms: at,
-            generation,
+            content_digest: digest.finalize().into(),
             candidates,
             ranked,
+            text,
             not_live: self.not_live,
             mural,
         })

@@ -1,20 +1,35 @@
-//! Runs fit work on two readers. Only queue and cache bookkeeping takes the
-//! mutex that the app mailbox also uses.
+//! Two workers rank memories. A separate worker resolves inputs and answers
+//! pages so a kept ranking stays available while both rank workers are busy.
 
 use super::{now_ms, pages, Capture, Refusal, Request, Shape, Stage, StoredRows, Value};
 use crate::app_read::Change;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 const KEEP_FOR: Duration = Duration::from_secs(60);
+const MAX_KEEP: Duration = Duration::from_secs(600);
 const KEEP_COUNT: usize = 2;
 const WORKERS: usize = 2;
 
 type Answer = Result<Value, Refusal>;
+
+// Catch work outside the queue lock. The worker can then finish each
+// affected reply with the usual refusal and take the next job.
+fn run<T>(job: &'static str, work: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(job, "ck-mc: app memory fit job panicked");
+            Err(pages::store_unavailable())
+        }
+    }
+}
 
 pub(in crate::app_read) fn pending() -> Refusal {
     Refusal::new(
@@ -51,12 +66,12 @@ impl Reply {
     /// Once the deadline passes, keep the computation for a retry but let the
     /// response channel go. A caller that drops before the deadline does not
     /// ask for a result to be kept.
-    pub(in crate::app_read) fn wanted(&self) -> bool {
+    fn wanted(&self) -> bool {
         let wait = self.0.lock().unwrap();
         wait.warm || wait.channel.as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
-    fn waiting(&self) -> bool {
+    pub(in crate::app_read) fn waiting(&self) -> bool {
         self.0
             .lock()
             .unwrap()
@@ -95,6 +110,7 @@ pub(in crate::app_read) struct Lane {
 
 struct Shared {
     path: Option<PathBuf>,
+    sessions: Option<PathBuf>,
     file: Option<FileIdentity>,
     state: Mutex<Queue>,
     work: Condvar,
@@ -104,16 +120,17 @@ struct Shared {
 
 struct Queue {
     stopped: bool,
-    generation: i64,
     kept: VecDeque<(Shape, Kept)>,
     settings: HashMap<SettingsKey, Vec<(Capture, Reply)>>,
     flights: HashMap<Shape, Flight>,
     jobs: VecDeque<Job>,
+    ranks: VecDeque<Shape>,
 }
 
 struct Kept {
     stage: Arc<Stage>,
     expires: Instant,
+    deadline: Instant,
 }
 
 #[derive(Default)]
@@ -174,30 +191,31 @@ impl FileIdentity {
 }
 
 impl Lane {
-    pub(in crate::app_read) fn new(path: Option<PathBuf>) -> Self {
+    pub(in crate::app_read) fn new(path: Option<PathBuf>, sessions: Option<PathBuf>) -> Self {
         let shared = Arc::new(Shared {
             file: path.as_deref().and_then(FileIdentity::read),
             path,
+            sessions,
             state: Mutex::new(Queue {
                 stopped: false,
-                generation: now_ms() as i64,
                 kept: VecDeque::new(),
                 settings: HashMap::new(),
                 flights: HashMap::new(),
                 jobs: VecDeque::new(),
+                ranks: VecDeque::new(),
             }),
             work: Condvar::new(),
             #[cfg(test)]
             probe: Arc::default(),
         });
-        let threads = (0..WORKERS)
+        let threads = (0..=WORKERS)
             .map(|index| {
                 let shared = shared.clone();
                 std::thread::Builder::new()
                     .name(format!("mc-fit-{index}"))
                     .spawn(move || {
                         crate::thread_protection::protect_or_abort("app memory fit");
-                        shared.serve();
+                        shared.serve(index < WORKERS);
                     })
                     .expect("app memory fit thread")
             })
@@ -221,7 +239,7 @@ impl Lane {
                 Vec::new()
             })
             .push((capture, reply));
-        self.shared.work.notify_one();
+        self.shared.work.notify_all();
     }
 
     pub(in crate::app_read) fn changed(&self, change: &Change) {
@@ -244,6 +262,7 @@ impl Drop for Lane {
             let mut queue = self.shared.state.lock().unwrap();
             queue.stopped = true;
             queue.jobs.clear();
+            queue.ranks.clear();
             queue.settings.clear();
             queue.flights.clear();
             queue.kept.clear();
@@ -256,22 +275,28 @@ impl Drop for Lane {
 }
 
 impl Queue {
-    fn expire(&mut self) {
-        let now = Instant::now();
+    fn expire(&mut self, now: Instant) {
         self.kept.retain(|(_, kept)| kept.expires > now);
     }
 
-    fn get(&mut self, shape: &Shape) -> Option<Arc<Stage>> {
-        self.expire();
-        let index = self.kept.iter().position(|(key, _)| key == shape)?;
-        let entry = self.kept.remove(index).expect("index from queue");
-        let stage = entry.1.stage.clone();
-        self.kept.push_back(entry);
-        Some(stage)
+    fn get(&mut self, shape: &Shape, now: Instant) -> Option<Arc<Stage>> {
+        self.expire(now);
+        self.kept
+            .iter()
+            .find(|(key, _)| key == shape)
+            .map(|(_, kept)| kept.stage.clone())
     }
 
-    fn submit(&mut self, pending: Pending) {
-        if self.stopped || !pending.reply.wanted() {
+    fn refresh(&mut self, shape: &Shape, now: Instant) {
+        if let Some(index) = self.kept.iter().position(|(key, _)| key == shape) {
+            let mut entry = self.kept.remove(index).expect("index from queue");
+            entry.1.expires = (now + KEEP_FOR).min(entry.1.deadline);
+            self.kept.push_back(entry);
+        }
+    }
+
+    fn submit(&mut self, pending: Pending, now: Instant) {
+        if self.stopped || !pending.reply.waiting() {
             return;
         }
         if !pending.request.memory {
@@ -279,24 +304,18 @@ impl Queue {
             return;
         }
         let shape = pending.request.shape();
-        let cached = self.get(&shape);
-        if let Some(cursor) = &pending.request.after {
-            if !cached
-                .as_ref()
-                .is_some_and(|stage| cursor.generation == stage.generation)
-            {
-                pending.reply.finish(Err(pages::bad_cursor()));
-                return;
-            }
-        }
-        if cached.is_some() {
+        if self.get(&shape, now).is_some() {
             self.jobs.push_back(Job::Page(Box::new(pending)));
+            return;
+        }
+        if pending.request.after.is_some() {
+            pending.reply.finish(Err(pages::bad_cursor()));
             return;
         }
         self.flights
             .entry(shape.clone())
             .or_insert_with(|| {
-                self.jobs.push_back(Job::Rank(shape));
+                self.ranks.push_back(shape);
                 Flight::default()
             })
             .attached
@@ -305,25 +324,38 @@ impl Queue {
 }
 
 impl Shared {
-    fn serve(&self) {
+    fn serve(&self, ranker: bool) {
+        let sessions = (!ranker)
+            .then(|| {
+                self.sessions.as_deref().and_then(|path| {
+                    let conn =
+                        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+                    conn.busy_timeout(Duration::ZERO).ok()?;
+                    Some(conn)
+                })
+            })
+            .flatten();
         loop {
             let job = {
                 let mut queue = self.state.lock().unwrap();
                 loop {
-                    queue.expire();
+                    let now = self.keep_now();
+                    queue.expire(now);
                     if queue.stopped {
                         return;
                     }
-                    if let Some(job) = queue.jobs.pop_front() {
+                    let job = if ranker {
+                        queue.ranks.pop_front().map(Job::Rank)
+                    } else {
+                        queue.jobs.pop_front()
+                    };
+                    if let Some(job) = job {
                         break job;
                     }
                     queue = match queue.kept.iter().map(|(_, kept)| kept.expires).min() {
                         Some(expires) => {
                             self.work
-                                .wait_timeout(
-                                    queue,
-                                    expires.saturating_duration_since(Instant::now()),
-                                )
+                                .wait_timeout(queue, expires.saturating_duration_since(now))
                                 .unwrap()
                                 .0
                         }
@@ -332,20 +364,20 @@ impl Shared {
                 }
             };
             match job {
-                Job::Resolve(key) => self.resolve(key),
+                Job::Resolve(key) => self.resolve(key, sessions.as_ref()),
                 Job::Rank(shape) => self.rank(shape),
                 Job::Page(pending) => self.page(*pending),
             }
         }
     }
 
-    fn resolve(&self, key: SettingsKey) {
+    fn resolve(&self, key: SettingsKey, sessions: Option<&Connection>) {
         let config = {
             let mut queue = self.state.lock().unwrap();
             let Some(waiters) = queue.settings.get_mut(&key) else {
                 return;
             };
-            waiters.retain(|(_, reply)| reply.wanted());
+            waiters.retain(|(_, reply)| reply.waiting());
             let Some((capture, _)) = waiters.first() else {
                 queue.settings.remove(&key);
                 return;
@@ -354,9 +386,11 @@ impl Shared {
         };
         // The managed resolver may wait for the daemon's first settings
         // view. Leave the app mailbox free in that case as well as on a rank.
-        #[cfg(all(test, feature = "managed-settings"))]
-        self.probe.settings_started();
-        let settings = config.resolve_for_project(key.root.as_deref(), Some(&key.project), "", 0);
+        let settings = run("settings", || {
+            #[cfg(test)]
+            self.probe.settings_started();
+            Ok(config.resolve_for_project(key.root.as_deref(), Some(&key.project), "", 0))
+        });
         let waiters = self
             .state
             .lock()
@@ -366,18 +400,24 @@ impl Shared {
             .unwrap_or_default();
         let requests: Vec<_> = waiters
             .into_iter()
-            .filter(|(_, reply)| reply.wanted())
-            .filter_map(|(capture, reply)| match capture.request(&settings) {
-                Ok(request) => Some(Pending { request, reply }),
-                Err(error) => {
-                    reply.finish(Err(error));
-                    None
+            .filter(|(_, reply)| reply.waiting())
+            .filter_map(|(capture, reply)| {
+                let request = match &settings {
+                    Ok(settings) => run("settings", || capture.request(settings, sessions)),
+                    Err(error) => Err(error.clone()),
+                };
+                match request {
+                    Ok(request) => Some(Pending { request, reply }),
+                    Err(error) => {
+                        reply.finish(Err(error));
+                        None
+                    }
                 }
             })
             .collect();
         let mut queue = self.state.lock().unwrap();
         for request in requests {
-            queue.submit(request);
+            queue.submit(request, self.keep_now());
         }
         self.work.notify_all();
     }
@@ -390,6 +430,14 @@ impl Shared {
         now_ms()
     }
 
+    fn keep_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.probe.keep_time.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
+    }
+
     fn store(&self) -> Result<&Path, Refusal> {
         let path = self.path.as_deref().ok_or_else(pages::store_unavailable)?;
         if self.file.is_none() || self.file != FileIdentity::read(path) {
@@ -399,25 +447,19 @@ impl Shared {
     }
 
     fn rank(&self, shape: Shape) {
-        let (context, counter, generation) = {
+        let (context, counter) = {
             let mut queue = self.state.lock().unwrap();
             let Some(flight) = queue.flights.get_mut(&shape) else {
                 return;
             };
-            flight.attached.retain(|pending| pending.reply.wanted());
+            flight.attached.retain(|pending| pending.reply.waiting());
             let Some(pending) = flight.attached.first() else {
                 queue.flights.remove(&shape);
                 return;
             };
             flight.dirty = false;
-            let inputs = (pending.request.context.clone(), pending.request.counter);
-            queue.generation += 1;
-            (inputs.0, inputs.1, queue.generation)
+            (pending.request.context.clone(), pending.request.counter)
         };
-        let started = Instant::now();
-        let now = self.now();
-        #[cfg(test)]
-        let _done = self.probe.begin();
         let wanted = || {
             self.state
                 .lock()
@@ -426,19 +468,26 @@ impl Shared {
                 .get(&shape)
                 .is_some_and(|flight| flight.attached.iter().any(|pending| pending.reply.wanted()))
         };
-        let result: Result<Option<Stage>, Refusal> = (|| {
+        #[cfg(test)]
+        let _done = self.probe.rank_done();
+        let result = run("rank", || {
+            let now = self.now();
+            #[cfg(test)]
+            self.probe.begin();
             if !wanted() {
                 return Ok(None);
             }
             let rows =
                 StoredRows::read(self.store()?, &shape, now as i64).map_err(pages::store_error)?;
+            #[cfg(test)]
+            self.probe.rows_read();
             if !wanted() {
                 return Ok(None);
             }
-            let stage = rows.rank(context.as_ref(), counter, now, generation, wanted);
+            let stage = rows.rank(context.as_ref(), counter, now, wanted);
             self.store()?;
             Ok(stage)
-        })();
+        });
         let mut queue = self.state.lock().unwrap();
         let Some(mut flight) = queue.flights.remove(&shape) else {
             return;
@@ -452,11 +501,12 @@ impl Shared {
             // ended. Never publish or cache a result from the old snapshot.
             Ok(result) if flight.dirty || result.is_none() => {
                 for pending in flight.attached {
-                    queue.submit(pending);
+                    queue.submit(pending, self.keep_now());
                 }
             }
             Ok(Some(stage)) => {
-                queue.expire();
+                let now = self.keep_now();
+                queue.expire(now);
                 while queue.kept.len() >= KEEP_COUNT {
                     queue.kept.pop_front();
                 }
@@ -464,7 +514,8 @@ impl Shared {
                     shape,
                     Kept {
                         stage: Arc::new(stage),
-                        expires: started + KEEP_FOR,
+                        expires: now + KEEP_FOR,
+                        deadline: now + MAX_KEEP,
                     },
                 ));
                 for pending in flight.attached {
@@ -490,7 +541,7 @@ impl Shared {
         if !pending.request.memory {
             pending
                 .reply
-                .finish(pending.request.answer(None, self.now()));
+                .finish(run("page", || self.answer(&pending.request, None)));
             return;
         }
         if let Err(error) = self.store() {
@@ -498,44 +549,67 @@ impl Shared {
             return;
         }
         let shape = pending.request.shape();
-        let stage = self.state.lock().unwrap().get(&shape);
+        let stage = self.state.lock().unwrap().get(&shape, self.keep_now());
         let Some(stage) = stage else {
             let mut queue = self.state.lock().unwrap();
-            queue.submit(pending);
-            self.work.notify_one();
+            queue.submit(pending, self.keep_now());
+            self.work.notify_all();
             return;
         };
-        let answer = pending
-            .request
-            .answer(Some(&stage), self.now())
-            .and_then(|answer| {
-                self.store()?;
-                Ok(answer)
-            });
+        let answer = run("page", || {
+            self.answer(&pending.request, Some(&stage))
+                .and_then(|answer| {
+                    self.store()?;
+                    Ok(answer)
+                })
+        });
+        if answer.is_err() {
+            pending.reply.finish(answer);
+            return;
+        }
         let mut queue = self.state.lock().unwrap();
+        let now = self.keep_now();
         if queue
-            .get(&shape)
+            .get(&shape, now)
             .is_some_and(|current| Arc::ptr_eq(&current, &stage))
         {
+            if pending.reply.waiting() {
+                queue.refresh(&shape, now);
+            }
             pending.reply.finish(answer);
         } else {
-            queue.submit(pending);
-            self.work.notify_one();
+            queue.submit(pending, now);
+            self.work.notify_all();
         }
+    }
+
+    fn answer(&self, request: &Request, stage: Option<&Stage>) -> Answer {
+        #[cfg(test)]
+        assert!(
+            !self
+                .probe
+                .panic_page
+                .swap(false, std::sync::atomic::Ordering::SeqCst),
+            "injected page failure"
+        );
+        request.answer(stage, self.now())
     }
 }
 
 #[cfg(test)]
-type HoldRank = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+pub(in crate::app_read) type HoldRank = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Probe {
     pub(in crate::app_read) builds: std::sync::atomic::AtomicUsize,
     pub(in crate::app_read) now: Mutex<Option<u64>>,
+    pub(in crate::app_read) keep_time: Mutex<Option<Instant>>,
     pub(in crate::app_read) gate: Mutex<Option<HoldRank>>,
+    pub(in crate::app_read) after_read: Mutex<Option<HoldRank>>,
+    pub(in crate::app_read) panic_rank: std::sync::atomic::AtomicBool,
+    pub(in crate::app_read) panic_page: std::sync::atomic::AtomicBool,
     pub(in crate::app_read) rank_done: Mutex<Option<oneshot::Sender<()>>>,
-    #[cfg(feature = "managed-settings")]
     pub(in crate::app_read) settings_resolves: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "managed-settings")]
     pub(in crate::app_read) settings_entered: Mutex<Option<oneshot::Sender<()>>>,
@@ -543,16 +617,16 @@ pub(crate) struct Probe {
 
 #[cfg(test)]
 impl Probe {
-    #[cfg(feature = "managed-settings")]
     fn settings_started(&self) {
         self.settings_resolves
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(feature = "managed-settings")]
         if let Some(entered) = self.settings_entered.lock().unwrap().take() {
             let _ = entered.send(());
         }
     }
 
-    fn begin(&self) -> impl Drop + '_ {
+    fn rank_done(&self) -> impl Drop + '_ {
         struct Done<'a>(&'a Probe);
 
         impl Drop for Done<'_> {
@@ -563,14 +637,31 @@ impl Probe {
             }
         }
 
+        Done(self)
+    }
+
+    fn begin(&self) {
         self.builds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let gate = self.gate.lock().unwrap().take();
+        Self::hold(&self.gate);
+    }
+
+    fn rows_read(&self) {
+        Self::hold(&self.after_read);
+        assert!(
+            !self
+                .panic_rank
+                .swap(false, std::sync::atomic::Ordering::SeqCst),
+            "injected rank failure"
+        );
+    }
+
+    fn hold(gate: &Mutex<Option<HoldRank>>) {
+        let gate = gate.lock().unwrap().take();
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
             let _ = release.recv();
         }
-        Done(self)
     }
 }
 
@@ -579,7 +670,6 @@ impl Lane {
     pub(in crate::app_read) fn probe(&self, clock: Option<u64>) -> Arc<Probe> {
         if let Some(clock) = clock {
             *self.shared.probe.now.lock().unwrap() = Some(clock);
-            self.shared.state.lock().unwrap().generation = clock as i64;
         }
         self.shared.probe.clone()
     }
@@ -595,7 +685,7 @@ impl Lane {
         (
             queue.kept.len(),
             queue.flights.len() + queue.settings.len(),
-            queue.jobs.len(),
+            queue.jobs.len() + queue.ranks.len(),
             waiting,
         )
     }

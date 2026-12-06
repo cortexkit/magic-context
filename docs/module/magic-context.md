@@ -157,6 +157,8 @@ The stores are ordinary files, not encrypted on disk. The search index contains 
 The desktop app calls `memories.fit` to see which memories a new history
 head would show at a token limit. The read does not change the limit or the
 session. Use `context.head` to see what the session shows now.
+The module also serves this read to a desktop app on a paired device through
+the relay.
 
 Send a known `project`. You can also send a `session` that has a history head
 and belongs to the project. Its model sets the tokenizer. Without a session,
@@ -174,7 +176,8 @@ Otherwise the read uses the current project setting.
   minimum, and the allowance for new and changed memories. `used_tokens`
   gives the tokens selected at each level and in total.
 - `counts` gives the number shown as text, left out, on the mural, and hidden.
-  Hidden memories, such as expired or replaced memories, have no candidate row.
+  The hidden count includes expired, replaced, archived, and merged memories.
+  Hidden memories have no candidate row.
 - `mural` reports `off`, `drawn`, `model_without_images`, or `model_unknown`.
   With no session, `on_mural` means that the mural would show the row on a
   model that accepts images.
@@ -184,13 +187,18 @@ Otherwise the read uses the current project setting.
   gives the time the read ranked the memories.
 - `candidates` lists rows in rank order across the global, workspace and
   project levels. Each row gives `id`, `level`, `category`, `importance`,
-  `tokens` and `state`. The state is `shown`, `left_out`, or `on_mural`.
+  `text`, `tokens`, and `state`. The `text` is the same memory content as in
+  `memories.page`. The state is `shown`, `left_out`, or `on_mural`.
   `tokens` counts only the memory's own line. `used_tokens` also counts
   each category heading and block wrapper once.
 
 Each page repeats the header and returns `next`, or null on the last page.
 Send `next` as `cursor` to continue. You can set `limit` to 1 through 200
-rows per page. If the read refuses a stale cursor with `bad_cursor`, start
+rows per page. Large rows can take more space, so a page can stop sooner.
+A page keeps the ranking for another minute, up to 10 minutes after the
+count. A memory change drops the saved ranking. After a recount, a cursor
+still works if the ranked rows and their states are the same.
+If the read refuses a stale cursor with `bad_cursor`, start
 again without it. An unknown project gives `project_unknown`. A bad budget
 or a session of another project or without a history head gives
 `invalid_params`. A missing session, or a session that a move to another harness or computer

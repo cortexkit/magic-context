@@ -2,7 +2,8 @@
 
 `memories.fit` is a desktop app read. It selects the memories a new history
 head would show at `as_of_ms`, then pages the candidates in rank order.
-It does not show the current head's text or change any setting.
+Each candidate's `text` is its memory content, as in `memories.page`.
+The read does not show the current head's text or change any setting.
 
 - [`memories-fit-project-limit.json`](memories-fit-project-limit.json) uses the
   session's exact tokenizer and the project's limit. A large row is left out
@@ -19,7 +20,8 @@ It does not show the current head's text or change any setting.
   and the mural off for a project that has memories.
 - [`memories-fit-page-1.json`](memories-fit-page-1.json) returns a cursor.
   [`memories-fit-page-2.json`](memories-fit-page-2.json) repeats the header and
-  returns the remaining candidates with `next: null`.
+  returns the remaining candidates with `next: null`. The cursor names the
+  ordered candidate rows and states, not the time of the count.
 - [`memories-fit-stale-cursor.json`](memories-fit-stale-cursor.json) refuses
   that cursor after a memory changes. Start again without the cursor.
 - [`memories-fit-unknown-project.json`](memories-fit-unknown-project.json)

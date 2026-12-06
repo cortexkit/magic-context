@@ -21,6 +21,9 @@ use cortexkit_role_llm_runner::{
 };
 use std::sync::atomic::Ordering;
 
+#[path = "fit/retry_tests.rs"]
+mod retry_tests;
+
 const WORKSPACE: &str = "ws-fit";
 
 fn settings() -> Settings {
@@ -43,6 +46,10 @@ fn context(project: &str) -> crate::memory_profile::MemoryContext {
 }
 
 fn save_head(store: &Store, accepts_images: bool) {
+    save_head_for(store, &head(), accepts_images);
+}
+
+fn save_head_for(store: &Store, key: &SessionRef, accepts_images: bool) {
     let mut conditions = Conditions::new(
         ModelRef::new("anthropic", "claude-opus-5-5"),
         100_000,
@@ -52,7 +59,7 @@ fn save_head(store: &Store, accepts_images: bool) {
     conditions.accepts_images = Some(accepts_images);
     store
         .save(
-            &head(),
+            key,
             &Durable {
                 preset: Some("head".into()),
                 compaction: Some((crate::preset::features("head").unwrap(), conditions)),
@@ -159,14 +166,15 @@ fn ids(value: &Value, state: &str) -> Vec<i64> {
 }
 
 fn gate(probe: &Probe) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+    hold(&probe.gate)
+}
+
+fn hold(
+    slot: &std::sync::Mutex<Option<fit::HoldRank>>,
+) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
     let (begin, entered) = oneshot::channel();
     let (release, blocked) = mpsc::channel();
-    assert!(probe
-        .gate
-        .lock()
-        .unwrap()
-        .replace((begin, blocked))
-        .is_none());
+    assert!(slot.lock().unwrap().replace((begin, blocked)).is_none());
     (entered, release)
 }
 
