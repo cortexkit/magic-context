@@ -129,6 +129,31 @@ function placeFallbackDrops(
 	};
 }
 
+/**
+ * Whether the newest messages behind the saved request hold a turn answered
+ * after the reply to it: that answer was produced behind a request that was
+ * not captured (a resent one), whose bytes this copy does not hold.
+ */
+function answeredBehindUncaptured(
+	messages: readonly unknown[],
+	own: { piOutputEntryIds?: readonly unknown[]; jsonPrefix: string },
+): boolean {
+	let length = own.piOutputEntryIds?.length;
+	if (length === undefined) {
+		try {
+			const parsed = JSON.parse(own.jsonPrefix) as unknown;
+			length = Array.isArray(parsed) ? parsed.length : 0;
+		} catch {
+			return true;
+		}
+	}
+	return messages
+		.slice(length + 1)
+		.some(
+			(message) => (message as { role?: unknown } | null)?.role === "assistant",
+		);
+}
+
 export function applyPiStoredStateToReplay(args: {
 	db: Database;
 	sessionId: string;
@@ -210,14 +235,17 @@ export function applyPiStoredStateToReplay(args: {
 	// for example after a provider rejection of its reasoning), or holds one
 	// that another process captured since, this copy is stale: a request sent
 	// after it may have carried other bytes in front of the reasoning this copy
-	// holds, so every signed block is removed for this request.
+	// holds, so every signed block is removed for this request. The same holds
+	// when a turn behind the copy was answered after the reply to it: that
+	// answer was produced behind a resent request this copy does not hold.
 	const own = getSlot(sessionId);
 	const stale =
 		!stored ||
 		!own ||
 		Number(stored.captured_at) !== own.capturedAt ||
 		(stored.capture_sequence ?? null) !== (own.captureSequence ?? null) ||
-		(stored.row_version ?? null) !== (own.rowVersion ?? null);
+		(stored.row_version ?? null) !== (own.rowVersion ?? null) ||
+		answeredBehindUncaptured(args.messages, own);
 	const placed = placeFallbackDrops(tags, args.messages, entryIds);
 	if (placed.unplaced > 0)
 		throw new PiReplayUnattributedDropError(placed.unplaced, placed.detail);

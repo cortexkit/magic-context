@@ -348,7 +348,7 @@ test("a stored drop of a message without an entry id is placed by its timestamp 
 	expect(() => replay(twice)).toThrow(PiReplayUnattributedDropError);
 });
 
-test("a resent copy of a saved request that is not the newest one captured goes out without signed thinking", async () => {
+test("a resent copy of a saved request that is not the newest one captured, or behind which a turn was answered, goes out without signed thinking", async () => {
 	const session = "rich-replay-superseded";
 	const input: Message[] = [
 		rich(1, "ONE"),
@@ -373,8 +373,8 @@ test("a resent copy of a saved request that is not the newest one captured goes 
 	const hasThinking = (messages: Message[]) =>
 		JSON.stringify(messages).includes('"thinking"');
 	expect(hasThinking(served)).toBe(true);
-	const replay = () => {
-		const messages = structuredClone(served);
+	const replay = (tail: Message[] = []) => {
+		const messages = [...structuredClone(served), ...tail];
 		const result = applyPiStoredStateToReplay({
 			db: f.db,
 			sessionId: session,
@@ -390,8 +390,33 @@ test("a resent copy of a saved request that is not the newest one captured goes 
 		});
 		return { messages, result };
 	};
-	// The newest saved request: its reasoning is kept.
+	// The newest saved request: its reasoning is kept, also behind the reply
+	// to it.
+	const answer = (stamp: number) =>
+		assistantMessage("later", stamp, {
+			api: opus.api,
+			provider: opus.provider,
+			model: opus.id,
+			usage: heavyReasoningUsage(),
+			content: [
+				{ type: "thinking", thinking: "later", thinkingSignature: `s${stamp}` },
+				{ type: "text", text: "later" },
+			],
+		}) as Message;
 	expect(hasThinking(replay().messages)).toBe(true);
+	expect(
+		replay([answer(start + 4), rich(5, "THREE")]).result.thinkingReleased,
+	).toBe(false);
+	// A turn answered after that reply was answered behind a request that was
+	// not captured (a resent one): nothing in this copy vouches for it.
+	expect(
+		replay([
+			answer(start + 4),
+			rich(5, "THREE"),
+			answer(start + 6),
+			rich(7, "FOUR"),
+		]).result.thinkingReleased,
+	).toBe(true);
 	// Another process captured a newer saved request; this process still
 	// holds its own older copy in memory.
 	f.db

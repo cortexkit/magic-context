@@ -11,11 +11,12 @@ import { asRecord } from "./rich-text-parts-pi";
  * element with every field, so an image's size or path counts), and whether
  * it is a steered message. A digest of those, per row, is enough to tell
  * whether a later request sends the same bytes for that row on one host
- * version. Rows are keyed by their timestamp and their place among the rich
+ * version. Rows are keyed by their timestamp and their place among the user
  * rows sharing it: no stage writes a user message's timestamp, and the key
  * stays the same when the host gives the newest row its entry id one pass
- * after it was first sent. Two rows that trade places under one timestamp
- * compare as changed, which only releases more.
+ * after it was first sent, and when a row loses its rich copy before the end
+ * of a pass without an entry id to find it by. Two rows that trade places
+ * under one timestamp compare as changed, which only releases more.
  */
 
 export interface PiRichTextRowBytes {
@@ -37,16 +38,19 @@ export function piRichTextRowDigest(message: unknown): string {
 		.digest("base64url");
 }
 
-/** The record key of each row at `indices` (see the header). */
+/** The record key of every user row of `messages`, by index (see the header). */
 export function piRichTextRowBytesKeys(
 	messages: readonly unknown[],
-	indices: readonly number[],
-): string[] {
+): Map<number, string> {
 	const seen = new Map<string, number>();
-	return indices.map((index) => {
-		const stamp = String(asRecord(messages[index])?.timestamp ?? "");
+	const keys = new Map<number, string>();
+	for (let index = 0; index < messages.length; index += 1) {
+		const source = asRecord(messages[index]);
+		if (source?.role !== "user") continue;
+		const stamp = String(source.timestamp ?? "");
 		const count = seen.get(stamp) ?? 0;
 		seen.set(stamp, count + 1);
-		return `${stamp}:${count}`;
-	});
+		keys.set(index, `${stamp}:${count}`);
+	}
+	return keys;
 }

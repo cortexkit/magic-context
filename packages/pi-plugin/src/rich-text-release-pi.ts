@@ -19,6 +19,7 @@ import {
 	notePiRichTextRowBytes,
 	type PiRichTextSettleDecision,
 	piRichTextBytesRecorded,
+	piRichTextRecordedKeys,
 	piRichTextRowBytesChanged,
 } from "./rich-text-settle-time-pi";
 
@@ -179,12 +180,17 @@ export function finishPiRichTextRows(args: {
 			: Math.min(firstWithField, withoutField.first ?? firstWithField);
 	// The rich rows of this request, with their keys read before any of them
 	// is changed below.
+	// A row the last request recorded stays in the record even when it has
+	// lost its rich copy before this step without an entry id to find it by.
 	const withoutFieldRows = new Set(withoutField.rows.map((row) => row.index));
+	const keyOf = piRichTextRowBytesKeys(args.messages);
+	const recorded = piRichTextRecordedKeys(args.db, args.sessionId);
 	const richIndices: number[] = [];
 	for (let index = 0; index < args.messages.length; index += 1)
 		if (
 			piUserRowFromRichText(args.messages[index]) ||
-			withoutFieldRows.has(index)
+			withoutFieldRows.has(index) ||
+			recorded.has(keyOf.get(index) ?? "")
 		)
 			richIndices.push(index);
 	const dropped = deletePiRichTextOfDroppedRows(
@@ -207,9 +213,8 @@ export function finishPiRichTextRows(args: {
 		: undefined;
 	const changedKeys = [...dropped.keys, ...(settled?.changedKeys ?? [])];
 	const changed = changedKeys.length > 0;
-	const keys = piRichTextRowBytesKeys(args.messages, richIndices);
-	const rows: PiRichTextRowBytes[] = richIndices.map((index, position) => ({
-		key: keys[position] as string,
+	const rows: PiRichTextRowBytes[] = richIndices.map((index) => ({
+		key: keyOf.get(index) as string,
 		digest: piRichTextRowDigest(args.messages[index]),
 	}));
 	// The first pass of this process on the session (no record of its own):

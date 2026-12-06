@@ -129,6 +129,14 @@ export function notePiRichTextRowBytes(
 	state.bytesRecorded = true;
 }
 
+/** The keys of the rows the last served main request recorded. */
+export function piRichTextRecordedKeys(
+	db: Database,
+	sessionId: string,
+): ReadonlySet<string> {
+	return new Set(sessionState(db, sessionId).sentDigests?.keys() ?? []);
+}
+
 /** Whether a served main request of this process recorded its rows' bytes. */
 export function piRichTextBytesRecorded(
 	db: Database,

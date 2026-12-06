@@ -933,14 +933,21 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					queuePendingOp(f.db, session, tag.tagNumber, "drop");
 				await active.flush(clock);
 				executeNext = true;
-				flushed = {
-					rows: new Set(
-						chosen.flatMap((tag) => {
-							const time = Number(/(\d{13})/.exec(tag.messageId)?.[1]);
-							return Number.isFinite(time) ? [time] : [];
-						}),
-					),
-				};
+				// A flush before the drops of an earlier one were first sent adds to
+				// them; whatever made the earlier ones late still holds for them.
+				const rows = new Set(
+					chosen.flatMap((tag) => {
+						const time = Number(/(\d{13})/.exec(tag.messageId)?.[1]);
+						return Number.isFinite(time) ? [time] : [];
+					}),
+				);
+				if (flushed?.lost)
+					for (const time of flushed.rows)
+						if (!lateDrops.has(time)) {
+							lateDrops.set(time, flushed.lost);
+							had.add(`queuedDropFirstSentLater (${flushed.lost})`);
+						}
+				flushed = { rows: new Set([...(flushed?.rows ?? []), ...rows]) };
 				events.push(`drop ${chosen.map((tag) => tag.messageId).join(",")}`);
 			}
 			// An old-reminder strip decided for a row (the decision a strip pass

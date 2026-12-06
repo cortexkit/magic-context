@@ -618,7 +618,7 @@ describe("the record of the bytes each rich row was last sent with", () => {
 		});
 		const bytes = (message: Message) => [
 			{
-				key: piRichTextRowBytesKeys([message], [0])[0] as string,
+				key: piRichTextRowBytesKeys([message]).get(0) as string,
 				digest: piRichTextRowDigest(message),
 			},
 		];
