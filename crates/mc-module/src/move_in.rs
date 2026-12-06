@@ -18,10 +18,13 @@
 //!    the runner's Setup finds it applied. The newest message stays shown,
 //!    as after any cut, so the request ends with a message the runner shows
 //!    as it is;
-//! 5. answers that view and the standalone plugin's highest tag number. The
+//! 5. answers that view and the highest tag number the chat ever had (the
+//!    standalone plugin's stored tags and the source runner's own floor). The
 //!    runner's own move installs the view as its stored current view and
-//!    writes the number as the checkpoint on its compaction marker, so new
-//!    tag numbers continue above every number the model has seen;
+//!    issues new tag numbers above that number, so they continue above every
+//!    number the model has seen. The number is a floor for new numbers only:
+//!    it covers the messages the first view keeps too, so it is not the
+//!    checkpoint of that view's cut, which the runner works out itself;
 //! 6. writes the fence the 0.49 plugin checks, in
 //!    `schema_migrations_meta`, last,
 //!    as the move's commit point. From then on that plugin stands down on
@@ -139,7 +142,9 @@ pub struct Moved {
     /// The first view, to store as the session's current view.
     pub view: View,
     /// The maximum of the stored plugin tags and the exported runner tag
-    /// floor, to write as the marker's checkpoint.
+    /// floor: the number above which the runner issues new tag numbers. It
+    /// includes the tags of messages the first view keeps, so it is not the
+    /// checkpoint of the view's cut.
     pub tag_checkpoint: u64,
     /// Pi summaries whose missing-message slots could not be located exactly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -9,9 +9,9 @@ index, such as `running` for `run`.
 
 There are no search operators or wildcards. Words with no letter or digit are
 ignored. If no words are left, the module refuses `text` with `invalid_params`.
-Partial words use Unicode lowercase without language-specific rules or accent
-removal: lowercase `İ` remains `i` with a dot above it, `ı` is distinct from
-`i`, and `ß` is not expanded to `ss`. The full-text index can still match
+Partial words are compared in Unicode lowercase, with the Turkish dotted and
+dotless `i` treated as `i` (`istanbul` matches `İstanbul`). No other accent is
+removed, and `ß` is not expanded to `ss`. The full-text index can still match
 whole words according to its own rules.
 
 - [`memories-page-search-partial.json`](memories-page-search-partial.json)
