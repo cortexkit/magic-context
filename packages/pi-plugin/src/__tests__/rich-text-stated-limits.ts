@@ -2,9 +2,9 @@
  * The stated limits of Magic Context's handling of Oh My Pi rich-text user
  * rows, as one list. The generated sequence test (rich-text-sequences.test.ts)
  * names its exceptions by these keys, and checks that the architecture page
- * and the release notes carry each wording word for word, so the three cannot
- * drift apart. `wording` is what a person sees, and it must be true for every
- * sequence the key excuses.
+ * carries each wording word for word, so the two cannot drift apart.
+ * `wording` is what a person sees, and it must be true for every sequence the
+ * key excuses.
  */
 export const PI_RICH_TEXT_STATED_LIMITS = {
 	warmProcess: {
@@ -27,23 +27,14 @@ export const PI_RICH_TEXT_STATED_LIMITS = {
 		wording:
 			"While Magic Context cannot read its store, a resent request carries the saved request as it was: a message dropped since then, by this Oh My Pi process or another, is in it with its text, and it can carry reasoning in front of a message whose bytes changed, which the provider rejects once.",
 	},
+	warmResentCopy: {
+		name: "a process whose requests start with the copy it resent, after the other process served",
+		wording:
+			"Two Oh My Pi processes writing the same session: after one process has resent its last good request (because its store was busy or a turn could not be prepared), its later requests start with that resent copy until one of them may rebuild the conversation. A message that copy sent with its text is sent with its text in them, even when the other process has since sent it as its drop placeholder.",
+	},
 } as const;
 
 export type PiRichTextStatedLimit = keyof typeof PI_RICH_TEXT_STATED_LIMITS;
-
-/**
- * An open fault of the plugin that is not a limit of the rich-row handling
- * (every message has it, rich text or not) and has its own fix. The generated
- * test excuses it under this key until that fix lands; the person-facing
- * texts carry the same wording meanwhile.
- */
-export const PI_RICH_TEXT_OPEN_FAULTS = {
-	queuedDropFirstSentLater: {
-		name: "a queued drop first carried out by a pass that is not the next served main pass",
-		wording:
-			"Until a separate fix ships: when a drop is carried out by a side question, by a turn that is then refused, just before Oh My Pi restarts, or by another Oh My Pi process writing the same session, later requests can still send the dropped message's text, and can keep reasoning made in front of it without reporting the cache rewrite, which the provider rejects once.",
-	},
-} as const;
 
 /** Resent requests the plugin does not serve on purpose. */
 export const PI_RICH_TEXT_RESEND_REFUSALS = {

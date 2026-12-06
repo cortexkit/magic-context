@@ -109,6 +109,8 @@ export interface ModelPassResult {
 	/** The resent request was the held tag-identity replay. */
 	held: boolean;
 	busted?: boolean;
+	/** Whether the pass's last pipeline run had rebuild permission. */
+	permitted?: boolean;
 	/** Whether the replay mark is set after the pass (trace only). */
 	marked: boolean;
 	/** How many store reads the `unreadable` event made fail. */
@@ -303,6 +305,7 @@ export async function runModelPass(
 	result.busted = (
 		f.results.at(-1) as { bustedThisPass?: boolean } | undefined
 	)?.bustedThisPass;
+	result.permitted = f.results.at(-1)?.prefixBustPermitted;
 	result.marked = piRichTextReplayMarked(f.db, session);
 	result.logs = f.logs.slice(logsBefore);
 	result.written = written;
