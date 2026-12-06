@@ -113,6 +113,25 @@ test("local full expands CI's matrices, including both slow modes and every Rust
     ]);
 });
 
+test("the zero-window harness-switch step follows the normal run in one Linux lib lane", () => {
+    const job = workflow.jobs["rust-mc-module-lib"]!;
+    const normal = job.steps.findIndex(
+        (step) => step.name === "Check every selected test executed",
+    );
+    const zero = job.steps.findIndex(
+        (step) => step.name === "Run harness-switch tests with a zero reply window",
+    );
+    expect(normal).toBeGreaterThan(-1);
+    expect(zero).toBeGreaterThan(normal);
+    const step = job.steps[zero]!;
+    expect(step.run).toBe("bash scripts/ci/rust-mc-module-lib-run-harness-switch-zero-window.sh");
+    expect(
+        lanes(workflow.jobs)
+            .filter((lane) => lane.job === job && shouldRunStep(step, lane.matrix, false, false))
+            .map((lane) => lane.key),
+    ).toEqual(["rust-mc-module-lib-1"]);
+});
+
 test("matrix substitutions and once-only checks fail closed on unknown workflow syntax", () => {
     expect(expand('bash shard.sh "${{ matrix.shard }}"', { shard: 3 })).toBe('bash shard.sh "3"');
     expect(() => expand("${{ matrix.missing }}", {})).toThrow("Unsupported");

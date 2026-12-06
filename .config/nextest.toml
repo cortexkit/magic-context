@@ -5,6 +5,12 @@ retries = 0
 [profile.ci.junit]
 path = "junit.xml"
 
+[profile.ci-harness-switch-zero-window]
+inherits = "ci"
+
+[profile.ci-harness-switch-zero-window.junit]
+path = "junit.xml"
+
 [profile.ci-windows]
 inherits = "ci"
 status-level = "pass"

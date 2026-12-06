@@ -784,6 +784,12 @@ jobs:
       - name: Check every selected test executed
         if: ${{ !cancelled() }}
         run: bash scripts/ci/rust-mc-module-lib-check-every-selected-test-executed.sh "${{ matrix.shard }}"
+      # The default archive covers all 135 harness-switch tests, so one shard can
+      # run them without rebuilding. If a test is added that only exists with
+      # extra features, add a zero-window run for that feature set too.
+      - name: Run harness-switch tests with a zero reply window
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: bash scripts/ci/rust-mc-module-lib-run-harness-switch-zero-window.sh
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         # The test report is for people reading a failed run. No job downloads it,

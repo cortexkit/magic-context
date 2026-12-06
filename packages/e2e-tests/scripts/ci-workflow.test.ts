@@ -417,8 +417,9 @@ test("Windows checks exactly one partition per test without recompiling library 
 
 test("Windows inherits the unchanged Linux Nextest profile and enables timeout diagnosis", async () => {
     const config = Bun.TOML.parse(await Bun.file(resolve(root, ".config/nextest.toml")).text()) as { profile: Record<string, Record<string, unknown> & { overrides?: Record<string, unknown>[] }>; "test-groups": Record<string, unknown> };
-    expect(Object.keys(config.profile).sort()).toEqual(["ci", "ci-windows"]);
+    expect(Object.keys(config.profile).sort()).toEqual(["ci", "ci-harness-switch-zero-window", "ci-windows"]);
     expect(config.profile.ci).toEqual({ "fail-fast": false, retries: 0, junit: { path: "junit.xml" } });
+    expect(config.profile["ci-harness-switch-zero-window"]).toEqual({ inherits: "ci", junit: { path: "junit.xml" } });
     const { overrides, ...windows } = config.profile["ci-windows"]!;
     expect(windows).toEqual({
         inherits: "ci", "status-level": "pass", "failure-output": "immediate-final", "success-output": "immediate",
