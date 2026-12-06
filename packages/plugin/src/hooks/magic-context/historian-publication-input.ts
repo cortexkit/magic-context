@@ -19,13 +19,16 @@ export function retainHistorianInputDigests(
     chunk: SessionChunk,
     summaries: readonly SummaryRange[],
     expandTools?: ToolExpansionMap,
-): void {
+): boolean {
+    let complete = true;
     for (const { startMessage, endMessage } of summaries) {
         for (let ordinal = startMessage; ordinal <= endMessage; ordinal++) {
             const digest = chunk.inputDigests?.get(ordinal);
             if (digest !== undefined) target.set(ordinal, { digest, expandTools });
+            else complete = false;
         }
     }
+    return complete;
 }
 
 export function createHistorianInputCheck(expected: MessageInputDigests) {
@@ -37,7 +40,14 @@ export function createHistorianInputCheck(expected: MessageInputDigests) {
         }
         return true;
     };
-    return { observe, matches: () => remaining.size === 0 };
+    const firstMismatch = (): number | undefined => {
+        let first: number | undefined;
+        for (const ordinal of remaining.keys()) {
+            if (first === undefined || ordinal < first) first = ordinal;
+        }
+        return first;
+    };
+    return { observe, matches: () => remaining.size === 0, firstMismatch };
 }
 
 export type HistorianInputWindow = {
@@ -68,22 +78,32 @@ export function matchesHistorianInputWindow(
     return matchesRenderedHistorianInput(readRange, start, end, expected, expandTools);
 }
 
-export async function matchesHistorianInputWindows(
+export async function firstMismatchedHistorianInputWindow(
     readRange: ReadHistorianInputRange,
     windows: readonly HistorianInputWindow[],
-): Promise<boolean> {
+): Promise<number> {
     for (const [index, window] of windows.entries()) {
         if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
-        if (!matchesHistorianInputWindow(readRange, window)) return false;
+        if (!matchesHistorianInputWindow(readRange, window)) return index;
     }
-    return true;
+    return -1;
 }
 
-type StagedInput = MessageInputDigests | HistorianInputWindow[];
-const stagedInputDigests = new WeakMap<
-    Database,
-    Map<string, { lastRowId: number; input: StagedInput }>
->();
+type StagedPass = {
+    number: number;
+    firstSequence: number;
+    firstOrdinal: number;
+    lastOrdinal: number;
+    complete: boolean;
+};
+type StagedInput = {
+    digests: MessageInputDigests;
+    windows: HistorianInputWindow[] | null;
+    passes: StagedPass[];
+    keptPassCount?: number;
+};
+type StagedInputRecord = { lastRowId: number; input: StagedInput };
+const stagedInputDigests = new WeakMap<Database, Map<string, StagedInputRecord>>();
 
 function lastStagingRowId(db: Database, sessionId: string): number | undefined {
     return db
@@ -93,25 +113,60 @@ function lastStagingRowId(db: Database, sessionId: string): number | undefined {
         .get(sessionId)?.id;
 }
 
-function loadStagedInput(db: Database, sessionId: string): StagedInput | undefined {
+export function loadStagedHistorianInput(
+    db: Database,
+    sessionId: string,
+    rendered: boolean,
+): StagedInput {
     const previous = stagedInputDigests.get(db)?.get(sessionId);
     // Digests do not survive a restart. Summaries from a different process use
     // the same endpoint and coverage checks as before.
-    if (previous && previous.lastRowId === lastStagingRowId(db, sessionId)) return previous.input;
-    forgetStagedHistorianInput(db, sessionId);
+    if (previous && previous.lastRowId === lastStagingRowId(db, sessionId)) {
+        if ((previous.input.windows !== null) === rendered) return previous.input;
+    } else {
+        forgetStagedHistorianInput(db, sessionId);
+    }
+    return { digests: new Map(), windows: rendered ? [] : null, passes: [] };
 }
 
-export function loadStagedHistorianInput(db: Database, sessionId: string): MessageInputDigests {
-    const input = loadStagedInput(db, sessionId);
-    return input instanceof Map ? input : new Map();
+export function retainStagedHistorianPass(
+    input: StagedInput,
+    number: number,
+    chunk: SessionChunk,
+    summaries: readonly (SummaryRange & { sequence: number })[],
+    expandTools?: ToolExpansionMap,
+): void {
+    const first = summaries[0];
+    const last = summaries.at(-1);
+    if (!first || !last) return;
+    let complete = true;
+    if (input.windows) {
+        input.windows.push(retainHistorianInputWindow(chunk, summaries, expandTools));
+    } else {
+        complete = retainHistorianInputDigests(input.digests, chunk, summaries, expandTools);
+    }
+    // Staging is rewritten each pass, so a row's pass_number records the most
+    // recent write, not the pass that produced the summary.
+    input.passes.push({
+        number,
+        firstSequence: first.sequence,
+        firstOrdinal: first.startMessage,
+        lastOrdinal: last.endMessage,
+        complete,
+    });
+    delete input.keptPassCount;
 }
 
-export function loadStagedHistorianInputWindows(
-    db: Database,
-    sessionId: string,
-): HistorianInputWindow[] {
-    const input = loadStagedInput(db, sessionId);
-    return Array.isArray(input) ? input : [];
+export function stagedPassAtMismatch(input: StagedInput, ordinal: number): number {
+    return input.passes.findIndex(
+        (pass) => pass.firstOrdinal <= ordinal && ordinal <= pass.lastOrdinal,
+    );
+}
+
+export function resumedHistorianPassCount(input: StagedInput, storedCount: number): number {
+    // Kept rows are left untouched. After a restart their pass numbers still
+    // describe the last staging write; the message offset still comes from the kept rows.
+    return input.keptPassCount ?? storedCount;
 }
 
 export function rememberStagedHistorianInput(
@@ -158,17 +213,66 @@ export function discardStaleRecompInput(
     sessionId: string,
     leaseHolderId: string,
     countMismatch: () => boolean,
+    input: StagedInput,
+    failingIndex: number,
 ): string {
-    return db
+    let kept: { lastRowId: number; pass: StagedPass; failingPass: StagedPass } | undefined;
+    let cleared = false;
+    const message = db
         .transaction(() => {
             if (!isCompartmentLeaseHeld(db, sessionId, leaseHolderId)) {
                 return "## Magic Recomp — Skipped\n\nThe rebuild no longer holds its publication lease. No history was replaced.";
             }
-            clearRecompStaging(db, sessionId);
-            forgetStagedHistorianInput(db, sessionId);
+            const first = input.passes[0];
+            const preceding = input.passes[failingIndex - 1];
+            const failingPass = input.passes[failingIndex];
+            const record = stagedInputDigests.get(db)?.get(sessionId);
+            let keptCount = 0;
+            // A pass is kept when every message its staged summaries cover still
+            // matches. Lookahead belongs to the later pass that summarizes it.
+            if (
+                first?.number === 1 &&
+                preceding &&
+                failingPass &&
+                input.passes.slice(0, failingIndex).every((pass) => pass.complete) &&
+                record?.input === input &&
+                record.lastRowId === lastStagingRowId(db, sessionId)
+            ) {
+                db.prepare(
+                    "DELETE FROM recomp_compartments WHERE session_id = ? AND sequence >= ?",
+                ).run(sessionId, failingPass.firstSequence);
+                // Facts were overwritten by the discarded passes. No earlier list survives.
+                db.prepare("DELETE FROM recomp_facts WHERE session_id = ?").run(sessionId);
+                const lastRowId = lastStagingRowId(db, sessionId);
+                if (lastRowId !== undefined) {
+                    kept = { lastRowId, pass: preceding, failingPass };
+                    keptCount = failingPass.firstSequence - first.firstSequence;
+                }
+            }
+            if (!kept) {
+                clearRecompStaging(db, sessionId);
+                cleared = true;
+            }
             const failed = countMismatch();
             if (failed) incrementHistorianFailure(db, sessionId, HISTORIAN_INPUT_CHANGED);
-            return `## Magic Recomp — ${failed ? "Failed" : "Deferred"}\n\n${HISTORIAN_INPUT_CHANGED} Your current history is unchanged. Run /ctx-recomp again to read the current messages.`;
+            const next =
+                keptCount > 0
+                    ? `Kept ${keptCount} rebuilt ${keptCount === 1 ? "summary" : "summaries"} staged; your current history is unchanged, and running /ctx-recomp again with the same arguments continues from there.`
+                    : "Your current history is unchanged. Run /ctx-recomp again to read the current messages.";
+            return `## Magic Recomp — ${failed ? "Failed" : "Deferred"}\n\n${HISTORIAN_INPUT_CHANGED} ${next}`;
         })
         .immediate();
+    if (kept) {
+        const { lastRowId, pass, failingPass } = kept;
+        for (const ordinal of input.digests.keys()) {
+            if (ordinal >= failingPass.firstOrdinal) input.digests.delete(ordinal);
+        }
+        input.windows?.splice(failingIndex);
+        input.passes.splice(failingIndex);
+        input.keptPassCount = pass.number;
+        stagedInputDigests.get(db)?.set(sessionId, { lastRowId, input });
+    } else if (cleared) {
+        forgetStagedHistorianInput(db, sessionId);
+    }
+    return message;
 }

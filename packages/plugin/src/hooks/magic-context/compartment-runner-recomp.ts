@@ -62,13 +62,13 @@ import {
     beginHistorianInputAttempt,
     createHistorianInputCheck,
     discardStaleRecompInput,
+    firstMismatchedHistorianInputWindow,
     forgetStagedHistorianInput,
     loadStagedHistorianInput,
-    loadStagedHistorianInputWindows,
-    matchesHistorianInputWindows,
     rememberStagedHistorianInput,
-    retainHistorianInputDigests,
-    retainHistorianInputWindow,
+    resumedHistorianPassCount,
+    retainStagedHistorianPass,
+    stagedPassAtMismatch,
 } from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
 import {
@@ -439,20 +439,21 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         let candidateFacts: Array<{ category: string; content: string }> =
             existingStaging?.facts ?? [];
         let offset = existingStaging ? existingStaging.lastEndMessage + 1 : 1;
-        let passCount = existingStaging?.passCount ?? 0;
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
         let hadModelFailureOrBudgetReduction = false;
         const resumed = existingStaging !== null;
         const readPublicationInput = deps.readRecompPublicationInput;
-        const inputWindows = readPublicationInput
-            ? loadStagedHistorianInputWindows(db, sessionId)
-            : null;
-        const expectedInput = inputWindows ? new Map() : loadStagedHistorianInput(db, sessionId);
+        const stagedInput = loadStagedHistorianInput(db, sessionId, !!readPublicationInput);
+        const initialPassCount = resumedHistorianPassCount(
+            stagedInput,
+            existingStaging?.passCount ?? 0,
+        );
+        let passCount = initialPassCount;
         const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
         async function checkPromotionInput(end: number) {
-            const inputCheck = createHistorianInputCheck(expectedInput);
+            const inputCheck = createHistorianInputCheck(stagedInput.digests);
             const tagKeys =
                 end > 0
                     ? await getRawSessionTagKeysThrough(sessionId, end, {
@@ -460,28 +461,36 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                           onMessage: inputCheck.observe,
                       })
                     : null;
-            const matches =
-                inputWindows && readPublicationInput
-                    ? await matchesHistorianInputWindows(readPublicationInput, inputWindows)
-                    : inputCheck.matches();
-            return matches
-                ? { ok: true as const, tagKeys }
-                : {
-                      ok: false as const,
-                      message: discardStaleRecompInput(
-                          db,
-                          sessionId,
-                          leaseHolderId,
-                          countInputMismatch,
-                      ),
-                  };
+            let failingIndex: number;
+            if (stagedInput.windows && readPublicationInput) {
+                failingIndex = await firstMismatchedHistorianInputWindow(
+                    readPublicationInput,
+                    stagedInput.windows,
+                );
+                if (failingIndex < 0) return { ok: true as const, tagKeys };
+            } else {
+                const mismatch = inputCheck.firstMismatch();
+                if (mismatch === undefined) return { ok: true as const, tagKeys };
+                failingIndex = stagedPassAtMismatch(stagedInput, mismatch);
+            }
+            return {
+                ok: false as const,
+                message: discardStaleRecompInput(
+                    db,
+                    sessionId,
+                    leaseHolderId,
+                    countInputMismatch,
+                    stagedInput,
+                    failingIndex,
+                ),
+            };
         }
 
         if (resumed) {
             await sendStatusNotification(
                 client,
                 sessionId,
-                `## Magic Recomp — Resumed\n\nFound ${existingStaging.compartments.length} staged compartment(s) from ${existingStaging.passCount} previous pass(es), covering messages 1-${existingStaging.lastEndMessage}. Resuming from message ${offset}.`,
+                `## Magic Recomp — Resumed\n\nFound ${existingStaging.compartments.length} staged compartment(s) from ${initialPassCount} previous pass(es), covering messages 1-${existingStaging.lastEndMessage}. Resuming from message ${offset}.`,
                 notifParams(),
             );
         }
@@ -546,7 +555,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     passAttempt === 1 &&
                     !hadModelFailureOrBudgetReduction &&
                     resumed &&
-                    passCount === existingStaging.passCount,
+                    passCount === initialPassCount,
             });
             if (promoted === "would-shrink" || promoted === "discarded") {
                 const detail = renderUserFacingFailure(failure, "markdown", {
@@ -744,7 +753,9 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 protectedTailStart,
                 {
                     expandTools: deps.historianExpandTools,
-                    captureInputDigests: inputWindows ? "rendered" : harnessOwnsOpenCodeStore(),
+                    captureInputDigests: stagedInput.windows
+                        ? "rendered"
+                        : harnessOwnsOpenCodeStore(),
                 },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
@@ -992,23 +1003,14 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 forgetStagedHistorianInput(db, sessionId);
                 return STAGING_REMOVED;
             }
-            if (inputWindows) {
-                inputWindows.push(
-                    retainHistorianInputWindow(
-                        chunk,
-                        validatedPass.compartments,
-                        deps.historianExpandTools,
-                    ),
-                );
-            } else {
-                retainHistorianInputDigests(
-                    expectedInput,
-                    chunk,
-                    validatedPass.compartments,
-                    deps.historianExpandTools,
-                );
-            }
-            rememberStagedHistorianInput(db, sessionId, inputWindows ?? expectedInput);
+            retainStagedHistorianPass(
+                stagedInput,
+                passCount,
+                chunk,
+                validatedPass.compartments,
+                deps.historianExpandTools,
+            );
+            rememberStagedHistorianInput(db, sessionId, stagedInput);
 
             offset = nextOffset;
             emitProgress();

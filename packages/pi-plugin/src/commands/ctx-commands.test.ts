@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import {
 	getCompartments,
+	getRecompPartialRange,
 	getRecompStaging,
 	replaceAllCompartmentState,
 } from "@magic-context/core/features/magic-context/compartment-storage";
@@ -1327,6 +1328,155 @@ describe("Pi Magic Context commands", () => {
 					"Test history",
 				]);
 			}
+		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
+	it.each([
+		{ name: "full", changed: 7, kept: 6, starts: [1, 3, 5, 7, 9, 11] },
+		{ name: "first pass", changed: 1, kept: 0, starts: [1, 3, 5, 7, 9, 11] },
+		{
+			name: "shifted position",
+			removed: 6,
+			kept: 4,
+			starts: [1, 3, 5, 7, 9, 11],
+		},
+		{
+			name: "range",
+			args: "3-12",
+			changed: 9,
+			kept: 7,
+			starts: [3, 5, 7, 9, 11],
+		},
+		{ name: "stopped", stopAt: 9, changed: 5, kept: 4, starts: [1, 3, 5, 7] },
+	])("cuts and resumes at the verified pass boundary through /ctx-recomp ($name)", async (scenario) => {
+		const db = createDb();
+		const sessionId = `ses-recomp-prefix-${scenario.name.replaceAll(" ", "-")}`;
+		const ctx = createCtx(sessionId, 22);
+		const entries = ctx.sessionManager.getBranch?.() as Array<{
+			message: { content: unknown };
+		}>;
+		const { pi, handlers, sent } = createMockPi();
+		const readStaging = () =>
+			db
+				.prepare(
+					"SELECT * FROM recomp_compartments WHERE session_id = ? ORDER BY sequence",
+				)
+				.all(sessionId);
+		const starts: number[] = [];
+		let beforeCheck: unknown[] = [];
+		let changeOnCheck = false;
+		let resumed = false;
+		ctx.sessionManager.getBranch = () => {
+			if (changeOnCheck) {
+				beforeCheck = readStaging();
+				changeOnCheck = false;
+				if (scenario.removed) entries.splice(scenario.removed - 1, 1);
+				if (scenario.changed)
+					entries[scenario.changed - 1].message.content = "Edited input";
+			}
+			return entries;
+		};
+		try {
+			if (scenario.args) {
+				replaceAllCompartmentState(
+					db,
+					sessionId,
+					[
+						[1, 2],
+						[3, 12],
+						[13, 14],
+					].map(([start, end], sequence) => ({
+						sequence,
+						startMessage: start,
+						endMessage: end,
+						startMessageId: `m${start}`,
+						endMessageId: `m${end}`,
+						title: "Original",
+						content: "Published before the rebuild",
+					})),
+					[],
+				);
+			}
+			const original = getCompartments(db, sessionId);
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						const match = userMessage.match(/Messages (\d+)-(\d+):/);
+						if (!match)
+							throw new Error("historian did not receive a raw range");
+						const start = Number(match[1]);
+						const end = Math.min(Number(match[2]), start + 1);
+						starts.push(start);
+						if (!resumed && (end === 12 || start === scenario.stopAt))
+							changeOnCheck = true;
+						return {
+							ok: true,
+							assistantText:
+								!resumed && start === scenario.stopAt
+									? "Invalid history response"
+									: `<output>${Array.from(
+											{ length: end - start + 1 },
+											(_, i) => {
+												const n = start + i;
+												return `<compartment start="${n}" end="${n}" title="Summary ${n}"><p1>Covered ${n}.</p1></compartment>`;
+											},
+										).join(
+											"",
+										)}<unprocessed_from>${end + 1}</unprocessed_from></output>`,
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: 10_000,
+			});
+			const run = async () => {
+				const args = scenario.args ?? "";
+				await handlers.get("ctx-recomp")?.(args, ctx);
+				await handlers.get("ctx-recomp")?.(args, ctx);
+				await awaitInFlightRecomps(sessionId);
+			};
+			await run();
+			expect([...new Set(starts)]).toEqual(
+				scenario.stopAt
+					? [...scenario.starts, scenario.stopAt]
+					: scenario.starts,
+			);
+			expect(sent.at(-1)?.data.text).toStartWith("## Magic Recomp — Deferred");
+			expect(getCompartments(db, sessionId)).toEqual(original);
+			expect(beforeCheck).toHaveLength(
+				scenario.stopAt ? 8 : scenario.args ? 11 : 12,
+			);
+			expect(readStaging()).toEqual(beforeCheck.slice(0, scenario.kept));
+			if (!scenario.kept) {
+				expect(sent.at(-1)?.data.text).toBe(
+					"## Magic Recomp — Deferred\n\nRaw history changed while the historian was running. Your current history is unchanged. Run /ctx-recomp again to read the current messages.",
+				);
+				return;
+			}
+			expect(sent.at(-1)?.data.text).toContain(
+				`Kept ${scenario.kept - (scenario.args ? 1 : 0)} rebuilt summaries`,
+			);
+			if (scenario.args)
+				expect(getRecompPartialRange(db, sessionId)).toEqual({
+					start: 3,
+					end: 12,
+				});
+			starts.length = 0;
+			resumed = true;
+			await run();
+			expect(starts).toEqual(
+				[1, 3, 5, 7, 9, 11].filter((start) => start > scenario.kept),
+			);
+			expect(sent.at(-1)?.data.text).toContain(
+				scenario.args ? "Partial Complete" : "— Complete",
+			);
+			expect(readStaging()).toEqual([]);
 		} finally {
 			consumeDeferredHistoryRefresh(sessionId);
 			consumeDeferredMaterialization(sessionId);

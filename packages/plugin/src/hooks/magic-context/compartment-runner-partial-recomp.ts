@@ -41,13 +41,13 @@ import {
     beginHistorianInputAttempt,
     createHistorianInputCheck,
     discardStaleRecompInput,
+    firstMismatchedHistorianInputWindow,
     forgetStagedHistorianInput,
     loadStagedHistorianInput,
-    loadStagedHistorianInputWindows,
-    matchesHistorianInputWindows,
     rememberStagedHistorianInput,
-    retainHistorianInputDigests,
-    retainHistorianInputWindow,
+    resumedHistorianPassCount,
+    retainStagedHistorianPass,
+    stagedPassAtMismatch,
 } from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
 import {
@@ -250,10 +250,8 @@ export async function executePartialRecompInternal(
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
         const readPublicationInput = deps.readRecompPublicationInput;
-        const inputWindows = readPublicationInput
-            ? loadStagedHistorianInputWindows(db, sessionId)
-            : null;
-        const expectedInput = inputWindows ? new Map() : loadStagedHistorianInput(db, sessionId);
+        const stagedInput = loadStagedHistorianInput(db, sessionId, !!readPublicationInput);
+        passCount = resumedHistorianPassCount(stagedInput, passCount);
         const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
         await sendStatusNotification(
@@ -322,11 +320,12 @@ export async function executePartialRecompInternal(
             // Save a final staging pass containing prior + new + tail. Promote
             // replaces the real tables atomically with this set.
             saveRecompStagingPass(db, sessionId, passCount + 1, merged, stagedFacts);
-            if (expectedInput.size > 0) rememberStagedHistorianInput(db, sessionId, expectedInput);
+            if (stagedInput.digests.size > 0)
+                rememberStagedHistorianInput(db, sessionId, stagedInput);
             wroteStaging = true;
             // The rewrite assigns new row IDs even if promotion fails. Keep the
             // rendered input bound to those rows so a same-process retry checks it.
-            if (inputWindows) rememberStagedHistorianInput(db, sessionId, inputWindows);
+            if (stagedInput.windows) rememberStagedHistorianInput(db, sessionId, stagedInput);
             // Read the flags from the live flanks, including on resume: the staging
             // tables describe the replacement summaries, not their live row metadata.
             const carriedRows = new Map([
@@ -439,7 +438,9 @@ export async function executePartialRecompInternal(
                 snapEnd + 1, // exclusive upper bound — readSessionChunk stops before this ordinal
                 {
                     expandTools: deps.historianExpandTools,
-                    captureInputDigests: inputWindows ? "rendered" : harnessOwnsOpenCodeStore(),
+                    captureInputDigests: stagedInput.windows
+                        ? "rendered"
+                        : harnessOwnsOpenCodeStore(),
                 },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
@@ -551,23 +552,14 @@ export async function executePartialRecompInternal(
 
             saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, stagedFacts);
             wroteStaging = true;
-            if (inputWindows) {
-                inputWindows.push(
-                    retainHistorianInputWindow(
-                        chunk,
-                        validatedPass.compartments,
-                        deps.historianExpandTools,
-                    ),
-                );
-            } else {
-                retainHistorianInputDigests(
-                    expectedInput,
-                    chunk,
-                    validatedPass.compartments,
-                    deps.historianExpandTools,
-                );
-            }
-            rememberStagedHistorianInput(db, sessionId, inputWindows ?? expectedInput);
+            retainStagedHistorianPass(
+                stagedInput,
+                passCount,
+                chunk,
+                validatedPass.compartments,
+                deps.historianExpandTools,
+            );
+            rememberStagedHistorianInput(db, sessionId, stagedInput);
 
             const nextOffset =
                 (validatedPass.compartments?.[validatedPass.compartments.length - 1]?.endMessage ??
@@ -579,18 +571,37 @@ export async function executePartialRecompInternal(
         }
 
         // ── Final promote ──────────────────────────────────────────────────
-        if (inputWindows && readPublicationInput) {
-            if (!(await matchesHistorianInputWindows(readPublicationInput, inputWindows))) {
-                return discardStaleRecompInput(db, sessionId, leaseHolderId, countInputMismatch);
+        if (stagedInput.windows && readPublicationInput) {
+            const failingIndex = await firstMismatchedHistorianInputWindow(
+                readPublicationInput,
+                stagedInput.windows,
+            );
+            if (failingIndex >= 0) {
+                return discardStaleRecompInput(
+                    db,
+                    sessionId,
+                    leaseHolderId,
+                    countInputMismatch,
+                    stagedInput,
+                    failingIndex,
+                );
             }
-        } else if (expectedInput.size > 0) {
-            const inputCheck = createHistorianInputCheck(expectedInput);
+        } else if (stagedInput.digests.size > 0) {
+            const inputCheck = createHistorianInputCheck(stagedInput.digests);
             await visitRawSessionMessagesAsync(sessionId, snapStart, snapEnd, inputCheck.observe, {
                 pageSize: RAW_SESSION_TAG_KEY_PAGE_SIZE,
                 yieldBetweenPages: true,
             });
-            if (!inputCheck.matches()) {
-                return discardStaleRecompInput(db, sessionId, leaseHolderId, countInputMismatch);
+            const mismatch = inputCheck.firstMismatch();
+            if (mismatch !== undefined) {
+                return discardStaleRecompInput(
+                    db,
+                    sessionId,
+                    leaseHolderId,
+                    countInputMismatch,
+                    stagedInput,
+                    stagedPassAtMismatch(stagedInput, mismatch),
+                );
             }
         }
         if (!isCompartmentLeaseHeld(db, sessionId, leaseHolderId)) {
