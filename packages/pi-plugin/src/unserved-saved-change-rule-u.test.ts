@@ -99,12 +99,7 @@ function track(db: {
 			);
 	};
 	const exec = db.exec.bind(db);
-	let beginBusy = 0;
 	db.exec = ((sql: string) => {
-		if (beginBusy > 0 && /^\s*BEGIN IMMEDIATE/i.test(sql)) {
-			beginBusy--;
-			throw busyError();
-		}
 		note(sql, []);
 		return exec(sql);
 	}) as never;
@@ -142,13 +137,6 @@ function track(db: {
 			} finally {
 				fault = "none";
 			}
-		},
-		/** The next `n` BEGIN IMMEDIATE statements meet a busy store (the realistic busy point of a head write). */
-		busyBegins(n: number) {
-			beginBusy = n;
-		},
-		busyBeginsLeft() {
-			return beginBusy;
 		},
 	};
 }
@@ -463,9 +451,11 @@ for (const host of HOSTS)
 		}, 60_000);
 
 // A permitted pass that does not hold (the kept signed block is a completed
-// turn), memory changed, and the head write's BEGIN IMMEDIATE meets a busy
-// store: the head that goes out differs from the served one, so the kept
-// thinking goes.
+// turn): a memory was added and a pass deferred once, then the pass at 82% or 94%
+// meets a busy store at the head's counter write inside the m[1] soft-refresh
+// transaction. The refresh rolls back and the head the request sends is
+// rendered without being saved, so it differs from the served head and the
+// kept thinking must go.
 for (const host of HOSTS)
 	for (const usage of [82, 94])
 		test(`${host}: a permitted unheld pass whose head write meets a busy store keeps no thinking behind a changed head (${usage}%)`, async () => {
@@ -477,15 +467,66 @@ for (const host of HOSTS)
 					1600,
 					true,
 				);
-				changeMemory(s.f, "a directive for the permitted pass");
-				s.w.busyBegins(1);
+				// A new memory without an epoch bump: no fold is due, and the next
+				// m[1] soft refresh picks it up.
+				insertMemory(s.f.db, {
+					projectPath: project(),
+					category: "USER_DIRECTIVES",
+					content: "a directive for the permitted pass",
+				} as never);
+				const deferred = await capturePass(s.f, 0, s.history, opus);
+				expect(deferred.out).not.toBeNull();
+				// The fault hits the first counter write made inside a head write.
+				let inHead = 0;
+				let headRaises = 0;
+				const headOriginal = rec.raiseForHeadWrite;
+				const raiseOriginal = rec.raiseRewriteEpoch;
+				const headSpy = spyOn(rec, "raiseForHeadWrite").mockImplementation(((
+					...a: Parameters<typeof headOriginal>
+				) => {
+					inHead++;
+					try {
+						return headOriginal(...a);
+					} finally {
+						inHead--;
+					}
+				}) as never);
+				const raiseSpy = spyOn(rec, "raiseRewriteEpoch").mockImplementation(((
+					...a: Parameters<typeof raiseOriginal>
+				) => {
+					if (inHead > 0 && headRaises++ === 0)
+						throw new Error("SQLITE_BUSY: the head's counter write");
+					return raiseOriginal(...a);
+				}) as never);
 				const p = await capturePass(s.f, usage, s.history, opus);
-				const busyHit = s.w.busyBeginsLeft() === 0;
-				s.w.busyBegins(0);
+				raiseSpy.mockRestore();
+				headSpy.mockRestore();
 				const next = await capturePass(s.f, usage, s.history, opus);
-				expect(busyHit).toBe(true);
+				expect(headRaises).toBeGreaterThan(0);
+				expect(p.threw).toBe("");
 				expect(gaProblem(s.birth, p.out, s.sig)).toBeNull();
 				expect(gaProblem(s.birth, next.out, s.sig)).toBeNull();
+			} finally {
+				runCleanups();
+			}
+		}, 60_000);
+
+// The same permitted pass without the busy store: the head change is saved,
+// the pass's own lanes remove the thinking behind it, and the final head
+// check stays silent (no second removal, no extra rewrite declaration).
+for (const host of HOSTS)
+	for (const usage of [0, 82])
+		test(`${host}: a permitted unheld pass whose head change is saved is left to its own lanes (${usage}%)`, async () => {
+			try {
+				const s = await setup(host, `u4-saved-head-${usage}`, opus, 1600, true);
+				changeMemory(s.f, "a directive for the permitted pass");
+				const p = await capturePass(s.f, usage, s.history, opus);
+				expect(p.threw).toBe("");
+				expect(p.permitted).toBe(true);
+				expect(
+					p.logs.session.some((l) => /history head sent differs/.test(l)),
+				).toBe(false);
+				expect(gaProblem(s.birth, p.out, s.sig)).toBeNull();
 			} finally {
 				runCleanups();
 			}

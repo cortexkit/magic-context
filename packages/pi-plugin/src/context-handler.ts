@@ -10775,6 +10775,23 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			})
 		)
 			return;
+		// A permitted pass that does not hold its signed thinking is checked only
+		// when the head this request sends is not the head the store holds after
+		// the pass's head step (the head write failed, or a fallback or a soft
+		// refresh was not saved). When the head change was saved, the pass's own
+		// lanes remove the thinking behind it, and this check has nothing to add.
+		if (isCacheBustingPass && !protectedSignedPrefix && sent) {
+			const stored = getOrCreateSessionMeta(args.db, args.sessionId);
+			if (
+				servedPrefixMatches({
+					messages: (args.messages as unknown[]).slice(end - 2, end),
+					m0Text: stored.cachedM0Bytes?.toString(),
+					m1Text: stored.cachedM1Bytes?.toString(),
+					muralDataUrl: stored.cachedM0MuralDataUrl,
+				})
+			)
+				return;
+		}
 		if (args.sideTurn) {
 			// A side turn removes the thinking from its own request only.
 			sideTurnSentHeadChanged = true;
