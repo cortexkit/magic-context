@@ -22,6 +22,7 @@ import {
 	piRichTextRowBytesKeys,
 	piRichTextRowDigest,
 } from "./rich-text-sent-bytes-pi";
+import * as settleTime from "./rich-text-settle-time-pi";
 import {
 	forgetPiRichTextSettleStateForTests,
 	notePiRichTextRowBytes,
@@ -228,8 +229,8 @@ describe("T is stored before the first settle (a failed write settles nothing)",
 			const session = "rich-t-locked";
 			const messages = [plainRich(at(1)), reply(at(2)), plainRich(at(3))];
 			const f = fixture(session, messages, opus, {}, true, path);
-			await f.pass(0, withoutRichText(messages.slice(0, 1)));
-			expect(thinkingOf(await f.pass(0, withoutRichText(messages)))).toEqual([
+			await olderBuildPass(f, messages.slice(0, 1));
+			expect(thinkingOf(await olderBuildPass(f, messages))).toEqual([
 				`THINK${at(2)}`,
 			]);
 			armed = true;
@@ -384,13 +385,11 @@ describe("a replay moves T", () => {
 	});
 });
 
-// A restart loses the replay mark. In the tested restart (the handler's
-// session state gone, as in a new process) the first main pass after it
-// strips every kept signed block on a prefix-bound model, as the first pass of
-// a session does, so the lost mark leaves no thinking behind the changed row.
-// A side pass does not: if the first pass after the restart is a side pass,
-// it settles the replayed row and keeps the thinking produced behind its host
-// form (the stated limit; the provider can reject that one side request).
+// A restart loses the replay mark and the record of sent bytes. The first
+// pass after it, main or side, has no record of its own and compares the
+// request it is about to send with the saved request: the replayed turn's
+// reply was produced behind a resent request that was not captured, so its
+// thinking is not vouched for and is removed in that pass.
 describe("the replay mark across a restart", () => {
 	test("main pass: T is not moved, and the first pass after the restart keeps no old signed thinking", async () => {
 		const session = "rich-replay-restart";
@@ -404,7 +403,10 @@ describe("the replay mark across a restart", () => {
 		expect(await f.check(out)).toBeDefined();
 	});
 
-	test("stated limit: a side pass first after the restart keeps the replayed turn's thinking behind the settled row; the next main pass removes it", async () => {
+	// This sequence was a stated limit (the side pass kept the thinking and
+	// the provider could reject that one request) until the first pass of a
+	// process compared with the saved request; the limit is withdrawn.
+	test("a side pass first after the restart removes the replayed turn's thinking for its own request", async () => {
 		const session = "rich-replay-restart-side";
 		const { f, messages } = await replayAfterT(session);
 		f.restart();
@@ -412,9 +414,9 @@ describe("the replay mark across a restart", () => {
 		const side = await f.pass(0, withSideTurn(messages, at(42)));
 		expect(settledAt(f, session)).toBe(at(10));
 		expect("richText" in rowAt(side, at(31))).toBe(false);
-		expect(thinkingOf(side)).toContain(`THINK${at(40)}`);
+		expect(thinkingOf(side)).not.toContain(`THINK${at(40)}`);
 		const main = await f.pass(0, messages);
-		expect(thinkingOf(main)).toEqual([]);
+		expect(thinkingOf(main)).not.toContain(`THINK${at(40)}`);
 		expect(await f.check(main)).toBeDefined();
 	});
 });
@@ -701,3 +703,19 @@ describe("the record of the bytes each rich row was last sent with", () => {
 		}
 	});
 });
+
+// A pass of a build before the settle step: the rows go out as Oh My Pi holds
+// them (rich copy included) and nothing is settled.
+async function olderBuildPass(
+	f: ReturnType<typeof fixture>,
+	messages: Message[],
+): Promise<Message[]> {
+	const older = spyOn(settleTime, "decidePiRichTextSettle").mockImplementation(
+		() => ({ settle: false, settledAt: undefined, firstAfterUnsettled: false }),
+	);
+	try {
+		return await f.pass(0, messages);
+	} finally {
+		older.mockRestore();
+	}
+}

@@ -8,6 +8,11 @@ import {
 	type Message,
 	runCleanups,
 } from "../../pi-plugin/src/__tests__/kept-call-fixture";
+import {
+	hostRichText,
+	hostView,
+	contentText as viewContentText,
+} from "../../pi-plugin/src/__tests__/rich-text-host-view";
 import { piEncodeChainTail } from "../../pi-plugin/src/pi-dispatch-chain-tail";
 import { piChainDeltaMismatch } from "../../pi-plugin/src/pi-dispatch-rich-text-row";
 import {
@@ -292,6 +297,141 @@ describe.if(richHost)(`Oh My Pi ${hostVersion} rich-text user rows`, () => {
 					}
 		}
 		console.info(`plain lists compared on ${hostVersion}: ${cases}`);
+	});
+
+	test("the test host view equals the installed formatter and conversion on the full table of atom kinds", () => {
+		// The view the plugin's unit and generated tests compare with
+		// (pi-plugin src/__tests__/rich-text-host-view.ts) must be the host's own
+		// rendering, element by element, with the steering envelope.
+		const kinds: Record<string, unknown> = {
+			mention: {
+				type: "mention",
+				url: "issue://42",
+				category: "vcs",
+				label: "#42",
+			},
+			"agent mention": {
+				type: "mention",
+				url: "agent://reviewer",
+				category: "agent",
+				label: "reviewer",
+				agent: "reviewer",
+			},
+			skill: { type: "skill", name: "probe-skill" },
+			"unbound model": {
+				type: "model",
+				selector: "anthropic/claude-made-up",
+				name: "Claude Made Up",
+			},
+			"model without selector": { type: "model", name: "None" },
+			"bound model": {
+				type: "model",
+				selector: "anthropic/claude-made-up",
+				agent: "m2",
+				name: 'Claude "Made" <Up> & co\nnext',
+			},
+			"model bound to an unnumbered agent": {
+				type: "model",
+				selector: "x/y",
+				agent: "reviewer",
+				name: "Y",
+			},
+			markdown: { type: "md", data: "**bold**" },
+			image: { type: "image", n: 1, ref: 7, dims: { w: 640, h: 480 } },
+			"image without ref": { type: "image", n: 3 },
+			"linked image": { type: "image", n: 2, ref: 8, link: "/tmp/made-up.png" },
+			video: { type: "video", n: 3, ref: 9, dims: { w: 320, h: 200 } },
+			"linked video": { type: "video", n: 4, link: "/tmp/made up.mp4" },
+			"wrapped paste": {
+				type: "paste",
+				n: 4,
+				ref: 10,
+				wrapped: true,
+				content: "PASTE_1\nPASTE_2",
+			},
+			"wrapped paste holding atoms": {
+				type: "paste",
+				n: 6,
+				wrapped: true,
+				content: ["see ", { type: "skill", name: "inner" }, [" and "]],
+			},
+			"unwrapped paste": {
+				type: "paste",
+				n: 5,
+				ref: 11,
+				wrapped: false,
+				content: "INLINE PASTE",
+			},
+			"named secret": { type: "secret", id: "made-up-key" },
+			"reference-only secret": { type: "secret", id: "", ref: "abc" },
+			"unknown kind": { type: "future-kind", id: "future", data: "body" },
+		};
+		const norm = (message: unknown) => {
+			const row = message as { role?: unknown; content?: unknown };
+			return {
+				role: row.role,
+				text: viewContentText(row as Message),
+				images: Array.isArray(row.content)
+					? (row.content as { type?: string }[]).filter(
+							(part) => part?.type === "image",
+						)
+					: [],
+			};
+		};
+		let cases = 0;
+		for (const [kind, atom] of Object.entries(kinds)) {
+			for (const list of [
+				["A ", atom, " B"],
+				[atom],
+				[atom, atom],
+				["", [atom, ["x"]], ""],
+			]) {
+				expect({ kind, text: hostRichText(list) }).toEqual({
+					kind,
+					text: fmt.richTextToLlmText(list),
+				});
+				for (const steering of [false, true])
+					for (const [images, string] of [
+						[0, true],
+						[0, false],
+						[1, false],
+					] as const) {
+						const message = stored(list, images, string, steering);
+						const host = convertToLlm(
+							wrapSteering(structuredClone([message])),
+							MODELS["openai-codex-responses"],
+						);
+						expect({ kind, rows: hostView([message]).map(norm) }).toEqual({
+							kind,
+							rows: host.map(norm),
+						});
+						cases += 1;
+					}
+			}
+		}
+		// Messages without a rich copy: the steering envelope, string and parts.
+		for (const content of [
+			"typed",
+			"",
+			[{ type: "text", text: "one" }, png, { type: "text", text: "two" }],
+			[png],
+		])
+			for (const steering of [false, true]) {
+				const message = {
+					role: "user",
+					content,
+					attribution: "user",
+					timestamp: 1,
+					...(steering ? { steering: true } : {}),
+				};
+				const host = convertToLlm(
+					wrapSteering(structuredClone([message])),
+					MODELS["openai-codex-responses"],
+				);
+				expect(hostView([message]).map(norm)).toEqual(host.map(norm));
+				cases += 1;
+			}
+		console.info(`host view compared with Oh My Pi ${hostVersion}: ${cases}`);
 	});
 
 	test("a secret value typed in a plain string is hidden the same way on both paths", () => {

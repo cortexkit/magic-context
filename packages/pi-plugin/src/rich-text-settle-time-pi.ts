@@ -130,6 +130,14 @@ export function notePiRichTextRowBytes(
 	state.bytesRecorded = true;
 }
 
+/** Whether a served main request of this process recorded its rows' bytes. */
+export function piRichTextBytesRecorded(
+	db: Database,
+	sessionId: string,
+): boolean {
+	return sessionState(db, sessionId).bytesRecorded === true;
+}
+
 /**
  * Whether a rich row is about to be sent with other bytes than the last
  * served main request sent it with (see notePiRichTextRowBytes). With no

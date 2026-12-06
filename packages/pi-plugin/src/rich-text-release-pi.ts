@@ -1,5 +1,6 @@
 import { isPrefixBoundThinkingModel } from "@magic-context/core/features/magic-context/overflow-detection";
 import { applyPiProactiveThinkingStrip } from "./provider-error-recovery-pi";
+import { releasePiRichTextFirstPass } from "./rich-text-first-pass-pi";
 import { asRecord, piUserRowFromRichText } from "./rich-text-parts-pi";
 import {
 	deletePiRichTextOfDroppedRows,
@@ -18,6 +19,7 @@ import {
 import {
 	notePiRichTextRowBytes,
 	type PiRichTextSettleDecision,
+	piRichTextBytesRecorded,
 	piRichTextRowBytesChanged,
 } from "./rich-text-settle-time-pi";
 
@@ -160,6 +162,10 @@ export function finishPiRichTextRows(args: {
 	log: (line: string) => void;
 	/** The store's message tag numbers of the row at an index (piRichTextRowDropped). */
 	ownTags?: (index: number) => ReadonlySet<number> | undefined;
+	/** The session's stored settle time T, whatever this pass decided. */
+	storedSettledAt?: number;
+	/** The messages of the persisted last-good request, if there is one. */
+	savedRequest?: () => readonly unknown[] | undefined;
 }): { busted: boolean; record: () => void } {
 	// Rows that already lost the field before this step (see
 	// piRichTextRowsWithoutField) count in the record of sent bytes and in
@@ -234,7 +240,23 @@ export function finishPiRichTextRows(args: {
 			hostForm,
 		};
 	});
-	const flips = piRichTextRowBytesChanged(args.db, args.sessionId, rows);
+	// The first pass of this process on a session that settled rich rows
+	// (T is stored) or was served before (a saved request exists): the saved
+	// request vouches for the kept thinking (rich-text-first-pass-pi.ts) in
+	// place of the rule for a process without a record. This step runs only
+	// for a pass with rich-text rows, so sessions without them are not
+	// affected.
+	const saved =
+		args.savedRequest !== undefined &&
+		!piRichTextBytesRecorded(args.db, args.sessionId)
+			? args.savedRequest()
+			: undefined;
+	const firstOfProcess =
+		args.savedRequest !== undefined &&
+		!piRichTextBytesRecorded(args.db, args.sessionId) &&
+		(args.storedSettledAt !== undefined || saved !== undefined);
+	const flips =
+		!firstOfProcess && piRichTextRowBytesChanged(args.db, args.sessionId, rows);
 	const released = releasePiRichTextThinkingAtEnd({
 		db: args.db,
 		sessionId: args.sessionId,
@@ -250,11 +272,25 @@ export function finishPiRichTextRows(args: {
 		now: args.now,
 		report: args.log,
 	});
+	const first = firstOfProcess
+		? releasePiRichTextFirstPass({
+				db: args.db,
+				sessionId: args.sessionId,
+				sideTurn: args.sideTurn,
+				provider: args.provider,
+				model: args.model,
+				messages: args.messages,
+				entryIds: args.entryIds,
+				saved,
+				report: args.log,
+			})
+		: undefined;
 	return {
 		busted:
 			!args.sideTurn &&
 			(released ||
 				flips ||
+				first?.differs === true ||
 				(dropped.rows > 0 && !settles) ||
 				(args.decision?.firstAfterUnsettled === true && changed)),
 		record: () => {

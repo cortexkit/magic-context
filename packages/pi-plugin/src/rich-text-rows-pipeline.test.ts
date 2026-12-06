@@ -23,6 +23,7 @@ import {
 } from "./__tests__/kept-call-fixture";
 import { __test as contextInternals } from "./context-handler";
 import * as recovery from "./provider-error-recovery-pi";
+import * as settleTime from "./rich-text-settle-time-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
 // Oh My Pi 19.4.2 and later builds a user row from `richText` when the field
@@ -473,9 +474,9 @@ describe("release of thinking produced before rich rows were settled", () => {
 			plainRich(at(5)),
 		];
 		const f = fixture("rich-side-before", messages, opus, {}, true);
-		// An older build served these rows as if they had no rich text.
-		await f.pass(0, withoutRichText(messages.slice(0, 3)));
-		const last = await f.pass(0, withoutRichText(messages));
+		// An older build served these rows as Oh My Pi holds them.
+		await olderBuildPass(f, messages.slice(0, 3));
+		const last = await olderBuildPass(f, messages);
 		const side = await f.pass(0, withSideTurn(messages, at(6)));
 		for (const time of [at(1), at(3), at(5)]) {
 			const input = messages.find((message) => message.timestamp === time);
@@ -660,3 +661,19 @@ describe("the wall-clock limits of the release", () => {
 		expect(readPiRichTextRowsSettledAt(f.db, session)).toBe(settled);
 	});
 });
+
+// A pass of a build before the settle step: the rows go out as Oh My Pi holds
+// them (rich copy included) and nothing is settled.
+async function olderBuildPass(
+	f: ReturnType<typeof fixture>,
+	messages: Message[],
+): Promise<Message[]> {
+	const older = spyOn(settleTime, "decidePiRichTextSettle").mockImplementation(
+		() => ({ settle: false, settledAt: undefined, firstAfterUnsettled: false }),
+	);
+	try {
+		return await f.pass(0, messages);
+	} finally {
+		older.mockRestore();
+	}
+}

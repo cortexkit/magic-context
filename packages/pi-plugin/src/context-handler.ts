@@ -238,7 +238,10 @@ import {
 	invalidateCleanLkgRecoveryFence,
 	LkgRecoveryFenceError,
 } from "@magic-context/core/hooks/magic-context/lkg-recovery-fence";
-import type { LkgSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import {
+	getSlot,
+	type LkgSlot,
+} from "@magic-context/core/hooks/magic-context/lkg-slot";
 import {
 	markNoteNudgeDelivered,
 	observeNoteNudgeServe,
@@ -604,6 +607,7 @@ import {
 import {
 	decidePiRichTextSettle,
 	notePiRichTextReplayServed,
+	piRichTextRowsSettledAt,
 	piRichTextSettleWriteFailureLine,
 } from "./rich-text-settle-time-pi";
 import {
@@ -7999,6 +8003,17 @@ export function registerPiContextHandler(
 								return byEntry(richTextEntryIds[index]);
 							};
 						})(),
+						storedSettledAt: piRichTextRowsSettledAt(options.db, sessionId),
+						savedRequest: () => {
+							const slot = getSlot(sessionId);
+							if (!slot) return undefined;
+							try {
+								const messages = JSON.parse(slot.jsonPrefix) as unknown;
+								return Array.isArray(messages) ? messages : undefined;
+							} catch {
+								return undefined;
+							}
+						},
 					})
 				: undefined;
 			// What that step changed joins the pass's cache-bust result for the

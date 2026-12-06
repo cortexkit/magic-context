@@ -91,8 +91,8 @@ import {
  * |------------------------|-----------------------------------------------------|---------------------------------------------------------------------|
  * | Second process         | A worker thread: every plugin module has its own    | An operating-system process boundary and a second host. SQLite      |
  * |                        | state, its handler opens its own connection to the  | locking is per connection, the same across threads and processes.   |
- * |                        | same store file, and it holds stale memory between  | Two real host processes: not covered (the restart and warm-process  |
- * |                        | its passes.                                         | limits are keyed to what the memory loses).                         |
+ * |                        | same store file, and it holds stale memory between  | Two real host processes: not covered (the warm-process limit is     |
+ * |                        | its passes.                                         | keyed to what that memory cannot see).                              |
  * | Writer lock            | A third connection holds BEGIN IMMEDIATE until the  | Lock holders that keep the lock past the first retry (the pass then |
  * |                        | handler's first retry had its chance to resend.     | ends in a storage refusal): "a warm process's resent request is     |
  * |                        |                                                     | brought up to a drop another process made" and the writer-admission |
@@ -411,6 +411,10 @@ interface PassFacts {
 	lastMainOfProcess: number;
 	/** The process that served the last main request before this pass. */
 	prevMainProcess: ProcessName | undefined;
+	/** This pass's process served a main request since its last restart. */
+	hasRecord: boolean;
+	/** The other process served a main request since this one last did. */
+	otherServedSince: boolean;
 	pairs: ReadonlySet<number>;
 	/** Rows another writer changed during some pass (the saved request may carry the change). */
 	otherWriterTargets: ReadonlySet<number>;
@@ -443,19 +447,14 @@ const G2_LIMITS: Partial<
 		(block: Block, pass: PassFacts, hostFormBefore: boolean) => boolean
 	>
 > = {
-	// The record of the bytes each rich row was last sent with, and the mark
-	// that a request went out with rows unsettled, are kept in memory, so they
-	// are lost with the process: the first main pass after a restart, and a
-	// side pass before it, can keep a block produced behind a row in the host's
-	// form when that row is now sent in another form.
-	restart: (block, pass, hostFormBefore) =>
-		hostFormBefore && pass.lastRestart > block.step && !pass.mainSinceRestart,
-	// Another process that is already warm on the session never saw them:
-	// its first main request after the request that produced the block.
-	warmProcess: (block, pass, hostFormBefore) =>
-		hostFormBefore &&
-		block.process !== pass.process &&
-		pass.lastMainOfProcess < block.step,
+	// A process that already has its own record of the bytes it sent, while
+	// the other process has served since: it cannot see what that other
+	// request sent, so its next request can keep a block the other request
+	// produced behind bytes that have changed since. (A process without a
+	// record, after a restart or on its first pass, compares with the saved
+	// request instead and has no exception.)
+	warmProcess: (block, pass) =>
+		block.process !== pass.process && pass.hasRecord && pass.otherServedSince,
 	// A block stamped at or after the stored settle time although it was
 	// produced before that time.
 	clockAhead: (block, pass) =>
@@ -471,10 +470,8 @@ const BUST_LIMITS: Partial<
 		(pass: PassFacts, hostFormBefore: boolean) => boolean
 	>
 > = {
-	restart: (pass, hostFormBefore) =>
-		hostFormBefore && pass.lastRestart >= 0 && !pass.mainSinceRestart,
-	warmProcess: (pass, hostFormBefore) =>
-		hostFormBefore &&
+	warmProcess: (pass) =>
+		pass.hasRecord &&
 		pass.prevMainProcess !== undefined &&
 		pass.prevMainProcess !== pass.process,
 };
@@ -498,7 +495,12 @@ const ACC_LIMITS: Partial<
  * drop and report no cache rewrite. It happens for every message alike, rich
  * text or not, and has its own fix. The exception is keyed to exactly that
  * sequence and to the first request that sends the row's placeholder in place
- * of other bytes, so it cannot cover a break of the rich-row handling.
+ * of other bytes, so it cannot cover a break of the rich-row handling. In G1
+ * it covers only a drop that is not rendered at all (the plain copy still
+ * holds the text), never a rich copy sent in place of a rendered placeholder,
+ * and it also covers a process that keeps its own served bytes on a pass not
+ * permitted to change them although another process has executed and sent
+ * the drop: a saved change that no request of this process has carried.
  */
 const OPEN_FAULTS = {
 	queuedDropFirstSentLater: (
@@ -513,6 +515,28 @@ const OPEN_FAULTS = {
 		now !== undefined &&
 		before !== now &&
 		PLACEHOLDER.test(JSON.parse(now).text),
+};
+
+/*
+ * A resent request is always served when the handler can build one, except
+ * where the plugin refuses on purpose. One such case belongs to the rich-row
+ * handling's resent request: a stored drop of a message without an entry id
+ * that the saved request carries, when several of its messages share that
+ * message's timestamp and role (or the one that matches has an entry id of
+ * its own), cannot be placed, so the request is not resent.
+ */
+const REPLAY_REFUSALS = {
+	unplacedDrop: (
+		input: readonly Message[],
+		fallbackDropped: readonly number[],
+		idless: ReadonlySet<number>,
+	) =>
+		fallbackDropped.some(
+			(time) =>
+				!idless.has(time) ||
+				input.filter((row) => row.role === "user" && row.timestamp === time)
+					.length !== 1,
+		),
 };
 
 /** Every limit the generated test can excuse. */
@@ -689,8 +713,16 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 		ProcessName,
 		{ lastRestart: number; mainSinceRestart: boolean; lastMain: number }
 	> = {
-		first: { lastRestart: -1, mainSinceRestart: true, lastMain: -1 },
-		second: { lastRestart: -1, mainSinceRestart: true, lastMain: -1 },
+		first: {
+			lastRestart: Number.NEGATIVE_INFINITY,
+			mainSinceRestart: true,
+			lastMain: Number.NEGATIVE_INFINITY,
+		},
+		second: {
+			lastRestart: Number.NEGATIVE_INFINITY,
+			mainSinceRestart: true,
+			lastMain: Number.NEGATIVE_INFINITY,
+		},
 	};
 	let rejected: string | undefined;
 	let executeNext = false;
@@ -698,6 +730,11 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 	let flushed: { rows: Set<number>; lost?: LateDrop } | undefined;
 	const lateDrops = new Map<number, LateDrop>();
 	const placeholderSent = new Set<number>();
+	/** Rows whose placeholder each process has sent in a main request. */
+	const placeholderSentBy: Record<ProcessName, Set<number>> = {
+		first: new Set(),
+		second: new Set(),
+	};
 	let fitDone = false;
 	let toolResultNext = false;
 	let aheadNext = false;
@@ -870,7 +907,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 			await first.restart(clock);
 			processes.first.lastRestart = -1;
 			processes.first.mainSinceRestart = false;
-			had.add("restart");
+			had.add("restart (event)");
 		}
 		for (let step = 0; step < length; step += 1) {
 			clock += 1_000;
@@ -917,7 +954,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				processes[active.name].mainSinceRestart = false;
 				if (flushed) flushed.lost ??= "restart";
 				events.push(`restart of the ${active.name} process`);
-				had.add("restart");
+				had.add("restart (event)");
 			} else if (shared && processRoll < 0.16) {
 				const next = active === first ? second : first;
 				if (next === second && !secondOpen) {
@@ -1021,6 +1058,32 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				}),
 			);
 			if (result.refused) events.push(`  refused: ${result.refused}`);
+			if (
+				result.logs.some((line) =>
+					line.includes(
+						"cannot be attributed to a message of the saved request",
+					),
+				)
+			) {
+				const fallbackDropped = tagsNow().flatMap((tag) =>
+					tag.type === "message" &&
+					tag.status === "dropped" &&
+					tag.messageId.startsWith("pi-msg-")
+						? [Number(/-(\d{13})-/.exec(tag.messageId)?.[1])]
+						: [],
+				);
+				if (!REPLAY_REFUSALS.unplacedDrop(input, fallbackDropped, idless))
+					return fail(
+						"a resent request is refused for a drop it could place",
+						step,
+						`the dropped rows without an entry id are ${JSON.stringify(fallbackDropped)}`,
+					);
+				events.push(
+					"  the resent request is not sent: a drop cannot be placed",
+				);
+				had.add("replayRefused (unplacedDrop)");
+				limits.push("replayRefused (unplacedDrop)");
+			}
 			if (result.replayed) {
 				if (kind !== "replay")
 					events.push(
@@ -1078,6 +1141,12 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				mainSinceRestart: mainBefore,
 				lastMainOfProcess,
 				prevMainProcess,
+				hasRecord:
+					lastMainOfProcess > Number.NEGATIVE_INFINITY &&
+					lastMainOfProcess >= state.lastRestart,
+				otherServedSince:
+					processes[active.name === "first" ? "second" : "first"].lastMain >
+					lastMainOfProcess,
 				pairs,
 				otherWriterTargets: writerTargets,
 				replayUnreadable: result.replayed && result.unreadableHits > 0,
@@ -1120,11 +1189,14 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				const looksDropped = PLACEHOLDER.test(plain) && !exactRows.has(time);
 				if (!storeDropped && !looksDropped) continue;
 				droppedRows += 1;
-				let problem: { name: string; detail: string } | undefined;
+				let problem:
+					| { name: string; detail: string; notRendered?: boolean }
+					| undefined;
 				if (storeDropped && !PLACEHOLDER.test(plain))
 					problem = {
 						name: "G1 a row the store records as dropped is sent with its text",
 						detail: `row ${outKeys[index]} is dropped in the store but its plain copy is ${JSON.stringify(plain.slice(0, 80))}`,
+						notRendered: true,
 					};
 				else if (hostText(row) !== plain)
 					problem = {
@@ -1145,7 +1217,29 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					limits.push(g1Limit);
 					continue;
 				}
-				return fail(problem.name, step, problem.detail);
+				// The open fault of a drop first sent late, for every message alike:
+				// until a request sends the placeholder, the drop is not rendered at
+				// all (the row's plain copy still holds its text). A rich copy sent
+				// in place of a rendered placeholder is never excused.
+				const other = active.name === "first" ? "second" : "first";
+				if (
+					problem.notRendered &&
+					!placeholderSentBy[active.name].has(time) &&
+					((lateDrops.has(time) && !placeholderSent.has(time)) ||
+						placeholderSentBy[other].has(time))
+				) {
+					const reason = placeholderSentBy[other].has(time)
+						? "other process"
+						: lateDrops.get(time);
+					had.add(`queuedDropFirstSentLater (${reason})`);
+					limits.push(`queuedDropFirstSentLater (${reason})`);
+					continue;
+				}
+				return fail(
+					problem.name,
+					step,
+					`${problem.detail}${TRACE ? ` :: ${result.sessionLogs.join(" | ")}` : ""}`,
+				);
 			}
 
 			// ACC: a request the check accepts sends what the plugin prepared.
@@ -1337,8 +1431,14 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					servedWires.set(key, set);
 				}
 				for (const row of out)
-					if (row.role === "user" && PLACEHOLDER.test(contentText(row)))
+					if (
+						row.role === "user" &&
+						droppedNow.has(row.timestamp as number) &&
+						PLACEHOLDER.test(contentText(row))
+					) {
 						placeholderSent.add(row.timestamp as number);
+						placeholderSentBy[active.name].add(row.timestamp as number);
+					}
 				if (!rejectedNow) answer(out, step, found);
 			}
 		}
@@ -1438,7 +1538,7 @@ test("the generated test's exceptions, the limits table and the release notes na
 		.filter((name) => name.endsWith(".md"))
 		.map((name) => readFileSync(join(notesDir, name), "utf8"))
 		.filter((text) =>
-			text.includes(PI_RICH_TEXT_STATED_LIMITS.restart.wording),
+			text.includes(PI_RICH_TEXT_STATED_LIMITS.warmProcess.wording),
 		);
 	expect(notes.length).toBeGreaterThan(0);
 	for (const { wording } of Object.values(PI_RICH_TEXT_STATED_LIMITS)) {

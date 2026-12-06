@@ -2,6 +2,7 @@ import { spyOn } from "bun:test";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import * as storage from "@magic-context/core/features/magic-context/storage";
 import * as servedCheck from "@magic-context/core/hooks/magic-context/served-check";
+import * as logger from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { observePiWriterAdmission } from "../pi-writer-admission-test-support";
@@ -112,6 +113,8 @@ export interface ModelPassResult {
 	marked: boolean;
 	/** How many store reads the `unreadable` event made fail. */
 	unreadableHits: number;
+	/** The handler's session log lines, when MC_RICH_SEQUENCES_TRACE is set. */
+	sessionLogs: string[];
 	logs: string[];
 	/** The list the other writer left on the target row, if it ran. */
 	written?: unknown[];
@@ -247,7 +250,14 @@ export async function runModelPass(
 		marked: false,
 		unreadableHits: 0,
 		logs: [],
+		sessionLogs: [],
 	};
+	if (process.env.MC_RICH_SEQUENCES_TRACE === "1")
+		spies.push(
+			spyOn(logger, "sessionLog").mockImplementation((_id, ...parts) => {
+				result.sessionLogs.push(parts.map(String).join(" ").slice(0, 300));
+			}),
+		);
 	try {
 		result.out = (await f.pass(
 			request.percent,

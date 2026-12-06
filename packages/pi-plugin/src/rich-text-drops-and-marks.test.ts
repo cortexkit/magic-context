@@ -16,7 +16,6 @@ import {
 	hostView,
 	type RichMessage,
 } from "./__tests__/rich-text-host-view";
-import { PI_RICH_TEXT_STATED_LIMITS } from "./__tests__/rich-text-stated-limits";
 import * as recovery from "./provider-error-recovery-pi";
 import {
 	deletePiRichTextOfDroppedRows,
@@ -352,33 +351,12 @@ test("a rich-only late settlement of rows a pass could not tell apart reports ch
 	expect(await accepted(f, settled)).toBe(true);
 });
 
-// The consequence of each stated limit, as the person meets it: one request
-// the provider rejects, then the next request goes out without the thinking.
-async function rejectedOnceThenSent(
-	f: ReturnType<typeof fixture>,
-	session: string,
-	messages: Message[],
-	block: string,
-	first: Message[],
-) {
-	expect(thinkingOf(first)).toContain(block);
-	expect(
-		recovery.handlePiProviderFailure({
-			db: f.db,
-			sessionId: session,
-			message: bindingRejection,
-		}),
-	).toEqual({ kind: "thinking_binding", armed: true });
-	const next = await f.pass(0, messages);
-	expect(thinkingOf(next)).not.toContain(block);
-	expect(await accepted(f, next)).toBe(true);
-}
-
 // A row another writer changes during the pass is sent as found, in the
 // host's form; the answer's thinking is produced behind that form. Then the
-// process changes (a restart, or another process already warm on the session)
-// and the record of that form is gone: the next main pass settles the row and
-// keeps the thinking.
+// process changes (a restart, or a process with no record of its own yet)
+// and the next main pass settles the row. With no record, the pass compares
+// with the saved request: the row differs from it, so the thinking behind it
+// is removed in that pass and the request is accepted, with no rejection.
 async function hostFormThenNewProcess(session: string, restart: boolean) {
 	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
 	let live: Message | undefined;
@@ -409,15 +387,23 @@ async function hostFormThenNewProcess(session: string, restart: boolean) {
 	forgetPiRichTextSettleStateForTests(f.db);
 	const out = await f.pass(0, messages);
 	expect(hostText(rowAt(out, at(1)))).toMatch(/^§\d+§ /);
-	await rejectedOnceThenSent(f, session, messages, `THINK${stamp}`, out);
+	expect(thinkingOf(out)).not.toContain(`THINK${stamp}`);
+	expect(
+		(f.results.at(-1) as unknown as { bustedThisPass: boolean }).bustedThisPass,
+	).toBe(true);
+	expect(await accepted(f, out)).toBe(true);
 }
 
-test(`stated limit (${PI_RICH_TEXT_STATED_LIMITS.warmProcess.name}): a row sent as the host holds it, then one rejected request in the other process, then the next goes out`, async () => {
-	await hostFormThenNewProcess("limit-warm-process", false);
+// Both were stated limits (one rejected request) until the first pass of a
+// process without a record compared with the saved request; the restart
+// limit is withdrawn, and the warm-process limit now needs a process that
+// does have a record while another process served (the generated test).
+test("a process without a record of its own removes the thinking behind a row the saved request sent otherwise", async () => {
+	await hostFormThenNewProcess("first-pass-new-process", false);
 });
 
-test(`stated limit (${PI_RICH_TEXT_STATED_LIMITS.restart.name}): a row sent as the host holds it before a restart, then one rejected request, then the next goes out`, async () => {
-	await hostFormThenNewProcess("limit-restart", true);
+test("after a restart the first pass removes the thinking behind a row the saved request sent otherwise", async () => {
+	await hostFormThenNewProcess("first-pass-restart", true);
 });
 
 test("a second warm process after a replay releases the replay's thinking on its first pass", async () => {

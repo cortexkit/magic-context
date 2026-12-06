@@ -36,7 +36,11 @@ import { createPiTranscript } from "./transcript-pi";
  * write-ahead log lets the read run while another connection holds the
  * writer), then dropped rich rows lose their rich copy (G1), then signed
  * thinking behind a row whose bytes that changed is removed for this request
- * only (the G2 end rule, as a side pass applies it). Nothing is saved.
+ * only (the G2 end rule, as a side pass applies it). Nothing is saved. A
+ * stored drop that cannot be attributed to a message of the request (on the
+ * held tag-identity replay, one that matches only by a tag number; on any
+ * replay, one of a message without an entry id that nothing placed) stops the
+ * replay: a refused turn costs less than resent dropped text.
  */
 
 /** The store's tags could not be read while a resent request was prepared. */
@@ -49,16 +53,82 @@ export class PiReplayStoreUnreadableError extends Error {
 	}
 }
 
+/** The store no longer holds the saved request this process would resend. */
+export class PiReplaySupersededError extends Error {
+	constructor() {
+		super("the store no longer holds this process's saved request");
+	}
+}
+
 /**
- * A stored drop on a held tag-identity replay that cannot be attributed to a
- * message of the saved request by its address: the request is not resent.
+ * A stored drop that cannot be attributed to a message of the saved request
+ * (by address on a held tag-identity replay, or a message without an entry
+ * id): the request is not resent.
  */
 export class PiReplayUnattributedDropError extends Error {
 	constructor(count: number) {
 		super(
-			`${count} stored drop(s) cannot be attributed to a message of the saved request by address`,
+			`${count} stored drop(s) cannot be attributed to a message of the saved request`,
 		);
 	}
+}
+
+/**
+ * Stored drops of messages without a session entry id. Their tags name the
+ * message by a temporary `pi-msg-…-<timestamp>-<role>` id, and the message's
+ * timestamp and role are its address until the host gives it an entry id:
+ * - no message of the request has that timestamp and role: the message is
+ *   newer than the saved request, which cannot carry it (nothing to do);
+ * - a message with that timestamp already carries the drop's placeholder
+ *   (nothing to do);
+ * - exactly one message has that timestamp and role and no entry id: it gets
+ *   the temporary id as its address, so the drop is placed there;
+ * - otherwise (several such messages, or the one has an entry id of its
+ *   own) the drop cannot be attributed and is counted in `unplaced`.
+ * Returns the address of each message for the transcript.
+ */
+function placeFallbackDrops(
+	tags: ReturnType<typeof getPiPassTagSnapshotView>,
+	messages: readonly unknown[],
+	entryIds: readonly (string | null | undefined)[],
+): { addresses: (string | undefined)[]; unplaced: number } {
+	const addresses = entryIds.map((id) => id ?? undefined);
+	let unplaced = 0;
+	for (const tag of tags) {
+		if (tag.type !== "message" || tag.status !== "dropped") continue;
+		const id = /^(pi-msg-.*-(\d+)-([a-zA-Z]+)):p\d+$/.exec(tag.messageId);
+		if (!id) continue;
+		const [, address, stamp, role] = id;
+		const same: number[] = [];
+		let carried = false;
+		for (let index = 0; index < messages.length; index += 1) {
+			const row = messages[index] as {
+				timestamp?: unknown;
+				role?: unknown;
+				content?: unknown;
+			} | null;
+			if (row?.timestamp !== Number(stamp)) continue;
+			if (
+				JSON.stringify(row.content ?? null).includes(
+					`[dropped \u00a7${tag.tagNumber}\u00a7]`,
+				)
+			)
+				carried = true;
+			if (row.role === role) same.push(index);
+		}
+		if (same.length === 0 || carried) continue;
+		const only = same.length === 1 ? same[0] : undefined;
+		// The saved request names a message without an entry id by a digest of
+		// its content (`pi-lkg-unmapped:`), which no tag uses.
+		const own = only === undefined ? undefined : entryIds[only];
+		if (
+			only !== undefined &&
+			(!own || own.startsWith("pi-lkg-unmapped:") || own === address)
+		)
+			addresses[only] = address;
+		else unplaced += 1;
+	}
+	return { addresses, unplaced };
 }
 
 export function applyPiStoredStateToReplay(args: {
@@ -116,10 +186,30 @@ export function applyPiStoredStateToReplay(args: {
 		}
 		return removals?.get(callId) === NATIVE_TOOL_REMOVAL_MARKER;
 	};
+	args.onStage?.("tagSnapshotCheck");
+	assertPiTagSnapshotReady(db, sessionId);
+	args.onStage?.("tagSnapshotSync");
+	let tags: ReturnType<typeof getPiPassTagSnapshotView>;
+	let stored: unknown;
+	try {
+		tags = getPiPassTagSnapshotView(db, sessionId);
+		stored = db
+			.prepare("SELECT 1 AS present FROM lkg_slots WHERE session_id = ?")
+			.get(sessionId);
+	} catch (error) {
+		throw new PiReplayStoreUnreadableError(error);
+	}
+	// A saved request the store no longer holds was cleared by some process
+	// (a provider rejection of its reasoning, a reshaped history): this
+	// process's copy is stale and is not resent.
+	if (!stored) throw new PiReplaySupersededError();
+	const placed = placeFallbackDrops(tags, args.messages, entryIds);
+	if (placed.unplaced > 0)
+		throw new PiReplayUnattributedDropError(placed.unplaced);
 	const transcript = createPiTranscript(
 		args.messages,
 		sessionId,
-		entryIds.map((id) => id ?? undefined),
+		placed.addresses,
 		{
 			preserveReasoningToolArcs:
 				args.model?.api !== "openai-codex-responses" &&
@@ -137,15 +227,6 @@ export function applyPiStoredStateToReplay(args: {
 				}),
 		},
 	);
-	args.onStage?.("tagSnapshotCheck");
-	assertPiTagSnapshotReady(db, sessionId);
-	args.onStage?.("tagSnapshotSync");
-	let tags: ReturnType<typeof getPiPassTagSnapshotView>;
-	try {
-		tags = getPiPassTagSnapshotView(db, sessionId);
-	} catch (error) {
-		throw new PiReplayStoreUnreadableError(error);
-	}
 	const drops = projectPiReplayDrops(transcript, tags, {
 		byAddress: args.byAddress,
 	});

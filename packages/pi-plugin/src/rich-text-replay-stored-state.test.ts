@@ -24,8 +24,10 @@ import { contentText, hostText } from "./__tests__/rich-text-host-view";
 import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import {
 	applyPiStoredStateToReplay,
+	PiReplaySupersededError,
 	PiReplayUnattributedDropError,
 } from "./replay-stored-state-pi";
+import { finishPiRichTextReplay } from "./rich-text-release-pi";
 import * as tagSnapshot from "./tag-snapshot-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
@@ -251,4 +253,116 @@ test("a held tag-identity replay matches stored drops by message address only, a
 	expect(contentText(rowAt(messages, 3))).toMatch(/\[dropped §\d+§\]$/);
 	expect(hostText(rowAt(messages, 3))).toBe(contentText(rowAt(messages, 3)));
 	expect(contentText(rowAt(messages, 1))).toContain("KEEP");
+});
+
+test("a resent request removes signed thinking behind a row whose drop it brought in, for that request only", () => {
+	const messages = (): Message[] => [
+		{
+			role: "user",
+			timestamp: start + 1,
+			content: [{ type: "text", text: "[dropped §1§]" }],
+			richText: ["THE DROPPED TEXT"],
+		},
+		assistantMessage("answer", start + 2, {
+			api: opus.api,
+			provider: opus.provider,
+			model: opus.id,
+			content: [
+				{ type: "thinking", thinking: "reason", thinkingSignature: "sig" },
+				{ type: "text", text: "answer" },
+			],
+		}) as Message,
+	];
+	const bound = messages();
+	expect(
+		finishPiRichTextReplay({
+			messages: bound,
+			provider: opus.provider,
+			model: opus.id,
+		}),
+	).toEqual({ rows: 1, released: true });
+	expect("richText" in (bound[0] as Message)).toBe(false);
+	expect(JSON.stringify(bound[1])).not.toContain("reason");
+	// A model whose thinking is not bound to the bytes in front keeps it.
+	const unbound = messages();
+	expect(
+		finishPiRichTextReplay({
+			messages: unbound,
+			provider: "openai",
+			model: "gpt-5",
+		}),
+	).toEqual({ rows: 1, released: false });
+	expect(JSON.stringify(unbound[1])).toContain("reason");
+});
+
+test("a stored drop of a message without an entry id is placed by its timestamp and role, and stops a resent request only when that is ambiguous", async () => {
+	const session = "rich-replay-fallback-address";
+	const offBranch = rich(3, "NOT ON THE BRANCH");
+	const input = [rich(1, "KEEP"), offBranch, rich(5, "LATEST")];
+	const f = fixture(session, input, opus, {}, true);
+	const served = await f.pass(0, input, opus, undefined, {
+		onBranch: (message) => message.timestamp !== start + 3,
+	});
+	const tag = getTagsBySession(f.db, session).find(
+		(row) =>
+			row.type === "message" &&
+			row.messageId.startsWith("pi-msg-") &&
+			row.messageId.includes(`-${start + 3}-user`),
+	);
+	if (!tag) throw new Error("the row off the branch has no temporary tag id");
+	updateTagStatus(f.db, session, tag.tagNumber, "dropped");
+	const replay = (messages: Message[]) =>
+		applyPiStoredStateToReplay({
+			db: f.db,
+			sessionId: session,
+			messages,
+			entryIds: messages.map((message) =>
+				message.timestamp === start + 1 || message.timestamp === start + 5
+					? `entry-${String(message.timestamp)}`
+					: null,
+			),
+			model: opus,
+			flushedToolTags: undefined,
+			cause: undefined,
+		});
+	// Exactly one message with that timestamp and role: placed there.
+	const placed = structuredClone(served);
+	expect(replay(placed).changed).toBe(true);
+	expect(contentText(rowAt(placed, 3))).toMatch(/\[dropped §\d+§\]$/);
+	expect(hostText(rowAt(placed, 3))).toBe(contentText(rowAt(placed, 3)));
+	// Not in the saved request: nothing to do.
+	const without = structuredClone(served).filter(
+		(message) => message.timestamp !== start + 3,
+	);
+	expect(() => replay(without)).not.toThrow();
+	// Two messages with that timestamp and role: the drop cannot be placed.
+	const twice = structuredClone(served);
+	twice.splice(twice.indexOf(rowAt(twice, 3)), 0, structuredClone(offBranch));
+	expect(() => replay(twice)).toThrow(PiReplayUnattributedDropError);
+});
+
+test("a saved request the store no longer holds is not resent", async () => {
+	const session = "rich-replay-superseded";
+	const input = [rich(1, "ONE"), rich(3, "TWO")];
+	const f = fixture(session, input, opus, {}, true);
+	const served = await f.pass(0, input);
+	// Another process cleared the saved request (a provider rejection of its
+	// reasoning, say); this process still holds its own copy in memory.
+	f.db.prepare("DELETE FROM lkg_slot_chunks WHERE session_id = ?").run(session);
+	f.db.prepare("DELETE FROM lkg_slots WHERE session_id = ?").run(session);
+	expect(() =>
+		applyPiStoredStateToReplay({
+			db: f.db,
+			sessionId: session,
+			messages: structuredClone(served),
+			entryIds: served.map((message) =>
+				typeof message.timestamp === "number" && message.timestamp > start
+					? `entry-${String(message.timestamp)}`
+					: null,
+			),
+			model: opus,
+			flushedToolTags: undefined,
+			cause: undefined,
+		}),
+	).toThrow(PiReplaySupersededError);
 });
