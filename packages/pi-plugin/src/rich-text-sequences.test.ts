@@ -33,6 +33,7 @@ import {
 	PI_RICH_TEXT_STATED_LIMITS,
 	type PiRichTextStatedLimit,
 } from "./__tests__/rich-text-stated-limits";
+import { queuePiIdentityRebuild } from "./pi-tag-identity-repair";
 import * as recovery from "./provider-error-recovery-pi";
 import * as settleTime from "./rich-text-settle-time-pi";
 import { forgetPiRichTextSettleStateForTests } from "./rich-text-settle-time-pi";
@@ -98,6 +99,9 @@ import {
  * |                        |                                                     | tests in rich-text-replay-stored-state.test.ts.                     |
  * | Store unreadable       | The tag read fails only while a resent request is   | Other failing reads (native tool state): the same catch in          |
  * |                        | brought up to the store.                            | applyPiStoredStateToReplay; rich-text-replay-stored-state.test.ts.  |
+ * | Held tag-identity      | A pending repair record for a message tag, the      | A real second writer renumbering tags: issue-665-hold-review-r2;    |
+ * | repair                 | record another writer leaves; the next pass that    | a drop the held replay cannot attribute by address, and the         |
+ * |                        | keeps thinking resends or applies the rebuild.      | address-only rule: rich-text-replay-stored-state.test.ts.           |
  * | Other writer           | Changes one rich list between the pass's snapshot   | A change to `content` or to an attachment by another extension:     |
  * |                        | and its settle step (append "", replace text, add,  | the digest covers both (rich-text-settle-time.test.ts, "the record  |
  * |                        | remove, reorder, image attributes), for this pass   | of sent bytes counts content and attachments").                     |
@@ -947,6 +951,21 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				idless.delete(time);
 				events.push(`the host gives the two rows at ${time} entry ids`);
 			}
+			// Another writer committed tag numbers this session never sent: the
+			// next pass that keeps signed thinking resends the served prefix
+			// (the held tag-identity replay) or applies the declared rebuild.
+			if (chance(0.05) && tags().length > 0) {
+				const tag = pick(tags());
+				queuePiIdentityRebuild(f.db, session, {
+					key: `held-${clock}`,
+					kept: tag.tagNumber,
+					removed: [],
+					kind: "message",
+				});
+				events.push(
+					`another writer committed tag numbers that were never sent (a held repair of ${tag.messageId})`,
+				);
+			}
 			if (chance(0.03)) {
 				aheadNext = true;
 				events.push("the clock is ahead when the next answer is made");
@@ -1005,7 +1024,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 			if (result.replayed) {
 				if (kind !== "replay")
 					events.push(
-						`  the handler served a replay${result.admission ? " (writer admission)" : ""}`,
+						`  the handler served a replay${result.admission ? " (writer admission)" : result.held ? " (held tag-identity replay)" : ""}`,
 					);
 				if (kind !== "side") kind = "replay";
 			}

@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
 import { loadPersistedLkgSlot } from "@magic-context/core/hooks/magic-context/lkg-persist";
+import { dropSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { observeSqliteBusy } from "@magic-context/core/shared/sqlite-busy-test-support";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
@@ -14,11 +15,18 @@ import {
 	opus,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import * as nativeReplay from "./native-replay-pi";
 import * as servedIdentities from "./pi-served-identities";
 import * as recovery from "./provider-error-recovery-pi";
 import {
+	piRichTextRowBytesKeys,
+	piRichTextRowDigest,
+} from "./rich-text-sent-bytes-pi";
+import {
 	forgetPiRichTextSettleStateForTests,
+	notePiRichTextRowBytes,
 	piRichTextReplayMarked,
+	piRichTextRowBytesChanged,
 	piRichTextSettleWriteFailureLine,
 } from "./rich-text-settle-time-pi";
 import { getPiLastServedArray } from "./served-array-ledger";
@@ -581,5 +589,115 @@ describe("compaction off", () => {
 			expect(JSON.stringify(users(out))).toBe(JSON.stringify(inputs));
 		}
 		expect(settledAt(f, session)).toBeUndefined();
+	});
+});
+
+describe("the record of the bytes each rich row was last sent with", () => {
+	test("the record of sent bytes counts content and attachments", () => {
+		const db = {} as never;
+		const session = "rich-bytes-record";
+		const row = (data: string, dims: number): Message => ({
+			role: "user",
+			timestamp: at(1),
+			content: [
+				{ type: "text", text: "look" },
+				{ type: "image", data },
+			],
+			richText: ["look", { ...imageAtom, dims: { w: dims, h: dims } }],
+		});
+		const bytes = (message: Message, hostForm = true) => [
+			{
+				key: piRichTextRowBytesKeys([message], [0])[0] as string,
+				digest: piRichTextRowDigest(message),
+				hostForm,
+			},
+		];
+		// No record yet: a row sent as the host made it counts as changed.
+		expect(piRichTextRowBytesChanged(db, session, bytes(row("A", 1)))).toBe(
+			true,
+		);
+		expect(
+			piRichTextRowBytesChanged(db, session, bytes(row("A", 1), false)),
+		).toBe(false);
+		notePiRichTextRowBytes(db, session, bytes(row("A", 1)));
+		expect(piRichTextRowBytesChanged(db, session, bytes(row("A", 1)))).toBe(
+			false,
+		);
+		// An attachment's data and an element's attribute are bytes too.
+		expect(piRichTextRowBytesChanged(db, session, bytes(row("B", 1)))).toBe(
+			true,
+		);
+		expect(piRichTextRowBytesChanged(db, session, bytes(row("A", 2)))).toBe(
+			true,
+		);
+		forgetPiRichTextSettleStateForTests(db);
+	});
+
+	test("a pass that fails after its end step records nothing, so the next pass compares with what was sent", async () => {
+		const session = "rich-bytes-unserved";
+		const original: Message = {
+			role: "user",
+			timestamp: at(1),
+			content: [{ type: "text", text: "HOST FORM ONE" }],
+			richText: ["HOST FORM ONE"],
+		};
+		const f = fixture(session, [original], opus, {}, true);
+		expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+			true,
+		);
+		// Another writer changes the row's list after the pass's snapshot, so
+		// each pass sends the list as it found it.
+		let live: Message | undefined;
+		let list: unknown[] = ["HOST FORM ONE", ""];
+		const resolveOrder = recovery.resolvePiBindingStripOrder;
+		const order = spyOn(
+			recovery,
+			"resolvePiBindingStripOrder",
+		).mockImplementation((args) => {
+			if (live) live.richText = list;
+			return resolveOrder(args);
+		});
+		const layout = {
+			idOf: (message: Message) => {
+				if (message.timestamp === at(1)) live = message;
+				return `entry-${message.timestamp}`;
+			},
+		};
+		const messages = [
+			original,
+			reply(Date.now() - 1_000),
+			{
+				role: "user",
+				timestamp: Date.now() - 900,
+				content: [{ type: "text", text: "next" }],
+			},
+		];
+		try {
+			await f.pass(0, [original], opus, undefined, layout);
+			// The second pass sends TWO but fails after its end step, with no
+			// saved request to fall back on: nothing is sent.
+			list = ["HOST FORM TWO"];
+			dropSlot(session);
+			const strip = spyOn(
+				nativeReplay,
+				"stripEmptiedLiftedSpans",
+			).mockImplementation(() => {
+				throw new Error("a failure after the end step");
+			});
+			try {
+				await expect(
+					f.pass(0, messages, opus, undefined, layout),
+				).rejects.toThrow();
+			} finally {
+				strip.mockRestore();
+			}
+			const third = await f.pass(0, messages, opus, undefined, layout);
+			// The last request sent carried ONE, so the thinking produced behind
+			// it does not stand behind TWO.
+			expect(JSON.stringify(rowAt(third, at(1)).richText)).toContain("TWO");
+			expect(thinkingOf(third)).toEqual([]);
+		} finally {
+			order.mockRestore();
+		}
 	});
 });

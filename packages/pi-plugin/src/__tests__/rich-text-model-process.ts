@@ -105,6 +105,8 @@ export interface ModelPassResult {
 	replayed: boolean;
 	/** The resent request was the writer-admission replay. */
 	admission: boolean;
+	/** The resent request was the held tag-identity replay. */
+	held: boolean;
 	busted?: boolean;
 	/** Whether the replay mark is set after the pass (trace only). */
 	marked: boolean;
@@ -241,6 +243,7 @@ export async function runModelPass(
 	const result: ModelPassResult = {
 		replayed: false,
 		admission: false,
+		held: false,
 		marked: false,
 		unreadableHits: 0,
 		logs: [],
@@ -278,6 +281,11 @@ export async function runModelPass(
 		if (busyTimeout !== undefined)
 			f.db.exec(`PRAGMA busy_timeout=${busyTimeout}`);
 	}
+	result.held =
+		result.replayed &&
+		f.logs
+			.slice(logsBefore)
+			.some((line) => line.includes("replaying the served prefix"));
 	result.busted = (
 		f.results.at(-1) as { bustedThisPass?: boolean } | undefined
 	)?.bustedThisPass;

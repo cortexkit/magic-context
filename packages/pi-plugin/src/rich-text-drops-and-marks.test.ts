@@ -641,3 +641,31 @@ test("two id-less rows with one value and the same text are both settled", () =>
 	expect(result.deleted).toBe(2);
 	for (const message of out) expect("richText" in message).toBe(false);
 });
+
+test("a row is dropped only when its plain copy is the placeholder for its own tag number", () => {
+	const row = (text: string): Message => ({
+		role: "user",
+		content: [
+			{ type: "text", text },
+			{ type: "image", data: "AAAA" },
+		],
+		richText: [text, { type: "image", n: 1, ref: 1 }],
+		timestamp: at(9),
+	});
+	const dropped = (message: Message, own?: number[]) =>
+		deletePiRichTextOfDroppedRows(
+			[message],
+			[],
+			own ? () => new Set(own) : undefined,
+		).rows === 1;
+	// The tag label names the row's own number.
+	expect(dropped(row("§3§ [dropped §3§]"))).toBe(true);
+	expect(dropped(row("§3§ [dropped §5§]"))).toBe(false);
+	// Without a label, the store's tags of the row name it when known.
+	expect(dropped(row("[dropped §5§]"), [7])).toBe(false);
+	expect(dropped(row("[dropped §5§]"), [5])).toBe(true);
+	expect(dropped(row("[dropped §5§]"))).toBe(true);
+	// A placeholder quoted inside longer text, or followed by more, is not one.
+	expect(dropped(row("Example: [dropped §5§], then more"))).toBe(false);
+	expect(dropped(row("§5§ [dropped §5§] and more"))).toBe(false);
+});

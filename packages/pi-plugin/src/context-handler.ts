@@ -5334,7 +5334,7 @@ export function registerPiContextHandler(
 									if (!(stateError instanceof PiReplayStoreUnreadableError)) {
 										logPiLkgRecovery(
 											sessionId,
-											`LKG replay before writer retries not sent: ${stateError instanceof Error ? stateError.message : String(stateError)}`,
+											`LKG replay before writer retries not sent: ${stateError instanceof DegradedPassRefusalError ? stateError.site : stateError instanceof Error ? stateError.message : String(stateError)}`,
 										);
 										return;
 									}
@@ -6649,7 +6649,7 @@ export function registerPiContextHandler(
 							timing.end();
 							sessionLog(
 								sessionId,
-								`Pi held identity rebuild: the saved request cannot be brought up to the store's drops (${error instanceof Error ? error.message : String(error)}); applying the declared rebuild`,
+								`Pi held identity rebuild: the saved request cannot be brought up to the store's drops (${error instanceof DegradedPassRefusalError ? error.site : error instanceof Error ? error.message : String(error)}); applying the declared rebuild`,
 							);
 							return;
 						}
