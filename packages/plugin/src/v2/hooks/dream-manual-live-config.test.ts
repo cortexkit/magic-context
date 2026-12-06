@@ -156,8 +156,7 @@ async function bootThenReload(
 
 for (const boundary of ["root", "oldest-message", "message"] as const) {
     test(`manual retrospective stops after the first ${boundary} SQL page on shutdown`, () =>
-        shutdownAfterPage(boundary),
-    );
+        shutdownAfterPage(boundary));
 }
 
 async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message") {
@@ -170,7 +169,9 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
         INSERT INTO session_v2 SELECT printf('root-%03d', i), NULL, '{}' FROM ids`);
     if (boundary !== "root") {
         host.prepare(`INSERT INTO session_message
-            SELECT id || '-first', id, 'user', 1, ?, '{"text":"First turn"}' FROM session_v2`).run(Date.now());
+            SELECT id || '-first', id, 'user', 1, ?, '{"text":"First turn"}' FROM session_v2`).run(
+            Date.now(),
+        );
     }
     host.close();
     const oldPath = process.env.OPENCODE_DB;
@@ -183,9 +184,11 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
     if (!project) throw new Error("test directory has no project identity");
     const config = dreamerConfig({ opencode: { model: "provider/model" } }, true);
     const f = await bootThenReload(directory, config, config, dreamManual.runManualDreamNow);
-    f.db.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
+    f.db
+        .prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
          INSERT OR REPLACE INTO session_projects (session_id, harness, project_path, updated_at)
-        SELECT printf('root-%03d', i), 'opencode2', ?, 0 FROM ids`).run(project);
+         SELECT printf('root-%03d', i), 'opencode2', ?, 0 FROM ids`)
+        .run(project);
 
     const pages: number[] = [];
     let stopAtFirstPage = boundary !== "root";
@@ -207,7 +210,9 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
             ...statement,
             all(...ids: unknown[]) {
                 const rows = statement.all(...ids);
-                pages.push(boundary === "message" ? 1 : ids.length - Number(boundary === "oldest-message"));
+                pages.push(
+                    boundary === "message" ? 1 : ids.length - Number(boundary === "oldest-message"),
+                );
                 if (stopAtFirstPage && pages.length === 1) {
                     setImmediate(() => {
                         shutdown = f.dispose();
@@ -232,7 +237,10 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
             await new Promise<void>((resolve) => setImmediate(resolve));
         }
         const previous = getTaskScheduleState(f.db, project, "retrospective");
-        const runs = () => f.db.prepare("SELECT id, tasks_failed FROM dream_runs WHERE project_path = ?").all(project);
+        const runs = () =>
+            f.db
+                .prepare("SELECT id, tasks_failed FROM dream_runs WHERE project_path = ?")
+                .all(project);
         const previousRuns = runs();
         expect(previousRuns).toHaveLength(boundary === "root" ? 1 : 0);
         notice.mockClear();
@@ -249,9 +257,13 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
         expect(outcome?.summary.failed).toEqual([]);
         expect(getTaskScheduleState(f.db, project, "retrospective")).toEqual(previous);
         expect(runs()).toEqual(previousRuns);
-        expect(notice.mock.calls.filter(([kind, payload, session]) =>
-            session === invocation.sessionID && (kind === "action" || payload.variant === "error"),
-        )).toEqual([]);
+        expect(
+            notice.mock.calls.filter(
+                ([kind, payload, session]) =>
+                    session === invocation.sessionID &&
+                    (kind === "action" || payload.variant === "error"),
+            ),
+        ).toEqual([]);
     } finally {
         await shutdown;
         notice.mockRestore();

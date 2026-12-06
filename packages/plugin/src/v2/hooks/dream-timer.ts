@@ -102,7 +102,10 @@ export function registerV2DreamScheduleTimer(args: {
         gitCommitIndexing: gitCommitIndexing?.enabled ? gitCommitIndexing : undefined,
         ensureRegistered: args.ensureRegistered ?? ensureProjectRegisteredFromOpenCodeDirectory,
     }).catch((error: unknown) => {
-        log(`[magic-context] v2 dream timer registration failed (continuing without it): ${error}`);
+        if (!disposed)
+            log(
+                `[magic-context] v2 dream timer registration failed (continuing without it): ${error}`,
+            );
         return undefined;
     });
     return {

@@ -268,7 +268,7 @@ describe("OpenCode 2 dream schedule timer registration", () => {
         }
     });
 
-    test("failed setup waits at most two seconds for a running backfill", async () => {
+    test("failed setup gives up a running backfill at the shutdown deadline", async () => {
         mockConfig({ disable: false });
         jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         setBootQuietPeriodForTests(0);
@@ -296,7 +296,7 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             registration.reject(original);
             const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
             await flush();
-            jest.advanceTimersByTime(1_999);
+            jest.advanceTimersByTime(4_999);
             await flush();
             expect(failure).toBeUndefined();
             expect(pool).not.toHaveBeenCalled();
@@ -306,9 +306,9 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             expect(pool).toHaveBeenCalledTimes(1);
             expect(
                 lines.mock.calls.filter(([line]) =>
-                    String(line).includes("backfill still running"),
+                    String(line).includes("backfill cleanup reached the shutdown deadline"),
                 ),
-            ).toEqual([["[magic-context] v2 backfill still running after setup cleanup"]]);
+            ).toEqual([["[magic-context] v2 backfill cleanup reached the shutdown deadline"]]);
         } finally {
             lines.mockRestore();
             pool.mockRestore();

@@ -219,7 +219,9 @@ test("a stalled usage join gets only the shutdown budget left by hidden cleanup"
         stream.resolve();
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(
-            log.mock.calls.some(([line]) => /usage subscription failed|joinUsage cleanup failed/.test(line)),
+            log.mock.calls.some(([line]) =>
+                /usage subscription failed|joinUsage cleanup failed/.test(line),
+            ),
         ).toBe(false);
         expect(order).toEqual(["abort usage", "hidden", "rpc", "reader pool"]);
     } finally {
@@ -230,6 +232,55 @@ test("a stalled usage join gets only the shutdown budget left by hidden cleanup"
         log.mockRestore();
         drain.mockRestore();
         stop.mockRestore();
+    }
+});
+
+test("unstalled disposal keeps the order and does not repeat cleanup", async () => {
+    const order: string[] = [];
+    const { dispose } = await boot(
+        () => {
+            order.push("hidden");
+        },
+        (host) => {
+            host.event.subscribe = async function* ({ types, signal }) {
+                if (types !== USAGE_EVENT_TYPES) return;
+                await new Promise<void>((resolve) => {
+                    signal.addEventListener(
+                        "abort",
+                        () => {
+                            order.push("abort usage");
+                            resolve();
+                        },
+                        { once: true },
+                    );
+                });
+                order.push("join usage");
+            };
+        },
+    );
+    const stop = MagicContextRpcServer.prototype.stop;
+    const rpc = spyOn(MagicContextRpcServer.prototype, "stop").mockImplementation(function (
+        this: MagicContextRpcServer,
+    ) {
+        order.push("RPC");
+        stop.call(this);
+    });
+    const closeWhenIdle = V2StoreReaderPool.prototype.closeWhenIdle;
+    const pool = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(function (
+        this: V2StoreReaderPool,
+        timeout,
+    ) {
+        order.push("pool");
+        expect(timeout).toBe(1000);
+        return closeWhenIdle.call(this, timeout);
+    });
+    try {
+        await dispose();
+        await dispose();
+        expect(order).toEqual(["abort usage", "hidden", "join usage", "RPC", "pool"]);
+    } finally {
+        pool.mockRestore();
+        rpc.mockRestore();
     }
 });
 
@@ -300,18 +351,29 @@ function watchShutdown(dispose: () => Promise<void>) {
 test("a given-up sweep leaves a failed removal retryable without marking it failed or starting another", async () => {
     const remove = Promise.withResolvers<void>();
     const removals: string[] = [];
-    const { db, dispose } = await boot(() => {}, (host, database) => {
-        for (const id of ["sweep-a", "sweep-b"])
-            recordHiddenChild(database, { id, directory: host.location.directory, created_at: 0 });
-        host.session.remove = async ({ sessionID }) => {
-            removals.push(sessionID);
-            await remove.promise;
-        };
-    });
+    const { db, dispose } = await boot(
+        () => {},
+        (host, database) => {
+            for (const id of ["sweep-a", "sweep-b"])
+                recordHiddenChild(database, {
+                    id,
+                    directory: host.location.directory,
+                    created_at: 0,
+                });
+            host.session.remove = async ({ sessionID }) => {
+                removals.push(sessionID);
+                await remove.promise;
+            };
+        },
+    );
     const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
     const log = spyOn(logger, "log");
     const rows = () =>
-        db.prepare("SELECT value FROM schema_migrations_meta WHERE key GLOB 'hidden_child:sweep-*' ORDER BY key").all();
+        db
+            .prepare(
+                "SELECT value FROM schema_migrations_meta WHERE key GLOB 'hidden_child:sweep-*' ORDER BY key",
+            )
+            .all();
     const previous = rows();
     jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     const shutdown = watchShutdown(dispose);
@@ -343,7 +405,9 @@ test("a given-up setup backfill cannot start activity discovery after setup clea
         return setTimeout(() => {}, bootQuiet.BOOT_QUIET_MS);
     });
     const timer = spyOn(timers, "startDreamScheduleTimer").mockResolvedValueOnce(undefined);
-    const backfill = spyOn(sessionBackfill, "runV2SessionProjectBackfill").mockReturnValueOnce(discovery.promise);
+    const backfill = spyOn(sessionBackfill, "runV2SessionProjectBackfill").mockReturnValueOnce(
+        discovery.promise,
+    );
     const activity = spyOn(sessionActivity, "backfillSessionActivity").mockResolvedValue(undefined);
     const setupError = new Error("setup command registration failed");
     const command = spyOn(commands, "registerV2Commands").mockImplementationOnce(async () => {
@@ -436,7 +500,10 @@ test("a given-up dream event lookup cannot start a scheduled run or read source 
             };
             host.event.subscribe = async function* (options) {
                 if (options.types === dreamTrigger.DREAM_EVENT_TYPES)
-                    yield { type: "session.execution.succeeded", data: { sessionID: "dream-event" } };
+                    yield {
+                        type: "session.execution.succeeded",
+                        data: { sessionID: "dream-event" },
+                    };
             };
         },
         true,
@@ -464,9 +531,10 @@ test("a given-up dream event lookup cannot start a scheduled run or read source 
 
 test("a given-up maintenance registration still releases its own timer registration once", async () => {
     const registration = Promise.withResolvers<() => void>();
-    const removed = Promise.withResolvers<void>();
     let releases = 0;
-    const timer = spyOn(timers, "startDreamScheduleTimer").mockReturnValueOnce(registration.promise);
+    const timer = spyOn(timers, "startDreamScheduleTimer").mockReturnValueOnce(
+        registration.promise,
+    );
     const { dispose } = await boot(() => {});
     const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
     jest.useFakeTimers({ doNotFake: ["setImmediate"] });
@@ -477,9 +545,8 @@ test("a given-up maintenance registration still releases its own timer registrat
         expect(releases).toBe(0);
         registration.resolve(() => {
             releases += 1;
-            removed.resolve();
         });
-        await removed.promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
         expect(releases).toBe(1);
     } finally {
         registration.resolve(() => {});

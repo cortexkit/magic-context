@@ -259,8 +259,6 @@ import { createHiddenChildSweeper, HIDDEN_CHILD_SWEEP_INTERVAL_MS } from "../hid
 import {
     createLateHiddenExecutor,
     createV2HiddenCompletionExecutor,
-    DEFAULT_DISPOSE_DRAIN_MS,
-    settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
 import { HiddenModelActivity, waitForEventSubscriptionRetry } from "../hidden-model-activity";
@@ -1201,8 +1199,12 @@ const contextDisposalOrder = [
 ] as const;
 
 type ContextCleanup = Partial<
-    Record<(typeof contextDisposalOrder)[number], (failedSetup: boolean) => void | Promise<void>>
+    Record<
+        (typeof contextDisposalOrder)[number],
+        (failedSetup: boolean, deadlinePassed: () => boolean) => void | Promise<void>
+    >
 >;
+const CONTEXT_DISPOSE_WAIT_MS = 5000;
 
 export async function registerContext(context: V2Context) {
     const directory = context.location.directory;
@@ -1257,20 +1259,71 @@ export async function registerContext(context: V2Context) {
     }
     const cleanup: ContextCleanup = {};
     let disposed = false;
-    const dispose = async (failedSetup = false) => {
+    const shutdown = new AbortController();
+    let disposal: Promise<void> | undefined;
+    const dispose = (failedSetup = false) => {
+        if (disposal) return disposal;
+        const done = Promise.withResolvers<void>();
+        disposal = done.promise;
+        void drainContext(failedSetup).then(done.resolve, done.reject);
+        return disposal;
+    };
+    const drainContext = async (failedSetup: boolean) => {
+        const deadline = performance.now() + CONTEXT_DISPOSE_WAIT_MS;
+        const elapsed = Promise.withResolvers<false>();
+        let expired = false;
+        const deadlinePassed = () => expired || performance.now() >= deadline;
+        const timer = setTimeout(() => {
+            expired = true;
+            elapsed.resolve(false);
+        }, CONTEXT_DISPOSE_WAIT_MS);
         disposed = true;
-        for (const resource of contextDisposalOrder) {
-            try {
-                const drain = cleanup[resource]?.(failedSetup);
-                if (drain) await drain;
-            } catch (error) {
-                const kind = error instanceof Error ? error.constructor.name : typeof error;
-                log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
+        shutdown.abort();
+        try {
+            for (const resource of contextDisposalOrder) {
+                let gaveUp = false;
+                const failed = (error: unknown) => {
+                    if (gaveUp) return;
+                    const kind = error instanceof Error ? error.constructor.name : typeof error;
+                    log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
+                };
+                try {
+                    const drain = cleanup[resource]?.(failedSetup, deadlinePassed);
+                    if (!drain) continue;
+                    const watched = Promise.resolve(drain).then(
+                        () => true,
+                        (error: unknown) => {
+                            if (!deadlinePassed()) failed(error);
+                            return true;
+                        },
+                    );
+                    if (!deadlinePassed()) {
+                        if (await Promise.race([watched, elapsed.promise])) continue;
+                    } else {
+                        // A settled step does not need another timer turn.
+                        if (await Promise.race([watched, Promise.resolve().then(() => false)]))
+                            continue;
+                    }
+                    gaveUp = true;
+                    log(`[magic-context] v2 ${resource} cleanup reached the shutdown deadline`);
+                } catch (error) {
+                    failed(error);
+                }
             }
+        } finally {
+            clearTimeout(timer);
         }
     };
     try {
-        await setupContext(context, config, nativeRemove, compactionOff, cleanup, () => disposed);
+        await setupContext(
+            context,
+            config,
+            nativeRemove,
+            compactionOff,
+            cleanup,
+            () => disposed,
+            shutdown.signal,
+        );
     } catch (error) {
         await dispose(true);
         throw error;
@@ -1301,6 +1354,7 @@ async function setupContext(
     compactionOff: boolean,
     cleanup: ContextCleanup,
     isDisposed: () => boolean,
+    shutdownSignal: AbortSignal,
 ) {
     const directory = context.location.directory;
     const liveConfigReader = pluginConfigReader(directory, config);
@@ -1412,6 +1466,7 @@ async function setupContext(
         if (legacyCleanupStarted) return;
         legacyCleanupStarted = true;
         await cleanupLegacyHiddenChildren(database, nativeRemove, log);
+        if (isDisposed()) return;
         sweepChildren(database);
         hiddenChildSweepTimer = inRootAsyncContext(() =>
             setInterval(() => {
@@ -1569,12 +1624,16 @@ async function setupContext(
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
     let poolDrainExpired = false;
-    cleanup.readerPool = async () => {
-        poolDrainExpired = !(await readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS));
-        if (poolDrainExpired)
-            log(
-                `[magic-context] v2 store reader pool still has ${readerPool.holdCount()} hold(s) at dispose; it closes after the last release`,
-            );
+    cleanup.readerPool = (_failedSetup, deadlinePassed) => {
+        const drain = readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS);
+        if (readerPool.isClosed()) return;
+        return drain.then((closed) => {
+            poolDrainExpired = !closed;
+            if (poolDrainExpired && !deadlinePassed())
+                log(
+                    `[magic-context] v2 store reader pool still has ${readerPool.holdCount()} hold(s) at dispose; it closes after the last release`,
+                );
+        });
     };
     const checkPoolDrain = () => {
         if (poolDrainExpired && !compactionOff) throw new V2ReloadRefusal();
@@ -1912,28 +1971,33 @@ async function setupContext(
                 backfillDb,
                 openStoreReader,
                 config.allow_home_project,
+                shutdownSignal,
             )
-                .then(() =>
-                    backfillSessionActivity(backfillDb, "opencode", (sessionId) => {
-                        const reader = openStoreReader();
-                        try {
-                            return reader.latestMessageTime(sessionId);
-                        } finally {
-                            reader.close();
-                        }
-                    }),
-                )
-                .catch((error: unknown) =>
-                    log("[session-project-backfill] OpenCode 2 backfill failed:", error),
-                );
+                .then(() => {
+                    if (shutdownSignal.aborted) return;
+                    return backfillSessionActivity(
+                        backfillDb,
+                        "opencode",
+                        (sessionId) => {
+                            const reader = openStoreReader();
+                            try {
+                                return reader.latestMessageTime(sessionId);
+                            } finally {
+                                reader.close();
+                            }
+                        },
+                        shutdownSignal,
+                    );
+                })
+                .catch((error: unknown) => {
+                    if (!shutdownSignal.aborted)
+                        log("[session-project-backfill] OpenCode 2 backfill failed:", error);
+                });
         });
         cleanup.backfill = (failedSetup) => {
             if (!failedSetup) return;
             clearTimeout(timer);
-            if (!running) return;
-            return settleWithin(running, DEFAULT_DISPOSE_DRAIN_MS).then((joined) => {
-                if (!joined) log("[magic-context] v2 backfill still running after setup cleanup");
-            });
+            return running;
         };
     }
     const readAllForConversion = (sessionID: string) =>
@@ -2026,12 +2090,14 @@ async function setupContext(
     const recordUsage = async (
         draft: Pick<SessionContext, "sessionID" | "model"> & Partial<Pick<SessionContext, "agent">>,
         passStarting = false,
+        signal?: AbortSignal,
     ): Promise<boolean> => {
         let unsafe = false;
         try {
             // A turn may await the one in-flight recovery; unlike setup it needs
             // durable state before transforming. Process discovery yields meanwhile.
             await storage.probe();
+            if (signal?.aborted) return false;
             db = storage.require();
             getOrCreateSessionMeta(db, draft.sessionID);
             const reader = openStoreReader();
@@ -2076,7 +2142,9 @@ async function setupContext(
                     let catalogFailed = false;
                     try {
                         catalog = await Promise.resolve(context.model.list());
+                        if (signal?.aborted) return false;
                     } catch (error) {
+                        if (signal?.aborted) return false;
                         // The transform's fit guard, not just usage math, needs
                         // the selected model's window. Retry the catalog next pass.
                         if (
@@ -2132,6 +2200,7 @@ async function setupContext(
                             },
                             { mode: "merge", draftOnlyModelKey },
                         );
+                        if (signal?.aborted) return false;
                         queriedModels.add(draftModelKey);
                     }
                 }
@@ -2178,6 +2247,7 @@ async function setupContext(
                 reader.close();
             }
         } catch (error) {
+            if (signal?.aborted) return false;
             if (
                 storage.current() ||
                 !storage.reason() ||
@@ -2562,6 +2632,7 @@ async function setupContext(
                                 restoredRows.forget(sessionID);
                                 if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
                                 else await forgetNativeFoldProvenance(context.storage, sessionID);
+                                if (usageController.signal.aborted) break;
                                 generateReplay.forget(sessionID);
                                 systemPromptRefreshSessions.delete(sessionID);
                                 systemPrompt?.clearSession(sessionID);
@@ -2580,10 +2651,15 @@ async function setupContext(
                         if (event.type !== "session.execution.succeeded") continue;
                         const model = liveModels.get(sessionID);
                         if (model) {
-                            await recordUsage({
-                                sessionID,
-                                model: { providerID: model.providerID, id: model.modelID },
-                            });
+                            await recordUsage(
+                                {
+                                    sessionID,
+                                    model: { providerID: model.providerID, id: model.modelID },
+                                },
+                                false,
+                                usageController.signal,
+                            );
+                            if (usageController.signal.aborted) break;
                             // Use the TTL already frozen by the served request, not
                             // a live config edit made while its cache is still warm.
                             if (!compactionOff) {
@@ -2599,6 +2675,7 @@ async function setupContext(
                             }
                         }
                     } catch (error) {
+                        if (usageController.signal.aborted) break;
                         log(
                             `[magic-context] v2 event handler failed (type=${event.type ?? "unknown"}, session=${event.data?.sessionID ?? "none"})`,
                             error,
@@ -4840,6 +4917,7 @@ async function setupContext(
     // command-template path. The run continues in the background and reports its
     // result through the notification socket.
     rpcServer.handle("dream", async (params) => {
+        if (shutdownSignal.aborted) return { ok: false, error: "plugin was reloading" };
         const sessionId = String(params.sessionId ?? "");
         if (!sessionId) return { ok: false, error: "no session" };
         // Sample the live configuration per request, as the scheduled runs do:
@@ -4891,10 +4969,12 @@ async function setupContext(
             language: config.language,
             mural: sampled.mural,
             executor: runExecutor,
+            signal: shutdownSignal,
             sessionId,
             ...(requested.task !== undefined ? { task: requested.task } : {}),
         })
             .then(({ summary, unsupportedTasks }) => {
+                if (shutdownSignal.aborted) return;
                 // When an explicitly requested task is unsupported, omit the
                 // otherwise misleading "No enabled dream tasks" empty summary.
                 const hasSummaryContent =
@@ -4932,6 +5012,7 @@ async function setupContext(
                 );
             })
             .catch((error) => {
+                if (shutdownSignal.aborted) return;
                 pushNotification(
                     "toast",
                     { message: `Dream run failed: ${getErrorMessage(error)}`, variant: "error" },

@@ -5,8 +5,8 @@ import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
 import * as logger from "../../shared/logger";
-import * as hiddenCompletion from "../hidden-completion";
 import * as notifications from "../../shared/rpc-notifications";
+import * as hiddenCompletion from "../hidden-completion";
 import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { HiddenChildHook } from "./hidden-child";
@@ -467,12 +467,13 @@ test("expired compaction stops before reading the watermark after the storage pr
 test("a reader drain that outlives shutdown still refuses the held compaction without a late log", async () => {
     const hide = gate();
     const create = hiddenCompletion.createV2HiddenCompletionExecutor;
-    const executor = spyOn(hiddenCompletion, "createV2HiddenCompletionExecutor").mockImplementationOnce(
-        async (...args) => {
-            const real = await create(...args);
-            return { ...real, dispose: () => hide.pause() };
-        },
-    );
+    const executor = spyOn(
+        hiddenCompletion,
+        "createV2HiddenCompletionExecutor",
+    ).mockImplementationOnce(async (...args) => {
+        const real = await create(...args);
+        return { ...real, dispose: () => hide.pause() };
+    });
     const read = gate();
     const storage = pauseStorageProbe(read);
     const f = await oc2ContextFixture(1086, { area });
@@ -485,7 +486,9 @@ test("a reader drain that outlives shutdown still refuses the held compaction wi
     let returned = false;
     try {
         await atGate(read.entered, pass);
-        shutdown = f.disposeHook().then(() => { returned = true; });
+        shutdown = f.disposeHook().then(() => {
+            returned = true;
+        });
         await atGate(hide.entered, shutdown);
         jest.advanceTimersByTime(5000);
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -494,7 +497,9 @@ test("a reader drain that outlives shutdown still refuses the held compaction wi
         expect(pool.isClosed()).toBe(false);
         jest.advanceTimersByTime(1000);
         await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(log.mock.calls.some(([line]) => line.includes("v2 store reader pool still has"))).toBe(false);
+        expect(
+            log.mock.calls.some(([line]) => line.includes("v2 store reader pool still has")),
+        ).toBe(false);
         read.release();
         expectReload(await pass);
         expect(pool.isClosed()).toBe(true);

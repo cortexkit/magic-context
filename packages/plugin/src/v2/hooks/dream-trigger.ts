@@ -80,11 +80,12 @@ export function startDreamTrigger(
                 log("[magic-context] v2 dream event subscription ended; retrying", error),
             handlerFailed: (error) => log("[magic-context] v2 dream scheduling failed", error),
         },
-        async (value) => {
+        async (value, signal) => {
             const event = value as { type?: string; data?: { sessionID?: string } };
             if (event?.type !== DREAM_EVENT_TYPES[0]) return false;
             if (!event.data?.sessionID) return false;
             if (!(await sessionInThisLocation(context, event.data.sessionID))) return false;
+            if (signal.aborted) return false;
             const db = openDatabase();
             if (!db) return false;
             // OpenCode 2 does not emit the OpenCode 1 message events that keep

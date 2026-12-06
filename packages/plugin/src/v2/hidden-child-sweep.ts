@@ -80,7 +80,9 @@ export function createHiddenChildSweeper(
                 ...options,
                 shouldStop: () => stopped || options.shouldStop?.() === true,
             })
-                .catch((error) => log("[magic-context] hidden-child sweep failed", error))
+                .catch((error) => {
+                    if (!stopped) log("[magic-context] hidden-child sweep failed", error);
+                })
                 .finally(() => {
                     running = undefined;
                 });
@@ -156,6 +158,7 @@ export async function sweepHiddenChildren(
                 ]);
             } catch (error) {
                 if (!isSessionNotFound(error)) {
+                    if (options.shouldStop?.()) return;
                     try {
                         markHiddenChildRemovalFailed(db, child.id, now);
                     } catch (markError) {
@@ -168,9 +171,11 @@ export async function sweepHiddenChildren(
                 }
             }
             forgetHiddenChild(db, child.id);
-            note(`[magic-context] stale hidden child ${child.id} removed`);
+            if (!options.shouldStop?.())
+                note(`[magic-context] stale hidden child ${child.id} removed`);
         } catch (error) {
-            note(`[magic-context] hidden-child sweep deferred ${row.key}: ${String(error)}`);
+            if (!options.shouldStop?.())
+                note(`[magic-context] hidden-child sweep deferred ${row.key}: ${String(error)}`);
         } finally {
             if (timer) clearTimeout(timer);
         }
