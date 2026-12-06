@@ -91,7 +91,12 @@ const withSideTurn = (messages: Message[], time: number): Message[] => [
 		content:
 			"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>",
 	},
-	{ role: "user", content: "side q", attribution: "agent", timestamp: time + 1 },
+	{
+		role: "user",
+		content: "side q",
+		attribution: "agent",
+		timestamp: time + 1,
+	},
 ];
 const bindingRejection = {
 	role: "assistant",
@@ -121,22 +126,27 @@ const sentAsPlaceholder = (row: RichMessage) => {
 
 test("a rich list another writer changes after the pass snapshot cannot restore a dropped row", async () => {
 	const session = "drops-midpass-rich-change";
-	const original = [user(at(1), "DROP ME"), reply(at(2)), user(at(3), "LATEST")];
+	const original = [
+		user(at(1), "DROP ME"),
+		reply(at(2)),
+		user(at(3), "LATEST"),
+	];
 	const f = fixture(session, original, opus, {}, true);
 	await f.pass(0, original);
 	await dropAllMessageTags(f, session);
 	await f.pass(90, original);
 	let live: Message | undefined;
 	const resolveOrder = recovery.resolvePiBindingStripOrder;
-	const order = spyOn(recovery, "resolvePiBindingStripOrder").mockImplementation(
-		(args) => {
-			// Another writer changes only the field the host reads, after the
-			// snapshot and before the settle step: the row is then "saved".
-			if (live && Array.isArray(live.richText))
-				live.richText = [...live.richText, ""];
-			return resolveOrder(args);
-		},
-	);
+	const order = spyOn(
+		recovery,
+		"resolvePiBindingStripOrder",
+	).mockImplementation((args) => {
+		// Another writer changes only the field the host reads, after the
+		// snapshot and before the settle step: the row is then "saved".
+		if (live && Array.isArray(live.richText))
+			live.richText = [...live.richText, ""];
+		return resolveOrder(args);
+	});
 	try {
 		const rich = original.map((message, index) =>
 			index === 0 ? { ...message, richText: ["DROP ME"] } : message,
@@ -171,7 +181,9 @@ test("ambiguous id-less rich rows do not restore text after a persisted drop", a
 		plainRich(at(31)),
 	];
 	const f = fixture(session, messages, opus, {}, true);
-	const layout = { onBranch: (message: Message) => message.timestamp !== at(21) };
+	const layout = {
+		onBranch: (message: Message) => message.timestamp !== at(21),
+	};
 	await f.pass(0, messages, opus, undefined, layout);
 	await dropAllMessageTags(f, session);
 	const out = await f.pass(90, messages, opus, undefined, layout);
@@ -184,7 +196,11 @@ test("ambiguous id-less rich rows do not restore text after a persisted drop", a
 
 test("a failed first settle-time write sends a persisted drop as its placeholder, releases the thinking behind it and stores nothing", async () => {
 	const session = "drops-failed-first-write";
-	const original = [user(at(1), "DROP BEFORE T"), reply(at(2)), user(at(3), "LATEST")];
+	const original = [
+		user(at(1), "DROP BEFORE T"),
+		reply(at(2)),
+		user(at(3), "LATEST"),
+	];
 	const f = fixture(session, original, opus, {}, true);
 	await f.pass(0, original);
 	await dropAllMessageTags(f, session);
@@ -202,9 +218,12 @@ test("a failed first settle-time write sends a persisted drop as its placeholder
 		// No T, and a row sent in another form than the host holds it: every
 		// kept signed block is released, and the pass reports the rewrite.
 		expect(thinkingOf(out)).toEqual([]);
-		expect(settledStore.readPiRichTextRowsSettledAt(f.db, session)).toBeUndefined();
 		expect(
-			(f.results.at(-1) as unknown as { bustedThisPass: boolean }).bustedThisPass,
+			settledStore.readPiRichTextRowsSettledAt(f.db, session),
+		).toBeUndefined();
+		expect(
+			(f.results.at(-1) as unknown as { bustedThisPass: boolean })
+				.bustedThisPass,
 		).toBe(true);
 		expect(await accepted(f, out)).toBe(true);
 	} finally {
@@ -355,43 +374,25 @@ async function rejectedOnceThenSent(
 	expect(await accepted(f, next)).toBe(true);
 }
 
-test(`stated limit (${PI_RICH_TEXT_STATED_LIMITS.warmProcess.name}): one rejected request after a replay, then the next goes out`, async () => {
-	const session = "limit-warm-process";
-	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
-	expect(
-		settledStore.recordPiRichTextRowsSettledAt(f.db, session, at(10)),
-	).toBe(true);
-	await f.pass(0, [plainRich(at(1))]);
-	let messages = [plainRich(at(1)), reply(at(20)), plainRich(at(21))];
-	await f.pass(0, messages);
-	messages = [...messages, reply(at(30)), plainRich(at(31))];
-	f.failNextAfterPipeline();
-	const replay = await f.pass(0, messages);
-	expect(rowAt(replay, at(31)).richText).toEqual(plainRich(at(31)).richText);
-	messages = [...messages, reply(at(40)), plainRich(at(41))];
-	// A second process, already warm on the session, has the stored T but
-	// not the first process's in-memory record of the replay.
-	forgetPiRichTextSettleStateForTests(f.db);
-	const out = await f.pass(0, messages);
-	await rejectedOnceThenSent(f, session, messages, `THINK${at(40)}`, out);
-});
-
-test(`stated limit (${PI_RICH_TEXT_STATED_LIMITS.restart.name}): a row sent as the host holds it before a restart, then one rejected request, then the next goes out`, async () => {
-	const session = "limit-restart";
+// A row another writer changes during the pass is sent as found, in the
+// host's form; the answer's thinking is produced behind that form. Then the
+// process changes (a restart, or another process already warm on the session)
+// and the record of that form is gone: the next main pass settles the row and
+// keeps the thinking.
+async function hostFormThenNewProcess(session: string, restart: boolean) {
 	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
 	let live: Message | undefined;
 	const resolveOrder = recovery.resolvePiBindingStripOrder;
-	const order = spyOn(recovery, "resolvePiBindingStripOrder").mockImplementation(
-		(args) => {
-			if (live && Array.isArray(live.richText))
-				live.richText = [...live.richText, ""];
-			return resolveOrder(args);
-		},
-	);
+	const order = spyOn(
+		recovery,
+		"resolvePiBindingStripOrder",
+	).mockImplementation((args) => {
+		if (live && Array.isArray(live.richText))
+			live.richText = [...live.richText, ""];
+		return resolveOrder(args);
+	});
 	let first: Message[];
 	try {
-		// Another writer changes the row's list during the pass: the pass
-		// sends it as it found it, in the host's form.
 		first = await f.pass(0, [plainRich(at(1))], opus, undefined, {
 			idOf: (message) => {
 				if (message.timestamp === at(1)) live = message;
@@ -404,11 +405,98 @@ test(`stated limit (${PI_RICH_TEXT_STATED_LIMITS.restart.name}): a row sent as t
 	expect(hostText(rowAt(first, at(1)))).not.toMatch(/^§\d+§ /);
 	const stamp = Date.now() + 1_000;
 	const messages = [plainRich(at(1)), reply(stamp), plainRich(stamp + 1)];
-	f.restart();
+	if (restart) f.restart();
 	forgetPiRichTextSettleStateForTests(f.db);
 	const out = await f.pass(0, messages);
 	expect(hostText(rowAt(out, at(1)))).toMatch(/^§\d+§ /);
 	await rejectedOnceThenSent(f, session, messages, `THINK${stamp}`, out);
+}
+
+test(`stated limit (${PI_RICH_TEXT_STATED_LIMITS.warmProcess.name}): a row sent as the host holds it, then one rejected request in the other process, then the next goes out`, async () => {
+	await hostFormThenNewProcess("limit-warm-process", false);
+});
+
+test(`stated limit (${PI_RICH_TEXT_STATED_LIMITS.restart.name}): a row sent as the host holds it before a restart, then one rejected request, then the next goes out`, async () => {
+	await hostFormThenNewProcess("limit-restart", true);
+});
+
+test("a second warm process after a replay releases the replay's thinking on its first pass", async () => {
+	const session = "warm-process-after-replay";
+	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
+	expect(
+		settledStore.recordPiRichTextRowsSettledAt(f.db, session, at(10)),
+	).toBe(true);
+	await f.pass(0, [plainRich(at(1))]);
+	let messages = [plainRich(at(1)), reply(at(20)), plainRich(at(21))];
+	await f.pass(0, messages);
+	messages = [...messages, reply(at(30)), plainRich(at(31))];
+	f.failNextAfterPipeline();
+	const replay = await f.pass(0, messages);
+	expect(rowAt(replay, at(31)).richText).toEqual(plainRich(at(31)).richText);
+	messages = [...messages, reply(at(40)), plainRich(at(41))];
+	// Check 4's finding: the other process has T but not the replay mark. It
+	// sends the replayed row as the replay did (unchanged), and with no record
+	// of forms yet that counts as a change, so the thinking goes.
+	forgetPiRichTextSettleStateForTests(f.db);
+	const out = await f.pass(0, messages);
+	expect(thinkingOf(out)).not.toContain(`THINK${at(40)}`);
+	expect(await accepted(f, out)).toBe(true);
+});
+
+// --- A row that goes back to the host's form ------------------------------
+
+async function rowBackToHostForm(session: string, restart: boolean) {
+	const f = fixture(session, [plainRich(at(1))], opus, {}, true);
+	expect(
+		settledStore.recordPiRichTextRowsSettledAt(f.db, session, at(10)),
+	).toBe(true);
+	const messages = [plainRich(at(1)), reply(at(20)), plainRich(at(21))];
+	await f.pass(0, [plainRich(at(1))]);
+	const settled = await f.pass(0, messages);
+	// The answer's thinking (at(20), after T) stands behind the settled row.
+	expect(thinkingOf(settled)).toEqual([`THINK${at(20)}`]);
+	expect(hostText(rowAt(settled, at(1)))).toMatch(/^§\d+§ /);
+	if (restart) {
+		f.restart();
+		forgetPiRichTextSettleStateForTests(f.db);
+	}
+	let live: Message | undefined;
+	const resolveOrder = recovery.resolvePiBindingStripOrder;
+	const order = spyOn(
+		recovery,
+		"resolvePiBindingStripOrder",
+	).mockImplementation((args) => {
+		if (live && Array.isArray(live.richText))
+			live.richText = [...live.richText, ""];
+		return resolveOrder(args);
+	});
+	try {
+		const out = await f.pass(0, messages, opus, undefined, {
+			idOf: (message) => {
+				if (message.timestamp === at(1)) live = message;
+				return `entry-${message.timestamp}`;
+			},
+		});
+		// Another writer changed the row during the pass: it goes out as found,
+		// in the host's form, so the thinking made behind its settled form goes.
+		expect(hostText(rowAt(out, at(1)))).not.toMatch(/^§\d+§ /);
+		expect(thinkingOf(out)).toEqual([]);
+		expect(
+			(f.results.at(-1) as unknown as { bustedThisPass: boolean })
+				.bustedThisPass,
+		).toBe(true);
+		expect(await accepted(f, out)).toBe(true);
+	} finally {
+		order.mockRestore();
+	}
+}
+
+test("a settled row sent back in the host's form releases the thinking made behind it", async () => {
+	await rowBackToHostForm("forms-back-to-host", false);
+});
+
+test("the same on the first pass after a restart, with no record of the rows' forms", async () => {
+	await rowBackToHostForm("forms-back-to-host-restart", true);
 });
 
 // --- The settle step's own answers ----------------------------------------
@@ -432,7 +520,10 @@ const settleOnce = (
 
 test("a list another writer changed during the pass is sent as found, counted with the rows sent as the host made them, and not logged as left", () => {
 	const row = plainRich(at(1));
-	const changed = { ...structuredClone(row), richText: [...(row.richText as unknown[]), ""] };
+	const changed = {
+		...structuredClone(row),
+		richText: [...(row.richText as unknown[]), ""],
+	};
 	const { result, reasons } = settleOnce([row], [changed], ["entry-1"]);
 	expect(changed.richText).toEqual([...(row.richText as unknown[]), ""]);
 	expect(reasons).toEqual([]);

@@ -123,7 +123,11 @@ function userRow(
 	switch (kind) {
 		case "plain":
 			return [
-				{ role: "user", content: [{ type: "text", text: body }], timestamp: time },
+				{
+					role: "user",
+					content: [{ type: "text", text: body }],
+					timestamp: time,
+				},
 			];
 		case "richPlain":
 		case "idless":
@@ -139,7 +143,9 @@ function userRow(
 			return [
 				{
 					role: "user",
-					content: [{ type: "text", text: `${body} see issue://${time}${REMINDER}` }],
+					content: [
+						{ type: "text", text: `${body} see issue://${time}${REMINDER}` },
+					],
 					richText: [`${body} see `, mention(time), REMINDER],
 					timestamp: time,
 				},
@@ -273,7 +279,12 @@ const sideTurn = (time: number): Message[] => [
 		content:
 			"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>",
 	},
-	{ role: "user", content: "side q", attribution: "agent", timestamp: time + 1 },
+	{
+		role: "user",
+		content: "side q",
+		attribution: "agent",
+		timestamp: time + 1,
+	},
 ];
 
 type PassKind = "main" | "side" | "replay" | "fit";
@@ -327,9 +338,7 @@ const G2_LIMITS: Partial<
 	// side pass before it, can keep a block produced behind a row in the host's
 	// form when that row is now sent in another form.
 	restart: (block, pass, hostFormBefore) =>
-		hostFormBefore &&
-		pass.lastRestart > block.step &&
-		!pass.mainSinceRestart,
+		hostFormBefore && pass.lastRestart > block.step && !pass.mainSinceRestart,
 	// Another process that is already warm on the session never saw them.
 	warmProcess: (block, pass, hostFormBefore) =>
 		hostFormBefore &&
@@ -513,7 +522,9 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					stamp + 1,
 				) as Message,
 			);
-			events.push("answer: heavy tool call (the next pass may take the fit retry)");
+			events.push(
+				"answer: heavy tool call (the next pass may take the fit retry)",
+			);
 			return;
 		}
 		const thinking = chance(0.85);
@@ -603,14 +614,15 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 			// A restart between a flush and the pass that executes it loses the
 			// flush's in-memory signal for every row alike (not a rich-row
 			// question), so the model does not restart there.
-			if (!executeNext && chance(0.07)) {
+			const processRoll = executeNext ? 1 : random();
+			if (processRoll < 0.07) {
 				f.restart();
 				forgetPiRichTextSettleStateForTests(f.db);
 				lastRestart = step;
 				mainSinceRestart = false;
 				events.push("restart");
 				had.add("restart");
-			} else if (!executeNext && chance(0.07)) {
+			} else if (processRoll < 0.14) {
 				forgetPiRichTextSettleStateForTests(f.db);
 				lastWarmSwitch = step;
 				mainSinceWarmSwitch = false;
@@ -681,9 +693,10 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 			const spies: { mockRestore: () => void }[] = [];
 			if (store === "failed")
 				spies.push(
-					spyOn(settledStore, "recordPiRichTextRowsSettledAt").mockImplementation(
-						() => false,
-					),
+					spyOn(
+						settledStore,
+						"recordPiRichTextRowsSettledAt",
+					).mockImplementation(() => false),
 					spyOn(settledStore, "movePiRichTextRowsSettledAt").mockImplementation(
 						() => false,
 					),
@@ -721,8 +734,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				spies.push(
 					spyOn(recovery, "resolvePiBindingStripOrder").mockImplementation(
 						(args) => {
-							if (live?.richText)
-								live.richText = [...flat(live.richText), ""];
+							if (live?.richText) live.richText = [...flat(live.richText), ""];
 							return original(args);
 						},
 					),
@@ -782,9 +794,12 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				pairs,
 				otherWriterTargets: writerTargets,
 			};
-			const settles = before !== undefined || (kind !== "side" && store === "stored");
+			const settles =
+				before !== undefined || (kind !== "side" && store === "stored");
 			const inputKeys = keysOf(input);
-			const inputByKey = new Map(inputKeys.map((key, index) => [key, input[index] as Rich]));
+			const inputByKey = new Map(
+				inputKeys.map((key, index) => [key, input[index] as Rich]),
+			);
 			const outKeys = keysOf(out);
 
 			// G1: a dropped row is sent as its placeholder, and none of its text
@@ -846,13 +861,17 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 							.get(outKeys[index] as string)
 							?.has(wire(row));
 						if (!same && !(cout === cin && hout === hin))
-							problem = "a replayed row is neither as last sent nor as the host holds it";
+							problem =
+								"a replayed row is neither as last sent nor as the host holds it";
 					} else if (!settles) {
-						if (JSON.stringify(row.richText) !== JSON.stringify(source.richText))
+						if (
+							JSON.stringify(row.richText) !== JSON.stringify(source.richText)
+						)
 							problem = "a pass without a settle time changed a rich row";
 					} else if (hin === cin) {
 						if (hout !== cout)
-							problem = "the plugin's edits to a plain row do not reach the model";
+							problem =
+								"the plugin's edits to a plain row do not reach the model";
 					} else if (cout === cin) {
 						if (hout !== hin) problem = "an unchanged kept row is sent changed";
 					} else {
@@ -905,9 +924,7 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 						if (!key.startsWith("user:") || !inputByKey.get(key)?.richText)
 							return false;
 						const now = inFront.indexOf(key);
-						return (
-							now < 0 || wire(out[now] as Rich) !== block.prefix[position]
-						);
+						return now < 0 || wire(out[now] as Rich) !== block.prefix[position];
 					});
 					if (changedRow === undefined) continue;
 					const source = inputByKey.get(changedRow);
@@ -917,7 +934,11 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					const limit = (
 						Object.entries(G2_LIMITS) as [
 							PiRichTextStatedLimit,
-							(block: Block, pass: PassFacts, hostFormBefore: boolean) => boolean,
+							(
+								block: Block,
+								pass: PassFacts,
+								hostFormBefore: boolean,
+							) => boolean,
 						][]
 					).find(([, applies]) => applies(block, facts, hostFormBefore))?.[0];
 					if (!limit) {
