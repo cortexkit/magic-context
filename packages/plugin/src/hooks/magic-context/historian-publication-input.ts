@@ -3,7 +3,12 @@ import { clearRecompStaging } from "../../features/magic-context/compartment-sto
 import { incrementHistorianFailure } from "../../features/magic-context/storage";
 import type { ToolExpansionMap } from "../../shared/historian-tool-template";
 import type { Database } from "../../shared/sqlite";
-import { digestHistorianInputMessage, type SessionChunk } from "./read-session-chunk";
+import {
+    digestHistorianInputMessage,
+    matchesRenderedHistorianInput,
+    type ReadHistorianInputRange,
+    type SessionChunk,
+} from "./read-session-chunk";
 import type { RawMessage } from "./read-session-raw";
 
 export type MessageInputDigests = Map<number, { digest: string; expandTools?: ToolExpansionMap }>;
@@ -35,9 +40,49 @@ export function createHistorianInputCheck(expected: MessageInputDigests) {
     return { observe, matches: () => remaining.size === 0 };
 }
 
+export type HistorianInputWindow = {
+    start: number;
+    end: number;
+    expected: ReadonlyMap<number, string>;
+    expandTools?: ToolExpansionMap;
+};
+
+export function retainHistorianInputWindow(
+    chunk: SessionChunk,
+    summaries: readonly SummaryRange[],
+    expandTools?: ToolExpansionMap,
+): HistorianInputWindow {
+    const expected = new Map<number, string>();
+    for (const { startMessage, endMessage } of summaries) {
+        for (let ordinal = startMessage; ordinal <= endMessage; ordinal++) {
+            expected.set(ordinal, chunk.inputDigests?.get(ordinal) ?? "");
+        }
+    }
+    return { start: chunk.startIndex, end: chunk.endIndex, expected, expandTools };
+}
+
+export function matchesHistorianInputWindow(
+    readRange: ReadHistorianInputRange,
+    { start, end, expected, expandTools }: HistorianInputWindow,
+): boolean {
+    return matchesRenderedHistorianInput(readRange, start, end, expected, expandTools);
+}
+
+export async function matchesHistorianInputWindows(
+    readRange: ReadHistorianInputRange,
+    windows: readonly HistorianInputWindow[],
+): Promise<boolean> {
+    for (const [index, window] of windows.entries()) {
+        if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!matchesHistorianInputWindow(readRange, window)) return false;
+    }
+    return true;
+}
+
+type StagedInput = MessageInputDigests | HistorianInputWindow[];
 const stagedInputDigests = new WeakMap<
     Database,
-    Map<string, { lastRowId: number; digests: MessageInputDigests }>
+    Map<string, { lastRowId: number; input: StagedInput }>
 >();
 
 function lastStagingRowId(db: Database, sessionId: string): number | undefined {
@@ -48,19 +93,31 @@ function lastStagingRowId(db: Database, sessionId: string): number | undefined {
         .get(sessionId)?.id;
 }
 
-export function loadStagedHistorianInput(db: Database, sessionId: string): MessageInputDigests {
+function loadStagedInput(db: Database, sessionId: string): StagedInput | undefined {
     const previous = stagedInputDigests.get(db)?.get(sessionId);
     // Digests do not survive a restart. Summaries from a different process use
     // the same endpoint and coverage checks as before.
-    if (previous && previous.lastRowId === lastStagingRowId(db, sessionId)) return previous.digests;
+    if (previous && previous.lastRowId === lastStagingRowId(db, sessionId)) return previous.input;
     forgetStagedHistorianInput(db, sessionId);
-    return new Map();
+}
+
+export function loadStagedHistorianInput(db: Database, sessionId: string): MessageInputDigests {
+    const input = loadStagedInput(db, sessionId);
+    return input instanceof Map ? input : new Map();
+}
+
+export function loadStagedHistorianInputWindows(
+    db: Database,
+    sessionId: string,
+): HistorianInputWindow[] {
+    const input = loadStagedInput(db, sessionId);
+    return Array.isArray(input) ? input : [];
 }
 
 export function rememberStagedHistorianInput(
     db: Database,
     sessionId: string,
-    digests: MessageInputDigests,
+    input: StagedInput,
 ): void {
     const lastRowId = lastStagingRowId(db, sessionId);
     if (lastRowId === undefined) return;
@@ -69,7 +126,7 @@ export function rememberStagedHistorianInput(
         sessions = new Map();
         stagedInputDigests.set(db, sessions);
     }
-    sessions.set(sessionId, { lastRowId, digests });
+    sessions.set(sessionId, { lastRowId, input });
 }
 
 export function forgetStagedHistorianInput(db: Database, sessionId: string): void {

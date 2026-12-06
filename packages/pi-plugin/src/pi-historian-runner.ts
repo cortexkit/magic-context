@@ -125,6 +125,12 @@ import {
 	PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
 	withHistorianHintReserve,
 } from "@magic-context/core/hooks/magic-context/historian-prompt-fit";
+import {
+	beginHistorianInputAttempt,
+	HISTORIAN_INPUT_CHANGED,
+	matchesHistorianInputWindow,
+	retainHistorianInputWindow,
+} from "@magic-context/core/hooks/magic-context/historian-publication-input";
 import { logWeakTailFactPromotion } from "@magic-context/core/hooks/magic-context/historian-publish-stage-logger";
 import { onNoteTrigger } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { persistFilteredNoise } from "@magic-context/core/hooks/magic-context/persist-filtered-noise";
@@ -147,6 +153,7 @@ import {
 import {
 	getRawSessionTagKeysThrough,
 	type RawMessageProvider,
+	readRawSessionMessageRangeFromSource,
 	readSessionChunk,
 	withRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -997,11 +1004,16 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				chunkTokens,
 				offset,
 				eligibleEndOrdinal,
-				{ expandTools: deps.expandTools },
+				{ expandTools: deps.expandTools, captureInputDigests: "rendered" },
 			);
 			const forceKeepLastCompartmentForChunk =
 				forceKeepLastCompartment === true && !chunk.hasMore;
 			selectedChunk = { start: chunk.startIndex, end: chunk.endIndex };
+			const countInputMismatch = beginHistorianInputAttempt(
+				db,
+				sessionId,
+				"incremental",
+			);
 			deps.onChunkSelected?.(selectedChunk);
 			if (!chunk.text || chunk.messageCount === 0) {
 				if (persistFilteredNoise(db, sessionId, chunk, eligibleEndOrdinal)) {
@@ -1652,7 +1664,11 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				lastNewEnd,
 				compartmentTagKeys,
 			);
-			let published = false;
+			const inputMatches = matchesHistorianInputWindow(
+				(from, to) => readRawSessionMessageRangeFromSource(sessionId, from, to),
+				retainHistorianInputWindow(chunk, newCompartments, deps.expandTools),
+			);
+			let committed = false;
 			db.exec("BEGIN IMMEDIATE");
 			const transactionStartedAt = performance.now();
 			try {
@@ -1665,6 +1681,23 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						"historian publish skipped: compartment lease no longer held",
 					);
 					rollbackDrainReservation();
+					return;
+				}
+				if (!inputMatches) {
+					const failed = countInputMismatch();
+					telemetry.status = failed ? "failed" : "noop";
+					telemetry.failureReason = HISTORIAN_INPUT_CHANGED;
+					const failCount = failed
+						? incrementHistorianFailure(db, sessionId, HISTORIAN_INPUT_CHANGED)
+						: 0;
+					db.exec("COMMIT");
+					committed = true;
+					if (failed) {
+						await notifyCountedFailure(
+							failCount,
+							buildHistorianFailureNotice(failCount, HISTORIAN_INPUT_CHANGED),
+						);
+					}
 					return;
 				}
 				appendCompartments(db, sessionId, newCompartments);
@@ -1744,11 +1777,11 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					});
 				}
 				db.exec("COMMIT");
-				published = true;
+				committed = true;
 				clearHistorianHistoryWait(sessionId);
 				logSlowWriteTransaction("pi_historian_publish", transactionStartedAt);
 			} finally {
-				if (!published) {
+				if (!committed) {
 					try {
 						db.exec("ROLLBACK");
 					} catch {

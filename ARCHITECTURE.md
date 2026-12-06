@@ -118,7 +118,7 @@ permitted = prefixMutationPermitted(gate) && hasReclaimRide(rideSignals)
 Mutating while the historian runs is safe, which is why no historian veto exists, because the two databases are disjoint on the read/write side:
 - The historian reads **raw** OpenCode messages from **`opencode.db`** (read-only) for its chunk.
 - Drops + heuristics mutate **`context.db`** (`tags` / `pending_ops`) and the in-memory outgoing wire only.
-- The historian's in-flight snapshot is validated by `computeRawRangeFingerprint`, which hashes **raw content only** (ids, part types, content lengths) — never tag/drop state — so a concurrent drop can't invalidate it.
+- The trigger and the start of the run compare `computeRawRangeFingerprint` (raw ids, part types and content lengths). Before publication the historian compares a digest of each message's rendered input in the range it will publish. Neither check reads tag or drop state.
 - Its post-publish `queueDropsForCompartmentalizedMessages` is idempotent against already-dropped tags.
 
 ## m[0]/m[1] cache layout

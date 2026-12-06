@@ -62,6 +62,8 @@ Pi has no in-process child sessions, so the historian, the `/ctx-recomp` rebuild
 
 Setting `MC_PI_HISTORIAN_TRACE=1` opts into logging full host events, which can include conversation text. Leave it unset for normal runs.
 
+Before publishing on Pi or OMP, the historian compares the text it sent to the model with the current history for the summaries it will keep. A changed tool result counts only if it appeared in that text. If the comparison finds a change, that run publishes nothing and leaves existing history alone. It cannot catch edits made after it has read a message. Rebuild chunks saved by another process still have their endpoint message IDs and range coverage checked, but not their text.
+
 In pi-web, several sessions share one process. Startup maintenance runs once per process; dreamer registration is process-shared and tracks which instance owns each project timer, so one session's shutdown cannot stop another's. `session_shutdown` drains only that session's in-flight work.
 
 ## Refusal guard

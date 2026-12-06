@@ -43,8 +43,11 @@ import {
     discardStaleRecompInput,
     forgetStagedHistorianInput,
     loadStagedHistorianInput,
+    loadStagedHistorianInputWindows,
+    matchesHistorianInputWindows,
     rememberStagedHistorianInput,
     retainHistorianInputDigests,
+    retainHistorianInputWindow,
 } from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
 import {
@@ -246,7 +249,11 @@ export async function executePartialRecompInternal(
 
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
-        const expectedInput = loadStagedHistorianInput(db, sessionId);
+        const readPublicationInput = deps.readRecompPublicationInput;
+        const inputWindows = readPublicationInput
+            ? loadStagedHistorianInputWindows(db, sessionId)
+            : null;
+        const expectedInput = inputWindows ? new Map() : loadStagedHistorianInput(db, sessionId);
         const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
         await sendStatusNotification(
@@ -429,7 +436,7 @@ export async function executePartialRecompInternal(
                 snapEnd + 1, // exclusive upper bound — readSessionChunk stops before this ordinal
                 {
                     expandTools: deps.historianExpandTools,
-                    captureInputDigests: harnessOwnsOpenCodeStore(),
+                    captureInputDigests: inputWindows ? "rendered" : harnessOwnsOpenCodeStore(),
                 },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
@@ -541,13 +548,23 @@ export async function executePartialRecompInternal(
 
             saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, stagedFacts);
             wroteStaging = true;
-            retainHistorianInputDigests(
-                expectedInput,
-                chunk,
-                validatedPass.compartments,
-                deps.historianExpandTools,
-            );
-            rememberStagedHistorianInput(db, sessionId, expectedInput);
+            if (inputWindows) {
+                inputWindows.push(
+                    retainHistorianInputWindow(
+                        chunk,
+                        validatedPass.compartments,
+                        deps.historianExpandTools,
+                    ),
+                );
+            } else {
+                retainHistorianInputDigests(
+                    expectedInput,
+                    chunk,
+                    validatedPass.compartments,
+                    deps.historianExpandTools,
+                );
+            }
+            rememberStagedHistorianInput(db, sessionId, inputWindows ?? expectedInput);
 
             const nextOffset =
                 (validatedPass.compartments?.[validatedPass.compartments.length - 1]?.endMessage ??
@@ -559,7 +576,11 @@ export async function executePartialRecompInternal(
         }
 
         // ── Final promote ──────────────────────────────────────────────────
-        if (expectedInput.size > 0) {
+        if (inputWindows && readPublicationInput) {
+            if (!(await matchesHistorianInputWindows(readPublicationInput, inputWindows))) {
+                return discardStaleRecompInput(db, sessionId, leaseHolderId, countInputMismatch);
+            }
+        } else if (expectedInput.size > 0) {
             const inputCheck = createHistorianInputCheck(expectedInput);
             await visitRawSessionMessagesAsync(sessionId, snapStart, snapEnd, inputCheck.observe, {
                 pageSize: RAW_SESSION_TAG_KEY_PAGE_SIZE,

@@ -16,6 +16,7 @@ import type { RawMessageProvider } from "@magic-context/core/hooks/magic-context
 import { describeError } from "@magic-context/core/shared/error-message";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
+import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import type { SubagentRunner } from "@magic-context/core/shared/subagent-runner";
 import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
@@ -31,7 +32,10 @@ import {
 import { createPiHistorianClient } from "../pi-recomp-client-shared";
 import { stagePiRecompMarker } from "../pi-recomp-marker";
 import { isPiRecompInFlight, spawnPiRecompRun } from "../pi-recomp-runner";
-import { readPiSessionSnapshot } from "../read-session-pi";
+import {
+	readPiSessionMessagePage,
+	readPiSessionSnapshot,
+} from "../read-session-pi";
 import { updateStatusLine } from "../status-line";
 import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
@@ -200,10 +204,21 @@ export function registerCtxRecompCommand(
 			const fallbackModelId = ctx.model
 				? `${ctx.model.provider}/${ctx.model.id}`
 				: undefined;
-			const snapshot = readPiSessionSnapshot(
-				ctx,
-				piRawOrdinalOffsetSource(currentDeps.db, sessionId),
-			);
+			const offsetSource = piRawOrdinalOffsetSource(currentDeps.db, sessionId);
+			const snapshot = readPiSessionSnapshot(ctx, offsetSource);
+			// The projection copies text but can still share nested tool arguments with the host.
+			for (const { parts } of snapshot.rawMessages) {
+				for (const part of parts) {
+					if (
+						isRecord(part) &&
+						part.type === "tool" &&
+						isRecord(part.state) &&
+						isRecord(part.state.input)
+					) {
+						part.state.input = structuredClone(part.state.input);
+					}
+				}
+			}
 			const provider = {
 				readMessages: () => snapshot.rawMessages,
 			} satisfies RawMessageProvider;
@@ -252,6 +267,16 @@ export function registerCtxRecompCommand(
 							sessionId,
 							model: currentDeps.historianModel,
 							historianChunkTokens: currentDeps.historianChunkTokens,
+							readRecompPublicationInput: (from, to) =>
+								signal.aborted
+									? []
+									: readPiSessionMessagePage(
+											ctx,
+											from - 1,
+											to - from + 1,
+											to,
+											offsetSource,
+										),
 							directory: cwd,
 							historianTimeoutMs: currentDeps.historianTimeoutMs,
 							memoryEnabled: currentDeps.memoryEnabled,

@@ -64,8 +64,11 @@ import {
     discardStaleRecompInput,
     forgetStagedHistorianInput,
     loadStagedHistorianInput,
+    loadStagedHistorianInputWindows,
+    matchesHistorianInputWindows,
     rememberStagedHistorianInput,
     retainHistorianInputDigests,
+    retainHistorianInputWindow,
 } from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
 import {
@@ -441,7 +444,11 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         let passAttempt = 1;
         let hadModelFailureOrBudgetReduction = false;
         const resumed = existingStaging !== null;
-        const expectedInput = loadStagedHistorianInput(db, sessionId);
+        const readPublicationInput = deps.readRecompPublicationInput;
+        const inputWindows = readPublicationInput
+            ? loadStagedHistorianInputWindows(db, sessionId)
+            : null;
+        const expectedInput = inputWindows ? new Map() : loadStagedHistorianInput(db, sessionId);
         const countInputMismatch = beginHistorianInputAttempt(db, sessionId, "recomp");
 
         async function checkPromotionInput(end: number) {
@@ -453,7 +460,11 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                           onMessage: inputCheck.observe,
                       })
                     : null;
-            return inputCheck.matches()
+            const matches =
+                inputWindows && readPublicationInput
+                    ? await matchesHistorianInputWindows(readPublicationInput, inputWindows)
+                    : inputCheck.matches();
+            return matches
                 ? { ok: true as const, tagKeys }
                 : {
                       ok: false as const,
@@ -733,7 +744,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 protectedTailStart,
                 {
                     expandTools: deps.historianExpandTools,
-                    captureInputDigests: harnessOwnsOpenCodeStore(),
+                    captureInputDigests: inputWindows ? "rendered" : harnessOwnsOpenCodeStore(),
                 },
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
@@ -981,13 +992,23 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 forgetStagedHistorianInput(db, sessionId);
                 return STAGING_REMOVED;
             }
-            retainHistorianInputDigests(
-                expectedInput,
-                chunk,
-                validatedPass.compartments,
-                deps.historianExpandTools,
-            );
-            rememberStagedHistorianInput(db, sessionId, expectedInput);
+            if (inputWindows) {
+                inputWindows.push(
+                    retainHistorianInputWindow(
+                        chunk,
+                        validatedPass.compartments,
+                        deps.historianExpandTools,
+                    ),
+                );
+            } else {
+                retainHistorianInputDigests(
+                    expectedInput,
+                    chunk,
+                    validatedPass.compartments,
+                    deps.historianExpandTools,
+                );
+            }
+            rememberStagedHistorianInput(db, sessionId, inputWindows ?? expectedInput);
 
             offset = nextOffset;
             emitProgress();

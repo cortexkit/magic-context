@@ -458,6 +458,66 @@ export function digestHistorianInputMessage(
     );
 }
 
+function expandedChunkRenderer(messages: readonly RawMessage[], expandTools?: ToolExpansionMap) {
+    // Keep split tool previews on the invocation, without mutating the raw parts.
+    const expandedParts = new Map<unknown, string | null>();
+    const expandedResults = new Set<unknown>();
+    const calls = new Map<string, Record<string, unknown>>();
+    for (const message of messages)
+        for (const part of message.parts) {
+            if (!part || typeof part !== "object") continue;
+            const p = part as Record<string, unknown>;
+            if (p.type !== "tool") continue;
+            const state = p.state as Record<string, unknown> | undefined;
+            if (state?.input !== undefined && typeof p.callID === "string") calls.set(p.callID, p);
+            expandedParts.set(part, expandToolPart(part, expandTools));
+            if (
+                state?.input === undefined &&
+                state?.output !== undefined &&
+                typeof p.callID === "string"
+            ) {
+                const call = calls.get(p.callID);
+                if (!call) continue;
+                const expansion = expandToolPart(
+                    { ...call, state: { ...(call.state as object), output: state.output } },
+                    expandTools,
+                );
+                if (expansion !== null) {
+                    expandedParts.set(call, expansion);
+                    expandedResults.add(part);
+                }
+                calls.delete(p.callID);
+            }
+        }
+    return (message: RawMessage) =>
+        renderChunkMessage(message, (part) => expandedParts.get(part) ?? null, expandedResults);
+}
+
+export type ReadHistorianInputRange = (fromOrdinal: number, toOrdinal: number) => RawMessage[];
+
+/** Re-render the original raw window without reselecting it with the token budget. */
+export function matchesRenderedHistorianInput(
+    readRange: ReadHistorianInputRange,
+    start: number,
+    end: number,
+    expected: ReadonlyMap<number, string>,
+    expandTools?: ToolExpansionMap,
+): boolean {
+    const from = Math.max(1, start - 1);
+    const messages = readRange(from, end);
+    if (messages.length !== end - from + 1) return false;
+    const render = expandedChunkRenderer(messages, expandTools);
+    let remaining = expected.size;
+    for (const [index, message] of messages.entries()) {
+        if (message.ordinal !== from + index) return false;
+        const digest = expected.get(message.ordinal);
+        if (digest === undefined) continue;
+        if (digest !== hashChunkMessage(message, render(message))) return false;
+        remaining--;
+    }
+    return remaining === 0;
+}
+
 export interface SessionChunk {
     startIndex: number;
     endIndex: number;
@@ -572,7 +632,7 @@ export function getRawSessionMessageOrdinalCount(sessionId: string): number {
 
 const RAW_MESSAGE_RANGE_PAGE_SIZE = 100;
 
-function readRawSessionMessageRangeFromSource(
+export function readRawSessionMessageRangeFromSource(
     sessionId: string,
     fromOrdinal: number,
     toOrdinal: number,
@@ -1406,7 +1466,8 @@ export function readSessionChunk(
     options: {
         expandTools?: ToolExpansionMap;
         expand?: boolean;
-        captureInputDigests?: boolean;
+        /** "rendered" captures the existing expanded rendering, including split tool previews. */
+        captureInputDigests?: boolean | "rendered";
     } = {},
 ): SessionChunk {
     if (options.expand === false && options.captureInputDigests) {
@@ -1428,44 +1489,13 @@ export function readSessionChunk(
         Math.max(1, startOrdinal - 1),
         finalOrdinal,
     );
-    // Pi keeps invocations and results in different messages. Attach only the
-    // historian preview to the invocation; never alter the stored/raw parts.
-    const expandedParts = new Map<unknown, string | null>();
-    const expandedResults = new Set<unknown>();
-    if (options.expand !== false && !options.captureInputDigests) {
-        const calls = new Map<string, Record<string, unknown>>();
-        for (const message of messages)
-            for (const part of message.parts) {
-                if (!part || typeof part !== "object") continue;
-                const p = part as Record<string, unknown>;
-                if (p.type !== "tool") continue;
-                const state = p.state as Record<string, unknown> | undefined;
-                if (state?.input !== undefined && typeof p.callID === "string")
-                    calls.set(p.callID, p);
-                expandedParts.set(part, expandToolPart(part, options.expandTools));
-                if (
-                    state?.input === undefined &&
-                    state?.output !== undefined &&
-                    typeof p.callID === "string"
-                ) {
-                    const call = calls.get(p.callID);
-                    if (call) {
-                        const expansion = expandToolPart(
-                            {
-                                ...call,
-                                state: { ...(call.state as object), output: state.output },
-                            },
-                            options.expandTools,
-                        );
-                        if (expansion !== null) {
-                            expandedParts.set(call, expansion);
-                            expandedResults.add(part);
-                        }
-                        calls.delete(p.callID);
-                    }
-                }
-            }
-    }
+    const render =
+        options.expand === false
+            ? (message: RawMessage) => renderChunkMessage(message, undefined)
+            : options.captureInputDigests === true
+              ? (message: RawMessage) =>
+                    renderChunkMessage(message, (part) => expandToolPart(part, options.expandTools))
+              : expandedChunkRenderer(messages, options.expandTools);
     const completedToolArcs = buildToolArcs(messages).flatMap((arc) =>
         arc.resOrdinal === null ? [] : [{ start: arc.invOrdinal, end: arc.resOrdinal }],
     );
@@ -1499,14 +1529,6 @@ export function readSessionChunk(
     let sourceCharacters = 0;
     const toolResultBoundaries: NonNullable<SessionChunk["toolResultBoundaries"]> = [];
     const inputDigests = options.captureInputDigests ? new Map<number, string>() : undefined;
-    // OpenCode puts a tool call and its result in one message. Render each
-    // message independently so the publication check can use the same code across pages.
-    const expandPart: ToolPartExpansion | undefined =
-        options.expand === false
-            ? undefined
-            : inputDigests
-              ? (part) => expandToolPart(part, options.expandTools)
-              : (part) => expandedParts.get(part) ?? null;
 
     function pinComponentWhenFormattedBudgetCrosses(ordinal: number, appendedText: string): void {
         if (admittedOversizeComponentEnd !== null || formattedBudgetCrossed || !currentBlock)
@@ -1613,7 +1635,7 @@ export function readSessionChunk(
         Object.defineProperty(meta, "commitHashes", { value: commitHashes });
         if (isHostUnservedRow(msg)) markHostUnservedRow(meta);
 
-        const rendered = renderChunkMessage(msg, expandPart, expandedResults);
+        const rendered = render(msg);
         if (inputDigests) inputDigests.set(msg.ordinal, hashChunkMessage(msg, rendered));
         if (!rendered) {
             recordFilteredNoise(meta);
