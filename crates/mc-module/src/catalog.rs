@@ -382,12 +382,10 @@ impl CatalogError {
         }
     }
 
-    fn invalid_selector(error: subc_protocol::ErrorBody) -> Self {
-        let field = error
-            .detail
-            .as_ref()
-            .and_then(|detail| detail["field"].as_str())
-            .expect("catalog selector refusals name the invalid field");
+    fn invalid_selector(error: subc_protocol::ErrorBody, param: &str) -> Self {
+        let field = errors::invalid_request_field(&error)
+            .unwrap_or(param)
+            .to_owned();
         Self::invalid(field, error.message)
     }
 
@@ -482,7 +480,8 @@ fn catalog_answer_with_tools(
     catalog::check_notice_templates_request(&request, &[])
         .map_err(|refusal| CatalogError::invalid("notice_templates", refusal.message))?;
     let preset = request_preset(&request)?;
-    check_tool_params(&request.params)?;
+    // The lab's tool set is fixed, not selected by catalog callers.
+    check_tool_params(&request.params, lab.is_none())?;
     if let Some(item) = &request.system_text {
         check_text_params(preset, &item.params)?;
     }
@@ -503,17 +502,16 @@ fn catalog_answer_with_tools(
     };
     let has_selection =
         request.params.contains_key("tools") || request.params.contains_key("direct");
-    let (served_names, codemode_only) = if has_selection {
-        select_catalog_tools(&request.params, &available)?
-    } else {
-        (
-            available.iter().map(|name| (*name).to_owned()).collect(),
-            BTreeSet::new(),
-        )
-    };
+    let selection = has_selection
+        .then(|| select_catalog_tools(&request.params, &available))
+        .transpose()?;
+    let available_names = available.iter().map(|name| (*name).to_owned()).collect();
+    let served_names = selection
+        .as_ref()
+        .map_or(&available_names, |(direct, _)| direct);
     let narrowed = has_selection && served_names.len() < available.len();
-    let own = own_tool_names(&request, &served_names);
-    if request.composition.is_some() && own != served_names {
+    let own = own_tool_names(&request, served_names);
+    if request.composition.is_some() && &own != served_names {
         return Err(CatalogError::invalid(
             "composition",
             format!(
@@ -585,11 +583,12 @@ fn catalog_answer_with_tools(
             preset,
             text_compacting,
             item,
+            &available_names,
             &own,
-            request
-                .params
-                .contains_key("tools")
-                .then_some(&codemode_only),
+            selection
+                .as_ref()
+                .filter(|_| narrowed)
+                .map(|(_, codemode_only)| codemode_only),
             config,
         )?;
         let item_digest = sha256_hex(&text);
@@ -650,7 +649,10 @@ fn request_preset(request: &CatalogRequest) -> Result<Preset, CatalogError> {
     Ok(preset)
 }
 
-fn check_tool_params(params: &Map<String, Value>) -> Result<(), CatalogError> {
+fn check_tool_params(
+    params: &Map<String, Value>,
+    accepts_selectors: bool,
+) -> Result<(), CatalogError> {
     for (key, value) in params {
         let field = format!("params.{key}");
         let valid = match key.as_str() {
@@ -659,7 +661,7 @@ fn check_tool_params(params: &Map<String, Value>) -> Result<(), CatalogError> {
             "behavior" => one_of(value, &["autonomous", "interactive"]),
             "model" => value.is_string(),
             "compacting" => value.is_boolean(),
-            "tools" | "direct" => continue,
+            "tools" | "direct" if accepts_selectors => continue,
             "exclude" => value.as_array().is_some_and(|names| {
                 names.iter().all(|name| {
                     name.as_str()
@@ -696,14 +698,14 @@ fn select_catalog_tools(
         .map(|name| catalog::CatalogTool::new(*name, "", 0, Value::Null))
         .collect();
     let shape = catalog::check_tools_param(params);
+    let invalid_tools = |error| CatalogError::invalid_selector(error, "params.tools");
+    let invalid_direct = |error| CatalogError::invalid_selector(error, "params.direct");
     // The selection checks shape and availability together, to report an
     // unserved name before a later malformed element.
-    let selected =
-        catalog::select_tools(params, &entries).map_err(CatalogError::invalid_selector)?;
-    shape.map_err(CatalogError::invalid_selector)?;
-    catalog::check_direct_param(params).map_err(CatalogError::invalid_selector)?;
-    let direct =
-        catalog::select_direct(params, &selected).map_err(CatalogError::invalid_selector)?;
+    let selected = catalog::select_tools(params, &entries).map_err(invalid_tools)?;
+    shape.map_err(invalid_tools)?;
+    catalog::check_direct_param(params).map_err(invalid_direct)?;
+    let direct = catalog::select_direct(params, &selected).map_err(invalid_direct)?;
     let returned: ToolNames = direct.iter().map(|tool| tool.name.clone()).collect();
     let codemode_only = selected
         .iter()
@@ -1189,7 +1191,8 @@ fn guidance_text(
     preset: Preset,
     compacting: bool,
     item: &SystemTextItem,
-    own: &BTreeSet<String>,
+    available: &ToolNames,
+    own: &ToolNames,
     codemode_only: Option<&ToolNames>,
     config: &CatalogConfig,
 ) -> Result<String, CatalogError> {
@@ -1203,17 +1206,17 @@ fn guidance_text(
     if !compacting && preset != Preset::Head {
         return Ok(String::new());
     }
-    if codemode_only.is_none() {
-        // Preserve the requirements of callers that don't request tool selection.
-        let required: &[&str] = if !compacting {
-            &["ctx_search", "ctx_note"]
-        } else if preset != Preset::Head {
-            &["ctx_expand", "ctx_search"]
-        } else {
-            &TEXT_REQUIRED_TOOLS
-        };
-        check_guidance_tools(required.iter().copied(), own, None)?;
-    }
+    // Check the available set first so selection cannot rescue a request that
+    // already fails. Only recheck what the text teaches after narrowing: with
+    // exclude alone the existing text can name an excluded tool.
+    let required: &[&str] = if !compacting {
+        &["ctx_search", "ctx_note"]
+    } else if preset != Preset::Head {
+        &["ctx_expand", "ctx_search"]
+    } else {
+        &TEXT_REQUIRED_TOOLS
+    };
+    check_guidance_tools(required.iter().copied(), available, None)?;
     let surface = text_surface(&item.params, config).as_str();
     let directive = primary_language_directive(config.language.as_deref());
     let flags = TextFlags {

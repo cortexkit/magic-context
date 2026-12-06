@@ -1,6 +1,6 @@
 use super::{
-    catalog_answer, definition, lab_answer_bytes, render_text, tests::example_catalog_config,
-    ShippedGuidance, TextFlags,
+    catalog_answer, catalog_answer_bytes, definition, lab_answer_bytes, render_text,
+    tests::example_catalog_config, CatalogConfig, CatalogError, ShippedGuidance, TextFlags,
 };
 use cortexkit_role_compaction::wire::Refusal;
 use serde_json::{json, Value};
@@ -244,6 +244,117 @@ fn subagent_guidance_requires_keep_direct_only_when_it_teaches_reduce() {
 }
 
 #[test]
+fn selecting_every_available_tool_preserves_catalog_bytes() {
+    for preset in ["head", "worker", "reader", "dreamer"] {
+        for compacting in [false, true] {
+            for (surface, tool_descs) in [("light", "concise"), ("full", "full")] {
+                for guidance_override in [None, Some("Custom head guidance.")] {
+                    let mut config = example_catalog_config();
+                    config.guidance_override = guidance_override.map(str::to_owned);
+                    for excluded in std::iter::once(None)
+                        .chain(definition().tools.iter().map(|tool| Some(&tool.name)))
+                    {
+                        let mut request = json!({"preset": preset,
+                            "params": {"compacting": compacting, "tool_descs": tool_descs}});
+                        if let Some(excluded) = excluded {
+                            request["params"]["exclude"] = json!([excluded]);
+                        }
+                        // Discover the starting tools even if asking for text is refused.
+                        let starting = catalog_answer(&request, &config).unwrap();
+                        let names: Vec<_> = starting["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .rev()
+                            .map(|tool| &tool["name"])
+                            .collect();
+                        let text_params = if preset == "dreamer" {
+                            json!({"text": "Task guidance."})
+                        } else {
+                            json!({"surface": surface})
+                        };
+                        request["system_text"] = json!({"preset": preset, "params": text_params});
+                        let legacy = catalog_bytes_or_refusal(&request, &config);
+                        request["params"]["tools"] = json!(names);
+                        for direct in [false, true] {
+                            if direct {
+                                request["params"]["direct"] = json!(names);
+                            }
+                            if names.is_empty() {
+                                // An empty starting set has no legal all-tools selector.
+                                let err = catalog_answer(&request, &config)
+                                    .unwrap_err()
+                                    .into_refusal();
+                                assert_eq!(err.code, "invalid_request", "{request}");
+                                assert_eq!(
+                                    err.detail,
+                                    Some(json!({"field": "params.tools"})),
+                                    "{request}"
+                                );
+                            } else {
+                                assert!(catalog_bytes_or_refusal(&request, &config) == legacy,
+                                    "catalog bytes differ: {request}, override={guidance_override:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn catalog_bytes_or_refusal(request: &Value, config: &CatalogConfig) -> Result<Vec<u8>, Vec<u8>> {
+    catalog_answer_bytes(request, config)
+        .map_err(|error| serde_json::to_vec(&error.into_refusal()).unwrap())
+}
+
+#[test]
+fn existing_guidance_admission_precedes_selector_specific_checks() {
+    let mut request = json!({"preset": "worker",
+        "params": {"compacting": true, "exclude": ["ctx_keep"],
+                   "tools": ["ctx_expand", "ctx_reduce", "ctx_search"]},
+        "system_text": {"preset": "worker", "params": {}},
+    });
+    let served = answer(&request);
+    assert_eq!(
+        served["system_text"]["tool_names"],
+        request["params"]["tools"]
+    );
+    assert!(served["system_text"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("ctx_keep"));
+
+    request["params"]["exclude"] = json!(["ctx_expand"]);
+    request["params"]["tools"] = json!(["ctx_reduce", "ctx_search", "ctx_keep"]);
+    assert_missing_expand(refusal(request.clone()));
+    request["params"]["direct"] = json!(["ctx_reduce", "ctx_keep"]);
+    assert_missing_expand(refusal(request));
+
+    let mut config = example_catalog_config();
+    config.guidance_override = Some("Custom head guidance.".to_owned());
+    request = json!({"preset": "head",
+        "params": {"compacting": true, "exclude": ["ctx_expand"],
+                   "tools": ["ctx_reduce", "ctx_note", "ctx_memory", "ctx_search"]},
+        "system_text": {"preset": "head", "params": {}},
+    });
+    assert_missing_expand(
+        catalog_answer(&request, &config)
+            .unwrap_err()
+            .into_refusal(),
+    );
+}
+
+fn assert_missing_expand(error: Refusal) {
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(error.detail, Some(json!({"field": "system_text"})));
+    assert_eq!(
+        error.message,
+        "no shipped text describes a session without ctx_expand"
+    );
+}
+
+#[test]
 fn guidance_teaching_table_matches_every_rendered_variant_and_flag_set() {
     for variant in [
         ShippedGuidance::HeadReduce,
@@ -284,18 +395,50 @@ fn guidance_teaching_table_matches_every_rendered_variant_and_flag_set() {
 }
 
 #[test]
-fn lab_catalog_selects_frozen_entries_and_keeps_task_text() {
+fn lab_catalog_refuses_selectors_before_reading_frozen_entries() {
+    for (params, key) in [
+        (json!({"tools": ["z"]}), "tools"),
+        (json!({"direct": []}), "direct"),
+        (json!({"tools": ["z"], "direct": ["z"]}), "direct"),
+    ] {
+        let arguments = json!({"preset": "dreamer", "params": params,
+            "system_text": {"preset": "dreamer", "params": {"text": "Task guidance."}},
+        });
+        let error = lab_answer_bytes(&arguments, &[json!({"missing_name": true})])
+            .unwrap_err()
+            .into_refusal();
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(
+            error.detail,
+            Some(json!({"field": format!("params.{key}")}))
+        );
+        assert_eq!(error.message, format!("unknown param {key:?}; Magic Context accepts [\"scope\", \"tool_descs\", \"exclude\", \"behavior\", \"model\", \"compacting\"]"));
+    }
+}
+
+#[test]
+fn lab_catalog_keeps_frozen_entries_and_task_text() {
     let tools = [
         json!({"name": "z", "extension": true}),
         json!({"name": "a"}),
     ];
     let arguments = json!({"preset": "dreamer",
-        "params": {"tools": ["a", "z"], "direct": ["z"]},
         "system_text": {"preset": "dreamer", "params": {"text": "Task text may name a."}},
     });
     let bytes = lab_answer_bytes(&arguments, &tools).unwrap();
     let answer: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(answer["tools"], json!([tools[0]]));
-    assert_eq!(answer["system_text"]["tool_names"], json!(["z"]));
+    assert_eq!(answer["tools"], json!(tools));
+    assert_eq!(answer["system_text"]["tool_names"], json!(["a", "z"]));
     assert_eq!(answer["system_text"]["text"], "Task text may name a.");
+}
+
+#[test]
+fn selector_refusal_without_field_names_the_parameter() {
+    for field in ["params.tools", "params.direct"] {
+        let body = subc_protocol::ErrorBody::new("invalid_request", "bad selector");
+        let error = CatalogError::invalid_selector(body, field).into_refusal();
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.detail, Some(json!({"field": field})));
+        assert_eq!(error.message, "bad selector");
+    }
 }
