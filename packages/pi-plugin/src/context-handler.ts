@@ -10728,6 +10728,11 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const sentHeadStrippedIds = new Set<string>();
 	const checkSentHeadAgainstServed = (injected: PiInjectionResult) => {
 		if (!injected.injected || rewritingSignedPrefix) return;
+		// A permitted pass that does not hold its signed thinking already
+		// removes it wherever it changes bytes in front of it (here or at the
+		// end of the pass); only a held pass and a pass without permission keep
+		// it on purpose.
+		if (isCacheBustingPass && !protectedSignedPrefix) return;
 		if (
 			!isPrefixBoundThinkingModel(args.resolvedProviderID, args.resolvedModelID)
 		)
