@@ -110,6 +110,9 @@ pub struct Committed {
 /// and the memory changes shown in `m[1]` since.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
+    /// When the frozen head was last rebuilt. Older baselines did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_at_ms: Option<i64>,
     /// Per-summary attribution for the frozen baseline and its current delta.
     /// Older baselines have no attribution until the next head rebuild.
     #[serde(default)]
@@ -528,6 +531,7 @@ pub(crate) fn fold_with_run(
     }
     let shown_rows = || inputs.rows.iter().filter(|row| shown.contains(&row.id));
     Baseline {
+        chosen_at_ms: Some(inputs.now_ms),
         summary_items: SummaryItems::new(
             history
                 .summary_items
@@ -632,6 +636,11 @@ const MEMORY_UPDATES_HEADER: &str =
 const CORRECTION_RECORD_CAP: usize = 40;
 /// Memory changes may use this share of the memory budget.
 const CORRECTION_ALLOWANCE_RATIO: f64 = 0.25;
+
+/// Changes at every level share one allowance from the pool every level fills.
+pub(crate) fn updates_allowance_tokens(pool_tokens: u64) -> u64 {
+    (pool_tokens as f64 * CORRECTION_ALLOWANCE_RATIO) as u64
+}
 /// Below this many `m[0]` tokens the `m[1]`/`m[0]` ratio is not a useful bound.
 const M0_DRIFT_RATIO_FLOOR_TOKENS: u64 = 500;
 const M1_DRIFT_RATIO: f64 = 0.15;
@@ -1004,10 +1013,8 @@ pub fn delta_with(
         )) + line_tokens(&lines_of(Form::Full, &next.committed));
         let mut used_markers = line_tokens(&lines_of(Form::Marker, &next.committed));
         let mut full_count = lines_of(Form::Full, &next.committed).len();
-        // Changes at every level share one allowance, from the one budget
-        // every level fills.
-        let allowance = ((inputs.memory_budget_tokens + inputs.profile_budget_tokens) as f64
-            * CORRECTION_ALLOWANCE_RATIO) as u64;
+        let allowance =
+            updates_allowance_tokens(inputs.memory_budget_tokens + inputs.profile_budget_tokens);
         let marker_reserve = MARKER_RESERVE_TOKENS.min(allowance / 2);
         let mut cap = inputs.history_budget_tokens as f64 * M1_ABSOLUTE_CAP_RATIO;
         let m0_tokens = tokens(&baseline.m0);

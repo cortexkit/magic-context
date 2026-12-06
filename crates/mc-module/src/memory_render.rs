@@ -132,19 +132,47 @@ const UNSET_IMPORTANCE: f64 = 50.0;
 
 /// Pick the memories a head shows at `now_ms`.
 pub fn select(candidates: &[Candidate], budget: &Budget, now_ms: i64) -> Selection {
-    let shown: Vec<&Candidate> = visible(candidates, now_ms);
-    let visible_ids: HashSet<i64> = shown.iter().map(|candidate| candidate.id).collect();
+    let ranked = rank_candidates(candidates, budget.half_life_ms, now_ms);
+    let mut selection = fill_ranked(ranked.rows(candidates), budget).selection;
+    selection.hidden = ranked.hidden;
+    selection
+}
+
+/// Candidate positions in rank order, independent of the limit used to fill the pool.
+pub(crate) struct Ranked {
+    order: Vec<usize>,
+    pub(crate) hidden: Vec<i64>,
+}
+
+impl Ranked {
+    pub(crate) fn rows<'a>(
+        &'a self,
+        candidates: &'a [Candidate],
+    ) -> impl Iterator<Item = &'a Candidate> {
+        self.order.iter().map(|&index| &candidates[index])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.order.capacity() * size_of::<usize>() + self.hidden.capacity() * size_of::<i64>()
+    }
+}
+
+pub(crate) fn rank_candidates(candidates: &[Candidate], half_life_ms: i64, now_ms: i64) -> Ranked {
+    let shown = visible(candidates, now_ms);
+    let visible_ids: HashSet<i64> = shown.iter().map(|&index| candidates[index].id).collect();
     let mut hidden: Vec<i64> = candidates
         .iter()
         .map(|candidate| candidate.id)
         .filter(|id| !visible_ids.contains(id))
         .collect();
     hidden.sort_unstable();
-    let mut order: Vec<(&Candidate, f64)> = shown
+    let mut order: Vec<(usize, f64)> = shown
         .into_iter()
-        .map(|candidate| (candidate, rank(candidate, budget.half_life_ms, now_ms)))
+        .map(|index| (index, rank(&candidates[index], half_life_ms, now_ms)))
         .collect();
     order.sort_by(|(left, left_rank), (right, right_rank)| {
+        let (left, right) = (&candidates[*left], &candidates[*right]);
         let first = |c: &Candidate| c.permanent || c.policy;
         // Unscored profile lines tie-break among themselves by age, so they
         // form their own group after other rows of the same rank; mixing
@@ -163,8 +191,23 @@ pub fn select(candidates: &[Candidate], budget: &Budget, now_ms: i64) -> Selecti
             })
             .then_with(|| left.id.cmp(&right.id))
     });
-    let order: Vec<&Candidate> = order.into_iter().map(|(candidate, _)| candidate).collect();
+    Ranked {
+        order: order.into_iter().map(|(index, _)| index).collect(),
+        hidden,
+    }
+}
 
+pub(crate) struct Filled {
+    pub(crate) selection: Selection,
+    /// Tokens charged to each level, including its category and block wrappers.
+    pub(crate) charged: [u64; 4],
+}
+
+pub(crate) fn fill_ranked<'a>(
+    rows: impl Iterator<Item = &'a Candidate>,
+    budget: &Budget,
+) -> Filled {
+    let order: Vec<&Candidate> = rows.collect();
     let mut fill = Fill::new(budget.total_tokens);
     // 1. Critical rules first, inside their own slice, minus what the user
     // profile needs for its minimum.
@@ -213,9 +256,9 @@ pub fn select(candidates: &[Candidate], budget: &Budget, now_ms: i64) -> Selecti
     }
     // 3. The free pool, across every level.
     fill.take(&order, u64::MAX);
-    Selection {
-        hidden,
-        ..fill.selection(&order)
+    Filled {
+        selection: fill.selection(&order),
+        charged: fill.charged,
     }
 }
 
@@ -250,18 +293,19 @@ fn profile_need(order: &[&Candidate], budget: &Budget) -> u64 {
 }
 
 /// Rows not hidden by time, resolution or an override.
-fn visible(candidates: &[Candidate], now_ms: i64) -> Vec<&Candidate> {
-    let live: Vec<&Candidate> = candidates
+fn visible(candidates: &[Candidate], now_ms: i64) -> Vec<usize> {
+    let live: Vec<_> = candidates
         .iter()
-        .filter(|c| match c.decay {
+        .enumerate()
+        .filter(|(_, c)| match c.decay {
             Decay::Bounded => c.expires_at_ms.is_none_or(|end| now_ms < end),
             Decay::OpenUntilResolved => !c.resolved,
             Decay::Stable | Decay::Drifting => true,
         })
         .collect();
-    let overridden: HashSet<i64> = live.iter().filter_map(|c| c.overrides).collect();
+    let overridden: HashSet<i64> = live.iter().filter_map(|(_, c)| c.overrides).collect();
     live.into_iter()
-        .filter(|c| !overridden.contains(&c.id))
+        .filter_map(|(index, c)| (!overridden.contains(&c.id)).then_some(index))
         .collect()
 }
 
@@ -288,6 +332,7 @@ fn rank(candidate: &Candidate, half_life_ms: i64, now_ms: i64) -> f64 {
 struct Fill {
     total: u64,
     used: u64,
+    charged: [u64; 4],
     shown: HashSet<i64>,
     categories: HashSet<(Level, String)>,
     blocks: HashSet<Level>,
@@ -298,6 +343,7 @@ impl Fill {
         Self {
             total,
             used: 0,
+            charged: [0; 4],
             shown: HashSet::new(),
             categories: HashSet::new(),
             blocks: HashSet::new(),
@@ -333,6 +379,7 @@ impl Fill {
             }
             spent += cost;
             self.used += cost;
+            self.charged[row.level as usize] += cost;
             self.shown.insert(row.id);
             self.categories.insert((row.level, row.category.clone()));
             self.blocks.insert(row.level);

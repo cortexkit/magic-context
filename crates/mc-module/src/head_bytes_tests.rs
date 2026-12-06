@@ -18,6 +18,7 @@ const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/head-bytes-df3a14aa.json"
 );
+const FOLD_CLOCK: i64 = 1_700_000_000_000;
 
 /// One summary over messages `4k-3..=4k`, with every detail tier.
 pub(super) fn add_summary(session: &Session, sequence: i64, body: &str) {
@@ -103,7 +104,8 @@ fn record(
     store: &crate::store::Store,
     dir: &std::path::Path,
 ) -> Value {
-    let (view, _) = session.build(settings, None, false, None);
+    let (view, _) =
+        Session::at_fold_time(FOLD_CLOCK, || session.build(settings, None, false, None));
     if let Some(view) = &view {
         session.accept(view.clone());
         session.settle_unconfirmed(
@@ -112,13 +114,26 @@ fn record(
         );
     }
     let update = session.app_update();
-    store.save(&session.key, &session.durable()).unwrap();
+    let mut durable = session.durable();
+    store.save(&session.key, &durable).unwrap();
+    let mut stored = stored(dir);
+    assert!(durable.unconfirmed.is_empty());
+    let baseline = Arc::make_mut(durable.baseline.as_mut().unwrap());
+    assert_eq!(baseline.chosen_at_ms.take(), Some(FOLD_CLOCK));
+    let baseline = serde_json::to_string(&durable.baseline).unwrap();
+    let encode =
+        |state: &crate::store::Durable| crate::store_text::encode(state, &mut Default::default()).0;
+    let without_time = encode(&durable);
+    Arc::make_mut(durable.baseline.as_mut().unwrap()).chosen_at_ms = Some(FOLD_CLOCK);
+    assert_eq!(&*encode(&durable), stored["state"].as_str().unwrap());
+    assert_eq!(durable.baseline, session.baseline);
+    stored["state"] = serde_json::json!(without_time);
     serde_json::json!({
         "state": name,
         "view": view.as_ref().map(|view| serde_json::to_string(view).unwrap()),
-        "baseline": serde_json::to_string(&session.baseline).unwrap(),
+        "baseline": baseline,
         "header": serde_json::to_string(&*update.header).unwrap(),
-        "stored": stored(dir),
+        "stored": stored,
     })
 }
 
@@ -315,7 +330,9 @@ fn head_bytes_match_the_build_before_summary_attribution_was_shared() {
     write_stored(&copy, last);
     let earlier = crate::store::Store::open(&copy).unwrap();
     let loaded = earlier.load(&restored.key).unwrap();
-    assert_eq!(loaded, restored.durable());
+    let mut with_time = loaded.clone();
+    Arc::make_mut(with_time.baseline.as_mut().unwrap()).chosen_at_ms = Some(FOLD_CLOCK);
+    assert_eq!(with_time, restored.durable());
     let again = dir.join("again.db");
     crate::store::Store::open(&again)
         .unwrap()

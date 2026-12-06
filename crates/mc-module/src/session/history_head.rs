@@ -10,9 +10,22 @@ type AfterHeadRead = Box<dyn FnOnce()>;
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_MOVE_HEAD_READ: std::cell::RefCell<Option<AfterHeadRead>> = const { std::cell::RefCell::new(None) };
+    static TEST_FOLD_CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn at_fold_time<T>(now: i64, run: impl FnOnce() -> T) -> T {
+        struct RestoreClock(Option<i64>);
+        impl Drop for RestoreClock {
+            fn drop(&mut self) {
+                TEST_FOLD_CLOCK.set(self.0);
+            }
+        }
+        let _restore = RestoreClock(TEST_FOLD_CLOCK.replace(Some(now)));
+        run()
+    }
+
     #[cfg(test)]
     pub(crate) fn after_move_head_read(hook: impl FnOnce() + 'static) {
         AFTER_MOVE_HEAD_READ.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
@@ -169,6 +182,8 @@ impl Session {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        #[cfg(test)]
+        let now = TEST_FOLD_CLOCK.get().unwrap_or(now);
         let shape = self.head_shape(settings);
         // With memory off, the history head shows no memories and no user
         // profile, as the standalone plugin's does. The user profile is the

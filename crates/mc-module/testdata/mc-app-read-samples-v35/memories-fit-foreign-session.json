@@ -1,0 +1,23 @@
+{
+  "name": "memories-fit-foreign-session",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "project": "pj-empty",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "session"
+      },
+      "message": "Invalid session."
+    }
+  }
+}

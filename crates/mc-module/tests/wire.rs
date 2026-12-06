@@ -25,6 +25,7 @@ use mc_mock_runner::model::Kind;
 use mc_mock_runner::runner::{Report, SessionConfig};
 use mc_mock_runner::script::{AwaitCondition, Step, ToolCall, Turn};
 use mc_mock_runner::subc::{FetchAnswer, FetchRequest, PlayRequest, MOCK_FETCH, MOCK_PLAY};
+use mc_module::transport::EstablishedRefusal;
 use serde_json::{json, Value};
 use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget, SUBC_LAUNCH_NONCE_ENV, SUBC_MODULE_ID_ENV};
@@ -586,6 +587,29 @@ async fn app_reads_require_a_daemon_stamped_operator_app() {
     .await;
     assert!(report.refusals.is_empty(), "{:?}", report.refusals);
     rehearsal::app_read(&stack, &session).await;
+    let consumer = SubcConsumer::connect(&stack.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let error = consumer
+        .call(
+            RouteTarget::InternalService {
+                module_id: PROVIDER.into(),
+                service_id: "mc-app-read".into(),
+            },
+            BindIdentity::new(OPERATOR_APP_HARNESS, "operator"),
+            wire::encode("memories.fit", &json!({"project":"absent"})),
+            CallOptions {
+                timeout: START_TIMEOUT,
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect_err("the fit handler must refuse an unknown project");
+    assert_eq!(
+        error.established_refusal().map(|body| body.code.as_str()),
+        Some("project_unknown"),
+        "{error:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

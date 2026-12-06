@@ -38,6 +38,9 @@ pub(crate) const ROW_COLUMNS: &str = "id, level, owner_id, category, origin_cate
     COALESCE(json_extract(metadata_json, '$.user_memory_id'), id)";
 /// The owner of the person's own global memories.
 const SELF_OWNER: &str = "self";
+const HEAD_OWNERS: &str = "((level = 'global' AND owner_id = 'self')
+    OR (level = 'project' AND owner_id = ?2)
+    OR (level = 'workspace' AND owner_id = ?3))";
 
 /// One memory row, as the head reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,13 +179,26 @@ pub fn read_rows(
 ) -> rusqlite::Result<Vec<Row>> {
     conn.prepare_cached(&format!(
         "SELECT {ROW_COLUMNS} FROM memories
-          WHERE {LIVE} AND ((level = 'global' AND owner_id = '{SELF_OWNER}')
-             OR (level = 'project' AND owner_id = ?2)
-             OR (level = 'workspace' AND owner_id = ?3))
+          WHERE {LIVE} AND {HEAD_OWNERS}
           ORDER BY id"
     ))?
     .query_map(rusqlite::params![now, project, workspace], Row::read)?
     .collect()
+}
+
+/// Scoped rows excluded before selection. Read alongside `read_rows` so a
+/// concurrent edit cannot count the same row as both visible and hidden.
+pub(crate) fn count_not_live(
+    conn: &Connection,
+    project: &str,
+    workspace: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<u64> {
+    conn.query_row(
+        &format!("SELECT count(*) FROM memories WHERE ({LIVE}) IS NOT TRUE AND {HEAD_OWNERS}"),
+        rusqlite::params![now, project, workspace],
+        |row| row.get::<_, i64>(0).map(|count| count as u64),
+    )
 }
 
 /// These memories' rows, whatever their status: the head reads them for
@@ -327,15 +343,31 @@ pub(crate) fn candidates(
     classes: &HashMap<String, String>,
     counter: Counter,
 ) -> Vec<Candidate> {
-    rows.iter()
-        .filter_map(|row| {
+    candidates_while(rows, classes, counter, || true).expect("the fold keeps every batch")
+}
+
+/// A fit caller can leave while the tokenizer is still counting. Price the
+/// same rows as a fold, but check for a remaining caller between batches.
+pub(crate) fn candidates_while(
+    rows: &[Row],
+    classes: &HashMap<String, String>,
+    counter: Counter,
+    mut wanted: impl FnMut() -> bool,
+) -> Option<Vec<Candidate>> {
+    let mut candidates = Vec::with_capacity(rows.len());
+    for batch in rows.chunks(256) {
+        if !wanted() {
+            return None;
+        }
+        candidates.extend(batch.iter().filter_map(|row| {
             let level = row.level().filter(|level| *level != Level::Agent)?;
             Some(Candidate {
                 decay: decay(row, classes),
                 ..priced(row, level, counter)
             })
-        })
-        .collect()
+        }));
+    }
+    Some(candidates)
 }
 
 /// The memories a head shows, chosen from `rows` at `now`.

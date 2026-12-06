@@ -935,6 +935,8 @@ impl Session {
             head: {
                 let mut head = p.head_read.clone();
                 head.counter = Some(counter);
+                head.model = Some(p.model.as_str().into());
+                head.accepts_images = self.conditions.accepts_images;
                 head
             },
             key: self.key.clone(),

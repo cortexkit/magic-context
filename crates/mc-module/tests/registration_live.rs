@@ -466,6 +466,16 @@ impl Fixture {
                 entry[field], phone_contract["provider_declarations"],
                 "the supervised module's declaration appears in catalog.list as {field}"
             );
+            let operations = entry[field]["callosum"]["phone_operations"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                operations
+                    .iter()
+                    .find(|operation| operation["name"] == "memories.fit"),
+                Some(&json!({"surface":"management","name":"memories.fit","audience":["app"]})),
+                "the daemon catalogs the fit read for the desktop, not the phone"
+            );
         }
         let mut probe = connect(&self.connection).await;
         let provenance = client_request(

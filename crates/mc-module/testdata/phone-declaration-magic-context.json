@@ -86,6 +86,13 @@
     },
     {
      "surface": "management",
+     "name": "memories.fit",
+     "audience": [
+      "app"
+     ]
+    },
+    {
+     "surface": "management",
      "name": "memories.get",
      "audience": [
       "app"

@@ -112,9 +112,18 @@ pub fn entries(
     left_out: &HashSet<i64>,
     categories: &Categories,
 ) -> Vec<Entry> {
+    ordered_entries(memories, cues, Some(left_out), categories)
+}
+
+fn ordered_entries(
+    memories: &[StoredMemory],
+    cues: &HashMap<i64, Cue>,
+    left_out: Option<&HashSet<i64>>,
+    categories: &Categories,
+) -> Vec<Entry> {
     let mut entries: Vec<Entry> = memories
         .iter()
-        .filter(|memory| left_out.contains(&memory.id))
+        .filter(|memory| left_out.is_none_or(|ids| ids.contains(&memory.id)))
         .filter_map(|memory| {
             let cue = cues.get(&memory.id);
             if !current(cue, &memory.content) {
@@ -158,6 +167,33 @@ pub fn read_cues(conn: &Connection, ids: &[i64]) -> rusqlite::Result<HashMap<i64
     rows.collect()
 }
 
+/// Prepare the current cues in mural order, if there are enough. A fold
+/// only needs the entries it left out. A fit read keeps them for any limit.
+pub(crate) fn covered_entries(
+    memories: &[StoredMemory],
+    cues: &HashMap<i64, Cue>,
+    left_out: Option<&HashSet<i64>>,
+    categories: &Categories,
+) -> Vec<Entry> {
+    if coverage_ok(memories, cues) {
+        match left_out {
+            Some(left_out) => entries(memories, cues, left_out, categories),
+            None => ordered_entries(memories, cues, None, categories),
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+/// The layout can omit entries whose cues the font cannot draw.
+pub(crate) fn plan_entries(entries: &[Entry]) -> Option<render::Plan> {
+    if entries.is_empty() {
+        return None;
+    }
+    let plan = render::plan(entries);
+    (!plan.rendered_ids.is_empty()).then_some(plan)
+}
+
 /// The project's mural for `memories` (the project's own rows the head
 /// chose from) and the ones its text left out for room, or `None` when
 /// there is nothing to draw or too few cues: the font drawing none of the
@@ -174,17 +210,10 @@ pub fn ensure(
 ) -> rusqlite::Result<Option<Mural>> {
     let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
     let cues = read_cues(conn, &ids)?;
-    if !coverage_ok(memories, &cues) {
+    let entries = covered_entries(memories, &cues, Some(left_out), categories);
+    let Some(plan) = plan_entries(&entries) else {
         return Ok(None);
-    }
-    let entries = entries(memories, &cues, left_out, categories);
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    let plan = render::plan(&entries);
-    if plan.rendered_ids.is_empty() {
-        return Ok(None);
-    }
+    };
     let hash = content_hash(&plan.text);
     let key = stored_key(&plan, categories, &hash);
     let stored: Option<(Vec<u8>, String, i64, i64)> = conn

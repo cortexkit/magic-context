@@ -93,7 +93,7 @@ fn shared_reads() -> [(&'static str, Value); 5] {
     ]
 }
 
-fn desktop_reads() -> [(&'static str, Value); 13] {
+fn desktop_reads() -> [(&'static str, Value); 14] {
     let session = head();
     [
         ("context.head", json!({"session": session})),
@@ -113,6 +113,7 @@ fn desktop_reads() -> [(&'static str, Value); 13] {
             "memories.page",
             json!({"level": "project", "owner": PROJECT, "limit": 1}),
         ),
+        ("memories.fit", json!({"project": PROJECT, "limit": 1})),
         ("memories.get", json!({"id": 1})),
         ("observations.page", json!({"limit": 1})),
         ("facts.page", json!({"project": PROJECT, "limit": 1})),
@@ -412,7 +413,10 @@ async fn samples_v19() {
     let states = shared_reads()
         .into_iter()
         .filter(|(method, _)| *method == "context.states");
-    for (method, params) in states.chain(desktop_reads()) {
+    let historical = desktop_reads()
+        .into_iter()
+        .filter(|(method, _)| *method != "memories.fit");
+    for (method, params) in states.chain(historical) {
         let request = json!({"method": method, "params": params});
         let mut response = reply(&handler, &caller, &request).await;
         pin_as_of(&mut response);

@@ -19,6 +19,7 @@ mod cache;
 mod cache_why;
 pub(crate) mod docs;
 mod dreamer;
+mod fit;
 pub(crate) mod head;
 pub(crate) mod idle;
 mod memories;
@@ -35,7 +36,9 @@ pub(crate) use watch::Change;
 pub use watch::Subscription;
 
 pub const ROLE: (&str, &str) = ("mc-app-read", "v1");
+pub(crate) const FIT_METHOD: &str = fit::METHOD;
 pub(crate) const REPLY_BUDGET: usize = 512 * 1024;
+const APP_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(crate) fn reply_bytes(method: &str, value: Value) -> Result<Vec<u8>, Refusal> {
     let bytes = result_bytes(value);
@@ -412,6 +415,10 @@ pub(crate) enum ForgetScope {
 
 enum Command {
     #[cfg(test)]
+    FitProbe(Option<u64>, oneshot::Sender<Arc<fit::Probe>>),
+    #[cfg(test)]
+    FitStats(oneshot::Sender<(usize, usize, usize, usize)>),
+    #[cfg(test)]
     CacheStats(oneshot::Sender<(usize, usize)>),
     #[cfg(test)]
     LoadGate(mpsc::Sender<()>, mpsc::Receiver<()>),
@@ -432,6 +439,7 @@ enum Command {
     /// [`Replica::release`].
     Release(SessionRef),
     Read(String, Value, oneshot::Sender<Result<Value, Refusal>>),
+    Fit(Value, fit::Reply),
     PackChangePreview(Value, oneshot::Sender<Result<Value, Refusal>>),
     RunnerHead(
         String,
@@ -558,6 +566,7 @@ impl AppRead {
                 if let Some(conn) = &store {
                     let _ = conn.busy_timeout(std::time::Duration::ZERO);
                 }
+                let fit_lane = fit::Lane::new(context.clone());
                 let context = context.and_then(|path| {
                     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
                 });
@@ -598,6 +607,14 @@ impl AppRead {
                         .summarizers
                         .expire(summarizer::status_now(), &mut replica.watches);
                     match command {
+                        #[cfg(test)]
+                        Command::FitProbe(clock, reply) => {
+                            let _ = reply.send(fit_lane.probe(clock));
+                        }
+                        #[cfg(test)]
+                        Command::FitStats(reply) => {
+                            let _ = reply.send(fit_lane.stats());
+                        }
                         #[cfg(test)]
                         Command::CacheStats(reply) => {
                             let _ = reply.send((replica.cache.loads, replica.snapshots.len()));
@@ -641,6 +658,7 @@ impl AppRead {
                         Command::Read(method, params, reply) => {
                             let _ = reply.send(replica.read(&method, &params));
                         }
+                        Command::Fit(params, reply) => replica.fit(&params, &fit_lane, reply),
                         Command::PackChangePreview(params, reply) => {
                             let result = replica
                                 .context
@@ -668,11 +686,15 @@ impl AppRead {
                         Command::KnowsProject(project, reply) => {
                             let _ = reply.send(replica.apps.knows(&project));
                         }
-                        Command::Changed(change) => replica.watches.publish(change),
+                        Command::Changed(change) => {
+                            fit_lane.changed(&change);
+                            replica.watches.publish(change);
+                        }
                         Command::Attach(attachment) => replica.apps.attached = Some(attachment),
                     }
                 }
                 drop(replica);
+                drop(fit_lane);
                 for waiter in exit_waiters {
                     let _ = waiter.send(());
                 }
@@ -765,11 +787,38 @@ impl AppRead {
     }
 
     pub async fn read(&self, method: &str, params: Value) -> Result<Value, Refusal> {
+        if method == fit::METHOD {
+            let (reply, caller, mut pending) = fit::Reply::pair();
+            self.tx
+                .send(Command::Fit(params, reply))
+                .map_err(|_| unavailable())?;
+            return match tokio::time::timeout(APP_READ_DEADLINE, &mut pending).await {
+                Ok(answer) => answer.map_err(|_| unavailable())?,
+                Err(_) => {
+                    caller.timed_out();
+                    Err(fit::pending())
+                }
+            };
+        }
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::Read(method.to_owned(), params, tx))
             .map_err(|_| unavailable())?;
         rx.await.map_err(|_| unavailable())?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fit_probe(&self, clock: Option<u64>) -> Arc<fit::Probe> {
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(Command::FitProbe(clock, reply)).unwrap();
+        answer.await.unwrap()
+    }
+
+    #[cfg(test)]
+    async fn fit_stats(&self) -> (usize, usize, usize, usize) {
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(Command::FitStats(reply)).unwrap();
+        answer.await.unwrap()
     }
 
     /// Use the same read-only context connection as app projections, without
@@ -1188,7 +1237,7 @@ impl Replica {
         })
     }
 
-    fn read(&mut self, method: &str, params: &Value) -> Result<Value, Refusal> {
+    fn read_params<'a>(method: &str, params: &'a Value) -> Result<&'a Map<String, Value>, Refusal> {
         let allowed: &[&str] = match method {
             "session_data.read" => &["session", "section", "if_version"],
             "context.states" => &["session", "message_ids", "if_version"],
@@ -1206,6 +1255,7 @@ impl Replica {
             "context.cache_why" => &["session", "views", "producers"],
             "context.search" => &["query", "scope", "sources", "cursor"],
             "memories.stats" => &["level", "owner"],
+            fit::METHOD => fit::ALLOWED,
             "memories.page" => &[
                 "level", "owner", "status", "category", "text", "cursor", "limit",
             ],
@@ -1218,7 +1268,11 @@ impl Replica {
             "notes.page" => &["project", "session", "type", "status", "cursor", "limit"],
             _ => return Err(unavailable()),
         };
-        let p = object(params, allowed)?;
+        object(params, allowed)
+    }
+
+    fn read(&mut self, method: &str, params: &Value) -> Result<Value, Refusal> {
+        let p = Self::read_params(method, params)?;
         if method == "context.search" {
             return self.search(p);
         }
@@ -1645,3 +1699,6 @@ mod shared_rows_tests;
 
 #[cfg(test)]
 mod pack_tests;
+
+#[cfg(test)]
+mod fit_tests;

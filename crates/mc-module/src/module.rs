@@ -643,6 +643,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             };
             return crate::app_read::docs::read(self.inner.db.as_deref(), known, &params);
         }
+        if method == crate::app_read::FIT_METHOD {
+            let result = self.inner.app_read.read(method, params.clone()).await?;
+            // A move may begin while the fit lane is counting memories.
+            self.app_gate(&params)?;
+            return Ok(result);
+        }
         if !matches!(method, "context.head" | "context.head_section") {
             return self.inner.app_read.read(method, params).await;
         }

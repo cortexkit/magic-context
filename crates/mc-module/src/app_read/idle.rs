@@ -6,7 +6,7 @@ use cortexkit_role_compaction::view::AppliedViewAnswer;
 
 // A person is waiting for a window, unlike background runner calls. A short
 // deadline is safe because head_not_ready is retryable and changes no state.
-pub(crate) const RUNNER_HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const RUNNER_HEAD_DEADLINE: std::time::Duration = super::APP_READ_DEADLINE;
 const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(super) struct KeptHead {

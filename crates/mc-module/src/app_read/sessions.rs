@@ -162,7 +162,7 @@ impl Replica {
         self.apps.projects.entry(project).or_default().root = Some(root);
     }
 
-    fn preset(&mut self, key: &SessionRef) -> Option<String> {
+    pub(super) fn preset(&mut self, key: &SessionRef) -> Option<String> {
         if let Some(preset) = self.apps.presets.get(key) {
             return preset.clone();
         }

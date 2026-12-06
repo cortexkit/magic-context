@@ -1965,6 +1965,7 @@ const DESKTOP_ONLY_RELAYED_APP_METHODS: &[&str] = &[
     "context.head",
     "context.head_section",
     "context.compartment",
+    crate::app_read::FIT_METHOD,
     "memories.stats",
     "memories.page",
     "memories.get",
@@ -2420,9 +2421,10 @@ impl Handler {
         body: &[u8],
         caller: AppCaller,
     ) -> Result<HandlerOutcome, Refusal> {
-        let mut subscription = match self.app_dispatch(body, &caller).await? {
-            AppAnswer::Read(bytes) => return Ok(HandlerOutcome::Response(bytes)),
-            AppAnswer::Watch(subscription) => subscription,
+        let mut subscription = match self.app_dispatch_on(body, &caller, Some(ctx)).await? {
+            Some(AppAnswer::Read(bytes)) => return Ok(HandlerOutcome::Response(bytes)),
+            Some(AppAnswer::Watch(subscription)) => subscription,
+            None => return Ok(HandlerOutcome::Streamed),
         };
         loop {
             let notice = tokio::select! {
@@ -2437,7 +2439,19 @@ impl Handler {
         }
     }
 
+    #[cfg(test)]
     async fn app_dispatch(&self, body: &[u8], caller: &AppCaller) -> Result<AppAnswer, Refusal> {
+        self.app_dispatch_on(body, caller, None)
+            .await
+            .map(|answer| answer.expect("a request without cancellation has an answer"))
+    }
+
+    async fn app_dispatch_on(
+        &self,
+        body: &[u8],
+        caller: &AppCaller,
+        ctx: Option<&RequestCtx>,
+    ) -> Result<Option<AppAnswer>, Refusal> {
         let mut request = Value::Null;
         let answer = async {
             caller.check_admission(|| {
@@ -2465,11 +2479,21 @@ impl Handler {
             let params = envelope.get("params").cloned().unwrap_or(Value::Null);
             if method == "context.watch" {
                 let subscription = self.module.app_watch(caller.quota(), params).await?;
-                return Ok(AppAnswer::Watch(subscription));
+                return Ok(Some(AppAnswer::Watch(subscription)));
             }
-            let value = self.module.app_request(method, params).await?;
+            let pending = self.module.app_request(method, params);
+            let value = if let Some(ctx) = ctx.filter(|_| method == crate::app_read::FIT_METHOD) {
+                // Drop the fit reply channel when the app drops the request.
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => return Ok(None),
+                    response = pending => response?,
+                }
+            } else {
+                pending.await?
+            };
             let bytes = crate::app_read::reply_bytes(method, value)?;
-            Ok(AppAnswer::Read(bytes))
+            Ok(Some(AppAnswer::Read(bytes)))
         }
         .await;
         answer.inspect_err(|refusal| {
@@ -4169,6 +4193,7 @@ mod app_read_tests {
                 ("dreamer.status".into(), "query".into()),
                 ("events_get".into(), "query".into()),
                 ("facts.page".into(), "query".into()),
+                ("memories.fit".into(), "query".into()),
                 ("memories.get".into(), "query".into()),
                 ("memories.page".into(), "query".into()),
                 ("memories.stats".into(), "query".into()),

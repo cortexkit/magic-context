@@ -1,0 +1,23 @@
+{
+  "name": "memories-fit-worker-session",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "project": "pj-sample",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s-worker"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "session"
+      },
+      "message": "Invalid session."
+    }
+  }
+}

@@ -149,6 +149,51 @@ The stores are ordinary files, not encrypted on disk. The search index contains 
 - Deleting a memory in the apps is permanent: its history, embeddings and search entries go with it.
 - A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
 
+## App reads
+
+The desktop app calls `memories.fit` to see which memories a new history
+head would show at a token limit. The read does not change the limit or the
+session. Use `context.head` to see what the session shows now.
+
+Send a known `project`. You can also send a `session` that has a history head
+and belongs to the project. Its model sets the tokenizer. Without a session,
+the read estimates tokens and uses the project's newest saved memory context.
+Send an integer `budget_tokens` from 500 to 20,000 to try another limit.
+Otherwise the read uses the current project setting.
+
+- `project` and `session` identify the scope. `session` is null when you omit it.
+- `memory` is `on` or `off`. With memory off, the candidate list is empty.
+- `limit` gives the tokens and their source: `override`, `setting`, or
+  `setting_without_project_folder`. The last source means the module resolved
+  the setting without the project's folder.
+- `tokenizer` gives `kind` (`exact` or `estimate`) and `model` (or null).
+- `pool` gives the shared total, the fixed user-profile share, each level's
+  minimum, and the allowance for new and changed memories. `used_tokens`
+  gives the tokens selected at each level and in total.
+- `counts` gives the number shown as text, left out, on the mural, and hidden.
+  Hidden memories, such as expired or replaced memories, have no candidate row.
+- `mural` reports `off`, `drawn`, `model_without_images`, or `model_unknown`.
+  With no session, `on_mural` means that the mural would show the row on a
+  model that accepts images.
+- `current.chosen_at_ms` gives the time the session's current head was built,
+  if known. Without a session, `current` is null. `as_of_ms` gives the time
+  the read ranked the memories.
+- `candidates` lists rows in rank order across the global, workspace and
+  project levels. Each row gives `id`, `level`, `category`, `importance`,
+  `tokens` and `state`. The state is `shown`, `left_out`, or `on_mural`.
+  `tokens` counts only the memory's own line. `used_tokens` also counts
+  each category heading and block wrapper once.
+
+Each page repeats the header and returns `next`, or null on the last page.
+Send `next` as `cursor` to continue. You can set `limit` to 1 through 200
+rows per page. If the read refuses a stale cursor with `bad_cursor`, start
+again without it. An unknown project gives `project_unknown`. A bad budget
+or a session of another project or without a history head gives
+`invalid_params`. A missing session or a session held by a move gives the
+same refusal as other session reads. If the selection is not ready, the read
+returns `transient` with `retry_after_ms` in the refusal detail. Try again
+after that time.
+
 ## Settings
 
 Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The desktop app's Settings screen edits the same keys.

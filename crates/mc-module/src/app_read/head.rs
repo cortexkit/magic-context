@@ -17,6 +17,8 @@ pub(crate) struct ReadState {
     pub offered: Option<Arc<Head>>,
     pub confirmed: Option<Arc<Head>>,
     pub counter: Option<Counter>,
+    pub(crate) model: Option<Arc<str>>,
+    pub(crate) accepts_images: Option<bool>,
 }
 
 pub(crate) struct Head {
@@ -33,6 +35,15 @@ struct Slot {
 }
 
 impl ReadState {
+    pub(super) fn chosen_at_ms(&self) -> Option<i64> {
+        self.offered
+            .as_ref()
+            .or(self.confirmed.as_ref())?
+            .baseline
+            .as_ref()?
+            .chosen_at_ms
+    }
+
     pub fn record(&mut self, view: &View, baseline: Option<Arc<Baseline>>, model: &str) {
         let previous = self.offered.as_ref().or(self.confirmed.as_ref());
         let slots = view
