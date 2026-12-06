@@ -278,16 +278,23 @@ export function finishPiRichTextReplay(args: {
 	provider: string | undefined;
 	model: string | undefined;
 	ownTags?: (index: number) => ReadonlySet<number> | undefined;
+	/**
+	 * The saved request is not the newest one captured for the session: every
+	 * signed block is removed, since a request sent after it may have carried
+	 * other bytes in front of the reasoning it holds.
+	 */
+	stale?: boolean;
 }): { rows: number; released: boolean } {
 	const dropped = deletePiRichTextOfDroppedRows(
 		args.messages,
 		args.entryIds,
 		args.ownTags,
 	);
+	const from = args.stale ? 0 : dropped.first;
 	if (
-		dropped.first === undefined ||
+		from === undefined ||
 		!isPrefixBoundThinkingModel(args.provider, args.model) ||
-		!args.messages.slice(dropped.first + 1).some(carriesSignedThinking)
+		!args.messages.slice(from).some(carriesSignedThinking)
 	)
 		return { rows: dropped.rows, released: false };
 	stripSignedThinking(args.messages);

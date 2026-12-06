@@ -322,7 +322,9 @@ function wire(message: Rich): string {
 		text: contentText(message),
 	});
 }
-const PLACEHOLDER = /^(?:§\d+§ )*\[dropped §\d+§\]/;
+// A rendered drop: the placeholder is the whole first text part (behind the
+// tag label); text parts the pass adds behind it follow a line break.
+const PLACEHOLDER = /^(?:§\d+§ )*\[dropped §\d+§\](?:\n|$)/;
 /** Key of a message: role, timestamp and its place among equal ones. */
 function keysOf(messages: readonly Message[]): string[] {
 	const seen = new Map<string, number>();
@@ -498,9 +500,10 @@ const ACC_LIMITS: Partial<
  * of other bytes, so it cannot cover a break of the rich-row handling. In G1
  * it covers only a drop that is not rendered at all (the plain copy still
  * holds the text), never a rich copy sent in place of a rendered placeholder,
- * and it also covers a process that keeps its own served bytes on a pass not
- * permitted to change them although another process has executed and sent
- * the drop: a saved change that no request of this process has carried.
+ * and it also covers a pass that keeps bytes already served on a pass not
+ * permitted to change them although the store records the drop as executed
+ * (by another process, or by a pass that was refused or was a side pass): a
+ * saved change that no served request has carried.
  */
 const OPEN_FAULTS = {
 	queuedDropFirstSentLater: (
@@ -522,20 +525,16 @@ const OPEN_FAULTS = {
  * where the plugin refuses on purpose. One such case belongs to the rich-row
  * handling's resent request: a stored drop of a message without an entry id
  * that the saved request carries, when several of its messages share that
- * message's timestamp and role (or the one that matches has an entry id of
- * its own), cannot be placed, so the request is not resent.
+ * message's timestamp and role, cannot be placed, so the request is not
+ * resent. (The drop's tag may be re-keyed to an entry id by the pass that
+ * runs after the refusal, so the test reads the dropped rows by timestamp.)
  */
 const REPLAY_REFUSALS = {
-	unplacedDrop: (
-		input: readonly Message[],
-		fallbackDropped: readonly number[],
-		idless: ReadonlySet<number>,
-	) =>
-		fallbackDropped.some(
+	unplacedDrop: (input: readonly Message[], dropped: readonly number[]) =>
+		dropped.some(
 			(time) =>
-				!idless.has(time) ||
 				input.filter((row) => row.role === "user" && row.timestamp === time)
-					.length !== 1,
+					.length >= 2,
 		),
 };
 
@@ -1058,21 +1057,31 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				}),
 			);
 			if (result.refused) events.push(`  refused: ${result.refused}`);
+			if (TRACE)
+				events.push(
+					`    logs: ${result.sessionLogs
+						.filter((line) => /rich text|LKG|replay|recovery|strip/i.test(line))
+						.join(" | ")
+						.slice(0, 2000)}`,
+				);
+			// The held tag-identity replay matches drops by address only and,
+			// when one cannot be placed, leaves the declared rebuild to serve: no
+			// turn is refused there. The other two replays refuse only for a drop
+			// of a message without an entry id that is ambiguous.
 			if (
-				result.logs.some((line) =>
-					line.includes(
-						"cannot be attributed to a message of the saved request",
-					),
+				[...result.logs, ...result.sessionLogs].some(
+					(line) =>
+						line.includes(
+							"cannot be attributed to a message of the saved request",
+						) && !line.includes("held identity rebuild"),
 				)
 			) {
 				const fallbackDropped = tagsNow().flatMap((tag) =>
-					tag.type === "message" &&
-					tag.status === "dropped" &&
-					tag.messageId.startsWith("pi-msg-")
-						? [Number(/-(\d{13})-/.exec(tag.messageId)?.[1])]
+					tag.type === "message" && tag.status === "dropped"
+						? [Number(/(\d{13})/.exec(tag.messageId)?.[1])]
 						: [],
 				);
-				if (!REPLAY_REFUSALS.unplacedDrop(input, fallbackDropped, idless))
+				if (!REPLAY_REFUSALS.unplacedDrop(input, fallbackDropped))
 					return fail(
 						"a resent request is refused for a drop it could place",
 						step,
@@ -1222,15 +1231,24 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				// all (the row's plain copy still holds its text). A rich copy sent
 				// in place of a rendered placeholder is never excused.
 				const other = active.name === "first" ? "second" : "first";
+				// The pass kept bytes it had already served in front of kept
+				// signed thinking (it was not permitted to change them), while the
+				// store records the drop as executed: a saved change no served
+				// request has carried.
+				const heldServedBytes = result.sessionLogs.some(
+					(line) =>
+						line.includes("served check:") && line.includes("permitted=false"),
+				);
 				if (
 					problem.notRendered &&
 					!placeholderSentBy[active.name].has(time) &&
 					((lateDrops.has(time) && !placeholderSent.has(time)) ||
-						placeholderSentBy[other].has(time))
+						placeholderSentBy[other].has(time) ||
+						heldServedBytes)
 				) {
 					const reason = placeholderSentBy[other].has(time)
 						? "other process"
-						: lateDrops.get(time);
+						: (lateDrops.get(time) ?? "held served bytes");
 					had.add(`queuedDropFirstSentLater (${reason})`);
 					limits.push(`queuedDropFirstSentLater (${reason})`);
 					continue;

@@ -113,7 +113,7 @@ export interface ModelPassResult {
 	marked: boolean;
 	/** How many store reads the `unreadable` event made fail. */
 	unreadableHits: number;
-	/** The handler's session log lines, when MC_RICH_SEQUENCES_TRACE is set. */
+	/** The handler's session log lines during the pass. */
 	sessionLogs: string[];
 	logs: string[];
 	/** The list the other writer left on the target row, if it ran. */
@@ -252,12 +252,13 @@ export async function runModelPass(
 		logs: [],
 		sessionLogs: [],
 	};
-	if (process.env.MC_RICH_SEQUENCES_TRACE === "1")
-		spies.push(
-			spyOn(logger, "sessionLog").mockImplementation((_id, ...parts) => {
-				result.sessionLogs.push(parts.map(String).join(" ").slice(0, 300));
-			}),
-		);
+	const sessionLog = logger.sessionLog;
+	spies.push(
+		spyOn(logger, "sessionLog").mockImplementation((id, ...parts) => {
+			result.sessionLogs.push(parts.map(String).join(" ").slice(0, 300));
+			return sessionLog(id, ...parts);
+		}),
+	);
 	try {
 		result.out = (await f.pass(
 			request.percent,

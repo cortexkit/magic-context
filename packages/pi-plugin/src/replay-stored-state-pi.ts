@@ -1,6 +1,7 @@
 import { getNativeReplayState } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { applyFlushedStatuses } from "@magic-context/core/hooks/magic-context/apply-operations";
 import { DegradedPassRefusalError } from "@magic-context/core/hooks/magic-context/degraded-pass-refusal";
+import { getSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { recoveryReasoningPrefixes } from "@magic-context/core/shared/recovery-reasoning-prefix";
 import type { Database } from "@magic-context/core/shared/sqlite";
 import { buildPersistedDropTargets } from "@magic-context/core/shared/tag-transcript";
@@ -51,13 +52,6 @@ export class PiReplayStoreUnreadableError extends Error {
 			`the store could not be read for a resent request: ${cause instanceof Error ? cause.message : String(cause)}`,
 			{ cause },
 		);
-	}
-}
-
-/** The store no longer holds the saved request this process would resend. */
-export class PiReplaySupersededError extends Error {
-	constructor() {
-		super("the store no longer holds this process's saved request");
 	}
 }
 
@@ -119,14 +113,9 @@ function placeFallbackDrops(
 		}
 		if (same.length === 0 || carried) continue;
 		const only = same.length === 1 ? same[0] : undefined;
-		// The saved request names a message without an entry id by a digest of
-		// its content (`pi-lkg-unmapped:`), which no tag uses.
-		const own = only === undefined ? undefined : entryIds[only];
-		if (
-			only !== undefined &&
-			(!own || own.startsWith("pi-lkg-unmapped:") || own === address)
-		)
-			addresses[only] = address;
+		// Timestamp and role are the message's address until its tag is
+		// re-keyed to the host's entry id; the transcript reads the tag by it.
+		if (only !== undefined) addresses[only] = address;
 		else unplaced += 1;
 	}
 	return { addresses, unplaced };
@@ -191,19 +180,36 @@ export function applyPiStoredStateToReplay(args: {
 	assertPiTagSnapshotReady(db, sessionId);
 	args.onStage?.("tagSnapshotSync");
 	let tags: ReturnType<typeof getPiPassTagSnapshotView>;
-	let stored: unknown;
+	let stored:
+		| {
+				captured_at?: unknown;
+				capture_sequence?: unknown;
+				row_version?: unknown;
+		  }
+		| undefined;
 	try {
 		tags = getPiPassTagSnapshotView(db, sessionId);
 		stored = db
-			.prepare("SELECT 1 AS present FROM lkg_slots WHERE session_id = ?")
-			.get(sessionId);
+			.prepare(
+				"SELECT captured_at, capture_sequence, row_version FROM lkg_slots WHERE session_id = ?",
+			)
+			.get(sessionId) as typeof stored;
 	} catch (error) {
 		throw new PiReplayStoreUnreadableError(error);
 	}
-	// A saved request the store no longer holds was cleared by some process
-	// (a provider rejection of its reasoning, a reshaped history): this
-	// process's copy is stale and is not resent.
-	if (!stored) throw new PiReplaySupersededError();
+	// The request is resent from this process's copy of the saved request.
+	// When the store holds no saved request any more (some process cleared it,
+	// for example after a provider rejection of its reasoning), or holds one
+	// that another process captured since, this copy is stale: a request sent
+	// after it may have carried other bytes in front of the reasoning this copy
+	// holds, so every signed block is removed for this request.
+	const own = getSlot(sessionId);
+	const stale =
+		!stored ||
+		!own ||
+		Number(stored.captured_at) !== own.capturedAt ||
+		(stored.capture_sequence ?? null) !== (own.captureSequence ?? null) ||
+		(stored.row_version ?? null) !== (own.rowVersion ?? null);
 	const placed = placeFallbackDrops(tags, args.messages, entryIds);
 	if (placed.unplaced > 0)
 		throw new PiReplayUnattributedDropError(placed.unplaced);
@@ -278,6 +284,7 @@ export function applyPiStoredStateToReplay(args: {
 		provider: args.model?.provider,
 		model: args.model?.id,
 		ownTags: (index) => ownTags(recoveryIds[index]),
+		stale,
 	});
 	return {
 		changed,

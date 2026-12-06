@@ -25,7 +25,6 @@ import { projectPiReplayDrops } from "./pass-tag-projection-pi";
 import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import {
 	applyPiStoredStateToReplay,
-	PiReplaySupersededError,
 	PiReplayUnattributedDropError,
 } from "./replay-stored-state-pi";
 import { finishPiRichTextReplay } from "./rich-text-release-pi";
@@ -349,21 +348,38 @@ test("a stored drop of a message without an entry id is placed by its timestamp 
 	expect(() => replay(twice)).toThrow(PiReplayUnattributedDropError);
 });
 
-test("a saved request the store no longer holds is not resent", async () => {
+test("a resent copy of a saved request that is not the newest one captured goes out without signed thinking", async () => {
 	const session = "rich-replay-superseded";
-	const input = [rich(1, "ONE"), rich(3, "TWO")];
+	const input: Message[] = [
+		rich(1, "ONE"),
+		assistantMessage("answer", start + 2, {
+			api: opus.api,
+			provider: opus.provider,
+			model: opus.id,
+			usage: heavyReasoningUsage(),
+			content: [
+				{ type: "thinking", thinking: "reason", thinkingSignature: "sig" },
+				{ type: "text", text: "answer" },
+			],
+		}) as Message,
+		rich(3, "TWO"),
+	];
 	const f = fixture(session, input, opus, {}, true);
+	expect(settledStore.recordPiRichTextRowsSettledAt(f.db, session, 1)).toBe(
+		true,
+	);
+	await f.pass(0, input.slice(0, 1));
 	const served = await f.pass(0, input);
-	// Another process cleared the saved request (a provider rejection of its
-	// reasoning, say); this process still holds its own copy in memory.
-	f.db.prepare("DELETE FROM lkg_slot_chunks WHERE session_id = ?").run(session);
-	f.db.prepare("DELETE FROM lkg_slots WHERE session_id = ?").run(session);
-	expect(() =>
-		applyPiStoredStateToReplay({
+	const hasThinking = (messages: Message[]) =>
+		JSON.stringify(messages).includes('"thinking"');
+	expect(hasThinking(served)).toBe(true);
+	const replay = () => {
+		const messages = structuredClone(served);
+		const result = applyPiStoredStateToReplay({
 			db: f.db,
 			sessionId: session,
-			messages: structuredClone(served),
-			entryIds: served.map((message) =>
+			messages,
+			entryIds: messages.map((message) =>
 				typeof message.timestamp === "number" && message.timestamp > start
 					? `entry-${String(message.timestamp)}`
 					: null,
@@ -371,8 +387,26 @@ test("a saved request the store no longer holds is not resent", async () => {
 			model: opus,
 			flushedToolTags: undefined,
 			cause: undefined,
-		}),
-	).toThrow(PiReplaySupersededError);
+		});
+		return { messages, result };
+	};
+	// The newest saved request: its reasoning is kept.
+	expect(hasThinking(replay().messages)).toBe(true);
+	// Another process captured a newer saved request; this process still
+	// holds its own older copy in memory.
+	f.db
+		.prepare(
+			"UPDATE lkg_slots SET captured_at = captured_at + 1 WHERE session_id = ?",
+		)
+		.run(session);
+	const newer = replay();
+	expect(newer.result.thinkingReleased).toBe(true);
+	expect(hasThinking(newer.messages)).toBe(false);
+	// Another process cleared the saved request (a provider rejection of its
+	// reasoning, say).
+	f.db.prepare("DELETE FROM lkg_slot_chunks WHERE session_id = ?").run(session);
+	f.db.prepare("DELETE FROM lkg_slots WHERE session_id = ?").run(session);
+	expect(hasThinking(replay().messages)).toBe(false);
 });
 
 test("while tag numbers are being repaired, a stored drop is matched by its own message address, never by a number it shares", () => {
