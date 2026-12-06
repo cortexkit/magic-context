@@ -145,8 +145,9 @@ import {
 	PiTagIdentityConflictError,
 } from "@magic-context/core/features/magic-context/storage-tags";
 import {
-	takeHeadWriteRaise,
+	peekHeadWriteRaise,
 	raiseRewriteEpoch,
+	takeHeadWriteRaise,
 	recordServedRewriteEpoch,
 	UNREADABLE_UNSERVED_REWRITE,
 	type UnservedRewriteState,
@@ -8111,6 +8112,16 @@ export function registerPiContextHandler(
 			// carries none of it. A failure here leaves the debt, which costs the
 			// next pass one rewrite.
 			const savedChangeServed = pipelineArgs.savedChange;
+			// A head this event wrote raised the counter in the head's own
+			// write; the request carries that head too.
+			const headRaiseServed = takeHeadWriteRaise(sessionId);
+			if (savedChangeServed && headRaiseServed !== undefined) {
+				savedChangeServed.headRaised = true;
+				savedChangeServed.epoch = Math.max(
+					savedChangeServed.epoch,
+					headRaiseServed,
+				);
+			}
 			if (
 				!budget.sideTurn &&
 				!options.compactionOff &&
@@ -11026,8 +11037,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		);
 	}
 	// A changed head written above raised the counter in its own transaction:
-	// that is this pass's raise.
-	const headRaise = takeHeadWriteRaise(args.sessionId);
+	// that is this pass's raise (taken when the request is recorded as served).
+	const headRaise = peekHeadWriteRaise(args.sessionId);
 	if (savedChange && headRaise !== undefined) {
 		savedChange.raised = true;
 		savedChange.headRaised = true;

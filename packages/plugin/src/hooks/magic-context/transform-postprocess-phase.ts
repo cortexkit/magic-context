@@ -81,8 +81,9 @@ import {
     updateTagStatus,
 } from "../../features/magic-context/storage-tags";
 import {
-    takeHeadWriteRaise,
+    peekHeadWriteRaise,
     raiseRewriteEpoch,
+    takeHeadWriteRaise,
 } from "../../features/magic-context/storage-unserved-rewrite";
 import type { Tagger } from "../../features/magic-context/tagger";
 import {
@@ -3030,8 +3031,8 @@ export async function runPostTransformPhase(
         }
     }
     // A changed head written above raised the counter in its own transaction:
-    // that is this pass's raise.
-    const headRaise = takeHeadWriteRaise(args.sessionId);
+    // that is this pass's raise (taken when the pass records what it served).
+    const headRaise = peekHeadWriteRaise(args.sessionId);
     if (headRaise !== undefined) {
         passHeadRaised = true;
         passRewriteRaised = true;

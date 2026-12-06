@@ -7,9 +7,13 @@ import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test
 import { closeDatabase, getOrCreateSessionMeta, openDatabase } from "./storage";
 import { updateReplayDocument } from "./storage-replay-document";
 import {
+    raiseForHeadWrite,
     raiseRewriteEpoch,
+    readStoredHead,
     readUnservedRewrite,
     recordServedRewriteEpoch,
+    stagingHeadWrite,
+    takeHeadWriteRaise,
     unservedRewriteFromRaw,
 } from "./storage-unserved-rewrite";
 
@@ -144,5 +148,70 @@ describe("raiseRewriteEpoch and recordServedRewriteEpoch", () => {
                 .immediate(),
         ).toThrow("the save it records failed");
         expect(readUnservedRewrite(db, "s").rewriteEpoch).toBe(0);
+    });
+});
+
+describe("rule S at the store", () => {
+    it("reads a raw value exactly as the document reader does", () => {
+        // A version 2 envelope without its trailing-blank namespace is refused by
+        // the document reader, so it is unreadable here too, never owed.
+        const malformed = JSON.stringify({ version: 2, rewriteEpoch: 3, servedEpoch: 1 });
+        expect(unservedRewriteFromRaw(malformed)).toMatchObject({ readable: false, owed: false });
+        const db = database();
+        db.prepare("UPDATE session_meta SET trailing_blank_decisions = ? WHERE session_id = ?").run(
+            malformed,
+            "s",
+        );
+        expect(readUnservedRewrite(db, "s")).toEqual(unservedRewriteFromRaw(malformed));
+    });
+
+    it("does not turn the largest safe counter into an unreadable one", () => {
+        const db = database();
+        updateReplayDocument(db, "s", (doc) => {
+            doc.version = 2;
+            doc.rewriteEpoch = Number.MAX_SAFE_INTEGER;
+            doc.servedEpoch = Number.MAX_SAFE_INTEGER;
+            return true;
+        });
+        expect(raiseRewriteEpoch(db, "s")).toBeNull();
+        expect(readUnservedRewrite(db, "s")).toMatchObject({
+            readable: true,
+            rewriteEpoch: Number.MAX_SAFE_INTEGER,
+        });
+    });
+
+    it("a head write raises only when the stored head changes, in the head's own transaction", () => {
+        const db = database();
+        const write = (m1: string) =>
+            db.transaction(() => {
+                const before = readStoredHead(db, "s");
+                db.prepare(
+                    "UPDATE session_meta SET cached_m0_bytes = ?, cached_m1_bytes = ? WHERE session_id = ?",
+                ).run(Buffer.from("head"), Buffer.from(m1), "s");
+                raiseForHeadWrite(db, "s", before);
+            })();
+        write("one");
+        expect(readUnservedRewrite(db, "s").rewriteEpoch).toBe(1);
+        expect(takeHeadWriteRaise("s")).toBe(1);
+        write("one");
+        expect(readUnservedRewrite(db, "s").rewriteEpoch).toBe(1);
+        expect(takeHeadWriteRaise("s")).toBeUndefined();
+        // A head write that rolls back takes its raise with it.
+        expect(() =>
+            db.transaction(() => {
+                const before = readStoredHead(db, "s");
+                db.prepare("UPDATE session_meta SET cached_m1_bytes = ? WHERE session_id = ?").run(
+                    Buffer.from("two"),
+                    "s",
+                );
+                raiseForHeadWrite(db, "s", before);
+                throw new Error("the head write failed");
+            })(),
+        ).toThrow("the head write failed");
+        expect(readUnservedRewrite(db, "s").rewriteEpoch).toBe(1);
+        takeHeadWriteRaise("s");
+        // A staged render that is put back by hand raises nothing.
+        stagingHeadWrite("s", () => write("staged"));
+        expect(readUnservedRewrite(db, "s").rewriteEpoch).toBe(1);
     });
 });

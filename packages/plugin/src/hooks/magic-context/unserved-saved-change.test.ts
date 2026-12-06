@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { appendCompartments } from "../../features/magic-context/compartment-storage";
 import { insertMemory } from "../../features/magic-context/memory";
 import { resolveProjectIdentity } from "../../features/magic-context/memory/project-identity";
 import { createScheduler } from "../../features/magic-context/scheduler";
@@ -24,15 +25,16 @@ import {
     closeDatabase,
     getOrCreateSessionMeta,
     getTagsBySession,
+    insertTag,
     openDatabase,
     queuePendingOp,
     updateSessionMeta,
+    updateTagStatus,
 } from "../../features/magic-context/storage";
 import * as persistedMeta from "../../features/magic-context/storage-meta-persisted";
 import { THINKING_BINDING_RECOVERY_FROZEN_PREFIX } from "../../features/magic-context/storage-meta-persisted";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { bumpProjectMemoryEpoch } from "../../features/magic-context/storage-project-state";
-import { updateReplayDocument } from "../../features/magic-context/storage-replay-document";
 import {
     raiseRewriteEpoch,
     readUnservedRewrite,
@@ -43,6 +45,14 @@ import * as loggerModule from "../../shared/logger";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { drainLastGoodSaves } from "../../v2/hooks/__tests__/oc2-context.fixture";
 import { executeFlushCounted } from "./execute-flush";
+import { noteHostCheckpointCommit } from "./host-checkpoint-ride";
+import { onNoteTrigger } from "./note-nudger";
+import { stageManualBaseline } from "../../v2/fold/manual-baseline";
+import { addNote } from "../../features/magic-context/storage-notes";
+import {
+    readAllTrailingBlankDecisions,
+    updateReplayDocument,
+} from "../../features/magic-context/storage-replay-document";
 import { clearPersistedLkgSlotStrict, createDbLkgPersistence } from "./lkg-persist";
 import * as lkgRecoveryPrefix from "./lkg-recovery-prefix";
 import { dropSlot, registerLkgPersistence, resetLkgSlotsForTest } from "./lkg-slot";
@@ -349,6 +359,14 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
             queuePendingOp(db, sessionId, tag.tagNumber, "drop");
             return tag.tagNumber;
         },
+        /** Append a message as the host would store it. */
+        raw(message: Message) {
+            source.push(message);
+        },
+        /** The process's pending-materialization set (what the hooks signal). */
+        get pending() {
+            return pending;
+        },
         /** Queue a ctx_reduce drop of a tool call's output. */
         queueToolDrop(callId: string) {
             const tag = getTagsBySession(db, sessionId).find(
@@ -384,6 +402,9 @@ function session(host: "opencode1" | "opencode2", sessionId: string, options: Se
         },
         cachedM0() {
             return getOrCreateSessionMeta(db, sessionId).cachedM0Bytes?.toString() ?? null;
+        },
+        cachedM1() {
+            return getOrCreateSessionMeta(db, sessionId).cachedM1Bytes?.toString() ?? null;
         },
         /**
          * Serves one request; returns null messages when the turn was refused.
@@ -870,5 +891,320 @@ describe("a /ctx-flush under a signed-thinking hold (OpenCode 1 and 2)", () => {
                 expect(readUnservedRewrite(s.db, sessionId).owed).toBe(false);
                 finish();
             }, 30_000);
+    }
+});
+
+// One raise per pass, at the decision that the pass may change bytes an
+// earlier request served, never taken back; a changed history head raises in
+// its own write. Every case: a pass saves a change and is refused, and the
+// next request carries no signed thinking behind the changed bytes, reports
+// the rewrite once, and the request after it is a plain cache hit.
+describe("rule S: saves that need no list of lanes (OpenCode 1 and 2)", () => {
+    const assistantRow = (id: string, parts: Part[]): Message => ({
+        info: {
+            id,
+            role: "assistant",
+            time: { created: 500 },
+            finish: "stop",
+            ...MODEL,
+            tokens: { input: 0, output: 20, reasoning: 0 },
+        },
+        parts,
+    });
+    /** A refused pass, then one declared rebuild, then a cache hit; nothing owed at the end. */
+    async function refusedThenRebuild(s: Session, restore: () => void) {
+        let refused: Awaited<ReturnType<Session["pass"]>>;
+        try {
+            refused = await s.pass();
+        } finally {
+            restore();
+        }
+        expect(refused.messages).toBeNull();
+        await rebuildAfterRefusal(s);
+    }
+    async function rebuildAfterRefusal(s: Session) {
+        expect(readUnservedRewrite(s.db, s.sessionId).owed).toBe(true);
+        const next = await s.pass();
+        const following = await s.pass();
+        expect(s.problems).toEqual([]);
+        expect(next.messages).not.toBeNull();
+        expect(signedSignatures(next.messages ?? [])).toEqual([]);
+        expect(next.bust).toBe(true);
+        expect(following.bust).toBe(false);
+        expect(JSON.stringify(following.messages)).toBe(JSON.stringify(next.messages));
+        expect(readUnservedRewrite(s.db, s.sessionId).owed).toBe(false);
+        resetLkgSlotsForTest();
+        closeDatabase();
+    }
+
+    for (const host of HOSTS) {
+        // The late strips save after every drain and cleanup lane; a pass
+        // refused at the thinking-strip save used to leave no debt for them.
+        for (const lane of ["image", "placeholder", "stale-reduce", "stand-in"] as const)
+            it(
+                lane === "stand-in"
+                    ? `${host}: a stand-in lane that saves under the permission is covered without touching the counters`
+                    : `${host}: a late ${lane} strip saved by a refused pass is not replayed in front of kept thinking`,
+                async () => {
+                const s: Session = session(host, `rule-s-${host}-${lane}`);
+                s.user("seed");
+                await s.pass();
+                if (lane === "placeholder")
+                    s.raw(assistantRow("late-placeholder", [{ type: "text", text: "[dropped §99§]" }]));
+                else if (lane === "image" || lane === "stand-in")
+                    s.raw({
+                        info: { id: "late-image", role: "user", time: { created: 502 } },
+                        parts: [
+                            { type: "text", text: "old image" },
+                            {
+                                type: "file",
+                                mime: "image/png",
+                                url: `data:image/png;base64,${"a".repeat(240)}`,
+                            },
+                        ],
+                    });
+                else
+                    for (let i = 0; i < 6; i++)
+                        s.raw(
+                            assistantRow(`late-reduce-${i}`, [
+                                {
+                                    type: "tool",
+                                    callID: `late-reduce-call-${i}`,
+                                    tool: "ctx_reduce",
+                                    state: { status: "completed", input: {}, output: "ok" },
+                                },
+                            ]),
+                        );
+                // Push the candidate out of every protection window.
+                for (let i = 0; i < 30; i++) {
+                    s.raw({
+                        info: { id: `pad-u-${i}`, role: "user", time: { created: 600 + i } },
+                        parts: [{ type: "text", text: `padding ${i} ${BULK}` }],
+                    });
+                    s.raw(assistantRow(`pad-a-${i}`, [{ type: "text", text: `ack ${i}` }]));
+                }
+                s.user("before the signed reply");
+                await s.pass();
+                s.step(99, 200);
+                s.user("latest question");
+                await s.pass();
+                if (lane === "image" || lane === "stand-in") {
+                    const watermark =
+                        Math.max(...getTagsBySession(s.db, s.sessionId).map((tag) => tag.tagNumber)) +
+                        1;
+                    insertTag(s.db, s.sessionId, "late-off-branch-image", "tool", 10, watermark);
+                    updateTagStatus(s.db, s.sessionId, watermark, "dropped");
+                }
+                // The stand-in lane: wherever a lane saves under the permission
+                // (here beside the image strip's own save), a plain store write
+                // of a change that later requests render, with no counter call.
+                let standInSaved = false;
+                const seedTag = getTagsBySession(s.db, s.sessionId).find(
+                    (row) => row.type === "message" && row.messageId.startsWith("u1:"),
+                );
+                const add = persistedMeta.addProcessedImageStrippedIds;
+                const standIn =
+                    lane === "stand-in"
+                        ? spyOn(persistedMeta, "addProcessedImageStrippedIds").mockImplementation(
+                              (db, sessionId, ids, markers) => {
+                                  if (seedTag && !standInSaved) {
+                                      updateTagStatus(db, sessionId, seedTag.tagNumber, "dropped");
+                                      standInSaved = true;
+                                  }
+                                  return add(db, sessionId, ids, markers);
+                              },
+                          )
+                        : undefined;
+                // An empty flush gives the pass rebuild permission and nothing to drain.
+                s.flush();
+                s.forgetLastGood();
+                const strip = failThinkingStrip();
+                await refusedThenRebuild(s, () => {
+                    strip();
+                    standIn?.mockRestore();
+                });
+                if (lane === "stand-in") expect(standInSaved).toBe(true);
+            },
+                30_000,
+            );
+
+        // A new history head saved by a pass that is then refused, with no last
+        // good request to fall back on.
+        for (const lane of ["m0-fold", "m1-refresh-and-cut"] as const)
+            it(`${host}: a ${lane} saved by a refused pass is not replayed in front of kept thinking`, async () => {
+                const s: Session = session(host, `rule-s-${host}-${lane}`, { memory: true });
+                s.user("an early question that history will cover");
+                await s.pass();
+                s.reply("an early answer");
+                s.user("start the task");
+                await s.pass();
+                s.step(1, 200);
+                s.user("latest question");
+                await s.pass();
+                if (lane === "m0-fold") s.editMemory("Always use Bun for scripts");
+                else {
+                    appendCompartments(s.db, s.sessionId, [
+                        {
+                            sequence: 0,
+                            startMessage: 0,
+                            endMessage: 1,
+                            startMessageId: "u1",
+                            endMessageId: "u1",
+                            title: "early question",
+                            content: "",
+                            p1: "the early question and its answer",
+                            p2: "dense",
+                            p3: "brief",
+                            p4: "anchor",
+                            importance: 50,
+                        },
+                    ] as never);
+                    s.setUsage(70);
+                }
+                s.forgetLastGood();
+                await refusedThenRebuild(s, failThinkingStrip());
+            }, 30_000);
+
+        // A permitted pass that saved nothing and is refused still leaves its
+        // raise (there is no take-back): the next pass removes kept thinking
+        // once without need. Never a wrong request.
+        it(`${host}: a permitted pass that saves nothing and is refused costs one needless rebuild, never a wrong request`, async () => {
+            const s: Session = session(host, `rule-s-${host}-no-save`);
+            s.user("nothing queued");
+            await s.pass();
+            for (let n = 1; n <= 2; n++) {
+                s.step(n, 200);
+                await s.pass();
+            }
+            s.reply("done");
+            s.user("next task");
+            await s.pass();
+            // An empty flush gives the pass rebuild permission and nothing to save.
+            s.flush();
+            s.forgetLastGood();
+            await refusedThenRebuild(s, failLate());
+        }, 30_000);
+    }
+});
+
+describe("rule S: heads written outside a pass, the upgrade case, and writes on passes that do not rebuild (OpenCode)", () => {
+    const counterDoc = (s: Session) => readUnservedRewrite(s.db, s.sessionId);
+
+    for (const restart of [true, false])
+        it(`opencode2: /compact commits a new head${restart ? ", then a restart" : ""}: the next request is one declared rebuild`, async () => {
+            const s: Session = session("opencode2", `rule-s-hook-${restart}`);
+            s.user("PLAIN DROP SOURCE");
+            await s.pass();
+            s.step(1, 200);
+            s.user("latest question");
+            await s.pass();
+            // As the compaction hook does: stage a head, then commit it once
+            // the host admits the compaction.
+            const staged = stageManualBaseline(s.db, s.sessionId, () => {
+                s.db
+                    .prepare("UPDATE session_meta SET cached_m1_bytes = ? WHERE session_id = ?")
+                    .run(
+                        Buffer.from(
+                            "<session-history-since>compacted by the host</session-history-since>",
+                        ),
+                        s.sessionId,
+                    );
+                return "summary";
+            });
+            // The staged render was put back and raised nothing.
+            expect(counterDoc(s).owed).toBe(false);
+            staged.commit();
+            expect(counterDoc(s).owed).toBe(true);
+            expect(s.cachedM1()).toContain("compacted by the host");
+            if (restart) s.restart();
+            else {
+                noteHostCheckpointCommit(s.sessionId, staged.headCommit());
+                requestPendingMaterialization(s.pending, s.sessionId, "host_compaction");
+            }
+            const next = await s.pass();
+            const following = await s.pass();
+            expect(s.problems).toEqual([]);
+            expect(signedSignatures(next.messages ?? [])).toEqual([]);
+            expect(next.bust).toBe(true);
+            expect(following.bust).toBe(false);
+            expect(JSON.stringify(following.messages)).toBe(JSON.stringify(next.messages));
+            expect(counterDoc(s).owed).toBe(false);
+            resetLkgSlotsForTest();
+            closeDatabase();
+        }, 30_000);
+
+    for (const host of HOSTS) {
+        it(`${host}: a session stored before the counters existed is not owed on its first pass after the update`, async () => {
+            const s: Session = session(host, `rule-s-upgrade-${host}`);
+            s.user("an existing session");
+            await s.pass();
+            s.step(1, 200);
+            s.user("latest question");
+            const served = await s.pass();
+            // The document as an older version left it: no counters at all.
+            updateReplayDocument(s.db, s.sessionId, (doc) => {
+                delete doc.rewriteEpoch;
+                delete doc.servedEpoch;
+                return true;
+            });
+            s.restart();
+            expect(counterDoc(s)).toMatchObject({ owed: false, readable: true });
+            const first = await s.pass();
+            expect(first.bust).toBe(false);
+            expect(JSON.stringify(first.messages)).toBe(JSON.stringify(served.messages));
+            expect(signedSignatures(first.messages ?? [])).toEqual(["sig-1"]);
+            expect(s.problems).toEqual([]);
+            resetLkgSlotsForTest();
+            closeDatabase();
+        }, 30_000);
+
+        it(`${host}: the newest-only writes of a defer pass (trailing blank, note nudge) raise nothing`, async () => {
+            const s: Session = session(host, `rule-s-newest-${host}`);
+            s.user("first question");
+            await s.pass();
+            s.step(1, 200);
+            s.user("second question");
+            await s.pass();
+            const before = counterDoc(s);
+            // The newest assistant ends in a blank text part: a defer pass
+            // decides its trailing blank.
+            s.raw({
+                info: {
+                    id: "blank-tail",
+                    role: "assistant",
+                    time: { created: 900 },
+                    finish: "stop",
+                    ...MODEL,
+                    tokens: { input: 0, output: 20, reasoning: 0 },
+                },
+                parts: [
+                    { type: "text", text: "an answer" },
+                    { type: "text", text: "" },
+                ],
+            });
+            const blankDecisions = () => {
+                const row = s.db
+                    .prepare(
+                        "SELECT trailing_blank_decisions AS raw FROM session_meta WHERE session_id = ?",
+                    )
+                    .get(s.sessionId) as { raw: string | null };
+                return JSON.stringify([
+                    ...readAllTrailingBlankDecisions(s.db, s.sessionId, row.raw),
+                ]);
+            };
+            const decisionsBefore = blankDecisions();
+            const blank = await s.pass();
+            expect(blank.bust).toBe(false);
+            expect(blankDecisions()).not.toBe(decisionsBefore);
+            // A note nudge is delivered on the first serve of a new user message.
+            addNote(s.db, "session", { sessionId: s.sessionId, content: "remember the release" });
+            onNoteTrigger(s.db, s.sessionId, "todos_complete" as never);
+            s.user("third question");
+            const nudged = await s.pass();
+            expect(JSON.stringify(nudged.messages)).toContain("deferred_notes");
+            expect(counterDoc(s)).toEqual(before);
+            resetLkgSlotsForTest();
+            closeDatabase();
+        }, 30_000);
     }
 });

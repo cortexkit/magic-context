@@ -219,8 +219,17 @@ export function raiseForHeadWrite(db: Database, sessionId: string, before: Store
 }
 
 /**
+ * The raise a head write made and no pass has taken yet. While it is pending,
+ * a further head write of the same session raises nothing more.
+ */
+export function peekHeadWriteRaise(sessionId: string): number | undefined {
+    return headWriteRaises.peek(sessionId);
+}
+
+/**
  * The raise a head write made since the last call, if any. The pass that wrote
- * the head takes it as its own raise, so it raises only once.
+ * the head takes it as its own raise when it records what it served, so it
+ * raises only once and records every head it wrote.
  */
 export function takeHeadWriteRaise(sessionId: string): number | undefined {
     const raised = headWriteRaises.peek(sessionId);

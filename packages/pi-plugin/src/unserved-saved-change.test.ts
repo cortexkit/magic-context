@@ -17,7 +17,9 @@ import { insertMemory } from "@magic-context/core/features/magic-context/memory"
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	getTagsBySession,
+	insertTag,
 	queuePendingOp,
+	updateTagStatus,
 } from "@magic-context/core/features/magic-context/storage";
 import { bumpProjectMemoryEpoch } from "@magic-context/core/features/magic-context/storage-project-state";
 import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
@@ -888,5 +890,102 @@ describe("a debt raised on one model and paid on another (Pi)", () => {
 			).toBe(false);
 			expect(JSON.stringify(after)).toBe(JSON.stringify(switched));
 			expect(owed(f, session)).toBe(false);
+		});
+});
+
+// Rule S on Pi and Oh My Pi: one raise per pass at the decision, never taken
+// back. A save that a refused pass made is never replayed in front of kept
+// thinking, whichever lane made it.
+describe("rule S: saves that need no list of lanes (Pi)", () => {
+	const lateLanes: Lane[] = [
+		{
+			name: "late-image",
+			saves: true,
+			prefix: () => [
+				user("look at this"),
+				{
+					role: "user",
+					timestamp: t(),
+					content: [
+						{ type: "text", text: "old image" },
+						{ type: "image", mimeType: "image/png", data: "a".repeat(240) },
+					],
+				},
+				plainAssistant("seen"),
+				user("continue"),
+			],
+			prepare: async (f, session) => {
+				const top = Math.max(
+					...getTagsBySession(f.db, session).map((tag) => tag.tagNumber),
+				);
+				insertTag(f.db, session, "late-off-branch", "tool", 10, top + 1);
+				updateTagStatus(f.db, session, top + 1, "dropped");
+				// An empty flush gives the pass rebuild permission and nothing to drain.
+				await f.flush();
+			},
+		},
+	];
+	for (const lane of lateLanes)
+		for (const omp of [false, true])
+			for (const mode of ["refused", "lkg"] as Mode[])
+				test(`${lane.name} ${omp ? "(Oh My Pi) " : ""}${mode}: the late strip a refused pass saved is not replayed in front of kept thinking`, async () => {
+					const result = await run({ ...lane, omp }, mode);
+					expect(result.reached).toBe(true);
+					expect(result.problems).toEqual([]);
+					expect(result.owedAfterExecuting).toBe(true);
+				}, 30_000);
+
+	for (const omp of [false, true])
+		test(`a stand-in lane that saves under the permission is covered without touching the counters${omp ? " (Oh My Pi)" : ""}`, async () => {
+			const s = signedSession(`stand-in-${omp}`, omp);
+			const birth = await s.f.pass(0, s.prefix);
+			await s.f.pass(0, s.full);
+			const first = s.prefix[0] as Message;
+			const tag = messageTag(s.f, s.session, first.timestamp as number);
+			// The stand-in lane: a plain store write of a change that later
+			// requests render, made where the pass has opened its lanes.
+			let laneSaved = false;
+			const restoreLane = __test.setMutationGateObserverForTests((gate) => {
+				if (laneSaved || !gate.shouldApplyPendingOps) return;
+				laneSaved = true;
+				updateTagStatus(s.f.db, s.session, tag, "dropped");
+			});
+			// An empty flush gives the pass rebuild permission and nothing to drain.
+			await s.f.flush();
+			dropSlot(s.session, "test-force-refusal");
+			s.f.failNextAfterPipeline();
+			try {
+				await expect(s.f.pass(90, s.full)).rejects.toThrow();
+			} finally {
+				restoreLane();
+			}
+			expect(laneSaved).toBe(true);
+			expect(owed(s.f, s.session)).toBe(true);
+			const next = await serve(s.f, "next", 0, s.full);
+			const following = await serve(s.f, "following", 0, s.full);
+			expect(bindingProblem(birth, next.messages)).toBeNull();
+			expect(JSON.stringify(next.messages)).toContain(`[dropped §${tag}§]`);
+			expect(next.bust).toBe(true);
+			expect(following.bust).toBe(false);
+			expect(JSON.stringify(following.messages)).toBe(JSON.stringify(next.messages));
+			expect(owed(s.f, s.session)).toBe(false);
+		});
+
+	for (const omp of [false, true])
+		test(`a session stored before the counters existed is not owed on its first pass after the update${omp ? " (Oh My Pi)" : ""}`, async () => {
+			const s = signedSession(`upgrade-${omp}`, omp);
+			await s.f.pass(0, s.prefix);
+			const served = await serve(s.f, "served", 0, s.full);
+			updateReplayDocument(s.f.db, s.session, (doc) => {
+				delete doc.rewriteEpoch;
+				delete doc.servedEpoch;
+				return true;
+			});
+			s.f.restart();
+			expect(owed(s.f, s.session)).toBe(false);
+			const first = await serve(s.f, "first", 0, s.full);
+			expect(first.bust).toBe(false);
+			expect(first.messages.some(hasSigned)).toBe(true);
+			expect(JSON.stringify(first.messages)).toBe(JSON.stringify(served.messages));
 		});
 });

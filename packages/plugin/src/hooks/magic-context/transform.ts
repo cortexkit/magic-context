@@ -53,7 +53,10 @@ import {
     retryBindingRecoveryClear,
 } from "../../features/magic-context/storage-meta-persisted";
 import { isTagOwnerSummaryReady } from "../../features/magic-context/storage-tags";
-import { recordServedRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
+import {
+    recordServedRewriteEpoch,
+    takeHeadWriteRaise,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import type { CoordinateGeneration } from "../../features/magic-context/store-generation-rebase";
 import {
     readCoordinateGeneration,
@@ -5027,7 +5030,13 @@ export function createTransform(deps: TransformDeps) {
         // its pass read at entry or raised before its first save. Record that, so
         // the next pass does not rebuild for a change this request serves. A
         // failure here leaves the debt, which costs the next pass one rewrite.
-        const servedRewriteEpoch = postTransformResult.servedRewriteEpoch;
+        // A head this pass wrote raised the counter in the head's own write;
+        // the request carries that head too.
+        const headRaise = takeHeadWriteRaise(sessionId);
+        const servedRewriteEpoch =
+            postTransformResult.servedRewriteEpoch === undefined
+                ? undefined
+                : Math.max(postTransformResult.servedRewriteEpoch, headRaise ?? 0);
         if (servedRewriteEpoch !== undefined)
             afterCapture(sessionId, "served saved-change record", () =>
                 recordServedRewriteEpoch(db, sessionId, servedRewriteEpoch),
