@@ -302,12 +302,25 @@ pub(crate) fn call(
                 ));
             }
             let mut seen = std::collections::HashSet::new();
-            let mut parts = Vec::new();
+            let mut found = Vec::new();
+            let mut missing = Vec::new();
             for id in requested.into_iter().filter(|id| seen.insert(*id)) {
-                parts.push(match memory_writes::get_memory(conn, id).map_err(store)? {
-                    Some(memory) if who.owns(&memory) => format_list(&[memory]),
-                    _ => format!("id {id}: not found or not visible from this project"),
-                });
+                match memory_writes::get_memory(conn, id).map_err(store)? {
+                    Some(memory) if who.owns(&memory) => found.push(memory),
+                    _ => missing.push(format!(
+                        "id {id}: not found or not visible from this project"
+                    )),
+                }
+            }
+            // One table for every memory found, in the order asked, so the
+            // count line and the header appear once and not once per id.
+            // Ids that gave nothing follow the table, one per line.
+            let mut parts = Vec::new();
+            if !found.is_empty() {
+                parts.push(format_list(&found));
+            }
+            if !missing.is_empty() {
+                parts.push(missing.join("\n"));
             }
             Ok(Reply::read(parts.join("\n\n")))
         }
@@ -584,6 +597,48 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_get_of_several_ids_answers_with_one_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let mut conn = Connection::open(path).unwrap();
+        let first = write_memory(&mut conn, "Retries are disabled.", "ARCHITECTURE");
+        let second = write_memory(&mut conn, "Ask before every push.", "PROJECT_RULES");
+
+        // Asked in this order, with one id twice and two ids that give nothing.
+        let get = json!({"action": "get", "ids": [second, 999_001, first, second, 999_002]});
+        let shown = run(&mut conn, &WRITER, &get).unwrap();
+
+        assert!(
+            shown.starts_with("Found 2 active memories:\n\nID"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("Found ").count(), 1, "{shown}");
+        assert_eq!(shown.matches("| CONTENT").count(), 1, "{shown}");
+        let rules = shown.find("Ask before every push.").unwrap();
+        let retries = shown.find("Retries are disabled.").unwrap();
+        assert!(rules < retries, "rows keep the order asked: {shown}");
+        assert!(
+            shown.ends_with(
+                "\n\nid 999001: not found or not visible from this project\nid 999002: not found or not visible from this project"
+            ),
+            "{shown}"
+        );
+
+        // Nothing found: only the lines for the ids, no empty table.
+        let none = run(
+            &mut conn,
+            &WRITER,
+            &json!({"action": "get", "ids": [999_001]}),
+        )
+        .unwrap();
+        assert_eq!(
+            none,
+            "id 999001: not found or not visible from this project"
+        );
     }
 
     #[test]
