@@ -4,6 +4,7 @@
 // changes a request; a pass that saw another writer's raise never settles it;
 // the final head check also covers a permitted pass whose head was not saved,
 // and stays silent when it was.
+import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import { expect, spyOn, test } from "bun:test";
 import { insertMemory } from "@magic-context/core/features/magic-context/memory";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
@@ -532,3 +533,40 @@ for (const host of HOSTS)
 				runCleanups();
 			}
 		}, 60_000);
+
+// A pass without rebuild permission and without a hold (the kept signed block
+// is a completed turn) on a session whose saved-change counters cannot be
+// read, so no record makes the pass owed. Another writer has stored a new
+// history head, which this pass replays as it stands in the store. The head it
+// sends is the stored head, yet no served request has carried it: only the
+// final head check stands between the kept thinking and the changed bytes, so
+// its skip for a saved head must stay limited to permitted passes.
+for (const host of HOSTS)
+	test(`${host}: an unpermitted unheld pass sending a stored head no request served keeps no thinking behind it`, async () => {
+		try {
+			const s = await setup(host, "m6-unread-head", opus, 1600, true);
+			const madeUnreadable = updateReplayDocument(s.f.db, s.session, (doc) => {
+				Object.assign(doc, { version: 2, rewriteEpoch: "not a counter" });
+				return true;
+			});
+			expect(madeUnreadable).toBe(true);
+			expect(rec.readUnservedRewrite(s.f.db, s.session).readable).toBe(false);
+			s.f.db
+				.prepare(
+					"UPDATE session_meta SET cached_m1_bytes = CAST(COALESCE(CAST(cached_m1_bytes AS TEXT), '') || '\n<foreign-process-note/>' AS BLOB) WHERE session_id = ?",
+				)
+				.run(s.session);
+			const p = await capturePass(s.f, 0, s.history, opus);
+			expect(p.threw).toBe("");
+			expect(p.out).not.toBeNull();
+			// The request sends the stored head, the one no request served.
+			expect(JSON.stringify(p.out)).toContain("<foreign-process-note/>");
+			expect(gaProblem(s.birth, p.out, s.sig)).toBeNull();
+			expect(sigsOf(p.out)).not.toContain(s.sig);
+			expect(
+				p.logs.session.some((l) => /history head sent differs/.test(l)),
+			).toBe(true);
+		} finally {
+			runCleanups();
+		}
+	}, 60_000);

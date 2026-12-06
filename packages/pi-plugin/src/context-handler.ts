@@ -10780,6 +10780,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		// the pass's head step (the head write failed, or a fallback or a soft
 		// refresh was not saved). When the head change was saved, the pass's own
 		// lanes remove the thinking behind it, and this check has nothing to add.
+		// A pass without permission is always checked: it has no lane that removes
+		// the thinking, and the head it sends can be saved yet never served (another
+		// writer's head on a session whose saved-change counters cannot be read).
 		if (isCacheBustingPass && !protectedSignedPrefix && sent) {
 			const stored = getOrCreateSessionMeta(args.db, args.sessionId);
 			if (
