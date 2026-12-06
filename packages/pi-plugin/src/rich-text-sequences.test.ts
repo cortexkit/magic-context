@@ -344,7 +344,8 @@ const G2_LIMITS: Partial<
 		hostFormBefore &&
 		pass.lastWarmSwitch > block.step &&
 		!pass.mainSinceWarmSwitch,
-	// A block stamped at or after T although it was produced before T.
+	// A block stamped at or after the stored settle time although it was
+	// produced before that time.
 	clockAhead: (block, pass) =>
 		block.ahead &&
 		pass.settledAt !== undefined &&

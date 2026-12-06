@@ -125,7 +125,7 @@ export function releasePiRichTextThinkingAtEnd(args: {
 
 /**
  * The end of a context pass for a session with rich-text user rows, on the
- * array the pass serves, after every edit: drops first (G1, every pass), then
+ * array the pass serves, after every edit: drops first (a dropped row is sent as its placeholder, on every pass), then
  * the settle step when the pass settles, then the release. Returns whether the
  * bytes the host sends changed in a way the pass's cache-bust result must
  * report: the first settle after requests sent rows unsettled, a row the last

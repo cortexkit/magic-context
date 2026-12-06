@@ -434,7 +434,7 @@ test("a second warm process after a replay releases the replay's thinking on its
 	const replay = await f.pass(0, messages);
 	expect(rowAt(replay, at(31)).richText).toEqual(plainRich(at(31)).richText);
 	messages = [...messages, reply(at(40)), plainRich(at(41))];
-	// Check 4's finding: the other process has T but not the replay mark. It
+	// The other process has the stored settle time but not the replay mark. It
 	// sends the replayed row as the replay did (unchanged), and with no record
 	// of forms yet that counts as a change, so the thinking goes.
 	forgetPiRichTextSettleStateForTests(f.db);
@@ -501,7 +501,8 @@ async function rowBackToHostForm(session: string, restart: boolean) {
 	const messages = [plainRich(at(1)), reply(at(20)), plainRich(at(21))];
 	await f.pass(0, [plainRich(at(1))]);
 	const settled = await f.pass(0, messages);
-	// The answer's thinking (at(20), after T) stands behind the settled row.
+	// The answer's thinking (at(20), after the stored settle time at(10))
+	// stands behind the settled row.
 	expect(thinkingOf(settled)).toEqual([`THINK${at(20)}`]);
 	expect(hostText(rowAt(settled, at(1)))).toMatch(/^§\d+§ /);
 	if (restart) {
