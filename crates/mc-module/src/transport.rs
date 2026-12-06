@@ -2117,7 +2117,10 @@ fn app_methods() -> impl Iterator<Item = &'static str> {
     management_app_methods().chain(std::iter::once(crate::app_read::docs::METHOD))
 }
 
-/// Unknown names can contain private text and must share one suppression bucket.
+/// The name to log for a requested method: its own name when it is known,
+/// else `unknown`. An unknown name can contain private text, so the log
+/// names it only as `unknown`, and all unknown names share one window for
+/// limiting repeated log lines.
 fn flow_log_operation(name: &str) -> &'static str {
     app_methods()
         .chain(cortexkit_role_user_commands::MODULE_OPS.iter().copied())

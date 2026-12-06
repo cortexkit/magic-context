@@ -23,8 +23,8 @@ the module's other internal services answer; a refusal comes as an error
 frame with `code`, `message` and sometimes `detail`. In each file,
 `request` is the request body, `reply` is the answer as it travels, and
 `refusal` is the error frame's body. (The list pages the module reads from
-a runner follow the `compaction-runner` route's own rule, W1.1 of
-`cortexkit-role-compaction`: the page is the reply body, bare.)
+a runner follow a different rule, the one `cortexkit-role-compaction` sets
+for the `compaction-runner` route: the page is the reply body, bare.)
 
 ## Operations
 
@@ -58,9 +58,12 @@ Every code below, with every `detail.cause` it can carry:
   answered `harness_move_list_gone`), differs from the request (length,
   checksum, or other chats), or is not a move list.
 - `refusal-list-forbidden.json`: the runner does not let this module read
-  the list; `detail.cause` is the runner's code: `compaction_not_permitted`
-  (the compaction contract's word, recorded here) or `caller_forbidden`
-  (the word in Thalamus's earlier recordings), both answered the same way.
+  the list, because it does not accept this module as the chat's
+  compaction provider (the role through which Magic Context shortens and
+  summarizes the chat's history). `detail.cause` is the runner's code:
+  `compaction_not_permitted` (the compaction contract's code, recorded
+  here) or `caller_forbidden` (the code earlier runner builds sent for the
+  same refusal), both answered the same way.
 - `list_unreadable` causes, each closed (repeating the same request cannot
   help): `refusal-list-served-by-destination.json`
   (`harness_move_served_by_destination`: the list was asked of the old
@@ -79,7 +82,8 @@ Every code below, with every `detail.cause` it can carry:
   chat (and no move of it is recorded).
 - `chat_held`, nothing written in each case:
   - `refusal-chat-held.json` (no cause): another check or move of the same
-    chat runs on this computer (another switch, or an agent-data move).
+    chat runs on this computer (another switch, or an agent-data move,
+    which moves a chat to another computer).
   - `refusal-chat-held-session-busy.json` (`session_busy`): a job of one of
     the chats did not finish within 30 seconds, or jobs kept starting.
   - `refusal-chat-held-started-outside.json` (`started_outside_service`):
@@ -107,10 +111,10 @@ Every code below, with every `detail.cause` it can carry:
   for a move the operator's command finished.
 - `refusal-session-moved.json`: one of the chats was moved to another
   computer, or archived, by a move between computers. Both operations
-  answer the word every runner gets for such a chat, before anything is
-  held or read: `detail.holder` names the computer that holds it now (`{}`
-  when the move named none), `detail.archive` names the archive. Not worth
-  repeating.
+  answer `session_moved`, the code every runner gets for such a chat,
+  before anything is held or read: `detail.holder` names the computer that
+  holds it now (`{}` when the move named none), `detail.archive` names the
+  archive. Not worth repeating.
 - `refusal-not-checked.json`: `move.run` without a successful `move.check`
   of the same list in this module process, and no move of these chats in
   the store. A module restart between check and run also answers this, and
@@ -135,8 +139,8 @@ Every code below, with every `detail.cause` it can carry:
   move's records could not be read after the mover returned; the chats stay
   closed until an operation on them reads the records.
 - `refusal-internal.json`: the move's task stopped before the mover wrote
-  anything; fixed words, nothing written, the chats are free. Send the same
-  request again.
+  anything; the message is always the same and carries no error detail,
+  nothing was written, and the chats are free. Send the same request again.
 - `move_failed` (no sample): a mover error that names none of the mover's
   own codes, for example a SQLite lock met before the mover's first write
   ("database is locked"): nothing was written, and a person should look; it

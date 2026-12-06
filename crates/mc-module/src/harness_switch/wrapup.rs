@@ -1,11 +1,13 @@
-//! Step 2 of `mc-harness-switch/v1`: `wrapup.start` (summarize everything up
-//! to the chat's newest message, as the person's "Summarize history" with
-//! keep 0) and the `summarizer` reads and watch prefrontal follows it with.
+//! The wrap-up part of `mc-harness-switch/v1`, which prefrontal (the
+//! Agent Coordination module, which runs a harness switch) calls before it
+//! moves the chat: `wrapup.start` (summarize everything up to the chat's
+//! newest message, as the person's "Summarize history" with keep 0) and the
+//! `summarizer` reads and watch that prefrontal follows it with.
 
 use super::*;
 use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer, SwitchWrapupRefusal};
 
-/// `wrapup.start` refusals in the design's words.
+/// The codes `wrapup.start` refuses with.
 pub const SUMMARIZER_OFF: &str = "summarizer_off";
 pub const NO_SAFE_BOUNDARY: &str = "no_safe_boundary";
 pub const NOT_READY: &str = "not_ready";
@@ -72,8 +74,9 @@ fn not_ready(message: &str, retry: bool, cause: Option<&str>) -> Refusal {
     Refusal::new(NOT_READY, message, Some(detail))
 }
 
-/// Every reason the code gives for not starting a wrap-up, in the design's
-/// words: one table, so a new reason fails to build until it is mapped.
+/// Every reason the code gives for not starting a wrap-up, mapped to the
+/// refusal the service sends: one table, so a new reason fails to build
+/// until it is mapped.
 /// `not_ready` with `retry: true` only for states that end by themselves;
 /// `retry: false` (with a cause) for one that only the chat's own next turn
 /// ends.

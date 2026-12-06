@@ -117,7 +117,8 @@ struct Inner<C> {
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, Option<String>>>,
     setup_count: AtomicUsize,
-    /// The chats in memory whose runner reads may be refused, for health.
+    /// The chats in memory whose reads of their transcript from the runner
+    /// may be refused, so the health report can count long refusals.
     refused_reads: crate::health::RefusedReads,
     /// Summarizer runs in progress, so [`Module::idle`] can wait for them.
     summaries_running: Mutex<usize>,
@@ -2379,7 +2380,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             return self.owner_command(request).await;
         };
         // "Summarize history" previewed for a chat that is not in memory:
-        // answered from its saved state, with no worker and no runner read,
+        // answered from its saved state, with no worker and no read of the
+        // chat's transcript from its runner,
         // because a preview is a local, bounded read.
         if let commands::Request::Preview(preview) = &request {
             if preview.id == "wrapup" {
@@ -2463,7 +2465,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         #[cfg(test)]
         COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let saved = self.inner.store.as_ref()?.load(key)?;
-        // A chat a move holds answers as it does when it is in memory.
+        // A chat that a move holds closed gets the same refusal as when it
+        // is in memory.
         if self.admit(key).is_err() {
             return Some(Err(session_moving_command()));
         }
@@ -3690,7 +3693,9 @@ fn stop_saved_wrapup(store: &Store, key: &SessionRef) {
         .as_ref()
         .and_then(crate::session::wrapup_retry::Retry::waiting)
         .is_some_and(|(party, _)| party == crate::summary::account_wait::Party::Person);
-    // The saved sign-in is already visible without a replica update.
+    // The apps can already see the saved sign-in wait, so this save needs
+    // no direct update of their in-memory copy of the chat (the app-read
+    // replica).
     if keeps_asking_for_sign_in {
         let _ = store.save(key, &saved);
     } else {
@@ -4556,7 +4561,9 @@ pub(crate) static AFTER_TOOL_ADMIT: std::sync::Mutex<Option<ToolAdmitPause>> =
 pub(crate) type ToolAdmitPause = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);
 
 /// Test-only, one-shot gate immediately before a session worker's move/retire
-/// check. It proves the order: public Setup admission, retire hold, worker check.
+/// check. It proves the order: Setup passes the public admission check, then
+/// a retire holds the chat id while it decides whether to delete it, then
+/// the worker checks again.
 #[cfg(test)]
 pub(crate) mod worker_gate_for_test {
     use cortexkit_role_compaction::read::SessionRef;

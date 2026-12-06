@@ -10,8 +10,8 @@
 //! are `{method, params}`; this service's answers travel as `{"result": …}`,
 //! as the module's other internal services answer (app reads), and refusals
 //! as error frames with a code. The list pages it reads from a runner
-//! follow the `compaction-runner` route's rule instead (W1.1 of
-//! `cortexkit-role-compaction`): the page is the reply body, bare.
+//! follow the rule `cortexkit-role-compaction` sets for the
+//! `compaction-runner` route instead: the page is the reply body, bare.
 //!
 //! Repeating a call is safe. Each operation remembers its work for
 //! `(switch_id, operation)` together with a digest of the request: the
@@ -21,9 +21,10 @@
 //! request under that key, identical or not, runs afresh. A finished
 //! `move.run` is not remembered either: the store holds its only copy, and
 //! the identical request reads it there, in this process as after a
-//! restart. Every call first asks what a first call asks (a retire, a moved
-//! chat whose new chat already saved, another holder), and only then may
-//! memory answer it ([`first_call_questions`]). This memory lives in the
+//! restart. Every call first asks what a first call asks (a retire, which
+//! deletes a retired agent's chats; a moved chat whose new chat already
+//! saved; another holder), and only then may memory answer it
+//! ([`first_call_questions`]). This memory lives in the
 //! process. After a restart, `move.run` relies on the mover's
 //! own records: the identical request resumes a started move or answers a
 //! finished one's saved reply, and a differing request for the same chats
@@ -35,11 +36,13 @@
 //! [`WAIT`] for it before answering `{state: "running", retry_after_ms}`.
 //!
 //! While a check or a move runs, it holds both chat names in the gate
-//! ([`crate::agent_data::gate`]), so another switch, an agent-data freeze
-//! or an agent-data install of the same chat is refused while it runs. A
-//! move's hold also stops every surface from serving either name, until
-//! the mover's own `moving` and `moved` records, learned as a Setup learns
-//! them, take over.
+//! ([`crate::agent_data::gate`], the in-memory list of chats a move holds),
+//! so another switch, an agent-data freeze or an agent-data install of the
+//! same chat is refused while it runs. A move's hold also stops Setup,
+//! notices, rides, tool calls and app and context reads from serving either
+//! name, until the mover's own `moving` and `moved` records take over. The
+//! module loads those records into the gate the way a chat's Setup (the
+//! runner's first call for a chat) does.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -259,8 +262,9 @@ impl Op {
 /// A finished operation's answer or refusal.
 type Outcome = Result<Value, Refusal>;
 
-/// What [`Switch::start`] leaves a call: the work's id and the sender of
-/// its outcome when this call must run it, and what to do next.
+/// What [`Switch::start`] returns to its caller: the work's id and the
+/// sender of its outcome when this call must run the work itself, and what
+/// to do next.
 type Started = (Option<(u64, watch::Sender<Option<Outcome>>)>, Begin);
 
 /// At most this many service operations that read a list run at once; a
@@ -1273,9 +1277,12 @@ pub const SESSION_RETIRED: &str = "session_retired";
 
 /// Refuse, before any hold is taken or anything written, a chat whose id a
 /// retire of its agent holds: `session_retired` once the retire is deleting
-/// it, deleted it or parked its delete, as this process's gate knows it or
+/// it, deleted it or parked its delete (stopped retrying a delete that kept
+/// failing, with the chat left closed), as this process's gate knows it or
 /// as the store records it (a retire of an earlier process); `chat_held`
-/// (`retire_deciding`) while a retire decides, which ends within its round.
+/// (`retire_deciding`) while a retire decides whether to delete it, which
+/// ends within that retire round (one pass over Entorhinal's list of
+/// retired agents' chats).
 /// A retire that starts after this look is ordered against the hold itself
 /// ([`crate::agent_data::Journal::hold_for_switch`]).
 pub(crate) async fn refuse_retired<C>(
@@ -1336,7 +1343,8 @@ fn retired(session: &str) -> Refusal {
 }
 
 /// End every sticky hold on `names` the only way one may end: read the
-/// mover's records of that move and learn them, as a Setup learns them, so
+/// mover's records of that move and load them into the gate the way a
+/// chat's Setup does (`Module::learn_local_moves`), so
 /// the gate holds what they say (moving, moved, or free). If a read fails
 /// again, the hold stays sticky and the operation is refused as held, to
 /// be repeated.

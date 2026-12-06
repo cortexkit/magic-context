@@ -756,7 +756,7 @@ impl AppRead {
     }
 
     /// Freeze (or, with `None`, free) the wall clock of this reader's
-    /// thread, for a test that compares two reads' envelopes whole.
+    /// thread, so a test can compare the complete replies of two reads.
     #[cfg(test)]
     pub(crate) async fn freeze_clock(&self, at: Option<u64>) {
         let (reply, done) = oneshot::channel();

@@ -122,9 +122,12 @@ fn destination(record: &Value) -> Option<SessionRef> {
 
 pub(crate) struct SetupMoves(Vec<(SessionRef, Value)>);
 
-/// Why the search indexer writes nothing for a chat: a local move holds
-/// its name or took it away, or a retire is deleting it (or deleted or
-/// parked it while the retire's store fence still stands).
+/// Why the search indexer writes nothing for a chat: a same-computer move
+/// holds its name while it runs or has moved the chat to another name, or a
+/// retire is deleting the chat. The indexer also writes nothing for a
+/// retired chat whose delete has ended or was parked (no longer retried)
+/// while the retire's store fence, the triggers that drop new rows for the
+/// chat, still stands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LocalMoveHold {
     Moving,
@@ -238,8 +241,9 @@ struct Index {
     /// moves them, by harness and session id (the rows a move rewrites
     /// belong to every runner of that name). Keyed by the two names, never
     /// by a joined key that would have to be split again: a harness id may
-    /// hold the fence key's separator. They live in memory only: after a
-    /// restart the mover's own records are what holds.
+    /// contain `:`, the separator that joins the prefix, harness and session
+    /// in the mover's record key ([`fence_key`]). They live in memory
+    /// only: after a restart the mover's own records are what holds.
     switch: HashMap<(String, String), SwitchHold>,
 }
 
