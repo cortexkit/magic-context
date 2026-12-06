@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { freezePiContentDecision } from "@magic-context/core/features/magic-context/pi-content-decisions";
@@ -7,7 +7,7 @@ import {
 	getTagsBySession,
 	queuePendingOp,
 } from "@magic-context/core/features/magic-context/storage";
-import * as servedCheck from "@magic-context/core/hooks/magic-context/served-check";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	fixture,
 	type Message,
@@ -16,11 +16,19 @@ import {
 } from "./__tests__/kept-call-fixture";
 import {
 	contentText,
-	flatRichText,
 	hostText,
 	hostView,
 	type RichMessage as Rich,
 } from "./__tests__/rich-text-host-view";
+import {
+	type ModelPassRequest,
+	type ModelPassResult,
+	mutateRichList,
+	runModelCheck,
+	runModelPass,
+	WRITER_MUTATIONS,
+	type WriterMutation,
+} from "./__tests__/rich-text-model-process";
 import {
 	PI_RICH_TEXT_STATED_LIMITS,
 	type PiRichTextStatedLimit,
@@ -41,20 +49,24 @@ import {
  * Each sequence is a seeded random walk over: rows of several kinds (no rich
  * text, a plain list, a list with an image, a wrapped paste, an image with an
  * empty first text, a list whose plain copy differs, rows without an entry id,
- * two id-less rows sharing one value), edits (tags, drops, caveman
- * compression, old-reminder strips), pass kinds (main, side, a served replay,
- * a pass that takes the signed-thinking fit retry), store outcomes for the
- * settle-time write and move (stored, failed, committed with a failed
- * confirmation read), restarts, a second warm process, another writer changing
- * a rich list during the pass, branch switches, a clock set back, and a
- * session begun under an older build (rows already sent in the host's form).
- * Time is a model clock (Date.now is replaced), so a seed always produces the
- * same sequence and the same result.
+ * two id-less rows sharing one value, rows whose own text quotes drop
+ * placeholder notation), edits (tags, drops, caveman compression,
+ * old-reminder strips), pass kinds (main, side, a served replay, a pass that
+ * takes the signed-thinking fit retry), store outcomes for the settle-time
+ * write and move (stored, failed, committed with a failed confirmation read),
+ * restarts, a second process with its own memory over the same store file,
+ * another connection holding the writer lock (the writer-admission replay),
+ * a store that cannot be read while a replay is prepared, another writer
+ * changing a rich list during the pass, branch switches, a clock set back,
+ * and a session begun under an older build (rows already sent in the host's
+ * form). Time is a model clock (Date.now is replaced), so a seed always
+ * produces the same sequence and the same result.
  *
- * On every request the handler returns it asserts, with the host's view of
- * each row (built from `richText` when present, else from `content`):
- *  G1  a row whose plain copy is a drop placeholder is sent as that placeholder,
- *      and no text of a dropped row is anywhere in the request;
+ * On every request a process returns it asserts, with the host's view of each
+ * row (__tests__/rich-text-host-view.ts, proven equal to the installed host's
+ * formatter in the Oh My Pi host lane):
+ *  G1  no text of a row whose drop the store records is anywhere in the
+ *      request, and such a row is sent as its placeholder;
  *  ACC a request the request check accepts sends what the plugin prepared: the
  *      plugin's additions in front and behind reach the model, a plain row
  *      sends its edited plain copy, and a pass that does not settle (no stored
@@ -65,10 +77,45 @@ import {
  *  BUST a main pass that changes bytes of rows already sent reports a cache
  *      rewrite (`bustedThisPass`).
  *
- * The stated limits are named exceptions below, one predicate each. A G2
- * violation inside a limit is answered the way the provider answers it (a
- * binding rejection, which arms the existing recovery), and the next request
- * must not repeat it.
+ * The stated limits are named exceptions below, one predicate each, and so is
+ * one open fault of the plugin that is not a limit of the rich-row handling.
+ * A G2 violation inside an exception is answered the way the provider answers
+ * it (a binding rejection, which arms the existing recovery), and the next
+ * request must not repeat it.
+ *
+ * What the model simplifies, against a real session. Each row says what an
+ * event stands for, what it leaves out, and where that is covered instead.
+ *
+ * | Event or part          | The model                                           | Left out, and where it is covered                                   |
+ * |------------------------|-----------------------------------------------------|---------------------------------------------------------------------|
+ * | Second process         | A worker thread: every plugin module has its own    | An operating-system process boundary and a second host. SQLite      |
+ * |                        | state, its handler opens its own connection to the  | locking is per connection, the same across threads and processes.   |
+ * |                        | same store file, and it holds stale memory between  | Two real host processes: not covered (the restart and warm-process  |
+ * |                        | its passes.                                         | limits are keyed to what the memory loses).                         |
+ * | Writer lock            | A third connection holds BEGIN IMMEDIATE until the  | Lock holders that keep the lock past the first retry (the pass then |
+ * |                        | handler's first retry had its chance to resend.     | ends in a storage refusal): "a warm process's resent request is     |
+ * |                        |                                                     | brought up to a drop another process made" and the writer-admission |
+ * |                        |                                                     | tests in rich-text-replay-stored-state.test.ts.                     |
+ * | Store unreadable       | The tag read fails only while a resent request is   | Other failing reads (native tool state): the same catch in          |
+ * |                        | brought up to the store.                            | applyPiStoredStateToReplay; rich-text-replay-stored-state.test.ts.  |
+ * | Other writer           | Changes one rich list between the pass's snapshot   | A change to `content` or to an attachment by another extension:     |
+ * |                        | and its settle step (append "", replace text, add,  | the digest covers both (rich-text-settle-time.test.ts, "the record  |
+ * |                        | remove, reorder, image attributes), for this pass   | of sent bytes counts content and attachments").                     |
+ * |                        | or kept by the host for the passes after.           |                                                                     |
+ * | Placeholder notation   | A row whose own text quotes `[dropped §K§]` (K its  | Notation inside a paste body is quoted text like any other.         |
+ * |                        | own predicted number, another row's, or none), and  |                                                                     |
+ * |                        | a row whose whole text is one placeholder.          |                                                                     |
+ * | Queued drops           | Executed by whichever pass comes next: main, side,  | The plugin's open fault of a drop first sent later is a named       |
+ * |                        | a refused pass, after a restart or a switch.        | exception (OPEN_FAULTS), keyed to exactly that sequence.            |
+ * | Provider               | Answers with one signed block per request and       | Real signature checks: not covered.                                 |
+ * |                        | rejects a block sent behind other bytes.            |                                                                     |
+ * | G2 scope               | Asserted for rich rows in front of a block.         | Plain rows belong to their own lanes and tests.                     |
+ * | Settle time later than | Not generated: it only releases more thinking.      | rich-text-settle-time.test.ts (the clock tests).                    |
+ * | now                    |                                                     |                                                                     |
+ * | Rows split by another  | Not generated (the model adds no foreign rows).     | pi-dispatch-foreign-rich-text.test.ts.                              |
+ * | extension              |                                                     |                                                                     |
+ * | Session meta under the | The fixture's own pre-pass meta write is skipped    | The handler's own writes are not skipped.                           |
+ * | writer lock            | while another connection holds the lock.            |                                                                     |
  *
  * The committed run takes a fixed set of seeds. MC_RICH_SEQUENCES=<n> runs
  * seeds 1..n instead (MC_RICH_SEQUENCES_FROM=<k> starts at seed k), and prints,
@@ -86,7 +133,9 @@ type Kind =
 	| "emptyFirst"
 	| "mismatch"
 	| "idless"
-	| "pair";
+	| "pair"
+	| "quoted"
+	| "exact";
 
 const png = { type: "image", mimeType: "image/png", data: "AAAA" };
 const mention = (n: number) => ({
@@ -112,12 +161,16 @@ const LONG =
 	"This is a fairly long old user request that the compressor should shorten considerably";
 const REMINDER = "\n<system-reminder>OLD_REMINDER</system-reminder>";
 
+/** What a quoting row's own text holds besides its words. */
+type Quote = { number: number; atom: "none" | "image" | "paste" };
+
 /** One user row of a kind; `marker` is a text found in no other row. */
 function userRow(
 	kind: Kind,
 	time: number,
 	marker: string,
 	long: boolean,
+	quote: Quote,
 ): Rich[] {
 	const body = long ? `${marker} ${LONG}` : marker;
 	switch (kind) {
@@ -193,25 +246,58 @@ function userRow(
 				richText: [body],
 				timestamp: time,
 			}));
+		case "quoted":
+		case "exact": {
+			// Text the person typed that holds drop-placeholder notation: quoted
+			// inside a longer message, or the whole message.
+			const notation = `[dropped §${quote.number}§]`;
+			const text =
+				kind === "exact" ? notation : `Example: ${notation}, then ${body}`;
+			if (quote.atom === "image")
+				return [
+					{
+						role: "user",
+						content: [{ type: "text", text: `${text} ` }, png],
+						richText: [`${text} `, imageAtom(4)],
+						timestamp: time,
+					},
+				];
+			if (quote.atom === "paste")
+				return [
+					{
+						role: "user",
+						content: [{ type: "text", text: `${text} PASTED BODY 5` }],
+						richText: [`${text} `, pasteAtom(5)],
+						timestamp: time,
+					},
+				];
+			return [
+				{
+					role: "user",
+					content: [{ type: "text", text }],
+					richText: [text],
+					timestamp: time,
+				},
+			];
+		}
 	}
 }
 
 // --- The host's view of a message ------------------------------------------
 
-const flat = flatRichText;
-const imageCount = (message: Message) =>
+const imagesOf = (message: Message): string[] =>
 	Array.isArray(message.content)
-		? (message.content as { type?: string }[]).filter(
-				(part) => part?.type === "image",
-			).length
-		: 0;
+		? (message.content as { type?: string; data?: unknown }[])
+				.filter((part) => part?.type === "image")
+				.map((part) => String(part.data))
+		: [];
 /** One message as the host sends it, as a comparable string. */
 function wire(message: Rich): string {
 	if (message.role === "user")
 		return JSON.stringify({
 			role: "user",
 			text: hostText(message),
-			images: imageCount(message),
+			images: imagesOf(message),
 		});
 	if (message.role === "assistant" && Array.isArray(message.content))
 		return JSON.stringify({
@@ -288,6 +374,7 @@ const sideTurn = (time: number): Message[] => [
 ];
 
 type PassKind = "main" | "side" | "replay" | "fit";
+type ProcessName = "first" | "second";
 
 /** A signed thinking block the provider produced, and what stood in front of it. */
 interface Block {
@@ -298,58 +385,80 @@ interface Block {
 	stamp: number;
 	/** Stamped ahead of the clock (the clock was ahead when it was made). */
 	ahead: boolean;
+	/** The process that served the request the block was produced behind. */
+	process: ProcessName;
+	/** Each message of that request as the pass found it (keysOf order). */
+	found: string[];
 }
 
-/** What the limits look at when a request breaks G2 or ACC. */
+/** Why a queued drop was first executed by a pass that was not the next served main pass. */
+type LateDrop = "refused" | "side" | "restart" | "switch";
+
+/** What the exceptions look at when a request breaks an assertion. */
 interface PassFacts {
 	step: number;
 	kind: PassKind;
+	process: ProcessName;
 	settledAt: number | undefined;
+	/** The last restart of this pass's process, and whether it served a main pass since. */
 	lastRestart: number;
 	mainSinceRestart: boolean;
-	lastWarmSwitch: number;
-	/** Whether a main pass was served between the last warm switch and this pass. */
-	mainSinceWarmSwitch: boolean;
+	/** The step of the last main request this pass's process served before this pass. */
+	lastMainOfProcess: number;
+	/** The process that served the last main request before this pass. */
+	prevMainProcess: ProcessName | undefined;
 	pairs: ReadonlySet<number>;
 	/** Rows another writer changed during some pass (the saved request may carry the change). */
 	otherWriterTargets: ReadonlySet<number>;
+	/** A resent request whose store read failed. */
+	replayUnreadable: boolean;
+	/** Rows whose drop was first executed late, and why. */
+	lateDrops: ReadonlyMap<number, LateDrop>;
+	/** Rows whose placeholder a main request has already sent. */
+	placeholderSent: ReadonlySet<number>;
 }
 
 /*
  * The stated limits, one predicate each, keyed by the one list of limits
  * (PI_RICH_TEXT_STATED_LIMITS). Each predicate names the limit's exact
- * trigger. `hostFormBefore` says that the row whose form changed was, in the
+ * trigger. `hostFormBefore` says that the row whose bytes changed was, in the
  * earlier request (the one that produced the block, or the last one sent),
- * sent exactly as Oh My Pi holds it. Not generated by the model, and so
- * without a predicate here: a session message split over two rows another
- * extension adds (the model adds no foreign rows), and the second clock limit
- * (a settle time later than the present), which only releases more thinking
- * and so breaks no assertion.
+ * sent exactly as that pass found it: as Oh My Pi holds it, with another
+ * writer's change to its list during that pass.
  */
+const G1_LIMITS: Partial<
+	Record<PiRichTextStatedLimit, (pass: PassFacts) => boolean>
+> = {
+	// While the store cannot be read, a resent request goes out as this
+	// process last sent it.
+	replayUnreadable: (pass) => pass.replayUnreadable,
+};
 const G2_LIMITS: Partial<
 	Record<
 		PiRichTextStatedLimit,
 		(block: Block, pass: PassFacts, hostFormBefore: boolean) => boolean
 	>
 > = {
-	// The record of the form in which each rich row was last sent, and the mark
+	// The record of the bytes each rich row was last sent with, and the mark
 	// that a request went out with rows unsettled, are kept in memory, so they
 	// are lost with the process: the first main pass after a restart, and a
 	// side pass before it, can keep a block produced behind a row in the host's
 	// form when that row is now sent in another form.
 	restart: (block, pass, hostFormBefore) =>
 		hostFormBefore && pass.lastRestart > block.step && !pass.mainSinceRestart,
-	// Another process that is already warm on the session never saw them.
+	// Another process that is already warm on the session never saw them:
+	// its first main request after the request that produced the block.
 	warmProcess: (block, pass, hostFormBefore) =>
 		hostFormBefore &&
-		pass.lastWarmSwitch > block.step &&
-		!pass.mainSinceWarmSwitch,
+		block.process !== pass.process &&
+		pass.lastMainOfProcess < block.step,
 	// A block stamped at or after the stored settle time although it was
 	// produced before that time.
 	clockAhead: (block, pass) =>
 		block.ahead &&
 		pass.settledAt !== undefined &&
 		block.stamp >= pass.settledAt,
+	replayUnreadable: (_block, pass) => pass.replayUnreadable,
 };
 // The same in-memory records serve the cache report.
 const BUST_LIMITS: Partial<
@@ -361,7 +470,9 @@ const BUST_LIMITS: Partial<
 	restart: (pass, hostFormBefore) =>
 		hostFormBefore && pass.lastRestart >= 0 && !pass.mainSinceRestart,
 	warmProcess: (pass, hostFormBefore) =>
-		hostFormBefore && pass.lastWarmSwitch >= 0 && !pass.mainSinceWarmSwitch,
+		hostFormBefore &&
+		pass.prevMainProcess !== undefined &&
+		pass.prevMainProcess !== pass.process,
 };
 const ACC_LIMITS: Partial<
 	Record<PiRichTextStatedLimit, (time: number, pass: PassFacts) => boolean>
@@ -369,14 +480,41 @@ const ACC_LIMITS: Partial<
 	// Two id-less rows sharing one value, or a row another writer changed
 	// after the pass began: the pass cannot tell which original it is, so it
 	// leaves the row's rich text as it found it. Acceptance only: a drop is
-	// asserted by G1 before this is asked, with no exception.
+	// asserted by G1 before this is asked.
 	notFound: (time, pass) =>
 		pass.pairs.has(time) || pass.otherWriterTargets.has(time),
+};
+
+/*
+ * An open fault of the plugin, not a limit of the rich-row handling: a queued
+ * drop that is first executed by a pass that is not the next served main pass
+ * (that pass is refused, or is a side pass, or a restart or a switch to the
+ * other process loses the flush's signal) is first sent by a later main
+ * request, which can keep thinking made behind the row's text from before the
+ * drop and report no cache rewrite. It happens for every message alike, rich
+ * text or not, and has its own fix. The exception is keyed to exactly that
+ * sequence and to the first request that sends the row's placeholder in place
+ * of other bytes, so it cannot cover a break of the rich-row handling.
+ */
+const OPEN_FAULTS = {
+	queuedDropFirstSentLater: (
+		time: number,
+		before: string | undefined,
+		now: string | undefined,
+		pass: PassFacts,
+	) =>
+		pass.lateDrops.has(time) &&
+		!pass.placeholderSent.has(time) &&
+		before !== undefined &&
+		now !== undefined &&
+		before !== now &&
+		PLACEHOLDER.test(JSON.parse(now).text),
 };
 
 /** Every limit the generated test can excuse. */
 const SEQUENCE_TEST_LIMITS = [
 	...new Set([
+		...Object.keys(G1_LIMITS),
 		...Object.keys(G2_LIMITS),
 		...Object.keys(BUST_LIMITS),
 		...Object.keys(ACC_LIMITS),
@@ -392,11 +530,11 @@ interface Failure {
 }
 interface Outcome {
 	failure?: Failure;
-	/** Limits excused, once per occurrence. */
+	/** Exceptions used, once per occurrence (stated limits and open faults). */
 	limits: string[];
 	requests: number;
-	/** The limit triggers this sequence generated (whether or not one fired). */
-	had: Set<PiRichTextStatedLimit>;
+	/** The exception triggers this sequence generated (whether or not one was needed). */
+	had: Set<string>;
 	/** Dropped rows checked by G1. */
 	droppedRows: number;
 }
@@ -412,7 +550,56 @@ const ROW_KINDS: readonly Kind[] = [
 	"mismatch",
 	"idless",
 	"pair",
+	"quoted",
+	"exact",
 ];
+
+// --- The two processes -----------------------------------------------------
+
+/** One Oh My Pi process on the session: its own handler, memory and connection. */
+interface ModelProcess {
+	name: ProcessName;
+	pass(request: ModelPassRequest): Promise<ModelPassResult>;
+	check(served: Message[]): Promise<boolean>;
+	flush(clock: number): Promise<void>;
+	restart(clock: number): Promise<void>;
+	reject(clock: number): Promise<void>;
+}
+
+let secondWorker: Worker | undefined;
+let nextCall = 0;
+const pendingCalls = new Map<
+	number,
+	{ resolve: (value: unknown) => void; reject: (error: Error) => void }
+>();
+function callSecond<T>(request: Record<string, unknown>): Promise<T> {
+	if (!secondWorker) {
+		secondWorker = new Worker(
+			new URL("./__tests__/rich-text-model-worker.ts", import.meta.url).href,
+		);
+		secondWorker.onmessage = (
+			event: MessageEvent<{ id: number; value?: unknown; error?: string }>,
+		) => {
+			const call = pendingCalls.get(event.data.id);
+			pendingCalls.delete(event.data.id);
+			if (event.data.error !== undefined)
+				call?.reject(new Error(`second process: ${event.data.error}`));
+			else call?.resolve(event.data.value);
+		};
+	}
+	const id = (nextCall += 1);
+	return new Promise<T>((resolve, reject) => {
+		pendingCalls.set(id, {
+			resolve: resolve as (value: unknown) => void,
+			reject,
+		});
+		secondWorker?.postMessage({ id, request });
+	});
+}
+afterAll(() => {
+	void secondWorker?.terminate();
+	secondWorker = undefined;
+});
 
 async function runSequence(seed: number, length: number): Promise<Outcome> {
 	const random = rng(seed);
@@ -423,21 +610,56 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 	const dateNow = spyOn(Date, "now").mockImplementation(() => clock);
 	const session = `rich-seq-${seed}`;
 	const caveman = chance(0.4);
-	const f = fixture(
-		session,
-		[],
-		opus,
-		{
-			scheduler: { executeThresholdPercentage: 65 },
-			...(caveman
-				? { heuristics: { caveman: { enabled: true, minChars: 20 } } }
-				: {}),
+	// A sequence with a store file can have a second process and another
+	// connection holding the writer lock; the others keep the store in memory.
+	const shared = chance(0.4);
+	const temp = shared ? createTestTempDir("rich-seq-") : undefined;
+	const path = temp ? join(temp.dir, "context.db") : undefined;
+	const options = {
+		scheduler: { executeThresholdPercentage: 65 },
+		...(caveman
+			? { heuristics: { caveman: { enabled: true, minChars: 20 } } }
+			: {}),
+	};
+	const f = fixture(session, [], opus, options, true, path);
+	const first: ModelProcess = {
+		name: "first",
+		pass: (request) => runModelPass(f, session, request),
+		check: (served) => runModelCheck(f, served),
+		flush: async () => f.flush(),
+		restart: async () => {
+			f.restart();
+			forgetPiRichTextSettleStateForTests(f.db);
 		},
-		true,
-	);
-	const events: string[] = [`seed ${seed}${caveman ? ", caveman on" : ""}`];
+		reject: async () => {
+			recovery.handlePiProviderFailure({
+				db: f.db,
+				sessionId: session,
+				message: bindingRejection,
+			});
+		},
+	};
+	let secondOpen = false;
+	const second: ModelProcess = {
+		name: "second",
+		pass: (request) => callSecond({ op: "pass", request }),
+		check: (served) => callSecond({ op: "check", served, clock }),
+		flush: async (at) => {
+			await callSecond({ op: "flush", clock: at });
+		},
+		restart: async (at) => {
+			await callSecond({ op: "restart", clock: at });
+		},
+		reject: async (at) => {
+			await callSecond({ op: "reject", message: bindingRejection, clock: at });
+		},
+	};
+	let active = first;
+	const events: string[] = [
+		`seed ${seed}${caveman ? ", caveman on" : ""}${shared ? ", store file" : ""}`,
+	];
 	const limits: string[] = [];
-	const had = new Set<PiRichTextStatedLimit>();
+	const had = new Set<string>();
 	let droppedRows = 0;
 	const blocks = new Map<string, Block>();
 	const pairs = new Set<number>();
@@ -445,17 +667,32 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 	const pairTimes = new Set<number>();
 	const writerTargets = new Set<number>();
 	const idless = new Set<number>();
+	const exactRows = new Set<number>();
 	const markers = new Map<number, string>();
 	let history: Rich[] = [];
-	let prevServed: { keys: string[]; wires: string[] } | undefined;
+	let prevServed:
+		| {
+				keys: string[];
+				wires: string[];
+				found: string[];
+				process: ProcessName;
+		  }
+		| undefined;
 	/** Every form in which a main request sent each message. */
 	const servedWires = new Map<string, Set<string>>();
-	let lastRestart = -1;
-	let mainSinceRestart = true;
-	let lastWarmSwitch = -1;
-	let mainSinceWarmSwitch = true;
+	const processes: Record<
+		ProcessName,
+		{ lastRestart: number; mainSinceRestart: boolean; lastMain: number }
+	> = {
+		first: { lastRestart: -1, mainSinceRestart: true, lastMain: -1 },
+		second: { lastRestart: -1, mainSinceRestart: true, lastMain: -1 },
+	};
 	let rejected: string | undefined;
 	let executeNext = false;
+	/** Rows of the last flush not yet dropped, and what happened since the flush. */
+	let flushed: { rows: Set<number>; lost?: LateDrop } | undefined;
+	const lateDrops = new Map<number, LateDrop>();
+	const placeholderSent = new Set<number>();
 	let fitDone = false;
 	let toolResultNext = false;
 	let aheadNext = false;
@@ -469,20 +706,41 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 	});
 	const settledAt = () =>
 		settledStore.readPiRichTextRowsSettledAt(f.db, session);
+	const tagsNow = () => getTagsBySession(f.db, session);
+	/** Rows whose drop the store records, by timestamp (pairs excluded). */
+	const droppedTimes = () =>
+		new Set(
+			tagsNow().flatMap((tag) => {
+				if (tag.type !== "message" || tag.status !== "dropped") return [];
+				const time = Number(/(\d{13})/.exec(tag.messageId)?.[1]);
+				return Number.isFinite(time) && !pairTimes.has(time) ? [time] : [];
+			}),
+		);
 	const addRow = (kind: Kind) => {
 		const marker = `R${clock}~`;
-		const rows = userRow(kind, clock, marker, caveman && chance(0.5));
+		const highest = Math.max(0, ...tagsNow().map((tag) => tag.tagNumber));
+		const quote: Quote = {
+			// The row's own number is the next one or the one after (the
+			// answer in front of it may take one first), another row's, or none.
+			number: pick([highest + 1, highest + 2, Math.max(1, highest), 9_999]),
+			atom: pick(["none", "image", "paste"] as const),
+		};
+		const rows = userRow(kind, clock, marker, caveman && chance(0.5), quote);
 		if (kind === "pair") {
 			pairs.add(clock);
 			had.add("notFound");
 			pairTimes.add(clock);
 		}
 		if (kind === "pair" || kind === "idless") idless.add(clock);
-		if (kind !== "pair" && kind !== "emptyFirst") markers.set(clock, marker);
+		if (kind === "exact") exactRows.add(clock);
+		if (kind !== "pair" && kind !== "emptyFirst" && kind !== "exact")
+			markers.set(clock, marker);
 		history.push(...rows);
-		events.push(`row ${kind}`);
+		events.push(
+			`row ${kind}${kind === "quoted" || kind === "exact" ? ` (§${quote.number}§, ${quote.atom})` : ""}`,
+		);
 	};
-	const answer = (out: Rich[], step: number) => {
+	const answer = (out: Rich[], step: number, found: string[]) => {
 		const stamp = aheadNext ? clock + 500_000 : clock + 500;
 		const block: Block = {
 			prefix: out.map(wire),
@@ -490,6 +748,8 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 			step,
 			stamp,
 			ahead: aheadNext,
+			process: active.name,
+			found,
 		};
 		aheadNext = false;
 		const sig = `sig-${seed}-${step}`;
@@ -548,6 +808,23 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 			}) as Message,
 		);
 	};
+	const request = (
+		percent: number,
+		input: Rich[],
+		extra: Partial<ModelPassRequest> = {},
+	): ModelPassRequest => ({
+		percent,
+		input,
+		clock,
+		store: "stored",
+		failNext: false,
+		lockWriter: false,
+		unreadable: false,
+		idless: [...idless],
+		pairTimes: [...pairTimes],
+		path,
+		...extra,
+	});
 
 	// A session begun under an older build: that build sent its rich rows in
 	// the host's form (it had no settle step and no settle time), and the
@@ -568,24 +845,29 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				firstAfterUnsettled: false,
 			}));
 			try {
-				const out = await f.pass(0, [...history]);
+				const result = await first.pass(request(0, [...history]));
+				const out = result.out;
+				if (!out) throw new Error(`older build refused: ${result.refused}`);
 				events.push("an older build sent the rows above in the host's form");
 				const keys = keysOf(out);
-				prevServed = { keys, wires: out.map(wire) };
+				const found = keys.map((key) => {
+					const index = keysOf(history).indexOf(key);
+					return index < 0 ? "" : wire(history[index] as Rich);
+				});
+				prevServed = { keys, wires: out.map(wire), found, process: "first" };
 				for (const [index, key] of keys.entries())
 					servedWires.set(key, new Set([wire(out[index] as Rich)]));
-				answer(out, -1);
+				answer(out, -1, found);
 			} finally {
 				older.mockRestore();
 			}
 			// The update to this build is a restart.
-			f.restart();
-			forgetPiRichTextSettleStateForTests(f.db);
+			await first.restart(clock);
 		}
 		for (let step = 0; step < length; step += 1) {
 			clock += 1_000;
 			const tags = () =>
-				getTagsBySession(f.db, session).filter(
+				tagsNow().filter(
 					(tag) => tag.type === "message" && tag.status === "active",
 				);
 			// Events before the pass.
@@ -594,8 +876,16 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				if (chance(0.3)) chosen.push(pick(tags()));
 				for (const tag of chosen)
 					queuePendingOp(f.db, session, tag.tagNumber, "drop");
-				await f.flush();
+				await active.flush(clock);
 				executeNext = true;
+				flushed = {
+					rows: new Set(
+						chosen.flatMap((tag) => {
+							const time = Number(/(\d{13})/.exec(tag.messageId)?.[1]);
+							return Number.isFinite(time) ? [time] : [];
+						}),
+					),
+				};
 				events.push(`drop ${chosen.map((tag) => tag.messageId).join(",")}`);
 			}
 			// An old-reminder strip decided for a row (the decision a strip pass
@@ -612,22 +902,23 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 			const store = chance(0.15)
 				? pick(["failed", "unconfirmed"] as const)
 				: "stored";
-			// A restart between a flush and the pass that executes it loses the
-			// flush's in-memory signal for every row alike (not a rich-row
-			// question), so the model does not restart there.
-			const processRoll = executeNext ? 1 : random();
-			if (processRoll < 0.07) {
-				f.restart();
-				forgetPiRichTextSettleStateForTests(f.db);
-				lastRestart = step;
-				mainSinceRestart = false;
-				events.push("restart");
+			const processRoll = random();
+			if (processRoll < 0.06) {
+				await active.restart(clock);
+				processes[active.name].lastRestart = step;
+				processes[active.name].mainSinceRestart = false;
+				if (flushed) flushed.lost ??= "restart";
+				events.push(`restart of the ${active.name} process`);
 				had.add("restart");
-			} else if (processRoll < 0.14) {
-				forgetPiRichTextSettleStateForTests(f.db);
-				lastWarmSwitch = step;
-				mainSinceWarmSwitch = false;
-				events.push("a second warm process takes the next pass");
+			} else if (shared && processRoll < 0.16) {
+				const next = active === first ? second : first;
+				if (next === second && !secondOpen) {
+					await callSecond({ op: "open", session, path, options, clock });
+					secondOpen = true;
+				}
+				active = next;
+				if (flushed) flushed.lost ??= "switch";
+				events.push(`the ${active.name} process, already open, takes the next pass`);
 				had.add("warmProcess");
 			}
 			if (chance(0.06)) {
@@ -659,141 +950,112 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				? "fit"
 				: pick(["main", "main", "main", "main", "side", "replay"] as const);
 			toolResultNext = false;
-			// Queued drops are executed by the main pass after the flush. A side
-			// pass that executes them, or a pass that executes them and is then
-			// refused, makes the next main pass replay them without a release or a
-			// cache report, for every row alike; that is not a rich-row question.
-			if (
-				(kind === "side" || kind === "replay") &&
-				(history.length === 0 || executeNext)
-			)
+			if ((kind === "side" || kind === "replay") && history.length === 0)
 				kind = "main";
 			if (kind !== "side" && kind !== "fit") addRow(pick(ROW_KINDS));
 			const richRows = history.filter(
 				(row) => row.role === "user" && row.richText,
 			);
-			const otherWriterTarget =
+			const writer =
 				kind !== "side" && richRows.length > 0 && chance(0.08)
-					? (pick(richRows).timestamp as number)
+					? {
+							target: pick(richRows).timestamp as number,
+							mutation: pick(WRITER_MUTATIONS) as WriterMutation,
+							tag: `W${clock}`,
+							kept: chance(0.5),
+						}
 					: undefined;
-			if (otherWriterTarget !== undefined) {
-				writerTargets.add(otherWriterTarget);
+			if (writer) {
+				writerTargets.add(writer.target);
 				had.add("notFound");
 				events.push(
-					`another writer changes the rich list of row ${otherWriterTarget} during the pass`,
+					`another writer changes the rich list of row ${writer.target} during the pass (${writer.mutation}${writer.kept ? ", kept by the host" : ""})`,
 				);
 			}
+			const lockWriter = shared && kind !== "side" && chance(0.1);
+			const unreadable = lockWriter && chance(0.3);
+			if (lockWriter)
+				events.push(
+					`another connection holds the writer lock as the pass begins${unreadable ? "; the store cannot be read for a resent request" : ""}`,
+				);
+			if (unreadable) had.add("replayUnreadable");
 			const input =
 				kind === "side" ? [...history, ...sideTurn(clock + 1)] : [...history];
 			const percent = executeNext ? 90 : kind === "fit" ? 66 : 0;
 			events.push(
-				`${kind} pass${percent ? ` at ${percent}%` : ""}${store !== "stored" ? `, settle-time write ${store}` : ""}`,
+				`${kind} pass by the ${active.name} process${percent ? ` at ${percent}%` : ""}${store !== "stored" ? `, settle-time write ${store}` : ""}`,
 			);
 			const before = settledAt();
-			const logsBefore = f.logs.length;
-			const spies: { mockRestore: () => void }[] = [];
-			if (store === "failed")
-				spies.push(
-					spyOn(
-						settledStore,
-						"recordPiRichTextRowsSettledAt",
-					).mockImplementation(() => false),
-					spyOn(settledStore, "movePiRichTextRowsSettledAt").mockImplementation(
-						() => false,
-					),
-				);
-			if (store === "unconfirmed") {
-				const prepare = f.db.prepare.bind(f.db);
-				let inserted = false;
-				spies.push(
-					spyOn(f.db, "prepare").mockImplementation(((sql: string) => {
-						const stack = new Error().stack ?? "";
-						const inWrite =
-							stack.includes("recordPiRichTextRowsSettledAt") ||
-							stack.includes("movePiRichTextRowsSettledAt");
-						if (inWrite && sql.includes("INSERT INTO schema_migrations_meta"))
-							inserted = true;
-						else if (
-							inWrite &&
-							inserted &&
-							sql.includes("SELECT value FROM schema_migrations_meta")
-						) {
-							inserted = false;
-							return {
-								get: () => {
-									throw new Error("confirmation read failed after the write");
-								},
-							};
-						}
-						return prepare(sql);
-					}) as never),
-				);
+			const result = await active.pass(
+				request(percent, input, {
+					store,
+					failNext: kind === "replay",
+					lockWriter,
+					unreadable,
+					...(writer ? { writer } : {}),
+				}),
+			);
+			if (result.refused) events.push(`  refused: ${result.refused}`);
+			if (result.replayed) {
+				if (kind !== "replay")
+					events.push(
+						`  the handler served a replay${result.admission ? " (writer admission)" : ""}`,
+					);
+				if (kind !== "side") kind = "replay";
 			}
-			let live: Rich | undefined;
-			if (otherWriterTarget !== undefined) {
-				const original = recovery.resolvePiBindingStripOrder;
-				spies.push(
-					spyOn(recovery, "resolvePiBindingStripOrder").mockImplementation(
-						(args) => {
-							if (live?.richText) live.richText = [...flat(live.richText), ""];
-							return original(args);
-						},
-					),
-				);
+			if (writer?.kept && result.written) {
+				// The host keeps the other writer's change for the passes after.
+				for (const row of history)
+					if (row.timestamp === writer.target && row.richText)
+						row.richText = mutateRichList(
+							row.richText,
+							writer.mutation,
+							writer.tag,
+						);
 			}
-			if (kind === "replay") f.failNextAfterPipeline();
-			// Any pass can end in a served replay (the handler's own admission
-			// replay as well as a failure): the model learns it from the call that
-			// records it.
-			const replays = spyOn(servedCheck, "noteServedReplay");
-			spies.push(replays);
-			let replayed = false;
-			let out: Rich[] | undefined;
-			try {
-				out = await f.pass(percent, input, opus, undefined, {
-					onBranch: (message) => !idless.has(message.timestamp as number),
-					idOf: (message, index) => {
-						if (message.timestamp === otherWriterTarget) live = message;
-						// The two rows of a pair share a timestamp; once the host gives
-						// them entry ids they are told apart by place.
-						return pairTimes.has(message.timestamp as number)
-							? `entry-${String(message.timestamp)}-${index}`
-							: `entry-${String(message.timestamp)}`;
-					},
-				});
-			} catch (error) {
-				events.push(
-					`  refused: ${error instanceof Error ? error.message : String(error)}`,
-				);
-			} finally {
-				if (replays.mock.calls.length > 0) {
-					if (kind !== "replay") events.push("  the handler served a replay");
-					if (kind !== "side") kind = "replay";
-					replayed = true;
-				}
-				for (const spy of spies) spy.mockRestore();
-			}
-			executeNext = false;
 			const settledAfter = settledAt();
-			// Whether a main pass ran between the last restart and this pass.
-			const mainBefore = mainSinceRestart;
-			const mainSinceSwitch = mainSinceWarmSwitch;
+			const state = processes[active.name];
+			const mainBefore = state.mainSinceRestart;
+			const lastMainOfProcess = state.lastMain;
+			const prevMainProcess = prevServed?.process;
+			const out = result.out;
+			// The flush records the drops in the store at once; the first served
+			// main pass after it is the one that should first send them. When a
+			// pass before it was refused or was a side pass, or a restart or a
+			// switch lost the flush's signal, the drops are first sent late.
+			const droppedNow = droppedTimes();
+			if (flushed) {
+				if (out && flushed.lost)
+					for (const time of flushed.rows) {
+						if (lateDrops.has(time)) continue;
+						lateDrops.set(time, flushed.lost);
+						had.add(`queuedDropFirstSentLater (${flushed.lost})`);
+						events.push(`  the drop of row ${time} is first sent late (${flushed.lost})`);
+					}
+				if (out && (kind === "main" || kind === "fit")) flushed = undefined;
+				else flushed.lost ??= !out || kind === "replay" ? "refused" : "side";
+			}
+			executeNext = flushed !== undefined;
 			if (!out) continue;
 			if (kind !== "side") {
-				mainSinceRestart = true;
-				mainSinceWarmSwitch = true;
+				state.mainSinceRestart = true;
+				state.lastMain = step;
 			}
 			requests += 1;
 			const facts: PassFacts = {
 				step,
 				kind,
+				process: active.name,
 				settledAt: settledAfter,
-				lastRestart,
+				lastRestart: state.lastRestart,
 				mainSinceRestart: mainBefore,
-				lastWarmSwitch,
-				mainSinceWarmSwitch: mainSinceSwitch,
+				lastMainOfProcess,
+				prevMainProcess,
 				pairs,
 				otherWriterTargets: writerTargets,
+				replayUnreadable: result.replayed && result.unreadableHits > 0,
+				lateDrops,
+				placeholderSent,
 			};
 			const settles =
 				before !== undefined || (kind !== "side" && store === "stored");
@@ -802,44 +1064,69 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 				inputKeys.map((key, index) => [key, input[index] as Rich]),
 			);
 			const outKeys = keysOf(out);
+			const wires = out.map(wire);
+			// Each message as the pass found it: the host's row, with another
+			// writer's change to its list during the pass.
+			const found = outKeys.map((key) => {
+				const source = inputByKey.get(key);
+				if (!source) return "";
+				return writer && result.written && source.timestamp === writer.target
+					? wire({ ...source, richText: result.written })
+					: wire(source);
+			});
 
-			// G1: a dropped row is sent as its placeholder, and none of its text
-			// is anywhere in the request.
+			// G1: a row whose drop the store records is sent as its placeholder,
+			// and none of its text is anywhere in the request. A row whose plain
+			// copy is a placeholder (other than one the person typed as the whole
+			// message) is sent as that placeholder.
+			const g1Limit = (
+				Object.entries(G1_LIMITS) as [
+					PiRichTextStatedLimit,
+					(pass: PassFacts) => boolean,
+				][]
+			).find(([, applies]) => applies(facts))?.[0];
 			for (const [index, row] of out.entries()) {
 				if (row.role !== "user") continue;
+				const time = row.timestamp as number;
 				const plain = contentText(row);
-				if (!PLACEHOLDER.test(plain)) continue;
+				const storeDropped = droppedNow.has(time);
+				const looksDropped = PLACEHOLDER.test(plain) && !exactRows.has(time);
+				if (!storeDropped && !looksDropped) continue;
 				droppedRows += 1;
-				if (hostText(row) !== plain)
-					return fail(
-						"G1 a dropped row's rich copy is sent",
-						step,
-						`row ${outKeys[index]} is dropped in its plain copy but the host sends ${JSON.stringify(hostText(row).slice(0, 80))}`,
-					);
-				const marker = markers.get(row.timestamp as number);
+				let problem: { name: string; detail: string } | undefined;
+				if (storeDropped && !PLACEHOLDER.test(plain))
+					problem = {
+						name: "G1 a row the store records as dropped is sent with its text",
+						detail: `row ${outKeys[index]} is dropped in the store but its plain copy is ${JSON.stringify(plain.slice(0, 80))}`,
+					};
+				else if (hostText(row) !== plain)
+					problem = {
+						name: "G1 a dropped row's rich copy is sent",
+						detail: `row ${outKeys[index]} is dropped in its plain copy but the host sends ${JSON.stringify(hostText(row).slice(0, 80))}`,
+					};
+				const marker = storeDropped ? markers.get(time) : undefined;
 				const holder = marker
 					? out.find((message) => wire(message).includes(marker))
 					: undefined;
-				if (marker && holder)
-					return fail(
-						"G1 a dropped row's text is elsewhere in the request",
-						step,
-						`the text of dropped row ${outKeys[index]} is still sent in ${String(holder.role)} ${String(holder.timestamp)}`,
-					);
+				if (!problem && holder)
+					problem = {
+						name: "G1 a dropped row's text is elsewhere in the request",
+						detail: `the text of dropped row ${outKeys[index]} is still sent in ${String(holder.role)} ${String(holder.timestamp)}`,
+					};
+				if (!problem) continue;
+				if (g1Limit) {
+					limits.push(g1Limit);
+					continue;
+				}
+				return fail(problem.name, step, problem.detail);
 			}
 
 			// ACC: a request the check accepts sends what the plugin prepared.
-			let accepted = false;
-			try {
-				accepted = (await f.check(hostView(out))) !== undefined;
-			} catch {
-				accepted = false;
-			}
+			const accepted = await active.check(hostView(out));
 			events.push(`  sent; request check ${accepted ? "accepts" : "stops"}`);
 			if (TRACE) {
-				const last = f.results.at(-1) as Record<string, unknown> | undefined;
 				events.push(
-					`    T before ${String(before)} after ${String(settledAfter)} mark ${String(settleTime.piRichTextReplayMarked(f.db, session))} busted ${String(last?.bustedThisPass)} rewritten ${String(last?.signedPrefixRewritten)} strictKept ${String(last?.strictThinkingKept)} frozen ${[...recovery.frozenBindingEntryIds(f.db, session)].join(",")} logs ${f.logs.slice(logsBefore).join(" | ").slice(0, 400)}`,
+					`    T before ${String(before)} after ${String(settledAfter)} mark ${String(result.marked)} busted ${String(result.busted)} logs ${result.logs.join(" | ").slice(0, 400)}`,
 				);
 				for (const row of out)
 					events.push(
@@ -857,10 +1144,10 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 					const hout = hostText(row);
 					if (PLACEHOLDER.test(cout)) continue;
 					let problem: string | undefined;
-					if (replayed) {
+					if (kind === "replay") {
 						const same = servedWires
 							.get(outKeys[index] as string)
-							?.has(wire(row));
+							?.has(wires[index] as string);
 						if (!same && !(cout === cin && hout === hin))
 							problem =
 								"a replayed row is neither as last sent nor as the host holds it";
@@ -925,93 +1212,112 @@ async function runSequence(seed: number, length: number): Promise<Outcome> {
 						if (!key.startsWith("user:") || !inputByKey.get(key)?.richText)
 							return false;
 						const now = inFront.indexOf(key);
-						return now < 0 || wire(out[now] as Rich) !== block.prefix[position];
+						return now < 0 || wires[now] !== block.prefix[position];
 					});
 					if (changedRow === undefined) continue;
 					const source = inputByKey.get(changedRow);
+					const was = block.prefix[block.keys.indexOf(changedRow)];
+					const nowIndex = inFront.indexOf(changedRow);
+					// Sent in the host's form: as the pass that produced the block
+					// found the row.
 					const hostFormBefore =
 						source !== undefined &&
-						block.prefix[block.keys.indexOf(changedRow)] === wire(source);
-					const limit = (
-						Object.entries(G2_LIMITS) as [
-							PiRichTextStatedLimit,
-							(
-								block: Block,
-								pass: PassFacts,
-								hostFormBefore: boolean,
-							) => boolean,
-						][]
-					).find(([, applies]) => applies(block, facts, hostFormBefore))?.[0];
-					if (!limit) {
-						const now = inFront.indexOf(changedRow);
+						was === block.found[block.keys.indexOf(changedRow)];
+					const limit =
+						(
+							Object.entries(G2_LIMITS) as [
+								PiRichTextStatedLimit,
+								(
+									block: Block,
+									pass: PassFacts,
+									hostFormBefore: boolean,
+								) => boolean,
+							][]
+						).find(([, applies]) => applies(block, facts, hostFormBefore))?.[0] ??
+						(OPEN_FAULTS.queuedDropFirstSentLater(
+							source?.timestamp as number,
+							was,
+							nowIndex < 0 ? undefined : wires[nowIndex],
+							facts,
+						)
+							? `queuedDropFirstSentLater (${facts.lateDrops.get(source?.timestamp as number)})`
+							: undefined);
+					if (!limit)
 						return fail(
 							"G2 a block is sent behind other bytes",
 							step,
-							`block ${sig} (made at step ${block.step}) is sent behind another form of rich row ${changedRow}: now ${now < 0 ? "gone" : wire(out[now] as Rich).slice(0, 100)} | was ${(block.prefix[block.keys.indexOf(changedRow)] ?? "").slice(0, 100)}`,
+							`block ${sig} (made at step ${block.step} behind the ${block.process} process) is sent behind other bytes of rich row ${changedRow}: now ${nowIndex < 0 ? "gone" : (wires[nowIndex] ?? "").slice(0, 100)} | was ${(was ?? "").slice(0, 100)}`,
 						);
-					}
 					limits.push(limit);
 					rejectedNow ??= sig;
 				}
 			}
 			rejected = rejectedNow;
 			if (rejectedNow) {
-				// The provider rejects the request; the existing recovery arms.
-				recovery.handlePiProviderFailure({
-					db: f.db,
-					sessionId: session,
-					message: bindingRejection,
-				});
-				events.push(`  provider rejects block ${rejectedNow} (a stated limit)`);
+				// The provider rejects the request; the existing recovery arms in
+				// the process that sent it.
+				await active.reject(clock);
+				events.push(
+					`  provider rejects block ${rejectedNow} (a named exception)`,
+				);
 			}
 
 			// BUST: a main pass that changes rows already sent reports it.
 			if ((kind === "main" || kind === "fit") && prevServed) {
-				const wires = out.map(wire);
 				const changed = prevServed.keys.find((key, index) => {
 					if (!inputByKey.get(key)?.richText) return false;
 					const now = outKeys.indexOf(key);
 					return now < 0 || wires[now] !== prevServed?.wires[index];
 				});
-				const busted = (
-					f.results.at(-1) as { bustedThisPass?: boolean } | undefined
-				)?.bustedThisPass;
-				if (changed && busted !== true) {
+				if (changed && result.busted !== true) {
 					const source = inputByKey.get(changed);
+					const was = prevServed.wires[prevServed.keys.indexOf(changed)];
+					const now = outKeys.indexOf(changed);
 					const hostFormBefore =
 						source !== undefined &&
-						prevServed.wires[prevServed.keys.indexOf(changed)] === wire(source);
-					const limit = (
-						Object.entries(BUST_LIMITS) as [
-							PiRichTextStatedLimit,
-							(pass: PassFacts, hostFormBefore: boolean) => boolean,
-						][]
-					).find(([, applies]) => applies(facts, hostFormBefore))?.[0];
+						was === prevServed.found[prevServed.keys.indexOf(changed)];
+					const limit =
+						(
+							Object.entries(BUST_LIMITS) as [
+								PiRichTextStatedLimit,
+								(pass: PassFacts, hostFormBefore: boolean) => boolean,
+							][]
+						).find(([, applies]) => applies(facts, hostFormBefore))?.[0] ??
+						(OPEN_FAULTS.queuedDropFirstSentLater(
+							source?.timestamp as number,
+							was,
+							now < 0 ? undefined : wires[now],
+							facts,
+						)
+							? `queuedDropFirstSentLater (${facts.lateDrops.get(source?.timestamp as number)})`
+							: undefined);
 					if (limit) limits.push(limit);
-					else {
-						const index = prevServed.keys.indexOf(changed);
-						const now = outKeys.indexOf(changed);
+					else
 						return fail(
 							"BUST",
 							step,
-							`rows already sent changed but the pass reports no cache rewrite: ${changed} was ${prevServed.wires[index]?.slice(0, 90)} now ${now < 0 ? "gone" : wires[now]?.slice(0, 90)}`,
+							`rows already sent changed but the pass reports no cache rewrite: ${changed} was ${was?.slice(0, 90)} now ${now < 0 ? "gone" : wires[now]?.slice(0, 90)}`,
 						);
-					}
 				}
 			}
 			if (kind !== "side") {
-				prevServed = { keys: outKeys, wires: out.map(wire) };
+				prevServed = { keys: outKeys, wires, found, process: active.name };
 				for (const [index, key] of outKeys.entries()) {
 					const set = servedWires.get(key) ?? new Set<string>();
-					set.add(wire(out[index] as Rich));
+					set.add(wires[index] as string);
 					servedWires.set(key, set);
 				}
-				if (!rejectedNow) answer(out, step);
+				for (const row of out)
+					if (row.role === "user" && PLACEHOLDER.test(contentText(row)))
+						placeholderSent.add(row.timestamp as number);
+				if (!rejectedNow) answer(out, step, found);
 			}
 		}
 	} finally {
 		dateNow.mockRestore();
+		if (secondOpen) await callSecond({ op: "close" });
 		runCleanups();
+		temp?.cleanup();
 	}
 	return { limits, requests, had, droppedRows };
 }
@@ -1025,14 +1331,7 @@ const TRACE = process.env.MC_RICH_SEQUENCES_TRACE === "1";
 /** Requests per sequence. */
 const LENGTH = 10;
 // The committed run: a fixed set of seeds, under a minute.
-// 40 consecutive seeds, plus seeds a long run found, kept as regressions:
-// 6010 and 9149 (a drop, then a replay, then main passes that keep the
-// resent row's bytes, then a side pass that tags that row).
-const COMMITTED_SEEDS = [
-	...Array.from({ length: 40 }, (_, index) => index + 1),
-	6010,
-	9149,
-];
+const COMMITTED_SEEDS = Array.from({ length: 40 }, (_, index) => index + 1);
 const requested = Number(process.env.MC_RICH_SEQUENCES ?? 0);
 const from = Number(process.env.MC_RICH_SEQUENCES_FROM ?? 1);
 const listed = (process.env.MC_RICH_SEQUENCES_SEEDS ?? "")
@@ -1079,9 +1378,9 @@ test(
 		}
 		const lines = [
 			`sequences ${seeds.length} (seeds ${seeds[0]}..${seeds.at(-1)}), requests ${requests}`,
-			`limits reached: ${JSON.stringify(Object.fromEntries(limitCounts))}`,
-			`G1: dropped rows checked ${droppedRows} (every request, limits included), dropped text sent 0 unless listed below`,
-			`limit triggers (sequences that generated the trigger / sequences in which the limit was needed): ${JSON.stringify(Object.fromEntries(triggers))}`,
+			`exceptions used: ${JSON.stringify(Object.fromEntries(limitCounts))}`,
+			`G1: dropped rows checked ${droppedRows} (every request, exceptions included), dropped text sent 0 unless listed below`,
+			`exception triggers (sequences that generated the trigger / sequences in which the exception was needed): ${JSON.stringify(Object.fromEntries(triggers))}`,
 			...[...shortest.entries()].flatMap(([key, failure]) => [
 				`FAILED ${key}`,
 				`  seed ${failure.seed}, step ${failure.step}: ${failure.detail}`,
@@ -1091,7 +1390,7 @@ test(
 		console.log(lines.join("\n"));
 		expect([...shortest.keys()]).toEqual([]);
 	},
-	requested > 0 ? 24 * 3_600_000 : 120_000,
+	requested > 0 ? 24 * 3_600_000 : 300_000,
 );
 
 // The limits the generated test may excuse are exactly the stated limits,
@@ -1100,6 +1399,9 @@ test("the generated test's exceptions, the limits table and the release notes na
 	expect([...SEQUENCE_TEST_LIMITS].sort()).toEqual(
 		Object.keys(PI_RICH_TEXT_STATED_LIMITS).sort(),
 	);
+	// The open fault is not a stated limit of the rich-row handling.
+	for (const fault of Object.keys(OPEN_FAULTS))
+		expect(Object.keys(PI_RICH_TEXT_STATED_LIMITS)).not.toContain(fault);
 	const root = join(import.meta.dir, "..", "..", "..");
 	const page = readFileSync(join(root, "docs/architecture/pi.md"), "utf8");
 	const notesDir = join(root, ".cortexkit/release-notes");

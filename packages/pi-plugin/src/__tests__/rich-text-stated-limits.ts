@@ -26,6 +26,11 @@ export const PI_RICH_TEXT_STATED_LIMITS = {
 		wording:
 			"A rich-text message that Magic Context cannot match to the message it began the request with (two messages with the same time and text that it cannot tell apart, or one another extension changes while the request is being prepared) is sent as Oh My Pi holds it: without its tag, and with its old text and reminders unshortened. A dropped message is still sent as its placeholder.",
 	},
+	replayUnreadable: {
+		name: "a resent request while the store cannot be read",
+		wording:
+			"While Magic Context cannot read its store, a resent request is the one this process last sent; a message that another Oh My Pi process dropped since then is in it as it was.",
+	},
 } as const;
 
 export type PiRichTextStatedLimit = keyof typeof PI_RICH_TEXT_STATED_LIMITS;
