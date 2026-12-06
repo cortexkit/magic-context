@@ -47,16 +47,14 @@ async fn a_switch_holding_the_chats_first_keeps_a_retire_from_them_that_round() 
     for method in [MOVE_CHECK, MOVE_RUN] {
         if method == MOVE_RUN {
             assert_eq!(
-                fixture.call(MOVE_CHECK, &forward("s1")).await,
+                fixture.settle(MOVE_CHECK, &forward("s1")).await,
                 Ok(ok_check())
             );
         }
         let (release, reached) = stop_store_work();
         let module = fixture.module.clone();
         let working =
-            tokio::spawn(
-                async move { handle(&module, &wire::encode(method, &forward("s1"))).await },
-            );
+            tokio::spawn(async move { outcome_module(&module, method, &forward("s1")).await });
         reached.await.unwrap();
         let before = fixture.dump();
         let retire = crate::retire::Retire::new(
@@ -100,7 +98,7 @@ async fn a_retire_holding_a_chat_first_refuses_every_switch_operation() {
         for (_, session) in names() {
             let fixture = Fixture::new();
             assert_eq!(
-                fixture.call(MOVE_CHECK, &forward("s1")).await,
+                fixture.settle(MOVE_CHECK, &forward("s1")).await,
                 Ok(ok_check())
             );
             let before = fixture.dump();
@@ -169,7 +167,7 @@ async fn a_chat_closed_in_the_store_by_an_earlier_process_is_refused_with_nothin
         for (_, session) in names() {
             let mut fixture = Fixture::new();
             assert_eq!(
-                fixture.call(MOVE_CHECK, &forward("s1")).await,
+                fixture.settle(MOVE_CHECK, &forward("s1")).await,
                 Ok(ok_check())
             );
             Connection::open(fixture.path("context.db"))
@@ -240,11 +238,11 @@ async fn a_retire_deletes_the_service_record_with_the_movers_fence() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     assert!(service_record(&fixture).is_some());
@@ -273,11 +271,11 @@ async fn a_service_record_that_looks_like_progress_is_still_deleted_with_its_fen
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     let newer = json!({
@@ -354,7 +352,7 @@ async fn independent_a_remembered_wrapup_answer_does_not_outlive_retire() {
     let _serial = SERIAL.lock().await;
     let fixture = super::wrapup_service_tests::cold_chat().await;
     let params = wrapup_params("retire-after-wrapup");
-    let answer = fixture.call(WRAPUP_START, &params).await.unwrap();
+    let answer = fixture.settle(WRAPUP_START, &params).await.unwrap();
     assert_eq!(answer["outcome"], "scheduled", "{answer}");
     let retire = crate::retire::Retire::new(
         crate::retire::tests::support_tests::nothing_listed(),
@@ -381,7 +379,7 @@ async fn independent_a_remembered_check_answer_does_not_outlive_retire() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     let params = forward("retire-after-check");
-    assert_eq!(fixture.call(MOVE_CHECK, &params).await, Ok(ok_check()));
+    assert_eq!(fixture.settle(MOVE_CHECK, &params).await, Ok(ok_check()));
     let retire = crate::retire::Retire::new(
         crate::retire::tests::support_tests::nothing_listed(),
         fixture.module.retire_host().unwrap(),

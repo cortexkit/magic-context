@@ -501,18 +501,6 @@ impl Switch {
             .keys()
             .any(|(_, kind)| kind.name() == op)
     }
-
-    /// The outcome of the work of the operation named `op` under
-    /// `switch_id`, to await.
-    #[cfg(test)]
-    fn outcome_of(&self, op: &str, switch_id: &str) -> Option<watch::Receiver<Option<Outcome>>> {
-        self.works
-            .lock()
-            .expect("harness switch works")
-            .iter()
-            .find(|((id, kind), _)| id == switch_id && kind.name() == op)
-            .map(|(_, work)| work.outcome.clone())
-    }
 }
 
 /// An answer as it goes on the wire: inside `{"result": …}`, the envelope
@@ -655,6 +643,13 @@ where
                         #[cfg(test)]
                         run_hook(&AFTER_ANSWER);
                     });
+                    // Force the timeout reply on the first call even if
+                    // another runtime thread has already finished the work.
+                    #[cfg(test)]
+                    if zero_wait() {
+                        tests::capture_outcome(&outcome);
+                        return Ok(tests::running());
+                    }
                     outcome
                 }
                 // An identical call started the work meanwhile. For
@@ -678,9 +673,21 @@ where
     };
     wait(outcome).await
 }
+/// Exercise the caller's retry path without relying on the worker's speed.
+#[cfg(test)]
+fn zero_wait() -> bool {
+    static ZERO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ZERO.get_or_init(|| std::env::var_os("MC_TEST_HARNESS_SWITCH_ZERO_WAIT").is_some())
+}
+
 /// The work's outcome, or `running` once [`WAIT`] has passed.
 async fn wait(mut outcome: watch::Receiver<Option<Outcome>>) -> Result<Value, Refusal> {
-    match tokio::time::timeout(WAIT, outcome.wait_for(Option::is_some)).await {
+    #[cfg(test)]
+    tests::capture_outcome(&outcome);
+    let window = WAIT;
+    #[cfg(test)]
+    let window = if zero_wait() { Duration::ZERO } else { window };
+    match tokio::time::timeout(window, outcome.wait_for(Option::is_some)).await {
         Ok(Ok(finished)) => finished.clone().expect("waited for an outcome"),
         Ok(Err(_)) => Err(Refusal::new(
             "internal",

@@ -9,12 +9,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    dump, list, wire, Child, ClientError, Module, Refusal, Router, RunnerClient, SessionRef,
+    dump, list, outcome_module, wire, Child, ClientError, Module, Refusal, Router, RunnerClient,
+    SessionRef,
 };
 use super::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest, ReadPage, ReadRequest};
 use super::{RunResult, RunResultRequest, SendReply, SendRequest, MOVE_CHECK, MOVE_RUN, SERIAL};
 use crate::context_db::ContextDb;
-use crate::harness_switch::{handle, Chat, ListRef};
+use crate::harness_switch::{Chat, ListRef};
 use crate::move_in::{inspect_runner_list, move_in, MoveRequest, Moved};
 use crate::move_renumber::Numbering;
 use crate::store::{Durable, Store};
@@ -280,7 +281,7 @@ async fn recorded_refusals_map_to_gone_forbidden_or_unreadable() {
         let path = dir.path();
         let module = service(path, Replay::new([refused()]));
         let before = snapshot(path);
-        let through = settle(&module, MOVE_CHECK).await.unwrap_err();
+        let through = replay_outcome(&module, MOVE_CHECK).await.unwrap_err();
         assert_eq!(
             (through.code, through.detail),
             (refusal.code, refusal.detail),
@@ -402,8 +403,9 @@ fn service(path: &Path, replay: Arc<Replay>) -> Module<Arc<Replay>> {
     )
 }
 
-async fn settle(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Refusal> {
-    let frame = wire::encode(
+async fn replay_outcome(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Refusal> {
+    outcome_module(
+        module,
         method,
         &json!({
             "switch_id": "recorded-thalamus-move",
@@ -411,14 +413,8 @@ async fn settle(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Ref
             "destination": destination(),
             "list": list_ref(),
         }),
-    );
-    // A `running` result on the paused clock is not the final answer.
-    loop {
-        let answer = handle(module, &frame).await?;
-        if answer["state"] != "running" {
-            return Ok(answer);
-        }
-    }
+    )
+    .await
 }
 
 fn assert_shape(recorded: &Value, actual: &Value) {
@@ -494,13 +490,13 @@ async fn recorded_pages_reach_the_real_mover_through_the_service() {
     let pages = Replay::payloads(2);
     let module = service(path, Arc::clone(&pages));
     let before = snapshot(path);
-    let check = settle(&module, MOVE_CHECK).await.unwrap();
+    let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(
         check,
         json!({"state": "done", "ok": true, "messages": 2, "summaries": 1})
     );
     assert_eq!(snapshot(path), before);
-    let run = settle(&module, MOVE_RUN).await.unwrap();
+    let run = replay_outcome(&module, MOVE_RUN).await.unwrap();
     assert_eq!(
         run,
         json!({"state": "done", "view": direct_view, "tag_checkpoint": checkpoint})
@@ -509,7 +505,7 @@ async fn recorded_pages_reach_the_real_mover_through_the_service() {
     assert!(pages.replies.lock().unwrap().is_empty());
     let kept = snapshot(path);
     assert_eq!(
-        super::super::result_bytes(&settle(&module, MOVE_RUN).await.unwrap()),
+        super::super::result_bytes(&replay_outcome(&module, MOVE_RUN).await.unwrap()),
         super::super::result_bytes(&run)
     );
     assert_eq!(snapshot(path), kept);
@@ -554,7 +550,7 @@ async fn each_list_page_refusal_of_the_contract_maps_to_one_outcome() {
         let path = dir.path();
         let module = service(path, Replay::new([Err(error)]));
         let before = snapshot(path);
-        let refusal = settle(&module, MOVE_CHECK).await.unwrap_err();
+        let refusal = replay_outcome(&module, MOVE_CHECK).await.unwrap_err();
         assert_eq!(refusal.code, outcome, "{code}: {refusal:?}");
         assert_eq!(
             refusal.detail,

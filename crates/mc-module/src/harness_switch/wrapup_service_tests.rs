@@ -115,19 +115,9 @@ pub(super) async fn cold_chat() -> Fixture {
 /// while the worker still reads (on a runner that answers at once it never
 /// lasts). Only for chats whose reads the test does not fail.
 pub(super) async fn settle_wrapup(fixture: &Fixture, switch_id: &str) -> Result<Value, Refusal> {
-    for _ in 0..100 {
-        let answer = fixture.call(WRAPUP_START, &wrapup_params(switch_id)).await;
-        match &answer {
-            Err(refusal)
-                if refusal.code == wrapup::NOT_READY
-                    && refusal.detail == Some(json!({"retry": true})) =>
-            {
-                tokio::task::yield_now().await;
-            }
-            _ => return answer,
-        }
-    }
-    panic!("wrapup.start never answered");
+    fixture
+        .settle(WRAPUP_START, &wrapup_params(switch_id))
+        .await
 }
 
 fn scheduled() -> Value {
@@ -213,7 +203,7 @@ async fn a_runner_refusing_the_summarizer_answers_summarizer_off_with_its_reason
                 _ => *fixture.lists.applied_refusal.lock().unwrap() = Some(refusal),
             }
             let answer = fixture
-                .call(WRAPUP_START, &wrapup_params("w1"))
+                .outcome(WRAPUP_START, &wrapup_params("w1"))
                 .await
                 .unwrap_err();
             assert_eq!(answer.code, wrapup::SUMMARIZER_OFF, "{read} {reason}");
@@ -256,7 +246,7 @@ async fn another_failed_read_answers_not_ready_and_the_next_call_reads_again() {
             _ => *fixture.lists.applied_refusal.lock().unwrap() = Some(error.clone()),
         }
         let answer = fixture
-            .call(WRAPUP_START, &wrapup_params("w1"))
+            .outcome(WRAPUP_START, &wrapup_params("w1"))
             .await
             .unwrap_err();
         assert_eq!(answer.code, wrapup::NOT_READY, "{read} {error:?}");
@@ -267,7 +257,7 @@ async fn another_failed_read_answers_not_ready_and_the_next_call_reads_again() {
         );
         *fixture.lists.applied_refusal.lock().unwrap() = None;
         assert_eq!(
-            fixture.call(WRAPUP_START, &wrapup_params("w1")).await,
+            settle_wrapup(&fixture, "w1").await,
             Ok(scheduled()),
             "{read} {error:?}"
         );
@@ -304,7 +294,7 @@ async fn a_transcript_refused_after_its_first_page_answers_not_ready_and_is_read
         let before = fixture.dump();
         let failed_from = fixture.lists.read_requests.lock().unwrap().len();
         let answer = fixture
-            .call(WRAPUP_START, &wrapup_params("w1"))
+            .outcome(WRAPUP_START, &wrapup_params("w1"))
             .await
             .unwrap_err();
         assert_eq!(answer.code, wrapup::NOT_READY, "{code}");
@@ -343,7 +333,7 @@ async fn a_transcript_refused_after_its_first_page_answers_not_ready_and_is_read
             "{code}: one page, then the refusal"
         );
         assert_eq!(
-            fixture.call(WRAPUP_START, &wrapup_params("w1")).await,
+            settle_wrapup(&fixture, "w1").await,
             Ok(scheduled()),
             "{code}"
         );

@@ -66,6 +66,7 @@ struct Lists {
     lists: Mutex<HashMap<String, Vec<u8>>>,
     pages: AtomicUsize,
     open: watch::Sender<bool>,
+    page_requested: tokio::sync::Notify,
     /// Every view a chat's worker offered, and the one the runner reports
     /// as applied (none unless a test sets it).
     offered: Mutex<Vec<cortexkit_role_compaction::view::View>>,
@@ -100,6 +101,7 @@ impl Default for Lists {
             lists: Mutex::default(),
             pages: AtomicUsize::new(0),
             open: watch::channel(true).0,
+            page_requested: tokio::sync::Notify::new(),
             offered: Mutex::default(),
             applied: Mutex::default(),
             reads: AtomicUsize::new(0),
@@ -125,6 +127,9 @@ impl RunnerClient for Runner {
         request: Value,
     ) -> Result<Vec<u8>, ClientError> {
         let mut open = self.0.open.subscribe();
+        if !*open.borrow() {
+            self.0.page_requested.notify_one();
+        }
         let _ = open.wait_for(|open| *open).await;
         self.0.pages.fetch_add(1, Ordering::SeqCst);
         let id = request["list_id"].as_str().unwrap();
@@ -323,6 +328,14 @@ impl Fixture {
         handle(&self.module, &wire::encode(method, params)).await
     }
 
+    async fn settle(&self, method: &str, params: &Value) -> Outcome {
+        settle_module(&self.module, method, params).await
+    }
+
+    async fn outcome(&self, method: &str, params: &Value) -> Outcome {
+        outcome_module(&self.module, method, params).await
+    }
+
     /// Every row of both stores, table by table, read on a connection of
     /// the test's own.
     fn dump(&self) -> Vec<String> {
@@ -391,7 +404,7 @@ async fn a_check_answers_ok_and_writes_nothing() {
     let fixture = Fixture::new();
     let before = fixture.dump();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     assert_eq!(fixture.dump(), before);
@@ -408,7 +421,7 @@ async fn a_check_reports_every_obstacle_and_writes_nothing() {
     let fixture = Fixture::new();
     let before = fixture.dump();
     let answer = fixture
-        .call(MOVE_CHECK, &params("s1", "list-refuse", REFUSE.as_bytes()))
+        .outcome(MOVE_CHECK, &params("s1", "list-refuse", REFUSE.as_bytes()))
         .await
         .unwrap();
     assert_eq!(answer["state"], "done");
@@ -428,7 +441,10 @@ async fn a_check_reports_every_obstacle_and_writes_nothing() {
 async fn a_check_of_a_chat_this_module_does_not_know_is_refused() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::with_summary(false);
-    let refusal = fixture.call(MOVE_CHECK, &forward("s1")).await.unwrap_err();
+    let refusal = fixture
+        .outcome(MOVE_CHECK, &forward("s1"))
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, SESSION_UNKNOWN, "{refusal:?}");
 }
 
@@ -452,7 +468,7 @@ async fn a_check_refuses_a_list_it_cannot_have() {
         (mismatch, list::LIST_MISMATCH),
         (unreadable, list::LIST_UNREADABLE),
     ] {
-        let refusal = fixture.call(MOVE_CHECK, &request).await.unwrap_err();
+        let refusal = fixture.outcome(MOVE_CHECK, &request).await.unwrap_err();
         assert_eq!(refusal.code, code, "{refusal:?}");
     }
     assert_eq!(fixture.dump(), before);
@@ -492,7 +508,7 @@ async fn a_request_is_checked_before_anything_runs() {
 async fn an_identical_check_answers_again_and_a_different_one_conflicts() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    let first = fixture.call(MOVE_CHECK, &forward("s1")).await.unwrap();
+    let first = fixture.settle(MOVE_CHECK, &forward("s1")).await.unwrap();
     assert_eq!(
         fixture.call(MOVE_CHECK, &forward("s1")).await.unwrap(),
         first
@@ -504,7 +520,7 @@ async fn an_identical_check_answers_again_and_a_different_one_conflicts() {
     assert_eq!(refusal.code, REQUEST_CONFLICT);
     // Another switch id is another piece of work.
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s2")).await.unwrap(),
+        fixture.settle(MOVE_CHECK, &forward("s2")).await.unwrap(),
         first
     );
     assert_eq!(fixture.pages(), 2);
@@ -516,7 +532,11 @@ async fn a_refusal_is_not_remembered() {
     let fixture = Fixture::new();
     let request = params("s1", "list-later", FORWARD.as_bytes());
     assert_eq!(
-        fixture.call(MOVE_CHECK, &request).await.unwrap_err().code,
+        fixture
+            .outcome(MOVE_CHECK, &request)
+            .await
+            .unwrap_err()
+            .code,
         list::LIST_GONE
     );
     // The identical request runs again.
@@ -526,16 +546,16 @@ async fn a_refusal_is_not_remembered() {
         .lock()
         .unwrap()
         .insert("list-later".into(), FORWARD.as_bytes().to_vec());
-    assert_eq!(fixture.call(MOVE_CHECK, &request).await, Ok(ok_check()));
+    assert_eq!(fixture.settle(MOVE_CHECK, &request).await, Ok(ok_check()));
     // After a refusal, a different request under the same switch id runs
     // too: nothing was remembered to conflict with.
     let gone = params("s2", "list-nowhere", FORWARD.as_bytes());
     assert_eq!(
-        fixture.call(MOVE_CHECK, &gone).await.unwrap_err().code,
+        fixture.outcome(MOVE_CHECK, &gone).await.unwrap_err().code,
         list::LIST_GONE
     );
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s2")).await,
+        fixture.settle(MOVE_CHECK, &forward("s2")).await,
         Ok(ok_check())
     );
 }
@@ -551,14 +571,14 @@ async fn a_run_needs_a_successful_check_of_the_same_list_in_this_process() {
     // Checked with obstacles.
     let refuse = params("s2", "list-refuse", REFUSE.as_bytes());
     assert_eq!(
-        fixture.call(MOVE_CHECK, &refuse).await.unwrap()["ok"],
+        fixture.outcome(MOVE_CHECK, &refuse).await.unwrap()["ok"],
         false
     );
     let refusal = fixture.call(MOVE_RUN, &refuse).await.unwrap_err();
     assert_eq!(refusal.code, NOT_CHECKED);
     // Checked under another switch id.
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s3")).await,
+        fixture.settle(MOVE_CHECK, &forward("s3")).await,
         Ok(ok_check())
     );
     let refusal = fixture.call(MOVE_RUN, &forward("s4")).await.unwrap_err();
@@ -570,11 +590,11 @@ async fn a_run_needs_a_successful_check_of_the_same_list_in_this_process() {
     assert_eq!(fixture.dump(), before);
     // Not refused for the wrong reason: checked again here, it moves.
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s3")).await,
+        fixture.settle(MOVE_CHECK, &forward("s3")).await,
         Ok(ok_check())
     );
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s3")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s3")).await.unwrap()["state"],
         "done"
     );
 }
@@ -584,10 +604,10 @@ async fn a_run_moves_and_a_repeat_answers_the_same_bytes_writing_nothing() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
-    let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(moved["state"], "done", "{moved}");
     assert_eq!(moved["tag_checkpoint"], 42);
     assert!(moved["view"]["edits"].is_array(), "{moved}");
@@ -665,18 +685,15 @@ async fn identical_calls_while_running_attach_to_one_work() {
             fixture.call(method, &forward(switch_id)).await,
             Ok(running.clone())
         );
-        assert_eq!(started.elapsed(), WAIT);
+        if !zero_wait() {
+            assert_eq!(started.elapsed(), WAIT);
+        }
         assert_eq!(
             fixture.call(method, &forward(switch_id)).await,
             Ok(running.clone())
         );
         fixture.lists.open.send_replace(true);
-        let answer = loop {
-            let answer = fixture.call(method, &forward(switch_id)).await.unwrap();
-            if answer != running {
-                break answer;
-            }
-        };
+        let answer = fixture.settle(method, &forward(switch_id)).await.unwrap();
         assert_eq!(answer["state"], "done", "{answer}");
         assert_eq!(fixture.pages(), pages + 1, "{method} ran once");
     }
@@ -691,16 +708,14 @@ async fn a_move_holds_out_every_other_mover_and_stops_serving_both_names() {
     let fixture = Fixture::new();
     for switch_id in ["first", "second"] {
         assert_eq!(
-            fixture.call(MOVE_CHECK, &forward(switch_id)).await,
+            fixture.settle(MOVE_CHECK, &forward(switch_id)).await,
             Ok(ok_check())
         );
     }
     let (release, reached) = stop_store_work();
     let module = fixture.module.clone();
     let first =
-        tokio::spawn(
-            async move { handle(&module, &wire::encode(MOVE_RUN, &forward("first"))).await },
-        );
+        tokio::spawn(async move { outcome_module(&module, MOVE_RUN, &forward("first")).await });
     reached.await.unwrap();
     let before = fixture.dump();
     let refusal = fixture
@@ -744,15 +759,13 @@ async fn a_check_holds_out_other_movers_but_keeps_serving_the_chat() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("checked")).await,
+        fixture.settle(MOVE_CHECK, &forward("checked")).await,
         Ok(ok_check())
     );
     let (release, reached) = stop_store_work();
     let module = fixture.module.clone();
     let first =
-        tokio::spawn(
-            async move { handle(&module, &wire::encode(MOVE_CHECK, &forward("first"))).await },
-        );
+        tokio::spawn(async move { outcome_module(&module, MOVE_CHECK, &forward("first")).await });
     reached.await.unwrap();
     let before = fixture.dump();
     for (method, switch_id) in [(MOVE_CHECK, "second"), (MOVE_RUN, "checked")] {
@@ -773,7 +786,7 @@ async fn a_check_holds_out_other_movers_but_keeps_serving_the_chat() {
     assert_eq!(first.await.unwrap(), Ok(ok_check()));
     // The hold ended with the check, so the refused run goes now.
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("checked")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("checked")).await.unwrap()["state"],
         "done"
     );
 }
@@ -785,7 +798,7 @@ async fn a_switch_is_refused_while_an_agent_data_move_holds_a_chat() {
     for chat in [source(), destination()] {
         let fixture = Fixture::new();
         assert_eq!(
-            fixture.call(MOVE_CHECK, &forward("checked")).await,
+            fixture.settle(MOVE_CHECK, &forward("checked")).await,
             Ok(ok_check())
         );
         fixture
@@ -818,13 +831,13 @@ async fn a_move_stopped_after_its_first_write_is_finished_by_the_identical_run()
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| {
         crate::move_in::tests::crash_after_phase("runner/state_save")
     }));
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, MOVE_INCOMPLETE, "{refusal:?}");
     assert_eq!(refusal.detail, Some(json!({"rerun": true})));
     for chat in [source(), destination()] {
@@ -834,7 +847,7 @@ async fn a_move_stopped_after_its_first_write_is_finished_by_the_identical_run()
             "{chat:?}"
         );
     }
-    let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(moved["state"], "done", "{moved}");
     assert_eq!(
         fixture.gate().check(&source()).unwrap_err().code,
@@ -850,7 +863,7 @@ async fn a_mover_refusal_before_any_write_names_its_code() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     crate::store::Store::open(&fixture.path("sessions.db"))
@@ -858,7 +871,7 @@ async fn a_mover_refusal_before_any_write_names_its_code() {
         .save(&destination(), &crate::store::Durable::default())
         .unwrap();
     let before = fixture.dump();
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, "target_exists", "{refusal:?}");
     assert_eq!(fixture.dump(), before);
     assert_eq!(fixture.gate().check(&source()), Ok(()));
@@ -872,14 +885,14 @@ async fn a_run_is_refused_when_the_move_journal_on_disk_holds_the_chats() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     let journal = crate::agent_data::journal::path(&fixture.path("context.db"));
     std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
     std::fs::write(&journal, "not a readable journal").unwrap();
     let before = fixture.dump();
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(
         refusal.code,
         crate::agent_data::SESSION_MOVING,
@@ -934,21 +947,6 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     };
     let refused = |method: &str, params: &Value, refusal: &Refusal| json!({"request": request(method, params), "refusal": refusal});
     let running = json!({"state": "running", "retry_after_ms": RETRY_AFTER_MS});
-    // Ask until the work's answer comes: on the paused clock, the five
-    // seconds can pass while the store work runs on its own thread.
-    async fn settle(fixture: &Fixture, method: &str, params: &Value) -> Result<Value, Refusal> {
-        loop {
-            let answer = fixture.call(method, params).await;
-            if answer
-                .as_ref()
-                .is_ok_and(|answer| answer["state"] == "running")
-            {
-                continue;
-            }
-            return answer;
-        }
-    }
-
     let fixture = Fixture::new();
     // The list page request ck-mc sends the runner, and the reply shape it reads.
     let check = forward("switch-1");
@@ -980,7 +978,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     ));
 
     let obstacles = params("switch-2", "list-refuse", REFUSE.as_bytes());
-    let answer = settle(&fixture, MOVE_CHECK, &obstacles).await.unwrap();
+    let answer = fixture.outcome(MOVE_CHECK, &obstacles).await.unwrap();
     assert_eq!(answer["ok"], false);
     samples.push((
         "move-check-obstacles.json",
@@ -1017,7 +1015,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         .unwrap()
         .insert("list-changed".into(), changed.clone());
     let another = params("switch-2", "list-changed", &changed);
-    let refusal = settle(&fixture, MOVE_RUN, &another).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &another).await.unwrap_err();
     assert_eq!(refusal.detail, Some(json!({"cause": "another_list"})));
     samples.push((
         "refusal-another-list.json",
@@ -1090,7 +1088,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
             wire::codes::UNKNOWN_METHOD,
         ),
     ] {
-        let refusal = settle(&fixture, method, &params).await.unwrap_err();
+        let refusal = fixture.outcome(method, &params).await.unwrap_err();
         assert_eq!(refusal.code, code, "{name}");
         samples.push((name, refused(method, &params, &refusal)));
     }
@@ -1134,7 +1132,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         .unwrap()
         .save(&destination(), &crate::store::Durable::default())
         .unwrap();
-    let refusal = settle(&fixture, MOVE_RUN, &target).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &target).await.unwrap_err();
     assert_eq!(refusal.code, "target_exists");
     samples.push((
         "refusal-mover-target-exists.json",
@@ -1151,7 +1149,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| {
         crate::move_in::tests::crash_after_phase("runner/state_save")
     }));
-    let refusal = settle(&fixture, MOVE_RUN, &incomplete).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &incomplete).await.unwrap_err();
     assert_eq!(refusal.code, MOVE_INCOMPLETE);
     samples.push((
         "refusal-move-incomplete.json",
@@ -1161,7 +1159,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     // No chat of that name here.
     let fixture = Fixture::with_summary(false);
     let unknown = forward("switch-8");
-    let refusal = settle(&fixture, MOVE_CHECK, &unknown).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_CHECK, &unknown).await.unwrap_err();
     assert_eq!(refusal.code, SESSION_UNKNOWN);
     samples.push((
         "refusal-session-unknown.json",
@@ -1177,11 +1175,11 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         request
     };
     fixture.lists.open.send_replace(false);
+    let mut blocked = Vec::new();
     for name in ["switch-9a", "switch-9b"] {
-        assert_eq!(
-            fixture.call(MOVE_CHECK, &other(name)).await.unwrap(),
-            running
-        );
+        let (answer, work) = call_with_work(&fixture.module, MOVE_CHECK, &other(name)).await;
+        assert_eq!(answer.unwrap(), running);
+        blocked.push(work.unwrap());
     }
     let busy_request = other("switch-9c");
     let refusal = fixture.call(MOVE_CHECK, &busy_request).await.unwrap_err();
@@ -1191,8 +1189,8 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         refused(MOVE_CHECK, &busy_request, &refusal),
     ));
     fixture.lists.open.send_replace(true);
-    for name in ["switch-9a", "switch-9b"] {
-        let _ = settle(&fixture, MOVE_CHECK, &other(name)).await;
+    for work in blocked {
+        let _ = work_answer(work).await;
     }
 
     samples.push((
@@ -1213,7 +1211,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         .setup(route(destination()), setup_request())
         .unwrap();
     reached.await.unwrap();
-    let refusal = outcome(&fixture, MOVE_RUN, &slow).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &slow).await.unwrap_err();
     assert_eq!(refusal.detail, Some(json!({"cause": "session_busy"})));
     samples.push((
         "refusal-chat-held-session-busy.json",
@@ -1230,7 +1228,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         .save(&destination(), &crate::store::Durable::default())
         .unwrap();
     FAIL_TAKE_BACK.store(1, std::sync::atomic::Ordering::SeqCst);
-    let refusal = settle(&fixture, MOVE_RUN, &cleanup).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &cleanup).await.unwrap_err();
     FAIL_TAKE_BACK.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         refusal.detail,
@@ -1247,9 +1245,9 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     let unread = forward("switch-11");
     assert_eq!(settle(&fixture, MOVE_CHECK, &unread).await, Ok(ok_check()));
     FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
-    let first = settle(&fixture, MOVE_RUN, &unread).await.unwrap_err();
+    let first = fixture.outcome(MOVE_RUN, &unread).await.unwrap_err();
     let again = forward("switch-12");
-    let refusal = settle(&fixture, MOVE_CHECK, &again).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_CHECK, &again).await.unwrap_err();
     FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(first.code, MOVE_INCOMPLETE);
     samples.push((
@@ -1277,7 +1275,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     fixture.module.idle(&destination()).await.unwrap();
     let mut fixture = fixture;
     fixture.restart();
-    let refusal = settle(&fixture, MOVE_RUN, &unread).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &unread).await.unwrap_err();
     assert_eq!(refusal.code, "session_already_moved");
     samples.push((
         "refusal-session-already-moved.json",
@@ -1297,7 +1295,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         &moved_by_hand,
     )
     .unwrap_err();
-    let refusal = settle(&fixture, MOVE_RUN, &outside).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &outside).await.unwrap_err();
     assert_eq!(
         refusal.detail,
         Some(json!({"cause": "started_outside_service"}))
@@ -1315,7 +1313,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         Ok(ok_check())
     );
     *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| panic!("sample: stopped")));
-    let refusal = settle(&fixture, MOVE_RUN, &stopped_run).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &stopped_run).await.unwrap_err();
     assert_eq!(refusal.code, "internal");
     samples.push((
         "refusal-internal.json",
@@ -1340,7 +1338,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
         ("refusal-list-envelope.json", "list-enveloped"),
     ] {
         let params = params("switch-15", list_id, FORWARD.as_bytes());
-        let refusal = settle(&fixture, MOVE_CHECK, &params).await.unwrap_err();
+        let refusal = fixture.outcome(MOVE_CHECK, &params).await.unwrap_err();
         assert_eq!(refusal.code, list::LIST_UNREADABLE, "{name}");
         samples.push((name, refused(MOVE_CHECK, &params, &refusal)));
     }
@@ -1434,45 +1432,90 @@ fn route(session: SessionRef) -> crate::route::Route {
     }
 }
 
-fn running() -> Value {
+pub(super) fn running() -> Value {
     json!({"state": "running", "retry_after_ms": RETRY_AFTER_MS})
 }
 
-/// Ask until the work's answer comes: on the paused clock the five
-/// seconds can pass while the store work runs on its own thread.
-async fn settle(fixture: &Fixture, method: &str, params: &Value) -> Result<Value, Refusal> {
-    loop {
-        let answer = fixture.call(method, params).await;
-        if answer
+fn pending(method: &str, answer: &Outcome) -> bool {
+    if method == WRAPUP_START {
+        matches!(answer, Err(refusal) if refusal.code == wrapup::NOT_READY
+            && refusal.detail == Some(json!({"retry": true})))
+    } else {
+        answer
             .as_ref()
-            .is_ok_and(|answer| answer["state"] == "running")
-        {
-            continue;
-        }
-        return answer;
+            .is_ok_and(|value| value["state"] == "running")
     }
 }
 
-/// The outcome of the one work a call starts, awaited on the work itself.
-/// For a work that runs into a long timer on the paused clock: the clock
-/// may jump past it while a repeated call asks its first questions on a
-/// blocking thread, so a repeat could arrive after the work ended (a
-/// refusal is let go at once) and start it again.
-async fn outcome(fixture: &Fixture, method: &str, params: &Value) -> Result<Value, Refusal> {
-    let first = fixture.call(method, params).await;
-    if !first
-        .as_ref()
-        .is_ok_and(|answer| answer["state"] == "running")
-    {
-        return first;
+/// Retry as a client would when it wants the eventual answer, not the
+/// result of one specific attempt that the service may already have forgotten.
+async fn settle_module<C>(module: &Module<C>, method: &str, params: &Value) -> Outcome
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let request = wire::encode(method, params);
+    for _ in 0..1000 {
+        let answer = handle(module, &request).await;
+        if !pending(method, &answer) {
+            return answer;
+        }
+        tokio::task::yield_now().await;
     }
-    let mut outcome = fixture
-        .module
-        .harness_switch()
-        .outcome_of(method, params["switch_id"].as_str().unwrap())
-        .expect("the work runs");
-    let finished = outcome.wait_for(Option::is_some).await.unwrap().clone();
-    finished.expect("waited for an outcome")
+    panic!("{method} did not finish in 1000 asks: {params}");
+}
+
+async fn settle(fixture: &Fixture, method: &str, params: &Value) -> Outcome {
+    fixture.settle(method, params).await
+}
+
+type WorkAnswer = watch::Receiver<Option<Outcome>>;
+tokio::task_local! {
+    static CALL_WORK: std::cell::RefCell<Option<WorkAnswer>>;
+}
+
+pub(super) fn capture_outcome(work: &WorkAnswer) {
+    let _ = CALL_WORK.try_with(|slot| slot.replace(Some(work.clone())));
+}
+
+async fn call_with_work<C>(
+    module: &Module<C>,
+    method: &str,
+    params: &Value,
+) -> (Outcome, Option<WorkAnswer>)
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    CALL_WORK
+        .scope(Default::default(), async {
+            let answer = handle(module, &wire::encode(method, params)).await;
+            (answer, CALL_WORK.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+async fn work_answer(mut work: WorkAnswer) -> Outcome {
+    match work.wait_for(Option::is_some).await {
+        Ok(answer) => answer.clone().expect("waited for an outcome"),
+        Err(_) => Err(Refusal::new(
+            "internal",
+            "The work stopped without an answer; send the same request again.",
+            None,
+        )),
+    }
+}
+
+/// Await the answer to exactly one call, keeping its receiver even if the
+/// service forgets the work before handing out the answer. A second request
+/// could rerun a refused check or hide a fault injected into the first run.
+async fn outcome_module<C>(module: &Module<C>, method: &str, params: &Value) -> Outcome
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
+    let (answer, work) = call_with_work(module, method, params).await;
+    match work {
+        Some(work) if pending(method, &answer) => work_answer(work).await,
+        _ => answer,
+    }
 }
 
 /// Stop the next end-of-job save of `chat`'s worker; the first receiver
@@ -1497,7 +1540,7 @@ async fn review_1204_a_destination_save_cannot_erase_the_move_receipt() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     let serving = fixture.module.serving_store().unwrap();
@@ -1512,7 +1555,7 @@ async fn review_1204_a_destination_save_cannot_erase_the_move_receipt() {
             }),
         );
     }));
-    let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(moved["state"], "done");
     let refused = late_save.lock().unwrap().take().unwrap();
     assert!(
@@ -1535,7 +1578,7 @@ async fn a_move_waits_for_a_running_destination_job_and_then_refuses_the_occupie
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     let (reached, release) = stop_worker_save(destination());
@@ -1547,8 +1590,7 @@ async fn a_move_waits_for_a_running_destination_job_and_then_refuses_the_occupie
     let (quiescing, waiting) = tokio::sync::oneshot::channel();
     *QUIESCING.lock().unwrap() = Some(quiescing);
     let module = fixture.module.clone();
-    let run =
-        tokio::spawn(async move { handle(&module, &wire::encode(MOVE_RUN, &forward("s1"))).await });
+    let run = tokio::spawn(async move { outcome_module(&module, MOVE_RUN, &forward("s1")).await });
     waiting.await.unwrap();
     tokio::task::yield_now().await;
     assert!(!run.is_finished(), "the move did not wait for the job");
@@ -1574,7 +1616,7 @@ async fn a_move_discards_an_idle_destination_worker_and_its_saved_state_is_the_m
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     // A worker of the new chat's name under another runner: its saved
@@ -1592,7 +1634,7 @@ async fn a_move_discards_an_idle_destination_worker_and_its_saved_state_is_the_m
         )
         .await;
     assert!(fixture.module.has_worker("claude-code", "cc-synthetic"));
-    let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(moved["state"], "done", "{moved}");
     assert!(!fixture.module.has_worker("claude-code", "cc-synthetic"));
     assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
@@ -1626,9 +1668,7 @@ async fn a_move_refuses_when_a_job_does_not_finish_in_time() {
     reached.await.unwrap();
     let before = dump(&fixture.path("context.db"));
     let started = tokio::time::Instant::now();
-    let refusal = outcome(&fixture, MOVE_RUN, &forward("s1"))
-        .await
-        .unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert!(started.elapsed() >= QUIESCE_BUDGET);
     assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
     assert_eq!(refusal.detail, Some(json!({"cause": "session_busy"})));
@@ -1674,7 +1714,7 @@ async fn review_1204_a_panic_after_a_write_keeps_both_names_gated() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| {
@@ -1683,13 +1723,13 @@ async fn review_1204_a_panic_after_a_write_keeps_both_names_gated() {
             Box::new(|| panic!("review panic after a committed move write")),
         );
     }));
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, MOVE_INCOMPLETE, "{refusal:?}");
     assert_eq!(refusal.detail, Some(json!({"rerun": true})));
     assert!(!refusal.message.contains("review panic"), "{refusal:?}");
     let observed = [source(), destination()].map(|chat| fixture.gate().check(&chat));
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     for (chat, answer) in [source(), destination()].into_iter().zip(observed) {
@@ -1708,12 +1748,12 @@ async fn a_panic_before_any_write_frees_the_chats_in_fixed_words() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     *BEFORE_STORE_WORK.lock().unwrap() =
         Some(Box::new(|| panic!("review panic without chat content")));
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, "internal", "{refusal:?}");
     assert!(!refusal.message.contains("review panic"), "{refusal:?}");
     for chat in [source(), destination()] {
@@ -1721,7 +1761,7 @@ async fn a_panic_before_any_write_frees_the_chats_in_fixed_words() {
         assert!(!fixture.gate().switch_held(&chat.harness, &chat.session));
     }
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
 }
@@ -1734,11 +1774,11 @@ async fn a_failed_read_of_the_move_records_keeps_both_names_closed_until_a_repea
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await;
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await;
     FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
     let refusal = refusal.unwrap_err();
     assert_eq!(refusal.code, MOVE_INCOMPLETE, "{refusal:?}");
@@ -1752,7 +1792,7 @@ async fn a_failed_read_of_the_move_records_keeps_both_names_closed_until_a_repea
         assert!(fixture.gate().switch_held(&chat.harness, &chat.session));
     }
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     assert_eq!(
@@ -1779,6 +1819,8 @@ async fn review_1204_a_running_run_reserves_chats_before_reading_the_list() {
             fixture.call(method, &forward(switch_id)).await,
             Ok(running())
         );
+        // A running reply need not mean the operation has reached the runner.
+        fixture.lists.page_requested.notified().await;
         let second_comer = crate::agent_data::source::switch_refusal(
             fixture.gate(),
             &cortexkit_role_agent_data::refs::Ref::new("broca-session", "second"),
@@ -1823,10 +1865,10 @@ async fn review_1204_a_finished_move_rejects_a_different_list_after_restart() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
-    let first = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    let first = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(first["tag_checkpoint"], 42);
     let changed = changed_list("tag_floor");
     fixture
@@ -1838,7 +1880,7 @@ async fn review_1204_a_finished_move_rejects_a_different_list_after_restart() {
     fixture.restart();
     let before = fixture.dump();
     let refusal = fixture
-        .call(MOVE_RUN, &params("s1", "list-higher-tag", &changed))
+        .outcome(MOVE_RUN, &params("s1", "list-higher-tag", &changed))
         .await
         .expect_err("a changed tag_floor must not replay the old tag checkpoint");
     assert_eq!(refusal.code, REQUEST_CONFLICT, "{refusal:?}");
@@ -1857,16 +1899,16 @@ async fn a_move_in_the_store_is_tied_to_its_whole_list() {
             let case = format!("{field}, interrupted: {interrupted}");
             let mut fixture = Fixture::new();
             assert_eq!(
-                fixture.call(MOVE_CHECK, &forward("s1")).await,
+                fixture.settle(MOVE_CHECK, &forward("s1")).await,
                 Ok(ok_check())
             );
             if interrupted {
                 interrupt_next_move();
-                let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+                let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
                 assert_eq!(refusal.code, MOVE_INCOMPLETE, "{case}");
             } else {
                 assert_eq!(
-                    fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+                    fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
                     "done",
                     "{case}"
                 );
@@ -1885,7 +1927,7 @@ async fn a_move_in_the_store_is_tied_to_its_whole_list() {
                 }
                 for switch_id in ["s1", "s2"] {
                     let refusal = fixture
-                        .call(MOVE_RUN, &params(switch_id, "list-changed", &changed))
+                        .outcome(MOVE_RUN, &params(switch_id, "list-changed", &changed))
                         .await
                         .unwrap_err();
                     assert_eq!(
@@ -1895,7 +1937,7 @@ async fn a_move_in_the_store_is_tied_to_its_whole_list() {
                     assert_eq!(fixture.dump(), before, "{case}");
                 }
             }
-            let finished = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+            let finished = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
             assert_eq!(finished["state"], "done", "{case}");
             assert_eq!(finished["tag_checkpoint"], 42, "{case}");
         }
@@ -1911,7 +1953,7 @@ async fn a_move_started_outside_the_service_is_not_answered_for() {
     for interrupted in [false, true] {
         let fixture = Fixture::new();
         assert_eq!(
-            fixture.call(MOVE_CHECK, &forward("s1")).await,
+            fixture.settle(MOVE_CHECK, &forward("s1")).await,
             Ok(ok_check())
         );
         if interrupted {
@@ -1925,7 +1967,7 @@ async fn a_move_started_outside_the_service_is_not_answered_for() {
         );
         assert_eq!(direct.is_err(), interrupted);
         let before = fixture.dump();
-        let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+        let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
         if interrupted {
             assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
             assert_eq!(
@@ -1950,7 +1992,10 @@ async fn a_chat_is_known_by_its_saved_state() {
         "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
          VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
     ).unwrap();
-    let refusal = fixture.call(MOVE_CHECK, &forward("s1")).await.unwrap_err();
+    let refusal = fixture
+        .outcome(MOVE_CHECK, &forward("s1"))
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, SESSION_UNKNOWN, "{refusal:?}");
     // Saved state, but no summaries: known, and the mover's obstacle says why.
     let fixture = Fixture::with_summary(false);
@@ -1958,7 +2003,7 @@ async fn a_chat_is_known_by_its_saved_state() {
         .unwrap()
         .save(&source(), &crate::store::Durable::default())
         .unwrap();
-    let answer = fixture.call(MOVE_CHECK, &forward("s2")).await.unwrap();
+    let answer = fixture.outcome(MOVE_CHECK, &forward("s2")).await.unwrap();
     assert_eq!(answer["ok"], false, "{answer}");
 }
 
@@ -1976,30 +2021,28 @@ async fn a_third_operation_at_once_is_busy() {
         request
     };
     fixture.lists.open.send_replace(false);
+    let mut blocked = Vec::new();
     for name in ["a", "b"] {
-        assert_eq!(
-            fixture.call(MOVE_CHECK, &request(name)).await,
-            Ok(running())
-        );
+        let (answer, work) = call_with_work(&fixture.module, MOVE_CHECK, &request(name)).await;
+        assert_eq!(answer, Ok(running()));
+        blocked.push(work.unwrap());
     }
     let refusal = fixture.call(MOVE_CHECK, &request("c")).await.unwrap_err();
     assert_eq!(refusal.code, BUSY, "{refusal:?}");
     assert_eq!(fixture.pages(), 0);
     fixture.lists.open.send_replace(true);
-    for name in ["a", "b"] {
+    for work in blocked {
         // The forward list names other chats: what matters is that both ran.
         assert_eq!(
-            settle(&fixture, MOVE_CHECK, &request(name))
-                .await
-                .unwrap_err()
-                .code,
+            work_answer(work).await.unwrap_err().code,
             list::LIST_MISMATCH
         );
     }
     // Once they ended, a third runs and reads its list.
     let pages = fixture.pages();
     assert_eq!(
-        settle(&fixture, MOVE_CHECK, &request("c"))
+        fixture
+            .outcome(MOVE_CHECK, &request("c"))
             .await
             .unwrap_err()
             .code,
@@ -2016,13 +2059,13 @@ async fn the_work_map_is_bounded() {
     let fixture = Fixture::new();
     let gone = params("gone", "list-nowhere", FORWARD.as_bytes());
     assert_eq!(
-        fixture.call(MOVE_CHECK, &gone).await.unwrap_err().code,
+        fixture.outcome(MOVE_CHECK, &gone).await.unwrap_err().code,
         list::LIST_GONE
     );
     assert_eq!(fixture.module.harness_switch().remembered(), 0);
     for index in 0..10 {
         let request = forward(&format!("s{index}"));
-        assert_eq!(fixture.call(MOVE_CHECK, &request).await, Ok(ok_check()));
+        assert_eq!(fixture.settle(MOVE_CHECK, &request).await, Ok(ok_check()));
         assert!(fixture.module.harness_switch().remembered() <= MAX_FINISHED);
     }
     assert_eq!(fixture.module.harness_switch().remembered(), MAX_FINISHED);
@@ -2035,7 +2078,7 @@ async fn the_work_map_is_bounded() {
     assert_eq!(fixture.pages(), pages);
     // The oldest was let go: it runs again.
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s0")).await,
+        fixture.settle(MOVE_CHECK, &forward("s0")).await,
         Ok(ok_check())
     );
     assert_eq!(fixture.pages(), pages + 1);
@@ -2082,11 +2125,11 @@ fn write_service_record(fixture: &Fixture, to: Value, list_sha256: &str) {
 /// records afterwards fails.
 async fn sticky_after_a_finished_move(fixture: &Fixture) {
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await;
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await;
     FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(refusal.unwrap_err().code, MOVE_INCOMPLETE);
     for chat in [source(), destination()] {
@@ -2102,7 +2145,7 @@ async fn closing_1205_a_check_takes_over_a_sticky_hold_and_frees_a_moved_chat() 
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     sticky_after_a_finished_move(&fixture).await;
-    let other = fixture.call(MOVE_CHECK, &forward("s2")).await;
+    let other = fixture.outcome(MOVE_CHECK, &forward("s2")).await;
     assert_eq!(other.unwrap()["state"], "done");
     let after = [source(), destination()].map(|chat| fixture.gate().check(&chat));
     assert_eq!(
@@ -2136,7 +2179,7 @@ async fn a_check_naming_one_sticky_name_reads_the_records_first() {
     sticky_after_a_finished_move(&fixture).await;
     let mut elsewhere = forward("s3");
     elsewhere["destination"]["session"] = "cc-elsewhere".into();
-    let refusal = fixture.call(MOVE_CHECK, &elsewhere).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_CHECK, &elsewhere).await.unwrap_err();
     assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
     assert_eq!(
         refusal.detail,
@@ -2165,7 +2208,7 @@ async fn a_sticky_hold_stays_when_the_second_read_fails_too() {
     let fixture = Fixture::new();
     sticky_after_a_finished_move(&fixture).await;
     FAIL_RECORD_READ.store(true, std::sync::atomic::Ordering::SeqCst);
-    let refusal = fixture.call(MOVE_CHECK, &forward("s2")).await;
+    let refusal = fixture.outcome(MOVE_CHECK, &forward("s2")).await;
     FAIL_RECORD_READ.store(false, std::sync::atomic::Ordering::SeqCst);
     let refusal = refusal.unwrap_err();
     assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
@@ -2181,7 +2224,7 @@ async fn a_sticky_hold_stays_when_the_second_read_fails_too() {
         );
     }
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     assert_eq!(
@@ -2197,7 +2240,7 @@ async fn closing_1205_a_worker_started_while_the_move_waits_outlives_the_move() 
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     let (reached, release) = stop_worker_save(source());
@@ -2217,8 +2260,7 @@ async fn closing_1205_a_worker_started_while_the_move_waits_outlives_the_move() 
     let (quiescing, waiting) = tokio::sync::oneshot::channel();
     *QUIESCING.lock().unwrap() = Some(quiescing);
     let module = fixture.module.clone();
-    let run =
-        tokio::spawn(async move { handle(&module, &wire::encode(MOVE_RUN, &forward("s1"))).await });
+    let run = tokio::spawn(async move { outcome_module(&module, MOVE_RUN, &forward("s1")).await });
     waiting.await.unwrap();
     for _ in 0..4 {
         tokio::task::yield_now().await;
@@ -2273,7 +2315,7 @@ async fn a_move_refuses_when_workers_keep_starting_until_the_budget_ends() {
     }));
     let before = dump(&fixture.path("context.db"));
     let started_at = tokio::time::Instant::now();
-    let refusal = outcome(&fixture, MOVE_RUN, &forward("s1")).await;
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await;
     *crate::module::WHILE_QUIESCING.lock().unwrap() = None;
     let refusal = refusal.unwrap_err();
     assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
@@ -2336,13 +2378,13 @@ async fn closing_1205_a_move_the_operator_made_is_answered_after_a_pre_write_pan
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     assert_eq!(service_record(&fixture), None);
     *BEFORE_STORE_WORK.lock().unwrap() =
         Some(Box::new(|| panic!("closing probe panic before any write")));
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, "internal", "{refusal:?}");
     assert_eq!(
         service_record(&fixture),
@@ -2357,7 +2399,7 @@ async fn closing_1205_a_move_the_operator_made_is_answered_after_a_pre_write_pan
         &request,
     )
     .unwrap();
-    let refusal = fixture.call(MOVE_RUN, &forward("s2")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s2")).await.unwrap_err();
     assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
     assert_eq!(
         refusal.detail,
@@ -2387,10 +2429,10 @@ async fn a_stale_service_record_does_not_refuse_the_real_move() {
         };
         write_service_record(&fixture, stale.clone(), &list);
         assert_eq!(
-            fixture.call(MOVE_CHECK, &forward("s1")).await,
+            fixture.settle(MOVE_CHECK, &forward("s1")).await,
             Ok(ok_check())
         );
-        let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+        let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
         assert_eq!(moved["state"], "done", "{stale}: {moved}");
         let record: Value = serde_json::from_str(&service_record(&fixture).unwrap()).unwrap();
         assert_eq!(
@@ -2426,7 +2468,7 @@ async fn limit_a_hand_move_of_the_same_list_after_a_crash_is_answered_as_done() 
     )
     .unwrap();
     fixture.restart();
-    let answer = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    let answer = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(answer["state"], "done");
     assert_eq!(answer["view"], serde_json::to_value(&by_hand.view).unwrap());
 }
@@ -2440,11 +2482,11 @@ async fn a_repeat_after_the_new_chat_ran_names_where_the_chat_moved() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     fixture
@@ -2453,7 +2495,7 @@ async fn a_repeat_after_the_new_chat_ran_names_where_the_chat_moved() {
         .unwrap();
     fixture.module.idle(&destination()).await.unwrap();
     fixture.restart();
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
     assert_eq!(
         refusal.detail,
@@ -2489,7 +2531,7 @@ async fn a_stale_record_beside_a_hand_move_is_not_this_services() {
         &request,
     )
     .unwrap();
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
 }
 
@@ -2501,11 +2543,11 @@ async fn independent_move_reply_expires_when_destination_runs_without_restart() 
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     fixture
@@ -2513,7 +2555,7 @@ async fn independent_move_reply_expires_when_destination_runs_without_restart() 
         .setup(route(destination()), setup_request())
         .unwrap();
     fixture.module.idle(&destination()).await.unwrap();
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, "session_already_moved", "{refusal:?}");
     assert_eq!(
         refusal.detail,

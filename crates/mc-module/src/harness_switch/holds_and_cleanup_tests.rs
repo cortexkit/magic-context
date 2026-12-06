@@ -37,7 +37,7 @@ async fn final_l4_tool_admitted_before_the_hold_creates_a_worker_after_quiescenc
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     let other = SessionRef::new("broca", "claude-code", "cc-synthetic");
@@ -59,9 +59,7 @@ async fn final_l4_tool_admitted_before_the_hold_creates_a_worker_after_quiescenc
     let (release_store, store_reached) = stop_store_work();
     let run_module = fixture.module.clone();
     let run =
-        tokio::spawn(
-            async move { handle(&run_module, &wire::encode(MOVE_RUN, &forward("s1"))).await },
-        );
+        tokio::spawn(async move { outcome_module(&run_module, MOVE_RUN, &forward("s1")).await });
     store_reached.await.unwrap();
     release_tool.send(()).unwrap();
     let tool_answer = tool.await.unwrap();
@@ -117,13 +115,13 @@ async fn a_context_read_of_a_held_chat_with_no_worker_makes_none() {
             }
             _ => {
                 assert_eq!(
-                    fixture.call(MOVE_CHECK, &forward("s1")).await,
+                    fixture.settle(MOVE_CHECK, &forward("s1")).await,
                     Ok(ok_check())
                 );
                 interrupt_next_move();
                 assert_eq!(
                     fixture
-                        .call(MOVE_RUN, &forward("s1"))
+                        .outcome(MOVE_RUN, &forward("s1"))
                         .await
                         .unwrap_err()
                         .code,
@@ -208,7 +206,7 @@ async fn final_f6_caller_forbidden_is_list_forbidden() {
         "list-caller-forbidden",
         FORWARD.as_bytes(),
     );
-    let refusal = fixture.call(MOVE_CHECK, &request).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_CHECK, &request).await.unwrap_err();
     assert_eq!(refusal.code, list::LIST_FORBIDDEN, "{refusal:?}");
     assert_eq!(refusal.detail, Some(json!({"cause": "caller_forbidden"})));
     assert_eq!(fixture.dump(), before);
@@ -258,7 +256,7 @@ async fn a_record_of_an_unknown_version_is_never_this_services() {
         )
         .unwrap();
         let before = fixture.dump();
-        let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+        let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
         assert_eq!(refusal.code, "session_already_moved", "{list}: {refusal:?}");
         assert_eq!(fixture.dump(), before, "the record was rewritten");
     }
@@ -266,10 +264,10 @@ async fn a_record_of_an_unknown_version_is_never_this_services() {
         let fixture = Fixture::new();
         write_record_version(&fixture, 2, list);
         assert_eq!(
-            fixture.call(MOVE_CHECK, &forward("s1")).await,
+            fixture.settle(MOVE_CHECK, &forward("s1")).await,
             Ok(ok_check())
         );
-        let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+        let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
         assert_eq!(moved["state"], "done", "{list}: {moved}");
         let record: Value = serde_json::from_str(&service_record(&fixture).unwrap()).unwrap();
         assert_eq!(record["version"], 1);
@@ -286,7 +284,7 @@ async fn a_record_that_could_not_be_taken_back_keeps_both_names_held() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     // The mover refuses before any write: the new chat is occupied.
@@ -295,7 +293,7 @@ async fn a_record_that_could_not_be_taken_back_keeps_both_names_held() {
         .save(&destination(), &crate::store::Durable::default())
         .unwrap();
     FAIL_TAKE_BACK.store(1, Ordering::SeqCst);
-    let refusal = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap_err();
+    let refusal = fixture.outcome(MOVE_RUN, &forward("s1")).await.unwrap_err();
     assert_eq!(refusal.code, CHAT_HELD, "{refusal:?}");
     assert_eq!(
         refusal.detail,
@@ -318,7 +316,7 @@ async fn a_record_that_could_not_be_taken_back_keeps_both_names_held() {
     assert!(fixture.gate().check(&source()).is_err());
     // Then it succeeds: the stale record is gone, the names are free, and
     // the check goes on as any check.
-    let answer = fixture.call(MOVE_CHECK, &forward("s3")).await;
+    let answer = fixture.outcome(MOVE_CHECK, &forward("s3")).await;
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(service_record(&fixture), None);
     for chat in [source(), destination()] {
@@ -421,8 +419,7 @@ async fn a_quiet_worker_of_the_chats_is_discarded_by_the_move() {
     // too): the quiet worker must already be gone.
     let (release, reached) = stop_store_work();
     let module = fixture.module.clone();
-    let run =
-        tokio::spawn(async move { handle(&module, &wire::encode(MOVE_RUN, &forward("s1"))).await });
+    let run = tokio::spawn(async move { outcome_module(&module, MOVE_RUN, &forward("s1")).await });
     reached.await.unwrap();
     assert!(
         !fixture.module.has_worker("claude-code", "cc-synthetic"),
@@ -448,11 +445,11 @@ async fn a_saved_wrapup_target_of_the_old_chat_does_not_move() {
     });
     store.save(&source(), &durable).unwrap();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     assert_eq!(
-        fixture.call(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
+        fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap()["state"],
         "done"
     );
     let moved = store.load(&destination()).unwrap();

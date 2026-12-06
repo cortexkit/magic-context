@@ -152,7 +152,7 @@ async fn fit(reader: &AppRead, request: Value) -> Result<Value, Refusal> {
 }
 
 async fn answer(reader: &AppRead, request: Value) -> Value {
-    fit(reader, request).await.unwrap()
+    answer_when_ready(reader, request).await
 }
 
 /// Ask as an app does when the first count of a large project outlasts the
@@ -160,13 +160,25 @@ async fn answer(reader: &AppRead, request: Value) -> Value {
 /// ask again. The count goes on between asks, so a slow machine needs more
 /// asks, never a different answer. Any other refusal fails the test.
 async fn answer_when_ready(reader: &AppRead, request: Value) -> Value {
+    fit_when_ready(reader, request).await.unwrap()
+}
+
+async fn fit_when_ready(reader: &AppRead, request: Value) -> Result<Value, Refusal> {
     for _ in 0..100 {
         match fit(reader, request.clone()).await {
-            Ok(value) => return value,
-            Err(refusal) => assert_eq!(refusal.code, "transient", "{refusal:?}"),
+            Err(refusal) if refusal == fit::pending() => continue,
+            answer => return answer,
         }
     }
     panic!("the count did not finish in 100 asks");
+}
+
+/// Observe a single queued request when a retry could consume a one-shot
+/// injected failure or change which caller is attached to a rank.
+async fn fit_work(reader: &AppRead, request: Value) -> Result<Value, Refusal> {
+    let (reply, _caller, answer) = fit::Reply::pair();
+    reader.tx.send(Command::Fit(request, reply)).unwrap();
+    answer.await.unwrap()
 }
 
 fn ids(value: &Value, state: &str) -> Vec<i64> {
@@ -553,7 +565,7 @@ async fn a_change_from_each_owner_drops_the_rank_and_refuses_its_cursor() {
             .unwrap();
         reader.notifier().changed(change);
         assert_eq!(reader.fit_stats().await, (0, 0, 0, 0));
-        let error = fit(
+        let error = fit_when_ready(
             &reader,
             json!({"project":PROJECT,"cursor":first["next"],"limit":1}),
         )
@@ -621,7 +633,7 @@ async fn fit_keeps_only_two_rankings_and_a_dropped_page_cannot_restart_one() {
     answer(&reader, json!({"project":EMPTY})).await;
     assert_eq!(reader.fit_stats().await, (2, 0, 0, 0));
     assert_eq!(
-        fit(&reader, json!({"project":PROJECT,"cursor":first["next"]}))
+        fit_when_ready(&reader, json!({"project":PROJECT,"cursor":first["next"]}))
             .await
             .unwrap_err(),
         pages::bad_cursor()
@@ -670,20 +682,20 @@ async fn fit_refuses_a_bad_page_limit_or_cursor() {
     let fixture = fit_fixture();
     let reader = app(&fixture, settings()).await;
     assert_eq!(
-        fit(&reader, json!({"project":PROJECT,"limit":201}))
+        fit_when_ready(&reader, json!({"project":PROJECT,"limit":201}))
             .await
             .unwrap_err(),
         invalid("limit")
     );
     assert_eq!(
-        fit(&reader, json!({"project":PROJECT,"cursor":123}))
+        fit_when_ready(&reader, json!({"project":PROJECT,"cursor":123}))
             .await
             .unwrap_err(),
         pages::bad_cursor()
     );
     let first = answer(&reader, json!({"project":PROJECT,"limit":1})).await;
     assert_eq!(
-        fit(
+        fit_when_ready(
             &reader,
             json!({"project":PROJECT,"budget_tokens":20_000,"cursor":first["next"]})
         )
@@ -711,7 +723,9 @@ async fn fit_refuses_an_unknown_project() {
     let fixture = fit_fixture();
     let reader = app(&fixture, settings()).await;
     assert_eq!(
-        fit(&reader, unknown_project()).await.unwrap_err(),
+        fit_when_ready(&reader, unknown_project())
+            .await
+            .unwrap_err(),
         pages::project_unknown()
     );
 }
@@ -728,7 +742,7 @@ async fn fit_refuses_out_of_range_and_noninteger_budgets() {
         Value::Null,
     ] {
         assert_eq!(
-            fit(&reader, json!({"project":PROJECT,"budget_tokens":tokens}))
+            fit_when_ready(&reader, json!({"project":PROJECT,"budget_tokens":tokens}))
                 .await
                 .unwrap_err(),
             invalid("budget_tokens")
@@ -741,7 +755,9 @@ async fn fit_refuses_a_session_of_another_project() {
     let fixture = fit_fixture();
     let reader = app(&fixture, settings()).await;
     assert_eq!(
-        fit(&reader, foreign_session()).await.unwrap_err(),
+        fit_when_ready(&reader, foreign_session())
+            .await
+            .unwrap_err(),
         invalid("session")
     );
 }
@@ -751,19 +767,19 @@ async fn fit_refuses_worker_reader_and_unknown_sessions() {
     let fixture = fit_fixture();
     let reader = app(&fixture, settings()).await;
     assert_eq!(
-        fit(&reader, worker_session()).await.unwrap_err(),
+        fit_when_ready(&reader, worker_session()).await.unwrap_err(),
         invalid("session")
     );
     let reader_key = SessionRef::new("thalamus-harness", "pi", "s-reader");
     assert_eq!(
-        fit(&reader, json!({"project":PROJECT,"session":reader_key}))
+        fit_when_ready(&reader, json!({"project":PROJECT,"session":reader_key}))
             .await
             .unwrap_err(),
         invalid("session")
     );
     let unknown = SessionRef::new("thalamus-harness", "opencode2", "s-unknown");
     assert_eq!(
-        fit(&reader, json!({"project":PROJECT,"session":unknown}))
+        fit_when_ready(&reader, json!({"project":PROJECT,"session":unknown}))
             .await
             .unwrap_err(),
         error("session_not_found", "No session matches the reference.")
@@ -782,12 +798,12 @@ async fn fit_refuses_a_replaced_store_even_with_a_kept_rank() {
     let dir = fixture.dir.path();
     std::fs::rename(dir.join("context.db"), dir.join("old.db")).unwrap();
     assert_eq!(
-        fit(&reader, params.clone()).await.unwrap_err(),
+        fit_when_ready(&reader, params.clone()).await.unwrap_err(),
         pages::store_unavailable()
     );
     std::fs::copy(dir.join("old.db"), dir.join("context.db")).unwrap();
     assert_eq!(
-        fit(&reader, params).await.unwrap_err(),
+        fit_when_ready(&reader, params).await.unwrap_err(),
         pages::store_unavailable()
     );
 }
@@ -833,7 +849,7 @@ async fn dropping_a_caller_releases_its_channel_and_leaves_no_rank() {
     let (entered, release) = gate(&probe);
     let work = tokio::spawn({
         let reader = reader.clone();
-        async move { fit(&reader, json!({"project":PROJECT})).await }
+        async move { fit_work(&reader, json!({"project":PROJECT})).await }
     });
     entered.await.unwrap();
     work.abort();
@@ -875,7 +891,11 @@ async fn samples_v35() {
         ("foreign-session", foreign_session()),
         ("worker-session", worker_session()),
     ] {
-        record(name, request.clone(), fit(&reader, request).await);
+        record(
+            name,
+            request.clone(),
+            fit_when_ready(&reader, request).await,
+        );
     }
     let request = json!({"project":PROJECT,"session":head(),"limit":3});
     let first = answer(&reader, request.clone()).await;
@@ -890,7 +910,11 @@ async fn samples_v35() {
         .execute("UPDATE memories SET importance=91 WHERE id=2", [])
         .unwrap();
     reader.notifier().changed(Change::project_memories(PROJECT));
-    record("stale-cursor", after.clone(), fit(&reader, after).await);
+    record(
+        "stale-cursor",
+        after.clone(),
+        fit_when_ready(&reader, after).await,
+    );
 
     fixture
         .context()
@@ -898,7 +922,7 @@ async fn samples_v35() {
         .unwrap();
     reader.notifier().changed(Change::global_memories());
     let empty = json!({"project":EMPTY});
-    record("empty", empty.clone(), fit(&reader, empty).await);
+    record("empty", empty.clone(), fit_when_ready(&reader, empty).await);
     let request = json!({"project":PROJECT,"session":head()});
     let store = Store::open(&fixture.dir.path().join("sessions.db")).unwrap();
     save_head(&store, false);
@@ -906,12 +930,16 @@ async fn samples_v35() {
     record(
         "model-without-images",
         request.clone(),
-        fit(&reader, request.clone()).await,
+        fit_when_ready(&reader, request.clone()).await,
     );
     let mut off = settings();
     off.memory_enabled = false;
     attach(&reader, off);
-    record("memory-off", request.clone(), fit(&reader, request).await);
+    record(
+        "memory-off",
+        request.clone(),
+        fit_when_ready(&reader, request).await,
+    );
 
     let retry_reader = app(&fixture, settings()).await;
     let request = json!({"project":PROJECT});

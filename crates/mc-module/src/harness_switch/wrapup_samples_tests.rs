@@ -35,10 +35,11 @@ fn from_table(why: SwitchWrapupRefusal, note: &str) -> Value {
     })
 }
 
-/// Ask `wrapup.start` until it answers something else than `not_ready`
-/// with `retry: true` (the bring-up still reading).
-async fn settle_refusal(fixture: &Fixture, switch_id: &str) -> Refusal {
-    settle_wrapup(fixture, switch_id).await.unwrap_err()
+async fn wrapup_refusal(fixture: &Fixture, switch_id: &str) -> Refusal {
+    fixture
+        .outcome(WRAPUP_START, &wrapup_params(switch_id))
+        .await
+        .unwrap_err()
 }
 
 /// `value` with every number under a key ending in `_ms` set to 0 and every
@@ -121,7 +122,7 @@ async fn the_recorded_step_2_samples_are_what_the_code_answers() {
 
     // A chat this module holds no saved state of.
     let unknown = Fixture::with_summary(false);
-    let refusal = settle_refusal(&unknown, "switch-1").await;
+    let refusal = wrapup_refusal(&unknown, "switch-1").await;
     assert_eq!(refusal.code, SESSION_UNKNOWN);
     samples.push((
         "refusal-session-unknown.json",
@@ -140,7 +141,7 @@ async fn the_recorded_step_2_samples_are_what_the_code_answers() {
             std::time::Instant::now(),
         )
         .await;
-    let refusal = settle_refusal(&tools, "switch-1").await;
+    let refusal = wrapup_refusal(&tools, "switch-1").await;
     assert_eq!(
         (refusal.code.as_str(), &refusal.detail),
         (wrapup::SUMMARIZER_OFF, &None)
@@ -152,7 +153,7 @@ async fn the_recorded_step_2_samples_are_what_the_code_answers() {
 
     // A chat whose preset has no summarizer.
     let disabled = Fixture::new();
-    let refusal = settle_refusal(&disabled, "switch-1").await;
+    let refusal = wrapup_refusal(&disabled, "switch-1").await;
     assert_eq!(
         (refusal.code.as_str(), &refusal.detail),
         (wrapup::SUMMARIZER_OFF, &None)
@@ -175,7 +176,7 @@ async fn the_recorded_step_2_samples_are_what_the_code_answers() {
         .lock()
         .unwrap()
         .push_back(Err(not_permitted));
-    let refusal = settle_refusal(&suspended, "switch-1").await;
+    let refusal = wrapup_refusal(&suspended, "switch-1").await;
     assert_eq!(
         refusal.detail,
         Some(json!({"cause": "runner_refused", "reason": "provider_mismatch"}))
@@ -196,7 +197,7 @@ async fn the_recorded_step_2_samples_are_what_the_code_answers() {
             "transient",
             "content_unreadable: the host did not answer",
         )));
-    let refusal = failed.call(WRAPUP_START, &params).await.unwrap_err();
+    let refusal = failed.outcome(WRAPUP_START, &params).await.unwrap_err();
     assert_eq!(refusal.detail, Some(json!({"retry": true})));
     samples.push((
         "refusal-not-ready-retry.json",
@@ -259,7 +260,8 @@ async fn the_recorded_step_2_samples_are_what_the_code_answers() {
     *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| {
         crate::move_in::tests::crash_after_phase("runner/state_save")
     }));
-    let stopped = super::settle(&moving, MOVE_RUN, &forward("switch-m"))
+    let stopped = moving
+        .outcome(MOVE_RUN, &forward("switch-m"))
         .await
         .unwrap_err();
     assert_eq!(stopped.code, MOVE_INCOMPLETE);

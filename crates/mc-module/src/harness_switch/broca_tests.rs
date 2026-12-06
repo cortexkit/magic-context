@@ -9,12 +9,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    dump, list, wire, Child, ClientError, Module, Refusal, Router, RunnerClient, SessionRef,
+    dump, list, outcome_module, wire, Child, ClientError, Module, Refusal, Router, RunnerClient,
+    SessionRef,
 };
 use super::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest, ReadPage, ReadRequest};
 use super::{RunResult, RunResultRequest, SendReply, SendRequest, MOVE_CHECK, MOVE_RUN, SERIAL};
 use crate::context_db::ContextDb;
-use crate::harness_switch::{handle, Chat, ListRef};
+use crate::harness_switch::{Chat, ListRef};
 use crate::move_in::{inspect_runner_list, move_in, MoveRequest, Moved};
 use crate::move_renumber::{Numbering, RunnerMoveObstacles};
 use crate::store::{Durable, Store};
@@ -371,8 +372,9 @@ impl Fixture {
     }
 }
 
-async fn settle(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Refusal> {
-    let frame = wire::encode(
+async fn replay_outcome(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Refusal> {
+    outcome_module(
+        module,
         method,
         &json!({
             "switch_id": "recorded-broca-move",
@@ -380,15 +382,8 @@ async fn settle(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Ref
             "destination": destination(),
             "list": list_ref(),
         }),
-    );
-    // The service can answer before its blocking store work finishes. Keep
-    // attaching to that operation on Tokio's paused clock.
-    loop {
-        let answer = handle(module, &frame).await?;
-        if answer["state"] != "running" {
-            return Ok(answer);
-        }
-    }
+    )
+    .await
 }
 
 const MOVABLE: &[(i64, i64)] = &[(1, 1), (2, 4)];
@@ -543,7 +538,7 @@ async fn a_summary_only_of_the_dropped_row_blocks_the_check_without_writes() {
     assert_eq!(report.details, [detail]);
     assert_eq!(report.counts[obstacle], 1);
     assert_eq!(fixture.dump(), before);
-    let check = settle(&module, MOVE_CHECK).await.unwrap();
+    let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(
         check,
         json!({"state": "done", "ok": false, "obstacles": [{"code": obstacle, "count": 1}]})
@@ -561,14 +556,14 @@ async fn service_checks_and_moves_the_recorded_pages_like_the_direct_mover() {
     let replay = Replay::pages(2);
     let module = fixture.service(Arc::clone(&replay));
     let before = fixture.dump();
-    let check = settle(&module, MOVE_CHECK).await.unwrap();
+    let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(
         check,
         json!({"state": "done", "ok": true, "messages": 4, "summaries": 2})
     );
     assert_eq!(fixture.dump(), before);
 
-    let run = settle(&module, MOVE_RUN).await.unwrap();
+    let run = replay_outcome(&module, MOVE_RUN).await.unwrap();
     let direct = serde_json::to_value(direct).unwrap();
     // The service wraps an installation result, while the direct mover also
     // reports whether it kept the old runner state.

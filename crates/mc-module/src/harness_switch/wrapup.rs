@@ -210,6 +210,11 @@ where
                         module.harness_switch().settle(&work, id, &outcome);
                         let _ = sender.send(Some(outcome));
                     });
+                    #[cfg(test)]
+                    if super::zero_wait() {
+                        super::tests::capture_outcome(&outcome);
+                        return Err(wrapup_refusal(SwitchWrapupRefusal::IndexNotReady));
+                    }
                     outcome
                 }
                 (_, Begin::Answer(answer)) => return Ok(answer),
@@ -218,8 +223,17 @@ where
             }
         }
     };
+    #[cfg(test)]
+    super::tests::capture_outcome(&outcome);
     let mut outcome = outcome;
-    let waited = tokio::time::timeout(WAIT, outcome.wait_for(Option::is_some))
+    let window = WAIT;
+    #[cfg(test)]
+    let window = if super::zero_wait() {
+        std::time::Duration::ZERO
+    } else {
+        window
+    };
+    let waited = tokio::time::timeout(window, outcome.wait_for(Option::is_some))
         .await
         .map(|finished| finished.map(|finished| finished.clone()));
     match waited {

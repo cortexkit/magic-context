@@ -66,13 +66,13 @@ async fn a_rank_panic_refuses_all_attached_callers_and_two_panics_leave_the_lane
     let (entered1, release1) = gate(&probe);
     let first = tokio::spawn({
         let reader = reader.clone();
-        async move { fit(&reader, json!({"project":PROJECT})).await }
+        async move { fit_work(&reader, json!({"project":PROJECT})).await }
     });
     entered1.await.unwrap();
     let (entered2, release2) = gate(&probe);
     let second = tokio::spawn({
         let reader = reader.clone();
-        async move { fit(&reader, json!({"project":PROJECT,"session":head()})).await }
+        async move { fit_work(&reader, json!({"project":PROJECT,"session":head()})).await }
     });
     entered2.await.unwrap();
     drop((release1, release2));
@@ -90,7 +90,7 @@ async fn a_page_panic_refuses_the_caller_and_leaves_the_ranking_usable() {
     let probe = reader.fit_probe(None).await;
     probe.panic_page.store(true, Ordering::SeqCst);
     assert_eq!(
-        fit(&reader, request.clone()).await.unwrap_err(),
+        fit_work(&reader, request.clone()).await.unwrap_err(),
         pages::store_unavailable()
     );
     assert_eq!(answer(&reader, request).await, initial);
@@ -189,7 +189,7 @@ async fn fit_refuses_a_store_error_during_the_newest_context_scan() {
         )
         .unwrap();
     assert_eq!(
-        fit(&reader, request).await.unwrap_err(),
+        fit_when_ready(&reader, request).await.unwrap_err(),
         pages::store_unavailable()
     );
 }
@@ -233,17 +233,17 @@ async fn two_ranks_hold_a_third_but_not_a_kept_drag_or_parameter_refusals() {
 
     let resolves = probe.settings_resolves.load(Ordering::SeqCst);
     assert_eq!(
-        fit(&reader, bad_budget()).await.unwrap_err(),
+        fit_when_ready(&reader, bad_budget()).await.unwrap_err(),
         invalid("budget_tokens")
     );
     assert_eq!(
-        fit(&reader, json!({"project":EMPTY,"limit":201}))
+        fit_when_ready(&reader, json!({"project":EMPTY,"limit":201}))
             .await
             .unwrap_err(),
         invalid("limit")
     );
     assert_eq!(
-        fit(&reader, json!({"project":EMPTY,"cursor":"mcc1.invalid"}))
+        fit_when_ready(&reader, json!({"project":EMPTY,"cursor":"mcc1.invalid"}))
             .await
             .unwrap_err(),
         pages::bad_cursor()
@@ -354,7 +354,7 @@ async fn the_most_recently_read_ranking_survives_eviction() {
 
     assert_eq!(answer(&reader, first_cursor).await, page);
     assert_eq!(
-        fit(&reader, second_cursor).await.unwrap_err(),
+        fit_when_ready(&reader, second_cursor).await.unwrap_err(),
         pages::bad_cursor()
     );
     assert_eq!(probe.builds.load(Ordering::SeqCst), 3);
@@ -377,7 +377,7 @@ async fn successful_pages_extend_the_keep_but_not_past_ten_minutes() {
     }
     set_keep_clock(&probe, start + Duration::from_secs(600));
     assert_eq!(
-        fit(&reader, request).await.unwrap_err(),
+        fit_when_ready(&reader, request).await.unwrap_err(),
         pages::bad_cursor()
     );
     assert_eq!(probe.builds.load(Ordering::SeqCst), 1);
@@ -410,11 +410,14 @@ async fn a_cursor_survives_an_equal_recount_but_not_changed_text() {
         .unwrap();
     reader.notifier().changed(Change::project_memories(PROJECT));
     assert_eq!(
-        fit(&reader, after.clone()).await.unwrap_err(),
+        fit_when_ready(&reader, after.clone()).await.unwrap_err(),
         pages::bad_cursor()
     );
     answer(&reader, request).await;
-    assert_eq!(fit(&reader, after).await.unwrap_err(), pages::bad_cursor());
+    assert_eq!(
+        fit_when_ready(&reader, after).await.unwrap_err(),
+        pages::bad_cursor()
+    );
     assert_eq!(probe.builds.load(Ordering::SeqCst), 3);
 }
 
@@ -444,7 +447,9 @@ async fn assert_cursor_isolated(
         json!({"project":PROJECT,"cursor":answer(&reader, first_page).await["next"]});
     answer(&reader, changed_cursor.clone()).await;
     assert_eq!(
-        fit(&reader, original_cursor.clone()).await.unwrap_err(),
+        fit_when_ready(&reader, original_cursor.clone())
+            .await
+            .unwrap_err(),
         pages::bad_cursor()
     );
 
@@ -452,7 +457,7 @@ async fn assert_cursor_isolated(
     assert_eq!(answer(&reader, full).await, original);
     assert_eq!(answer(&reader, original_cursor).await, original_tail);
     assert_eq!(
-        fit(&reader, changed_cursor).await.unwrap_err(),
+        fit_when_ready(&reader, changed_cursor).await.unwrap_err(),
         pages::bad_cursor()
     );
 }
@@ -535,7 +540,7 @@ async fn fit_checks_cursor_shape_offset_filters_and_states() {
     ] {
         let mut tampered = body.clone();
         tampered[2][0] = json!(offset);
-        let actual = fit(
+        let actual = fit_when_ready(
             &reader,
             json!({"project":PROJECT,"cursor":encode(tampered)}),
         )
@@ -568,7 +573,7 @@ async fn fit_checks_cursor_shape_offset_filters_and_states() {
         json!({"project":PROJECT,"session":head(),"cursor":cursor}),
     ] {
         assert_eq!(
-            fit(&reader, params.clone()).await.unwrap_err(),
+            fit_when_ready(&reader, params.clone()).await.unwrap_err(),
             pages::bad_cursor(),
             "{params}"
         );
@@ -577,7 +582,7 @@ async fn fit_checks_cursor_shape_offset_filters_and_states() {
     no_mural.mural_enabled = false;
     attach(&reader, no_mural);
     assert_eq!(
-        fit(&reader, json!({"project":PROJECT,"cursor":cursor}))
+        fit_when_ready(&reader, json!({"project":PROJECT,"cursor":cursor}))
             .await
             .unwrap_err(),
         pages::bad_cursor()

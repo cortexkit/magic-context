@@ -14,33 +14,40 @@ fn wrapup_params(switch_id: &str) -> Value {
 /// The old chat has saved state and no worker. The first call starts its
 /// worker, whose transcript read the runner holds: after five seconds (on
 /// the paused clock) the call answers `not_ready` with `retry: true`, and so
-/// does an identical call meanwhile, without a second read. Once the read
-/// answers, the next call gets the worker's answer.
+/// does an identical call meanwhile. Both share the operation whose answer
+/// becomes available when the read is released.
 #[tokio::test(start_paused = true)]
 async fn a_bring_up_still_reading_answers_not_ready_and_the_next_call_finds_it() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
     fixture.lists.reads_open.send_replace(false);
+    let mut started_work = None;
     for _ in 0..2 {
         let started = tokio::time::Instant::now();
-        let refusal = fixture
-            .call(WRAPUP_START, &wrapup_params("w1"))
-            .await
-            .unwrap_err();
-        assert_eq!(started.elapsed(), WAIT);
+        let (answer, work) =
+            call_with_work(&fixture.module, WRAPUP_START, &wrapup_params("w1")).await;
+        let refusal = answer.unwrap_err();
+        if !zero_wait() {
+            assert_eq!(started.elapsed(), WAIT);
+        }
         assert_eq!(refusal.code, "not_ready", "{refusal:?}");
         assert_eq!(refusal.detail, Some(json!({"retry": true})));
+        let work = work.expect("the request starts or joins the bring-up");
+        if let Some(first) = &started_work {
+            assert!(
+                work.same_channel(first),
+                "the second call started another bring-up"
+            );
+        } else {
+            started_work = Some(work);
+        }
     }
     // The worker's read may not have started yet (its restore can wait on a
     // blocking thread while the paused clock runs on); either way only one
     // read happens, counted once the runner answers.
     fixture.lists.reads_open.send_replace(true);
-    let answer = loop {
-        let answer = fixture.call(WRAPUP_START, &wrapup_params("w1")).await;
-        if !matches!(&answer, Err(refusal) if refusal.code == "not_ready") {
-            break answer;
-        }
-    };
+    let answer = work_answer(started_work.unwrap()).await;
+    assert!(!pending(WRAPUP_START, &answer), "{answer:?}");
     assert_eq!(fixture.lists.reads.load(Ordering::SeqCst), 1, "{answer:?}");
 }
 
@@ -51,7 +58,7 @@ async fn wrapup_start_refuses_an_unknown_or_held_chat() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::with_summary(false);
     let refusal = fixture
-        .call(WRAPUP_START, &wrapup_params("w1"))
+        .outcome(WRAPUP_START, &wrapup_params("w1"))
         .await
         .unwrap_err();
     assert_eq!(refusal.code, SESSION_UNKNOWN, "{refusal:?}");
@@ -141,15 +148,10 @@ async fn different_wrapup_requests_conflict_while_the_first_is_running() {
         Ok(answer) => answer,
         // The first call stopped waiting after five seconds of the paused
         // clock; the work goes on and the identical call finds its answer.
-        Err(refusal) if refusal.code == "not_ready" => loop {
-            match fixture
-                .call(WRAPUP_START, &wrapup_params("same-switch"))
-                .await
-            {
-                Err(refusal) if refusal.code == "not_ready" => continue,
-                answer => break answer.unwrap(),
-            }
-        },
+        Err(refusal) if refusal.code == "not_ready" => fixture
+            .settle(WRAPUP_START, &wrapup_params("same-switch"))
+            .await
+            .unwrap(),
         Err(refusal) => panic!("{refusal:?}"),
     };
     assert_eq!(answer["outcome"], "scheduled", "{answer}");

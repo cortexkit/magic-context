@@ -5,7 +5,7 @@
 //! answers its repeat without the list.
 
 use super::closing_look_tests::{forward_done, reverse};
-use super::wrapup_service_tests::{cold_chat, settle_wrapup, wrapup_params};
+use super::wrapup_service_tests::{cold_chat, wrapup_params};
 use super::*;
 use crate::agent_data::gate::Retired;
 
@@ -191,7 +191,7 @@ async fn every_operation_asks_a_first_calls_questions_before_its_memory_answers(
 /// The repeat of `op` for `hop` after `memory` was made and `event`
 /// happened, and what a first call of `op` (another switch id, nothing
 /// remembered) gets at that moment.
-async fn walk(op: &str, memory: Memory, event: Event, hop: Hop) -> (Refusal, Refusal) {
+async fn walk(op: &'static str, memory: Memory, event: Event, hop: Hop) -> (Refusal, Refusal) {
     let fixture = if op == WRAPUP_START {
         cold_chat().await
     } else {
@@ -206,7 +206,7 @@ async fn walk(op: &str, memory: Memory, event: Event, hop: Hop) -> (Refusal, Ref
         hop.request("h1")
     };
     if op == MOVE_RUN {
-        let checked = fixture.call(MOVE_CHECK, &params).await.unwrap();
+        let checked = fixture.settle(MOVE_CHECK, &params).await.unwrap();
         assert_eq!(checked["ok"], true, "{checked}");
     }
     let (source_session, destination_session) = hop.sessions();
@@ -216,11 +216,7 @@ async fn walk(op: &str, memory: Memory, event: Event, hop: Hop) -> (Refusal, Ref
     };
     match memory {
         Memory::Answer => {
-            let answer = if op == WRAPUP_START {
-                settle_wrapup(&fixture, "w1").await.unwrap()
-            } else {
-                fixture.call(op, &params).await.unwrap()
-            };
+            let answer = fixture.outcome(op, &params).await.unwrap();
             assert_ne!(answer, running(), "{op}");
             // A finished move is not remembered; a check and a wrap-up are.
             // The work settles its entry before it hands out its answer, so
@@ -253,7 +249,7 @@ async fn walk(op: &str, memory: Memory, event: Event, hop: Hop) -> (Refusal, Ref
                 Event::DestinationAdvanced => {
                     if op == MOVE_CHECK {
                         assert_eq!(
-                            fixture.call(MOVE_RUN, &params).await.unwrap()["state"],
+                            fixture.settle(MOVE_RUN, &params).await.unwrap()["state"],
                             "done"
                         );
                     }
@@ -270,17 +266,18 @@ async fn walk(op: &str, memory: Memory, event: Event, hop: Hop) -> (Refusal, Ref
         }
         Memory::InFlight => {
             let module = fixture.module.clone();
-            let encoded = wire::encode(op, &params);
+            let request = params.clone();
+            let call = async move { outcome_module(&module, op, &request).await };
             let (release, first) = if op == WRAPUP_START {
                 fixture.lists.reads_open.send_replace(false);
-                let first = tokio::spawn(async move { handle(&module, &encoded).await });
+                let first = tokio::spawn(call);
                 while !fixture.module.harness_switch().remembers(op) {
                     tokio::task::yield_now().await;
                 }
                 (None, first)
             } else {
                 let (release, reached) = stop_store_work();
-                let first = tokio::spawn(async move { handle(&module, &encoded).await });
+                let first = tokio::spawn(call);
                 reached.await.unwrap();
                 (Some(release), first)
             };
@@ -366,7 +363,7 @@ async fn compare(
 ) -> Result<Value, Refusal> {
     let before = fixture.dump();
     let pages = fixture.pages();
-    let stored = settle(fixture, MOVE_RUN, params).await;
+    let stored = fixture.outcome(MOVE_RUN, params).await;
     let read = fixture.pages() - pages;
     let went = match (&stored, read) {
         (Ok(_), 0) => Way::Stored,
@@ -377,7 +374,7 @@ async fn compare(
     assert_eq!(fixture.dump(), before, "{state}: the repeat wrote");
     let full = {
         let _full = FullPathOnly::on();
-        settle(fixture, MOVE_RUN, params).await
+        fixture.outcome(MOVE_RUN, params).await
     };
     assert_eq!(fixture.dump(), before, "{state}: the full path wrote");
     match (&stored, &full) {
@@ -390,10 +387,10 @@ async fn compare(
 /// A finished move, through the service.
 async fn finished(fixture: &Fixture) -> Value {
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
-    let moved = fixture.call(MOVE_RUN, &forward("s1")).await.unwrap();
+    let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
     assert_eq!(moved["state"], "done", "{moved}");
     moved
 }
@@ -419,9 +416,9 @@ async fn the_stored_answer_of_a_finished_move_is_what_the_full_path_answers() {
     // in this process and after a restart.
     let mut fixture = Fixture::new();
     forward_done(&fixture).await;
-    let checked = fixture.call(MOVE_CHECK, &reverse("h1")).await.unwrap();
+    let checked = fixture.settle(MOVE_CHECK, &reverse("h1")).await.unwrap();
     assert_eq!(checked["ok"], true, "{checked}");
-    let moved = fixture.call(MOVE_RUN, &reverse("h1")).await.unwrap();
+    let moved = fixture.settle(MOVE_RUN, &reverse("h1")).await.unwrap();
     assert_eq!(moved["state"], "done", "{moved}");
     let again = compare(&fixture, &reverse("h1"), Way::Stored, "second hop").await;
     assert_eq!(result_bytes(&again.unwrap()), result_bytes(&moved));
@@ -462,13 +459,13 @@ async fn the_stored_answer_of_a_finished_move_is_what_the_full_path_answers() {
     // A crash right after the mover's last write, then a restart.
     let mut fixture = Fixture::new();
     assert_eq!(
-        fixture.call(MOVE_CHECK, &forward("s1")).await,
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
     *BEFORE_STORE_WORK.lock().unwrap() = Some(Box::new(|| {
         crate::move_in::tests::crash_after_phase("fence")
     }));
-    assert!(fixture.call(MOVE_RUN, &forward("s1")).await.is_err());
+    assert!(fixture.outcome(MOVE_RUN, &forward("s1")).await.is_err());
     fixture.restart();
     compare(
         &fixture,
