@@ -9,6 +9,15 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[cfg(test)]
+type SaveObserver = Box<dyn FnOnce(&mut rusqlite::Connection)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Inspect the connection whose transaction will save the state, after its busy policy is set.
+    pub(crate) static BEFORE_SAVE: std::cell::RefCell<Option<SaveObserver>> = const { std::cell::RefCell::new(None) };
+}
 use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
@@ -1061,6 +1070,10 @@ impl Store {
             connection
                 .busy_timeout(Duration::from_secs(5))
                 .map_err(|error| error.to_string())?;
+        }
+        #[cfg(test)]
+        if let Some(observe) = BEFORE_SAVE.take() {
+            observe(&mut connection);
         }
         // A deferred transaction can first read the text refs and then
         // fail to upgrade that snapshot without honoring SQLite's busy wait.

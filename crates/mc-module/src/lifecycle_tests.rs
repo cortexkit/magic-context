@@ -1096,16 +1096,20 @@ fn lifecycle_store_save_reports_failure_and_never_waits_on_a_writer() {
     let blocker = rusqlite::Connection::open(path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (session, _, _, _, _) = fixture();
-    let start = std::time::Instant::now();
-    let result = format!("{:?}", store.save(session.key(), &session.durable()));
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(100),
-        "a locked store stalled its worker"
+    let (observed, policy) = std::sync::mpsc::channel();
+    crate::store::BEFORE_SAVE.set(Some(Box::new(move |conn| {
+        let milliseconds: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        observed.send(milliseconds).unwrap();
+    })));
+    let error = store.save(session.key(), &session.durable()).unwrap_err();
+    assert_eq!(
+        policy.try_recv().unwrap(),
+        0,
+        "an ordinary save must not wait"
     );
-    assert!(
-        result.starts_with("Err("),
-        "save swallowed its error: {result}"
-    );
+    assert_eq!(error, "database is locked");
     blocker.execute_batch("ROLLBACK").unwrap();
 }
 

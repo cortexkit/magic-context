@@ -1,12 +1,4 @@
 {
-  "crates/mc-module/src/lifecycle_tests.rs": {
-    "elapsed-bound": 1,
-    "reason": "The session-store save must fail rather than wait behind another writer, but the test cannot observe the busy policy on the actual save connection."
-  },
-  "crates/mc-module/src/move_in/guarded_tests.rs": {
-    "elapsed-bound": 1,
-    "reason": "The move retry must wait for the busy session-store save and finish after release, but the fixture sees the other writer acquire its lock, not the retry reaching the contested save."
-  },
   "crates/mc-module/src/retire/wal_tests.rs": {
     "elapsed-bound": 2,
     "reason": "The reset and delete must not block behind a reader, but SQLite exposes neither checkpoint progress nor the temporary busy policy used inside the checkpoint."

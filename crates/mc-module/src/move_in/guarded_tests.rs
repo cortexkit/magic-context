@@ -618,25 +618,51 @@ fn prepared_views_match_rendering_after_rekey_for_forward_reverse_and_same_ids()
 
 #[test]
 fn probe_r1_sessions_store_busy_at_save() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    type BusyGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    thread_local! {
+        static BUSY_SAVE: std::cell::RefCell<Option<BusyGate>> = const { std::cell::RefCell::new(None) };
+    }
+
+    // SQLite calls its busy handler only once the write is actually blocked.
+    fn busy_save(attempt: i32) -> bool {
+        if attempt != 0 {
+            return false;
+        }
+        let (contested, release) = BUSY_SAVE.take().unwrap();
+        contested.send(()).is_ok() && release.recv_timeout(Duration::from_secs(10)).is_ok()
+    }
+
     let fixture = Fixture::new();
     let req = request(FORWARD);
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("finish"));
     assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
-    let path = fixture.path("sessions.db");
-    let (held, wait) = std::sync::mpsc::channel();
-    let locker = std::thread::spawn(move || {
-        let conn = Connection::open(path).unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        held.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        conn.execute_batch("ROLLBACK").unwrap();
+    let blocker = Connection::open(fixture.path("sessions.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (contested, wait) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let retry = std::thread::spawn(move || {
+        crate::store::BEFORE_SAVE.set(Some(Box::new(move |conn| {
+            let milliseconds: i64 = conn
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                milliseconds, 5_000,
+                "the move save must retry a busy writer"
+            );
+            BUSY_SAVE.set(Some((contested, resume)));
+            conn.busy_handler(Some(busy_save)).unwrap();
+        })));
+        fixture.run(&req)
     });
-    wait.recv().unwrap();
-    let started = std::time::Instant::now();
-    let retry = fixture.run(&req);
-    locker.join().unwrap();
-    retry.unwrap();
-    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+    let reached = wait.recv_timeout(Duration::from_secs(10));
+    blocker.execute_batch("ROLLBACK").unwrap();
+    let _ = release.send(());
+    let result = retry.join().unwrap();
+    reached.expect("the retry must reach the contested save");
+    result.unwrap();
 }
 
 #[test]
