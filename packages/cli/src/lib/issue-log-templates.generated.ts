@@ -2312,6 +2312,7 @@ const TEMPLATE_DATA = [
 "Context full — /ctx-flush or /clear to continue.",
 "ctx_reduce availability read failed (fail-open):",
 "deferred frozen-prefix divergence; replaying LKG",
+"historian output discarded: reason=input_changed",
 "reasoning removal: committed set re-read failed:",
 "rust refusal recovery synthetic delivery failed:",
 "session directory lookup failed; using fallback:",

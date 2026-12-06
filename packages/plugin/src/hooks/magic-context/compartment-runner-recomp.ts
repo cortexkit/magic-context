@@ -566,7 +566,10 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 ].join("\n");
             }
             if (promoted === "lease-lost") return PUBLISH_LEASE_LOST;
-            if (promoted === "staging-removed") return STAGING_REMOVED;
+            if (promoted === "staging-removed") {
+                forgetStagedHistorianInput(db, sessionId);
+                return STAGING_REMOVED;
+            }
             forgetStagedHistorianInput(db, sessionId);
 
             // Rebuilt summaries start again at depth zero. Carried ordinals keep
@@ -971,7 +974,10 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     return true;
                 })
                 .immediate();
-            if (!saved) return STAGING_REMOVED;
+            if (!saved) {
+                forgetStagedHistorianInput(db, sessionId);
+                return STAGING_REMOVED;
+            }
             retainHistorianInputDigests(
                 expectedInput,
                 chunk,
@@ -1004,6 +1010,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         const compartmentTagKeys = checkedInput.tagKeys;
         const promoted = promoteRecompStaging(db, sessionId, leaseHolderId);
         if (promoted === "staging-removed") {
+            forgetStagedHistorianInput(db, sessionId);
             return candidateCompartments.length > 0 ? STAGING_REMOVED : PUBLISH_LEASE_LOST;
         }
         if (typeof promoted === "string") {

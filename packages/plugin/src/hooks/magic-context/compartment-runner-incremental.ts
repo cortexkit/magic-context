@@ -1317,6 +1317,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const danglingBoundary = findDanglingPublicationBoundary(sessionId, newCompartments);
         if (danglingBoundary) {
             const reason = `compartment boundary disappeared before publication (sequence=${danglingBoundary.sequence} side=${danglingBoundary.side} missing_id=${danglingBoundary.messageId})`;
+            telemetry.failureReason = `publish-boundary: ${reason}`;
             finishHistorianPublishStage(
                 sessionId,
                 "dangling-boundary-check",
@@ -1329,7 +1330,9 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 `historian publish refused: sequence=${danglingBoundary.sequence} side=${danglingBoundary.side} missing_id=${danglingBoundary.messageId}; raw snapshot changed during the historian run`,
             );
             sessionLog(sessionId, "historian output discarded: reason=dangling_boundary");
-            await reportInputMismatch(`publish-boundary: ${reason}`);
+            const failCount = incrementHistorianFailure(db, sessionId, reason);
+            await notifyCountedFailure(failCount, buildHistorianFailureNotice(failCount, reason));
+            rollbackDrainReservation();
             return;
         }
         finishHistorianPublishStage(
@@ -1358,6 +1361,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         );
         if (!inputCheck.matches()) {
             finishHistorianPublishStage(sessionId, "post-publish-drops", dropsStarted, "discarded");
+            sessionLog(sessionId, "historian output discarded: reason=input_changed");
             await reportInputMismatch(HISTORIAN_INPUT_CHANGED);
             return;
         }

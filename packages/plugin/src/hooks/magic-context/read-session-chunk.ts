@@ -391,7 +391,9 @@ function renderChunkMessage(
     expand: ToolPartExpansion | undefined,
     expandedResults?: ReadonlySet<unknown>,
 ): RenderedChunkMessage | null {
+    // As in the Rust reader, host instructions supply coverage but no summary text.
     if (msg.role === "system") return null;
+    // A notification has no user text to summarize. Keep its tool calls in the assistant flow.
     if (msg.role === "user" && !hasMeaningfulChunkUserText(msg.parts)) {
         const summaries = msg.parts.flatMap((part) => {
             if (expandedResults?.has(part)) return [];
@@ -654,6 +656,20 @@ export function visitRawSessionMessages(
         }
         return;
     }
+    for (const page of readRawVisitPages(sessionId, from, to, options)) {
+        for (const message of page) {
+            if (message.ordinal >= from && message.ordinal <= to && !visit(message)) return;
+        }
+    }
+}
+
+function* readRawVisitPages(
+    sessionId: string,
+    from: number,
+    to: number,
+    options: { summary?: boolean; pageSize?: number },
+): Generator<RawMessage[]> {
+    const provider = sessionProviders.get(sessionId)?.provider;
     if (!provider && !openCodeDbExists()) return;
 
     const pageSize = Math.max(1, Math.floor(options.pageSize ?? RAW_MESSAGE_VISIT_PAGE_SIZE));
@@ -677,10 +693,10 @@ export function visitRawSessionMessages(
                       : readRawSessionMessagePageFromDb(db, sessionId, cursor, limit, to, after),
               );
         if (page.length === 0) return;
+        yield page;
         let nextOrdinal = afterOrdinal;
         for (const message of page) {
             if (message.ordinal < from || message.ordinal > to) continue;
-            if (!visit(message)) return;
             nextOrdinal = Math.max(nextOrdinal, message.ordinal);
         }
         if (nextOrdinal <= afterOrdinal) return;
@@ -696,18 +712,28 @@ export async function visitRawSessionMessagesAsync(
     fromOrdinal: number,
     toOrdinal: number,
     visit: (message: RawMessage) => boolean,
-    options: { summary?: boolean; pageSize?: number } = {},
+    options: { summary?: boolean; pageSize?: number; yieldBetweenPages?: boolean } = {},
 ): Promise<void> {
     const from = Math.max(1, Math.floor(fromOrdinal));
     const to = Math.floor(toOrdinal);
     if (to < from) return;
     const provider = sessionProviders.get(sessionId)?.provider;
-    if (!provider?.iterateMessageRangeAsync) {
+    if (provider?.iterateMessageRangeAsync) {
+        for await (const message of provider.iterateMessageRangeAsync(from, to)) {
+            if (!visit(message)) return;
+        }
+        return;
+    }
+    if (!options.yieldBetweenPages || (provider && !provider.readMessagePage)) {
         visitRawSessionMessages(sessionId, from, to, visit, options);
         return;
     }
-    for await (const message of provider.iterateMessageRangeAsync(from, to)) {
-        if (!visit(message)) return;
+    for (const page of readRawVisitPages(sessionId, from, to, options)) {
+        for (const message of page) {
+            if (message.ordinal < from || message.ordinal > to) continue;
+            if (!visit(message)) return;
+        }
+        if ((page.at(-1)?.ordinal ?? to) < to) await yieldRawSessionTagKeyPage();
     }
 }
 
@@ -1383,6 +1409,9 @@ export function readSessionChunk(
         captureInputDigests?: boolean;
     } = {},
 ): SessionChunk {
+    if (options.expand === false && options.captureInputDigests) {
+        throw new Error("Historian input digests require tool expansion to be enabled");
+    }
     // When a tail-only slice is primed, its length is not the absolute count.
     // Otherwise use the provider's SQL count and read only the chunk's eligible range.
     const totalMessageCount =

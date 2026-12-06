@@ -1,5 +1,6 @@
 import { HISTORIAN_RECOMP_AGENT } from "../../agents/historian";
 import { embedAndStoreCompartmentChunks } from "../../features/magic-context/compartment-embedding";
+import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment-lease";
 import type {
     Compartment,
     CompartmentInput,
@@ -45,7 +46,11 @@ import {
     retainHistorianInputDigests,
 } from "./historian-publication-input";
 import { clearInjectionCache } from "./inject-compartments";
-import { readSessionChunk, visitRawSessionMessages } from "./read-session-chunk";
+import {
+    RAW_SESSION_TAG_KEY_PAGE_SIZE,
+    readSessionChunk,
+    visitRawSessionMessagesAsync,
+} from "./read-session-chunk";
 import { sendStatusNotification } from "./send-session-notification";
 
 export interface PartialRecompRange {
@@ -551,10 +556,16 @@ export async function executePartialRecompInternal(
         // ── Final promote ──────────────────────────────────────────────────
         if (expectedInput.size > 0) {
             const inputCheck = createHistorianInputCheck(expectedInput);
-            visitRawSessionMessages(sessionId, snapStart, snapEnd, inputCheck.observe);
+            await visitRawSessionMessagesAsync(sessionId, snapStart, snapEnd, inputCheck.observe, {
+                pageSize: RAW_SESSION_TAG_KEY_PAGE_SIZE,
+                yieldBetweenPages: true,
+            });
             if (!inputCheck.matches()) {
                 return discardStaleRecompInput(db, sessionId, leaseHolderId, countInputMismatch);
             }
+        }
+        if (!isCompartmentLeaseHeld(db, sessionId, leaseHolderId)) {
+            return "## Magic Recomp — Skipped\n\nThe rebuild no longer holds its publication lease. No history was replaced.";
         }
         const finalResult = promoteFinal();
         if (!finalResult) {

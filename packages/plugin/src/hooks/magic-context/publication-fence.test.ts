@@ -13,6 +13,7 @@ import {
 } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
+import { resetOpenCodeDbPathStateForTesting } from "../../shared/opencode-db-path";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import { createV2RawMessageProvider, createV2RawMessageReader } from "../../v2/hooks/store";
@@ -23,7 +24,14 @@ import {
     startCompartmentAgent,
 } from "./compartment-runner";
 import type { HiddenCompletionExecutor } from "./compartment-runner-types";
-import { setRawMessageProvider } from "./read-session-chunk";
+import { writeOpenCodeV1FixtureStore } from "./opencode-v1-store-fixture";
+import {
+    prepareRawSessionOrdinals,
+    readSessionChunk,
+    setRawMessageProvider,
+    visitRawSessionMessagesAsync,
+} from "./read-session-chunk";
+import { closeReadOnlySessionDb } from "./read-session-db";
 
 const sessionId = "publication-fence";
 const originalText = "The selected configuration is the original blue setting.";
@@ -135,10 +143,14 @@ function createStore() {
     };
 }
 
-function historianExecutor(afterRead?: () => void, shape: "full" | "split" | "prefix" = "full") {
+function historianExecutor(
+    afterRead?: () => void,
+    shape: "full" | "split" | "prefix" = "full",
+    harness: "opencode" | "opencode2" = "opencode2",
+) {
     const prompts: string[] = [];
     const executor: HiddenCompletionExecutor = {
-        capabilities: { tools: false, harness: "opencode2" },
+        capabilities: { tools: false, harness },
         open: async () => ({ id: "historian-child" }),
         attempt: async (_, request) => {
             prompts.push(JSON.stringify(request));
@@ -217,9 +229,136 @@ function seedPublishedHistory({ deps }: ReturnType<typeof createStore>) {
     return getCompartments(deps.db, sessionId);
 }
 
+function expectDigestCaptureParity(expectedToolText: string) {
+    const expandTools = { read: "Read ${input.filePath}: ${output}" };
+    const original = readSessionChunk(sessionId, 10_000, 1, 10, { expandTools });
+    const captured = readSessionChunk(sessionId, 10_000, 1, 10, {
+        expandTools,
+        captureInputDigests: true,
+    });
+    expect(original.text).toContain(expectedToolText);
+    expect(captured.text).toBe(original.text);
+    // The upper bound is exclusive: the chunk does not contain message 10.
+    expect(captured.inputDigests?.size).toBe(9);
+    expect(captured.inputDigests?.has(4)).toBe(true);
+}
+
+it.each([
+    "unchanged input",
+    "same-length edit",
+])("OpenCode 1 incremental publication with %s", async (change) => {
+    const edit = change === "same-length edit";
+    const temp = createTestTempDir("publication-v1-");
+    const path = join(temp.dir, "opencode.db");
+    const previousPath = process.env.OPENCODE_DB;
+    writeOpenCodeV1FixtureStore(path, [{ sessionId, turns: 10 }]);
+    const raw = new Database(path);
+    const db = new Database(":memory:");
+    try {
+        setHarness("opencode");
+        process.env.OPENCODE_DB = path;
+        resetOpenCodeDbPathStateForTesting();
+        closeReadOnlySessionDb();
+        initializeDatabase(db);
+        expect(await prepareRawSessionOrdinals(sessionId)).toBe(true);
+        expectDigestCaptureParity("Read /src/File2.kt: xxxx");
+        let edits = 0;
+        const { executor, prompts } = historianExecutor(
+            () => {
+                if (!edit) return;
+                edits = raw
+                    .prepare("UPDATE part SET data = ? WHERE id = ?")
+                    .run(
+                        JSON.stringify({ type: "text", text: "reply! 2" }),
+                        `${sessionId}-a000002-p2`,
+                    ).changes;
+            },
+            "full",
+            "opencode",
+        );
+        startCompartmentAgent({
+            client: undefined as never,
+            db,
+            sessionId,
+            directory: temp.dir,
+            historianChunkTokens: 10_000,
+            hiddenCompletionExecutor: executor,
+            forceDrainQuota: true,
+        });
+        await getActiveCompartmentRun(sessionId)?.promise;
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).toContain("answer 2");
+        expect(edits).toBe(edit ? 1 : 0);
+        expect(getCompartments(db, sessionId)).toHaveLength(edit ? 0 : 1);
+    } finally {
+        closeReadOnlySessionDb();
+        if (previousPath === undefined) delete process.env.OPENCODE_DB;
+        else process.env.OPENCODE_DB = previousPath;
+        resetOpenCodeDbPathStateForTesting();
+        _resetHarnessForTesting();
+        db.close();
+        raw.close();
+        temp.cleanup();
+    }
+});
+
 describe("OpenCode 2 history publication", () => {
     beforeEach(() => setHarness("opencode2"));
     afterEach(() => _resetHarnessForTesting());
+
+    it("preserves rendered tool calls with digest capture", () =>
+        withStore(async () => expectDigestCaptureParity(`Read config.ts: ${originalResult}`)));
+
+    it("refuses to capture digests with expansion disabled", () => {
+        expect(() =>
+            readSessionChunk(sessionId, 10_000, 1, 10, {
+                expand: false,
+                captureInputDigests: true,
+            }),
+        ).toThrow("Historian input digests require tool expansion");
+    });
+
+    it("yields between pages of the bounded history visitor", () =>
+        withStore(async () => {
+            let turnRan = false;
+            await visitRawSessionMessagesAsync(
+                sessionId,
+                1,
+                4,
+                ({ ordinal }) => {
+                    if (ordinal === 2)
+                        setImmediate(() => {
+                            turnRan = true;
+                        });
+                    if (ordinal === 3) expect(turnRan).toBe(true);
+                    return true;
+                },
+                { pageSize: 2, yieldBetweenPages: true },
+            );
+            expect(turnRan).toBe(true);
+        }));
+
+    it.each(["full", "range"] as const)("counts the third mismatched %s rebuild", (kind) =>
+        withStore(async (fixture) => {
+            const { deps, edit } = fixture;
+            const previous = seedPublishedHistory(fixture);
+            const options = kind === "range" ? { range: { start: 3, end: 6 } } : {};
+            for (const [index, text] of [sameLengthText, editedText, originalText].entries()) {
+                const { executor } = historianExecutor(() => {
+                    edit(text);
+                });
+                const result = await executeContextRecompWithResult(
+                    { ...deps, hiddenCompletionExecutor: executor },
+                    options,
+                );
+                expect(result.message).toContain(index === 2 ? "Failed" : "Deferred");
+                expect(getHistorianFailureState(deps.db, sessionId).failureCount).toBe(
+                    index === 2 ? 1 : 0,
+                );
+                expect(getCompartments(deps.db, sessionId)).toEqual(previous);
+                expect(getRecompStaging(deps.db, sessionId)).toBeNull();
+            }
+        }));
 
     describe.each(changes)("with %s", (change) => {
         const rejects =
