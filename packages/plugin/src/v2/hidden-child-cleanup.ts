@@ -3,6 +3,7 @@ import { isSessionNotFound } from "./hidden-child-native";
 
 const PREFIX = "opencode2_hidden_children:";
 const COMPLETE = "opencode2_hidden_children_cleanup_complete";
+const PAGE_SIZE = 25;
 
 type LegacyRecord = {
     active?: Record<string, { id: string }>;
@@ -21,7 +22,7 @@ export async function cleanupLegacyHiddenChildren(
     if (db.prepare("SELECT 1 FROM schema_migrations_meta WHERE key = ?").get(COMPLETE)) return;
     const pattern = `${PREFIX}*`;
     const page = db.prepare(
-        "SELECT key, value FROM schema_migrations_meta WHERE key GLOB ? AND key > ? ORDER BY key LIMIT 25",
+        "SELECT key, value FROM schema_migrations_meta WHERE key GLOB ? AND key > ? ORDER BY key LIMIT ?",
     );
     let remaining = options.limit ?? 25;
     let retainedReadable = false;
@@ -117,15 +118,15 @@ export async function cleanupLegacyHiddenChildren(
                 return;
             break;
         }
-        const rows = page.all(pattern, after) as Array<{ key: string; value: string }>;
-        if (rows.length === 0) break;
+        const rows = page.all(pattern, after, PAGE_SIZE) as Array<{ key: string; value: string }>;
         for (const row of rows) {
-            if (remaining <= 0 || now() >= deadline) return;
+            if (now() >= deadline) return;
             if (!(await cleanRecord(row))) return;
             after = row.key;
         }
+        if (rows.length < PAGE_SIZE) break;
     }
-    if (!retainedReadable && now() < deadline)
+    if (!retainedReadable)
         db.prepare(
             "INSERT OR IGNORE INTO schema_migrations_meta (key, value) VALUES (?, 'true')",
         ).run(COMPLETE);
