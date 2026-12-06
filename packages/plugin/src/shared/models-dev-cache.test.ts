@@ -627,7 +627,38 @@ describe("models-dev-cache (SDK-only)", () => {
             }
         });
 
-        test("logs each rejected catalog value once, with its replacement limit", async () => {
+        test("summarizes catalog issues once per changed refresh without naming the rows", async () => {
+            const logs = spyOn(logger, "sessionLog");
+            const models = {
+                high: { limit: { context: 10_000_001, input: 19_999 } },
+                zero: { limit: { context: 0 } },
+                low: { limit: { context: 8192 } },
+            };
+            const refresh = (rows: typeof models) =>
+                refreshModelLimitsFromApi(makeClient([{ id: "summary-catalog", models: rows }]));
+            const messages = () => logs.mock.calls.map(([, message]) => message);
+            const summary =
+                "models-dev-cache: catalog refresh found 3 values outside [20000, 10000000] and 1 with no window (nonpositive or nonfinite)";
+            try {
+                await refresh(models);
+                expect(messages().filter((message) => message.includes("catalog refresh"))).toEqual(
+                    [summary],
+                );
+                expect(messages().some((message) => message.includes("summary-catalog/"))).toBe(
+                    false,
+                );
+                await refresh({ low: models.low, zero: models.zero, high: models.high });
+                expect(messages().filter((message) => message === summary)).toHaveLength(1);
+
+                // Changing a value must be noticed even when the counts match.
+                await refresh({ ...models, low: { limit: { context: 8193 } } });
+                expect(messages().filter((message) => message === summary)).toHaveLength(2);
+            } finally {
+                logs.mockRestore();
+            }
+        });
+
+        test("logs each rejected catalog value once when its model is resolved", async () => {
             const logs = spyOn(logger, "sessionLog");
             const client = makeClient([
                 {
@@ -644,16 +675,81 @@ describe("models-dev-cache (SDK-only)", () => {
                     .filter((message) => message.includes("models-dev-cache: rejected"));
             try {
                 await refreshModelLimitsFromApi(client);
-                expect(resolveContextLimit("test-catalog", "rejected-both-fields")).toBe(200_000);
-                expect(resolveContextLimit("test-catalog", "alternate-input")).toBe(70_000);
+                expect(rejectionLines()).toEqual([]);
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    expect(resolveContextLimit("test-catalog", "rejected-both-fields")).toBe(
+                        200_000,
+                    );
+                    expect(resolveContextLimit("test-catalog", "alternate-input")).toBe(70_000);
+                }
                 expect(rejectionLines()).toEqual([
-                    "models-dev-cache: rejected catalog limit.context 10000001 for test-catalog/rejected-both-fields; this source gives 200000 instead",
-                    "models-dev-cache: rejected catalog limit.input 19999 for test-catalog/rejected-both-fields; this source gives 200000 instead",
-                    "models-dev-cache: rejected catalog limit.context 10000001 for test-catalog/alternate-input; this source gives 70000 instead",
+                    "models-dev-cache: rejected catalog limit.context 10000001 for test-catalog/rejected-both-fields; using 200000 instead",
+                    "models-dev-cache: rejected catalog limit.input 19999 for test-catalog/rejected-both-fields; using 200000 instead",
+                    "models-dev-cache: rejected catalog limit.context 10000001 for test-catalog/alternate-input; using 70000 instead",
                 ]);
                 clearModelsDevCache();
                 await refreshModelLimitsFromApi(client);
+                expect(resolveContextLimit("test-catalog", "rejected-both-fields")).toBe(200_000);
                 expect(rejectionLines()).toHaveLength(3);
+            } finally {
+                logs.mockRestore();
+            }
+        });
+
+        test("logs explicit no-window values once when their model is resolved", async () => {
+            const logs = spyOn(logger, "sessionLog");
+            try {
+                const values = [0, -1, NaN, Infinity];
+                await refreshModelLimitsFromApi(
+                    makeClient([
+                        {
+                            id: "missing-window",
+                            models: Object.fromEntries(
+                                values.map((value) => [
+                                    `m-${value}`,
+                                    { limit: { context: value } },
+                                ]),
+                            ),
+                        },
+                    ]),
+                );
+                const lines = () =>
+                    logs.mock.calls
+                        .map(([, message]) => message)
+                        .filter((message) => message.includes("missing-window/"));
+                expect(lines()).toEqual([]);
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    for (const value of values) {
+                        expect(resolveContextLimit("missing-window", `m-${value}`)).toBe(200_000);
+                    }
+                }
+                expect(lines()).toEqual(
+                    values.map(
+                        (value) =>
+                            `models-dev-cache: catalog gives no window for missing-window/m-${value} (catalog limit.context ${value}); using 200000`,
+                    ),
+                );
+            } finally {
+                logs.mockRestore();
+            }
+        });
+
+        test("logs nothing about an accepted model or an outdated rejection", async () => {
+            const logs = spyOn(logger, "sessionLog");
+            const refresh = (context: number) =>
+                refreshModelLimitsFromApi(
+                    makeClient([{ id: "accepted-catalog", models: { m: { limit: { context } } } }]),
+                );
+            try {
+                await refresh(10_000_001);
+                await refresh(70_000);
+                const callsBeforeResolve = logs.mock.calls.length;
+                expect(resolveContextLimit("accepted-catalog", "m")).toBe(70_000);
+                expect(
+                    logs.mock.calls
+                        .slice(callsBeforeResolve)
+                        .filter(([, message]) => message.startsWith("models-dev-cache:")),
+                ).toEqual([]);
             } finally {
                 logs.mockRestore();
             }
@@ -703,7 +799,7 @@ describe("models-dev-cache (SDK-only)", () => {
     });
 
     describe("persisted cache (cold start)", () => {
-        test("logs a rejected persisted context with the trusted legacy limit", async () => {
+        test("remembers a rejected persisted context until the model is resolved", async () => {
             const logs = spyOn(logger, "sessionLog");
             try {
                 await refreshModelLimitsFromApi(makeClient([{ id: "fixture", models: {} }]));
@@ -718,10 +814,18 @@ describe("models-dev-cache (SDK-only)", () => {
                     }),
                 );
                 clearModelsDevCache();
+                expect(getSdkContextLimit("offline", "example")).toBe(90_000);
+                expect(
+                    logs.mock.calls.some(
+                        ([, message]) =>
+                            message.startsWith("models-dev-cache:") &&
+                            message.includes("offline/example"),
+                    ),
+                ).toBe(false);
                 expect(resolveContextLimit("offline", "example")).toBe(90_000);
                 expect(logs).toHaveBeenCalledWith(
                     "global",
-                    "models-dev-cache: rejected persisted contextLimit 10000001 for offline/example; this source gives 90000 instead",
+                    "models-dev-cache: rejected persisted contextLimit 10000001 for offline/example; using 90000 instead",
                 );
             } finally {
                 logs.mockRestore();

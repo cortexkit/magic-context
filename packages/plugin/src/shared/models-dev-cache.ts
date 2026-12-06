@@ -65,35 +65,77 @@ export function logRejectedModelLimit(
     field: string,
     value: number | undefined,
     fallback: number | undefined,
+    kind: "window" | "output" = "window",
 ): void {
     if (typeof value !== "number") return;
     const key = `${modelKey}|${value}`;
     if (rejectedModelLimitsSeen.has(key)) return;
     rejectedModelLimitsSeen.add(key);
+    if (kind === "window" && !isFinitePositive(value)) {
+        sessionLog(
+            "global",
+            `models-dev-cache: catalog gives no window for ${modelKey} (${field} ${value}); using ${fallback ?? "no usable limit"}`,
+        );
+        return;
+    }
     sessionLog(
         "global",
-        `models-dev-cache: rejected ${field} ${value} for ${modelKey}; this source gives ${fallback ?? "no usable limit"} instead`,
+        `models-dev-cache: rejected ${field} ${value} for ${modelKey}; using ${fallback ?? "no usable limit"} instead`,
     );
 }
 
-type RejectedCatalogLimit = [modelKey: string, field: string, value: number];
+type CatalogLimitIssues = Map<string, Map<string, number>>;
+let catalogLimitIssues: CatalogLimitIssues = new Map();
+let lastRefreshedLimitIssues = catalogLimitIssues;
 
-function collectRejectedCatalogLimit(
-    rejected: RejectedCatalogLimit[],
+function rememberCatalogLimitIssue(
+    issues: CatalogLimitIssues,
     modelKey: string,
     field: string,
     value: number | undefined,
 ): void {
-    if (typeof value === "number" && !isSaneLimit(value)) rejected.push([modelKey, field, value]);
+    if (typeof value !== "number" || isSaneLimit(value)) return;
+    const fields = issues.get(modelKey) ?? new Map<string, number>();
+    fields.set(field, value);
+    issues.set(modelKey, fields);
 }
 
-function logRejectedCatalogLimits(rejected: RejectedCatalogLimit[]): void {
-    for (const [key, field, value] of rejected) {
-        const slash = key.indexOf("/");
-        const limit =
-            slash < 0 ? undefined : getSdkContextLimit(key.slice(0, slash), key.slice(slash + 1));
-        logRejectedModelLimit(key, field, value, limit ?? DEFAULT_CONTEXT_LIMIT);
+function replaceCatalogLimitIssues(issues: CatalogLimitIssues): void {
+    let changed = issues.size !== lastRefreshedLimitIssues.size;
+    let outOfRange = 0;
+    let noWindow = 0;
+    for (const [key, fields] of issues) {
+        const previous = lastRefreshedLimitIssues.get(key);
+        if (previous?.size !== fields.size) changed = true;
+        for (const [field, value] of fields) {
+            if (isFinitePositive(value)) outOfRange++;
+            else noWindow++;
+            if (!Object.is(previous?.get(field), value)) changed = true;
+        }
     }
+    lastRefreshedLimitIssues = catalogLimitIssues = issues;
+    if (!changed) return;
+    sessionLog(
+        "global",
+        `models-dev-cache: catalog refresh found ${outOfRange} values outside [${MIN_SANE_LIMIT}, ${MAX_SANE_LIMIT}] and ${noWindow} with no window (nonpositive or nonfinite)`,
+    );
+}
+
+/** Report catalog issues only after the active model's effective window is known. */
+export function logCatalogModelLimitIssues(
+    providerID: string,
+    modelID: string,
+    fallback: number | undefined,
+): void {
+    const key = `${providerID}/${modelID}`;
+    const exact = catalogLimitIssues.get(key);
+    const fields =
+        exact ??
+        (apiCache?.has(key)
+            ? undefined
+            : lookupMetadataWithTagFallback(catalogLimitIssues, providerID, modelID));
+    if (!fields) return;
+    for (const [field, value] of fields) logRejectedModelLimit(key, field, value, fallback);
 }
 
 export type OutputReserveConfig = number | { default: number; [modelKey: string]: number };
@@ -199,16 +241,16 @@ function loadPersistedApiCacheOnce(): void {
               }
         >;
         const map = new Map<string, CachedModelMetadata>();
-        const rejected: RejectedCatalogLimit[] = [];
+        const issues: CatalogLimitIssues = new Map();
         for (const [key, persisted] of Object.entries(obj)) {
             const limit = typeof persisted === "number" ? persisted : persisted.limit;
             const contextLimit = typeof persisted === "number" ? undefined : persisted.contextLimit;
             const inputLimit = typeof persisted === "number" ? undefined : persisted.inputLimit;
             const outputLimit = typeof persisted === "number" ? undefined : persisted.outputLimit;
             const vision = typeof persisted === "number" ? false : persisted.vision === true;
-            collectRejectedCatalogLimit(rejected, key, "persisted limit", limit);
-            collectRejectedCatalogLimit(rejected, key, "persisted contextLimit", contextLimit);
-            collectRejectedCatalogLimit(rejected, key, "persisted inputLimit", inputLimit);
+            rememberCatalogLimitIssue(issues, key, "persisted limit", limit);
+            rememberCatalogLimitIssue(issues, key, "persisted contextLimit", contextLimit);
+            rememberCatalogLimitIssue(issues, key, "persisted inputLimit", inputLimit);
             if (isSaneLimit(contextLimit) || isSaneLimit(limit)) {
                 map.set(key, {
                     limit: isSaneLimit(limit) ? limit : undefined,
@@ -226,7 +268,7 @@ function loadPersistedApiCacheOnce(): void {
                 `models-dev-cache: seeded ${map.size} entries from persisted cache (cold start)`,
             );
         }
-        logRejectedCatalogLimits(rejected);
+        catalogLimitIssues = issues;
     } catch {
         // No persisted cache yet, or unreadable — fall through to file/SDK.
     }
@@ -555,7 +597,7 @@ async function refreshModelLimitsOnce(
         }
 
         const map = new Map<string, CachedModelMetadata>();
-        const rejected: RejectedCatalogLimit[] = [];
+        const issues: CatalogLimitIssues = new Map();
         const hints = new Map<string, ModelLimit | null>();
         const modeHints = new Map<string, ModelLimit | null>();
         for (const entry of providers) {
@@ -572,18 +614,13 @@ async function refreshModelLimitsOnce(
             if (!p?.id || !p.models || typeof p.models !== "object") continue;
             for (const [modelId, model] of Object.entries(p.models)) {
                 const key = `${p.id}/${modelId}`;
-                collectRejectedCatalogLimit(
-                    rejected,
+                rememberCatalogLimitIssue(
+                    issues,
                     key,
                     "catalog limit.context",
                     model?.limit?.context,
                 );
-                collectRejectedCatalogLimit(
-                    rejected,
-                    key,
-                    "catalog limit.input",
-                    model?.limit?.input,
-                );
+                rememberCatalogLimitIssue(issues, key, "catalog limit.input", model?.limit?.input);
                 setCachedModelMetadata(map, key, model, merge);
                 if (key === draftOnlyModelKey) continue;
                 const hint = belowFloorProducerHint(model?.limit) ?? null;
@@ -618,7 +655,7 @@ async function refreshModelLimitsOnce(
         // Persist the freshly-resolved (sane-filtered) limits so the next process
         // cold-starts with the real values instead of the 128k default.
         persistApiCache();
-        logRejectedCatalogLimits(rejected);
+        replaceCatalogLimitIssues(issues);
 
         const size = apiCache?.size ?? 0;
         if (previousSize === null) {
@@ -681,7 +718,13 @@ export function useV2DraftModelLimits(
     if (draft.input === undefined)
         logRejectedModelLimit(key, "selected model limit.input", limit?.input, fallback);
     if (typeof limit?.output === "number" && limit.output > MAX_SANE_LIMIT) {
-        logRejectedModelLimit(key, "selected model limit.output", limit.output, merged.output);
+        logRejectedModelLimit(
+            key,
+            "selected model limit.output",
+            limit.output,
+            merged.output,
+            "output",
+        );
     }
     if (!usable) return false;
 
@@ -883,11 +926,11 @@ export function getSdkInputLimit(providerID: string, modelID: string): number | 
  * Strategy: exact match first (never collapses a legitimately-tagged model),
  * then retry once with the last `:tag` segment stripped.
  */
-function lookupMetadataWithTagFallback(
-    cache: Map<string, CachedModelMetadata> | null,
+function lookupMetadataWithTagFallback<T>(
+    cache: ReadonlyMap<string, T> | null,
     providerID: string,
     modelID: string,
-): CachedModelMetadata | undefined {
+): T | undefined {
     if (!cache) return undefined;
     const exact = cache.get(`${providerID}/${modelID}`);
     if (exact) return exact;
@@ -902,6 +945,7 @@ function lookupMetadataWithTagFallback(
 /** Clear in-memory caches (for testing and the regression-recovery refetch). */
 export function clearModelsDevCache(): void {
     apiCache = null;
+    catalogLimitIssues = new Map();
     producerHints.clear();
     producerModeHints.clear();
     v2DraftModelLimits.clear();

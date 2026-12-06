@@ -40,8 +40,17 @@ describe("resolvePiUsableContextLimit", () => {
 					resolvePiUsableContextLimit({
 						model: {
 							provider: "pi-catalog",
-							id: "no-window",
+							id: "below-floor",
 							contextWindow: 15_999,
+						},
+					}),
+				).toBeUndefined();
+				expect(
+					resolvePiUsableContextLimit({
+						model: {
+							provider: "pi-catalog",
+							id: "no-window",
+							contextWindow: 0,
 						},
 					}),
 				).toBeUndefined();
@@ -49,10 +58,15 @@ describe("resolvePiUsableContextLimit", () => {
 			expect(
 				logs.mock.calls
 					.map(([, message]) => message)
-					.filter((message) => message.includes("models-dev-cache: rejected")),
+					.filter(
+						(message) =>
+							message.startsWith("models-dev-cache:") &&
+							message.includes("pi-catalog/"),
+					),
 			).toEqual([
-				"models-dev-cache: rejected reported contextWindow 10000001 for pi-catalog/alternate-window; this source gives 16000 instead",
-				"models-dev-cache: rejected catalog contextWindow 15999 for pi-catalog/no-window; this source gives no usable limit instead",
+				"models-dev-cache: rejected reported contextWindow 10000001 for pi-catalog/alternate-window; using 16000 instead",
+				"models-dev-cache: rejected catalog contextWindow 15999 for pi-catalog/below-floor; using no usable limit instead",
+				"models-dev-cache: catalog gives no window for pi-catalog/no-window (catalog contextWindow 0); using no usable limit",
 			]);
 		} finally {
 			logs.mockRestore();

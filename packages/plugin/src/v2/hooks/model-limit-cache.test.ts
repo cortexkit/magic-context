@@ -177,18 +177,19 @@ describe("OpenCode 2 usage limit refresh", () => {
 
             for (let attempt = 0; attempt < 2; attempt++) {
                 expect(useV2DraftModelLimits("q", "other", { context: 10_000_001 })).toBe(true);
-                expect(useV2DraftModelLimits("q", "no-window", { context: 10_000_001 })).toBe(
-                    false,
-                );
+                expect(useV2DraftModelLimits("q", "no-window", { context: 0 })).toBe(false);
             }
             expect(getSdkContextLimit("q", "other")).toBe(170_000);
             expect(
                 logs.mock.calls
                     .map(([, message]) => message)
-                    .filter((message) => message.includes("models-dev-cache: rejected")),
+                    .filter(
+                        (message) =>
+                            message.includes("models-dev-cache:") && message.includes("q/"),
+                    ),
             ).toEqual([
-                "models-dev-cache: rejected selected model limit.context 10000001 for q/other; this source gives 170000 instead",
-                "models-dev-cache: rejected selected model limit.context 10000001 for q/no-window; this source gives no usable limit instead",
+                "models-dev-cache: rejected selected model limit.context 10000001 for q/other; using 170000 instead",
+                "models-dev-cache: catalog gives no window for q/no-window (selected model limit.context 0); using no usable limit",
             ]);
         } finally {
             logs.mockRestore();

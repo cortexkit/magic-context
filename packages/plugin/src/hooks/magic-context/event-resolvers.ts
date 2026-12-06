@@ -20,6 +20,7 @@ import {
     getSdkContextLimit,
     getSdkWindowGeometry,
     isSaneLimit,
+    logCatalogModelLimitIssues,
 } from "../../shared/models-dev-cache";
 import { applyProvenInputFloor, hasTrustedAbsoluteWall } from "../../shared/window-geometry";
 import { resolveOpenCodeProvenInputFloor } from "./opencode-proven-floor";
@@ -165,20 +166,26 @@ export function resolveContextLimit(
                   detectedLimitProvenance,
               })
             : undefined;
-    const resolved = fromModelsDev ?? detected ?? DEFAULT_CONTEXT_LIMIT;
-    if (detected !== undefined) return resolved;
-    const provenLimit = modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey);
-    if (!isSaneLimit(provenLimit)) return resolved;
-    const geometry = resolveContextWindowGeometry(providerID, modelID, ctx);
-    if (ctx?.reservation !== "none" && geometry) return geometry.usableSoft;
-    if (
-        geometry &&
-        hasTrustedAbsoluteWall(geometry) &&
-        provenLimit > geometry.derivation.absoluteWall
-    ) {
-        return resolved;
+    let resolved = fromModelsDev ?? detected ?? DEFAULT_CONTEXT_LIMIT;
+    if (detected === undefined) {
+        const provenLimit = modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey);
+        if (isSaneLimit(provenLimit)) {
+            const geometry = resolveContextWindowGeometry(providerID, modelID, ctx);
+            if (ctx?.reservation !== "none" && geometry) {
+                resolved = geometry.usableSoft;
+            } else if (
+                !geometry ||
+                !hasTrustedAbsoluteWall(geometry) ||
+                provenLimit <= geometry.derivation.absoluteWall
+            ) {
+                resolved = Math.max(resolved, provenLimit);
+            }
+        }
     }
-    return Math.max(resolved, provenLimit);
+    // Display-only native usage can still use the raw, unreserved denominator.
+    if (providerID && modelID && ctx?.reservation !== "none")
+        logCatalogModelLimitIssues(providerID, modelID, resolved);
+    return resolved;
 }
 
 /**

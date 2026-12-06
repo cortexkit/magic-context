@@ -76,10 +76,11 @@ import type { ContextUsage, SessionMeta } from "../../features/magic-context/typ
 import type { PluginContext } from "../../plugin/types";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { getErrorMessage } from "../../shared/error-message";
+import { getHarness } from "../../shared/harness";
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import { sessionLog } from "../../shared/logger";
 import type { ModelInput } from "../../shared/model-resolution";
-import { getSdkContextLimit } from "../../shared/models-dev-cache";
+import { getSdkContextLimit, logCatalogModelLimitIssues } from "../../shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
 import type { PromptSurfaceRuntime } from "../../shared/prompt-surface-runtime";
 import { isTransientSqliteError, withoutSqliteTransformPass } from "../../shared/sqlite";
@@ -2157,6 +2158,15 @@ export function createTransform(deps: TransformDeps) {
                 : contextUsageEarly.percentage > 0
                   ? contextUsageEarly.inputTokens / (contextUsageEarly.percentage / 100)
                   : undefined;
+        // OpenCode 2 can reach the selected model's first pass without a usage
+        // reading, so the ordinary context-limit resolver may not have run yet.
+        if (modelForBudget && getHarness() === "opencode2") {
+            logCatalogModelLimitIssues(
+                modelForBudget.providerID,
+                modelForBudget.modelID,
+                thresholdContextLimit,
+            );
+        }
         const executeThresholdDetail = resolveExecuteThresholdDetail(
             deps.executeThresholdPercentage ?? 65,
             currentModelKeyForBoundary,

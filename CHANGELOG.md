@@ -21,7 +21,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Wh
 
 ## Unreleased
 
-- OpenCode could compact sessions far too early when a model advertised a context window above 3 million tokens. OpenCode and Pi now accept catalog windows up to 10 million tokens and log discarded limits with the model and the fallback. On a model with a usable window of 4,194,304 tokens, the default 65% threshold starts compaction near 2.7 million tokens. Set `execute_threshold_tokens` if you want compaction to start earlier.
+- OpenCode could compact sessions far too early when a model advertised a context window above 3 million tokens. OpenCode and Pi now accept catalog windows up to 10 million tokens and explain which fallback applies when the model in use reports an invalid window. When a model advertises 4,194,304 tokens for both context and output in a shared window, Magic Context reserves a quarter for output, leaving 3,145,728 usable tokens and putting the default 65% compaction threshold near 2.04 million tokens. Set `execute_threshold_tokens` if you want compaction to start earlier.
 
 - OMP WebSocket continuations reuse the LKG root bookkeeping projection, avoiding false refusals when only `completedAt` or `contextSnapshot` changes; nested tool arguments remain part of history identity.
 
