@@ -1,0 +1,553 @@
+// A change to bytes already sent that was saved without a served request
+// carrying it (a /ctx-flush before a restart, or a rebuilding pass refused
+// after its pipeline saved the change) must never be replayed in front of
+// signed thinking produced before it. The saved-change record
+// (storage-unserved-rewrite.ts) makes the next main pass a rebuild: it removes
+// the kept signed thinking, reports the rewrite, and the request after it is a
+// plain cache hit.
+//
+// Oracle: the reply carrying SIGNED REASONING was produced after `birth`, the
+// request served just before it. Any later request that still carries that
+// thinking must serve exactly `birth`'s provider-visible messages in front of
+// the reply (thinking parts aside). A request that changes them and keeps the
+// thinking is what Anthropic rejects on a prefix-bound model.
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { insertMemory } from "@magic-context/core/features/magic-context/memory";
+import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
+import {
+	getTagsBySession,
+	queuePendingOp,
+} from "@magic-context/core/features/magic-context/storage";
+import { bumpProjectMemoryEpoch } from "@magic-context/core/features/magic-context/storage-project-state";
+import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
+import * as savedChangeRecord from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
+import { dropSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import {
+	fixture,
+	type Message,
+	opus,
+	runCleanups,
+} from "./__tests__/kept-call-fixture";
+import { __test } from "./context-handler";
+import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
+
+afterEach(runCleanups);
+
+const { readUnservedRewrite, raiseRewriteEpoch } = savedChangeRecord;
+const SIGNED = "SIGNED REASONING";
+let clock = Date.now() - 1_000_000;
+const t = () => clock++;
+
+const user = (text: string): Message => ({
+	role: "user",
+	timestamp: t(),
+	content: [{ type: "text", text }],
+});
+const signedReply = (): Message =>
+	assistantMessage("answer", t(), {
+		api: opus.api,
+		provider: opus.provider,
+		model: opus.id,
+		usage: heavyReasoningUsage(),
+		content: [
+			{ type: "thinking", thinking: SIGNED, thinkingSignature: "sig-probe" },
+			{ type: "text", text: "answer" },
+		],
+	}) as Message;
+const plainAssistant = (text: string): Message =>
+	assistantMessage(text, t(), {
+		api: opus.api,
+		provider: opus.provider,
+		model: opus.id,
+	}) as Message;
+function toolArc(
+	id: string,
+	name: string,
+	args: Record<string, unknown>,
+	output: string,
+): Message[] {
+	const call = assistantMessage("", t(), {
+		api: opus.api,
+		provider: opus.provider,
+		model: opus.id,
+		stopReason: "toolUse",
+		content: [{ type: "toolCall", id, name, arguments: args }],
+	}) as Message;
+	const result: Message = {
+		role: "toolResult",
+		toolCallId: id,
+		toolName: name,
+		content: [{ type: "text", text: output }],
+		isError: false,
+		timestamp: t(),
+	};
+	return [call, result];
+}
+
+type Part = Record<string, unknown>;
+const visiblePart = (part: Part): string | null => {
+	if (part.type === "thinking" || part.type === "redacted_thinking") return null;
+	if (part.type === "text") return `text:${String(part.text)}`;
+	if (part.type === "toolCall")
+		return `call:${String(part.id)}:${String(part.name)}:${JSON.stringify(part.arguments)}`;
+	if (part.type === "image")
+		return `image:${String(part.mimeType)}:${String(part.data).length}`;
+	return JSON.stringify(part);
+};
+const visible = (message: Message): string => {
+	const content = message.content;
+	const parts =
+		typeof content === "string"
+			? [`text:${content}`]
+			: Array.isArray(content)
+				? (content as Part[]).flatMap((part) => {
+						const v = visiblePart(part);
+						return v === null ? [] : [v];
+					})
+				: [];
+	return JSON.stringify({
+		role: message.role,
+		toolCallId: message.toolCallId,
+		parts,
+	});
+};
+const hasSigned = (message: Message) =>
+	message.role === "assistant" &&
+	Array.isArray(message.content) &&
+	(message.content as Part[]).some(
+		(part) => part.type === "thinking" && part.thinking === SIGNED,
+	);
+
+/** Null when the request is valid for the signed block; else what changed. */
+function bindingProblem(birth: Message[], now: Message[]): string | null {
+	const index = now.findIndex(hasSigned);
+	if (index < 0) return null;
+	const before = now.slice(0, index).map(visible);
+	const born = birth.map(visible);
+	if (before.length !== born.length)
+		return `prefix has ${before.length} messages, birth had ${born.length}`;
+	for (let i = 0; i < born.length; i++)
+		if (before[i] !== born[i])
+			return `message ${i} changed: ${born[i]?.slice(0, 120)} -> ${before[i]?.slice(0, 120)}`;
+	return null;
+}
+
+type Fixture = ReturnType<typeof fixture>;
+type Mode = "control" | "refused" | "lkg" | "restart";
+interface Lane {
+	name: string;
+	prefix: () => Message[];
+	options?: Record<string, unknown>;
+	omp?: boolean;
+	/** Runs after the warm pass and before the executing pass. */
+	prepare?: (f: Fixture, session: string) => Promise<void>;
+	executingPercent?: number;
+	/** Messages after the prefix; default: the signed reply, then a new user turn. */
+	tail?: () => Message[];
+	/** The lane saves a change to served bytes before the executing pass serves it. */
+	saves?: boolean;
+}
+
+interface Served {
+	label: string;
+	messages: Message[];
+	/** The pipeline's rewrite report, or undefined when no pipeline ran (a replay). */
+	bust: boolean | undefined;
+}
+
+/** One pass; the pipeline's report is read only when this pass produced one. */
+async function serve(
+	f: Fixture,
+	label: string,
+	percent: number,
+	input: Message[],
+): Promise<Served> {
+	const before = f.results.length;
+	const messages = await f.pass(percent, input);
+	const bust =
+		f.results.length > before
+			? (f.results.at(-1) as { bustedThisPass?: boolean }).bustedThisPass
+			: undefined;
+	return { label, messages, bust };
+}
+
+const owed = (f: Fixture, session: string) =>
+	readUnservedRewrite(f.db, session).owed;
+const counters = (f: Fixture, session: string) => {
+	const state = readUnservedRewrite(f.db, session);
+	return { rewriteEpoch: state.rewriteEpoch, servedEpoch: state.servedEpoch };
+};
+
+/**
+ * The first served request whose provider-visible bytes differ from the
+ * request served before the event must report the rewrite, and the request
+ * after it must be a plain cache hit: the same bytes, no rewrite reported.
+ */
+function rewriteThenCacheHit(warm: Message[], served: Served[]): string[] {
+	const problems: string[] = [];
+	const warmVisible = JSON.stringify(warm.map(visible));
+	const index = served.findIndex(
+		(request) => JSON.stringify(request.messages.map(visible)) !== warmVisible,
+	);
+	if (index < 0) return problems;
+	const changed = served[index] as Served;
+	if (changed.bust !== true)
+		problems.push(`${changed.label}: changed bytes without reporting a rewrite`);
+	const next = served[index + 1];
+	if (next) {
+		if (JSON.stringify(next.messages) !== JSON.stringify(changed.messages))
+			problems.push(`${next.label}: not the same bytes as ${changed.label}`);
+		if (next.bust !== false)
+			problems.push(`${next.label}: reported a rewrite after the rewrite`);
+	}
+	return problems;
+}
+
+async function run(lane: Lane, mode: Mode) {
+	const session = `unserved-${lane.name}-${mode}`;
+	const prefix = lane.prefix();
+	const full = [
+		...prefix,
+		...(lane.tail ? lane.tail() : [signedReply(), user("LATEST")]),
+	];
+	const f = fixture(session, full, opus, lane.options ?? {}, lane.omp ?? false);
+	const problems: string[] = [];
+	// The reply is produced after this request.
+	const birth = await f.pass(0, prefix);
+	const warm = await f.pass(0, full);
+	const warmProblem = bindingProblem(birth, warm);
+	if (warmProblem) problems.push(`warm: ${warmProblem}`);
+	await lane.prepare?.(f, session);
+	const beforeEvent = counters(f, session);
+	if (mode === "restart") f.restart();
+	if (mode === "refused") dropSlot(session, "test-force-refusal");
+	if (mode === "refused" || mode === "lkg") f.failNextAfterPipeline();
+	const served: Served[] = [];
+	let refused = false;
+	try {
+		served.push(
+			await serve(f, "executing", lane.executingPercent ?? 90, full),
+		);
+	} catch {
+		refused = true;
+	}
+	const afterExecuting = counters(f, session);
+	const owedAfterExecuting = owed(f, session);
+	for (let i = 1; i <= 2; i++) served.push(await serve(f, `next ${i}`, 0, full));
+	for (const request of served) {
+		const problem = bindingProblem(birth, request.messages);
+		if (problem) problems.push(`${request.label}: ${problem}`);
+	}
+	problems.push(...rewriteThenCacheHit(warm, served));
+	if (owed(f, session)) problems.push("a release is still owed at the end");
+	return {
+		problems,
+		refused,
+		beforeEvent,
+		afterExecuting,
+		owedAfterExecuting,
+	};
+}
+
+function messageTag(f: Fixture, session: string, timestamp: number): number {
+	const tag = getTagsBySession(f.db, session).find(
+		(row) =>
+			row.type === "message" && row.messageId.startsWith(`entry-${timestamp}`),
+	);
+	if (!tag) throw new Error(`missing tag for entry-${timestamp}`);
+	return tag.tagNumber;
+}
+
+const BULK = "ROW value = compute(input, options); // generated line\n";
+
+function dropLane(name: string, flush: boolean, omp = false): Lane {
+	let target = 0;
+	return {
+		name,
+		omp,
+		saves: true,
+		prefix: () => {
+			const first = user("PLAIN DROP SOURCE");
+			target = first.timestamp as number;
+			return [first];
+		},
+		prepare: async (f, session) => {
+			queuePendingOp(f.db, session, messageTag(f, session, target), "drop");
+			if (flush) await f.flush();
+		},
+	};
+}
+
+/** The signed step is still open: a tool call whose result ends the request. */
+function openTurnTail(): Message[] {
+	const step = signedReply();
+	step.stopReason = "toolUse";
+	step.content = [
+		{ type: "thinking", thinking: SIGNED, thinkingSignature: "sig-probe" },
+		{ type: "toolCall", id: "open-1", name: "bash", arguments: { command: "ls" } },
+	];
+	return [
+		step,
+		{
+			role: "toolResult",
+			toolCallId: "open-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "a.ts" }],
+			isError: false,
+			timestamp: t(),
+		},
+	];
+}
+
+const lanes: Lane[] = [
+	{ ...dropLane("flushed-drop-open-turn", true), tail: openTurnTail },
+	dropLane("flushed-drop", true),
+	dropLane("flushed-drop-omp", true, true),
+	dropLane("queued-drop", false),
+	{
+		name: "emergency-tool-drop",
+		saves: true,
+		options: { protectedTags: 2, heuristics: {} },
+		executingPercent: 92,
+		prefix: () => [
+			user("run the big commands"),
+			...toolArc("big-1", "bash", { command: "seq 1" }, BULK.repeat(700)),
+			...toolArc("big-2", "bash", { command: "seq 2" }, BULK.repeat(700)),
+			...toolArc("big-3", "bash", { command: "seq 3" }, BULK.repeat(700)),
+			plainAssistant("done"),
+			user("continue"),
+		],
+	},
+	{
+		name: "memory-fold",
+		saves: true,
+		options: {
+			injection: { injectionBudgetTokens: 10_000, memoryEnabled: true },
+		},
+		prefix: () => [user("start the task")],
+		prepare: async (f) => {
+			const project = resolveProjectIdentity(process.cwd());
+			insertMemory(f.db, {
+				projectPath: project,
+				category: "USER_DIRECTIVES",
+				content: "Always use Bun for scripts",
+			} as never);
+			bumpProjectMemoryEpoch(f.db, project);
+		},
+	},
+];
+
+describe("a saved change no served request carried (Pi, Oh My Pi)", () => {
+	for (const lane of lanes)
+		for (const mode of ["control", "refused", "lkg", "restart"] as Mode[])
+			test(`${lane.name} ${mode}: no kept thinking behind the change; the rewrite is reported once`, async () => {
+				const result = await run(lane, mode);
+				expect(result.problems).toEqual([]);
+				if (lane.saves && (mode === "refused" || mode === "lkg")) {
+					// A refused pass leaves the debt and records nothing as served;
+					// a replay of the last good request changes neither number.
+					expect(result.owedAfterExecuting).toBe(true);
+					expect(result.afterExecuting.servedEpoch).toBe(
+						result.beforeEvent.servedEpoch,
+					);
+				}
+			}, 30_000);
+});
+
+/** A completed signed turn after one user message, as the lanes above use. */
+function signedSession(name: string, omp = false) {
+	const first = user("PLAIN DROP SOURCE");
+	const prefix = [first];
+	const full = [...prefix, signedReply(), user("LATEST")];
+	const session = `unserved-${name}`;
+	const f = fixture(session, full, opus, {}, omp);
+	return {
+		f,
+		session,
+		prefix,
+		full,
+		dropFirst: () =>
+			queuePendingOp(
+				f.db,
+				session,
+				messageTag(f, session, first.timestamp as number),
+				"drop",
+			),
+	};
+}
+
+describe("who raises and who records the saved-change counter (Pi)", () => {
+	test("/ctx-flush raises the counter when it saves a drop, and an empty flush raises nothing", async () => {
+		const s = signedSession("flush-raises");
+		await s.f.pass(0, s.prefix);
+		await s.f.pass(0, s.full);
+		const before = counters(s.f, s.session);
+		expect(owed(s.f, s.session)).toBe(false);
+		s.dropFirst();
+		await s.f.flush();
+		expect(counters(s.f, s.session).rewriteEpoch).toBe(before.rewriteEpoch + 1);
+		expect(owed(s.f, s.session)).toBe(true);
+		await s.f.flush();
+		expect(counters(s.f, s.session).rewriteEpoch).toBe(before.rewriteEpoch + 1);
+	});
+
+	test("a change saved by another writer while the pass runs stays owed after the pass is served", async () => {
+		const s = signedSession("concurrent-raise");
+		const birth = await s.f.pass(0, s.prefix);
+		await s.f.pass(0, s.full);
+		s.dropFirst();
+		await s.f.flush();
+		const entry = counters(s.f, s.session);
+		let raisedMidPass = false;
+		const restore = __test.setMutationGateObserverForTests(() => {
+			if (raisedMidPass) return;
+			raisedMidPass = true;
+			raiseRewriteEpoch(s.f.db, s.session);
+		});
+		let first: Served;
+		try {
+			first = await serve(s.f, "first", 0, s.full);
+		} finally {
+			restore();
+		}
+		expect(raisedMidPass).toBe(true);
+		// The pass records the value it read at entry, never the later one.
+		expect(counters(s.f, s.session)).toEqual({
+			rewriteEpoch: entry.rewriteEpoch + 1,
+			servedEpoch: entry.rewriteEpoch,
+		});
+		expect(owed(s.f, s.session)).toBe(true);
+		const second = await serve(s.f, "second", 0, s.full);
+		const third = await serve(s.f, "third", 0, s.full);
+		for (const request of [first, second, third])
+			expect(bindingProblem(birth, request.messages)).toBeNull();
+		expect(second.bust).toBe(true);
+		expect(third.bust).toBe(false);
+		expect(JSON.stringify(third.messages)).toBe(JSON.stringify(second.messages));
+		expect(owed(s.f, s.session)).toBe(false);
+	});
+
+	test("a death between serving and the record costs one more rewrite, never a wrong request", async () => {
+		const s = signedSession("death-before-record");
+		const birth = await s.f.pass(0, s.prefix);
+		await s.f.pass(0, s.full);
+		s.dropFirst();
+		await s.f.flush();
+		const record = spyOn(
+			savedChangeRecord,
+			"recordServedRewriteEpoch",
+		).mockImplementationOnce(() => {
+			throw new Error("the process ended before the record was written");
+		});
+		let first: Served;
+		try {
+			first = await serve(s.f, "first", 0, s.full);
+		} finally {
+			record.mockRestore();
+		}
+		expect(owed(s.f, s.session)).toBe(true);
+		const second = await serve(s.f, "second", 0, s.full);
+		const third = await serve(s.f, "third", 0, s.full);
+		for (const request of [first, second, third]) {
+			expect(bindingProblem(birth, request.messages)).toBeNull();
+			expect(request.messages.some(hasSigned)).toBe(false);
+		}
+		expect(first.bust).toBe(true);
+		expect(second.bust).toBe(true);
+		expect(third.bust).toBe(false);
+		expect(owed(s.f, s.session)).toBe(false);
+	});
+
+	test("a counter that cannot be read counts as owed: the pass rebuilds and repairs it", async () => {
+		const s = signedSession("unreadable-counter");
+		await s.f.pass(0, s.prefix);
+		const warm = await s.f.pass(0, s.full);
+		expect(warm.some(hasSigned)).toBe(true);
+		expect(
+			updateReplayDocument(s.f.db, s.session, (doc) => {
+				doc.version = 2;
+				doc.rewriteEpoch = "not a number";
+				return true;
+			}),
+		).toBe(true);
+		expect(readUnservedRewrite(s.f.db, s.session)).toMatchObject({
+			owed: true,
+			readable: false,
+		});
+		const first = await serve(s.f, "first", 0, s.full);
+		expect(first.bust).toBe(true);
+		expect(first.messages.some(hasSigned)).toBe(false);
+		expect(readUnservedRewrite(s.f.db, s.session)).toMatchObject({
+			owed: false,
+			readable: true,
+		});
+		const second = await serve(s.f, "second", 0, s.full);
+		expect(second.bust).toBe(false);
+		expect(JSON.stringify(second.messages)).toBe(JSON.stringify(first.messages));
+	});
+
+	test("an Oh My Pi side turn strips its own request, saves no removal and records nothing as served", async () => {
+		const s = signedSession("side-turn", true);
+		const birth = await s.f.pass(0, s.prefix);
+		await s.f.pass(0, s.full);
+		s.dropFirst();
+		await s.f.flush();
+		// After a restart only the saved record says a release is owed: the
+		// flush's in-memory ride (which a side turn may take today) is gone.
+		s.f.restart();
+		const strips = () =>
+			(
+				s.f.db
+					.prepare(
+						"SELECT merged_reasoning_stripped_ids AS ids FROM session_meta WHERE session_id = ?",
+					)
+					.get(s.session) as { ids: string | null }
+			).ids;
+		const stripsBefore = strips();
+		const countersBefore = counters(s.f, s.session);
+		const side = await s.f.pass(0, [
+			...s.full,
+			{
+				role: "developer",
+				attribution: "agent",
+				content:
+					"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>",
+				timestamp: t(),
+			} as unknown as Message,
+			{ ...user("a quick side question"), attribution: "agent" } as Message,
+		]);
+		expect(side.some(hasSigned)).toBe(false);
+		expect(strips()).toBe(stripsBefore);
+		expect(counters(s.f, s.session).servedEpoch).toBe(countersBefore.servedEpoch);
+		expect(owed(s.f, s.session)).toBe(true);
+		const main = await serve(s.f, "main", 0, s.full);
+		expect(bindingProblem(birth, main.messages)).toBeNull();
+		expect(main.bust).toBe(true);
+		expect(owed(s.f, s.session)).toBe(false);
+	});
+
+	test("a session that never flushes and is never refused: defer passes keep the thinking and write no counter", async () => {
+		const s = signedSession("plain");
+		await s.f.pass(0, s.prefix);
+		const warm = await serve(s.f, "warm", 0, s.full);
+		expect(warm.messages.some(hasSigned)).toBe(true);
+		const raw = () =>
+			(
+				s.f.db
+					.prepare(
+						"SELECT trailing_blank_decisions AS doc FROM session_meta WHERE session_id = ?",
+					)
+					.get(s.session) as { doc: string | null }
+			).doc;
+		const documentBefore = raw();
+		expect(owed(s.f, s.session)).toBe(false);
+		for (let i = 0; i < 2; i++) {
+			const next = await serve(s.f, `defer ${i}`, 0, s.full);
+			expect(next.bust).toBe(false);
+			expect(next.messages.some(hasSigned)).toBe(true);
+			expect(JSON.stringify(next.messages)).toBe(JSON.stringify(warm.messages));
+		}
+		expect(raw()).toBe(documentBefore);
+		expect(owed(s.f, s.session)).toBe(false);
+	});
+});
