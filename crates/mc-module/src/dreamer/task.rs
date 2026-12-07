@@ -423,7 +423,13 @@ pub(crate) fn document_prompts(
             format!("{placeholder}{ending}")
         })
         .collect();
-    let mut frames: Vec<(&str, &str)> = FRAMES.to_vec();
+    // Every frame the run may place: its own input frame and output
+    // contract, but no other run's input frame or other kind's contract,
+    // which would be sent as unfilled sample text or ask the model for a
+    // reply this run's parser does not read. Rendering a document that
+    // places one is refused ("MC frame … not found").
+    let mut frames: Vec<(&str, &str)> = crate::memory_profile::run_frames(kind, role)
+        .ok_or_else(|| format!("a {kind} run renders no {role} document"))?;
     for ((name, _), slot_text) in inputs.iter().zip(&slots) {
         let slot = frames
             .iter_mut()

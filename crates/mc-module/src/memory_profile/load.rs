@@ -792,6 +792,10 @@ struct Interface {
     /// pack's check renders each pair with exactly this frame filled, so a
     /// document that places another frame is refused before any run.
     inputs: &'static [(&'static str, &'static str)],
+    /// The one output contract a run of the kind sends its model, the only
+    /// output contract its documents may place: another kind's contract
+    /// would ask the model for a reply this run's parser does not read.
+    contract: &'static str,
 }
 
 /// One row of the task interface table, in [`Interface`]'s field order.
@@ -804,157 +808,171 @@ type Row = (
     &'static [&'static str],
     &'static [&'static str],
     &'static [(&'static str, &'static str)],
+    &'static str,
 );
 
 fn interface(kind: &str) -> Option<Interface> {
-    let (reads, actions, roles, optional, settings, frames, fills, inputs): Row = match kind {
-        "map-memories" => (
-            &["memory-pool", "repo-files"][..],
-            &["record-mapping"][..],
-            &["system", "user"][..],
-            &[][..],
-            &["map_extensions", "seed_paths_per_memory"][..],
-            &["map-memories.input", "map-memories.output-contract"],
-            &["projectIdentity"],
-            &[("user", "dreamer/map-memories.input")],
-        ),
-        "verify" => (
-            &["memory-pool", "repo-files", "git"][..],
-            &["mark-verified", "update", "archive", "skip"][..],
-            &["system", "user"][..],
-            &["user_without_diff"][..],
-            &[][..],
-            &["verify.input.with-diff", "verify.output-contract"],
-            &["projectIdentity"],
-            &[
-                ("user", "dreamer/verify.input.with-diff"),
-                ("user_without_diff", "dreamer/verify.input"),
-            ],
-        ),
-        "verify-broad" => (
-            &["memory-pool", "repo-files"][..],
-            &["mark-verified", "update", "archive", "skip"][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &["verify.input", "verify.output-contract"],
-            &["projectIdentity"],
-            &[("user", "dreamer/verify.input")],
-        ),
-        "curate" => (
-            &["memory-pool"][..],
-            &["merge", "shorten", "split", "archive"][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &["curate.input", "curate.output-contract"],
-            &["projectIdentity", "curate.category"],
-            &[("user", "dreamer/curate.input")],
-        ),
-        "curate-workspace" => (
-            &["memory-pool"][..],
-            &["merge", "shorten", "split", "archive"][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &["curate-workspace.input", "curate-workspace.output-contract"],
-            &[
-                "workspace.name",
-                "workspace.count",
-                "workspace.projects",
-                "curate.category",
-            ],
-            &[("user", "dreamer/curate-workspace.input")],
-        ),
-        "compress-cues" => (
-            &["memory-pool"][..],
-            &["set-cue"][..],
-            &["system", "user"][..],
-            &[][..],
-            &["cue_chars_high", "cue_chars_low", "cue_high_from"][..],
-            &["compress-cues.input", "compress-cues.output-contract"],
-            &["projectIdentity"],
-            &[("user", "dreamer/compress-cues.input")],
-        ),
-        "classify-memories" => (
-            &["memory-pool"][..],
-            &[
-                "set-importance",
-                "set-scope",
-                "set-shareable",
-                "set-safety-critical",
-            ][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &[
-                "classify-memories.input",
-                "classify-memories.output-contract",
-            ],
-            &["projectIdentity"],
-            &[("user", "dreamer/classify-memories.input")],
-        ),
-        "lift-workspace" => (
-            &["memory-pool"][..],
-            &["set-level"][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &["lift-workspace.input", "lift-workspace.output-contract"],
-            &[
-                "project.name",
-                "workspace.name",
-                "workspace.count",
-                "workspace.projects",
-            ],
-            &[("user", "dreamer/lift-workspace.input")],
-        ),
-        "reflect-events" => (
-            &["historian-events", "session-transcripts", "memory-pool"][..],
-            &["write-memory", "write-observation-candidate"][..],
-            &["system", "user"][..],
-            &[][..],
-            &["min_proof_count", "group_events_by"][..],
-            &["reflect-events.input", "reflect-events.output-contract"],
-            &["projectIdentity"],
-            &[("user", "dreamer/reflect-events.input")],
-        ),
-        "maintain-docs" => (
-            &["repo-files", "git"][..],
-            &["propose-doc-change"][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &["maintain-docs.input", "maintain-docs.output-contract"],
-            &["projectIdentity"],
-            &[("user", "dreamer/maintain-docs.input")],
-        ),
-        "refresh-primers" => (
-            &["primers", "repo-files", "session-transcripts"][..],
-            &["set-primer-answer"][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &["refresh-primers.input", "refresh-primers.output-contract"],
-            &["projectIdentity"],
-            &[("user", "dreamer/refresh-primers.input")],
-        ),
-        "review-user-memories" => (
-            &["historian-user-observations", "user-profile"][..],
-            &["promote", "update", "dismiss", "consume-candidates"][..],
-            &["system", "user"][..],
-            &[][..],
-            &[][..],
-            &[
-                "review-user-memories.input",
-                "review-user-memories.safety-rules",
-                "review-user-memories.output-contract",
-            ],
-            &[],
-            &[("user", "dreamer/review-user-memories.input")],
-        ),
-        _ => return None,
-    };
+    let (reads, actions, roles, optional, settings, frames, fills, inputs, contract): Row =
+        match kind {
+            "map-memories" => (
+                &["memory-pool", "repo-files"][..],
+                &["record-mapping"][..],
+                &["system", "user"][..],
+                &[][..],
+                &["map_extensions", "seed_paths_per_memory"][..],
+                &["map-memories.input", "map-memories.output-contract"],
+                &["projectIdentity"],
+                &[("user", "dreamer/map-memories.input")],
+                "dreamer/map-memories.output-contract",
+            ),
+            "verify" => (
+                &["memory-pool", "repo-files", "git"][..],
+                &["mark-verified", "update", "archive", "skip"][..],
+                &["system", "user"][..],
+                &["user_without_diff"][..],
+                &[][..],
+                &["verify.input.with-diff", "verify.output-contract"],
+                &["projectIdentity"],
+                &[
+                    ("user", "dreamer/verify.input.with-diff"),
+                    ("user_without_diff", "dreamer/verify.input"),
+                ],
+                "dreamer/verify.output-contract",
+            ),
+            "verify-broad" => (
+                &["memory-pool", "repo-files"][..],
+                &["mark-verified", "update", "archive", "skip"][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &["verify.input", "verify.output-contract"],
+                &["projectIdentity"],
+                &[("user", "dreamer/verify.input")],
+                "dreamer/verify.output-contract",
+            ),
+            "curate" => (
+                &["memory-pool"][..],
+                &["merge", "shorten", "split", "archive"][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &["curate.input", "curate.output-contract"],
+                &["projectIdentity", "curate.category"],
+                &[("user", "dreamer/curate.input")],
+                "dreamer/curate.output-contract",
+            ),
+            "curate-workspace" => (
+                &["memory-pool"][..],
+                &["merge", "shorten", "split", "archive"][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &["curate-workspace.input", "curate-workspace.output-contract"],
+                &[
+                    "workspace.name",
+                    "workspace.count",
+                    "workspace.projects",
+                    "curate.category",
+                ],
+                &[("user", "dreamer/curate-workspace.input")],
+                "dreamer/curate-workspace.output-contract",
+            ),
+            "compress-cues" => (
+                &["memory-pool"][..],
+                &["set-cue"][..],
+                &["system", "user"][..],
+                &[][..],
+                &["cue_chars_high", "cue_chars_low", "cue_high_from"][..],
+                &["compress-cues.input", "compress-cues.output-contract"],
+                &["projectIdentity"],
+                &[("user", "dreamer/compress-cues.input")],
+                "dreamer/compress-cues.output-contract",
+            ),
+            "classify-memories" => (
+                &["memory-pool"][..],
+                &[
+                    "set-importance",
+                    "set-scope",
+                    "set-shareable",
+                    "set-safety-critical",
+                ][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &[
+                    "classify-memories.input",
+                    "classify-memories.output-contract",
+                ],
+                &["projectIdentity"],
+                &[("user", "dreamer/classify-memories.input")],
+                "dreamer/classify-memories.output-contract",
+            ),
+            "lift-workspace" => (
+                &["memory-pool"][..],
+                &["set-level"][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &["lift-workspace.input", "lift-workspace.output-contract"],
+                &[
+                    "project.name",
+                    "workspace.name",
+                    "workspace.count",
+                    "workspace.projects",
+                ],
+                &[("user", "dreamer/lift-workspace.input")],
+                "dreamer/lift-workspace.output-contract",
+            ),
+            "reflect-events" => (
+                &["historian-events", "session-transcripts", "memory-pool"][..],
+                &["write-memory", "write-observation-candidate"][..],
+                &["system", "user"][..],
+                &[][..],
+                &["min_proof_count", "group_events_by"][..],
+                &["reflect-events.input", "reflect-events.output-contract"],
+                &["projectIdentity"],
+                &[("user", "dreamer/reflect-events.input")],
+                "dreamer/reflect-events.output-contract",
+            ),
+            "maintain-docs" => (
+                &["repo-files", "git"][..],
+                &["propose-doc-change"][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &["maintain-docs.input", "maintain-docs.output-contract"],
+                &["projectIdentity"],
+                &[("user", "dreamer/maintain-docs.input")],
+                "dreamer/maintain-docs.output-contract",
+            ),
+            "refresh-primers" => (
+                &["primers", "repo-files", "session-transcripts"][..],
+                &["set-primer-answer"][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &["refresh-primers.input", "refresh-primers.output-contract"],
+                &["projectIdentity"],
+                &[("user", "dreamer/refresh-primers.input")],
+                "dreamer/refresh-primers.output-contract",
+            ),
+            "review-user-memories" => (
+                &["historian-user-observations", "user-profile"][..],
+                &["promote", "update", "dismiss", "consume-candidates"][..],
+                &["system", "user"][..],
+                &[][..],
+                &[][..],
+                &[
+                    "review-user-memories.input",
+                    "review-user-memories.safety-rules",
+                    "review-user-memories.output-contract",
+                ],
+                &[],
+                &[("user", "dreamer/review-user-memories.input")],
+                "dreamer/review-user-memories.output-contract",
+            ),
+            _ => return None,
+        };
     Some(Interface {
         reads,
         actions,
@@ -964,6 +982,7 @@ fn interface(kind: &str) -> Option<Interface> {
         frames,
         fills,
         inputs,
+        contract,
     })
 }
 
@@ -1007,6 +1026,68 @@ pub(crate) fn task_input(kind: &str, role: &str) -> Option<&'static str> {
         .iter()
         .find(|(listed, _)| *listed == role)
         .map(|(_, frame)| *frame)
+}
+
+/// The output contract a run of task kind `kind` sends its model, or `None`
+/// for a kind no profile may declare.
+pub(crate) fn task_contract(kind: &str) -> Option<&'static str> {
+    interface(kind).map(|interface| interface.contract)
+}
+
+/// The summarizer's output contract: the shape of the reply its parser reads.
+const HISTORIAN_CONTRACT: &str = "historian/output-contract";
+
+/// Every output contract: each task kind's and the summarizer's.
+pub(crate) fn output_contracts() -> BTreeSet<&'static str> {
+    TASK_KINDS
+        .iter()
+        .filter_map(|kind| task_contract(kind))
+        .chain([HISTORIAN_CONTRACT])
+        .collect()
+}
+
+/// The prompt documents the summarizer and the main agent render. Neither
+/// fills a nightly task's input, so none of these may place an input frame.
+/// Every other document of a profile is one a task declares: a document
+/// nothing renders is refused when the profile loads.
+pub(crate) fn documents_outside_tasks() -> impl Iterator<Item = &'static str> {
+    MAIN.iter()
+        .copied()
+        .chain(HISTORIAN.iter().map(|(document, _)| *document))
+}
+
+/// The frames a document may place when no nightly-task run renders it:
+/// every frame but the tasks' input frames, whose sample text holds
+/// markers only a task's run fills.
+pub(crate) fn frames_outside_tasks() -> Vec<(&'static str, &'static str)> {
+    let inputs = input_frames();
+    super::FRAMES
+        .iter()
+        .filter(|(name, _)| !inputs.contains(name))
+        .copied()
+        .collect()
+}
+
+/// The frames a run of task kind `kind` may place when it renders its
+/// system document with the document of prompt role `role`: every frame
+/// but the input frames of other runs and the output contracts of other
+/// kinds (and the summarizer's). `None` for a kind no profile may declare
+/// or a role no run of the kind renders.
+pub(crate) fn run_frames(kind: &str, role: &str) -> Option<Vec<(&'static str, &'static str)>> {
+    let input = task_input(kind, role)?;
+    let contract = task_contract(kind)?;
+    let inputs = input_frames();
+    let contracts = output_contracts();
+    Some(
+        super::FRAMES
+            .iter()
+            .filter(|(name, _)| {
+                (!inputs.contains(name) || *name == input)
+                    && (!contracts.contains(name) || *name == contract)
+            })
+            .copied()
+            .collect(),
+    )
 }
 
 /// The Magic Context frames a profile's document `document` places, by

@@ -619,6 +619,12 @@ impl Loader {
     /// on after that only while someone else waits for it, and none starts
     /// once `deadline` has passed. A parent that is not compiled in comes
     /// from `closure`, the packs the caller was sent with.
+    ///
+    /// Only the chain of `pack` itself passes the checks every user of a
+    /// profile runs; a pack loaded here only as the parent of another gets
+    /// no checks of its own chain. A caller that treats every package of
+    /// `closure` as checked must call `get` for each of them itself, as
+    /// `consumer::load_all` does for every package of a request.
     pub(crate) async fn get(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
@@ -1160,6 +1166,7 @@ fn is_abstract_refusal(refusal: &super::Refusal) -> bool {
 /// every layer a string id, tag, stream and decay class, layers replace a
 /// category only whole, and no `overrides` or `extend` path reaches one.
 fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
+    inputs_outside_tasks(id, profile)?;
     render_all(profile).map_err(|refusal| Failure::refused_by(id, &refusal))?;
     render_tasks(profile).map_err(|refused| refused.failure(id))?;
     crate::summary::prompts::SummaryPrompts::from_profile(profile).map_err(|_| {
@@ -1407,17 +1414,54 @@ fn check_texts(id: &PackId, package: &Package) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Refuse a pack whose summarizer or main-agent document places a nightly
+/// task's input frame. Only a task's run fills such a frame; any other
+/// renderer would send the model the frame's sample text with its runtime
+/// markers unfilled. The document and frame names quoted are the module's
+/// own.
+fn inputs_outside_tasks(id: &PackId, profile: &Profile) -> Result<(), Failure> {
+    let inputs = super::input_frames();
+    for document in super::documents_outside_tasks() {
+        if profile.body["prompts"].get(document).is_none() {
+            continue;
+        }
+        let placed = super::document_frames(profile, document)
+            .map_err(|refusal| Failure::refused_by(id, &refusal))?;
+        if let Some(frame) = inputs
+            .iter()
+            .find(|input| placed.contains(input.trim_start_matches("dreamer/")))
+        {
+            return Err(Failure::check(
+                "prompt_invalid",
+                format!(
+                    "{} {}: its prompt document {document} places the frame {frame}, which only a nightly task's run fills",
+                    id.name, id.version
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Render every prompt document of `profile` once, as the summarizer and
 /// the nightly tasks would: a marker left unexpanded or a file that is not
-/// text refuses the pack before any model could be sent it.
+/// text refuses the pack before any model could be sent it. The summarizer's
+/// and the main agent's documents render without the tasks' input frames,
+/// as the summarizer renders them.
 fn render_all(profile: &Profile) -> super::Result<()> {
+    let outside: BTreeSet<&str> = super::documents_outside_tasks().collect();
+    let without_inputs = super::frames_outside_tasks();
     let documents: BTreeSet<&String> = profile.body["prompts"]
         .as_object()
         .into_iter()
         .flat_map(|documents| documents.keys())
         .collect();
     for document in documents {
-        render(profile, document, FRAMES)?;
+        if outside.contains(document.as_str()) {
+            render(profile, document, &without_inputs)?;
+        } else {
+            render(profile, document, FRAMES)?;
+        }
     }
     Ok(())
 }
@@ -1435,6 +1479,9 @@ enum TaskDocument {
     /// A document the run reads places another run's input frame, which
     /// this run does not fill.
     Unfilled { task: String, frame: String },
+    /// A document the run reads places an output contract other than its
+    /// kind's own.
+    OtherContract { task: String, frame: String },
 }
 
 impl TaskDocument {
@@ -1457,6 +1504,11 @@ impl TaskDocument {
             // The frame is one of the module's own frame names.
             Self::Unfilled { task, frame } => format!(
                 "its nightly task {} places the frame {frame}, which its run does not fill",
+                id_text(task)
+            ),
+            // The frame is one of the module's own frame names.
+            Self::OtherContract { task, frame } => format!(
+                "its nightly task {} places the output contract {frame}, which is not its own",
                 id_text(task)
             ),
         };
@@ -1487,12 +1539,14 @@ fn id_text(name: &str) -> String {
 /// the kind's run fills for that role ([`super::task_input`]) and the
 /// runtime markers it fills ([`super::task_fills`]): the table the run
 /// itself is held to. A document the run would read that is missing, one
-/// that places an input frame this run does not fill, a marker no run
+/// that places an input frame this run does not fill or an output contract
+/// other than its kind's own ([`super::task_contract`]), a marker no run
 /// fills, or a stray opening bracket refuses the pack here instead of
 /// failing every run after the pack was approved.
 fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
     use crate::dreamer::task::{document_prompts, run_document};
     let input_frames = super::input_frames();
+    let contracts = super::output_contracts();
     for task in super::list(&profile.body, "tasks") {
         if !task["enabled"].as_bool().unwrap_or(true) {
             continue;
@@ -1532,6 +1586,7 @@ fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
             let Some(frame) = super::task_input(kind, role) else {
                 return Err(unrendered(&user));
             };
+            let own_contract = super::task_contract(kind);
             for placed_in in [&system, &user] {
                 let placed = super::document_frames(profile, placed_in)
                     .map_err(|_| unrendered(placed_in))?;
@@ -1539,6 +1594,15 @@ fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
                     **input != frame && placed.contains(input.trim_start_matches("dreamer/"))
                 }) {
                     return Err(TaskDocument::Unfilled {
+                        task: id.to_owned(),
+                        frame: (*other).to_owned(),
+                    });
+                }
+                if let Some(other) = contracts.iter().find(|contract| {
+                    Some(**contract) != own_contract
+                        && placed.contains(contract.trim_start_matches("dreamer/"))
+                }) {
+                    return Err(TaskDocument::OtherContract {
                         task: id.to_owned(),
                         frame: (*other).to_owned(),
                     });

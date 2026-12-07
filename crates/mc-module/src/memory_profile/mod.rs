@@ -39,8 +39,9 @@ pub(crate) use history::history_settings;
 #[cfg(test)]
 pub(crate) use load::TASK_KINDS;
 pub(crate) use load::{
-    document_frames, input_frames, load_chain, task_fills, task_input, task_prompt_roles, Package,
-    Profile,
+    document_frames, documents_outside_tasks, frames_outside_tasks, input_frames, load_chain,
+    output_contracts, run_frames, task_contract, task_fills, task_input, task_prompt_roles,
+    Package, Profile,
 };
 pub use preview::pack_change_preview;
 pub(crate) use preview::PACK_CHANGE_PREVIEW;

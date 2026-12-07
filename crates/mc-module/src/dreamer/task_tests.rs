@@ -34,19 +34,39 @@ fn a_task_fills_its_input_frame_and_the_profiles_markers() {
 
 #[test]
 fn an_unfilled_marker_or_an_unlisted_frame_is_refused() {
-    let profile = prompt_profile(None).unwrap();
-    // The classify documents under a kind that fills no runtime marker:
-    // `⟦projectIdentity⟧` stays, and is refused.
+    // A marker no run fills, added to the last file of the classify
+    // message: the run fills every name its kind lists, and the marker
+    // stays, so it is refused.
+    let mut profile = Profile::clone(&prompt_profile(None).unwrap());
+    let section = profile.body["prompts"]["dreamer/swe:classify-memories/user"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|section| section["file"].is_string())
+        .unwrap()
+        .clone();
+    let package = profile
+        .packages
+        .iter_mut()
+        .find(|package| package.env["name"] == section["_from"])
+        .unwrap();
+    package
+        .files
+        .get_mut(section["file"].as_str().unwrap())
+        .unwrap()
+        .extend_from_slice("⟦reviewer-note⟧\n".as_bytes());
     let error = task_prompts(
         &profile,
-        "review-user-memories",
+        "classify-memories",
         "swe:classify-memories",
         "user",
-        &[("dreamer/review-user-memories.input", "pool")],
-        &[],
+        &[(INPUT, "pool")],
+        &[("projectIdentity", "p")],
     )
     .unwrap_err();
-    assert!(error.contains("is not filled"), "{error}");
+    assert!(error.contains("⟦reviewer-note⟧ is not filled"), "{error}");
+    let profile = prompt_profile(None).unwrap();
     // A run fills exactly the frame its kind lists for the role: none, two,
     // or another one is refused before anything is rendered.
     for (inputs, named) in [
@@ -133,6 +153,91 @@ fn every_task_kind_the_module_runs_lists_its_markers_and_frames() {
                 );
             }
         }
+    }
+}
+
+/// A run renders with its own input frame and output contract only: a
+/// document placing another run's input frame, another kind's output
+/// contract or the summarizer's is refused when the run renders it, so
+/// neither unfilled sample text nor a reply shape its parser does not read
+/// reaches the model.
+#[test]
+fn a_run_refuses_a_document_placing_another_runs_frame() {
+    let base = prompt_profile(None).unwrap();
+    let run = |profile: &Profile| {
+        task_prompts(
+            profile,
+            "curate",
+            "swe:curate",
+            "user",
+            &[("dreamer/curate.input", "THE INPUT")],
+            &[("projectIdentity", "P"), ("curate.category", "C")],
+        )
+    };
+    let (_, user) = run(&base).unwrap();
+    assert!(user.contains("THE INPUT"));
+    for frame in [
+        "dreamer/classify-memories.input",
+        "dreamer/classify-memories.output-contract",
+        "historian/output-contract",
+    ] {
+        let mut profile = Profile::clone(&base);
+        profile.body["prompts"]["dreamer/swe:curate/user"]["sections"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id": "other", "mc": frame}));
+        let error = run(&profile).unwrap_err();
+        assert!(
+            error.contains(&format!("MC frame {frame} not found")),
+            "{error}"
+        );
+    }
+    // Its own contract placed once more is accepted.
+    let mut profile = Profile::clone(&base);
+    profile.body["prompts"]["dreamer/swe:curate/user"]["sections"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id": "own", "mc": "dreamer/curate.output-contract"}));
+    assert!(run(&profile).is_ok());
+}
+
+/// The output contracts are each kind's own and the summarizer's: every
+/// Magic Context frame that is an output contract, and nothing else. Every
+/// task kind the module runs names its contract, and every built-in task's
+/// documents place it.
+#[test]
+fn the_output_contracts_are_the_kinds_and_the_summarizers() {
+    let contracts = crate::memory_profile::output_contracts();
+    let frames: std::collections::BTreeSet<&str> = crate::memory_profile::FRAMES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| name.ends_with("output-contract"))
+        .collect();
+    assert_eq!(contracts, frames);
+    for task in crate::dreamer::tasks() {
+        let contract = crate::memory_profile::task_contract(task.kind());
+        assert!(
+            contract.is_some_and(|contract| contracts.contains(contract)),
+            "{}",
+            task.kind()
+        );
+    }
+    let profile = prompt_profile(None).unwrap();
+    for task in profile.body["tasks"].as_array().unwrap() {
+        let kind = task["kind"].as_str().unwrap();
+        let id = task["id"].as_str().unwrap();
+        let contract = crate::memory_profile::task_contract(kind).unwrap();
+        let placed: std::collections::BTreeSet<String> = ["system", "user"]
+            .into_iter()
+            .filter_map(|role| run_document(kind, id, &task["prompts"], role))
+            .flat_map(|document| {
+                crate::memory_profile::document_frames(&profile, &document).unwrap()
+            })
+            .collect();
+        assert!(
+            placed.contains(contract.trim_start_matches("dreamer/")),
+            "{id} places {placed:?}"
+        );
     }
 }
 

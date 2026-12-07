@@ -165,8 +165,12 @@ impl SummaryPrompts {
     /// loader builds them too, so a pack that fails here is refused before
     /// it is installed.
     pub(crate) fn from_profile(profile: &crate::memory_profile::Profile) -> Result<Self, String> {
+        // The summarizer fills no nightly task's input, so a document of its
+        // that places a task's input frame is refused, not sent with the
+        // frame's sample text.
+        let frames = crate::memory_profile::frames_outside_tasks();
         let render = |document: &str| {
-            render(profile, document, FRAMES)
+            render(profile, document, &frames)
                 .map_err(|refusal| format!("{} {document}: {refusal:?}", profile.name))
         };
         let turn_two = render("historian/turn-two")?;
