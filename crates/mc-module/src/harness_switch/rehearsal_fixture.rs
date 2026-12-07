@@ -23,6 +23,7 @@ const DEAD_BOUNDARY: (&str, &str) = ("opencode2", "fixture-dead-boundary");
 const LIVE_BOUNDARY: (&str, &str) = ("opencode2", "fixture-live-boundary");
 const BOUNDARY_RANGES: [(u64, u64); 5] = [(1, 1), (2, 3), (4, 5), (6, 7), (8, 9)];
 const BOUNDARY_MESSAGES: i64 = 10;
+const CITING_MEMORY: &str = "fixture-citing-memory";
 
 fn name((h, s): (&str, &str)) -> Name {
     Name::new(h, s)
@@ -49,6 +50,26 @@ pub(super) fn apply_control(
             )? != 1
             {
                 return Err("moved-row control did not write its row".into());
+            }
+        }
+        Control::StaleMemoryCitation => {
+            let conn = Connection::open(&reference.context)?;
+            // Both the old and new session IDs are in scope. A stale ID must
+            // fail the moved-row comparison, not the untouched-row digest.
+            let citation: String = conn.query_row(
+                "SELECT json_set(json_extract(metadata_json, '$.source_candidate_provenance'), '$[1].session_id', ?1)
+                 FROM memories WHERE normalized_hash=?2 AND source_session_id IS NULL
+                 AND json_extract(json_extract(metadata_json, '$.source_candidate_provenance'), '$[1].session_id')=?3",
+                params![LARGE.1, CITING_MEMORY, moved_to.session],
+                |row| row.get(0),
+            )?;
+            if conn.execute(
+                "UPDATE memories SET metadata_json=json_set(metadata_json, '$.source_candidate_provenance', ?1)
+                 WHERE normalized_hash=?2",
+                params![citation, CITING_MEMORY],
+            )? != 1
+            {
+                return Err("stale memory citation control did not write its row".into());
             }
         }
         Control::CorruptPosting | Control::ChangeDocument => {
@@ -644,6 +665,50 @@ fn harness_switch_rehearsal_retries_refused_candidates_and_audits_first_start() 
     assert!(pi.len() <= 10);
     assert_eq!(pi.iter().filter(|row| row.comparison == "equal").count(), 1);
     assert_eq!(report.refusals["pi"]["ordinal_mismatch"], 1);
+    Ok(())
+}
+
+#[test]
+fn harness_switch_rehearsal_compares_global_memory_citations() -> Result<()> {
+    std::fs::create_dir_all(scratch_root())?;
+    let scratch = scratch_root().canonicalize()?;
+    let fixture = tempfile::tempdir_in(&scratch)?;
+    let pair = populate(fixture.path())?;
+    let output = tempfile::tempdir_in(&scratch)?;
+    let citations = json!([
+        {"session_id": format!("{}-other", LARGE.1), "source_compartment_start": 1, "source_compartment_end": 1},
+        {"session_id": LARGE.1, "source_compartment_start": 1, "source_compartment_end": 1}
+    ]);
+    Connection::open(&pair.context)?.execute(
+        "INSERT INTO memories(level,owner_id,category,origin_category,content,normalized_hash,source_session_id,first_seen_at,created_at,updated_at,last_seen_at,metadata_json)
+         VALUES ('global','self','swe:project-rules','PROJECT_RULES','Fixture citation',?1,NULL,1,1,1,1,?2)",
+        params![
+            CITING_MEMORY,
+            json!({"source_candidate_provenance": citations.to_string()}).to_string()
+        ],
+    )?;
+
+    let rehearse = |control| {
+        run(
+            from_fixture(&pair, &scratch)?,
+            output.path(),
+            Select::Chats(vec![name(LARGE)]),
+            targets(Some("runner"))?,
+            control,
+            Level::Postings,
+        )
+    };
+    let report = rehearse(Control::None)?;
+    let moved = rows_for(&report, LARGE)
+        .next()
+        .expect("candidate was tried");
+    assert_eq!(moved.run["code"], "done");
+    assert_eq!(moved.comparison, "equal");
+
+    let Err(error) = rehearse(Control::StaleMemoryCitation) else {
+        panic!("the moved-row comparison accepted a stale memory citation");
+    };
+    assert_eq!(error.to_string(), "moved rows differ in context.memories");
     Ok(())
 }
 

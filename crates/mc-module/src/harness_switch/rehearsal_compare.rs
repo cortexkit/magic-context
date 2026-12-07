@@ -42,6 +42,21 @@ fn scope<'a>(store: &str, table: &str, columns: &BTreeSet<&'a str>) -> Result<Sc
         ("context", "memory_fact_block_links") => Sql(
             "t.block_id IN (SELECT id FROM memory_fact_blocks WHERE source_session_id IN (?2,?4))
                OR t.fact_id IN (SELECT p.id FROM memory_pending_facts p JOIN memory_publications m USING(publication_id) WHERE m.source_session_id IN (?2,?4))"),
+        // A memory can cite the moved chat without belonging to one session.
+        // Provenance can be a JSON array or a string containing that array.
+        ("context", "memories") => Sql(
+            "t.source_session_id IN (?2,?4) OR EXISTS (
+                SELECT 1
+                FROM (SELECT CASE WHEN json_valid(t.metadata_json) THEN
+                    json_extract(t.metadata_json, '$.source_candidate_provenance')
+                END AS entries)
+                JOIN json_each(CASE WHEN json_valid(entries) THEN
+                    CASE WHEN json_type(entries) = 'array' THEN entries END
+                END) AS citation
+                WHERE CASE WHEN citation.type = 'object' THEN
+                    json_extract(citation.value, '$.session_id') IN (?2,?4)
+                END
+            )"),
         ("context", "rescore_items") => Owner("target_session_id", false),
         ("sessions", "state_texts") => Sql(
             "t.id IN (SELECT id FROM state_text_refs WHERE (harness,session) IN ((?1,?2),(?3,?4)))

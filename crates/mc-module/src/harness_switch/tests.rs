@@ -1509,7 +1509,7 @@ fn pending(method: &str, answer: &Outcome) -> bool {
 
 /// Retry as a client would when it wants the eventual answer, not the
 /// result of one specific attempt that the service may already have forgotten.
-async fn settle_module<C>(module: &Module<C>, method: &str, params: &Value) -> Outcome
+pub(super) async fn settle_module<C>(module: &Module<C>, method: &str, params: &Value) -> Outcome
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {

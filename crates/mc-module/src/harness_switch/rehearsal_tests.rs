@@ -36,7 +36,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{handle, list, result_bytes, run_answer, MoveParams, Outcome, MOVE_CHECK, MOVE_RUN};
+use super::tests::settle_module;
+use super::{list, result_bytes, run_answer, MoveParams, Outcome, MOVE_CHECK, MOVE_RUN};
 use crate::client::{Child, ClientError, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::module::Module;
@@ -186,6 +187,7 @@ enum Control {
     None,
     ExtraOtherRow,
     ChangedMovedRow,
+    StaleMemoryCitation,
     OmittedMessage,
     CorruptPosting,
     ChangeDocument,
@@ -389,20 +391,9 @@ async fn settle(
     operation: &'static str,
     params: &Value,
 ) -> Result<Outcome> {
-    let bytes = cortexkit_role_compaction::wire::encode(operation, params);
-    tokio::time::timeout(STEP_LIMIT, async {
-        loop {
-            let answer = handle(module, &bytes).await;
-            let Ok(value) = &answer else { return answer };
-            if value["state"] != "running" {
-                return answer;
-            }
-            let delay = value["retry_after_ms"].as_u64().unwrap_or(1).max(1);
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-    })
-    .await
-    .map_err(|_| format!("timed out waiting for {operation}").into())
+    tokio::time::timeout(STEP_LIMIT, settle_module(module, operation, params))
+        .await
+        .map_err(|_| format!("timed out waiting for {operation}").into())
 }
 
 fn code(code: &str) -> Result<&str> {
