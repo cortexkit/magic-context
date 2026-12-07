@@ -44,7 +44,10 @@ test("continues OpenCode 2 disposal when the historian reader does not stop", as
         try {
             await entered.promise;
             expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
-            jest.advanceTimersByTime(hiddenCompletion.DEFAULT_DISPOSE_DRAIN_MS);
+            jest.advanceTimersByTime(1999);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+            jest.advanceTimersByTime(1);
             await new Promise<void>((resolve) => setImmediate(resolve));
             expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
         } finally {
@@ -67,10 +70,12 @@ test("a stalled historian reader uses only the shared time left after hidden cle
     );
     const createReader = historianRead.createV2HistorianReader;
     const stopReader = mock(() => stop.promise);
-    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation((...args) => ({
-        ...createReader(...args),
-        stop: stopReader,
-    }));
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation(
+        (...args) => ({
+            ...createReader(...args),
+            stop: stopReader,
+        }),
+    );
     const f = await oc2ContextFixture(10655, { area: "historian-dispose", historian: true });
     const settle = spyOn(hiddenCompletion, "settleWithin");
     const log = spyOn(logger, "log");
@@ -93,10 +98,17 @@ test("a stalled historian reader uses only the shared time left after hidden cle
             jest.advanceTimersByTime(1);
             await disposing;
             expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
+            expect(
+                log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) => line.includes("historianReader cleanup")),
+            ).toEqual(["[magic-context] v2 historianReader cleanup reached the shutdown deadline"]);
             const report = () =>
                 log.mock.calls
                     .map(([line]) => line)
-                    .filter((line) => line.includes("historian reader still running after cleanup"));
+                    .filter((line) =>
+                        line.includes("historian reader still running after cleanup"),
+                    );
             expect(report()).toEqual([]);
             stop.resolve();
             await turn();

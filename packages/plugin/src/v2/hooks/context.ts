@@ -260,6 +260,7 @@ import { createHiddenChildSweeper, HIDDEN_CHILD_SWEEP_INTERVAL_MS } from "../hid
 import {
     createLateHiddenExecutor,
     createV2HiddenCompletionExecutor,
+    settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
 import { HiddenModelActivity, waitForEventSubscriptionRetry } from "../hidden-model-activity";
@@ -1204,7 +1205,11 @@ const contextDisposalOrder = [
 type ContextCleanup = Partial<
     Record<
         (typeof contextDisposalOrder)[number],
-        (failedSetup: boolean, deadlinePassed: () => boolean) => void | Promise<void>
+        (
+            failedSetup: boolean,
+            deadlinePassed: () => boolean,
+            remainingMs: () => number,
+        ) => void | Promise<void>
     >
 >;
 export async function registerContext(context: V2Context) {
@@ -1273,6 +1278,7 @@ export async function registerContext(context: V2Context) {
     const drainContext = async (failedSetup: boolean, outerDeadline?: number) => {
         const startedAt = performance.now();
         const deadline = outerDeadline ?? startedAt + SHUTDOWN_WAIT_MS;
+        const remainingMs = () => Math.max(0, deadline - performance.now());
         const elapsed = Promise.withResolvers<false>();
         let expired = false;
         const observeDeadline = () => {
@@ -1300,7 +1306,7 @@ export async function registerContext(context: V2Context) {
                     log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
                 };
                 try {
-                    const drain = cleanup[resource]?.(failedSetup, observeDeadline);
+                    const drain = cleanup[resource]?.(failedSetup, observeDeadline, remainingMs);
                     if (!drain) continue;
                     const watched = Promise.resolve(drain).then(
                         () => true,
@@ -1644,9 +1650,10 @@ async function setupContext(
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
     const historianReads = createV2HistorianReader(isDisposed);
-    cleanup.historianReader = () =>
-        settleWithin(historianReads.stop(), DEFAULT_DISPOSE_DRAIN_MS).then((joined) => {
-            if (!joined) log("[magic-context] v2 historian reader still running after cleanup");
+    cleanup.historianReader = (_failedSetup, deadlinePassed, remainingMs) =>
+        settleWithin(historianReads.stop(), Math.min(2_000, remainingMs())).then((joined) => {
+            if (!joined && !deadlinePassed())
+                log("[magic-context] v2 historian reader still running after cleanup");
         });
     let poolDrainExpired = false;
     cleanup.readerPool = (_failedSetup, deadlinePassed) => {
