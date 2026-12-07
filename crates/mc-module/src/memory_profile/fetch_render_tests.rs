@@ -1,7 +1,7 @@
 //! What a pack's check builds from a loaded pack, each defended by a pack
 //! only that step refuses: every nightly task's documents rendered as its
-//! run renders them, every prompt document rendered once, and the category
-//! list with each category's decay class. Every wait runs on tokio's paused
+//! run renders them, with the frame and the markers its run fills, and
+//! every prompt document rendered once. Every wait runs on tokio's paused
 //! clock.
 
 use std::collections::BTreeMap;
@@ -196,30 +196,6 @@ async fn a_prompt_document_no_other_step_renders_is_rendered_at_load() {
             pack.id().name,
             pack.id().version
         )
-    );
-}
-
-#[test]
-fn a_category_without_a_decay_class_is_refused_by_the_category_step() {
-    // The schema and the chain's checks give every category a decay class,
-    // so no pack that loads reaches this step without one; the step is
-    // checked on a loaded profile changed afterwards.
-    let mut profile = load_chain(bundled::packages()).unwrap();
-    let id = PackId {
-        name: "@acme/memory-x".to_owned(),
-        version: "1.0.0".to_owned(),
-        manifest_sha256: "a".repeat(64),
-    };
-    assert_eq!(consumers(&id, &profile), Ok(()));
-    profile.body["categories"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("decay_class");
-    let failure = consumers(&id, &profile).unwrap_err();
-    assert_eq!(failure.code, "category_invalid");
-    assert_eq!(
-        failure.reason,
-        "@acme/memory-x 1.0.0: its memory categories do not build"
     );
 }
 

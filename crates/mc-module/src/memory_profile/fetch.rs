@@ -1085,9 +1085,12 @@ fn is_abstract_refusal(refusal: &super::Refusal) -> bool {
 /// Build what the module's users of a profile build from it, so a pack they
 /// would refuse is refused here, before anyone is asked to install it:
 /// every prompt document rendered once, every document each nightly task
-/// reads rendered as its run renders it, the summarizer's prompt set with
-/// its calibration corpus parsed and its decisions frame found, the
-/// category list, and each category's decay class.
+/// reads rendered as its run renders it, and the summarizer's prompt set
+/// with its calibration corpus parsed and its decisions frame found. The
+/// category list and each category's decay class are not built here: they
+/// can't fail for a profile that loads. The schema gives every category of
+/// every layer a string id, tag, stream and decay class, layers replace a
+/// category only whole, and no `overrides` or `extend` path reaches one.
 fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
     render_all(profile).map_err(|refusal| Failure::refused_by(id, &refusal))?;
     render_tasks(profile).map_err(|refused| refused.failure(id))?;
@@ -1100,22 +1103,6 @@ fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
             ),
         )
     })?;
-    let categories = crate::memory_categories::Categories::of_profile(profile);
-    let classes = crate::head_memories::decay_classes(profile);
-    let declared = super::list(&profile.body, "categories");
-    if categories.all().count() != declared.len()
-        || declared
-            .iter()
-            .any(|category| !classes.contains_key(text(category, "id")))
-    {
-        return Err(Failure::check(
-            "category_invalid",
-            format!(
-                "{} {}: its memory categories do not build",
-                id.name, id.version
-            ),
-        ));
-    }
     Ok(())
 }
 
