@@ -15,6 +15,7 @@ import { isCompactionEnabled } from "../config/agent-disable"
 import { loadPluginConfig } from "../config"
 import { detectConflicts } from "../shared/conflict-detector"
 import { fixConflicts } from "../shared/conflict-fixer"
+import { MAGIC_CONTEXT_DOCTOR_COMMAND } from "../shared/doctor-command"
 
 const DEFAULT_TOAST_DURATION_MS = 5000
 let unifiedToastDurationMs = DEFAULT_TOAST_DURATION_MS
@@ -87,7 +88,7 @@ function showConflictDialog(api: TuiPluginApi, directory: string, reasons: strin
                 }, 50)
             }}
             onCancel={() => {
-                showToast(api, { message: "Magic Context remains disabled. Run: npx @cortexkit/opencode-magic-context@latest doctor", variant: "warning" })
+                showToast(api, { message: `Magic Context remains disabled. Run: ${MAGIC_CONTEXT_DOCTOR_COMMAND}`, variant: "warning" })
             }}
         />
     ))

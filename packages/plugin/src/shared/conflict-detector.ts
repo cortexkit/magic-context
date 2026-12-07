@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { MAGIC_CONTEXT_DOCTOR_COMMAND } from "./doctor-command";
 import { parseJsonc, readJsoncFile } from "./jsonc-parser";
 import { log } from "./logger";
 import { getOpenCodeConfigDirs, getOpenCodeGlobalConfigDir } from "./opencode-config-dir";
@@ -770,7 +771,7 @@ export function formatConflictShort(result: ConflictResult): string {
         "",
         ...result.reasons.map((r) => `• ${r}`),
         "",
-        "Fix: run `npx @cortexkit/opencode-magic-context@latest doctor`",
+        `Fix: run \`${MAGIC_CONTEXT_DOCTOR_COMMAND}\``,
     ];
     return lines.join("\n");
 }
