@@ -17,7 +17,8 @@ const FIRST_WRAP: (&str, &str) = ("opencode2", "fixture-first-wrap");
 const NO_ROWS: (&str, &str) = ("pi", "fixture-no-rows");
 const GAP: (&str, &str) = ("pi", "fixture-coordinate-gap");
 const NO_TIP: (&str, &str) = ("pi", "fixture-tip-disagrees");
-const REFUSED_FIRST: (&str, &str) = ("pi", "fixture-adjacent-summary-end");
+const ADJACENT_END: (&str, &str) = ("pi", "fixture-adjacent-summary-end");
+const MISMATCHED_END: (&str, &str) = ("pi", "fixture-mismatched-summary-end");
 
 fn name((h, s): (&str, &str)) -> Name {
     Name::new(h, s)
@@ -118,7 +119,8 @@ fn populate(dir: &Path) -> Result<Pair> {
         (NO_ROWS, 0, &[][..]),
         (GAP, 4, &[][..]),
         (NO_TIP, 4, &[][..]),
-        (REFUSED_FIRST, 130, &[(1, 12)][..]),
+        (ADJACENT_END, 13, &[(1, 12)][..]),
+        (MISMATCHED_END, 130, &[(1, 12)][..]),
     ] {
         let (harness, id) = chat;
         let key = SessionRef::new(target_runner(harness).unwrap(), harness, id);
@@ -151,10 +153,11 @@ fn populate(dir: &Path) -> Result<Pair> {
                 start_message_id: format!("s{first}"),
                 end_message_id: format!(
                     "s{}",
-                    if chat == REFUSED_FIRST {
-                        last - 1
-                    } else {
-                        *last
+                    match chat {
+                        ADJACENT_END => last - 1,
+                        // Keep the start exact but put the end beyond the one-entry allowance.
+                        MISMATCHED_END => last - 2,
+                        _ => *last,
                     }
                 ),
                 title: "fixture title".into(),
@@ -356,6 +359,7 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
         NO_ROWS,
         GAP,
         NO_TIP,
+        ADJACENT_END,
     ];
     let (chats, _) = selection::census(&pair)?;
     let pick = || {
@@ -366,7 +370,7 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
     };
     let selected = pick();
     assert_eq!(selected, pick());
-    for largest in [LARGE, REFUSED_FIRST, CLAUDE, BROCA] {
+    for largest in [LARGE, MISMATCHED_END, CLAUDE, BROCA] {
         assert!(selected.contains(&&name(largest)));
     }
     for unverifiable in [NO_ROWS, GAP, NO_TIP] {
@@ -397,14 +401,23 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
     );
     assert!(startup.longest_hold_ms > 0.0);
     assert_eq!(report.census["pi"].adjacent_summary_end, 1);
-    for chat in [LARGE, TAIL, CLAUDE, BROCA, FIRST_WRAP] {
+    for chat in [LARGE, TAIL, CLAUDE, BROCA, FIRST_WRAP, ADJACENT_END] {
         assert!(rows_for(&report, chat).next().is_some());
         for row in rows_for(&report, chat) {
-            assert_eq!(row.comparison, "equal");
+            assert_eq!(
+                row.comparison, "equal",
+                "{} should move to {}",
+                chat.1, row.target
+            );
             assert_eq!(row.run["code"], "done");
             assert!(row.writes > 0);
         }
     }
+    let adjacent = rows_for(&report, ADJACENT_END).next().unwrap();
+    assert_eq!(adjacent.target, "runner");
+    assert_eq!(adjacent.check["code"], "ok");
+    assert_eq!(adjacent.wrap_up, "stored");
+    assert_eq!(rows_for(&report, BROCA).next().unwrap().target, "pi");
     let tail = rows_for(&report, TAIL).next().unwrap();
     assert_eq!(tail.check["obstacles"][WRAPUP_REQUIRED], 16);
     assert_eq!(tail.wrap_up, "placeholder");
@@ -545,10 +558,13 @@ fn harness_switch_rehearsal_retries_refused_candidates_and_audits_first_start() 
         Control::None,
         Level::Content,
     )?;
-    let first = rows_for(&report, REFUSED_FIRST)
+    let first = rows_for(&report, MISMATCHED_END)
         .next()
         .expect("largest candidate was tried");
-    assert_eq!(first.check["obstacles"]["ordinal_mismatch"], 1);
+    assert_eq!(
+        first.check["obstacles"]["ordinal_mismatch"], 1,
+        "largest Pi candidate should be refused for its summary end"
+    );
     assert_eq!(first.check["obstacles"][WRAPUP_REQUIRED], 117);
     assert!(first.run.is_null());
     assert!(first.prepared_check.is_null());
@@ -558,7 +574,7 @@ fn harness_switch_rehearsal_retries_refused_candidates_and_audits_first_start() 
         .iter()
         .filter(|row| row.harness == "pi")
         .collect();
-    assert_eq!(pi.first().unwrap().chat, name(REFUSED_FIRST).short());
+    assert_eq!(pi.first().unwrap().chat, name(MISMATCHED_END).short());
     assert_eq!(pi.last().unwrap().comparison, "equal");
     assert!(pi.len() <= 10);
     assert_eq!(pi.iter().filter(|row| row.comparison == "equal").count(), 1);
