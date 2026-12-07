@@ -4981,6 +4981,9 @@ export function registerPiContextHandler(
 		if (sessionId) refusalCounts.endRun(sessionId);
 	});
 
+	// The session each pass resolved, for the hand-off below (keyed by the
+	// pass's budget, so a finished pass's entry goes with it).
+	const passSessionByBudget = new WeakMap<object, string>();
 	const runHandler: Parameters<typeof registerPiGuardedContext>[1] = async (
 		event,
 		ctx,
@@ -5091,6 +5094,7 @@ export function registerPiContextHandler(
 				return;
 			}
 			sessionIdForError = sessionId;
+			passSessionByBudget.set(budget, sessionId);
 			// A history cut that cannot be placed is logged once per pass.
 			resetPiUnplacedCutLog(sessionId);
 			// Context runs after every before_agent_start handler. Measure the final
@@ -8861,9 +8865,9 @@ export function registerPiContextHandler(
 			// Every main request handed to the host, whichever path built it, is
 			// compared here with the saved copy a busy-store resend would send
 			// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
-			// its own messages.
-			const [event, ctx, budget] = args;
-			const sessionId = resolveSessionId(ctx);
+			// its own messages. A pass that found no session has no saved copy.
+			const [event, , budget] = args;
+			const sessionId = passSessionByBudget.get(budget);
 			if (sessionId && !budget.sideTurn)
 				notePiRequestHandedToHost(
 					sessionId,
