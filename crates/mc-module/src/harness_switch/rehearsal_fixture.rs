@@ -19,6 +19,10 @@ const GAP: (&str, &str) = ("pi", "fixture-coordinate-gap");
 const NO_TIP: (&str, &str) = ("pi", "fixture-tip-disagrees");
 const ADJACENT_END: (&str, &str) = ("pi", "fixture-adjacent-summary-end");
 const MISMATCHED_END: (&str, &str) = ("pi", "fixture-mismatched-summary-end");
+const DEAD_BOUNDARY: (&str, &str) = ("opencode2", "fixture-dead-boundary");
+const LIVE_BOUNDARY: (&str, &str) = ("opencode2", "fixture-live-boundary");
+const BOUNDARY_RANGES: [(u64, u64); 5] = [(1, 1), (2, 3), (4, 5), (6, 7), (8, 9)];
+const BOUNDARY_MESSAGES: i64 = 10;
 
 fn name((h, s): (&str, &str)) -> Name {
     Name::new(h, s)
@@ -80,7 +84,10 @@ pub(super) fn apply_control(
                 )?;
             }
         }
-        Control::None | Control::OmittedMessage | Control::PruneFreshDecision => {}
+        Control::None
+        | Control::OmittedMessage
+        | Control::PruneFreshDecision
+        | Control::CheckFixtureEndpoints => {}
     }
     Ok(())
 }
@@ -121,6 +128,8 @@ fn populate(dir: &Path) -> Result<Pair> {
         (NO_TIP, 4, &[][..]),
         (ADJACENT_END, 13, &[(1, 12)][..]),
         (MISMATCHED_END, 130, &[(1, 12)][..]),
+        (DEAD_BOUNDARY, BOUNDARY_MESSAGES, &BOUNDARY_RANGES[..]),
+        (LIVE_BOUNDARY, BOUNDARY_MESSAGES, &BOUNDARY_RANGES[..]),
     ] {
         let (harness, id) = chat;
         let key = SessionRef::new(target_runner(harness).unwrap(), harness, id);
@@ -143,7 +152,7 @@ fn populate(dir: &Path) -> Result<Pair> {
             })
             .collect();
         store.save_app_index(&key, &index, None)?;
-        let summaries: Vec<_> = ranges
+        let mut summaries: Vec<_> = ranges
             .iter()
             .enumerate()
             .map(|(index, (first, last))| ValidatedCompartment {
@@ -170,6 +179,16 @@ fn populate(dir: &Path) -> Result<Pair> {
                 episode_type: None,
             })
             .collect();
+        if matches!(chat, DEAD_BOUNDARY | LIVE_BOUNDARY) {
+            // Sequence 3 pins the facing edges of sequences 2 and 4.
+            let (end, start) = if chat == DEAD_BOUNDARY {
+                ("gone-end", "gone-start")
+            } else {
+                ("s8", "s1")
+            };
+            summaries[1].end_message_id = end.into();
+            summaries[3].start_message_id = start.into();
+        }
         db.append_compartments(harness, id, &summaries, 1)?;
         if chat == HELD {
             journal
@@ -258,6 +277,52 @@ fn from_fixture(pair: &Pair, scratch: &Path) -> Result<Pair> {
 fn rows_for<'a>(report: &'a Report, chat: (&str, &str)) -> impl Iterator<Item = &'a ReportRow> {
     let short = name(chat).short();
     report.rows.iter().filter(move |r| r.chat == short)
+}
+
+type Endpoints = (u64, u64, String, String);
+
+fn summary_endpoints(pair: &Pair, harness: &str, chat: &str) -> Result<Vec<Endpoints>> {
+    let db = read_db(&pair.context)?;
+    let mut query = db.prepare(
+        "SELECT start_message,end_message,start_message_id,end_message_id
+         FROM compartments WHERE harness=?1 AND session_id=?2 ORDER BY sequence",
+    )?;
+    let endpoints = query.query_map(params![harness, chat], |r| {
+        Ok((
+            crate::store::read_unsigned(r, 0)?,
+            crate::store::read_unsigned(r, 1)?,
+            r.get(2)?,
+            r.get(3)?,
+        ))
+    })?;
+    Ok(endpoints.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn check_moved_endpoints(service: &Pair, request: &MoveRequest) -> Result<()> {
+    // Both movers can agree on the wrong IDs. Derive the ordinary endpoint
+    // mapping for every range from the transcript actually sent to them.
+    let transcript: BTreeMap<_, _> = request
+        .messages
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|message| (message.entry.unwrap(), message.mid.as_str()))
+        .collect();
+    let expected: [Endpoints; BOUNDARY_RANGES.len()] = BOUNDARY_RANGES.map(|(start, end)| {
+        (
+            start,
+            end,
+            transcript[&start].into(),
+            transcript[&end].into(),
+        )
+    });
+    let target = &request.session;
+    assert_eq!(
+        summary_endpoints(service, &target.harness, &target.session)?,
+        expected,
+        "both healed boundaries and all exact boundaries must match the ordinary move"
+    );
+    Ok(())
 }
 
 fn outside_input(pair: &Pair, scratch: &Path) -> Result<Pair> {
@@ -579,5 +644,69 @@ fn harness_switch_rehearsal_retries_refused_candidates_and_audits_first_start() 
     assert!(pi.len() <= 10);
     assert_eq!(pi.iter().filter(|row| row.comparison == "equal").count(), 1);
     assert_eq!(report.refusals["pi"]["ordinal_mismatch"], 1);
+    Ok(())
+}
+
+#[test]
+fn harness_switch_rehearsal_heals_only_dead_summary_boundaries() -> Result<()> {
+    std::fs::create_dir_all(scratch_root())?;
+    let scratch = scratch_root().canonicalize()?;
+    let fixture = tempfile::tempdir_in(&scratch)?;
+    let pair = populate(fixture.path())?;
+    let output = tempfile::tempdir_in(&scratch)?;
+
+    for (chat, end, start) in [
+        (DEAD_BOUNDARY, "gone-end", "gone-start"),
+        (LIVE_BOUNDARY, "s8", "s1"),
+    ] {
+        let mut expected = BOUNDARY_RANGES
+            .map(|(start, end)| (start, end, format!("s{start}"), format!("s{end}")));
+        expected[1].3 = end.into();
+        expected[3].2 = start.into();
+        assert_eq!(summary_endpoints(&pair, chat.0, chat.1)?, expected);
+    }
+    let before = Snapshot::read(&pair, Level::Postings, &[], false, "fixture before")?;
+    let report = run(
+        from_fixture(&pair, &scratch)?,
+        output.path(),
+        Select::Chats(vec![name(DEAD_BOUNDARY), name(LIVE_BOUNDARY)]),
+        targets(Some("runner"))?,
+        Control::CheckFixtureEndpoints,
+        Level::Postings,
+    )?;
+
+    let healed = rows_for(&report, DEAD_BOUNDARY)
+        .next()
+        .expect("the dead-boundary candidate must be tried");
+    assert_eq!(
+        healed.check,
+        json!({"code":"ok", "summaries":BOUNDARY_RANGES.len(), "messages":BOUNDARY_MESSAGES}),
+        "the dead-boundary candidate must pass move.check"
+    );
+    assert_eq!(healed.run["code"], "done");
+    assert_eq!(healed.wrap_up, "stored");
+    assert_eq!(healed.comparison, "equal");
+    assert_eq!(report.startup, "unchanged");
+
+    let refused = rows_for(&report, LIVE_BOUNDARY)
+        .next()
+        .expect("the live-boundary candidate must be tried");
+    assert_eq!(
+        refused.check,
+        json!({"code":"obstacles", "obstacles":{"ordinal_mismatch":2}}),
+        "the live-boundary candidate must refuse IDs present at other ordinals"
+    );
+    assert!(refused.prepared_check.is_null());
+    assert!(refused.run.is_null());
+    assert_eq!(refused.comparison, "not_run");
+    assert_eq!(refused.writes, 0);
+    assert!(refused.service_scan.is_some());
+    assert!(refused.reference_scan.is_none());
+    assert_eq!(report.refusals["opencode2"]["ordinal_mismatch"], 1);
+    assert_eq!(report.census["opencode2"].dead_boundary, 1);
+    before.same_all(
+        &Snapshot::read(&pair, Level::Postings, &[], false, "fixture after")?,
+        Level::Postings,
+    )?;
     Ok(())
 }

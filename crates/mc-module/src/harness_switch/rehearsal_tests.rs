@@ -190,6 +190,7 @@ enum Control {
     CorruptPosting,
     ChangeDocument,
     PruneFreshDecision,
+    CheckFixtureEndpoints,
 }
 
 struct SyntheticMove {
@@ -829,6 +830,9 @@ impl Case<'_> {
             return Err("postings and content comparisons disagreed on the same pair".into());
         }
         verdict?;
+        if control == Control::CheckFixtureEndpoints {
+            fixture::check_moved_endpoints(&service, &request)?;
+        }
         case_step(
             progress,
             row,

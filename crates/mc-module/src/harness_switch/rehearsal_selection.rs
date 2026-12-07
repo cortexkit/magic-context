@@ -74,6 +74,7 @@ pub(super) struct Census {
     pub total: usize,
     pub eligible: usize,
     pub adjacent_summary_end: usize,
+    pub dead_boundary: usize,
     pub skips: BTreeMap<&'static str, usize>,
 }
 
@@ -130,6 +131,7 @@ pub(super) fn census(pair: &Pair) -> Result<(BTreeMap<Name, Chat>, BTreeMap<Stri
                        AND m.message_ordinal=c.end_message-1)",
     )?;
     names.extend(adjacent.iter().cloned());
+    let dead_boundaries = dead_boundary_chats(&c)?;
     let mut holders = BTreeMap::<String, usize>::new();
     for name in &names {
         *holders.entry(name.session.clone()).or_default() += 1;
@@ -156,7 +158,10 @@ pub(super) fn census(pair: &Pair) -> Result<(BTreeMap<Name, Chat>, BTreeMap<Stri
         group.total += 1;
         group.adjacent_summary_end += usize::from(adjacent.contains(&name));
         match runner {
-            Ok(_) => group.eligible += 1,
+            Ok(_) => {
+                group.eligible += 1;
+                group.dead_boundary += usize::from(dead_boundaries.contains(&name));
+            }
             Err(reason) => *group.skips.entry(reason).or_default() += 1,
         }
         chats.insert(
@@ -169,6 +174,35 @@ pub(super) fn census(pair: &Pair) -> Result<(BTreeMap<Name, Chat>, BTreeMap<Stri
         );
     }
     Ok((chats, groups))
+}
+
+fn dead_boundary_chats(conn: &Connection) -> rusqlite::Result<BTreeSet<Name>> {
+    // The synthetic transcript is the verified, gapless source index. A missing
+    // ID is evidence only when the opposite endpoint and facing neighbour are exact.
+    names(
+        conn,
+        "WITH boundaries AS (
+            SELECT c.harness,c.session_id,
+                   CASE WHEN n.sequence < c.sequence THEN c.start_message_id ELSE c.end_message_id END AS stale_id,
+                   CASE WHEN n.sequence < c.sequence THEN c.end_message_id ELSE c.start_message_id END AS opposite_id,
+                   CASE WHEN n.sequence < c.sequence THEN c.end_message ELSE c.start_message END AS opposite_ordinal,
+                   CASE WHEN n.sequence < c.sequence THEN n.end_message_id ELSE n.start_message_id END AS facing_id,
+                   CASE WHEN n.sequence < c.sequence THEN n.end_message ELSE n.start_message END AS facing_ordinal
+              FROM compartments c JOIN compartments n
+                ON n.harness=c.harness AND n.session_id=c.session_id AND n.sequence IN (c.sequence-1,c.sequence+1)
+             WHERE c.start_message > 0 AND c.end_message >= c.start_message
+               AND ((n.sequence=c.sequence-1 AND n.end_message=c.start_message-1)
+                 OR (n.sequence=c.sequence+1 AND n.start_message=c.end_message+1))
+        )
+        SELECT DISTINCT b.harness,b.session_id FROM boundaries b
+          JOIN message_history_source own ON own.harness=b.harness AND own.session_id=b.session_id
+               AND own.message_id=b.opposite_id AND own.message_ordinal=b.opposite_ordinal
+          JOIN message_history_source facing ON facing.harness=b.harness AND facing.session_id=b.session_id
+               AND facing.message_id=b.facing_id AND facing.message_ordinal=b.facing_ordinal
+         WHERE b.stale_id <> ''
+           AND NOT EXISTS (SELECT 1 FROM message_history_source m WHERE m.harness=b.harness
+                           AND m.session_id=b.session_id AND m.message_id=b.stale_id)",
+    )
 }
 
 fn names(conn: &Connection, sql: &str) -> rusqlite::Result<BTreeSet<Name>> {
