@@ -104,6 +104,7 @@ function isDatabaseLockedError(error: unknown): boolean {
 
 const INCREMENTAL_DEBOUNCE_MS = 100;
 const RECONCILIATION_BATCH_SIZE = 100;
+const MAX_STALE_PAGE_ATTEMPTS = 3;
 
 class MagicContextMessageIndexHeapHolder {
     readonly reconciledSessions = new Set<string>();
@@ -302,9 +303,10 @@ async function reconcileSessionIndex(
 
             let useWorker = Boolean(worker && hostPath);
             let retryDelay = 25;
+            let staleAttempts = 0;
             while (cursor < finalWatermark) {
                 if (!current()) return;
-                if (useWorker && worker && hostPath) {
+                if (useWorker && worker && hostPath && staleAttempts < MAX_STALE_PAGE_ATTEMPTS) {
                     const result = await worker.page({
                         hostPath,
                         sessionId,
@@ -317,6 +319,7 @@ async function reconcileSessionIndex(
                         cursor = result.cursor;
                         after = result.after;
                         retryDelay = 25;
+                        staleAttempts = 0;
                         continue;
                     }
                     if (result.kind === "busy" || result.kind === "stale") {
@@ -324,18 +327,37 @@ async function reconcileSessionIndex(
                             sessionId,
                             result.kind === "busy" ? "database busy" : "source changed",
                         );
-                        await new Promise<void>((resolve) => setTimeout(resolve, retryDelay));
-                        if (!current()) return;
-                        retryDelay = Math.min(retryDelay * 2, 1000);
+                        const lastCursor = cursor;
                         cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
                         after = undefined;
-                        continue;
+                        if (cursor !== lastCursor) staleAttempts = 0;
+                        if (cursor >= finalWatermark) break;
+                        if (result.kind === "busy" || ++staleAttempts < MAX_STALE_PAGE_ATTEMPTS) {
+                            await new Promise<void>((resolve) => setTimeout(resolve, retryDelay));
+                            if (!current()) return;
+                            retryDelay = Math.min(retryDelay * 2, 1000);
+                            const retryCursor = getMessageIndexReconciliationStartOrdinal(
+                                db,
+                                sessionId,
+                            );
+                            if (retryCursor !== cursor) staleAttempts = 0;
+                            cursor = retryCursor;
+                            continue;
+                        }
+                        worker.logFallback(sessionId, "source changed");
                     }
                     if (result.kind === "gap") break;
-                    if (result.kind === "unavailable" || result.kind === "deadline")
+                    if (
+                        result.kind === "unavailable" ||
+                        result.kind === "deadline" ||
+                        result.kind === "error"
+                    )
                         useWorker = false;
-                    if (result.kind === "deadline") {
-                        worker.logFallback(sessionId, "request-deadline");
+                    if (result.kind === "deadline" || result.kind === "error") {
+                        worker.logFallback(
+                            sessionId,
+                            result.kind === "deadline" ? "request-deadline" : "worker error",
+                        );
                         cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
                         after = undefined;
                         if (cursor >= finalWatermark) break;
@@ -357,7 +379,7 @@ async function reconcileSessionIndex(
                 const retainedMessages = fallbackSnapshot ?? messages;
                 heapHolder.activeReconcilerBuffers.set(sessionId, retainedMessages);
 
-                if (getMessageIndexEpoch(sessionId) !== epoch) return;
+                if (!current()) return;
                 try {
                     withSqliteBackgroundWriter(() =>
                         indexMessagesAfterOrdinal(db, sessionId, messages, cursor, pageEnd),
@@ -368,7 +390,9 @@ async function reconcileSessionIndex(
                     heapHolder.activeReconcilerBuffers.delete(sessionId);
                     await new Promise<void>((resolve) => setTimeout(resolve, retryDelay));
                     if (!current()) return;
-                    cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
+                    const retryCursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
+                    if (retryCursor !== cursor) staleAttempts = 0;
+                    cursor = retryCursor;
                     after = undefined;
                     retryDelay = Math.min(retryDelay * 2, 1000);
                     continue;
@@ -378,6 +402,7 @@ async function reconcileSessionIndex(
                 const nextCursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
                 if (nextCursor <= cursor) break;
                 retryDelay = 25;
+                staleAttempts = 0;
                 cursor = nextCursor;
                 const last = messages.at(-1);
                 // Only seek from a row whose ordinal matches the durable progress.

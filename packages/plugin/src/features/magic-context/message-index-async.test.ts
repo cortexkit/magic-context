@@ -137,6 +137,35 @@ describe("message-index-async", () => {
         __resetMessageIndexAsyncForTests();
     });
 
+    it("retries a legacy busy write through the scheduler outside the session lock", async () => {
+        const exec = db.exec.bind(db);
+        let starts = 0;
+        let retry: (() => void) | undefined;
+        let attemptedInsideLock = false;
+        const clock = holdTimeouts(1000, (fire) => {
+            attemptedInsideLock = getMessageIndexQueueHeapStats().activeSessionLocks > 0;
+            retry = fire;
+        });
+        try {
+            db.exec = ((sql) => {
+                if (sql === "BEGIN IMMEDIATE" && ++starts === 1)
+                    throw new Error("database is locked");
+                return exec(sql);
+            }) as typeof db.exec;
+            scheduleReconciliation(db, "legacy", () => [message("m-1", 1, "alpha")]);
+            await waitUntil(() => retry !== undefined || starts === 2);
+            expect(retry).toBeDefined();
+            expect(attemptedInsideLock).toBe(false);
+            retry?.();
+            await waitUntil(queueIsEmpty);
+            expect(starts).toBe(2);
+            expect(getLastIndexedOrdinal(db, "legacy")).toBe(1);
+        } finally {
+            clock.mockRestore();
+            db.exec = exec;
+        }
+    });
+
     it("dedupes concurrent reconciliation schedules for one session", async () => {
         const messages = [message("m-1", 1, "alpha")];
         let reads = 0;

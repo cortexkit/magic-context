@@ -122,8 +122,8 @@ test("deleting a session after FTS projection prevents the page from writing", a
             if (options.workerData?.job !== "fts-reconciliation")
                 return reuse(entry, options, idle);
             const worker = reuse(
-                entry,
-                { ...options, workerData: { ...options.workerData, writeGate: release.buffer } },
+                new URL("./message-index-gated-worker.fixture.ts", import.meta.url),
+                { ...options, workerData: { ...options.workerData, gate: release.buffer } },
                 idle,
             );
             const post = worker.postMessage.bind(worker);

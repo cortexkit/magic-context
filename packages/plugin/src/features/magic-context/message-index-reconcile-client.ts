@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { sessionLog } from "../../shared/logger";
 import { type Database, indexCoordinationInput, releaseIndexOwner } from "../../shared/sqlite";
 import { createChunkEmbeddingWriter, ReconciliationDeadlineError } from "./chunk-embedding-writer";
@@ -8,9 +9,10 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
     const coordination = indexCoordinationInput();
     let writer: ReturnType<typeof createChunkEmbeddingWriter>;
     let disposed = false;
-    let failed = false;
-    let failures = 0;
+    let startUnavailable = false;
+    const poolScope = randomUUID();
     let closing: Promise<void> | undefined;
+    let pageTail = Promise.resolve();
     let activeRuns = 0;
     const fallbackReasons = new Map<string, Set<string>>();
     const stats = {
@@ -59,27 +61,64 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
         },
         async page(
             input: Omit<ReconcilePageInput, "cancelled" | "indexCoordination" | "indexOwner">,
-        ): Promise<ReconcilePageResult | { kind: "unavailable" | "deadline" }> {
+        ): Promise<ReconcilePageResult | { kind: "unavailable" | "deadline" | "error" }> {
             if (disposed || isDisposed()) return { kind: "cancelled" };
-            if (failed) return { kind: "unavailable" };
+            if (startUnavailable) return { kind: "unavailable" };
             const flag = new Int32Array(new SharedArrayBuffer(4));
             const flags = active.get(input.sessionId) ?? new Set<Int32Array>();
             flags.add(flag);
             active.set(input.sessionId, flags);
+            // Settle a failed writer before the next page can post to that lease.
+            const previous = pageTail;
+            const turn = Promise.withResolvers<void>();
+            pageTail = turn.promise;
             try {
+                await previous;
                 if (closing) await closing;
                 if (disposed || isDisposed() || Atomics.load(flag, 0)) return { kind: "cancelled" };
-                if (failed) return { kind: "unavailable" };
-                writer ??= createChunkEmbeddingWriter(db, "fts-reconciliation");
-                if (!writer) throw new Error("no writable context store path");
-                const result = await writer.reconcile({
-                    ...input,
-                    ...coordination,
-                    cancelled: flag.buffer,
-                });
+                if (startUnavailable) return { kind: "unavailable" };
+                if (!writer) {
+                    try {
+                        writer = createChunkEmbeddingWriter(db, "fts-reconciliation", poolScope);
+                        if (!writer) throw new Error("no writable context store path");
+                    } catch {
+                        startUnavailable = true;
+                        sessionLog(
+                            input.sessionId,
+                            "message FTS reconciliation worker unavailable; using the serving thread",
+                        );
+                        return { kind: "unavailable" };
+                    }
+                }
+                const assignedWriter = writer;
+                let result: ReconcilePageResult;
+                try {
+                    result = await assignedWriter.reconcile({
+                        ...input,
+                        ...coordination,
+                        cancelled: flag.buffer,
+                    });
+                } catch (error) {
+                    if (disposed || isDisposed() || Atomics.load(flag, 0))
+                        return { kind: "cancelled" };
+                    const deadline = error instanceof ReconciliationDeadlineError;
+                    if (deadline) Atomics.store(flag, 0, 1);
+                    if (writer === assignedWriter && (deadline || assignedWriter.failed))
+                        closing = close();
+                    await closing;
+                    if (disposed || isDisposed()) return { kind: "cancelled" };
+                    if (deadline) return { kind: "deadline" };
+                    if (
+                        error instanceof Error &&
+                        /sqlite_(busy|locked)|acquisition remained busy|database is locked/i.test(
+                            error.message,
+                        )
+                    )
+                        return { kind: "busy" };
+                    return { kind: "error" };
+                }
                 if (disposed || isDisposed() || Atomics.load(flag, 0)) return { kind: "cancelled" };
                 if (result.kind === "committed") {
-                    failures = 0;
                     stats.pages++;
                     stats.bytes += result.bytes;
                     stats.maxBytes = Math.max(stats.maxBytes, result.bytes);
@@ -90,31 +129,8 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
                     }
                 }
                 return result;
-            } catch (error) {
-                if (disposed || isDisposed() || Atomics.load(flag, 0)) return { kind: "cancelled" };
-                if (
-                    error instanceof Error &&
-                    /sqlite_(busy|locked)|acquisition remained busy|database is locked/i.test(
-                        error.message,
-                    )
-                )
-                    return { kind: "busy" };
-                if (++failures < 3) {
-                    if (!(error instanceof ReconciliationDeadlineError)) return { kind: "stale" };
-                    Atomics.store(flag, 0, 1);
-                    if (writer) closing = close();
-                    await closing;
-                    return { kind: "deadline" };
-                }
-                failed = true;
-                sessionLog(
-                    input.sessionId,
-                    "message FTS reconciliation worker unavailable; using the serving thread",
-                );
-                closing = close();
-                await closing;
-                return { kind: "unavailable" };
             } finally {
+                turn.resolve();
                 flags.delete(flag);
                 if (flags.size === 0) active.delete(input.sessionId);
             }

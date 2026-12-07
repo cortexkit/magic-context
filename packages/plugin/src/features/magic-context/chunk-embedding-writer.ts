@@ -44,7 +44,11 @@ export class ReconciliationDeadlineError extends Error {
 }
 
 /** Keep disk commits off the host event loop; a filesystem flush can exceed any CPU slice. */
-export function createChunkEmbeddingWriter(db: Database, job?: "fts-reconciliation") {
+export function createChunkEmbeddingWriter(
+    db: Database,
+    job?: "fts-reconciliation",
+    poolScope?: string,
+) {
     const path = getSqliteDatabasePath(db);
     if (!path) return null;
     if (path.startsWith("file:"))
@@ -57,7 +61,15 @@ export function createChunkEmbeddingWriter(db: Database, job?: "fts-reconciliati
     );
     const timeout = (db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
     const worker = inRootAsyncContext(() =>
-        reuseWorker(entry, { workerData: { path, harness: getHarness(), timeout, job } }),
+        reuseWorker(entry, {
+            workerData: {
+                path,
+                harness: getHarness(),
+                timeout,
+                job,
+                poolScope,
+            },
+        }),
     );
     // Embedding writes may wait for SQLite before writing a vector batch.
     // Reconciliation uses a zero busy timeout and a shorter shutdown deadline.
@@ -115,6 +127,9 @@ export function createChunkEmbeddingWriter(db: Database, job?: "fts-reconciliati
         return result as Promise<T>;
     };
     return {
+        get failed() {
+            return failure !== undefined;
+        },
         reconcile: (input: ReconcilePageInput) =>
             request<ReconcilePageResult>({ kind: "reconcile", input }),
         async replace(

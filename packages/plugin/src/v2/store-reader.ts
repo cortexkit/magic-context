@@ -545,11 +545,6 @@ export class V2StoreReader {
             .digest("hex");
     }
 
-    reconciliationRevision(): number | null {
-        if (fileIdentity(this.path) !== this.connection.identity) return null;
-        return (this.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
-    }
-
     /** Check the byte limit in the same read snapshot as hydration. */
     reconciliationRow(
         sessionId: string,
@@ -574,6 +569,7 @@ export class V2StoreReader {
         short: boolean,
         current: () => boolean,
     ): boolean {
+        if (fileIdentity(this.path) !== this.connection.identity) return false;
         this.db.exec("BEGIN");
         try {
             let ordinal = start;

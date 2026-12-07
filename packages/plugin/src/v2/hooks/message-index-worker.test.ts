@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import * as chunkWriter from "../../features/magic-context/chunk-embedding-writer";
 import {
     getLastIndexedOrdinal,
+    indexBoundedMessagePage,
     markMessageIndexDirty,
 } from "../../features/magic-context/message-index";
 import {
@@ -13,6 +14,7 @@ import {
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 import { reconcileFtsPage } from "../../features/magic-context/message-index-reconcile-worker";
+import { LATEST_SUPPORTED_VERSION } from "../../features/magic-context/storage-db";
 import * as bootQuiet from "../../plugin/boot-quiet";
 import * as reusableWorker from "../../shared/reusable-worker";
 import {
@@ -38,8 +40,8 @@ function holdIndexWorker(
     return spyOn(reusableWorker, "reuseWorker").mockImplementation((entry, options, idle) => {
         if (options.workerData?.job === "fts-reconciliation") {
             const worker = reuse(
-                entry,
-                { ...options, workerData: { ...options.workerData, writeGate: gate.buffer } },
+                new URL("./message-index-gated-worker.fixture.ts", import.meta.url),
+                { ...options, workerData: { ...options.workerData, gate: gate.buffer } },
                 idle,
             );
             if (reply) worker.on("message", reply);
@@ -151,18 +153,63 @@ test("an undecodable session does not disable another session's worker or its ow
     const bad = { hostPath, sessionId: "bad", cursor: 0, watermark: 1 };
     const good = { ...bad, sessionId: fixture.session };
     try {
-        fixture.raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)").run(
-            "bad-row", "bad", "user", 1, 1, 1, "{not json",
-        );
+        fixture.raw
+            .prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)")
+            .run("bad-row", "bad", "user", 1, 1, 1, "{not json");
         const results = [];
         for (let run = 0; run < 3; run++) results.push((await reconciler.page(bad)).kind);
         expect((await reconciler.page(good)).kind).toBe("committed");
         expect(results).toEqual(["error", "error", "error"]);
-        fixture.raw.prepare("UPDATE session_message SET data = ? WHERE id = ?").run(
-            JSON.stringify({ text: "recovered" }), "bad-row",
-        );
+        fixture.raw
+            .prepare("UPDATE session_message SET data = ? WHERE id = ?")
+            .run(JSON.stringify({ text: "recovered" }), "bad-row");
         expect((await reconciler.page(bad)).kind).toBe("committed");
     } finally {
+        await reconciler.stop();
+        await fixture.cleanup();
+    }
+});
+
+test("a page that loses its worker can use a replacement on the next run", async () => {
+    const fixture = await oc2ContextFixture(1119, { temporal: false, instructions: false });
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    const reuse = reusableWorker.reuseWorker;
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    const lease = Promise.withResolvers<ReturnType<typeof reuse>>();
+    let starts = 0;
+    const workers = spyOn(reusableWorker, "reuseWorker").mockImplementation((...args) => {
+        const [entry, options, idle] = args;
+        if (options.workerData?.job !== "fts-reconciliation" || ++starts !== 1)
+            return reuse(entry, options, idle);
+        const held = reuse(
+            new URL("./message-index-gated-worker.fixture.ts", import.meta.url),
+            { ...options, workerData: { ...options.workerData, gate: gate.buffer } },
+            idle,
+        );
+        lease.resolve(held);
+        return held;
+    });
+    const input = {
+        hostPath: getSqliteDatabasePath(fixture.raw)!,
+        sessionId: fixture.session,
+        cursor: 0,
+        watermark: 1,
+    };
+    try {
+        const pending = reconciler.page(input);
+        const worker = await lease.promise;
+        const deadline = performance.now() + 5_000;
+        while (!Atomics.load(gate, 2) && performance.now() < deadline) await Bun.sleep(1);
+        expect(Atomics.load(gate, 2)).toBe(1);
+        await worker.terminate();
+        expect((await pending).kind).toBe("error");
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+        expect((await reconciler.page(input)).kind).toBe("committed");
+        expect(starts).toBe(2);
+    } finally {
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        workers.mockRestore();
         await reconciler.stop();
         await fixture.cleanup();
     }
@@ -183,35 +230,52 @@ test("a 300-row catch-up takes three pages despite host commits during row reads
             for (let n = 1; n <= 300; n++)
                 insert.run(`${mode}-${n}`, mode, "user", n, n, n, '{"text":"indexed"}');
             let reads = 0;
-            const hook = spyOn(proto, "readReconciliationRow").mockImplementation(
-                function (this: V2StoreReader, ...args) {
-                    const row = original.apply(this, args);
-                    if (mode !== "quiet") {
-                        const n = 300 + ++reads;
-                        insert.run(`${mode}-${n}`, mode === "peer" ? "other" : mode, "user", n, n, n, '{"text":"appended"}');
-                    }
-                    return row;
-                },
-            );
+            const hook = spyOn(proto, "readReconciliationRow").mockImplementation(function (
+                this: V2StoreReader,
+                ...args
+            ) {
+                const row = original.apply(this, args);
+                if (mode !== "quiet") {
+                    const n = 300 + ++reads;
+                    insert.run(
+                        `${mode}-${n}`,
+                        mode === "peer" ? "other" : mode,
+                        "user",
+                        n,
+                        n,
+                        n,
+                        '{"text":"appended"}',
+                    );
+                }
+                return row;
+            });
             try {
                 let cursor = 0;
                 const kinds = [];
                 for (let page = 0; page < 3; page++) {
                     const result = await reconcileFtsPage(fixture.db, {
-                        hostPath, sessionId: mode, cursor, watermark: 300,
-                        cancelled: new SharedArrayBuffer(4), ...indexCoordinationInput(),
+                        hostPath,
+                        sessionId: mode,
+                        cursor,
+                        watermark: 300,
+                        cancelled: new SharedArrayBuffer(4),
+                        ...indexCoordinationInput(),
                     });
                     kinds.push(result.kind);
                     if (result.kind === "committed") cursor = result.cursor;
                 }
                 counts.push({ kinds, cursor });
+                if (mode !== "quiet") expect(reads).toBeGreaterThanOrEqual(300);
             } finally {
                 hook.mockRestore();
             }
         }
-        expect(counts).toEqual(Array.from({ length: 3 }, () => ({
-            kinds: ["committed", "committed", "committed"], cursor: 300,
-        })));
+        expect(counts).toEqual(
+            Array.from({ length: 3 }, () => ({
+                kinds: ["committed", "committed", "committed"],
+                cursor: 300,
+            })),
+        );
     } finally {
         await fixture.cleanup();
     }
@@ -223,21 +287,22 @@ test("one Location can write while another Location still holds its writer lease
     const first = createMessageIndexReconciler(fixture.db, () => false);
     const second = createMessageIndexReconciler(fixture.db, () => false);
     const reuse = reusableWorker.reuseWorker;
-    const leases: Promise<void>[] = [];
+    const secondLease = Promise.withResolvers<"admitted">();
+    let leases = 0;
     const workers = spyOn(reusableWorker, "reuseWorker").mockImplementation((...args) => {
         const lease = reuse(...args);
-        if (args[1].workerData?.job === "fts-reconciliation")
-            leases.push(new Promise((resolve) => lease.once("online", resolve)));
+        if (args[1].workerData?.job === "fts-reconciliation" && ++leases === 2)
+            lease.once("online", () => secondLease.resolve("admitted"));
         return lease;
     });
     try {
         first.begin();
         const input = { hostPath, sessionId: fixture.session, cursor: 0, watermark: 1 };
         expect((await first.page(input)).kind).toBe("committed");
-        expect(leases).toHaveLength(1);
+        expect(leases).toBe(1);
         const page = second.page({ ...input, cursor: 1, watermark: 2 });
         const observed = await Promise.race([
-            leases[1]!.then(() => "admitted"),
+            secondLease.promise,
             new Promise<string>((resolve) => setImmediate(() => resolve("queued"))),
         ]);
         expect(observed).toBe("admitted");
@@ -256,24 +321,59 @@ test("three stale replies hand a reverted page to the serving path", async () =>
     const hostPath = getSqliteDatabasePath(fixture.raw)!;
     const reconciler = createMessageIndexReconciler(fixture.db, () => false);
     const source = createV2RawMessageReader(() => new V2StoreReader(hostPath), hostPath);
+    const insert = fixture.raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)");
+    for (let i = 1; i <= 205; i++)
+        insert.run(`stale-${i}`, fixture.session, "user", 1000 + i, i, i, '{"text":"extra row"}');
+    const watermark = fixture.rows.length + 205;
     let stale = 0;
+    const blocked: boolean[] = [];
+    const change = fixture.raw.prepare("UPDATE session_message SET data=? WHERE id=?");
     const starts = spyOn(chunkWriter, "createChunkEmbeddingWriter").mockImplementation(
-        () => ({
-            reconcile: async () => {
-                if (++stale === 5) reconciler.cancelAll();
-                return { kind: "stale" };
-            },
-            close: async () => {},
-        }) as ReturnType<typeof chunkWriter.createChunkEmbeddingWriter>,
+        () =>
+            ({
+                reconcile: (input: Parameters<typeof reconcileFtsPage>[1]) =>
+                    reconcileFtsPage(fixture.db, input, {
+                        projected() {
+                            blocked.push(!isMessageIndexSearchable(fixture.session));
+                            // Change one row in the projected page each time it is read.
+                            change.run(
+                                JSON.stringify({ text: `changing message ${stale + 1}` }),
+                                input.cursor === 0
+                                    ? fixture.rows[0]!.id
+                                    : `stale-${input.cursor - fixture.rows.length + 1}`,
+                            );
+                            if (++stale === 11) reconciler.cancelAll();
+                        },
+                    }),
+                close: async () => {},
+            }) as ReturnType<typeof chunkWriter.createChunkEmbeddingWriter>,
     );
+    const read = spyOn(source, "readPage");
     try {
-        scheduleClearAndReindex(fixture.db, fixture.session, { ...source, reconciliationWorker: reconciler });
+        scheduleClearAndReindex(fixture.db, fixture.session, {
+            ...source,
+            reconciliationWorker: reconciler,
+        });
         expect(isMessageIndexSearchable(fixture.session)).toBe(false);
         await drainIndex();
-        expect(stale).toBe(3);
-        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+        const expectedPages = Math.ceil(watermark / 100);
+        expect(stale).toBe(3 * expectedPages);
+        expect(blocked).toEqual(Array(3 * expectedPages).fill(true));
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(watermark);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+        expect(read).toHaveBeenCalledTimes(expectedPages);
+        const contents = () =>
+            fixture.db
+                .prepare(
+                    "SELECT message_id, content FROM message_history_fts WHERE session_id = ? ORDER BY message_ordinal",
+                )
+                .all(fixture.session);
+        const fallback = contents();
+        scheduleClearAndReindex(fixture.db, fixture.session, source);
+        await drainIndex();
+        expect(contents()).toEqual(fallback);
     } finally {
+        read.mockRestore();
         starts.mockRestore();
         await reconciler.stop();
         await fixture.cleanup();
@@ -281,14 +381,143 @@ test("three stale replies hand a reverted page to the serving path", async () =>
     }
 });
 
+test("the worker reads host rows only outside the write transaction and stops at 100 rows", async () => {
+    const fixture = await oc2ContextFixture(1114, { temporal: false, instructions: false });
+    const hostPath = getSqliteDatabasePath(fixture.raw)!;
+    const proto = V2StoreReader.prototype as unknown as {
+        readReconciliationRow: V2StoreReader["reconciliationRow"];
+    };
+    const original = proto.readReconciliationRow;
+    const states: boolean[] = [];
+    const reads = spyOn(proto, "readReconciliationRow").mockImplementation(function (
+        this: V2StoreReader,
+        ...args
+    ) {
+        states.push(fixture.db.inTransaction);
+        return original.apply(this, args);
+    });
+    try {
+        const insert = fixture.raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)");
+        for (let i = 1; i <= 150; i++)
+            insert.run(`cap-${i}`, "cap", "user", i, i, i, '{"text":"test"}');
+        const result = await reconcileFtsPage(fixture.db, {
+            hostPath,
+            sessionId: "cap",
+            cursor: 0,
+            watermark: 150,
+            cancelled: new SharedArrayBuffer(4),
+            ...indexCoordinationInput(),
+        });
+        expect(result).toMatchObject({ kind: "committed", cursor: 100 });
+        expect(states.length).toBeGreaterThanOrEqual(100);
+        expect(states).not.toContain(true);
+    } finally {
+        reads.mockRestore();
+        await fixture.cleanup();
+    }
+});
+
+test("the reconciliation job rejects a context store with a newer schema", async () => {
+    const fixture = await oc2ContextFixture(1115, { temporal: false, instructions: false });
+    let writer: ReturnType<typeof chunkWriter.createChunkEmbeddingWriter>;
+    try {
+        fixture.db
+            .prepare(
+                "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?,?,?)",
+            )
+            .run(LATEST_SUPPORTED_VERSION + 1, "future schema", Date.now());
+        writer = chunkWriter.createChunkEmbeddingWriter(fixture.db, "fts-reconciliation")!;
+        const page = writer
+            .reconcile({
+                hostPath: getSqliteDatabasePath(fixture.raw)!,
+                sessionId: fixture.session,
+                cursor: 0,
+                watermark: 1,
+                cancelled: new SharedArrayBuffer(4),
+                ...indexCoordinationInput(),
+            })
+            .then(
+                (value) => value.kind,
+                () => "rejected",
+            );
+        expect(await page).toBe("rejected");
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+    } finally {
+        await writer?.close();
+        await fixture.cleanup();
+    }
+});
+
+test("cancelling after index statements have run rolls back before commit", async () => {
+    const fixture = await oc2ContextFixture(1116, { temporal: false, instructions: false });
+    let checks = 0;
+    let visibleInside = false;
+    const progress = fixture.db.prepare(
+        "SELECT last_indexed_ordinal FROM message_history_index WHERE session_id = ?",
+    );
+    try {
+        indexBoundedMessagePage(fixture.db, fixture.session, [], 1, {
+            current: () => {
+                if (++checks === 1) return true;
+                visibleInside = fixture.db.inTransaction && progress.get(fixture.session) !== null;
+                return false;
+            },
+            start: 0,
+            dirtyFloor: null,
+            maxBytes: 256 * 1024,
+        });
+        expect(visibleInside).toBe(true);
+        expect(progress.get(fixture.session)).toBeNull();
+    } finally {
+        await fixture.cleanup();
+    }
+});
+
+test("worker catch-up with a null time does not read the last row on the serving thread", async () => {
+    __resetMessageIndexAsyncForTests();
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const fixture = await oc2ContextFixture(1117, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const path = getSqliteDatabasePath(fixture.raw)!;
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    const reader = createV2RawMessageReader(() => new V2StoreReader(path), path);
+    const read = spyOn(reader, "readPage");
+    try {
+        fixture.raw
+            .prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)")
+            .run("null-time", "tail", "user", 1, null, null, '{"text":"test"}');
+        scheduleReconciliation(
+            fixture.db,
+            "tail",
+            Object.assign(reader, { reconciliationWorker: reconciler }),
+        );
+        await drainIndex();
+        expect(getLastIndexedOrdinal(fixture.db, "tail")).toBe(1);
+        expect(reconciler.stats().pages).toBe(1);
+        expect(read).not.toHaveBeenCalled();
+    } finally {
+        read.mockRestore();
+        await reconciler.stop();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
 async function waitForIndexGate(gate: Int32Array<SharedArrayBuffer>, slot: number) {
-    while (!Atomics.load(gate, slot) && getMessageIndexQueueHeapStats().queueLength > 0)
+    const deadline = performance.now() + 10_000;
+    while (
+        !Atomics.load(gate, slot) &&
+        getMessageIndexQueueHeapStats().queueLength > 0 &&
+        performance.now() < deadline
+    )
         await new Promise<void>((resolve) => setImmediate(resolve));
     expect(Atomics.load(gate, slot)).toBe(1);
 }
 
 async function drainIndex(queued: Array<() => void> = []): Promise<void> {
+    const deadline = performance.now() + 10_000;
     while (getMessageIndexQueueHeapStats().queueLength > 0) {
+        if (performance.now() >= deadline) throw new Error("message index did not drain");
         for (const work of queued.splice(0)) work();
         await new Promise<void>((resolve) => setImmediate(resolve));
     }
@@ -817,12 +1046,12 @@ test("a worker start failure falls back and logs once for the Location", async (
         await fixture.pass();
         await drainIndex(queued);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
-        expect(starts).toBe(3);
+        expect(starts).toBe(1);
         fixture.user("fallback append witness", 1000);
         await fixture.pass();
         await drainIndex(queued);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
-        expect(starts).toBe(3);
+        expect(starts).toBe(1);
         expect(
             fixture
                 .sessionLogs()

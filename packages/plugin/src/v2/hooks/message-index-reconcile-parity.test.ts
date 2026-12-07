@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import {
     getLastIndexedOrdinal,
     markMessageIndexDirty,
 } from "../../features/magic-context/message-index";
 import {
+    __resetMessageIndexAsyncForTests,
     clearSessionTracking,
     getMessageIndexQueueHeapStats,
     isMessageIndexSearchable,
@@ -12,7 +13,7 @@ import {
     scheduleReconciliation,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
-import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import * as bootQuiet from "../../plugin/boot-quiet";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import type { Database } from "../../shared/sqlite";
 import { openTestDatabase, openTestDb } from "../../shared/test-db";
@@ -20,9 +21,17 @@ import { createTestTempDir } from "../../shared/test-temp-dir";
 import { V2StoreReader } from "../store-reader";
 import { createV2RawMessageReader } from "./store";
 
-async function drain() {
-    while (getMessageIndexQueueHeapStats().queueLength > 0)
-        await new Promise<void>((resolve) => setImmediate(resolve));
+async function drain(queued: Array<() => void>) {
+    const deadline = performance.now() + 10_000;
+    while (queued.length || getMessageIndexQueueHeapStats().queueLength > 0) {
+        for (const run of queued.splice(0)) run();
+        if (performance.now() >= deadline) {
+            throw new Error(
+                `FTS queue did not drain: ${JSON.stringify(getMessageIndexQueueHeapStats())}`,
+            );
+        }
+        await Bun.sleep(1);
+    }
 }
 
 function rows(db: Database, session: string) {
@@ -50,7 +59,7 @@ function rows(db: Database, session: string) {
 }
 
 test("worker reconciliation matches the existing index after catch-up, edits and revert", async () => {
-    setBootQuietPeriodForTests(null);
+    __resetMessageIndexAsyncForTests();
     _resetHarnessForTesting();
     setHarness("opencode2");
     const root = createTestTempDir("fts-worker-differential-");
@@ -61,6 +70,11 @@ test("worker reconciliation matches the existing index after catch-up, edits and
     const worker = createMessageIndexReconciler(target, () => false);
     const source = createV2RawMessageReader(() => new V2StoreReader(path), path);
     const offThread = { ...source, reconciliationWorker: worker };
+    const queued: Array<() => void> = [];
+    const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+        queued.push(work);
+        return setTimeout(() => {}, 0);
+    });
     let clears = 0;
     let dirtyFallbacks = 0;
     const run = async (session: string, clear = false) => {
@@ -73,7 +87,7 @@ test("worker reconciliation matches the existing index after catch-up, edits and
                 scheduleClearAndReindex(db, session, reader);
                 expect(isMessageIndexSearchable(session)).toBe(false);
             } else scheduleReconciliation(db, session, reader);
-            await drain();
+            await drain(queued);
             expect(isMessageIndexSearchable(session)).toBe(true);
         }
         if (clear) clears++;
@@ -180,10 +194,10 @@ test("worker reconciliation matches the existing index after catch-up, edits and
         };
         const before = worker.stats().fallbacks;
         scheduleReconciliation(control, over, source);
-        await drain();
+        await drain(queued);
         clearSessionTracking(over);
         scheduleReconciliation(target, over, bounded);
-        await drain();
+        await drain(queued);
         expect(rows(target, over)).toEqual(rows(control, over));
         const rawFallbacks = worker.stats().fallbacks - before;
         expect(rawFallbacks).toBe(1);
@@ -227,7 +241,7 @@ test("worker reconciliation matches the existing index after catch-up, edits and
                     return result;
                 },
             });
-            await drain();
+            await drain(queued);
         }
         expect(rows(target, shortened)).toEqual(rows(control, shortened));
         console.log(
@@ -243,16 +257,18 @@ test("worker reconciliation matches the existing index after catch-up, edits and
             }),
         );
     } finally {
-        await worker.stop();
-        raw.close();
-        control.close();
-        target.close();
-        root.cleanup();
+        schedule.mockRestore();
         for (let seed = 1; seed <= 4; seed++) clearSessionTracking(`diff-${seed}`);
         clearSessionTracking("cap-dirty");
         clearSessionTracking("cap-old");
         clearSessionTracking("cap-raw");
         clearSessionTracking("short-page");
+        queued.length = 0;
+        await worker.stop();
+        raw.close();
+        control.close();
+        target.close();
+        root.cleanup();
         _resetHarnessForTesting();
     }
 }, 90_000);

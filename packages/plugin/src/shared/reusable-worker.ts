@@ -171,6 +171,7 @@ function acquireSlot(
         slots === pools ? (data?.path ?? data?.dbPath) : undefined,
         data?.harness,
         data?.job,
+        data?.poolScope,
     ]);
     let slot = slots.get(key);
     if (!slot) {
