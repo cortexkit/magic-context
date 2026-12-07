@@ -200,10 +200,10 @@ for (const [index, fixture] of cases.entries()) {
 				expect(logs).toContain(
 					"recovery entered: attempt=writer_retry failure=storage_busy site=BEGIN IMMEDIATE",
 				);
-				// The writer-retry replay brings the saved request up to the store's
-				// drops before its fit check, so it reports those stages too.
+				// The writer-retry replay resends the saved request as saved; it
+				// reads only whether that copy is still the newest one saved.
 				expect(summaries).toEqual([
-					"recovery stages: attempt=writer_retry savedRequestLoad=0.0ms identityCheck=0.0ms replayRebuild=0.0ms reasoningPrefixCheck=0.0ms transcriptBuild=0.0ms tagSnapshotCheck=0.0ms tagSnapshotSync=0.0ms storedDropApplication=0.0ms envelopeRead=0.0ms fitCheck=0.0ms slow>=100ms=[]",
+					"recovery stages: attempt=writer_retry savedRequestLoad=0.0ms identityCheck=0.0ms replayRebuild=0.0ms staleCopyCheck=0.0ms envelopeRead=0.0ms fitCheck=0.0ms slow>=100ms=[]",
 				]);
 			} else if (fixture.envelope !== undefined) {
 				expect(logs[0]).toBe(

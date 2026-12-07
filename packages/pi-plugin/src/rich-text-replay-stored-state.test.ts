@@ -30,7 +30,6 @@ import {
 } from "./replay-stored-state-pi";
 import { finishPiRichTextReplay } from "./rich-text-release-pi";
 import { forgetPiRichTextSettleStateForTests } from "./rich-text-settle-time-pi";
-import * as tagSnapshot from "./tag-snapshot-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
 /*
@@ -121,15 +120,19 @@ test("stated limit (a resent request while the store cannot be read): the writer
 		await f.pass(90, input);
 		// This process still holds its older saved request.
 		expect(captureSlot(session, oldSlot)).toBe(true);
-		const read = tagSnapshot.getPiPassTagSnapshotView;
-		const unreadable = spyOn(
-			tagSnapshot,
-			"getPiPassTagSnapshotView",
-		).mockImplementation((db, id) => {
-			if ((new Error().stack ?? "").includes("applyPiStoredStateToReplay"))
+		// The resend as saved reads only the saved request's own row, to tell
+		// whether this copy is still the newest one; that read fails.
+		const prepare = f.db.prepare.bind(f.db);
+		const unreadable = spyOn(f.db, "prepare").mockImplementation(((
+			sql: string,
+		) => {
+			if (
+				sql.includes("FROM lkg_slots WHERE session_id") &&
+				(new Error().stack ?? "").includes("applyPiStoredStateToReplay")
+			)
 				throw new Error("disk I/O error");
-			return read(db, id);
-		});
+			return prepare(sql);
+		}) as never);
 		let out: Message[];
 		let decisions: number;
 		try {

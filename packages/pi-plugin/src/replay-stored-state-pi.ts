@@ -164,6 +164,52 @@ function answeredBehindUncaptured(
 		);
 }
 
+type SavedRequestRow =
+	| { captured_at?: unknown; capture_sequence?: unknown; row_version?: unknown }
+	| undefined;
+
+function readSavedRequestRow(db: Database, sessionId: string): SavedRequestRow {
+	return db
+		.prepare(
+			"SELECT captured_at, capture_sequence, row_version FROM lkg_slots WHERE session_id = ?",
+		)
+		.get(sessionId) as SavedRequestRow;
+}
+
+/**
+ * Whether the request is resent from a stale copy of the saved request.
+ * When the store holds no saved request any more (some process cleared it,
+ * for example after a provider rejection of its reasoning), or holds one that
+ * another process captured since, this process's copy is stale: a request
+ * sent after it may have carried other bytes in front of the reasoning the
+ * copy holds, so every signed block is removed for this request. The same
+ * holds, in a session with rich-text rows, when this process has no record of
+ * the requests it sent (its first pass since it started) and a turn behind
+ * the copy was answered after the reply to it: that answer was produced
+ * behind a resent request this copy does not hold, possibly by another
+ * process. A process with its own record knows of its own resent requests
+ * (the replay mark), and sessions without rich-text rows are not affected.
+ */
+function savedCopyIsStale(
+	db: Database,
+	sessionId: string,
+	messages: readonly unknown[],
+	stored: SavedRequestRow,
+): boolean {
+	const own = getSlot(sessionId);
+	return (
+		!stored ||
+		!own ||
+		Number(stored.captured_at) !== own.capturedAt ||
+		(stored.capture_sequence ?? null) !== (own.captureSequence ?? null) ||
+		(stored.row_version ?? null) !== (own.rowVersion ?? null) ||
+		(!piRichTextBytesRecorded(db, sessionId) &&
+			(readPiRichTextRowsSettledAt(db, sessionId) !== undefined ||
+				messages.some(piUserRowFromRichText)) &&
+			answeredBehindUncaptured(messages, own))
+	);
+}
+
 export function applyPiStoredStateToReplay(args: {
 	db: Database;
 	sessionId: string;
@@ -190,6 +236,29 @@ export function applyPiStoredStateToReplay(args: {
 	thinkingReleased: boolean;
 } {
 	const { db, sessionId, entryIds } = args;
+	if (args.asSaved) {
+		// Only the saved request's own row is read: no tag, no drop.
+		args.onStage?.("staleCopyCheck");
+		let stored: SavedRequestRow;
+		try {
+			stored = readSavedRequestRow(db, sessionId);
+		} catch (error) {
+			throw new PiReplayStoreUnreadableError(error);
+		}
+		const rich = finishPiRichTextReplay({
+			messages: args.messages,
+			provider: args.model?.provider,
+			model: args.model?.id,
+			stale: savedCopyIsStale(db, sessionId, args.messages, stored),
+			asSaved: true,
+		});
+		return {
+			changed: false,
+			recoveryIds: entryIds.map((id) => id ?? null),
+			richRowsChanged: 0,
+			thinkingReleased: rich.released,
+		};
+	}
 	args.onStage?.("reasoningPrefixCheck");
 	const reasoningPrefixes = recoveryReasoningPrefixes(args.messages, "content");
 	args.onStage?.("transcriptBuild");
@@ -223,61 +292,14 @@ export function applyPiStoredStateToReplay(args: {
 	assertPiTagSnapshotReady(db, sessionId);
 	args.onStage?.("tagSnapshotSync");
 	let tags: ReturnType<typeof getPiPassTagSnapshotView>;
-	let stored:
-		| {
-				captured_at?: unknown;
-				capture_sequence?: unknown;
-				row_version?: unknown;
-		  }
-		| undefined;
+	let stored: SavedRequestRow;
 	try {
 		tags = getPiPassTagSnapshotView(db, sessionId);
-		stored = db
-			.prepare(
-				"SELECT captured_at, capture_sequence, row_version FROM lkg_slots WHERE session_id = ?",
-			)
-			.get(sessionId) as typeof stored;
+		stored = readSavedRequestRow(db, sessionId);
 	} catch (error) {
 		throw new PiReplayStoreUnreadableError(error);
 	}
-	// The request is resent from this process's copy of the saved request.
-	// When the store holds no saved request any more (some process cleared it,
-	// for example after a provider rejection of its reasoning), or holds one
-	// that another process captured since, this copy is stale: a request sent
-	// after it may have carried other bytes in front of the reasoning this copy
-	// holds, so every signed block is removed for this request. The same holds,
-	// in a session with rich-text rows, when this process has no record of the
-	// requests it sent (its first pass since it started) and a turn behind the
-	// copy was answered after the reply to it: that answer was produced behind
-	// a resent request this copy does not hold, possibly by another process.
-	// A process with its own record knows of its own resent requests (the
-	// replay mark), and sessions without rich-text rows are not affected.
-	const own = getSlot(sessionId);
-	const stale =
-		!stored ||
-		!own ||
-		Number(stored.captured_at) !== own.capturedAt ||
-		(stored.capture_sequence ?? null) !== (own.captureSequence ?? null) ||
-		(stored.row_version ?? null) !== (own.rowVersion ?? null) ||
-		(!piRichTextBytesRecorded(db, sessionId) &&
-			(readPiRichTextRowsSettledAt(db, sessionId) !== undefined ||
-				args.messages.some(piUserRowFromRichText)) &&
-			answeredBehindUncaptured(args.messages, own));
-	if (args.asSaved) {
-		const rich = finishPiRichTextReplay({
-			messages: args.messages,
-			provider: args.model?.provider,
-			model: args.model?.id,
-			stale,
-			asSaved: true,
-		});
-		return {
-			changed: false,
-			recoveryIds: entryIds.map((id) => id ?? null),
-			richRowsChanged: 0,
-			thinkingReleased: rich.released,
-		};
-	}
+	const stale = savedCopyIsStale(db, sessionId, args.messages, stored);
 	const placed = placeFallbackDrops(tags, args.messages, entryIds);
 	if (placed.unplaced > 0)
 		throw new PiReplayUnattributedDropError(placed.unplaced, placed.detail);
