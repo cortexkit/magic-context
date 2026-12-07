@@ -543,7 +543,7 @@ test("legacy cleanup removes the child on the first start after 25 empty records
             () => {},
             fixedClock,
         );
-        // Master needs a second start to reach the child. The final rows are the same.
+        // Master removes the child on its second start. The rows after cleanup are the same.
         expect(calls).toEqual(["25"]);
         expect(records(db)).toEqual([completion]);
     } finally {
