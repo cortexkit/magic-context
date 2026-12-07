@@ -91,18 +91,18 @@ function mockConfig(dreamer: { disable: boolean }, gitIndexing = false) {
         embedding: { provider: "off" },
     });
     const detailed = configLoader.loadPluginConfigDetailed(projectDirectory(), false);
-    const load = spyOn(configLoader, "loadPluginConfigDetailed").mockReturnValue({
+    const load = spyOn(configLoader, "loadPluginConfigDetailed");
+    disposers.push(async () => load.mockRestore());
+    load.mockReturnValue({
         ...detailed,
         config,
     });
     // Storage opens at boot, so the dreamer's carrier is wired during setup.
     const db = openDatabase();
     if (!db) throw new Error("throwaway test store unavailable");
-    const probe = spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValue(db);
-    disposers.push(async () => {
-        load.mockRestore();
-        probe.mockRestore();
-    });
+    const probe = spyOn(storageGate, "probeV2StorageAtBoot");
+    disposers.push(async () => probe.mockRestore());
+    probe.mockResolvedValue(db);
     return config;
 }
 
@@ -115,34 +115,41 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             if (!project) throw new Error("test directory has no project identity");
             const path = join(directory, "opencode.db");
             const native = new Database(path);
-            native.exec(`CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, metadata TEXT, directory TEXT);
-                CREATE TABLE session_message(session_id TEXT, type TEXT, time_created INTEGER);
-                WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
-                INSERT INTO session_v2 SELECT printf('root-%03d', i), NULL, '{}', '' FROM ids`);
-            native.prepare("UPDATE session_v2 SET directory = ?").run(directory);
-            native
-                .prepare("INSERT INTO session_message SELECT id, 'user', ? FROM session_v2")
-                .run(Date.now());
-            native.close();
+            try {
+                native.exec(`CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, metadata TEXT, directory TEXT);
+                    CREATE TABLE session_message(session_id TEXT, type TEXT, time_created INTEGER);
+                    WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
+                    INSERT INTO session_v2 SELECT printf('root-%03d', i), NULL, '{}', '' FROM ids`);
+                native.prepare("UPDATE session_v2 SET directory = ?").run(directory);
+                native
+                    .prepare("INSERT INTO session_message SELECT id, 'user', ? FROM session_v2")
+                    .run(Date.now());
+            } finally {
+                native.close();
+            }
             const previousPath = process.env.OPENCODE_DB;
             process.env.OPENCODE_DB = path;
+            disposers.unshift(async () => {
+                if (previousPath === undefined) delete process.env.OPENCODE_DB;
+                else process.env.OPENCODE_DB = previousPath;
+            });
             const db = openDatabase()!;
             const task = "retrospective";
             const schedule = "0 3 * * *";
             const leaseKey = leaseKeyFor(task, project);
             const done = Promise.withResolvers<number>();
             const realPass = scheduler.runDueTasksForProject;
-            const pass = spyOn(scheduler, "runDueTasksForProject").mockImplementationOnce(
-                async (args) => {
-                    const result = await realPass({
-                        ...args,
-                        projectMemoryEnabled: true,
-                        tasks: [{ task, schedule, timeoutMinutes: 5, model: "provider/model" }],
-                    });
-                    done.resolve(result);
-                    return result;
-                },
-            );
+            const pass = spyOn(scheduler, "runDueTasksForProject");
+            disposers.unshift(async () => pass.mockRestore());
+            pass.mockImplementationOnce(async (args) => {
+                const result = await realPass({
+                    ...args,
+                    projectMemoryEnabled: true,
+                    tasks: [{ task, schedule, timeoutMinutes: 5, model: "provider/model" }],
+                });
+                done.resolve(result);
+                return result;
+            });
             const reader = V2StoreReader.prototype as unknown as {
                 prepare(sql: string): Statement;
             };
@@ -151,10 +158,9 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             let leaseHeld = false;
             let dispose: (() => Promise<void>) | undefined;
             let stopping: Promise<void> | undefined;
-            const statements = spyOn(reader, "prepare").mockImplementation(function (
-                this: V2StoreReader,
-                sql,
-            ) {
+            const statements = spyOn(reader, "prepare");
+            disposers.unshift(async () => statements.mockRestore());
+            statements.mockImplementation(function (this: V2StoreReader, sql) {
                 const statement = prepare.call(this, sql);
                 if (!sql.includes("SELECT MAX(time_created) FROM session_message"))
                     return statement;
@@ -177,9 +183,11 @@ describe("OpenCode 2 dream schedule timer registration", () => {
                 };
             });
             const lines = spyOn(logger, "log");
+            disposers.unshift(async () => lines.mockRestore());
             const restoreStages = _setDreamTimerStagesForTests({
                 runMessageHistoryMaintenance: async () => {},
             });
+            disposers.unshift(async () => restoreStages());
             const event = Promise.withResolvers<void>();
             const host = fakeHost(directory);
             if (source === "event trigger") {
@@ -190,7 +198,13 @@ describe("OpenCode 2 dream schedule timer registration", () => {
                 };
             }
             jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            disposers.unshift(async () => {
+                jest.useRealTimers();
+            });
             setBootQuietPeriodForTests(Date.now());
+            disposers.unshift(async () => {
+                setBootQuietPeriodForTests(null);
+            });
             try {
                 dispose = await setup(host);
                 insertMemory(db, {
@@ -233,14 +247,6 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             } finally {
                 event.resolve();
                 await dispose?.();
-                restoreStages();
-                lines.mockRestore();
-                statements.mockRestore();
-                pass.mockRestore();
-                setBootQuietPeriodForTests(null);
-                jest.useRealTimers();
-                if (previousPath === undefined) delete process.env.OPENCODE_DB;
-                else process.env.OPENCODE_DB = previousPath;
             }
         });
     }
