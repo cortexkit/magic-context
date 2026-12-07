@@ -1718,8 +1718,17 @@ function casUpdateJsonArrayColumn<T>(
         const current = parseJsonArray(currentBlob, validator);
         const next = mutate(current);
         if (next === null) return true;
-        const nextBlob = stableStringify(next);
-        if (nextBlob === currentBlob) return true;
+        const encoded = stableStringify(next);
+        if (encoded === currentBlob) return true;
+        // Keep updates within one size step so SQLite need not rewrite the
+        // adjacent wide columns. JSON readers ignore the trailing spaces.
+        const stepBytes = 8 * 1024;
+        let nextBlob = encoded;
+        if (column === "auto_search_hint_decisions") {
+            const remainder = Buffer.byteLength(encoded) % stepBytes;
+            if (remainder !== 0) nextBlob += " ".repeat(stepBytes - remainder);
+        }
+        if (nextBlob === rawCurrent) return true;
         const result = db
             .prepare(
                 `UPDATE session_meta SET ${column} = ? WHERE session_id = ? AND ${column} IS ?`,

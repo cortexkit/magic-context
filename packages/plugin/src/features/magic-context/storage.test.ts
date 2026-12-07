@@ -412,7 +412,7 @@ describe("magic-context storage", () => {
         }
     });
 
-    it("direct auto-search decision seeding matches the bytes stored by appends", () => {
+    it("direct compact seeding and padded appends replay the same hint decisions", () => {
         const db = makeMemoryDatabase();
         try {
             const entries: AutoSearchHintDecision[] = [
@@ -425,7 +425,15 @@ describe("magic-context storage", () => {
             const readStored = db.prepare(
                 "SELECT auto_search_hint_decisions FROM session_meta WHERE session_id = ?",
             );
-            expect(readStored.get("seeded")).toEqual(readStored.get("appended"));
+            const seeded = readStored.get("seeded") as { auto_search_hint_decisions: string };
+            const appended = readStored.get("appended") as { auto_search_hint_decisions: string };
+            expect(Buffer.byteLength(appended.auto_search_hint_decisions)).toBe(8 * 1024);
+            expect(appended.auto_search_hint_decisions.trimEnd()).toBe(
+                seeded.auto_search_hint_decisions,
+            );
+            expect(getAutoSearchHintDecisions(db, "appended")).toEqual(
+                getAutoSearchHintDecisions(db, "seeded"),
+            );
         } finally {
             closeQuietly(db);
         }
