@@ -177,3 +177,44 @@ test("entry-body replacement under a stable id is indexed incrementally", () => 
 		).toContain("session-content");
 	}
 });
+
+test("equal-row prepared mismatch classifies as rule=1 prepared-row, not rule=3 session-content", () => {
+	const prior = { ...prompt, content: "previous session message", timestamp: 0 };
+	const assistant = {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		timestamp: 2,
+		content: [{ type: "text", text: "expected reply" }],
+		stopReason: "stop",
+	};
+	const output = [managed[0], assistant];
+	const structure = piPreparedStructure(output, model);
+	const evidence = piForeignEvidence(
+		{ getEntries: () => [{ type: "message", id: "prior", message: prior }] },
+		[prompt],
+	);
+	piProtectPreparedRows(evidence, output, structure);
+	const payload = {
+		system: "system",
+		messages: [
+			{ role: "user", content: prior.content },
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "call_1",
+						name: "read",
+						input: {},
+					},
+				],
+			},
+		],
+	};
+	const refusal = piCheckPreparedDispatch(payload, structure, evidence).mismatch;
+	expect(refusal).toContain("expectedRows=2 actualRows=2");
+	expect(refusal).toContain("foreign rule=1 reason=prepared-row count=0 chars=0");
+	expect(refusal).not.toContain("session-content");
+});

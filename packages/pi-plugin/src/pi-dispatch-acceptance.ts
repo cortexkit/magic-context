@@ -60,7 +60,9 @@ export function piCheckPreparedDispatch(
 	// comparator pass; an explanatory reason can never accompany acceptance.
 	if (foreign.payload !== undefined && !foreign.reason) return { foreign };
 	const reason =
-		foreign.reason === "not-text-user" &&
+		(foreign.reason === "not-text-user" ||
+			foreign.reason === "session-content" ||
+			foreign.reason === "tool-pair") &&
 		rowCounts &&
 		Number(rowCounts[2]) <= Number(rowCounts[1])
 			? "prepared-row"
