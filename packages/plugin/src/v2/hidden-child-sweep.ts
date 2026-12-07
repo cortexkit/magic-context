@@ -172,9 +172,9 @@ export async function sweepHiddenChildren(
                     throw error;
                 }
             }
+            if (options.giveUpSignal?.aborted) return;
             forgetHiddenChild(db, child.id);
-            if (!options.giveUpSignal?.aborted)
-                note(`[magic-context] stale hidden child ${child.id} removed`);
+            note(`[magic-context] stale hidden child ${child.id} removed`);
         } catch (error) {
             if (!options.giveUpSignal?.aborted)
                 note(`[magic-context] hidden-child sweep deferred ${row.key}: ${String(error)}`);

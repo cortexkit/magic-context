@@ -68,6 +68,7 @@ export async function ensureProjectRegisteredFromOpenCodeDirectory(
         signal?: AbortSignal;
     } = {},
 ): Promise<void> {
+    if (options.signal?.aborted) return;
     const detailed = loadRegistrationConfig(directory);
     const projectIdentity = resolveProjectIdentityForSession(
         directory,

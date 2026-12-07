@@ -423,7 +423,12 @@ async function runSessionProjectBackfillPass(
                                 processedSinceYield = 0;
                                 identityResolutionsSinceYield = 0;
                             }
-                            identity = await resolveIdentity(session.directory);
+                            try {
+                                identity = await resolveIdentity(session.directory);
+                            } catch (error) {
+                                if (options.signal?.aborted) return releaseCancelled();
+                                throw error;
+                            }
                             if (options.signal?.aborted) return releaseCancelled();
                             identityResolutionsSinceYield += 1;
                             // A synchronous resolver can block past the lease deadline.

@@ -1316,7 +1316,7 @@ export async function registerContext(context: V2Context) {
                     else
                         log(`[magic-context] v2 ${resource} cleanup reached the shutdown deadline`);
                 } catch (error) {
-                    failed(error);
+                    if (!deadlinePassed()) failed(error);
                 }
             }
         } finally {
