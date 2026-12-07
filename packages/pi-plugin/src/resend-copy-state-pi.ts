@@ -15,10 +15,16 @@
  *
  * Every request the context handler returns passes through
  * notePiRequestHandedToHost once (context-handler.ts, the registered handler),
- * so the mark does not depend on which path built the request. Only a new
- * saved copy clears it. The mark lives in this process's memory: after a
- * restart, the rule for a process without a record of the requests it sent
- * (replay-stored-state-pi.ts, answeredBehindUncaptured) covers the same case.
+ * so the mark does not depend on which path built the request. A new saved
+ * copy clears it. So does anything that drops the session's saved copy (a
+ * session clear, or the cap on sessions held in memory): without a copy there
+ * is nothing to resend as saved, and the next request is built afresh.
+ *
+ * The mark lives in this process's memory. A restarted process does not need
+ * it: its first turn is not resent as saved, because the recovery fence makes
+ * it build the request afresh (lkg-recovery-fence.ts in the shared core).
+ * Behind that stands the rule for a process without a record of the requests
+ * it sent (replay-stored-state-pi.ts, answeredBehindUncaptured).
  */
 
 const servedOtherThanCopy = new Set<string>();
