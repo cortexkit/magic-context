@@ -156,5 +156,7 @@ Every code below, with every `detail.cause` it can carry:
 `agent-data-busy-chat-held.json` is not this service's: it is what an
 agent-data freeze or install (Entorhinal's moves between computers) gets for
 a chat a harness switch holds: `busy` with `reason_code: "chat_held"`.
+`agent-data-busy-unfinished-local-move.json` records that same code and reason
+when a durable local move holds the chat, with the remedy if it stopped.
 
 `SHA256SUMS` lists the SHA-256 of every file here.

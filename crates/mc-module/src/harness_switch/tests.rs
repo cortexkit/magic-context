@@ -1125,6 +1125,17 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     ));
     drop(hold);
 
+    let busy = crate::agent_data::receiver::held_by_mover(
+        &cortexkit_role_agent_data::refs::Ref::new("broca-session", "brs_example"),
+    );
+    samples.push((
+        "agent-data-busy-unfinished-local-move.json",
+        json!({
+            "note": "what an agent-data install is refused with while a durable local move holds the chat",
+            "refusal": {"code": busy.code.as_str(), "message": busy.message, "detail": busy.detail},
+        }),
+    ));
+
     // The switch's in-memory gate does not know this install claim. The
     // mover must still refuse in the transaction that would put up its fences.
     let durable = Fixture::new();

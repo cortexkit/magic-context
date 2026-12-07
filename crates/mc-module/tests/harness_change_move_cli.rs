@@ -121,6 +121,39 @@ fn unchanged(dir: &Path, before: &[Option<Vec<u8>>]) {
 }
 
 #[test]
+fn malformed_move_creates_no_files_and_leaves_the_context_store_unchanged() {
+    let stores = tempfile::tempdir().unwrap();
+    context_db::ContextDb::create_for_tests(&stores.path().join("context.db")).unwrap();
+    let files = || -> std::collections::BTreeMap<_, _> {
+        std::fs::read_dir(stores.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let bytes = entry
+                    .file_type()
+                    .unwrap()
+                    .is_file()
+                    .then(|| std::fs::read(entry.path()).unwrap());
+                (entry.file_name(), bytes)
+            })
+            .collect()
+    };
+    let before = files();
+    assert_eq!(before.len(), 1);
+    assert!(before.contains_key(std::ffi::OsStr::new("context.db")));
+    let refused = invoke(stores.path(), "{\"session\":");
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("EOF while parsing"));
+    let after = files();
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+    assert!(after == before, "the malformed request changed context.db");
+}
+
+#[test]
 fn host_import_is_refused_by_the_serving_lock_without_store_or_wal_writes() {
     let dir = fixture();
     let mut list: Value = serde_json::from_str(LIST).unwrap();

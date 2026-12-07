@@ -1683,13 +1683,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Run upkeep every [`crate::upkeep::INTERVAL`], the first time after a
     /// short quiet period. Without `context.db` there is nothing to keep up.
     pub fn spawn_upkeep(&self) {
-        if self.inner.db.is_none() {
+        let Some(path) = self.inner.db.as_ref().map(|db| db.path.clone()) else {
             return;
-        }
+        };
         let module = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(crate::upkeep::BOOT_QUIET).await;
+            let mut stalled = crate::move_in::stalled::Warnings::default();
             loop {
+                stalled
+                    .check(path.clone(), now_ms(), std::time::Instant::now)
+                    .await;
                 module.run_upkeep().await;
                 tokio::time::sleep(crate::upkeep::INTERVAL).await;
             }

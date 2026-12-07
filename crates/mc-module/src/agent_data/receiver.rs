@@ -1398,10 +1398,10 @@ fn held_claim(one: &Prepared) -> ErrorBody {
     held_by_mover(&Ref::new(&one.ref_kind, &one.reference))
 }
 
-fn held_by_mover(r: &Ref) -> ErrorBody {
+pub(crate) fn held_by_mover(r: &Ref) -> ErrorBody {
     // Entorhinal retries busy automatically. A participant failure would
     // leave the install stuck even after the local move ends.
-    const MESSAGE: &str = "This chat has an unfinished move to another harness on this computer; the install continues once that move is finished.";
+    const MESSAGE: &str = "This chat has an unfinished move to another harness on this computer. The install continues once that move is finished; if it has stopped, send the same move request again.";
     super::source::mover_hold_refusal(r, MESSAGE)
 }
 

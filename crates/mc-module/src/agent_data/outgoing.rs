@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::journal::{Contents, MovingState};
 
 pub(crate) const PREFIX: &str = "outgoing_hold:";
-const END: &str = "outgoing_hold;";
+pub(crate) const END: &str = "outgoing_hold;";
 const GROUP: usize = 32;
 const VERSION: u8 = 1;
 
@@ -42,6 +42,8 @@ fn value(cut: &str) -> String {
 }
 
 pub(crate) const OWNER_QUERY: &str = "SELECT value FROM schema_migrations_meta WHERE key = ?1";
+pub(crate) const REPAIR_QUERY: &str = "SELECT key,value FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+    WHERE key >= ?1 AND key < ?2";
 
 pub(crate) fn owner(
     conn: &Connection,
@@ -67,7 +69,7 @@ pub(crate) fn owner(
 
 pub(crate) fn refuse_move(conn: &Connection, harness: &str, session: &str) -> Result<(), String> {
     if let Some(cut) = owner(conn, harness, session)? {
-        return Err(format!("chat_held: {harness}/{session} is held by outgoing agent-data cut {cut}; nothing of the chat was changed; run the same request again when the chat is back"));
+        return Err(format!("chat_held: {harness}/{session} has a hold record for outgoing agent-data cut {cut}; nothing of the chat was changed; retry when the chat is available here again, or after the module next starts if only the record remains"));
     }
     Ok(())
 }
@@ -172,7 +174,7 @@ pub(crate) fn reconcile(conn: &mut Connection, contents: &Contents) -> Result<us
         }
     }
     let rows = conn
-        .prepare("SELECT key,value FROM schema_migrations_meta WHERE key >= ?1 AND key < ?2")
+        .prepare(REPAIR_QUERY)
         .and_then(|mut stmt| {
             stmt.query_map(params![PREFIX, END], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))

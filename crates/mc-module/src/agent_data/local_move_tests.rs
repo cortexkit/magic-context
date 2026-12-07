@@ -236,7 +236,8 @@ fn assert_activate_retries(error: &ErrorBody) {
     let detail = decoded.detail.unwrap();
     assert_eq!(detail["refs"][0]["reason_code"], "chat_held");
     assert_eq!(detail["refs"][0]["ref"], LOCAL);
-    assert_eq!(decoded.message, "This chat has an unfinished move to another harness on this computer; the install continues once that move is finished.");
+    assert_eq!(decoded.message, "This chat has an unfinished move to another harness on this computer. The install continues once that move is finished; if it has stopped, send the same move request again.");
+    assert!(decoded.message.len() <= 512);
 }
 
 fn saved_reply(machine: &Machine, session: &SessionRef) -> Option<String> {
@@ -636,7 +637,8 @@ async fn quiet_move_and_install_claim_use_only_keyed_hold_reads() {
         }
         assert_eq!(
             plan.iter()
-                .filter(|step| step.starts_with("SEARCH") && step.contains("(key=?)"))
+                .filter(|step| step.starts_with("SEARCH")
+                    && (step.contains("(key=?)") || step.contains("(key>? AND key<?)")))
                 .count(),
             searches,
             "{plan:?}"
@@ -657,6 +659,15 @@ async fn quiet_move_and_install_claim_use_only_keyed_hold_reads() {
         &conn,
         crate::agent_data::outgoing::OWNER_QUERY,
         [crate::agent_data::outgoing::key(HARNESS, LOCAL)],
+        1,
+    );
+    keyed(
+        &conn,
+        crate::agent_data::outgoing::REPAIR_QUERY,
+        [
+            crate::agent_data::outgoing::PREFIX,
+            crate::agent_data::outgoing::END,
+        ],
         1,
     );
     keyed(

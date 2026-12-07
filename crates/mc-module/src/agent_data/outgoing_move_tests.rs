@@ -252,6 +252,10 @@ async fn a_crash_before_the_freeze_repairs_the_owner_after_refusing_a_mover() {
     let before = image(&machine, None);
     let refused = run(&machine.db, &request(false)).unwrap_err();
     assert!(refused.starts_with("chat_held:"), "{refused}");
+    assert!(
+        refused.contains("after the module next starts if only the record remains"),
+        "{refused}"
+    );
     assert_eq!(image(&machine, None), before);
     let machine = machine.restart().await;
     assert_eq!(held(&machine), None);

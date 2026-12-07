@@ -53,6 +53,7 @@ use crate::session::Session;
 use crate::store::Store;
 
 mod runner;
+pub(crate) mod stalled;
 
 #[cfg(test)]
 pub(crate) use runner::{AFTER_ENTRY_JOURNAL, AFTER_READY_HOLD_READS};

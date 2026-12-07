@@ -16,7 +16,8 @@ fn module_start_is_refused_until_host_import_returns() {
         "context_window": 100000,"output_reserve":1000,"now":10,
         "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
         "newest":{"ordinal":2,"mid":"last","digest":"synthetic"},"before_newest":"first"
-    }));
+    }))
+    .unwrap();
     let path = context.clone();
     AFTER_HOST_IMPORT.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move || {

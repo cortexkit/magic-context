@@ -1,0 +1,17 @@
+{
+  "note": "what an agent-data install is refused with while a durable local move holds the chat",
+  "refusal": {
+    "code": "busy",
+    "detail": {
+      "refs": [
+        {
+          "reason": "This chat has an unfinished move to another harness on this computer. The install continues once that move is finished; if it has stopped, send the same move request again.",
+          "reason_code": "chat_held",
+          "ref": "brs_example",
+          "ref_kind": "broca-session"
+        }
+      ]
+    },
+    "message": "This chat has an unfinished move to another harness on this computer. The install continues once that move is finished; if it has stopped, send the same move request again."
+  }
+}

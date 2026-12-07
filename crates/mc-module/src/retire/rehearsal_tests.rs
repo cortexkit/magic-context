@@ -598,6 +598,7 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>, chosen: &[Chosen])
             let ranges = [
                 super::metadata::index_skip_range(chat),
                 super::metadata::tag_owner_range(chat),
+                super::metadata::outgoing_hold_range(chat),
             ];
             for (low, high) in ranges {
                 census
@@ -2758,6 +2759,40 @@ fn the_rehearsal_refuses_a_chosen_chat_not_in_the_store() {
     ] {
         assert!(parse_entries(wrong).is_err(), "{wrong}");
     }
+}
+
+#[test]
+fn rehearsal_census_counts_the_retired_chats_outgoing_hold() {
+    let dir = scratch_dir();
+    let mut conn = super::tests::fixture_tests::store(dir.path());
+    let session = "ses_retired";
+    let neighbor = "ses_retired_extra";
+    let selected = Chosen {
+        harness: "pi".into(),
+        session: session.into(),
+        why: "fixture".into(),
+        entries: Vec::new(),
+    };
+    for (harness, chat) in [("pi", session), ("opencode2", session), ("pi", neighbor)] {
+        conn.execute(
+            "INSERT INTO schema_migrations_meta (key,value) VALUES (?1,?2)",
+            rusqlite::params![
+                crate::agent_data::outgoing::key(harness, chat),
+                r#"{"version":1,"cut":"fixture"}"#
+            ],
+        )
+        .unwrap();
+    }
+    mark_chosen(&conn, &BTreeSet::from([session.to_owned()]), &[selected]);
+    let before = census(&conn, chosen_rows)["schema_migrations_meta"];
+    assert_eq!(before.chosen, 2);
+
+    let agent = "retired-agent";
+    assert!(super::rows::begin_delete(&conn, session, agent, 1).unwrap());
+    super::delete::delete_session(&mut conn, super::delete::Target { session, agent }).unwrap();
+    let after = census(&conn, chosen_rows)["schema_migrations_meta"];
+    assert_eq!(after.chosen, 0);
+    assert_eq!(after.other, before.other);
 }
 
 /// Write a store pair to try the rehearsal on, into `MC_RETIRE_FIXTURE_DIR`
