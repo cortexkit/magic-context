@@ -12,6 +12,7 @@ import {
     scheduleReconciliation,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
+import { reconcileFtsPage } from "../../features/magic-context/message-index-reconcile-worker";
 import * as bootQuiet from "../../plugin/boot-quiet";
 import * as reusableWorker from "../../shared/reusable-worker";
 import {
@@ -140,6 +141,143 @@ test("a deadline falls back for one run without disabling the worker", async () 
         mock.mockRestore();
         await reconciler.stop();
         await fixture.cleanup();
+    }
+});
+
+test("an undecodable session does not disable another session's worker or its own next run", async () => {
+    const fixture = await oc2ContextFixture(1110, { temporal: false, instructions: false });
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    const hostPath = getSqliteDatabasePath(fixture.raw)!;
+    const bad = { hostPath, sessionId: "bad", cursor: 0, watermark: 1 };
+    const good = { ...bad, sessionId: fixture.session };
+    try {
+        fixture.raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)").run(
+            "bad-row", "bad", "user", 1, 1, 1, "{not json",
+        );
+        const results = [];
+        for (let run = 0; run < 3; run++) results.push((await reconciler.page(bad)).kind);
+        expect((await reconciler.page(good)).kind).toBe("committed");
+        expect(results).toEqual(["error", "error", "error"]);
+        fixture.raw.prepare("UPDATE session_message SET data = ? WHERE id = ?").run(
+            JSON.stringify({ text: "recovered" }), "bad-row",
+        );
+        expect((await reconciler.page(bad)).kind).toBe("committed");
+    } finally {
+        await reconciler.stop();
+        await fixture.cleanup();
+    }
+});
+
+test("a 300-row catch-up takes three pages despite host commits during row reads", async () => {
+    const fixture = await oc2ContextFixture(1111, { temporal: false, instructions: false });
+    const hostPath = getSqliteDatabasePath(fixture.raw)!;
+    fixture.raw.exec("PRAGMA journal_mode=WAL");
+    const insert = fixture.raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)");
+    const proto = V2StoreReader.prototype as unknown as {
+        readReconciliationRow: V2StoreReader["reconciliationRow"];
+    };
+    const original = proto.readReconciliationRow;
+    try {
+        const counts = [];
+        for (const mode of ["quiet", "peer", "append"] as const) {
+            for (let n = 1; n <= 300; n++)
+                insert.run(`${mode}-${n}`, mode, "user", n, n, n, '{"text":"indexed"}');
+            let reads = 0;
+            const hook = spyOn(proto, "readReconciliationRow").mockImplementation(
+                function (this: V2StoreReader, ...args) {
+                    const row = original.apply(this, args);
+                    if (mode !== "quiet") {
+                        const n = 300 + ++reads;
+                        insert.run(`${mode}-${n}`, mode === "peer" ? "other" : mode, "user", n, n, n, '{"text":"appended"}');
+                    }
+                    return row;
+                },
+            );
+            try {
+                let cursor = 0;
+                const kinds = [];
+                for (let page = 0; page < 3; page++) {
+                    const result = await reconcileFtsPage(fixture.db, {
+                        hostPath, sessionId: mode, cursor, watermark: 300,
+                        cancelled: new SharedArrayBuffer(4), ...indexCoordinationInput(),
+                    });
+                    kinds.push(result.kind);
+                    if (result.kind === "committed") cursor = result.cursor;
+                }
+                counts.push({ kinds, cursor });
+            } finally {
+                hook.mockRestore();
+            }
+        }
+        expect(counts).toEqual(Array.from({ length: 3 }, () => ({
+            kinds: ["committed", "committed", "committed"], cursor: 300,
+        })));
+    } finally {
+        await fixture.cleanup();
+    }
+});
+
+test("one Location can write while another Location still holds its writer lease", async () => {
+    const fixture = await oc2ContextFixture(1112, { temporal: false, instructions: false });
+    const hostPath = getSqliteDatabasePath(fixture.raw)!;
+    const first = createMessageIndexReconciler(fixture.db, () => false);
+    const second = createMessageIndexReconciler(fixture.db, () => false);
+    const reuse = reusableWorker.reuseWorker;
+    const leases: Promise<void>[] = [];
+    const workers = spyOn(reusableWorker, "reuseWorker").mockImplementation((...args) => {
+        const lease = reuse(...args);
+        if (args[1].workerData?.job === "fts-reconciliation")
+            leases.push(new Promise((resolve) => lease.once("online", resolve)));
+        return lease;
+    });
+    try {
+        first.begin();
+        const input = { hostPath, sessionId: fixture.session, cursor: 0, watermark: 1 };
+        expect((await first.page(input)).kind).toBe("committed");
+        expect(leases).toHaveLength(1);
+        const page = second.page({ ...input, cursor: 1, watermark: 2 });
+        const observed = await Promise.race([
+            leases[1]!.then(() => "admitted"),
+            new Promise<string>((resolve) => setImmediate(() => resolve("queued"))),
+        ]);
+        expect(observed).toBe("admitted");
+        expect((await page).kind).toBe("committed");
+    } finally {
+        await Promise.all([first.stop(), second.stop()]);
+        workers.mockRestore();
+        await fixture.cleanup();
+    }
+});
+
+test("three stale replies hand a reverted page to the serving path", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1113, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const hostPath = getSqliteDatabasePath(fixture.raw)!;
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    const source = createV2RawMessageReader(() => new V2StoreReader(hostPath), hostPath);
+    let stale = 0;
+    const starts = spyOn(chunkWriter, "createChunkEmbeddingWriter").mockImplementation(
+        () => ({
+            reconcile: async () => {
+                if (++stale === 5) reconciler.cancelAll();
+                return { kind: "stale" };
+            },
+            close: async () => {},
+        }) as ReturnType<typeof chunkWriter.createChunkEmbeddingWriter>,
+    );
+    try {
+        scheduleClearAndReindex(fixture.db, fixture.session, { ...source, reconciliationWorker: reconciler });
+        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+        await drainIndex();
+        expect(stale).toBe(3);
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+    } finally {
+        starts.mockRestore();
+        await reconciler.stop();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
     }
 });
 
