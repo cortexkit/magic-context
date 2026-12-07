@@ -396,6 +396,45 @@ test("another session's write after projection does not invalidate a page", asyn
     }
 });
 
+test("an edit to stored split-part text invalidates the projected page", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1099, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    const replies: string[] = [];
+    const workers = holdIndexWorker(gate, undefined, (reply) => {
+        if (reply.value?.kind) replies.push(reply.value.kind);
+    });
+    try {
+        fixture.raw.exec("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT)");
+        const row = fixture.raw
+            .prepare(
+                "SELECT id FROM session_message WHERE session_id=? AND type='assistant' LIMIT 1",
+            )
+            .get(fixture.session) as { id: string };
+        fixture.raw
+            .prepare("INSERT INTO session_part VALUES (?,1,?)")
+            .run(row.id, JSON.stringify({ type: "text", text: "before" }));
+        await fixture.pass();
+        await waitForIndexGate(gate, 2);
+        fixture.raw
+            .prepare("UPDATE session_part SET data=? WHERE message_id=?")
+            .run(JSON.stringify({ type: "text", text: "edited" }), row.id);
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        await drainIndex();
+        expect(replies[0]).toBe("stale");
+        expect(replies[1]).toBe("committed");
+    } finally {
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        await drainIndex();
+        workers.mockRestore();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
 test("disposing a Location cancels a projected page and a replacement catches up", async () => {
     __resetMessageIndexAsyncForTests();
     bootQuiet.setBootQuietPeriodForTests(null);

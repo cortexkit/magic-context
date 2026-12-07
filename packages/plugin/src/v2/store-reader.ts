@@ -556,7 +556,7 @@ export class V2StoreReader {
         after: number,
         afterId: string | undefined,
         maxBytes: number,
-    ): StoreRow | null | "oversized" {
+    ): { row: StoreRow; digest: string } | null | "oversized" {
         this.db.exec("BEGIN");
         try {
             return this.readReconciliationRow(sessionId, after, afterId, maxBytes);
@@ -572,7 +572,6 @@ export class V2StoreReader {
         maxBytes: number,
         fingerprints: readonly string[],
         short: boolean,
-        fingerprint: (row: StoreRow) => string,
         current: () => boolean,
     ): boolean {
         this.db.exec("BEGIN");
@@ -580,8 +579,14 @@ export class V2StoreReader {
             let ordinal = start;
             for (const expected of fingerprints) {
                 if (!current()) return false;
-                const row = this.readReconciliationRow(sessionId, ordinal++, anchor, maxBytes);
-                if (!row || row === "oversized" || fingerprint(row) !== expected) return false;
+                const row = this.readReconciliationRow(
+                    sessionId,
+                    ordinal++,
+                    anchor,
+                    maxBytes,
+                    false,
+                );
+                if (!row || row === "oversized" || row.digest !== expected) return false;
                 anchor = row.id;
             }
             return (
@@ -597,7 +602,22 @@ export class V2StoreReader {
         after: number,
         afterId: string | undefined,
         maxBytes: number,
-    ): StoreRow | null | "oversized" {
+        hydrate?: true,
+    ): { id: string; row: StoreRow; digest: string } | null | "oversized";
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate: false,
+    ): { id: string; digest: string } | null | "oversized";
+    private readReconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+        hydrate = true,
+    ): { id: string; row?: StoreRow; digest: string } | null | "oversized" {
         const seq = afterId ? this.sequenceForId(sessionId, afterId) : undefined;
         const row = this.prepare(`SELECT id, type, length(CAST(data AS BLOB)) AS bytes
                 FROM session_message WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
@@ -617,7 +637,26 @@ export class V2StoreReader {
                   ).bytes
                 : 0;
         if (row.bytes + parts > maxBytes) return "oversized";
-        return this.messageById(sessionId, row.id);
+        const raw = this.prepare(
+            `SELECT id, session_id, type, seq, time_created, data FROM session_message
+                 WHERE session_id = ? AND id = ?`,
+        ).get(sessionId, row.id) as RawRow;
+        const hash = createHash("sha256");
+        hash.update(JSON.stringify([raw.id, raw.session_id, raw.type, raw.seq, raw.time_created]));
+        // Lengths separate the message text and each ordered part without copying the JSON.
+        const append = (data: string) => hash.update(`${Buffer.byteLength(data)}:`).update(data);
+        append(raw.data);
+        if (!hydrate) {
+            if (raw.type === "assistant" && parts > 0) {
+                const rows = this.prepare(
+                    "SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal ASC",
+                ).all(raw.id) as Array<{ data: string }>;
+                for (const part of rows) append(part.data);
+            }
+            return { id: raw.id, digest: hash.digest("hex") };
+        }
+        const message = this.withParts([decode(raw)], append)[0]!;
+        return { id: raw.id, row: message, digest: hash.digest("hex") };
     }
 
     private prepare(sql: string): Statement {
@@ -659,7 +698,7 @@ export class V2StoreReader {
      * unchanged, so sessions that never used part rows read exactly the bytes
      * they did before.
      */
-    private withParts(rows: StoreRow[]): StoreRow[] {
+    private withParts(rows: StoreRow[], observeText?: (text: string) => void): StoreRow[] {
         const ids = rows.flatMap((row) => (row.type === "assistant" ? [row.id] : []));
         if (ids.length === 0 || !this.hasPartTable()) return rows;
         const parts = new Map<string, unknown[]>();
@@ -671,6 +710,7 @@ export class V2StoreReader {
                      ORDER BY message_id ASC, ordinal ASC`,
             ).all(...chunk) as Array<{ message_id: string; ordinal: number; data: string }>;
             for (const part of partRows) {
+                observeText?.(part.data);
                 let data: unknown;
                 try {
                     data = JSON.parse(part.data);

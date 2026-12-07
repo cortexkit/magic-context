@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { RawMessageOrdinalAnchor } from "../../hooks/magic-context/read-session-raw";
 import {
@@ -68,8 +67,6 @@ export async function reconcileFtsPage(
         let short = false;
         const expectedEnd = Math.min(input.watermark, input.cursor + MAX_BATCH_ROWS);
         const fingerprints: string[] = [];
-        const stamp = (row: unknown) =>
-            createHash("sha256").update(JSON.stringify(row)).digest("hex");
         while (end < expectedEnd) {
             if (!current()) return { kind: "cancelled" };
             const row = host.reconciliationRow(input.sessionId, end, after?.id, MAX_RAW_BYTES);
@@ -78,11 +75,11 @@ export async function reconcileFtsPage(
                     return { kind: "fallback", reason: "raw-row-limit" };
                 break;
             }
-            const message = row && rawMessagePage([row], end)[0];
-            if (!message) {
+            if (!row) {
                 short = true;
                 break;
             }
+            const message = rawMessagePage([row.row], end)[0]!;
             const source = toMessageIndexSource(message);
             const size = Buffer.byteLength(source.content);
             if (size > MESSAGE_INDEX_MAX_FTS_BYTES) {
@@ -95,7 +92,7 @@ export async function reconcileFtsPage(
                 bytes += size;
             }
             sources.push(source);
-            fingerprints.push(stamp(row));
+            fingerprints.push(row.digest);
             end++;
             after =
                 typeof source.createdAt === "number"
@@ -169,7 +166,6 @@ export async function reconcileFtsPage(
                 MAX_RAW_BYTES,
                 fingerprints,
                 short,
-                stamp,
                 current,
             )
         )

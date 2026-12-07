@@ -115,7 +115,7 @@ class MagicContextMessageIndexHeapHolder {
             after?: RawMessageOrdinalAnchor;
         }
     >();
-    readonly stalledSessions = new Set<string>();
+    readonly stalledSessions = new Map<string, Set<string>>();
     readonly reconciliationScheduledSessions = new Set<string>();
     readonly clearAndReindexScheduledSessions = new Map<
         string,
@@ -248,8 +248,10 @@ function serializedMessageBytes(messages: readonly RawMessage[]): number {
 }
 
 function logReconciliationStall(sessionId: string, reason: string): void {
-    if (heapHolder.stalledSessions.has(sessionId)) return;
-    heapHolder.stalledSessions.add(sessionId);
+    const reasons = heapHolder.stalledSessions.get(sessionId) ?? new Set<string>();
+    if (reasons.has(reason)) return;
+    reasons.add(reason);
+    heapHolder.stalledSessions.set(sessionId, reasons);
     sessionLog(sessionId, `message FTS reconciliation stalled: ${reason}; will retry`);
 }
 
@@ -375,6 +377,7 @@ async function reconcileSessionIndex(
                 }
                 const nextCursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
                 if (nextCursor <= cursor) break;
+                retryDelay = 25;
                 cursor = nextCursor;
                 const last = messages.at(-1);
                 // Only seek from a row whose ordinal matches the durable progress.
