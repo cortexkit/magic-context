@@ -1273,7 +1273,11 @@ export async function registerContext(context: V2Context) {
         const deadline = performance.now() + CONTEXT_DISPOSE_WAIT_MS;
         const elapsed = Promise.withResolvers<false>();
         let expired = false;
-        const deadlinePassed = () => expired || performance.now() >= deadline;
+        const observeDeadline = () => {
+            if (!expired && performance.now() < deadline) return false;
+            giveUp.abort();
+            return true;
+        };
         const timer = setTimeout(() => {
             expired = true;
             giveUp.abort();
@@ -1283,7 +1287,7 @@ export async function registerContext(context: V2Context) {
         shutdown.abort();
         try {
             for (const resource of contextDisposalOrder) {
-                const startedAfterDeadline = deadlinePassed();
+                const startedAfterDeadline = observeDeadline();
                 let gaveUp = false;
                 const failed = (error: unknown) => {
                     if (gaveUp) return;
@@ -1291,16 +1295,16 @@ export async function registerContext(context: V2Context) {
                     log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
                 };
                 try {
-                    const drain = cleanup[resource]?.(failedSetup, deadlinePassed);
+                    const drain = cleanup[resource]?.(failedSetup, observeDeadline);
                     if (!drain) continue;
                     const watched = Promise.resolve(drain).then(
                         () => true,
                         (error: unknown) => {
-                            if (!deadlinePassed()) failed(error);
+                            if (!observeDeadline()) failed(error);
                             return true;
                         },
                     );
-                    if (!deadlinePassed()) {
+                    if (!observeDeadline()) {
                         if (await Promise.race([watched, elapsed.promise])) continue;
                     } else {
                         // A settled step does not need another timer turn.
@@ -1308,7 +1312,6 @@ export async function registerContext(context: V2Context) {
                             continue;
                     }
                     gaveUp = true;
-                    giveUp.abort();
                     if (startedAfterDeadline)
                         log(
                             `[magic-context] v2 ${resource} cleanup started after the shutdown deadline`,
@@ -1316,11 +1319,11 @@ export async function registerContext(context: V2Context) {
                     else
                         log(`[magic-context] v2 ${resource} cleanup reached the shutdown deadline`);
                 } catch (error) {
-                    if (!deadlinePassed()) failed(error);
+                    if (!observeDeadline()) failed(error);
                 }
             }
         } finally {
-            if (deadlinePassed()) giveUp.abort();
+            observeDeadline();
             clearTimeout(timer);
         }
     };
