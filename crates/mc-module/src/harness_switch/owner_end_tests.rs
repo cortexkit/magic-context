@@ -322,11 +322,21 @@ async fn legacy_owner_ends_survive_a_round_trip() {
     let away = name("opencode2", "away");
     let returned = name("broca", "returned");
     seed_plugin(service_dir.path(), &plugin);
+    let context = service_dir.path().join("context.db");
+    let conn = Connection::open(&context).unwrap();
+    // Split the first plugin range so the import writes a one-caller summary
+    // between an exact first summary and the remaining summaries.
+    conn.execute_batch(
+        "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+         SELECT session_id,harness,0,1,1,start_message_id,start_message_id,title,content,p1,created_at FROM compartments WHERE sequence=1;
+         UPDATE compartments SET start_message=2,start_message_id=end_message_id WHERE sequence=1;",
+    ).unwrap();
     let first = operator(service_dir.path(), &request(&plugin, &broca, false)).unwrap();
     assert_eq!(
         endpoints(service_dir.path(), &broca),
         [
-            (1, 3, mid(&broca, 1), mid(&broca, 2)),
+            (1, 1, mid(&broca, 1), mid(&broca, 1)),
+            (2, 3, mid(&broca, 2), mid(&broca, 2)),
             (4, 6, mid(&broca, 4), mid(&broca, 5)),
             (7, 7, mid(&broca, 7), mid(&broca, 7)),
         ]
@@ -335,16 +345,31 @@ async fn legacy_owner_ends_survive_a_round_trip() {
     assert_saved_cut(service_dir.path(), &broca, false);
     assert_search(service_dir.path(), &broca, false);
 
-    // Standalone move-in requires a summary through the newest entry. Drop
-    // just that closing summary in the fixture, exposing a raw tail and making
-    // the newest remaining summary the one that ends on the results entry.
-    Connection::open(service_dir.path().join("context.db"))
-        .unwrap()
-        .execute(
-            "DELETE FROM compartments WHERE session_id=?1 AND harness=?2 AND sequence=3",
-            params![broca.session, broca.harness],
-        )
+    // The standalone import needs the closing summary. Remove it to expose
+    // a raw tail and show that the last imported owner end cannot move.
+    conn.execute("DELETE FROM compartments WHERE sequence=3", [])
         .unwrap();
+    let list = request(&broca, &away, true);
+    let lists = Arc::new(Lists::default());
+    let args = owner_end_check(&lists, &list, &broca, &away);
+    let before = stores(service_dir.path());
+    let service = Fixture::start(service_dir.path(), &lists);
+    assert_eq!(
+        settle_module(&service, MOVE_CHECK, &args).await.unwrap(),
+        json!({"state":"done", "ok":false, "obstacles":[{"code":"ordinal_mismatch", "count":1}]})
+    );
+    assert_eq!(operator(service_dir.path(), &list).unwrap_err(), "ordinal_mismatch: summary 2 of original stores message original-5 at 6, but the transcript has original-6 there. The chat's newest summary was stored in an older form. The chat can move once it has a newer summary.");
+    assert_eq!(stores(service_dir.path()), before);
+    drop(service);
+
+    // Model an exact newer summary. Only the imported middle summary now
+    // needs the exception; the summary after it provides the exact start.
+    conn.execute(
+        "UPDATE compartments SET end_message_id=?1 WHERE sequence=2",
+        [mid(&broca, CUT)],
+    )
+    .unwrap();
+    drop(conn);
     for file in ["context.db", "sessions.db"] {
         Connection::open(service_dir.path().join(file))
             .unwrap()
@@ -360,31 +385,20 @@ async fn legacy_owner_ends_survive_a_round_trip() {
         (&away, &returned, vec![&broca, &away]),
     ] {
         let list = request(from, to, true);
-        let bytes = serde_json::to_vec(&list).unwrap();
         let lists = Arc::new(Lists::default());
-        lists
-            .lists
-            .lock()
-            .unwrap()
-            .insert("owner-end".into(), bytes.clone());
+        let args = owner_end_check(&lists, &list, from, to);
         let service = Fixture::start(service_dir.path(), &lists);
-        let params = json!({
-            "switch_id": to.session,
-            "source": from,
-            "destination": to,
-            "list": {"id":"owner-end", "bytes":bytes.len(), "sha256":format!("{:x}", Sha256::digest(&bytes)), "messages":NEWEST, "served_by":"source"},
-        });
         let before = stores(service_dir.path());
         assert_eq!(
-            settle_module(&service, MOVE_CHECK, &params).await.unwrap(),
-            json!({"state":"done", "ok":true, "messages":NEWEST, "summaries":2})
+            settle_module(&service, MOVE_CHECK, &args).await.unwrap(),
+            json!({"state":"done", "ok":true, "messages":NEWEST, "summaries":3})
         );
         assert_eq!(
             stores(service_dir.path()),
             before,
             "move.check wrote to a store"
         );
-        let done = settle_module(&service, MOVE_RUN, &params).await.unwrap();
+        let done = settle_module(&service, MOVE_RUN, &args).await.unwrap();
         let direct = operator(operator_dir.path(), &list).unwrap();
         assert_eq!(
             done,
@@ -394,12 +408,13 @@ async fn legacy_owner_ends_survive_a_round_trip() {
         assert_same_stores(service_dir.path(), operator_dir.path(), &sources);
         for path in [service_dir.path(), operator_dir.path()] {
             // Each transcript maps the same seven messages in order. The
-            // summaries must still cover rows 1–3 and 4–6, including both
+            // summaries must still cover rows 1, 2–3 and 4–6, including both
             // individually numbered results rows, now with exact endpoint ids.
             assert_eq!(
                 endpoints(path, to),
                 [
-                    (1, 3, mid(to, 1), mid(to, 3)),
+                    (1, 1, mid(to, 1), mid(to, 1)),
+                    (2, 3, mid(to, 2), mid(to, 3)),
                     (4, 6, mid(to, 4), mid(to, 6))
                 ]
             );
@@ -417,13 +432,30 @@ async fn legacy_owner_ends_survive_a_round_trip() {
             assert_eq!(
                 endpoints(path, to),
                 [
-                    (1, 3, mid(to, 1), mid(to, 3)),
+                    (1, 1, mid(to, 1), mid(to, 1)),
+                    (2, 3, mid(to, 2), mid(to, 3)),
                     (4, 6, mid(to, 4), mid(to, 6))
                 ]
             );
             assert_saved_cut(path, to, true);
         }
     }
+}
+
+fn owner_end_check(lists: &Lists, list: &Value, from: &SessionRef, to: &SessionRef) -> Value {
+    let bytes = serde_json::to_vec(list).unwrap();
+    let args = json!({
+        "switch_id": to.session,
+        "source": from,
+        "destination": to,
+        "list": {"id":"owner-end", "bytes":bytes.len(), "sha256":format!("{:x}", Sha256::digest(&bytes)), "messages":NEWEST, "served_by":"source"},
+    });
+    lists
+        .lists
+        .lock()
+        .unwrap()
+        .insert("owner-end".into(), bytes);
+    args
 }
 
 #[test]

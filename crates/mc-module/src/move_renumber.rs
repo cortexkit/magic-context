@@ -286,6 +286,8 @@ pub struct Numbering {
     by_mid: HashMap<String, Option<u64>>,
     /// Source-only membership for unnumbered rows omitted from a translated map.
     source_marker_mids: HashSet<String>,
+    /// Destination ids validated separately when the list translates ids.
+    destination_ids: HashMap<String, Option<u64>>,
     /// Only actual runner rows, not the virtual ids made by the Pi plugin.
     runner_mids: HashMap<u64, String>,
     checksum: String,
@@ -412,6 +414,7 @@ impl Numbering {
             has_added: messages.iter().any(|message| message.added),
             by_mid,
             source_marker_mids,
+            destination_ids,
             runner_mids: runner_mids(messages),
             checksum: Self::runner_checksum(messages),
             alignment_warnings: Vec::new(),
@@ -483,6 +486,7 @@ impl Numbering {
             has_added,
             by_mid,
             source_marker_mids: HashSet::new(),
+            destination_ids: HashMap::new(),
             runner_mids: runner_mids(messages),
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
@@ -589,6 +593,7 @@ impl Numbering {
             has_added: false,
             by_mid,
             source_marker_mids: HashSet::new(),
+            destination_ids: HashMap::new(),
             runner_mids: runner_mids(messages),
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
@@ -960,11 +965,13 @@ impl Numbering {
         (end, end_id): (i64, &str),
     ) -> bool {
         // The OpenCode 1 move to Model Runner kept the tool caller's id at
-        // the number of its added results entry. Require an exact start id
-        // so a transcript with all its numbers shifted still refuses.
+        // the number of its added results entry. The caller must be in the
+        // range, and its start must be exact so a shifted transcript refuses.
         self.source_ordinals.is_some()
             && self.mid(start) == Some(start_id)
-            && end.checked_sub(1).and_then(|owner| self.mid(owner)) == Some(end_id)
+            && end
+                .checked_sub(1)
+                .is_some_and(|owner| start <= owner && self.mid(owner) == Some(end_id))
     }
 
     fn summary_boundary_is_pinned(
@@ -980,6 +987,7 @@ impl Numbering {
         self.source_ordinals.is_some()
             && !self.by_mid.contains_key(stored)
             && !self.source_marker_mids.contains(stored)
+            && !self.destination_ids.contains_key(stored)
             && self.mid(other) == Some(other_id)
             && neighbour.is_some_and(|(adjacent, id)| {
                 ordinal.checked_add(direction) == Some(adjacent) && self.mid(adjacent) == Some(id)
@@ -1500,6 +1508,7 @@ impl Rewrite<'_> {
                 )
             })
             .collect();
+        let newest_sequence = by_sequence.keys().max().copied();
         let mut coverage = Vec::new();
         for &(id, sequence, start, end, ref start_id, ref end_id) in &rows {
             if self.numbering.source_ordinals.is_some()
@@ -1536,16 +1545,36 @@ impl Rewrite<'_> {
                     neighbour,
                     direction,
                 );
-                if healed[side]
-                    || (side == 1
-                        && self
-                            .numbering
-                            .summary_end_matches_owner(boundaries[0], boundaries[1]))
+                if healed[side] {
+                    continue;
+                }
+                // The exact start required by the owner shape rules out a start mismatch.
+                let owner_end = self
+                    .numbering
+                    .summary_end_matches_owner(boundaries[0], boundaries[1]);
+                // A deletion inside this range can also put the end id one row early.
+                // Only an exact start just after the range rules out that shift.
+                if owner_end
+                    && neighbour.is_some_and(|(next, id)| {
+                        end.checked_add(1) == Some(next) && self.numbering.mid(next) == Some(id)
+                    })
                 {
                     continue;
                 }
+                let hint = if owner_end && Some(sequence) == newest_sequence {
+                    let hint = "The chat's newest summary was stored in an older form. The chat can move once it has a newer summary.";
+                    if self.obstacles.is_some() {
+                        tracing::info!(
+                            reason = hint,
+                            "ck-mc: move check refused an older summary boundary"
+                        );
+                    }
+                    format!(". {hint}")
+                } else {
+                    String::new()
+                };
                 self.obstacle("ordinal_mismatch", 1, Failure(format!(
-                    "ordinal_mismatch: summary {sequence} of {} stores message {stored} at {ordinal}, but the transcript has {} there",
+                    "ordinal_mismatch: summary {sequence} of {} stores message {stored} at {ordinal}, but the transcript has {} there{hint}",
                     self.session,
                     actual.unwrap_or("no message")
                 )))?;

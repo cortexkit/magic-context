@@ -410,6 +410,21 @@ fn refuses_summary_end(
 ) {
     let store = Store::new(&format!("refused-summary-end-{}-{}", start.1, end.1));
     store.summary(1, start, end);
+    // Keep the following boundary exact so the other owner-end checks
+    // cannot pass merely because there is no witness after summary 1.
+    store.summary(2, (5, "runner-5"), (5, "runner-5"));
+    let expected: Vec<_> = mismatches
+        .iter()
+        .map(|(ordinal, stored, actual)| mismatch(1, *ordinal, stored, actual))
+        .collect();
+    assert_refused_summaries(&store, numbering, &expected);
+}
+
+fn mismatch(sequence: i64, ordinal: i64, stored: &str, actual: &str) -> String {
+    format!("ordinal_mismatch: summary {sequence} of {SESSION} stores message {stored} at {ordinal}, but the transcript has {actual} there")
+}
+
+fn assert_refused_summaries(store: &Store, numbering: &Numbering, expected: &[String]) {
     let mut conn = store.conn();
     let bytes = |conn: &Connection| {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -427,12 +442,9 @@ fn refuses_summary_end(
         Some(&report),
     )
     .unwrap();
-    let expected: Vec<_> = mismatches.iter().map(|(ordinal, stored, actual)| {
-        format!("ordinal_mismatch: summary 1 of {SESSION} stores message {stored} at {ordinal}, but the transcript has {actual} there")
-    }).collect();
     let report = report.into_inner();
     assert_eq!(report.details, expected);
-    assert_eq!(report.counts["ordinal_mismatch"], mismatches.len() as u64);
+    assert_eq!(report.counts["ordinal_mismatch"], expected.len() as u64);
     assert_eq!(
         renumber(&mut conn, HARNESS, SESSION, numbering),
         Err(expected[0].clone())
@@ -534,11 +546,140 @@ fn legacy_owner_end_refuses_missing_start() {
 #[test]
 fn legacy_owner_end_refuses_another_transcript() {
     // Even if the first message agrees, an id not in the list does not.
-    refuses_summary_end(
+    let store = Store::new("foreign-unanchored-end");
+    store.summary(1, (1, "runner-1"), (4, "different-chat-3"));
+    assert_refused_summaries(
+        &store,
         &runner_numbering(),
-        (1, "runner-1"),
-        (4, "different-chat-3"),
-        &[(4, "different-chat-3", "runner-4")],
+        &[mismatch(1, 4, "different-chat-3", "runner-4")],
+    );
+}
+
+fn probe_numbering(ids: impl IntoIterator<Item = u64>) -> Numbering {
+    let mut rows = Vec::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        let ordinal = index as u64 + 1;
+        rows.push(HostMessage {
+            mid: format!("t-m{id}"),
+            entry: Some(ordinal),
+            source_entry: Some(Some(ordinal)),
+            source_mid: Some(format!("m{id}")),
+            merged_into: None,
+            added: false,
+            finished_summary: false,
+            pi: None,
+        });
+    }
+    let last = rows.last().unwrap();
+    Numbering::runner_for_move(
+        &rows,
+        &Cursor::new(last.entry.unwrap(), &last.mid, "digest"),
+        true,
+    )
+    .unwrap()
+}
+
+fn owner_probe_store(name: &str) -> Store {
+    let store = Store::new(name);
+    store.summary(1, (1, "m1"), (3, "m3"));
+    store.summary(2, (4, "m4"), (6, "m6"));
+    store
+}
+
+fn refuses_deletion_in_newest_summary(name: &str, end: i64, newest: u64) {
+    let store = owner_probe_store(name);
+    let stored_end = format!("m{end}");
+    store.summary(3, (7, "m7"), (end, &stored_end));
+    let numbering = probe_numbering((1..=newest).filter(|&id| id != 8));
+    let actual_end = format!("m{}", end + 1);
+    assert_refused_summaries(&store, &numbering, &[format!(
+        "{}. The chat's newest summary was stored in an older form. The chat can move once it has a newer summary.",
+        mismatch(3, end, &stored_end, &actual_end)
+    )]);
+}
+
+#[test]
+fn oe_delete_inside_newest_m8() {
+    refuses_deletion_in_newest_summary("owner-delete-newest", 9, 10);
+}
+
+#[test]
+fn oe_delete_m8_inside_wide_newest() {
+    refuses_deletion_in_newest_summary("owner-delete-wide-newest", 11, 12);
+}
+
+#[test]
+fn oe_delete_inside_newest_plus_append() {
+    // Row 10 would now fall behind the cut, but was never summarized.
+    refuses_deletion_in_newest_summary("owner-delete-append", 9, 11);
+}
+
+#[test]
+fn oe_control_owner_shape() {
+    let store = Store::new("owner-middle-control");
+    store.summary(1, (1, "m1"), (3, "m3"));
+    store.summary(2, (4, "m4"), (6, "m5"));
+    store.summary(3, (7, "m7"), (9, "m9"));
+    run(&store, &probe_numbering(1..=10)).unwrap();
+    assert_eq!(
+        store.query::<String>(
+            "SELECT start_message_id || ',' || end_message_id FROM compartments ORDER BY sequence"
+        ),
+        ["t-m1,t-m3", "t-m4,t-m6", "t-m7,t-m9"]
+    );
+}
+
+#[test]
+fn oe_one_row_summary_end_before_start() {
+    let store = Store::new("owner-before-start");
+    store.summary(1, (1, "m1"), (3, "m3"));
+    store.summary(2, (4, "m4"), (4, "m4"));
+    store.summary(3, (5, "m5"), (5, "m4"));
+    store.summary(4, (6, "m6"), (6, "m6"));
+    store.summary(5, (7, "m7"), (9, "m9"));
+    assert_refused_summaries(
+        &store,
+        &probe_numbering(1..=10),
+        &[mismatch(3, 5, "m4", "m5")],
+    );
+}
+
+#[test]
+fn owner_end_refuses_noncontiguous_next_start() {
+    let store = Store::new("owner-next-overlaps");
+    store.summary(1, (1, "m1"), (3, "m3"));
+    store.summary(2, (4, "m4"), (6, "m5"));
+    store.summary(3, (6, "m6"), (9, "m9"));
+    assert_refused_summaries(
+        &store,
+        &probe_numbering(1..=10),
+        &[mismatch(2, 6, "m5", "m6")],
+    );
+}
+
+#[test]
+fn owner_end_refuses_inexact_next_start() {
+    let store = Store::new("owner-next-inexact");
+    store.summary(1, (1, "m1"), (3, "m3"));
+    store.summary(2, (4, "m4"), (6, "m5"));
+    store.summary(3, (7, "m8"), (9, "m9"));
+    assert_refused_summaries(
+        &store,
+        &probe_numbering(1..=10),
+        &[mismatch(2, 6, "m5", "m6"), mismatch(3, 7, "m8", "m7")],
+    );
+}
+
+#[test]
+fn db_dead_id_is_destination_id_of_row_5() {
+    let store = Store::new("dead-end-is-destination-id");
+    store.summary(1, (1, "m1"), (3, "m3"));
+    store.summary(2, (4, "m4"), (6, "t-m5"));
+    store.summary(3, (7, "m7"), (9, "m9"));
+    assert_refused_summaries(
+        &store,
+        &probe_numbering(1..=10),
+        &[mismatch(2, 6, "t-m5", "m6")],
     );
 }
 

@@ -126,7 +126,7 @@ fn populate(dir: &Path) -> Result<Pair> {
         (NO_ROWS, 0, &[][..]),
         (GAP, 4, &[][..]),
         (NO_TIP, 4, &[][..]),
-        (ADJACENT_END, 13, &[(1, 12)][..]),
+        (ADJACENT_END, 13, &[(1, 3), (4, 9), (10, 12)][..]),
         (MISMATCHED_END, 130, &[(1, 12)][..]),
         (DEAD_BOUNDARY, BOUNDARY_MESSAGES, &BOUNDARY_RANGES[..]),
         (LIVE_BOUNDARY, BOUNDARY_MESSAGES, &BOUNDARY_RANGES[..]),
@@ -163,7 +163,7 @@ fn populate(dir: &Path) -> Result<Pair> {
                 end_message_id: format!(
                     "s{}",
                     match chat {
-                        ADJACENT_END => last - 1,
+                        ADJACENT_END if index == 1 => last - 1,
                         // Keep the start exact but put the end beyond the one-entry allowance.
                         MISMATCHED_END => last - 2,
                         _ => *last,

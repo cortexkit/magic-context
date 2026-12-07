@@ -253,8 +253,8 @@ async fn dead_boundary_refuses_when_the_neighbour_facing_id_is_wrong() {
 async fn dead_boundary_refuses_an_owner_end_as_a_neighbour_witness() {
     refuses(
         &format!("{DEAD_START} UPDATE compartments SET end_message_id='from-2' WHERE sequence=2;"),
-        1,
-        (3, "gone-start", 4),
+        2,
+        (2, "from-2", 3),
     )
     .await;
 }
