@@ -7,6 +7,9 @@ use cortexkit_role_compaction::read::{Cursor, Entry, Head, Role, Select};
 use cortexkit_role_compaction::view::{EditOp, View};
 use rusqlite::params;
 
+#[path = "dead_boundary_tests.rs"]
+mod dead_boundary_tests;
+
 const NEWEST: u64 = 7;
 const CUT: u64 = 6;
 const TEXT_ROWS: [u64; 5] = [1, 2, 4, 5, 7];

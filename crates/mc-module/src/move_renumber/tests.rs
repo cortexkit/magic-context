@@ -387,8 +387,8 @@ fn a_summary_naming_other_messages_refuses_and_changes_nothing() {
         .is_empty());
 }
 
-fn runner_rows() -> Vec<HostMessage> {
-    (1..=5)
+fn runner_rows(newest: u64) -> Vec<HostMessage> {
+    (1..=newest)
         .map(|ordinal| HostMessage {
             mid: format!("runner-{ordinal}"),
             entry: Some(ordinal),
@@ -441,7 +441,54 @@ fn refuses_summary_end(
 }
 
 fn runner_numbering() -> Numbering {
-    Numbering::runner(&runner_rows(), &Cursor::new(5, "runner-5", "digest")).unwrap()
+    Numbering::runner(&runner_rows(5), &Cursor::new(5, "runner-5", "digest")).unwrap()
+}
+
+#[test]
+fn dead_boundary_same_id_plan_heals_only_the_accepted_id() {
+    let store = Store::new("dead-boundary-same-id");
+    store.summary(1, (1, "runner-1"), (1, "runner-1"));
+    store.summary(2, (2, "runner-2"), (3, "missing-message"));
+    store.summary(3, (4, "runner-4"), (4, "runner-4"));
+    store.summary(4, (5, "runner-5"), (6, "runner-5"));
+    store.summary(5, (7, "runner-7"), (7, "runner-7"));
+    let endpoints =
+        "SELECT start_message_id || ',' || end_message_id FROM compartments ORDER BY sequence";
+    let mut expected = store.query::<String>(endpoints);
+    assert_eq!(expected[1], "runner-2,missing-message");
+    assert_eq!(expected[3], "runner-5,runner-5");
+    expected[1] = "runner-2,runner-3".into();
+    let numbering =
+        Numbering::runner(&runner_rows(7), &Cursor::new(7, "runner-7", "digest")).unwrap();
+    run(&store, &numbering).unwrap();
+    assert_eq!(store.query::<String>(endpoints), expected, "only the accepted dead id should be replaced; the owner end and all exact ids stay verbatim");
+}
+
+#[test]
+fn dead_boundary_refuses_id_on_an_unnumbered_source_marker() {
+    let store = Store::new("dead-boundary-marker");
+    store.summary(1, (1, "runner-1"), (2, "source-marker"));
+    store.summary(2, (3, "runner-3"), (4, "runner-4"));
+    let mut rows = runner_rows(5);
+    for row in &mut rows {
+        row.source_mid = Some(row.mid.clone());
+        row.mid = format!("target-{}", row.entry.unwrap());
+    }
+    rows.insert(
+        3,
+        HostMessage {
+            mid: "source-marker".into(),
+            entry: None,
+            source_entry: Some(None),
+            source_mid: None,
+            merged_into: None,
+            added: false,
+            finished_summary: true,
+            pi: None,
+        },
+    );
+    let numbering = Numbering::runner(&rows, &Cursor::new(5, "target-5", "digest")).unwrap();
+    assert_eq!(run(&store, &numbering).unwrap_err(), format!("ordinal_mismatch: summary 1 of {SESSION} stores message source-marker at 2, but the transcript has runner-2 there"));
 }
 
 #[test]

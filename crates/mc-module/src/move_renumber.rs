@@ -284,6 +284,8 @@ pub struct Numbering {
     has_added: bool,
     /// Every message row on the active path: its entry, or none for a marker.
     by_mid: HashMap<String, Option<u64>>,
+    /// Source-only membership for unnumbered rows omitted from a translated map.
+    source_marker_mids: HashSet<String>,
     /// Only actual runner rows, not the virtual ids made by the Pi plugin.
     runner_mids: HashMap<u64, String>,
     checksum: String,
@@ -314,6 +316,7 @@ impl Numbering {
         let mut source_by_mid = HashMap::new();
         let mut merged = HashMap::new();
         let mut by_mid = HashMap::new();
+        let mut source_marker_mids = HashSet::new();
         let translates_ids = messages.iter().any(|message| message.source_mid.is_some());
         let own_entries: HashSet<u64> = messages
             .iter()
@@ -390,6 +393,9 @@ impl Numbering {
                 owner = Some(by_plugin.len());
                 by_plugin.push(Numbered::new(source_mid, message.entry));
             } else {
+                if translates_ids {
+                    source_marker_mids.insert(source_mid.to_owned());
+                }
                 owner = None;
             }
         }
@@ -405,6 +411,7 @@ impl Numbering {
             by_plugin,
             has_added: messages.iter().any(|message| message.added),
             by_mid,
+            source_marker_mids,
             runner_mids: runner_mids(messages),
             checksum: Self::runner_checksum(messages),
             alignment_warnings: Vec::new(),
@@ -475,6 +482,7 @@ impl Numbering {
             by_plugin,
             has_added,
             by_mid,
+            source_marker_mids: HashSet::new(),
             runner_mids: runner_mids(messages),
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
@@ -580,6 +588,7 @@ impl Numbering {
             by_plugin,
             has_added: false,
             by_mid,
+            source_marker_mids: HashSet::new(),
             runner_mids: runner_mids(messages),
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
@@ -956,6 +965,25 @@ impl Numbering {
         self.source_ordinals.is_some()
             && self.mid(start) == Some(start_id)
             && end.checked_sub(1).and_then(|owner| self.mid(owner)) == Some(end_id)
+    }
+
+    fn summary_boundary_is_pinned(
+        &self,
+        (ordinal, stored): (i64, &str),
+        (other, other_id): (i64, &str),
+        neighbour: Option<(i64, &str)>,
+        direction: i64,
+    ) -> bool {
+        // An id at a different position is evidence of a shift. An absent
+        // id can be replaced only if exact ids pin both edges of the range:
+        // its own opposite boundary and the facing boundary next to it.
+        self.source_ordinals.is_some()
+            && !self.by_mid.contains_key(stored)
+            && !self.source_marker_mids.contains(stored)
+            && self.mid(other) == Some(other_id)
+            && neighbour.is_some_and(|(adjacent, id)| {
+                ordinal.checked_add(direction) == Some(adjacent) && self.mid(adjacent) == Some(id)
+            })
     }
 
     /// Whether the plugin kept `ordinal` for a message its branch walk no
@@ -1463,8 +1491,17 @@ impl Rewrite<'_> {
                 ))
             })?
             .collect::<Result<_, _>>()?;
+        let by_sequence: HashMap<_, _> = rows
+            .iter()
+            .map(|(_, sequence, start, end, start_id, end_id)| {
+                (
+                    *sequence,
+                    [(*start, start_id.as_str()), (*end, end_id.as_str())],
+                )
+            })
+            .collect();
         let mut coverage = Vec::new();
-        for (id, sequence, start, end, start_id, end_id) in rows {
+        for &(id, sequence, start, end, ref start_id, ref end_id) in &rows {
             if self.numbering.source_ordinals.is_some()
                 && (self.numbering.at(start).is_none() || self.numbering.at(end).is_none())
             {
@@ -1475,26 +1512,43 @@ impl Rewrite<'_> {
                 )?;
                 continue;
             }
-            for (ordinal, stored, is_end) in [(start, &start_id, false), (end, &end_id, true)] {
+            let boundaries = [(start, start_id.as_str()), (end, end_id.as_str())];
+            let mut healed = [false; 2];
+            for (side, (ordinal, stored)) in boundaries.into_iter().enumerate() {
                 let actual = self.numbering.mid(ordinal);
                 // A number kept for a message the Pi branch no longer reaches
                 // has nothing to compare; its message is gone from the file.
-                if self.numbering.unreachable(ordinal) {
+                if self.numbering.unreachable(ordinal)
+                    || stored.is_empty()
+                    || actual == Some(stored)
+                {
                     continue;
                 }
-                if !stored.is_empty()
-                    && actual != Some(stored.as_str())
-                    && !(is_end
+                let opposite = 1 - side;
+                let direction = if side == 0 { -1 } else { 1 };
+                let neighbour = sequence
+                    .checked_add(direction)
+                    .and_then(|key| by_sequence.get(&key))
+                    .map(|adjacent| adjacent[opposite]);
+                healed[side] = self.numbering.summary_boundary_is_pinned(
+                    (ordinal, stored),
+                    boundaries[opposite],
+                    neighbour,
+                    direction,
+                );
+                if healed[side]
+                    || (side == 1
                         && self
                             .numbering
-                            .summary_end_matches_owner((start, &start_id), (end, &end_id)))
+                            .summary_end_matches_owner(boundaries[0], boundaries[1]))
                 {
-                    self.obstacle("ordinal_mismatch", 1, Failure(format!(
-                        "ordinal_mismatch: summary {sequence} of {} stores message {stored} at {ordinal}, but the transcript has {} there",
-                        self.session,
-                        actual.unwrap_or("no message")
-                    )))?;
+                    continue;
                 }
+                self.obstacle("ordinal_mismatch", 1, Failure(format!(
+                    "ordinal_mismatch: summary {sequence} of {} stores message {stored} at {ordinal}, but the transcript has {} there",
+                    self.session,
+                    actual.unwrap_or("no message")
+                )))?;
             }
             let Some((first, last)) = self.numbering.range(start, end) else {
                 if start > 0
@@ -1515,9 +1569,17 @@ impl Rewrite<'_> {
                 }
                 continue;
             };
-            let first_id = self.numbering.endpoint(start, first, &start_id);
-            let last_id = self.numbering.endpoint(end, last, &end_id);
-            let (Some(first_id), Some(last_id)) = (first_id, last_id) else {
+            let mapped_endpoint = |side: usize, entry| {
+                let (ordinal, stored) = boundaries[side];
+                if healed[side] {
+                    self.numbering.destination_mid(entry)
+                } else {
+                    self.numbering.endpoint(ordinal, entry, stored)
+                }
+            };
+            let (Some(first_id), Some(last_id)) =
+                (mapped_endpoint(0, first), mapped_endpoint(1, last))
+            else {
                 self.obstacle(
                     "ordinal_unmapped",
                     1,
