@@ -305,7 +305,10 @@ async fn assert_can_send(key: &ApiKey) {
 
 fn rewrite_fixture(path: &Path, settings: Value, tick: u64) {
     std::fs::write(path, settings.to_string()).unwrap();
-    std::fs::File::open(path)
+    // Windows refuses to change a file's times through a read-only handle.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + tick))
         .unwrap();
