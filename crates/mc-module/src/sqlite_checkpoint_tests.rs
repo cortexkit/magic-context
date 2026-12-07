@@ -115,11 +115,71 @@ fn fixture_source(path: &str) -> bool {
         path.to_str().unwrap(),
         "context_db_creation_probe.rs"
             | "store_commit_probe.rs"
-            | "harness_switch/rehearsal_fixture.rs"
             | "legacy_projects/r2_joins_perf.rs"
             | "move_in/finished_store_pin.rs"
             | "retire/metadata_test_guard.rs"
-    )
+    ) || rehearsal_support(path.to_str().unwrap())
+}
+
+/// A support file of the chat-move rehearsal: every `rehearsal_*.rs` beside
+/// `harness_switch/rehearsal_tests.rs` except that file itself. They open
+/// generated stores and store copies directly, and they are test code: the
+/// rehearsal module is compiled only for tests and imports each of them by
+/// `#[path]`. `rehearsal_support_files_are_imported_only_by_the_test_module`
+/// fails if a file with such a name is ever reachable from production code.
+fn rehearsal_support(path: &str) -> bool {
+    path.strip_prefix("harness_switch/rehearsal_")
+        .is_some_and(|rest| rest.ends_with(".rs") && rest != "tests.rs")
+}
+
+#[test]
+fn rehearsal_support_files_are_imported_only_by_the_test_module() {
+    use regex::Regex;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let parent = crate::embedded_text_tests::source_text(&root.join("harness_switch.rs"));
+    assert!(
+        Regex::new(r"#\[cfg\(test\)\]\s*pub\(crate\) mod rehearsal_tests;")
+            .unwrap()
+            .is_match(&parent),
+        "the rehearsal module must be compiled only for tests"
+    );
+    let importer = root.join("harness_switch/rehearsal_tests.rs");
+    let imports = crate::embedded_text_tests::source_text(&importer);
+    let mut support = Vec::new();
+    for entry in std::fs::read_dir(root.join("harness_switch")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if rehearsal_support(&format!("harness_switch/{name}")) {
+            assert!(
+                imports.contains(&format!("#[path = \"{name}\"]")),
+                "{name} is not imported by the rehearsal test module"
+            );
+            support.push(name);
+        }
+    }
+    assert!(!support.is_empty(), "no rehearsal support file was found");
+    let mut directories = vec![root.clone()];
+    while let Some(dir) = directories.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = crate::embedded_text_tests::relative_name(&root, &path);
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path != importer
+                && !rehearsal_support(&relative)
+                && !path.ends_with("sqlite_checkpoint_tests.rs")
+            {
+                let source = crate::embedded_text_tests::source_text(&path);
+                for name in &support {
+                    assert!(
+                        !source.contains(&format!("{name}\"")),
+                        "{} also imports {name}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
