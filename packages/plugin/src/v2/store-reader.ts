@@ -551,7 +551,7 @@ export class V2StoreReader {
         after: number,
         afterId: string | undefined,
         maxBytes: number,
-    ): { row: StoreRow; digest: string } | null | "oversized" | "missing-anchor" {
+    ): { row: StoreRow; digest: string; bytes: number } | null | "oversized" | "missing-anchor" {
         this.db.exec("BEGIN");
         try {
             return this.readReconciliationRow(sessionId, after, afterId, maxBytes);
@@ -573,21 +573,22 @@ export class V2StoreReader {
         this.db.exec("BEGIN");
         try {
             let ordinal = start;
+            let remaining = maxBytes;
             for (const expected of fingerprints) {
                 if (!current()) return false;
                 const row = this.readReconciliationRow(
                     sessionId,
                     ordinal++,
                     anchor,
-                    maxBytes,
+                    remaining,
                     false,
                 );
                 if (!row || typeof row === "string" || row.digest !== expected) return false;
+                remaining -= row.bytes;
                 anchor = row.id;
             }
             return (
-                !short ||
-                this.readReconciliationRow(sessionId, ordinal, anchor, maxBytes, false) === null
+                !short || this.readReconciliationRow(sessionId, ordinal, anchor, -1, false) === null
             );
         } finally {
             this.db.exec("ROLLBACK");
@@ -600,24 +601,32 @@ export class V2StoreReader {
         afterId: string | undefined,
         maxBytes: number,
         hydrate?: true,
-    ): { id: string; row: StoreRow; digest: string } | null | "oversized" | "missing-anchor";
+    ):
+        | { id: string; row: StoreRow; digest: string; bytes: number }
+        | null
+        | "oversized"
+        | "missing-anchor";
     private readReconciliationRow(
         sessionId: string,
         after: number,
         afterId: string | undefined,
         maxBytes: number,
         hydrate: false,
-    ): { id: string; digest: string } | null | "oversized" | "missing-anchor";
+    ): { id: string; digest: string; bytes: number } | null | "oversized" | "missing-anchor";
     private readReconciliationRow(
         sessionId: string,
         after: number,
         afterId: string | undefined,
         maxBytes: number,
         hydrate = true,
-    ): { id: string; row?: StoreRow; digest: string } | null | "oversized" | "missing-anchor" {
+    ):
+        | { id: string; row?: StoreRow; digest: string; bytes: number }
+        | null
+        | "oversized"
+        | "missing-anchor" {
         const seq = afterId ? this.sequenceForId(sessionId, afterId) : undefined;
         if (afterId !== undefined && seq === undefined) return "missing-anchor";
-        const row = this.prepare(`SELECT id, type, length(CAST(data AS BLOB)) AS bytes
+        const row = this.prepare(`SELECT id, type, octet_length(data) AS bytes
                 FROM session_message WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
                 AND seq > ? ORDER BY seq LIMIT 1 OFFSET ?`).get(
             sessionId,
@@ -626,15 +635,17 @@ export class V2StoreReader {
             seq === undefined ? after : 0,
         ) as { id: string; type: string; bytes: number } | null;
         if (!row) return null;
+        if (maxBytes < 0) return "oversized";
         const parts =
             row.type === "assistant" && this.hasPartTable()
                 ? (
                       this.prepare(
-                          "SELECT coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM session_part WHERE message_id = ?",
+                          "SELECT coalesce(sum(octet_length(data)),0) AS bytes FROM session_part WHERE message_id = ?",
                       ).get(row.id) as { bytes: number }
                   ).bytes
                 : 0;
-        if (row.bytes + parts > maxBytes) return "oversized";
+        const bytes = row.bytes + parts;
+        if (bytes > maxBytes) return "oversized";
         const raw = this.prepare(
             `SELECT id, session_id, type, seq, time_created, data FROM session_message
                  WHERE session_id = ? AND id = ?`,
@@ -651,10 +662,10 @@ export class V2StoreReader {
                 ).all(raw.id) as Array<{ data: string }>;
                 for (const part of rows) append(part.data);
             }
-            return { id: raw.id, digest: hash.digest("hex") };
+            return { id: raw.id, digest: hash.digest("hex"), bytes };
         }
         const message = this.withParts([decode(raw)], append)[0]!;
-        return { id: raw.id, row: message, digest: hash.digest("hex") };
+        return { id: raw.id, row: message, digest: hash.digest("hex"), bytes };
     }
 
     private prepare(sql: string): Statement {

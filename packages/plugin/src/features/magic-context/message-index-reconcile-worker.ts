@@ -46,7 +46,10 @@ export type ReconcilePageResult =
           dirty: boolean;
       }
     | { kind: "stale" | "cancelled" | "gap" | "busy" }
-    | { kind: "fallback"; reason: "raw-row-limit" | "dirty-byte-limit" | "legacy-unmapped" };
+    | {
+          kind: "fallback";
+          reason: "raw-row-limit" | "dirty-raw-page-limit" | "dirty-byte-limit" | "legacy-unmapped";
+      };
 
 export interface ReconcilePageObserver {
     projected?(current: () => boolean): Promise<void> | void;
@@ -69,6 +72,7 @@ export async function reconcileFtsPage(
         const dirtyFloor = getDirtyIndexFloor(db, input.sessionId);
         const dirty = dirtyFloor !== null;
         let bytes = 0;
+        let rawRemaining = MAX_RAW_BYTES;
         let end = input.cursor;
         let after = input.after;
         let short = false;
@@ -76,11 +80,11 @@ export async function reconcileFtsPage(
         const fingerprints: string[] = [];
         while (end < expectedEnd) {
             if (!current()) return { kind: "cancelled" };
-            const row = host.reconciliationRow(input.sessionId, end, after?.id, MAX_RAW_BYTES);
+            const row = host.reconciliationRow(input.sessionId, end, after?.id, rawRemaining);
             if (row === "missing-anchor") return { kind: "stale" };
             if (row === "oversized") {
-                if (dirty || sources.length === 0)
-                    return { kind: "fallback", reason: "raw-row-limit" };
+                if (!sources.length) return { kind: "fallback", reason: "raw-row-limit" };
+                if (dirty) return { kind: "fallback", reason: "dirty-raw-page-limit" };
                 break;
             }
             if (!row) {
@@ -101,6 +105,7 @@ export async function reconcileFtsPage(
             }
             sources.push(source);
             fingerprints.push(row.digest);
+            rawRemaining -= row.bytes;
             end++;
             after =
                 typeof source.createdAt === "number"
