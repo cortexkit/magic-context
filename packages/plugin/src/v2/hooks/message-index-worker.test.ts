@@ -3,16 +3,22 @@ import { getLastIndexedOrdinal } from "../../features/magic-context/message-inde
 import {
     __resetMessageIndexAsyncForTests,
     getMessageIndexQueueHeapStats,
+    isMessageIndexSearchable,
+    scheduleClearAndReindex,
 } from "../../features/magic-context/message-index-async";
 import * as bootQuiet from "../../plugin/boot-quiet";
 import * as reusableWorker from "../../shared/reusable-worker";
-import { indexCoordinationInput, withSqliteTransformPass } from "../../shared/sqlite";
+import { getSqliteDatabasePath, indexCoordinationInput, withSqliteTransformPass } from "../../shared/sqlite";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { V2StoreReader } from "../store-reader";
 import { lkgEvents, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { createV2RawMessageReader } from "./store";
+import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 
 function holdIndexWorker(
     gate: Int32Array<SharedArrayBuffer>,
     observe?: (flag: Int32Array<SharedArrayBuffer>) => void,
+    reply?: (reply: { error?: string; value?: { kind?: string } }) => void,
 ) {
     const reuse = reusableWorker.reuseWorker;
     return spyOn(reusableWorker, "reuseWorker").mockImplementation((entry, options, idle) => {
@@ -22,6 +28,7 @@ function holdIndexWorker(
                 { ...options, workerData: { ...options.workerData, writeGate: gate.buffer } },
                 idle,
             );
+            if (reply) worker.on("message", reply);
             if (observe) {
                 const post = worker.postMessage.bind(worker);
                 worker.postMessage = (message: unknown) => {
@@ -37,6 +44,56 @@ function holdIndexWorker(
         return reuse(entry, options, idle);
     });
 }
+
+test("busy reconciliation resumes a clear from the durable cursor without another trigger", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1096, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    const path = getSqliteDatabasePath(fixture.raw)!;
+    const source = {
+        ...createV2RawMessageReader(() => new V2StoreReader(path), path),
+        reconciliationWorker: reconciler,
+    };
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    let failures = 0;
+    const workers = holdIndexWorker(gate, undefined, (reply) => {
+        if (reply.value?.kind === "busy" || /database is locked|SQLITE_BUSY/i.test(reply.error ?? ""))
+            failures++;
+    });
+    let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+    try {
+        scheduleClearAndReindex(fixture.db, fixture.session, source);
+        await waitForIndexGate(gate, 2);
+        locker = await startGatedSqliteWriteLocker(getSqliteDatabasePath(fixture.db)!);
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        while (failures < 3 && getMessageIndexQueueHeapStats().queueLength > 0)
+            await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(failures).toBeGreaterThanOrEqual(3);
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+        locker.release();
+        expect(await locker.exited).toBe(0);
+        await drainIndex();
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+        const counts = fixture.db.prepare(`SELECT count(*) AS total, count(DISTINCT message_id) AS uniqueCount
+            FROM message_history_fts WHERE session_id=?`).get(fixture.session) as { total: number; uniqueCount: number };
+        expect(counts.total).toBeGreaterThan(0);
+        expect(counts.total).toBe(counts.uniqueCount);
+    } finally {
+        locker?.release();
+        await locker?.exited;
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        await reconciler.stop();
+        await drainIndex();
+        workers.mockRestore();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+    }
+});
 
 async function waitForIndexGate(gate: Int32Array<SharedArrayBuffer>, slot: number) {
     while (!Atomics.load(gate, slot) && getMessageIndexQueueHeapStats().queueLength > 0)
@@ -246,6 +303,36 @@ test("a host edit after projection invalidates the page before it writes", async
         workers.mockRestore();
         await fixture.cleanup();
         bootQuiet.setBootQuietPeriodForTests(null);
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
+test("another session's write after projection does not invalidate a page", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1097, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    const replies: string[] = [];
+    const workers = holdIndexWorker(gate, undefined, (reply) => {
+        if (reply.value?.kind) replies.push(reply.value.kind);
+    });
+    try {
+        await fixture.pass();
+        await waitForIndexGate(gate, 2);
+        fixture.raw.prepare("INSERT INTO session_message (id,session_id,type,seq,time_created,data) VALUES (?,?,?,?,?,?)").run(
+            "peer-row", "peer-session", "user", 1, 1, JSON.stringify({ text: "peer write" }),
+        );
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        await drainIndex();
+        expect(replies[0]).toBe("committed");
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+    } finally {
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        await drainIndex();
+        workers.mockRestore();
+        await fixture.cleanup();
         __resetMessageIndexAsyncForTests();
     }
 });

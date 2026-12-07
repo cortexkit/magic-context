@@ -176,6 +176,28 @@ test("worker reconciliation matches the existing index after catch-up, edits and
         const rawFallbacks = worker.stats().fallbacks - before;
         expect(rawFallbacks).toBe(1);
         expect(getLastIndexedOrdinal(target, over)).toBe(1);
+        const shortened = "short-page";
+        for (let i = 1; i <= 8; i++)
+            insert.run(`${shortened}-${i}`, shortened, "user", i, i, JSON.stringify({ text: `word ${i}` }));
+        await run(shortened);
+        for (const [db, reader] of [[control, source], [target, offThread]] as const) {
+            clearSessionTracking(shortened);
+            raw.prepare("DELETE FROM session_message WHERE session_id=? AND seq>4").run(shortened);
+            for (let i = 5; i <= 8; i++)
+                insert.run(`${shortened}-${i}`, shortened, "user", i, i, JSON.stringify({ text: `word ${i}` }));
+            markMessageIndexDirty(db, shortened, 1);
+            const count = reader.getCountAfterRevision;
+            scheduleReconciliation(db, shortened, {
+                ...reader,
+                getCountAfterRevision: (...args) => {
+                    const result = count?.(...args) ?? 0;
+                    raw.prepare("DELETE FROM session_message WHERE session_id=? AND seq>4").run(shortened);
+                    return result;
+                },
+            });
+            await drain();
+        }
+        expect(rows(target, shortened)).toEqual(rows(control, shortened));
         console.log(
             JSON.stringify({
                 differential: {
@@ -199,6 +221,7 @@ test("worker reconciliation matches the existing index after catch-up, edits and
         clearSessionTracking("cap-dirty");
         clearSessionTracking("cap-old");
         clearSessionTracking("cap-raw");
+        clearSessionTracking("short-page");
         _resetHarnessForTesting();
     }
 }, 90_000);
