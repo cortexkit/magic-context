@@ -18,6 +18,7 @@ use cortexkit_role_compaction::{
 };
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::send_status::{SendStatusReply, SendStatusRequest};
 use cortexkit_role_step_transform_provider as step;
 use cortexkit_role_tool_provider::result::{ContentPart, ToolResult};
 use serde::de::DeserializeOwned;
@@ -907,6 +908,17 @@ impl RunnerClient for SubcRunnerClient {
             .await
     }
 
+    async fn send_status_available(&self, session: &SessionRef) -> Option<bool> {
+        let epoch = self.consumer().await.ok()?.current_epoch();
+        self.runner_capabilities
+            .send_status(
+                &session.runner,
+                epoch,
+                self.call(session, LLM_RUNNER_ROLE, "role.describe", &json!({})),
+            )
+            .await
+    }
+
     async fn clock_note_delivery(
         &self,
         session: &SessionRef,
@@ -1169,6 +1181,20 @@ impl RunnerClient for SubcRunnerClient {
     ) -> Result<SendReply, ClientError> {
         self.call(session, LLM_RUNNER_ROLE, ops::SESSION_SEND, &request)
             .await
+    }
+
+    async fn send_status(
+        &self,
+        session: &SessionRef,
+        request: SendStatusRequest,
+    ) -> Result<SendStatusReply, ClientError> {
+        self.call(
+            session,
+            LLM_RUNNER_ROLE,
+            cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
+            &request,
+        )
+        .await
     }
 
     async fn send_child(

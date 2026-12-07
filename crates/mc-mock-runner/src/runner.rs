@@ -33,7 +33,9 @@ use cortexkit_role_compaction::wire::{codes, Refusal};
 use cortexkit_role_compaction::SignedFloor;
 use cortexkit_role_llm_runner::delivery_order::{Mode, Template, TemplateUse};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
-use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::send::{
+    delivered_as, states, Delivered as SendReceipt, SendReply, SendRequest,
+};
 use serde_json::Value;
 
 use crate::model::{Completion, Kind, MockModel, ModelError, Request};
@@ -364,6 +366,7 @@ struct State {
     /// Reasoning tokens per reasoning part, as reported when produced.
     reasoning_tokens: HashMap<String, u64>,
     reminders: Vec<Reminder>,
+    reminder_replies: HashMap<String, SendReply>,
     /// Runs the provider started in child sessions.
     runs: crate::child::Runs,
     responder: crate::child::Responder,
@@ -650,6 +653,7 @@ impl Host {
         if state.template_datetime {
             capabilities.push(cortexkit_role_llm_runner::capabilities::TEMPLATE_DATETIME);
         }
+        capabilities.push(cortexkit_role_llm_runner::capabilities::SEND_STATUS);
         serde_json::json!({"capabilities": capabilities})
     }
 
@@ -785,18 +789,51 @@ impl Host {
                 .map_err(|problem| Refusal::invalid_params("template", format!("{problem:?}")))?;
         }
         let reminder = Reminder {
+            send_id: request.send_id,
             prompt: request.prompt.clone(),
             template: order.template.clone(),
             modes: order.modes.clone(),
             dedupe_key: order.dedupe_key.clone(),
+            expires_at_ms: order.expires_at_ms,
         };
+        state.expire_reminders();
         if let Some(key) = &reminder.dedupe_key {
-            state
-                .reminders
-                .retain(|queued| queued.dedupe_key.as_ref() != Some(key));
+            let State {
+                reminders,
+                reminder_replies,
+                ..
+            } = &mut *state;
+            reminders.retain(|queued| {
+                if queued.dedupe_key.as_ref() != Some(key) {
+                    return true;
+                }
+                reminder_replies.insert(queued.send_id.clone(), SendReply::new(states::SUPERSEDED));
+                false
+            });
         }
+        let reply = SendReply::new(states::PENDING)
+            .with_submission_id(format!("submission:{}", reminder.send_id));
+        state
+            .reminder_replies
+            .insert(reminder.send_id.clone(), reply.clone());
         state.reminders.push(reminder);
-        Ok(SendReply::new("pending"))
+        Ok(reply)
+    }
+
+    /// Read the configured provider's reminder record on the bound chat.
+    pub fn send_status(&self, bound_session: &str, send_id: &str) -> Result<SendReply, Refusal> {
+        let state = self.lock();
+        (bound_session == state.config.session.session)
+            .then(|| state.reminder_replies.get(send_id))
+            .flatten()
+            .cloned()
+            .ok_or_else(|| {
+                Refusal::new(
+                    cortexkit_role_llm_runner::errors::UNKNOWN_SEND,
+                    "no record of the send",
+                    None,
+                )
+            })
     }
 
     /// `run.result`.
@@ -969,6 +1006,7 @@ impl<P: Provider> Runner<P> {
             refuse_tag_at_boundary: None,
             reasoning_tokens: HashMap::new(),
             reminders: Vec::new(),
+            reminder_replies: HashMap::new(),
             runs: crate::child::Runs::default(),
             responder: crate::child::scripted_summarizer(),
             seq: 0,
@@ -1559,12 +1597,15 @@ impl<P: Provider> Runner<P> {
             // A reminder that may ride a tool result is delivered with this
             // one, after its output, in the tool part's delivered list.
             let mut delivered = Vec::new();
+            state.expire_reminders();
             if let Some(index) = state
                 .reminders
                 .iter()
                 .position(|reminder| reminder.modes.first() == Some(&Mode::ToolResult))
             {
                 let reminder = state.reminders.remove(index);
+                let mid = state.transcript.entries().last().unwrap().mid.clone();
+                state.record_reminder_delivery(&reminder, mid);
                 let (text, template) = reminder.text(&state.config.templates, &state.transcript);
                 let mut item = Delivered::new("magic-context", text);
                 item.template = template;
@@ -1589,6 +1630,7 @@ impl<P: Provider> Runner<P> {
     async fn deliver_steers(&mut self) {
         let delivered = {
             let mut state = self.host.lock();
+            state.expire_reminders();
             let (steers, rest): (Vec<_>, Vec<_>) =
                 state.reminders.drain(..).partition(|reminder| {
                     reminder.modes.contains(&Mode::Steer)
@@ -1605,14 +1647,19 @@ impl<P: Provider> Runner<P> {
                     origin.template = Some(template);
                     origin
                 });
-                state.transcript.append(
-                    Role::User,
-                    notice,
-                    vec![(Seal::None, PartBody::Text { text: text.into() })],
-                    None,
-                    None,
-                    now,
-                );
+                let mid = state
+                    .transcript
+                    .append(
+                        Role::User,
+                        notice,
+                        vec![(Seal::None, PartBody::Text { text: text.into() })],
+                        None,
+                        None,
+                        now,
+                    )
+                    .mid
+                    .clone();
+                state.record_reminder_delivery(reminder, mid);
             }
             !steers.is_empty()
         };
@@ -1912,10 +1959,33 @@ fn note_rendered_numbers(
 /// A reminder a provider queued, until it is delivered.
 #[derive(Clone, Debug)]
 struct Reminder {
+    send_id: String,
     prompt: Option<String>,
     template: Option<TemplateUse>,
     modes: Vec<Mode>,
     dedupe_key: Option<String>,
+    expires_at_ms: Option<u64>,
+}
+
+impl State {
+    fn expire_reminders(&mut self) {
+        self.reminders.retain(|queued| {
+            if !cortexkit_role_llm_runner::delivery_order::expired(queued.expires_at_ms, self.now) {
+                return true;
+            }
+            self.reminder_replies
+                .insert(queued.send_id.clone(), SendReply::new(states::EXPIRED));
+            false
+        });
+    }
+
+    fn record_reminder_delivery(&mut self, reminder: &Reminder, mid: String) {
+        self.reminder_replies.insert(
+            reminder.send_id.clone(),
+            SendReply::new(states::ACTIVE)
+                .with_delivered(SendReceipt::new(delivered_as::STEP).with_ref(mid)),
+        );
+    }
 }
 
 impl Reminder {

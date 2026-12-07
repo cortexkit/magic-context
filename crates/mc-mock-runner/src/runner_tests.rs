@@ -196,6 +196,37 @@ async fn start(config: SessionConfig) -> Runner<TestProvider> {
 }
 
 #[tokio::test]
+async fn reminder_status_queries_the_bound_chats_own_send_id() {
+    use cortexkit_role_llm_runner::{
+        delivery_order::{DeliveryOrder, Mode},
+        send::{states, SendRequest},
+    };
+
+    let runner = start(config(Kind::OpenAi, free(), 40_000)).await;
+    let host = runner.host();
+    let order = DeliveryOrder::new(vec![Mode::Steer]).with_dedupe_key("reminder");
+    let message = |id| SendRequest::new("reminder", id).with_delivery_order(&order);
+    let first = host.send("s1", message("first")).unwrap();
+    assert_eq!(first.state, states::PENDING);
+    assert_eq!(host.send_status("s1", "first").unwrap(), first);
+    for (chat, id) in [
+        ("s1", first.submission_id.as_deref().unwrap()),
+        ("s1:child", "first"),
+    ] {
+        assert_eq!(host.send_status(chat, id).unwrap_err().code, "unknown_send");
+    }
+    host.send("s1", message("second")).unwrap();
+    assert_eq!(
+        host.send_status("s1", "first").unwrap().state,
+        states::SUPERSEDED
+    );
+    assert_eq!(
+        host.send_status("s1", "second").unwrap().state,
+        states::PENDING
+    );
+}
+
+#[tokio::test]
 async fn temperature_declaration_controls_child_send_admission() {
     use cortexkit_role_llm_runner::send::SendRequest;
 
@@ -213,7 +244,10 @@ async fn temperature_declaration_controls_child_send_admission() {
         .unwrap()
         .clone(),
     );
-    assert_eq!(host.describe()["capabilities"], json!(["cache_policy"]));
+    assert_eq!(
+        host.describe()["capabilities"],
+        json!(["cache_policy", "send_status"])
+    );
     let refusal = host.send("summary-child", request.clone()).unwrap_err();
     assert_eq!(refusal.code, "invalid_params");
     assert_eq!(
@@ -225,7 +259,7 @@ async fn temperature_declaration_controls_child_send_admission() {
     host.declare_temperature(true);
     assert_eq!(
         host.describe()["capabilities"],
-        json!(["cache_policy", "temperature"])
+        json!(["cache_policy", "temperature", "send_status"])
     );
     host.send("summary-child", request).unwrap();
     assert_eq!(
@@ -382,18 +416,29 @@ async fn contract_update_mock_anchor_opt_in_and_legacy_verification() {
 async fn notice_keep_declaration_controls_kept_notice_marks() {
     let runner = start(config(Kind::OpenAi, free(), 40_000)).await;
     let host = runner.host();
-    assert_eq!(host.describe()["capabilities"], json!(["cache_policy"]));
+    assert_eq!(
+        host.describe()["capabilities"],
+        json!(["cache_policy", "send_status"])
+    );
     host.append_notice("unmarked worker result", false);
     assert!(!host.entries().last().unwrap().notice.as_ref().unwrap().keep);
     host.declare_notice_keep(true);
     assert_eq!(
         host.describe()["capabilities"],
-        json!(["cache_policy", "message_marks", "notice_keep"])
+        json!([
+            "cache_policy",
+            "message_marks",
+            "notice_keep",
+            "send_status"
+        ])
     );
     host.append_notice("the person's answer", true);
     assert!(host.entries().last().unwrap().notice.as_ref().unwrap().keep);
     host.declare_notice_keep(false);
-    assert_eq!(host.describe()["capabilities"], json!(["cache_policy"]));
+    assert_eq!(
+        host.describe()["capabilities"],
+        json!(["cache_policy", "send_status"])
+    );
     assert!(host.entries().last().unwrap().notice.as_ref().unwrap().keep);
 }
 

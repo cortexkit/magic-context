@@ -9,6 +9,7 @@ use cortexkit_role_compaction::read::{ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::send_status::{SendStatusReply, SendStatusRequest};
 use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 use cortexkit_role_tool_provider::catalog::CatalogRequest;
 
@@ -140,6 +141,13 @@ pub trait RunnerClient: Send + Sync + 'static {
     fn turn_system_cleared(&self, _session: &SessionRef) -> impl Future<Output = bool> + Send {
         async { false }
     }
+    /// `None` means discovery failed; `Some(false)` means the runner did not declare it.
+    fn send_status_available(
+        &self,
+        _session: &SessionRef,
+    ) -> impl Future<Output = Option<bool>> + Send {
+        async { Some(false) }
+    }
     /// The delivery order of a clock note for this session's runner, or
     /// `None` when the runner does not render datetime templates and so gets
     /// no note ([`crate::clock_note`]). Discovery failure sends none.
@@ -263,6 +271,14 @@ pub trait RunnerClient: Send + Sync + 'static {
         session: &SessionRef,
         request: SendRequest,
     ) -> impl Future<Output = Result<SendReply, ClientError>> + Send;
+    /// `session.send_status`, on the same route as `session.send`.
+    fn send_status(
+        &self,
+        _session: &SessionRef,
+        _request: SendStatusRequest,
+    ) -> impl Future<Output = Result<SendStatusReply, ClientError>> + Send {
+        async { Err(ClientError::new("session.send_status is not served here")) }
+    }
     /// `session.send` on a child's route: it starts a summarizer run.
     fn send_child(
         &self,

@@ -20,6 +20,7 @@ use cortexkit_role_compaction::wire::{self, codes, Refusal};
 use cortexkit_role_compaction::COMPACTION_ROLE;
 use cortexkit_role_llm_runner::run::RunResultRequest;
 use cortexkit_role_llm_runner::send::SendRequest;
+use cortexkit_role_llm_runner::{ops as runner_ops, send_status::SendStatusRequest};
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
 use cortexkit_role_step_transform_provider as step;
 use cortexkit_role_tool_provider::result::{ContentPart, ToolResult};
@@ -375,6 +376,11 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
                 operation(ops::SESSION_APPLIED_VIEW, ManagementOperationKind::Query),
                 operation(ops::SESSION_APPLY_VIEW, ManagementOperationKind::Mutate),
                 operation(ops::SESSION_SEND, ManagementOperationKind::Mutate),
+                operation(
+                    runner_ops::SESSION_SEND_STATUS,
+                    ManagementOperationKind::Query,
+                ),
+                operation(runner_ops::SEND_STATUS, ManagementOperationKind::Query),
                 operation(ops::RUN_RESULT, ManagementOperationKind::Query),
                 operation(MOCK_PLAY, ManagementOperationKind::Mutate),
                 operation(MOCK_FETCH, ManagementOperationKind::Query),
@@ -540,6 +546,11 @@ impl Handler {
                 let request: SendRequest = wire::params(params)?;
                 let (host, session) = self.host_and_session(channel)?;
                 Ok(json!({"result": host.send(&session, request)?}))
+            }
+            runner_ops::SESSION_SEND_STATUS | runner_ops::SEND_STATUS => {
+                let request: SendStatusRequest = wire::params(params)?;
+                let (host, session) = self.host_and_session(channel)?;
+                Ok(json!({"result": host.send_status(&session, &request.send_id)?}))
             }
             ops::RUN_RESULT => {
                 let request: RunResultRequest = wire::params(params)?;

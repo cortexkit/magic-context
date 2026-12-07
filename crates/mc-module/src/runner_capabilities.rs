@@ -217,6 +217,20 @@ impl RunnerCapabilities {
             .contains("turn_system_cleared")
     }
 
+    pub async fn send_status(
+        &self,
+        runner: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, ClientError>>,
+    ) -> Option<bool> {
+        let (declared, failed_at) = self.discovery(runner, connection_epoch, describe).await;
+        failed_at.is_none().then(|| {
+            declared
+                .capabilities
+                .contains(cortexkit_role_llm_runner::capabilities::SEND_STATUS)
+        })
+    }
+
     /// The delivery order of a clock note (see [`crate::clock_note`]), or
     /// `None` when the runner does not declare `template_datetime` and so
     /// gets no note. `turn_system` is listed first when the runner declares
@@ -249,6 +263,15 @@ impl RunnerCapabilities {
         connection_epoch: u64,
         describe: impl Future<Output = Result<Value, ClientError>>,
     ) -> Features {
+        self.discovery(runner, connection_epoch, describe).await.0
+    }
+
+    async fn discovery(
+        &self,
+        runner: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, ClientError>>,
+    ) -> Discovered {
         let cell = {
             let mut runners = self.runners.lock().expect("runner capabilities");
             let declaration = runners
@@ -303,7 +326,6 @@ impl RunnerCapabilities {
                 }
             })
             .await
-            .0
             .clone()
     }
 }
