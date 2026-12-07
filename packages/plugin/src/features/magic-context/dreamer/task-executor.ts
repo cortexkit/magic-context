@@ -153,6 +153,8 @@ import { runVerify, VERIFY_RUN_TOKEN_BUDGET } from "./verify";
 import { verifyCheckoutSkipReason } from "./verify-checkout";
 
 export interface DreamTaskExecutorDeps {
+    /** Instance shutdown signal for OpenCode 2 manual and scheduled runs. */
+    manualShutdown?: AbortSignal;
     client?: PluginContext["client"];
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
     /** Existing user session used by a completion-only host. */
@@ -641,6 +643,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
         const deadline = startedAt + config.timeoutMinutes * 60 * 1000;
         const backlogAtStart = getDreamTaskBacklog(db, projectIdentity, config.task);
         const reportProgress = (processed: number, refused?: number): void => {
+            if (deps.manualShutdown?.aborted) return;
             deps.onProgress?.({
                 task: config.task,
                 processed: Math.max(0, processed),
@@ -690,6 +693,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             checkoutSkipReason || migrationRequired || config.modelChainUnavailable
                 ? deps.parentSessionId
                 : await resolveParentSessionId(deadline);
+        deps.manualShutdown?.throwIfAborted();
         if (!leaseOwnershipMatches(db, holderId, leaseAcquisition.generation, leaseKey)) {
             throw new Error("Dream lease lost during executor setup");
         }
@@ -702,6 +706,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             finalizeFired: boolean;
             sessionId?: string;
         }) => {
+            if (deps.manualShutdown?.aborted) return;
             if (state.sessionId) {
                 const previous = childSpending.get(state.sessionId) ?? 0;
                 budgetSpent += Math.max(0, state.spent - previous);
@@ -726,6 +731,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 failure?: DreamRunFailureDetail;
             },
         ): void => {
+            if (deps.manualShutdown?.aborted) return;
             try {
                 const hostBudget =
                     deps.readTokenBudget?.(config.task) ??
@@ -1299,6 +1305,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 },
             });
         } catch (error) {
+            deps.manualShutdown?.throwIfAborted();
             if (error instanceof DreamTokenBudgetExceeded) {
                 budgetSpent = Math.max(budgetSpent, error.spent);
             }
@@ -1608,8 +1615,9 @@ async function runRetrospectiveTask(
         projectIdentity,
         watermarkMs,
         RETROSPECTIVE_OVERLAP_USER_LINES,
-        { usableInputTokens, recencyCutoffMs },
+        { usableInputTokens, recencyCutoffMs, signal: deps.manualShutdown },
     );
+    deps.manualShutdown?.throwIfAborted();
     ctx.onRetrospectiveScan?.({
         watermarkMs,
         maxScannedTs: scan.maxScannedTs,
@@ -1690,7 +1698,8 @@ async function runRetrospectiveTask(
         messages?: unknown[],
         error?: unknown,
     ): void => {
-        if (!parent || !childSessionId || invocationRecorded) return;
+        if (deps.manualShutdown?.aborted || !parent || !childSessionId || invocationRecorded)
+            return;
         invocationRecorded = true;
         recordChildInvocation({
             db,
@@ -1754,6 +1763,7 @@ async function runRetrospectiveTask(
         // message fetch includes both turns; the OpenCode 2 carrier returns
         // only the current turn's tool history.
         const runChildTurn = async (system: string, userText: string) => {
+            deps.manualShutdown?.throwIfAborted();
             const remainingMs = Math.max(0, deadline - Date.now());
             promptSettled = false;
             const run = await shared.promptSyncWithValidatedOutputRetry(
@@ -1770,7 +1780,9 @@ async function runRetrospectiveTask(
                 },
                 {
                     timeoutMs: Math.min(remainingMs, config.timeoutMinutes * 60 * 1000),
-                    signal: abortController.signal,
+                    signal: deps.manualShutdown
+                        ? AbortSignal.any([deps.manualShutdown, abortController.signal])
+                        : abortController.signal,
                     fallbackModels: config.fallbackModels,
                     callContext: "dreamer:retrospective",
                     ...(!hiddenHandle && deps.client
@@ -1830,6 +1842,7 @@ async function runRetrospectiveTask(
                 },
             );
             promptSettled = true;
+            deps.manualShutdown?.throwIfAborted();
             if (hiddenHandle) hiddenUsages.push((run.output as HiddenCompletion).usage);
             const output: unknown[] = hiddenHandle
                 ? ((run.output as { messages?: unknown[] }).messages ?? [])
@@ -1978,6 +1991,7 @@ async function runRetrospectiveTask(
         );
         return finish(deepenRun, scan.maxScannedTs);
     } catch (error) {
+        deps.manualShutdown?.throwIfAborted();
         recordInvocation(
             abortController.signal.aborted ? "aborted" : failedInvocationStatus(error),
             undefined,
@@ -2134,7 +2148,8 @@ async function runAgenticTask(
         messages?: unknown[],
         error?: unknown,
     ): void => {
-        if (!parent || !childSessionId || invocationRecorded) return;
+        if (deps.manualShutdown?.aborted || !parent || !childSessionId || invocationRecorded)
+            return;
         invocationRecorded = true;
         recordChildInvocation({
             db,
@@ -2311,7 +2326,9 @@ async function runAgenticTask(
                         Math.max(0, deadline - Date.now()),
                         config.timeoutMinutes * 60 * 1000,
                     ),
-                    signal: abortController.signal,
+                    signal: deps.manualShutdown
+                        ? AbortSignal.any([deps.manualShutdown, abortController.signal])
+                        : abortController.signal,
                     parse: (text, completion): string | CurateMemoryOperationSummary => {
                         if (task === "maintain-docs") parseDocsProposalOutput(text);
                         if (task !== "curate") return text;
@@ -2404,6 +2421,7 @@ async function runAgenticTask(
                 );
                 promptSettled = true;
             }
+            deps.manualShutdown?.throwIfAborted();
             if (typeof run.validated !== "string") {
                 curateOperations.totalCalls += run.validated.totalCalls;
                 curateOperations.completedActions.push(...run.validated.completedActions);

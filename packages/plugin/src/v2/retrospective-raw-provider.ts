@@ -10,7 +10,7 @@ import { cleanUserText } from "../hooks/magic-context/read-session-chunk";
 import { hasMeaningfulUserText } from "../hooks/magic-context/read-session-formatting";
 import { getDataDir } from "../shared/data-path";
 import type { Database } from "../shared/sqlite";
-import { gaDatabasePath, V2StoreReader } from "./store-reader";
+import { gaDatabasePath, RETROSPECTIVE_SESSION_PAGE_SIZE, V2StoreReader } from "./store-reader";
 
 /** Uses only native OC2 projections, never converted legacy message/part rows.
  * Like Pi, emits user-only history: private assistant text and tool output from
@@ -24,13 +24,37 @@ export class V2RetrospectiveRawProvider implements RetrospectiveRawProvider {
             new V2StoreReader(
                 gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
             ),
+        private readonly signal?: AbortSignal,
     ) {}
 
     private store(): V2StoreReader {
+        this.signal?.throwIfAborted();
         return (this.reader ??= this.openReader());
     }
 
-    listProjectSessions(projectIdentity: string): RetrospectiveProjectSession[] {
+    private async readPages(
+        ids: readonly string[],
+        read: (page: readonly string[]) => Map<string, number>,
+        signal: AbortSignal,
+    ): Promise<Map<string, number>> {
+        const rows = new Map<string, number>();
+        for (let offset = 0; offset < ids.length; offset += RETROSPECTIVE_SESSION_PAGE_SIZE) {
+            signal.throwIfAborted();
+            for (const [id, time] of read(
+                ids.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE),
+            ))
+                rows.set(id, time);
+            // Reload is a host callback. It cannot run between synchronous SQLite calls.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        signal.throwIfAborted();
+        return rows;
+    }
+
+    listProjectSessions(
+        projectIdentity: string,
+    ): RetrospectiveProjectSession[] | Promise<RetrospectiveProjectSession[]> {
+        this.signal?.throwIfAborted();
         const sessions = this.contextDb
             .prepare<[string], { session_id: string }>(`
             SELECT sp.session_id FROM session_projects sp
@@ -39,17 +63,34 @@ export class V2RetrospectiveRawProvider implements RetrospectiveRawProvider {
                 AND COALESCE(m.is_subagent, 0) = 0
             ORDER BY sp.session_id`)
             .all(projectIdentity);
-        const roots = this.store().rootSessionActivity(sessions.map((row) => row.session_id));
-        return sessions
-            .filter((row) => roots.has(row.session_id))
-            .map((row) => ({ sessionId: row.session_id, updatedAt: roots.get(row.session_id) }));
+        const ids = sessions.map((row) => row.session_id);
+        const select = (roots: Map<string, number>) =>
+            sessions
+                .filter((row) => roots.has(row.session_id))
+                .map((row) => ({
+                    sessionId: row.session_id,
+                    updatedAt: roots.get(row.session_id),
+                }));
+        return this.signal
+            ? this.readPages(
+                  ids,
+                  (page) => this.store().rootSessionActivity(page),
+                  this.signal,
+              ).then(select)
+            : select(this.store().rootSessionActivity(ids));
     }
 
     readOldestMessageTimesSince(
         sessionIds: readonly string[],
         sinceMs: number,
-    ): Map<string, number> {
-        return this.store().oldestUserMessageTimesSince(sessionIds, sinceMs);
+    ): Map<string, number> | Promise<Map<string, number>> {
+        return this.signal
+            ? this.readPages(
+                  sessionIds,
+                  (page) => this.store().oldestUserMessageTimesSince(page, sinceMs),
+                  this.signal,
+              )
+            : this.store().oldestUserMessageTimesSince(sessionIds, sinceMs);
     }
 
     private read(

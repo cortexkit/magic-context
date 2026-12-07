@@ -78,6 +78,7 @@ export async function runManualDreamNow(args: {
     executor: HiddenCompletionExecutor;
     sessionId: string;
     task?: DreamTaskName;
+    signal?: AbortSignal;
 }): Promise<ManualDreamOutcome> {
     const tasks = buildDreamTaskRuntimeConfigs(
         args.dreamer,
@@ -90,7 +91,9 @@ export async function runManualDreamNow(args: {
         parentSessionId: args.sessionId,
         sessionDirectory: args.directory,
         openOpenCodeDb: () => null,
-        retrospectiveRawProvider: (db) => new V2RetrospectiveRawProvider(db),
+        retrospectiveRawProvider: (db) =>
+            new V2RetrospectiveRawProvider(db, undefined, args.signal),
+        manualShutdown: args.signal,
         language: args.language,
         mural: args.mural,
         smartNotesEnabled: args.smartNotesEnabled,
@@ -107,6 +110,7 @@ export async function runManualDreamNow(args: {
         smartNotesEnabled: args.smartNotesEnabled,
         tasks: selection.runnable,
         executor,
+        signal: args.signal,
         ...(args.task !== undefined ? { task: args.task } : {}),
     });
     return { summary, unsupportedTasks: selection.unsupported };

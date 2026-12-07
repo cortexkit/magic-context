@@ -6,6 +6,7 @@ import type { Database } from "../../shared/sqlite";
 export function createV2EmbeddingScope(initialProject?: string) {
     const releases = new Map<string, () => void>();
     const pending = new Set<Promise<void>>();
+    const registrationStop = new AbortController();
     let disposed = false;
     let disposal: Promise<void> | undefined;
     const claim = (project: string) => {
@@ -22,14 +23,16 @@ export function createV2EmbeddingScope(initialProject?: string) {
             const registration = ensureProjectRegisteredFromOpenCodeDirectory(directory, db, {
                 ...options,
                 onRegistered: claim,
+                signal: registrationStop.signal,
             });
             pending.add(registration);
             return registration.finally(() => pending.delete(registration));
         },
         dispose(): Promise<void> {
             disposed = true;
+            registrationStop.abort();
             disposal ??= (async () => {
-                // A routing lookup already in progress may still publish a registration.
+                // Keep ownership until any pending registration has stopped.
                 await Promise.allSettled([...pending]);
                 for (const release of releases.values()) release();
                 releases.clear();
