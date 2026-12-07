@@ -54,6 +54,14 @@ pub(crate) fn owner(
 /// Read the exact name's fence and any runner progress named by its retire
 /// index in one statement. A completed fence does not hold a name. The
 /// index is by session ID, so a progress row must match the harness too.
+pub(crate) const MOVER_HOLD_QUERY: &str =
+    "SELECT key, value FROM schema_migrations_meta WHERE key = ?1
+    UNION ALL
+    SELECT names.value, (SELECT value FROM schema_migrations_meta WHERE key = names.value)
+    FROM json_each((SELECT CASE WHEN json_valid(value) THEN value END
+                    FROM schema_migrations_meta WHERE key = ?2)) names
+    WHERE names.value GLOB (?3 || '*')";
+
 pub(super) fn mover_holds(conn: &Connection, at: &SessionRef) -> Result<bool, String> {
     use crate::{move_in, retire::rows};
 
@@ -61,14 +69,7 @@ pub(super) fn mover_holds(conn: &Connection, at: &SessionRef) -> Result<bool, St
     let progress = move_in::runner_progress_key(&at.harness, &at.session);
     let index = rows::plan_key(&at.session);
     let read = || -> rusqlite::Result<bool> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT key, value FROM schema_migrations_meta WHERE key = ?1
-             UNION ALL
-             SELECT names.value, p.value FROM schema_migrations_meta idx
-             JOIN json_each(CASE WHEN json_valid(idx.value) THEN idx.value ELSE '[]' END) names
-             LEFT JOIN schema_migrations_meta p ON p.key = names.value
-             WHERE idx.key = ?2 AND names.value GLOB (?3 || '*')",
-        )?;
+        let mut stmt = conn.prepare_cached(MOVER_HOLD_QUERY)?;
         let mut rows = stmt.query(params![fence, index, move_in::RUNNER_PROGRESS_PREFIX])?;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
@@ -301,7 +302,7 @@ pub(super) fn completed(
         .map(|record| record["baseline"].as_str().unwrap_or(incoming).to_owned()))
 }
 
-pub(super) fn finish_chat(conn: &Connection, key: &str) -> Result<(), String> {
+pub(super) fn finish_chat(conn: &Connection, key: &str) -> Result<bool, String> {
     // The chat's install is complete, including the separate runner-state
     // clear. Record it before releasing ownership so recovery never clears
     // state a local move wrote after that release.
@@ -312,10 +313,7 @@ pub(super) fn finish_chat(conn: &Connection, key: &str) -> Result<(), String> {
             params![key, format!("$.{CHAT_COMPLETE}")],
         )
         .map_err(|error| error.to_string())?;
-    if updated != 1 {
-        return Err("the completed install's progress record is missing".into());
-    }
-    Ok(())
+    Ok(updated == 1)
 }
 
 /// Check that this store can hold every row of `incoming`: each carried

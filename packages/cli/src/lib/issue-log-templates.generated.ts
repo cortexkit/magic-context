@@ -677,6 +677,7 @@ const TEMPLATE_DATA = [
 "historian no-op: protectedTailStart=\x01 eligibleEnd=\x01 <= offset=\x01 — nothing to compact; boundaryDiagnostics=\x01",
 "tag identity fold guards could not be written; duplicates that need one are served unmerged this pass: \x01",
 "[magic-context] session_before_compact: host compacting for overflow; provider-overflow recovery armed",
+"ck-mc: an outgoing chat hold could not be removed; the next module start checks it against the journal",
 "ck-mc: historian: a followed wrap-up run has no wrap-up saved to count for; it ends as an ordinary run",
 "ck-mc: retire: a retired agent's chat could not be deleted to the end; it is finished at a later check",
 "latest-turn thinking recovery: rejection not bound, no pass in this process built the rejected request",

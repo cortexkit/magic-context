@@ -8,6 +8,9 @@ use std::sync::mpsc::{self, SyncSender};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+#[path = "outgoing_move_tests.rs"]
+mod outgoing_moves;
+
 const LOCAL: &str = "s1";
 
 fn request(touches_source: bool) -> MoveRequest {
@@ -233,7 +236,7 @@ fn assert_activate_retries(error: &ErrorBody) {
     let detail = decoded.detail.unwrap();
     assert_eq!(detail["refs"][0]["reason_code"], "chat_held");
     assert_eq!(detail["refs"][0]["ref"], LOCAL);
-    assert_eq!(decoded.message, "This chat is being moved to another harness on this computer; the install continues when the move has finished.");
+    assert_eq!(decoded.message, "This chat has an unfinished move to another harness on this computer; the install continues once that move is finished.");
 }
 
 fn saved_reply(machine: &Machine, session: &SessionRef) -> Option<String> {
@@ -552,6 +555,14 @@ async fn a_service_move_survives_restart_and_refuses_an_install_claim() {
     let destination = destination.into_image().await.machine();
     let before = image(&destination, None);
 
+    let outgoing = destination.op("prepare", BACK, &[LOCAL]).await.unwrap_err();
+    assert_eq!(code(&outgoing), "busy");
+    assert_eq!(
+        outgoing.detail.unwrap()["refs"][0]["reason_code"],
+        "chat_held"
+    );
+    assert_eq!(image(&destination, None), before);
+
     let refused =
         crate::agent_data::install::claim(&mut destination.conn(), CUT, &[key(LOCAL)]).unwrap();
     assert!(matches!(
@@ -561,7 +572,9 @@ async fn a_service_move_survives_restart_and_refuses_an_install_claim() {
     let refused = destination.op("import", CUT, &[LOCAL]).await.unwrap_err();
     assert_eq!(code(&refused), "busy");
     assert!(
-        refused.message.contains("being moved to another harness"),
+        refused
+            .message
+            .contains("unfinished move to another harness"),
         "{refused:?}"
     );
     assert_eq!(before, image(&destination, None));
@@ -607,83 +620,61 @@ async fn an_install_claim_survives_restart_and_a_new_service_move_must_wait() {
 
 #[tokio::test]
 async fn quiet_move_and_install_claim_use_only_keyed_hold_reads() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-
-    fn trace(conn: &mut Connection) -> Arc<Mutex<Vec<Vec<String>>>> {
-        let chunks = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-        let output = Arc::clone(&chunks);
-        let current = Mutex::new(None::<Vec<String>>);
-        conn.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(move |event: TraceEvent<'_>| {
-                let TraceEvent::Stmt(stmt, fallback) = event else {
-                    return;
-                };
-                if fallback.starts_with("--") {
-                    return;
-                }
-                let sql = stmt.expanded_sql().unwrap_or_else(|| fallback.to_owned());
-                let mut current = current.lock().unwrap();
-                if sql.starts_with("BEGIN IMMEDIATE") {
-                    *current = Some(Vec::new());
-                } else if sql == "COMMIT" {
-                    if let Some(statements) = current.take() {
-                        output.lock().unwrap().push(statements);
-                    }
-                } else if let Some(statements) = current.as_mut() {
-                    statements.push(sql);
-                }
-            }),
-        )
-        .unwrap();
-        chunks
+    fn keyed(conn: &Connection, sql: &str, args: impl rusqlite::Params, searches: usize) {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for step in &plan {
+            assert!(
+                !step.starts_with("SCAN") || step.starts_with("SCAN names VIRTUAL TABLE"),
+                "{plan:?}"
+            );
+        }
+        assert_eq!(
+            plan.iter()
+                .filter(|step| step.starts_with("SEARCH") && step.contains("(key=?)"))
+                .count(),
+            searches,
+            "{plan:?}"
+        );
     }
 
     let (_, machine) = machines(&[LOCAL]);
     let request = request(false);
-    let db = ContextDb::open_for_move(&machine.db).unwrap();
-    let move_trace = db.with_connection(trace);
-    let store = Store::open_for_move(&machine.db.with_file_name("sessions.db")).unwrap();
-    move_in::move_in(db, &store, &Settings::default().into(), &request).unwrap();
-    let transactions = move_trace.lock().unwrap();
-    let ready = transactions
-        .iter()
-        .find(|tx| {
-            tx.iter().any(|sql| {
-                sql.starts_with("INSERT OR REPLACE INTO schema_migrations_meta")
-                    && sql.contains("\"state\":\"moving\"")
-            })
-        })
-        .unwrap();
-    let first_fence = ready
-        .iter()
-        .position(|sql| sql.contains("\"state\":\"moving\""))
-        .unwrap();
-    let ready_reads = ready[..first_fence]
-        .iter()
-        .filter(|sql| {
-            sql.contains("WHERE key = 'retire_plan:")
-                && sql.trim_start().starts_with("SELECT value")
-        })
-        .count();
-    assert_eq!(ready_reads, 2, "{ready:?}");
+    let mut conn = machine.conn();
+    let retirement_key = crate::retire::rows::plan_key(LOCAL);
+    keyed(
+        &conn,
+        crate::retire::rows::UNFINISHED_PLAN_QUERY,
+        [&retirement_key],
+        1,
+    );
+    keyed(
+        &conn,
+        crate::agent_data::outgoing::OWNER_QUERY,
+        [crate::agent_data::outgoing::key(HARNESS, LOCAL)],
+        1,
+    );
+    keyed(
+        &conn,
+        crate::agent_data::install::MOVER_HOLD_QUERY,
+        params![
+            move_in::fence_key(HARNESS, LOCAL),
+            retirement_key,
+            move_in::RUNNER_PROGRESS_PREFIX
+        ],
+        3,
+    );
 
     // The finished fence is deliberately still present: it is not a hold.
-    let mut conn = machine.conn();
-    let install_trace = trace(&mut conn);
+    run(&machine.db, &request).unwrap();
     assert!(
         crate::agent_data::install::claim(&mut conn, CUT, &[key(LOCAL)])
             .unwrap()
             .is_none()
     );
-    let claim = &install_trace.lock().unwrap()[0];
-    let claim_reads = claim
-        .iter()
-        .filter(|sql| {
-            sql.starts_with("SELECT key, value FROM schema_migrations_meta WHERE key = '")
-                && sql.contains("WHERE idx.key = 'retire_plan:s1'")
-        })
-        .count();
-    assert_eq!(claim_reads, 1, "{claim:?}");
-    eprintln!("hold reads: stage/ready {ready_reads} ({} total statements), install/claim {claim_reads} ({} total statements)", ready.len(), claim.len());
 }

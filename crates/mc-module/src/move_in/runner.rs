@@ -17,6 +17,8 @@ thread_local! {
     pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
     pub(super) static BETWEEN_RESUME_READS: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
     pub(super) static BEFORE_RUNNER_STATE_SAVE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
+    pub(crate) static AFTER_READY_HOLD_READS: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
+    pub(crate) static AFTER_ENTRY_JOURNAL: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
 }
 
 pub(crate) const PROGRESS_PREFIX: &str = "mode3_runner_move:";
@@ -76,28 +78,30 @@ impl<'a> RunnerMove<'a> {
         if !self.request.changes_name() {
             return Ok(());
         }
-        if self.moving(conn)?.is_some() {
+        let continuing = self.moving(conn)?.is_some();
+        if continuing {
             let messages = self
                 .request
                 .messages
                 .as_deref()
                 .ok_or("invalid_messages: runner moves require messages with source_entry")?;
             self.started_progress(conn, messages)?;
-            // An older install may have become Activating during this move.
-            // It waits for the move's fences, not the other way around.
-            return Ok(());
+        } else {
+            // An already closed name takes precedence over a journal move.
+            move_batches::check_retire_closed(conn, self.session_id)?;
+            if target.session != self.session_id {
+                move_batches::check_retire_closed(conn, &target.session)?;
+            }
         }
-        // An already closed name takes precedence over a journal move.
-        move_batches::check_retire_closed(conn, self.session_id)?;
-        if target.session != self.session_id {
-            move_batches::check_retire_closed(conn, &target.session)?;
-        }
+        // A pre-existing incoming install waits for our fences. A freeze
+        // or a release still forbids changing the outgoing snapshot's chat.
         crate::agent_data::refuse_offline_move_journal(
             path,
             [
                 (self.source, self.session_id),
                 (&target.harness, &target.session),
             ],
+            continuing,
         )
     }
 
@@ -133,6 +137,44 @@ impl<'a> RunnerMove<'a> {
             ids.push(target.clone());
         }
         ids
+    }
+
+    fn check_operation_holds(&self, tx: &Connection) -> Result<(), String> {
+        let target = &self.request.session;
+        for (harness, session) in [
+            (self.source, self.session_id),
+            (&target.harness, &target.session),
+        ] {
+            if let Some(cut) = crate::agent_data::install::owner(tx, harness, session)? {
+                return Err(crate::agent_data::install::holds_move(
+                    harness, session, &cut,
+                ));
+            }
+            crate::agent_data::outgoing::refuse_move(tx, harness, session)?;
+        }
+        Ok(())
+    }
+
+    fn claim_legacy(&self, conn: &mut Connection) -> Result<(), String> {
+        use crate::retire::rows;
+        let ids = self.retire_ids();
+        move_batches::transaction(conn, "runner/legacy_hold", |tx| {
+            self.check_operation_holds(tx)?;
+            let mut changed = false;
+            for id in &ids {
+                move_batches::check_retire_closed(tx, id)?;
+                let owners = rows::unfinished_plans(tx, id).map_err(|error| error.to_string())?;
+                if !owners.contains(&self.progress_key) {
+                    rows::name_plan(tx, std::slice::from_ref(id), &self.progress_key)
+                        .map_err(|error| error.to_string())?;
+                    changed = true;
+                }
+            }
+            if changed {
+                rows::bump_plan_epoch(tx).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     fn finished_reply(&self, conn: &Connection, store: &Store) -> Result<Option<Moved>, String> {
@@ -502,6 +544,10 @@ fn run(
     let (from_fence, to_fence) = (&movement.from_fence, &movement.to_fence);
     let (prepared, fingerprint) = db.with_connection(|conn| {
         movement.check_entry(conn, &db.path)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_ENTRY_JOURNAL.with_borrow_mut(Option::take) {
+            hook();
+        }
         if let Some(reply) = movement.finished_reply(conn, store)? {
             return Ok::<_, String>((Prepared::Reply(reply), None));
         }
@@ -554,6 +600,15 @@ fn run(
                 if guarded {
                     movement.adopt_retire_index(conn)?;
                     move_batches::resume_guarded(conn, &movement.progress_key)?;
+                } else if request.changes_name() {
+                    movement.claim_legacy(conn).map_err(|error| {
+                        format!(
+                            "{MOVE_INCOMPLETE} Rerun the same move request to finish it. {error}"
+                        )
+                    })?;
+                    // Finish must leave this owner in place until the final
+                    // fence; the legacy progress cursor has no moving fence.
+                    move_batches::resume_guarded(conn, &movement.progress_key)?;
                 } else {
                     move_batches::resume(conn, &movement.progress_key)?;
                 }
@@ -580,10 +635,13 @@ fn run(
             marker["prepared"] = serde_json::to_value(&view).map_err(|error| error.to_string())?;
             let source_marker = marker.to_string();
             db.with_connection(|conn| plan.stage_guarded(conn,&movement.progress_key,record.clone(),&|tx| {
-                for (harness, session) in [(source, session_id), (&target.harness, &target.session)] {
-                    if let Some(cut) = crate::agent_data::install::owner(tx, harness, session)? {
-                        return Err(crate::agent_data::install::holds_move(harness, session, &cut));
-                    }
+                // If prepare's claim committed first, we see its outgoing
+                // owner. If our fence commits first, prepare sees it before
+                // writing its own owner or freezing the journal.
+                movement.check_operation_holds(tx)?;
+                #[cfg(test)]
+                if let Some(hook) = AFTER_READY_HOLD_READS.with_borrow_mut(Option::take) {
+                    hook();
                 }
                 movement.check_shared_search_key(tx)?;
                 stamp.revalidate(tx,(source,session_id))?;

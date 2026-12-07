@@ -418,7 +418,11 @@ async fn a_half_finished_install_names_its_chat_to_a_retire_and_checks_it_closed
         .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
         .await
         .unwrap_err();
-    assert!(resumed.message.contains("session_retired"), "{resumed:?}");
+    assert_eq!(
+        resumed.code,
+        cortexkit_role_agent_data::errors::RefusalCode::ParticipantFailed
+    );
+    assert!(resumed.message.contains("retir"), "{resumed:?}");
     assert_eq!(chat_rows(&a, "s1"), rows);
 }
 

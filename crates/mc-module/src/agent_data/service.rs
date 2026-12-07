@@ -199,14 +199,19 @@ pub(crate) enum After {
     Remove(PathBuf),
     /// Say that a session a move installed here is served again.
     Activated(SessionRef, String),
+    /// Remove SQLite holds after the journal that owned them was changed.
+    ClearOutgoing(PathBuf, Vec<(SessionRef, String)>),
     LegacyProjectRows,
 }
 
-fn carry_out<H: Host>(host: &H, after: Vec<After>) {
+async fn carry_out<H: Host>(host: &H, after: Vec<After>) {
     for step in after {
         match step {
             After::LegacyProjectRows => host.wake_legacy_projects(),
             After::Resume(session) => host.resume(&session),
+            After::ClearOutgoing(db, holds) => {
+                super::source::clear_outgoing(host.journal(), &db, holds).await
+            }
             After::Forget(session, cut) => {
                 tracing::info!(
                     cut = %cut,
@@ -308,7 +313,7 @@ impl Service {
             Request::Diverged(diverged) => {
                 super::receiver::diverged(host, diverged.cut_id.as_str(), &diverged.refs).await
             }
-            _ => self
+            _ => match self
                 .keyed_then(
                     host.journal(),
                     &request,
@@ -317,10 +322,13 @@ impl Service {
                     |cut| run(host, &request, cut),
                 )
                 .await
-                .map(|(reply, after)| {
-                    carry_out(host, after);
-                    reply
-                }),
+            {
+                Ok((reply, after)) => {
+                    carry_out(host, after).await;
+                    Ok(reply)
+                }
+                Err(refusal) => Err(refusal),
+            },
         };
         answer.map_err(|refusal| allowed(op, refusal))
     }
@@ -507,7 +515,7 @@ impl Service {
                 .await
             {
                 Ok((_, after)) => {
-                    carry_out(host, after);
+                    carry_out(host, after).await;
                     tracing::info!(
                         cut = %cut,
                         "ck-mc: agent-data cut: activated; its sessions are served again"

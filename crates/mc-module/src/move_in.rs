@@ -54,6 +54,9 @@ use crate::store::Store;
 
 mod runner;
 
+#[cfg(test)]
+pub(crate) use runner::{AFTER_ENTRY_JOURNAL, AFTER_READY_HOLD_READS};
+
 /// What the runner's move tool knows about the session. `ck-mc move-in`
 /// reads it as JSON on standard input.
 #[derive(Debug, serde::Deserialize)]

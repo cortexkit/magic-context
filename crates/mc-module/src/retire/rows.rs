@@ -523,13 +523,12 @@ pub(crate) fn plan_key(session: &str) -> String {
     format!("{PLAN_PREFIX}{session}")
 }
 
+pub(crate) const UNFINISHED_PLAN_QUERY: &str =
+    "SELECT value FROM schema_migrations_meta WHERE key = ?1";
+
 fn named_plans(conn: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
     let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM schema_migrations_meta WHERE key = ?1",
-            [plan_key(session)],
-            |row| row.get(0),
-        )
+        .query_row(UNFINISHED_PLAN_QUERY, [plan_key(session)], |row| row.get(0))
         .optional()?;
     Ok(value
         .and_then(|value| serde_json::from_str(&value).ok())

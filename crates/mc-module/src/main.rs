@@ -644,9 +644,32 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let request: Result<mc_module::move_in::MoveRequest, _> =
         serde_json::from_reader(std::io::stdin());
+    move_in_request(context_path, request)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_HOST_IMPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn move_in_request(
+    context_path: PathBuf,
+    request: Result<mc_module::move_in::MoveRequest, serde_json::Error>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Ok(request) = &request {
         request.check_runner_move_name()?;
     }
+    // A standalone-host import does not publish provisional mover fences.
+    // Exclude the serving process before opening either store and until the
+    // import's final fence is committed.
+    let _serving = if request
+        .as_ref()
+        .is_ok_and(|request| !request.source_runner_entries)
+    {
+        Some(mc_module::serving_lock::try_acquire(&context_path)?)
+    } else {
+        None
+    };
     let translated = request
         .as_ref()
         .is_ok_and(mc_module::move_in::MoveRequest::translates_ids);
@@ -694,6 +717,12 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
                 None => error.into(),
             }
         })?;
+    #[cfg(test)]
+    if !request.source_runner_entries {
+        if let Some(hook) = AFTER_HOST_IMPORT.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
     println!("{}", serde_json::to_string(&moved)?);
     Ok(())
 }
@@ -891,6 +920,9 @@ mod rollback_tests {
 }
 
 #[cfg(test)]
+mod main_host_import_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn lab_requires_a_spec_and_lists_both_daemon_backed_verbs() {
@@ -909,10 +941,9 @@ mod tests {
     /// else reaches `serve`, which takes the serving lock before it opens
     /// either store. Every way in is a row of the command table, and the
     /// table's dispatch is an exhaustive match, so a new row fails this test
-    /// until it is named as not serving, or serves through `serve`; nothing
-    /// but `serve` takes the lock.
+    /// until it is named as not serving, or serves through `serve`.
     #[test]
-    fn only_serve_takes_the_serving_lock_and_it_does_so_before_opening_the_stores() {
+    fn serve_takes_the_serving_lock_before_opening_either_store() {
         const NOT_SERVING: &[&str] = &[
             "lab",
             // `lab run`, `lab summary` and `lab history`

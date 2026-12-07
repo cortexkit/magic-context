@@ -121,6 +121,28 @@ async fn quiet_operation_stores_match_base() {
         .await
         .unwrap();
     pin_completion_field(&a, RESTORE);
+    if std::env::var_os("MC_CAPTURE_QUIET_OPERATIONS_BASE").is_none() {
+        // The temporary outgoing owner used a rowid before these two
+        // records were allocated. Its removal does not renumber them.
+        let conn = a.conn();
+        let restored = completion_row(RESTORE);
+        for (key, rowid) in [
+            (crate::retire::rows::PLAN_EPOCH_KEY, 5),
+            (restored.as_str(), 32),
+        ] {
+            let actual: i64 = conn
+                .query_row(
+                    "SELECT rowid FROM schema_migrations_meta WHERE key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, rowid);
+        }
+        assert!(crate::agent_data::outgoing::owner(&conn, HARNESS, "s1")
+            .unwrap()
+            .is_none());
+    }
     actual.push_str(&file_hashes(&a, "restore", true));
 
     if let Some(path) = std::env::var_os("MC_CAPTURE_QUIET_OPERATIONS") {

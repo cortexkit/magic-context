@@ -231,10 +231,52 @@ async fn prepare_one<H: Host>(
     let mut parked = park(host, r, session).await?;
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;
-    // 2. The freeze, durable before anything is reserved or read.
+    switch_refusal(host.journal().gate(), r, session)?;
+    // 2. First take the SQLite owner, so a competing local move and this
+    // freeze have one ordering point. Reserve and read only after the freeze.
     #[cfg(test)]
     crash::point("prepare ready to freeze").await;
-    freeze(host.journal(), cut, r, session)?;
+    let at = session.clone();
+    let outgoing_cut = cut.to_owned();
+    #[cfg(test)]
+    let observe_busy = OUTGOING_BUSY
+        .try_with(|hook| hook.lock().unwrap().take())
+        .ok()
+        .flatten();
+    match blocking(db, move |conn| {
+        #[cfg(test)]
+        if let Some(hook) = observe_busy {
+            let mut hook = Some(hook);
+            conn.busy_handler(Some(move |_| {
+                if let Some(hook) = hook.take() {
+                    hook();
+                    true
+                } else {
+                    false
+                }
+            }))
+            .map_err(|error| error.to_string())?;
+        }
+        super::outgoing::claim(conn, &at, &outgoing_cut)
+    })
+    .await?
+    {
+        super::outgoing::Claim::Taken => {}
+        super::outgoing::Claim::LocalMove => return Err(mover_hold_refusal(r,
+            "This chat has an unfinished move to another harness on this computer; preparing it to move can continue once that move is finished.")),
+        super::outgoing::Claim::OtherCut => {
+            return Err(busy_refusal(
+                r,
+                CHAT_HELD,
+                "Another outgoing cut is preparing this chat.",
+            ))
+        }
+    }
+    crash::point("prepare outgoing hold recorded").await;
+    if let Err(refusal) = freeze(host.journal(), cut, r, session) {
+        clear_outgoing(host.journal(), db, vec![(session.clone(), cut.to_owned())]).await;
+        return Err(refusal);
+    }
     crash::point("prepare frozen").await;
     // A session with no worker at the check may have got one since, from a
     // Setup admitted just before the freeze. Its worker holds every job it
@@ -309,6 +351,11 @@ async fn prepare_one<H: Host>(
         },
         format,
     ))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static OUTGOING_BUSY: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
 }
 
 /// `export {refs, cutId}`: admit each prepared snapshot to the door, from
@@ -490,6 +537,16 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str) -> Result<Done, ErrorBod
     }
     let mut after = Vec::new();
     if let Some(db) = &db {
+        if !frozen.is_empty() {
+            after.push(After::ClearOutgoing(
+                db.clone(),
+                frozen
+                    .iter()
+                    .cloned()
+                    .map(|session| (session, cut.to_owned()))
+                    .collect(),
+            ));
+        }
         after.push(After::Remove(cut_folder(db, cut)));
     }
     for session in &frozen {
@@ -564,6 +621,16 @@ async fn unfreeze<H: Host>(host: &H, db: &Path, cut: &str, refusal: ErrorBody) -
         ));
     }
     crash::point("prepare unfrozen").await;
+    clear_outgoing(
+        host.journal(),
+        db,
+        froze
+            .iter()
+            .cloned()
+            .map(|session| (session, cut.to_owned()))
+            .collect(),
+    )
+    .await;
     let _ = std::fs::remove_dir_all(cut_folder(db, cut));
     tracing::info!(
         cut = %cut,
@@ -575,6 +642,19 @@ async fn unfreeze<H: Host>(host: &H, db: &Path, cut: &str, refusal: ErrorBody) -
         host.resume(session);
     }
     refusal
+}
+
+pub(super) async fn clear_outgoing(journal: &Journal, db: &Path, holds: Vec<(SessionRef, String)>) {
+    let Some(contents) = journal.durable_contents() else {
+        return;
+    };
+    if let Err(error) = blocking(db, move |conn| {
+        super::outgoing::lift(conn, &contents, holds)
+    })
+    .await
+    {
+        tracing::warn!(error = %error.message, "ck-mc: an outgoing chat hold could not be removed; the next module start checks it against the journal");
+    }
 }
 
 /// The sessions frozen at the source under `cut`.
@@ -823,6 +903,20 @@ pub(crate) fn busy_refusal(r: &Ref, code: &str, reason: impl Into<String>) -> Er
         )
         .with_reason_code(code)])),
         format!("{}/{} cannot be cut now: {reason}", r.ref_kind, r.r#ref),
+    )
+}
+
+/// A durable local move holds the chat even if the module that started it
+/// stopped. Busy lets the driver try again once its fences are finished.
+pub(super) fn mover_hold_refusal(r: &Ref, message: &str) -> ErrorBody {
+    ErrorBody::with_typed_detail(
+        Detail::Busy(BusyDetail::new(vec![BusyRef::new(
+            &r.ref_kind,
+            &r.r#ref,
+            message,
+        )
+        .with_reason_code(CHAT_HELD)])),
+        message,
     )
 }
 

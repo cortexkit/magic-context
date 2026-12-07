@@ -420,6 +420,12 @@ fn delete_overwriting(
     }
     metadata::erase_range(
         conn,
+        metadata::outgoing_hold_range(session),
+        "retire/outgoing_hold",
+        &mut removed,
+    )?;
+    metadata::erase_range(
+        conn,
         metadata::tag_owner_range(session),
         "retire/tag_revision_owner",
         &mut removed,

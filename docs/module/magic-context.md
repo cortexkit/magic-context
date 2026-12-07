@@ -148,6 +148,11 @@ repeat the same move after the install ends. An install that replaces the
 destination of a completed move also clears its saved reply. Repeating the
 old move then answers `session_already_moved` instead of returning a stale view.
 
+| Operator's standalone host import (`ck-mc move-in`) | What to do |
+| --- | --- |
+| Refused because the module is serving | Stop the module first, then send the same request. The command has not read or changed either store. |
+| The module is stopped and the request runs | Leave the module stopped until the command exits. A module that starts during the import cannot take the serving lock until the import ends. |
+
 - Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
 - A project's memory pack, which decides the memory categories and maintenance tasks for the project, is used only when it is trusted. A refused pack is reported by `ck doctor`; for that project memories are not saved and nightly tasks do not run.
 - A local app can read from Magic Context only when the daemon confirms it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.
@@ -162,6 +167,7 @@ old move then answers `session_already_moved` instead of returning a stale view.
 - With memory sharing on, every memory is shared with your other computers, including one marked sensitive.
 - Deleting a memory in the apps is permanent: its history, embeddings and search entries go with it.
 - A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
+- If a local move overlapped an install on an older build, recovering that install can still remove the moved rows or the saved move reply.
 
 ## App reads
 
@@ -765,6 +771,8 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Delete notes | Deletes the project's notes for good. |
 
 **Going back to an older build.** When a new build upgrades the memory store, it ships a command that takes the store back one version, for the case that you must return to the build before it: `ck-mc rollback-context-<version> --db PATH [--check]`. `--check` verifies that the rollback is possible without changing the store's content. Stop every program that uses the store before you run it.
+
+An older build still enforces the move journal but ignores the newer outgoing chat hold records; if it ends a hold without removing its record, the next start of a build that recognizes the record repairs it.
 
 ## Troubleshooting
 

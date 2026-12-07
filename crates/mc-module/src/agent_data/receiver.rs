@@ -55,8 +55,8 @@ use std::path::{Path, PathBuf};
 
 use cortexkit_role_agent_data::diverged::{DivergedEntry, DivergedReply, DivergedState};
 use cortexkit_role_agent_data::errors::{
-    digest_mismatch_reason, BusyDetail, BusyRef, Detail, DigestMismatchDetail, ErrorBody,
-    IncompatibleVersionDetail, InvalidStateDetail, ParticipantFailedDetail, RefusalCode,
+    digest_mismatch_reason, Detail, DigestMismatchDetail, ErrorBody, IncompatibleVersionDetail,
+    InvalidStateDetail, ParticipantFailedDetail, RefusalCode,
 };
 use cortexkit_role_agent_data::import::{ImportReply, ImportedItem};
 use cortexkit_role_agent_data::refs::{Ref, Refs};
@@ -1023,9 +1023,7 @@ pub(crate) async fn activate<H: Host>(
             Some(install::ClaimRefusal::Mover(index)) => {
                 return Err(held_claim(refs.pending[index]))
             }
-            Some(install::ClaimRefusal::Retired(session)) => {
-                return Err(unavailable(format!("context.db: session_retired: {} was closed by a retire of its agent; nothing was moved", session.session)));
-            }
+            Some(install::ClaimRefusal::Retired(session)) => return Err(closed_refusal(&session)),
             None => {}
         }
         BTreeMap::new()
@@ -1074,6 +1072,19 @@ pub(crate) async fn activate<H: Host>(
         release_one(host, &db, cut, one).await?;
     }
     let mut after = vec![After::Remove(cut_folder(&db, cut))];
+    let returned: Vec<_> = installed
+        .iter()
+        .filter_map(|(session, _)| {
+            let released = contents
+                .session(&session.runner, &session.harness, &session.session)?
+                .released
+                .as_ref()?;
+            Some((session.clone(), released.cut.clone()))
+        })
+        .collect();
+    if !returned.is_empty() {
+        after.push(After::ClearOutgoing(db.clone(), returned));
+    }
     if legacy_key {
         after.push(After::LegacyProjectRows);
     }
@@ -1389,16 +1400,8 @@ fn held_claim(one: &Prepared) -> ErrorBody {
 fn held_by_mover(r: &Ref) -> ErrorBody {
     // Entorhinal retries busy automatically. A participant failure would
     // leave the install stuck even after the local move ends.
-    const MESSAGE: &str = "This chat is being moved to another harness on this computer; the install continues when the move has finished.";
-    ErrorBody::with_typed_detail(
-        Detail::Busy(BusyDetail::new(vec![BusyRef::new(
-            &r.ref_kind,
-            &r.r#ref,
-            MESSAGE,
-        )
-        .with_reason_code(super::source::CHAT_HELD)])),
-        MESSAGE,
-    )
+    const MESSAGE: &str = "This chat has an unfinished move to another harness on this computer; the install continues once that move is finished.";
+    super::source::mover_hold_refusal(r, MESSAGE)
 }
 
 /// A staged snapshot, checked against the digest `import` recorded for it.
@@ -1512,15 +1515,21 @@ async fn release_one<H: Host>(
             ).map_err(|error| error.to_string())?;
         // A local move can begin as soon as the claim goes. Do not
         // release it while we could still clear the new runner state.
-        install::finish_chat(&tx, &plan)?;
+        if !install::finish_chat(&tx, &plan)? {
+            return Ok(None);
+        }
         crate::retire::rows::unname_plan(&tx, &[owner.session], &plan)
             .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         #[cfg(feature = "context-db-timing")]
         crate::context_db::timing::transaction("install/release", conn.total_changes() - changes, started.elapsed());
-        Ok(released)
+        Ok(Some(released))
     })
-    .await?;
+    .await?
+    .ok_or_else(|| ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new("the completed install's progress record is missing"),
+        format!("Cannot finish installing {}: the completed install's progress record is missing.", label(&session)),
+    ))?;
     crash::point("activate facts released").await;
     tracing::info!(
         cut = %cut,

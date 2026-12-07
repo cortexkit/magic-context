@@ -15,9 +15,10 @@ fn table_digests(conn: &Connection) -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|t| {
             let query = if t == "schema_migrations_meta" {
-                // The plain-move-before-neutral-baseline fixture predates
-                // chat_complete. Keep every other member of the progress row.
-                "SELECT key, CASE WHEN key GLOB 'agent_data_install:*' THEN json_remove(value,'$.chat_complete') ELSE value END FROM schema_migrations_meta".into()
+                // The historical fixture predates chat_complete and the
+                // outgoing owner. Keep every other part of the store.
+                "SELECT key, CASE WHEN key GLOB 'agent_data_install:*' THEN json_remove(value,'$.chat_complete') ELSE value END
+                 FROM schema_migrations_meta WHERE key NOT GLOB 'outgoing_hold:*'".into()
             } else {
                 format!("SELECT * FROM \"{t}\"")
             };
@@ -177,6 +178,23 @@ async fn plain_move_scenario() -> Vec<String> {
             .unwrap()
             .unwrap();
         assert_eq!(record["chat_complete"], true);
+    }
+    for (machine, expected) in [(&a, None), (&b, Some(BACK))] {
+        let conn = machine.conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations_meta WHERE key GLOB 'outgoing_hold:*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, i64::from(expected.is_some()));
+        assert_eq!(
+            crate::agent_data::outgoing::owner(&conn, HARNESS, "s1")
+                .unwrap()
+                .as_deref(),
+            expected
+        );
     }
     for (t, d) in table_digests(&a.conn()) {
         out.push(format!("a.table {t} {d}"));
