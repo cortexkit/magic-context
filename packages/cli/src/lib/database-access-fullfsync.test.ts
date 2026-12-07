@@ -49,9 +49,9 @@ describe("CLI context database checkpoint pragma", () => {
         createVersionedDatabase(path, LATEST_SUPPORTED_VERSION);
 
         const db = openExistingContextDatabase(path, { readonly: false, platform: "darwin" });
-        expect(db).not.toBeNull();
+        if (!db) throw new Error("openExistingContextDatabase returned null");
         try {
-            expect(readCheckpointFullfsync(db!)).toBe(1);
+            expect(readCheckpointFullfsync(db)).toBe(1);
         } finally {
             db?.close();
         }
@@ -63,9 +63,9 @@ describe("CLI context database checkpoint pragma", () => {
         createVersionedDatabase(path, LATEST_SUPPORTED_VERSION);
 
         const db = openExistingContextDatabase(path, { readonly: false, platform: "linux" });
-        expect(db).not.toBeNull();
+        if (!db) throw new Error("openExistingContextDatabase returned null");
         try {
-            expect(readCheckpointFullfsync(db!)).toBe(backendDefault);
+            expect(readCheckpointFullfsync(db)).toBe(backendDefault);
         } finally {
             db?.close();
         }

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { upsertCommits } from "@magic-context/core/features/magic-context/git-commits/storage-git-commits";
-import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import { GIT_FTS_MAP_DISAGREEMENT_SQL } from "@magic-context/core/features/magic-context/migration-v95-perf-indexes";
+import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDir } from "../../../plugin/src/shared/test-temp-dir";

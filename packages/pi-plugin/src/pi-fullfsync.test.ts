@@ -38,8 +38,9 @@ test("the Pi opener reports checkpoint_fullfsync=1 for an injected darwin platfo
 			nativeTurnDeadlines: true,
 			platform: "darwin",
 		});
-		expect(db).not.toBeNull();
-		expect(readCheckpointFullfsync(db!)).toBe(1);
+		if (!db)
+			throw new Error("openDatabaseAsync returned null for the darwin fixture");
+		expect(readCheckpointFullfsync(db)).toBe(1);
 	} finally {
 		await closeDatabase();
 		cleanup();
@@ -55,8 +56,9 @@ test("the Pi opener leaves the backend default for an injected linux platform", 
 			nativeTurnDeadlines: true,
 			platform: "linux",
 		});
-		expect(db).not.toBeNull();
-		expect(readCheckpointFullfsync(db!)).toBe(backendDefault);
+		if (!db)
+			throw new Error("openDatabaseAsync returned null for the linux fixture");
+		expect(readCheckpointFullfsync(db)).toBe(backendDefault);
 	} finally {
 		await closeDatabase();
 		cleanup();

@@ -158,12 +158,12 @@ test("openDatabase honors the injected platform for the checkpoint pragma", asyn
     const { dir, cleanup } = createTestTempDir("mc-fullfsync-open-");
     try {
         const darwin = openDatabase({ dbPath: join(dir, "darwin.db"), platform: "darwin" });
-        expect(darwin).not.toBeNull();
-        expect(readCheckpointFullfsync(darwin!)).toBe(1);
+        if (!darwin) throw new Error("openDatabase returned null for the darwin fixture");
+        expect(readCheckpointFullfsync(darwin)).toBe(1);
         const linux = openDatabase({ dbPath: join(dir, "linux.db"), platform: "linux" });
-        expect(linux).not.toBeNull();
+        if (!linux) throw new Error("openDatabase returned null for the linux fixture");
         // No pragma issued: the connection keeps its backend default.
-        expect(readCheckpointFullfsync(linux!)).toBe(backendDefault);
+        expect(readCheckpointFullfsync(linux)).toBe(backendDefault);
     } finally {
         await closeDatabase();
         cleanup();
@@ -193,11 +193,7 @@ test("initializeDatabase honors the injected platform for the checkpoint pragma"
     }
 });
 
-function waitForReply<T>(
-    worker: Worker,
-    accept: (reply: T) => boolean,
-    label: string,
-): Promise<T> {
+function waitForReply<T>(worker: Worker, accept: (reply: T) => boolean, label: string): Promise<T> {
     return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`${label} timed out`)), 20_000);
         timer.unref?.();
@@ -240,10 +236,7 @@ test("the FTS rowid-map backfill worker reports the checkpoint pragma on darwin"
             ["linux", backendDefault],
         ] as const) {
             const worker = new Worker(
-                new URL(
-                    "../hooks/magic-context/raw-ordinal-warmup-worker.ts",
-                    import.meta.url,
-                ),
+                new URL("../hooks/magic-context/raw-ordinal-warmup-worker.ts", import.meta.url),
                 {
                     workerData: {
                         path,
