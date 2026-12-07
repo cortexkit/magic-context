@@ -370,7 +370,6 @@ impl Managed {
             });
         }
         if matches!(*state, State::Files) {
-            drop(state);
             self.log_first("the user file: the daemon has no config gate");
             return read_file();
         }
@@ -425,10 +424,7 @@ impl Managed {
     ) -> Option<Option<UserTier>> {
         let state = self.lock();
         match &*state {
-            State::Files => {
-                drop(state);
-                Some(read_file())
-            }
+            State::Files => Some(read_file()),
             State::View { tier, .. } => Some(Some(tier.clone())),
             State::Waiting { .. } => None,
             State::Defaults { .. } => Some(None),
@@ -499,7 +495,7 @@ impl Managed {
     /// Take `view` as the user tier, saving it first so the next run starts
     /// from it. When it can't be saved, nothing changes and the reason is
     /// the daemon's to hear.
-    fn apply(&self, view: &ConfigView) -> Result<UserTier, Vec<String>> {
+    fn apply(&self, view: &ConfigView, vault: &crate::vault::Vault) -> Result<(), Vec<String>> {
         let mut tier = UserTier::from_view(&view.effective, &view.sources);
         let record = json!({
             "format": 1,
@@ -521,15 +517,19 @@ impl Managed {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        // Publish the tier and its eligibility under the same lock used by
+        // file fallback; a file read must not leave the view with its old keys.
+        let mut current = self.lock();
+        super::register_vault_keys(Some(&tier), vault);
         self.set_state(
-            &mut self.lock(),
+            &mut current,
             State::View {
-                tier: tier.clone(),
+                tier,
                 generation: view.generation,
                 delivered: true,
             },
         );
-        Ok(tier)
+        Ok(())
     }
 
     pub(super) fn project_tiers(&self, id: &str) -> Option<Tiers> {
@@ -686,8 +686,10 @@ impl Managed {
     }
 
     /// The daemon has no config gate: read the user file.
-    fn use_files(&self) {
-        self.set_state(&mut self.lock(), State::Files);
+    fn use_files(&self, read_file: impl FnOnce() -> Option<UserTier>) {
+        let mut state = self.lock();
+        read_file();
+        self.set_state(&mut state, State::Files);
     }
 
     /// A refusal that leaves no approved view ends the first run's wait with
@@ -924,9 +926,7 @@ impl Loader {
         if let Some(id) = &view.project_id {
             return managed.apply_project(id, view);
         }
-        let tier = managed.apply(view)?;
-        super::register_vault_keys(&tier, &self.vault);
-        Ok(())
+        managed.apply(view, &self.vault)
     }
 
     /// Let the fit worker request a missing view over ck-mc's own daemon
@@ -1064,10 +1064,9 @@ impl Loader {
     /// The daemon has no config gate: read the user file as before.
     pub fn config_files(&self) {
         if let Some(managed) = &self.managed {
-            managed.use_files();
-        }
-        if let Some(tier) = self.user_file_tier() {
-            super::register_vault_keys(&tier, &self.vault);
+            managed.use_files(|| self.user_file_tier());
+        } else {
+            self.user_file_tier();
         }
     }
 

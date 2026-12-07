@@ -175,6 +175,8 @@ fn shown_when_matches_only_the_supported_conditions() {
             "/embedding/provider",
             json!("openai-compatible"),
             &[
+                "endpoint",
+                "api_key",
                 "input_type",
                 "query_input_type",
                 "query_instruction",
@@ -188,6 +190,12 @@ fn shown_when_matches_only_the_supported_conditions() {
             "/rerank_backend/provider",
             json!("remote"),
             &["timeout_ms", "top_n"],
+        ),
+        (
+            "/rerank_backend",
+            "/rerank_backend/provider",
+            json!("remote"),
+            &["endpoint", "api_key", "model"],
         ),
         (
             "/memory/auto_search",

@@ -272,6 +272,210 @@ async fn a_vault_key_is_read_at_start_and_sent_as_the_bearer() {
     );
 }
 
+const FIRST_ID: &str = "fixture-first";
+const SECOND_ID: &str = "fixture-second";
+const SWITCH_REFRESH: Duration = Duration::from_secs(30);
+
+fn resolved_key(loader: &Loader) -> ApiKey {
+    loader
+        .resolve(None, OPUS, 100_000)
+        .embedding
+        .expect("an embedding provider")
+        .api_key_for_test()
+        .expect("a configured API key")
+        .clone()
+}
+
+async fn assert_no_send(key: &ApiKey) {
+    let result: Keyed<()> = crate::vault::send_with_key(Some(key), |_| async {
+        panic!("a revoked or unread key must not send a request")
+    })
+    .await;
+    assert!(matches!(result, Keyed::NoKey));
+}
+
+async fn assert_can_send(key: &ApiKey) {
+    let result = crate::vault::send_with_key(Some(key), |key| async move {
+        assert!(key.is_some(), "a remote provider must have its loaded key");
+        crate::vault::Sent::Answered(())
+    })
+    .await;
+    assert!(matches!(result, Keyed::Answered(())));
+}
+
+fn rewrite_fixture(path: &Path, settings: Value, tick: u64) {
+    std::fs::write(path, settings.to_string()).unwrap();
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + tick))
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_rereads_replace_remote_keys_and_revoke_them_on_a_local_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("magic-context.jsonc");
+    let remote_file = |id| json!({"embedding": {"provider": "openai-compatible", "endpoint": "https://embedding.example", "model": "model", "api_key": format!("{{vault:{id}}}")}});
+    rewrite_fixture(&path, remote_file(FIRST_ID), 1);
+    let source = FakeVault::serving("fixture", "1");
+    let vault = Vault::with_timing(source.clone(), timing(SWITCH_REFRESH));
+    let loader = Loader::with_user_path(path.clone()).with_vault(Arc::clone(&vault));
+    vault.start();
+    source.wait_for_reads(1).await;
+    let first = resolved_key(&loader);
+    assert_can_send(&first).await;
+
+    rewrite_fixture(&path, remote_file(SECOND_ID), 2);
+    let second = resolved_key(&loader);
+    assert_no_send(&first).await;
+    assert_no_send(&second).await;
+    source.wait_for_reads(2).await;
+    assert_can_send(&second).await;
+    tokio::time::advance(SWITCH_REFRESH).await;
+    source.wait_for_reads(3).await;
+    assert_eq!(
+        source.reads(),
+        [FIRST_ID, SECOND_ID, SECOND_ID],
+        "only the new remote key may refresh"
+    );
+
+    rewrite_fixture(
+        &path,
+        json!({"embedding": {"provider": "synapse", "api_key": format!("{{vault:{SECOND_ID}}}")}}),
+        3,
+    );
+    assert!(matches!(
+        loader.resolve(None, OPUS, 100_000).embedding,
+        Some(Provider::Synapse(_))
+    ));
+    assert_no_send(&second).await;
+    tokio::time::advance(SWITCH_REFRESH).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        source.reads().len(),
+        3,
+        "switching to the local engine must stop vault reads"
+    );
+}
+
+#[cfg(feature = "managed-settings")]
+fn remote_view(
+    generation: u64,
+    embedding: &str,
+    rerank: &str,
+    id: &str,
+) -> subc_client_rs::config::ConfigView {
+    use subc_client_rs::config::{ConfigStatus, ConfigView};
+
+    let key = json!({"kind": "vault", "key": {"vault_ref": id}});
+    ConfigView::new(
+        generation,
+        json!({
+            "embedding": {"provider": embedding, "endpoint": "https://embedding.example", "model": "model", "api_key": key},
+            "rerank_backend": {"provider": rerank, "endpoint": "https://rerank.example", "api_key": key},
+        }),
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    )
+}
+
+#[cfg(feature = "managed-settings")]
+#[tokio::test(start_paused = true)]
+async fn remote_keys_prefetch_from_a_saved_view_and_after_an_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.jsonc");
+    Loader::with_user_path(path.clone())
+        .managed(dir.path())
+        .config_apply(&remote_view(1, "openai-compatible", "synapse", FIRST_ID))
+        .unwrap();
+    let source = FakeVault::serving("fixture", "1");
+    let vault = Vault::with_timing(source.clone(), timing(SWITCH_REFRESH));
+    let loader = Loader::with_user_path(path)
+        .managed(dir.path())
+        .with_vault(Arc::clone(&vault));
+    assert!(
+        source.reads().is_empty(),
+        "startup must wait for Vault::start"
+    );
+    vault.start();
+    source.wait_for_reads(1).await;
+    loader
+        .config_apply(&remote_view(2, "openai-compatible", "synapse", SECOND_ID))
+        .unwrap();
+    source.wait_for_reads(2).await;
+    assert_eq!(
+        source.reads(),
+        [FIRST_ID, SECOND_ID],
+        "both keys must prefetch before any provider is built"
+    );
+    assert_can_send(&resolved_key(&loader)).await;
+}
+
+#[cfg(feature = "managed-settings")]
+#[tokio::test(start_paused = true)]
+async fn an_apply_revokes_stale_providers_and_stops_reads_even_after_401() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = FakeVault::serving("fixture", "1");
+    let vault = Vault::with_timing(source.clone(), timing(SWITCH_REFRESH));
+    let loader = Loader::with_user_path(dir.path().join("config.jsonc"))
+        .managed(dir.path())
+        .with_vault(Arc::clone(&vault));
+    loader
+        .config_apply(&remote_view(1, "openai-compatible", "remote", FIRST_ID))
+        .unwrap();
+    vault.start();
+    source.wait_for_reads(1).await;
+    let old = resolved_key(&loader);
+    loader
+        .config_apply(&remote_view(2, "synapse", "remote", FIRST_ID))
+        .unwrap();
+    assert_can_send(&old).await;
+    assert_eq!(
+        source.reads(),
+        [FIRST_ID],
+        "a shared id stays live without another prefetch"
+    );
+
+    let result: Keyed<()> = crate::vault::send_with_key(Some(&old), |_| async {
+        loader
+            .config_apply(&remote_view(3, "synapse", "synapse", FIRST_ID))
+            .unwrap();
+        crate::vault::Sent::Unauthorized
+    })
+    .await;
+    assert_eq!(
+        source.reads(),
+        [FIRST_ID],
+        "a 401 after removal must not read the revoked id"
+    );
+    assert!(
+        matches!(result, Keyed::NoKey),
+        "a revoked key must behave like an unread key"
+    );
+    assert!(source.reports().is_empty());
+    assert_no_send(&old).await;
+
+    let late = ApiKey::Vault(vault.key(FIRST_ID));
+    assert_no_send(&late).await;
+    tokio::time::advance(SWITCH_REFRESH).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        source.reads(),
+        [FIRST_ID],
+        "neither the old timer nor a late lookup may read a removed id"
+    );
+
+    loader
+        .config_apply(&remote_view(4, "openai-compatible", "synapse", FIRST_ID))
+        .unwrap();
+    source.wait_for_reads(2).await;
+    assert_eq!(source.reads(), [FIRST_ID, FIRST_ID]);
+    assert_can_send(&resolved_key(&loader)).await;
+    assert_no_send(&old).await;
+    assert_no_send(&late).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_key_rotated_in_the_vault_is_sent_after_the_next_scheduled_read() {
     let endpoint = Endpoint::accepting(&["key-one", "key-two"]).await;

@@ -482,16 +482,13 @@ impl Loader {
         &self.user_path
     }
 
-    /// Read `{vault:…}` keys from `vault`. The keys the user file names now
-    /// are recorded at once, so the vault reads them as soon as it starts;
-    /// a key the file names later is read when a session's settings first
-    /// name it.
+    /// Read eligible `{vault:…}` keys from `vault`, starting with the user
+    /// tier in force before the vault starts.
     pub fn with_vault(mut self, vault: std::sync::Arc<Vault>) -> Self {
-        if let Some(user) = self.user_tier_now() {
-            register_vault_keys(&user, &vault);
-            self.initial_dreamer_enabled = dreamer_enabled(Some(user.value()));
-        }
         self.vault = vault;
+        let user = self.user_tier_now();
+        register_vault_keys(user.as_ref(), &self.vault);
+        self.initial_dreamer_enabled = dreamer_enabled(user.as_ref().map(UserTier::value));
         self
     }
 
@@ -532,8 +529,11 @@ impl Loader {
 
     /// The user file, read the way this build reads it ([`UserTier::from_file`]).
     fn user_file_tier(&self) -> Option<UserTier> {
-        self.read(&self.user_path)
-            .map(|value| UserTier::from_file(value, &self.user_path))
+        self.with_cached_file(&self.user_path, &mut config_warning, |value| {
+            let user = value.map(|value| UserTier::from_file(value, &self.user_path));
+            register_vault_keys(user.as_ref(), &self.vault);
+            user
+        })
     }
 
     pub fn resolve(&self, project_root: Option<&Path>, model_key: &str, usable: u64) -> Settings {
@@ -633,15 +633,22 @@ impl Loader {
     }
 
     fn read(&self, path: &Path) -> Option<Value> {
-        self.read_with_warning(
-            path,
-            &mut |warning| tracing::info!(%warning, "ck-mc: configuration warning"),
-        )
+        self.read_with_warning(path, &mut config_warning)
     }
 
     fn read_with_warning(&self, path: &Path, warn: &mut dyn FnMut(String)) -> Option<Value> {
-        let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        self.with_cached_file(path, warn, |value| value)
+    }
+
+    // Install eligibility before another reader can apply a newer file tier.
+    fn with_cached_file<T>(
+        &self,
+        path: &Path,
+        warn: &mut dyn FnMut(String),
+        use_value: impl FnOnce(Option<Value>) -> T,
+    ) -> T {
         let mut cache = self.cache.lock().expect("config cache");
+        let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
         let entry = cache.entry(path.to_path_buf()).or_default();
         if !entry.initialized || entry.modified != modified {
             let initial = !entry.initialized;
@@ -690,8 +697,12 @@ impl Loader {
                 }
             }
         }
-        entry.value.clone()
+        use_value(entry.value.clone())
     }
+}
+
+fn config_warning(warning: String) {
+    tracing::info!(%warning, "ck-mc: configuration warning");
 }
 
 /// Settings kept apart until the session's model and window are known.
@@ -1407,19 +1418,25 @@ fn expand_user(value: Value, user_path: &Path) -> Value {
 /// The secret settings a `{vault:…}` reference may stand for.
 const SECRET_SETTINGS: [&str; 2] = ["/embedding/api_key", "/rerank/api_key"];
 
-/// Name to `vault` the credentials the user's settings refer to, so it
-/// reads them as soon as it starts.
-fn register_vault_keys(user: &UserTier, vault: &Vault) {
-    for pointer in SECRET_SETTINGS {
-        if let Some(id) = user
-            .value()
-            .pointer(pointer)
+/// A project can change whether a remote provider uses the user's key, but
+/// only the user can select a provider that sends it.
+fn register_vault_keys(user: Option<&UserTier>, vault: &Vault) {
+    let empty = Value::Null;
+    let user = user.map_or(&empty, UserTier::value);
+    let [embedding, rerank] = SECRET_SETTINGS;
+    let id = |pointer| {
+        user.pointer(pointer)
             .and_then(Value::as_str)
             .and_then(vault_reference)
-        {
-            vault.key(id);
-        }
-    }
+    };
+    vault.replace_keys([
+        embedding::remote_selected(&user["embedding"])
+            .then(|| id(embedding))
+            .flatten(),
+        crate::search::rerank::remote_selected(&user["rerank"])
+            .then(|| id(rerank))
+            .flatten(),
+    ]);
 }
 
 /// The credential id in a `{vault:<credential id>}` reference, when the

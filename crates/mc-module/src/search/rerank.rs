@@ -90,6 +90,10 @@ impl std::fmt::Debug for Remote {
     }
 }
 
+pub(crate) fn remote_selected(rerank: &Value) -> bool {
+    rerank["provider"].as_str() == Some("remote")
+}
+
 impl Reranker {
     /// The local Synapse module, the default reranker.
     pub fn local_synapse() -> Self {
@@ -128,7 +132,7 @@ impl Reranker {
         let rerank = &user["rerank"];
         match rerank["provider"].as_str() {
             Some("off") => Self::Off,
-            Some("remote") => Self::Remote(Remote {
+            _ if remote_selected(rerank) => Self::Remote(Remote {
                 endpoint: text(rerank, "endpoint"),
                 model: text(rerank, "model"),
                 api_key: rerank["api_key"]

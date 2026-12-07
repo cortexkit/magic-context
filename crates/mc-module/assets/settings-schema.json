@@ -759,6 +759,10 @@
           "default": "",
           "title": "Embedding endpoint",
           "description": "The OpenAI-compatible endpoint's base URL.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -845,6 +849,10 @@
           ],
           "title": "Embedding API key",
           "description": "The vault credential that holds the embedding endpoint's API key.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1213,6 +1221,10 @@
           "default": "",
           "title": "Reranker endpoint",
           "description": "The hosted reranker's base URL.",
+          "x-ck-shown-when": {
+            "setting": "/rerank_backend/provider",
+            "equals": "remote"
+          },
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1224,6 +1236,10 @@
           "default": "",
           "title": "Reranker model",
           "description": "This model applies only to hosted reranking; the Local AI Engine always uses the computer's default model for this task.",
+          "x-ck-shown-when": {
+            "setting": "/rerank_backend/provider",
+            "equals": "remote"
+          },
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1298,6 +1314,10 @@
             }
           ],
           "title": "Reranker API key",
+          "x-ck-shown-when": {
+            "setting": "/rerank_backend/provider",
+            "equals": "remote"
+          },
           "description": "The vault credential that holds the hosted reranker's API key.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",

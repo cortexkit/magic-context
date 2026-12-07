@@ -118,6 +118,72 @@ fn rerank_top_n() {
     assert_remote_rerank_option_unused("/rerank/top_n", json!(3), json!(17));
 }
 
+fn assert_remote_mark(group: &str, field: &str, provider: &str) {
+    assert_eq!(
+        super::review::schema_value()["properties"][group]["properties"][field]["x-ck-shown-when"],
+        json!({"setting": format!("/{group}/provider"), "equals": provider}),
+        "/{group}/{field} must be shown only for {provider}"
+    );
+}
+
+#[test]
+fn embedding_endpoint_only_changes_the_remote_provider() {
+    let a = json!("https://first.example");
+    let b = json!("https://second.example");
+    assert_http_embedding_option_unused("/embedding/endpoint", a.clone(), b.clone());
+    let actual = field_pair(
+        &json!({"embedding": {"provider": "openai-compatible", "model": "model"}}),
+        "/embedding/endpoint",
+        a,
+        b,
+    )
+    .map(|user| resolve(user, json!({})).embedding.unwrap());
+    assert_eq!(actual[0].endpoint(), Some("https://first.example"));
+    assert_eq!(actual[1].endpoint(), Some("https://second.example"));
+    assert_remote_mark("embedding", "endpoint", "openai-compatible");
+}
+
+fn assert_rerank_remote_field(
+    field: &str,
+    a: &str,
+    b: &str,
+    value: impl Fn(&crate::search::rerank::Remote) -> Option<&str>,
+) {
+    let pointer = format!("/rerank_backend/{field}");
+    assert_remote_rerank_option_unused(&pointer, json!(a), json!(b));
+    let actual = field_pair(
+        &json!({"rerank_backend": {"provider": "remote"}}),
+        &pointer,
+        json!(a),
+        json!(b),
+    )
+    .map(|user| resolve(user, json!({})).rerank);
+    for (reranker, expected) in actual.iter().zip([a, b]) {
+        let Reranker::Remote(remote) = reranker else {
+            panic!("expected a remote reranker");
+        };
+        assert_eq!(value(remote), Some(expected));
+    }
+    assert_remote_mark("rerank_backend", field, "remote");
+}
+
+#[test]
+fn rerank_endpoint_only_changes_the_remote_provider() {
+    assert_rerank_remote_field(
+        "endpoint",
+        "https://first.example",
+        "https://second.example",
+        |remote| remote.endpoint.as_deref(),
+    );
+}
+
+#[test]
+fn rerank_model_only_changes_the_remote_provider() {
+    assert_rerank_remote_field("model", "model-one", "model-two", |remote| {
+        remote.model.as_deref()
+    });
+}
+
 fn assert_disabled_option_unused<T: std::fmt::Debug + PartialEq>(
     pointer: &str,
     base: Value,
@@ -352,36 +418,142 @@ impl crate::vault::Source for VaultReads {
     }
 }
 
-async fn assert_unused_key_still_prefetches(group: &str) {
-    let base = json!({(group): {"provider": "synapse"}});
-    let [a, b] = field_pair(
-        &base,
-        &format!("/{group}/api_key"),
-        json!({"kind": "vault", "key": {"vault_ref": "first"}}),
-        json!({"kind": "vault", "key": {"vault_ref": "second"}}),
-    );
-    for (user, id) in [(a, "first"), (b, "second")] {
-        let (reads, mut observed) = tokio::sync::mpsc::unbounded_channel();
-        let vault = crate::vault::Vault::new(Arc::new(VaultReads(reads)));
-        super::register_vault_keys(&UserTier::from_managed(user), &vault);
-        vault.start();
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
-                .await
-                .expect("starting the vault prefetched the stored credential")
-                .as_deref(),
-            Some(id)
+fn key_ref(id: &str) -> Value {
+    json!({"kind": "vault", "key": {"vault_ref": id}})
+}
+
+async fn assert_only_remote_prefetches(group: &str, remote: &str) {
+    for provider in ["synapse", "off", remote] {
+        let [a, b] = field_pair(
+            &json!({(group): {"provider": provider}}),
+            &format!("/{group}/api_key"),
+            key_ref("first"),
+            key_ref("second"),
         );
+        for (user, id) in [(a, "first"), (b, "second")] {
+            let (reads, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let vault = crate::vault::Vault::new(Arc::new(VaultReads(reads)));
+            super::register_vault_keys(Some(&UserTier::from_managed(user)), &vault);
+            vault.start();
+            if provider == remote {
+                assert_eq!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
+                        .await
+                        .expect(
+                            "starting with a remote provider must prefetch the stored credential"
+                        )
+                        .as_deref(),
+                    Some(id)
+                );
+            } else {
+                tokio::task::yield_now().await;
+                assert!(
+                    observed.try_recv().is_err(),
+                    "/{group}/api_key must not trigger a vault read for {provider}"
+                );
+            }
+        }
     }
-    assert_hidden_hint_absent(group, "api_key");
+    assert_remote_mark(group, "api_key", remote);
 }
 
-#[tokio::test]
-async fn embedding_api_key_changes_prefetch_on_the_local_engine() {
-    assert_unused_key_still_prefetches("embedding").await;
+#[tokio::test(start_paused = true)]
+async fn embedding_api_key_only_prefetches_for_the_remote_provider() {
+    assert_only_remote_prefetches("embedding", "openai-compatible").await;
 }
 
-#[tokio::test]
-async fn rerank_api_key_changes_prefetch_on_the_local_engine() {
-    assert_unused_key_still_prefetches("rerank_backend").await;
+#[tokio::test(start_paused = true)]
+async fn rerank_api_key_only_prefetches_for_the_remote_provider() {
+    assert_only_remote_prefetches("rerank_backend", "remote").await;
+}
+
+fn vault_id(key: Option<&crate::vault::ApiKey>) -> Option<&str> {
+    match key {
+        Some(crate::vault::ApiKey::Vault(held)) => Some(held.id()),
+        _ => None,
+    }
+}
+
+#[test]
+fn eligible_keys_follow_user_provider_and_cover_every_built_provider() {
+    use std::collections::BTreeSet;
+
+    let vault = crate::vault::Vault::none();
+    for embedding in [
+        Value::Null,
+        json!("synapse"),
+        json!("local"),
+        json!("off"),
+        json!("openai-compatible"),
+        json!("unknown"),
+    ] {
+        for rerank in [
+            Value::Null,
+            json!("synapse"),
+            json!("off"),
+            json!("remote"),
+            json!("unknown"),
+        ] {
+            for embedding_id in [None, Some("shared-id"), Some("embedding-id")] {
+                for rerank_id in [None, Some("shared-id"), Some("reranker-id")] {
+                    for model in [None, Some("user-model")] {
+                        let key =
+                            |id: Option<&str>| id.map_or_else(|| json!({"kind": "none"}), key_ref);
+                        let user = UserTier::from_managed(json!({
+                            "embedding": {"provider": embedding, "endpoint": "https://embedding.example", "model": model, "api_key": key(embedding_id)},
+                            "rerank_backend": {"provider": rerank, "endpoint": "https://rerank.example", "api_key": key(rerank_id)},
+                        }));
+                        let expected: BTreeSet<_> = [
+                            embedding_id.filter(|_| embedding == "openai-compatible"),
+                            rerank_id.filter(|_| rerank == "remote"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(str::to_owned)
+                        .collect();
+                        super::register_vault_keys(Some(&user), &vault);
+                        let eligible = vault.eligible_ids();
+                        assert_eq!(
+                            eligible, expected,
+                            "eligible ids must follow only the user provider selectors"
+                        );
+                        for project in [
+                            json!({}),
+                            json!({"embedding": {"provider": "openai-compatible", "model": "project-model"}, "rerank_backend": {"provider": "remote"}}),
+                            json!({"embedding": {"model": "project-model", "api_key": "project-text"}}),
+                            json!({"embedding": {"model": "project-model", "api_key": ""}, "rerank": {"enabled": false}}),
+                        ] {
+                            let project = UserTier::from_managed(project);
+                            let built = super::resolve_layers(
+                                Some(user.value()),
+                                &[project.value()],
+                                "test/test",
+                                100_000,
+                                &vault,
+                            );
+                            let embedding_key = built
+                                .embedding
+                                .as_ref()
+                                .and_then(|provider| vault_id(provider.api_key_for_test()));
+                            let rerank_key = match &built.rerank {
+                                Reranker::Remote(remote) => vault_id(remote.api_key.as_ref()),
+                                _ => None,
+                            };
+                            assert!(
+                                embedding_key
+                                    .is_none_or(|id| embedding == "openai-compatible"
+                                        && eligible.contains(id)),
+                                "the built embedding provider must hold only an eligible user key"
+                            );
+                            assert!(
+                                rerank_key
+                                    .is_none_or(|id| rerank == "remote" && eligible.contains(id)),
+                                "the built reranker must hold only an eligible user key"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

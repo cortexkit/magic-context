@@ -30,8 +30,10 @@
 //! or `Debug` output, and it lives in buffers that are wiped when dropped.
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use cortexkit_claustrum_client::{
@@ -144,9 +146,8 @@ pub trait Source: Send + Sync {
     ) -> Result<(), ReadError>;
 }
 
-/// The vault credentials ck-mc's settings name, each held once for the
-/// whole process. Settings build their providers again for every session
-/// and pass, so the keys live here rather than in a provider.
+/// The vault credentials eligible under the current user settings. Each id
+/// shares one key across all providers until it leaves the eligible set.
 pub struct Vault {
     source: Option<Arc<dyn Source>>,
     timing: Timing,
@@ -204,37 +205,56 @@ impl Vault {
         inner.runtime = Some(runtime);
     }
 
-    /// The key held for `credential_id`, recorded the first time it is
-    /// named (and read from then on, once the vault has started).
-    pub(crate) fn key(&self, credential_id: &str) -> Arc<HeldKey> {
+    /// Replace the eligible set without disturbing a key still named, even
+    /// if it moved from one provider to the other.
+    pub(crate) fn replace_keys(&self, ids: [Option<&str>; 2]) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(key) = inner.keys.get(credential_id) {
-            return Arc::clone(key);
-        }
-        let key = Arc::new(HeldKey {
-            id: credential_id.to_owned(),
-            source: self.source.clone(),
-            state: Mutex::default(),
-            reading: tokio::sync::Mutex::new(()),
+        inner.keys.retain(|id, key| {
+            let keep = ids.contains(&Some(id.as_str()));
+            if !keep {
+                key.revoke();
+            }
+            keep
         });
-        if let Some(runtime) = &inner.runtime {
-            spawn_reads(runtime, Arc::clone(&key), self.timing);
+        for id in ids.into_iter().flatten() {
+            if inner.keys.contains_key(id) {
+                continue;
+            }
+            let key = Arc::new(HeldKey::new(id, self.source.clone(), false));
+            if let Some(runtime) = &inner.runtime {
+                spawn_reads(runtime, Arc::clone(&key), self.timing);
+            }
+            inner.keys.insert(id.to_owned(), key);
         }
-        inner
+    }
+
+    /// A snapshot resolved before an apply can ask for its old key after
+    /// the apply. Only user settings can make an id eligible again.
+    pub(crate) fn key(&self, credential_id: &str) -> Arc<HeldKey> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .keys
-            .insert(credential_id.to_owned(), Arc::clone(&key));
-        key
+            .get(credential_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(HeldKey::new(credential_id, None, true)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eligible_ids(&self) -> std::collections::BTreeSet<String> {
+        self.inner.lock().unwrap().keys.keys().cloned().collect()
     }
 }
 
 /// Read `key` now, then again every `timing.refresh`, or sooner with backoff
-/// while the vault cannot answer. The task lives as long as the process.
+/// while the vault cannot answer. A revoked key stops at its next wake.
 fn spawn_reads(runtime: &tokio::runtime::Handle, key: Arc<HeldKey>, timing: Timing) {
     runtime.spawn(async move {
         let mut retry = timing.retry_first;
         loop {
             let wait = match key.read().await {
-                Err(error) if error.kind == ReadErrorKind::Unavailable => {
+                None => return,
+                Some(Err(error)) if error.kind == ReadErrorKind::Unavailable => {
                     let wait = retry;
                     retry = (retry * 2).min(timing.retry_longest);
                     wait
@@ -269,6 +289,7 @@ impl std::fmt::Debug for HeldKey {
 
 #[derive(Default)]
 struct KeyState {
+    revoked: bool,
     held: Option<Credential>,
     /// The problem logged last, so each is logged once until it changes.
     problem: Option<ReadError>,
@@ -278,6 +299,47 @@ struct KeyState {
 }
 
 impl HeldKey {
+    fn new(id: &str, source: Option<Arc<dyn Source>>, revoked: bool) -> Self {
+        Self {
+            id: id.to_owned(),
+            source,
+            state: Mutex::new(KeyState {
+                revoked,
+                ..KeyState::default()
+            }),
+            reading: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn revoke(&self) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = KeyState {
+            revoked: true,
+            ..KeyState::default()
+        };
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revoked
+    }
+
+    /// An earlier check alone would let a concurrent apply revoke the key
+    /// before the next poll starts the RPC. Never hold the lock between polls.
+    async fn while_live<F: Future>(&self, future: F) -> Option<F::Output> {
+        let mut future = pin!(future);
+        poll_fn(|cx| {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.revoked {
+                Poll::Ready(None)
+            } else {
+                future.as_mut().poll(cx).map(Some)
+            }
+        })
+        .await
+    }
+
     /// The credential id the setting names.
     pub fn id(&self) -> &str {
         &self.id
@@ -298,7 +360,7 @@ impl HeldKey {
     }
 
     /// Read the credential from the vault now and keep what the vault says.
-    async fn read(&self) -> Result<(), ReadError> {
+    async fn read(&self) -> Option<Result<(), ReadError>> {
         let _one_read = self.reading.lock().await;
         self.read_now().await
     }
@@ -316,9 +378,9 @@ impl HeldKey {
         }
     }
 
-    async fn read_now(&self) -> Result<(), ReadError> {
+    async fn read_now(&self) -> Option<Result<(), ReadError>> {
         let result = match &self.source {
-            Some(source) => source.read(&self.id).await,
+            Some(source) => self.while_live(source.read(&self.id)).await?,
             None => Err(ReadError::unavailable(
                 "no_vault",
                 "ck-mc has no vault connection in this process",
@@ -327,9 +389,12 @@ impl HeldKey {
         self.keep(result)
     }
 
-    fn keep(&self, result: Result<Credential, ReadError>) -> Result<(), ReadError> {
+    fn keep(&self, result: Result<Credential, ReadError>) -> Option<Result<(), ReadError>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match result {
+        if state.revoked {
+            return None;
+        }
+        Some(match result {
             Ok(credential) => {
                 let new_version = state
                     .held
@@ -361,7 +426,7 @@ impl HeldKey {
                 }
                 Err(error)
             }
-        }
+        })
     }
 
     /// The provider refused `used`, a key read again after a first refusal.
@@ -374,7 +439,7 @@ impl HeldKey {
         };
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.refused_version.as_deref() == Some(version) {
+            if state.revoked || state.refused_version.as_deref() == Some(version) {
                 return;
             }
             state.refused_version = Some(version.to_owned());
@@ -385,7 +450,10 @@ impl HeldKey {
             "ck-mc: the provider refused the API key again after a fresh read; ck-mc reports it to the vault, which marks it for renewal, and sends that version no more"
         );
         if let Some(source) = &self.source {
-            if let Err(error) = source.report_auth_failure(&self.id, version, 401).await {
+            if let Some(Err(error)) = self
+                .while_live(source.report_auth_failure(&self.id, version, 401))
+                .await
+            {
                 tracing::warn!(
                     credential_id = %self.id,
                     %error,
@@ -529,14 +597,21 @@ where
         return Keyed::Unauthorized;
     };
     held.read_after_refusal(&used).await;
+    let refused_or_revoked = || {
+        if held.is_revoked() {
+            Keyed::NoKey
+        } else {
+            Keyed::Unauthorized
+        }
+    };
     let Some(fresh) = held.current() else {
-        return Keyed::Unauthorized;
+        return refused_or_revoked();
     };
     match send(Some(fresh.clone())).await {
         Sent::Answered(answer) => Keyed::Answered(answer),
         Sent::Unauthorized => {
             held.report_refused(&fresh).await;
-            Keyed::Unauthorized
+            refused_or_revoked()
         }
     }
 }

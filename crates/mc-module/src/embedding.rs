@@ -105,6 +105,10 @@ pub(crate) enum SearchFailure {
     Failed,
 }
 
+pub(crate) fn remote_selected(embedding: &Value) -> bool {
+    embedding["provider"].as_str() == Some("openai-compatible")
+}
+
 impl Provider {
     /// The provider from the two configuration tiers, or `None` when search
     /// has no embedding. The user tier arrives with `{env:}`/`{file:}`
@@ -130,10 +134,12 @@ impl Provider {
         let mut merged = json!({"provider": "local"});
         merge(&mut merged, &user["embedding"], &USER_KEYS);
         merge(&mut merged, &project["embedding"], &PROJECT_KEYS);
-        match merged["provider"].as_str() {
-            Some("openai-compatible") => Http::from_merged(&merged, user, project, vault)
+        if remote_selected(&merged) {
+            return Http::from_merged(&merged, user, project, vault)
                 .map(|http| Some(Self::Http(Box::new(http))))
-                .ok_or(InvalidRemoteConfiguration),
+                .ok_or(InvalidRemoteConfiguration);
+        }
+        match merged["provider"].as_str() {
             Some("synapse" | "local") => Ok(Some(Self::Synapse(synapse::Synapse::new(
                 user["embedding"]["module"]
                     .as_str()

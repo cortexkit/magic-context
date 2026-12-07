@@ -52,6 +52,7 @@ async fn unavailable_vault_preserves_held_key_and_uses_backoff() {
             starts_with_key: true,
         });
         let vault = Vault::new(source.clone());
+        vault.replace_keys([Some(ID), None]);
         let key = vault.key(ID);
         vault.start();
         tokio::task::yield_now().await;
@@ -74,10 +75,15 @@ async fn credential_and_request_defect_refusals_withdraw_held_keys() {
             error,
             starts_with_key: true,
         });
-        let key = Vault::new(source).key(ID);
-        key.read().await.unwrap();
+        let vault = Vault::new(source);
+        vault.replace_keys([Some(ID), None]);
+        let key = vault.key(ID);
+        key.read().await.unwrap().unwrap();
         assert!(key.current().is_some());
-        assert_eq!(key.read().await.unwrap_err().kind, ReadErrorKind::Refused);
+        assert_eq!(
+            key.read().await.unwrap().unwrap_err().kind,
+            ReadErrorKind::Refused
+        );
         assert!(key.current().is_none());
     }
 }
@@ -98,8 +104,10 @@ async fn an_initial_vault_error_leaves_requests_without_a_key() {
             error,
             starts_with_key: false,
         });
-        let key = Vault::new(source).key(ID);
-        assert_eq!(key.read().await.unwrap_err().kind, kind);
+        let vault = Vault::new(source);
+        vault.replace_keys([Some(ID), None]);
+        let key = vault.key(ID);
+        assert_eq!(key.read().await.unwrap().unwrap_err().kind, kind);
         let result: Keyed<()> = send_with_key(Some(&ApiKey::Vault(key)), |_| async {
             panic!("the request must not be sent without the vault key")
         })
