@@ -103,15 +103,24 @@ async fn served(
     channel: u16,
     body: &[u8],
 ) -> Option<Result<Value, (String, String)>> {
-    Some(match handler.routed(channel, body).await? {
-        HandlerOutcome::Response(bytes) => {
-            let reply: Value = serde_json::from_slice(&bytes).unwrap();
-            Ok(reply.get("result").cloned().unwrap_or(reply))
-        }
-        HandlerOutcome::Error { code, message }
-        | HandlerOutcome::ErrorWithDetail { code, message, .. } => Err((code, message)),
-        _ => panic!("the consumer route answered with neither a result nor a refusal"),
-    })
+    Some(
+        match handler
+            .routed(
+                channel,
+                body,
+                crate::user_commands::delete_approval::Check::NoRoute,
+            )
+            .await?
+        {
+            HandlerOutcome::Response(bytes) => {
+                let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                Ok(reply.get("result").cloned().unwrap_or(reply))
+            }
+            HandlerOutcome::Error { code, message }
+            | HandlerOutcome::ErrorWithDetail { code, message, .. } => Err((code, message)),
+            _ => panic!("the consumer route answered with neither a result nor a refusal"),
+        },
+    )
 }
 
 #[tokio::test]
