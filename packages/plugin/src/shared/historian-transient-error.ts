@@ -1,10 +1,9 @@
 import {
     detectOverflow,
-    isProviderSizeRefusal,
     plainTextLeadingStatus,
 } from "../features/magic-context/overflow-detection";
-import { hiddenProviderFailure } from "./hidden-provider-failure";
-import { isRecord } from "./record-type-guard";
+import { hiddenProviderFailure, hiddenTerminalFailure } from "./hidden-provider-failure";
+import { isHostTimeoutError } from "./model-suggestion-retry";
 
 /**
  * Decide whether a failed historian prompt is worth retrying on the same model.
@@ -17,44 +16,42 @@ import { isRecord } from "./record-type-guard";
  *
  * Shared by the OpenCode and Pi historian runners so both classify alike.
  */
-const NON_TRANSIENT_PATTERN =
-    /(?<![a-z])(?:invalid[ _]request|bad[ _]request|unauthori[sz]ed|forbidden|authentication|authenticate|authorization|o?auth)(?![a-z])|(?:^| )400(?!\d)/;
+const NON_TRANSIENT_WORDS =
+    /(?<![a-z])(?:invalid[ _]request|bad[ _]request|unauthori[sz]ed|forbidden|authentication|authenticate|authorization|o?auth)(?![a-z])/i;
+const NON_TRANSIENT_STATUS_TEXT = /(?:^| )400(?!\d)/;
 
-const TRANSIENT_PATTERN =
-    /(?<!\d)(?:429|500|502|503)(?!\d)|rate[ _]limit|timeout|econnreset|etimedout|overloaded/;
-
-const TRANSIENT_PROVIDER_WORDS = /rate[ _.-]?limit|timeout|econnreset|etimedout|overloaded/i;
+const TRANSIENT_STATUS_TEXT = /(?<!\d)(?:429|500|502|503)(?!\d)/;
+const TRANSIENT_PROVIDER_WORDS = /rate[ _]limit|timeout|econnreset|etimedout|overloaded/i;
 const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503]);
 
 export function isTransientHistorianPromptError(message: string): boolean {
-    const normalized = message.toLowerCase();
-    if (NON_TRANSIENT_PATTERN.test(normalized)) return false;
-    return TRANSIENT_PATTERN.test(normalized);
+    if (NON_TRANSIENT_WORDS.test(message) || NON_TRANSIENT_STATUS_TEXT.test(message)) return false;
+    return TRANSIENT_STATUS_TEXT.test(message) || TRANSIENT_PROVIDER_WORDS.test(message);
 }
 
 /** Read the OpenCode 2 provider error separately from the host's diagnostic context. */
 export function isTransientHiddenHistorianFailure(error: unknown): boolean {
-    const raw = isRecord(error) ? (error.hostError ?? error.cause ?? error) : error;
-    const { status, kinds, message = "" } = hiddenProviderFailure(raw);
+    // The host's request timer can fire while the child is still running.
+    if (isHostTimeoutError(error)) return false;
+    const failure = hiddenTerminalFailure(error) ?? hiddenProviderFailure(error);
+    const { status, kinds, messages } = failure;
     const labels = kinds.join(" ");
     // A provider can report a context refusal under a generic status or mention a
     // retry-like code in its prose. Neither changes the rejected prompt's size.
     if (
         kinds.some((kind) => /(?:^|[.])context[-_.]?overflow(?:error)?$/i.test(kind)) ||
-        detectOverflow(labels).isOverflow ||
-        isProviderSizeRefusal(message)
+        detectOverflow(error).isOverflow
     )
         return false;
-    const http = status ?? plainTextLeadingStatus(message);
-    if (NON_TRANSIENT_PATTERN.test(labels.toLowerCase())) return false;
+    const http = status ?? messages.map(plainTextLeadingStatus).find((code) => code !== undefined);
+    if (NON_TRANSIENT_WORDS.test(labels)) return false;
     if (http !== undefined) {
         if (TRANSIENT_HTTP_STATUSES.has(http)) return true;
-        if (http < 500) return false;
+        if (http < 500 && http !== 408) return false;
     }
-    if (TRANSIENT_PROVIDER_WORDS.test(labels)) return true;
+    if (messages.some((text) => NON_TRANSIENT_WORDS.test(text))) return false;
     return (
-        http === undefined &&
-        !NON_TRANSIENT_PATTERN.test(message.toLowerCase()) &&
-        TRANSIENT_PROVIDER_WORDS.test(message)
+        TRANSIENT_PROVIDER_WORDS.test(labels) ||
+        messages.some((text) => TRANSIENT_PROVIDER_WORDS.test(text))
     );
 }

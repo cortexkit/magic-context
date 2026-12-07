@@ -30,6 +30,7 @@ import { teardownChildSession } from "../../shared/child-session-teardown";
 import { getMagicContextHistorianSessionDir } from "../../shared/data-path";
 import { describeError, getErrorMessage } from "../../shared/error-message";
 import { hiddenModelCooldowns, selectHiddenModelStart } from "../../shared/hidden-model-cooldown";
+import { hiddenTerminalFailureLogFields } from "../../shared/hidden-provider-failure";
 import { rememberV1HiddenRun } from "../../shared/hidden-zen-read";
 import {
     isTransientHiddenHistorianFailure,
@@ -992,7 +993,7 @@ async function runHistorianPrompt(args: {
                 const errorMsg = getErrorMessage(error);
                 shared.sessionLog(
                     parentSessionId,
-                    `historian: prompt attempt ${retryIndex + 1} failed: ${errorMsg}`,
+                    `historian: prompt attempt ${retryIndex + 1} failed:${hiddenTerminalFailureLogFields(error)} ${errorMsg}`,
                 );
                 // Setup can also refuse when too little time remains to send the prompt.
                 // Neither case is a transient provider error, even if the text says "timeout".
@@ -1012,7 +1013,7 @@ async function runHistorianPrompt(args: {
                 const backoffMs = getHistorianRetryBackoffMs(retryIndex);
                 shared.sessionLog(
                     parentSessionId,
-                    `historian retry ${retryIndex + 1}/${MAX_HISTORIAN_RETRIES} after ${backoffMs}ms: ${errorMsg}`,
+                    `historian retry ${retryIndex + 1}/${MAX_HISTORIAN_RETRIES} after ${backoffMs}ms:${hiddenTerminalFailureLogFields(error)} ${errorMsg}`,
                 );
                 await sleep(backoffMs);
             }
@@ -1090,7 +1091,7 @@ async function runHistorianPrompt(args: {
         const desc = describeError(modelError);
         shared.sessionLog(
             parentSessionId,
-            `historian prompt failed: ${desc.brief} promptLength=${prompt.length}${desc.stackHead ? ` stackHead="${desc.stackHead}"` : ""}`,
+            `historian prompt failed:${hiddenTerminalFailureLogFields(modelError)} ${desc.brief} promptLength=${prompt.length}${desc.stackHead ? ` stackHead="${desc.stackHead}"` : ""}`,
         );
         recordInvocation({
             status: failedInvocationStatus(modelError),

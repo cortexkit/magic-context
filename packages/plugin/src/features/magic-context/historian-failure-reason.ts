@@ -1,3 +1,5 @@
+import { hiddenTerminalFailure } from "../../shared/hidden-provider-failure";
+
 const MAX_HISTORIAN_FAILURE_REASON_LENGTH = 512;
 
 const KNOWN_PROVIDER_ERROR_TYPES = [
@@ -38,12 +40,16 @@ export function externalHistorianFailureReason(
         typeof error === "object" && error !== null
             ? (error as Record<string, unknown>)
             : undefined;
-    const message =
-        typeof error === "string"
-            ? error
-            : typeof record?.message === "string"
-              ? record.message
-              : String(error ?? "");
+    const terminal = hiddenTerminalFailure(error);
+    // Keep the provider's fields delimited, as in the original host JSON. The
+    // display text "provider.error: 400 tokens" does not establish an HTTP 400.
+    const message = terminal
+        ? JSON.stringify({ kinds: terminal.kinds, messages: terminal.messages })
+        : typeof error === "string"
+          ? error
+          : typeof record?.message === "string"
+            ? record.message
+            : String(error ?? "");
     const normalized = message.toLowerCase();
     const dataRecord =
         typeof record?.data === "object" && record.data !== null
