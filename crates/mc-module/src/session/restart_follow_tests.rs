@@ -710,7 +710,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             build_move_hold, command_answers, wrapup_target, wrapup_retry, wrapup_timer_ready,
             wrapup_charged_retry, summarizer_status, wrapup_attempt, app,
             app_decisions, app_decisions_revision, app_decisions_unsaved, app_cause, key,
-            features, preset, reminder_counter, reminder_records, render_failed, conditions, limits,
+            features, preset, reminder_counter, reminder_records, reminder_status_log, render_failed, conditions, limits,
             window_over_budget, child_harness, view_anchor, warned_no_prompt, threshold,
             surface_tokens, notes, index, search_dirty_from,
             search_reconcile_from, scan_counts, due_window, legacy_summary_scan, index_ready,

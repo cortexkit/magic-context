@@ -919,6 +919,13 @@ impl RunnerClient for SubcRunnerClient {
             .await
     }
 
+    fn runner_connection_epoch(&self) -> u64 {
+        self.consumer
+            .cell
+            .get()
+            .map_or(0, |consumer| consumer.current_epoch())
+    }
+
     async fn clock_note_delivery(
         &self,
         session: &SessionRef,

@@ -45,6 +45,7 @@ impl Session {
                 .unwrap_or(crate::catalog::Preset::Head),
             reminder_counter: 0,
             reminder_records: Default::default(),
+            reminder_status_log: Default::default(),
             render_failed: Default::default(),
             conditions: conditions_of(request),
             limits: crate::reads::Limits::from_setup(request.limits.as_ref()),

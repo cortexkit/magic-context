@@ -6,9 +6,13 @@ use cortexkit_role_llm_runner::send::{delivered_as, states, Delivered};
 use serde_json::json;
 use std::time::Duration;
 
+#[path = "reminder_followup_tests.rs"]
+mod reminder_followup_tests;
+
 const T0: u64 = 1_795_042_320_000;
 const DEADLINE: u64 = T0 + 1_800_000;
 
+#[derive(Clone)]
 pub(super) enum StatusReply {
     Reply(Box<Result<SendReply, ClientError>>),
     Hold,
@@ -275,7 +279,11 @@ async fn assert_unread(reply: Result<SendReply, ClientError>, name: &str) {
                         assert_ne!(before, after, "the ceiling advanced the ordinary cadence");
                         assert!(!session.nudges.ceiling_sent);
                         assert!(Kind::Ordinary.record(&session).is_null());
-                        assert_eq!(session.nudges.last_fire_turn, Some(1), "a suppressed ordinary send must not roll back its cadence with the ceiling");
+                        assert_eq!(
+                            session.nudges.cadence(),
+                            before,
+                            "restore the ordinary cadence the ceiling advanced"
+                        );
                     }
                     Kind::Keep => assert!(!session.keep_requested),
                 }
@@ -296,21 +304,58 @@ async fn reminder_expiry_superseded() {
 
 #[tokio::test]
 async fn reminder_expiry_retracted() {
-    assert_unread(
-        Err(ClientError::refused("send_retracted", "withdrawn")),
-        "retracted",
-    )
-    .await;
+    for kind in Kind::ALL {
+        let (mut session, client, settings, clock) = session_on(kind, true);
+        let id = first_send(kind, &mut session, &client, &settings).await;
+        clock.set(DEADLINE + 1);
+        status(
+            &client,
+            Err(ClientError::refused("send_retracted", "withdrawn")),
+        );
+        kind.pass(&mut session, &client, &settings, true).await;
+        assert_eq!(
+            kind.record(&session)["fate"],
+            "delivered",
+            "{kind:?}: do not override retraction"
+        );
+        clock.set(DEADLINE + 1_800_001);
+        kind.pass(&mut session, &client, &settings, true).await;
+        assert_eq!(*client.status_calls.lock().unwrap(), [id]);
+        assert_eq!(kind.sent(&client).len(), 1);
+    }
 }
 
 #[tokio::test]
 async fn reminder_expiry_pending_after_deadline() {
-    assert_unread(
-        Ok(SendReply::new(states::PENDING).with_submission_id("submission-not-send-id")),
-        "pending",
-    )
-    .await;
-    assert_unread(Ok(receipt(delivered_as::PENDING)), "pending receipt").await;
+    for kind in Kind::ALL {
+        for reply in [
+            SendReply::new(states::PENDING).with_submission_id("submission-not-send-id"),
+            receipt(delivered_as::PENDING),
+        ] {
+            let (mut session, client, settings, clock) = session_on(kind, true);
+            let id = first_send(kind, &mut session, &client, &settings).await;
+            clock.set(DEADLINE + 1);
+            status(&client, Ok(reply));
+            kind.pass(&mut session, &client, &settings, true).await;
+            assert_eq!(
+                kind.record(&session)["fate"],
+                "unknown",
+                "{kind:?}: pending is neither final nor proof of non-delivery"
+            );
+            assert_eq!(kind.sent(&client).len(), 1);
+            clock.set(DEADLINE + 1_800_000);
+            status(&client, Ok(SendReply::new(states::EXPIRED)));
+            kind.pass(&mut session, &client, &settings, true).await;
+            assert_eq!(
+                client.status_calls.lock().unwrap().as_slice(),
+                std::slice::from_ref(&id)
+            );
+            clock.set(DEADLINE + 1_800_001);
+            kind.pass(&mut session, &client, &settings, true).await;
+            assert_eq!(*client.status_calls.lock().unwrap(), [id.clone(), id]);
+            assert_eq!(kind.sent(&client).len(), 2);
+        }
+    }
 }
 
 #[tokio::test]
@@ -325,50 +370,54 @@ async fn reminder_expiry_unknown_send_is_unread() {
 #[tokio::test(start_paused = true)]
 async fn reminder_expiry_status_misses_are_retried_without_repeating_the_log() {
     for kind in Kind::ALL {
-        let (mut session, client, settings, clock) = session_on(kind, true);
-        let id = first_send(kind, &mut session, &client, &settings).await;
-        let record = kind.record(&session);
-        let cadence = session.nudges.clone();
-        let keep_requested = session.keep_requested;
-        clock.set(DEADLINE + 1);
-        let (_, logs) = crate::test_log::logged_async(async {
-            for (attempt, reply) in [
-                StatusReply::reply(Err(ClientError::new("connection lost"))),
-                StatusReply::reply(Err(ClientError::refused("not_permitted", "blocked"))),
-                StatusReply::reply(Err(ClientError::unanswered("reply may have been lost"))),
-                StatusReply::reply(Ok(SendReply::new("future-state"))),
-                StatusReply::reply(Ok(receipt("future-receipt"))),
-                StatusReply::Hold,
-                StatusReply::Hold,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                client.status_replies.lock().unwrap().push_back(reply);
-                kind.pass(&mut session, &client, &settings, true).await;
-                assert_eq!(
-                    *client.status_calls.lock().unwrap(),
-                    vec![id.clone(); attempt + 1]
-                );
-                assert_eq!(
-                    kind.record(&session),
-                    record,
-                    "{kind:?}: keep the record when the lookup fails"
-                );
-                assert_eq!(session.nudges, cadence);
-                assert_eq!(session.keep_requested, keep_requested);
-                assert_eq!(kind.sent(&client).len(), 1);
-            }
-        })
-        .await;
-        assert_eq!(
-            logs.matches("reminder delivery status is unknown").count(),
-            1,
-            "{kind:?}: {logs}"
-        );
-        status(&client, Ok(SendReply::new(states::EXPIRED)));
-        kind.pass(&mut session, &client, &settings, true).await;
-        assert_eq!(kind.sent(&client).len(), 2);
+        for reply in [
+            StatusReply::reply(Err(ClientError::new("connection lost"))),
+            StatusReply::reply(Err(ClientError::refused("not_permitted", "blocked"))),
+            StatusReply::reply(Err(ClientError::unanswered("reply may have been lost"))),
+            StatusReply::reply(Ok(SendReply::new("future-state"))),
+            StatusReply::reply(Ok(receipt("future-receipt"))),
+            StatusReply::Hold,
+        ] {
+            let (mut session, client, settings, clock) = session_on(kind, true);
+            let id = first_send(kind, &mut session, &client, &settings).await;
+            let cadence = session.nudges.clone();
+            let keep_requested = session.keep_requested;
+            let (_, logs) = crate::test_log::logged_async(async {
+                for attempt in 0..2 {
+                    clock.set(DEADLINE + 1 + attempt as u64 * 1_800_000);
+                    client
+                        .status_replies
+                        .lock()
+                        .unwrap()
+                        .push_back(reply.clone());
+                    kind.pass(&mut session, &client, &settings, true).await;
+                    assert_eq!(
+                        *client.status_calls.lock().unwrap(),
+                        vec![id.clone(); attempt + 1]
+                    );
+                    let record = kind.record(&session);
+                    assert_eq!(
+                        record["send_id"], id,
+                        "{kind:?}: keep the record when the lookup fails"
+                    );
+                    assert_eq!(record["expires_at_ms"], DEADLINE);
+                    assert_eq!(record["fate"], "unknown");
+                    assert_eq!(session.nudges, cadence);
+                    assert_eq!(session.keep_requested, keep_requested);
+                    assert_eq!(kind.sent(&client).len(), 1);
+                }
+            })
+            .await;
+            assert_eq!(
+                logs.matches("reminder delivery status is unknown").count(),
+                1,
+                "{kind:?}: {logs}"
+            );
+            clock.set(DEADLINE + 3_600_001);
+            status(&client, Ok(SendReply::new(states::EXPIRED)));
+            kind.pass(&mut session, &client, &settings, true).await;
+            assert_eq!(kind.sent(&client).len(), 2);
+        }
     }
 }
 

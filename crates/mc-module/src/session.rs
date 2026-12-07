@@ -336,6 +336,7 @@ pub struct Session {
     /// The `ctx_reduce` reminders' cadence.
     nudges: crate::nudges::State,
     reminder_records: ReminderRecords,
+    reminder_status_log: reminders::StatusLog,
     reduce_reminder_plan: reminders::ReduceReminderPlan,
     /// When the session last got a clock note, and whether its plan refused
     /// one ([`crate::clock_note`]).

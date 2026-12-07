@@ -148,6 +148,11 @@ The rehearsal works on a second disposable copy. Its read-only pass checks the s
 - The pre-check accepts removing a row and inserting an equal number between the two matching boundary ids that pin the range (one from the summary and one from its neighbour): no surviving summarized message is lost, but the inserted rows are covered by a summary that never summarized them.
 - The legacy renumbering path that keeps the chat key and message ids, which no public move reaches, heals a missing end id to the highest covered row, which can be an added results row.
 
+## Reminder limits
+
+- The module keeps only the last send of each reminder kind, so an ordinary reminder that was superseded while queued can be lost when its replacement also expires unread.
+- Rolling back to a build without reminder tracking discards the send records when it saves the session, so reminders already recorded as sent are no longer checked or retried on expiry.
+
 ## Testing and placing
 
 - `cargo test -p mc-module` runs the unit tests and the scenario suite (`tests/scenarios/`), which drives whole sessions against the mock runner.

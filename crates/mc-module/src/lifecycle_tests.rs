@@ -238,6 +238,8 @@ struct Client {
     status_calls: Mutex<Vec<String>>,
     status_replies: Mutex<VecDeque<reminder_expiry_tests::StatusReply>>,
     status_started: tokio::sync::Notify,
+    status_epoch: std::sync::atomic::AtomicU64,
+    before_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     read_token_family: Option<String>,
 }
 
@@ -252,7 +254,7 @@ impl RunnerClient for Client {
     }
     async fn notice_keep(&self, session: &SessionRef) -> bool {
         self.capabilities
-            .notice_keep(&session.runner, 1, async {
+            .notice_keep(&session.runner, self.runner_connection_epoch(), async {
                 self.descriptions
                     .lock()
                     .unwrap()
@@ -263,7 +265,7 @@ impl RunnerClient for Client {
     }
     async fn turn_system_cleared(&self, session: &SessionRef) -> bool {
         self.capabilities
-            .turn_system_cleared(&session.runner, 1, async {
+            .turn_system_cleared(&session.runner, self.runner_connection_epoch(), async {
                 self.descriptions
                     .lock()
                     .unwrap()
@@ -274,7 +276,7 @@ impl RunnerClient for Client {
     }
     async fn send_status_available(&self, session: &SessionRef) -> Option<bool> {
         self.capabilities
-            .send_status(&session.runner, 1, async {
+            .send_status(&session.runner, self.runner_connection_epoch(), async {
                 self.descriptions
                     .lock()
                     .unwrap()
@@ -283,12 +285,15 @@ impl RunnerClient for Client {
             })
             .await
     }
+    fn runner_connection_epoch(&self) -> u64 {
+        1 + self.status_epoch.load(std::sync::atomic::Ordering::Relaxed)
+    }
     async fn clock_note_delivery(
         &self,
         session: &SessionRef,
     ) -> Option<Vec<cortexkit_role_llm_runner::delivery_order::Mode>> {
         self.capabilities
-            .clock_note_delivery(&session.runner, 1, async {
+            .clock_note_delivery(&session.runner, self.runner_connection_epoch(), async {
                 self.descriptions
                     .lock()
                     .unwrap()
@@ -375,6 +380,10 @@ impl RunnerClient for Client {
         _: &SessionRef,
         request: SendRequest,
     ) -> Result<SendReply, crate::client::ClientError> {
+        let before_send = self.before_send.lock().unwrap().take();
+        if let Some(before_send) = before_send {
+            before_send();
+        }
         self.sent.lock().unwrap().push(request);
         match self.send_refusals.lock().unwrap().pop_front() {
             Some(refusal) => Err(refusal),

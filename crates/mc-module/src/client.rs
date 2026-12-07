@@ -148,6 +148,10 @@ pub trait RunnerClient: Send + Sync + 'static {
     ) -> impl Future<Output = Option<bool>> + Send {
         async { Some(false) }
     }
+    /// Connection generation for rate-limiting reminder status diagnostics.
+    fn runner_connection_epoch(&self) -> u64 {
+        0
+    }
     /// The delivery order of a clock note for this session's runner, or
     /// `None` when the runner does not render datetime templates and so gets
     /// no note ([`crate::clock_note`]). Discovery failure sends none.
