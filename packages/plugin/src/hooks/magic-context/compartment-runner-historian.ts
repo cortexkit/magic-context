@@ -31,7 +31,10 @@ import { getMagicContextHistorianSessionDir } from "../../shared/data-path";
 import { describeError, getErrorMessage } from "../../shared/error-message";
 import { hiddenModelCooldowns, selectHiddenModelStart } from "../../shared/hidden-model-cooldown";
 import { rememberV1HiddenRun } from "../../shared/hidden-zen-read";
-import { isTransientHistorianPromptError } from "../../shared/historian-transient-error";
+import {
+    isTransientHiddenHistorianFailure,
+    isTransientHistorianPromptError,
+} from "../../shared/historian-transient-error";
 import type { ModelInput, ResolvedModelEntry } from "../../shared/model-resolution";
 import { getSdkContextLimit, getSdkOutputLimit } from "../../shared/models-dev-cache";
 import { isRecord } from "../../shared/record-type-guard";
@@ -999,7 +1002,9 @@ async function runHistorianPrompt(args: {
                         error instanceof HiddenCompletionRefusal &&
                         error.code === "hidden_setup_timeout"
                     ) &&
-                    isTransientHistorianPromptError(errorMsg);
+                    (executor.capabilities.harness === "opencode2"
+                        ? isTransientHiddenHistorianFailure(error)
+                        : isTransientHistorianPromptError(errorMsg));
                 if (!shouldRetry) {
                     throw error;
                 }

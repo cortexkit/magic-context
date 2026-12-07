@@ -1723,6 +1723,108 @@ describe("OpenCode 2 hidden child completion", () => {
         }
     });
 
+    const retryIdentifiers = [429, 500, 502, 503, 529].flatMap((status) => [
+        `${status}-message`,
+        `message-${status}-more`,
+        `message-${status}`,
+        `fa${status}be`,
+    ]);
+
+    async function historianRequestsBeforeSettling(
+        providerError: unknown,
+        id: string,
+        failures: number,
+        terminalEvent = true,
+    ) {
+        let attempts = 0;
+        const state = await setup("host-generation-1", {
+            writeRows(rows, sessionID) {
+                if (++attempts <= failures) {
+                    const row = rows.appendIdle(sessionID, "failed", providerError);
+                    row.id = id;
+                    row.session_id = `ses_aut_${id}`;
+                } else {
+                    rows.append(
+                        sessionID,
+                        '<compartment start="1" end="2" title="Recovered"><p1>Summary</p1></compartment>',
+                    );
+                }
+            },
+        });
+        if (terminalEvent) state.setEventSessionError(providerError);
+        try {
+            const result = await runValidatedHistorianPass({
+                client: undefined,
+                hiddenCompletionExecutor: state.executor,
+                db: state.db,
+                parentSessionId: "v2-historian-retry-parent",
+                sessionDirectory: "/project",
+                prompt: "Summarize history",
+                chunk: {
+                    startIndex: 1,
+                    endIndex: 2,
+                    lines: [
+                        { ordinal: 1, messageId: "m1" },
+                        { ordinal: 2, messageId: "m2" },
+                    ],
+                },
+                priorCompartments: [],
+                sequenceOffset: 0,
+                dumpLabelBase: "v2-historian-retry",
+                model: "mock/cheap",
+            });
+            return { result, attempts, models: state.creates.map(({ model }) => model.id) };
+        } finally {
+            await state.executor.dispose();
+            state.db.close();
+        }
+    }
+
+    test.each(
+        retryIdentifiers,
+    )("OC2 historian does not retry for terminal row identifier %s", async (id) => {
+        const refusal = {
+            type: "provider.invalid-request",
+            status: 400,
+            message: "This model's maximum context length is 16384 tokens.",
+            response: { body: JSON.stringify({ error: { type: "context_length_exceeded" } }) },
+        };
+        const observed = await historianRequestsBeforeSettling(refusal, id, 1);
+        expect(observed.attempts).toBe(1);
+        expect(observed.result).toMatchObject({
+            ok: false,
+            failureReason: "exception:context_length_exceeded:class_HiddenProviderError",
+        });
+    });
+
+    test.each([
+        429, 503,
+    ])("OC2 historian still retries twice on provider HTTP %i", async (status) => {
+        const observed = await historianRequestsBeforeSettling(
+            { type: "provider.error", status, message: "The provider refused this attempt." },
+            "clean-message-id",
+            2,
+            false,
+        );
+        expect(observed.models).toEqual(["cheap", "cheap", "cheap"]);
+        expect(observed.result.ok).toBe(true);
+    }, 20_000);
+
+    test("OC2 historian does not retry an explicit context refusal with transient-looking prose", async () => {
+        const observed = await historianRequestsBeforeSettling(
+            {
+                type: "provider.error",
+                status: 503,
+                message: "Retry later: upstream timeout; provider trace-429-ab.",
+                response: { body: JSON.stringify({ error: { code: "context_length_exceeded" } }) },
+            },
+            "clean-message-id",
+            1,
+        );
+        expect(observed.attempts).toBe(1);
+        expect(observed.result.ok).toBe(false);
+    });
+
     for (const streaming of [false, true]) {
         test(`OpenCode 2 dreamer ${streaming ? "streamed primary keeps its full timeout" : "silent primary is cut and fallback completes with a timed_out attempt row"}`, async () => {
             const f = await setup();
@@ -2497,7 +2599,7 @@ describe("OpenCode 2 hidden child completion", () => {
             await flush();
             expect(result()).toMatchObject({ status: "rejected" });
             await expect(failure).rejects.toThrow("outcome=failed");
-            await expect(failure).rejects.toThrow('"type":"idle"');
+            await expect(failure).rejects.toThrow("terminal=idle");
             expect(state.rows.latestIdleCalls - pollsBefore).toBe(1);
             await close(state.executor, handle, false);
 

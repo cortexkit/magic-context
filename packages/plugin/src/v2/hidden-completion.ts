@@ -14,6 +14,7 @@ import type {
 } from "../hooks/magic-context/compartment-runner-types";
 import { HiddenCompletionRefusal } from "../hooks/magic-context/compartment-runner-types";
 import { estimateTokens } from "../hooks/magic-context/read-session-formatting";
+import { hiddenProviderDetail } from "../shared/hidden-provider-failure";
 import { recordHiddenVariantWarning } from "../shared/hidden-variant-warnings";
 import { needsBlockedRead } from "../shared/hidden-zen-read";
 import { log } from "../shared/logger";
@@ -33,7 +34,6 @@ import { subagentTemperature } from "../shared/subagent-temperature";
 import { createNativeHiddenChildren } from "./hidden-child-native";
 import {
     assistantOutcome,
-    errorText,
     type HiddenChildHost,
     type HiddenChildLifecycle,
     type HiddenChildModel,
@@ -565,17 +565,14 @@ async function awaitAssistantRow(
                 return { row: newAssistant, outputLimit: true };
             }
             if (outcome === "failed" || outcome === "interrupted") {
-                const sessionError = (await readSessionError()) ?? newAssistant?.data.error;
-                const details = [
-                    `outcome=${outcome}`,
-                    `terminal_row=${errorText(newIdle)}`,
-                    `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
-                ];
+                const sessionError =
+                    (await readSessionError()) ?? newAssistant?.data.error ?? newIdle.data.error;
+                const detail = `outcome=${outcome}; terminal=idle; ${hiddenProviderDetail(sessionError) || "no provider detail"}`;
                 throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`, {
+                    ? new Error(`Hidden completion failed: ${detail}`, {
                           cause: sessionError,
                       })
-                    : new HiddenProviderError(details.join("; "), { hostError: sessionError });
+                    : new HiddenProviderError(detail, { hostError: sessionError });
             }
             if (outcome === "succeeded" && newAssistant) return { row: newAssistant };
         }
@@ -583,19 +580,15 @@ async function awaitAssistantRow(
             const outcome = assistantOutcome(newAssistant);
             if (outcome === "failed" || outcome === "interrupted") {
                 const sessionError = (await readSessionError()) ?? newAssistant.data.error;
-                const details = [
-                    `outcome=${outcome}`,
-                    `terminal_row=${errorText(newAssistant)}`,
-                    `session_error=${sessionError === undefined ? "unavailable" : errorText(sessionError)}`,
-                ];
+                const detail = `outcome=${outcome}; terminal=assistant; ${hiddenProviderDetail(sessionError) || "no provider detail"}`;
                 throw sessionError === undefined || !isProviderFailure(sessionError)
-                    ? new Error(`Hidden completion failed: ${details.join("; ")}`, {
+                    ? new Error(`Hidden completion failed: ${detail}`, {
                           cause: sessionError,
                       })
-                    : new HiddenProviderError(details.join("; "), { hostError: sessionError });
+                    : new HiddenProviderError(detail, { hostError: sessionError });
             }
             if (newAssistant.data.error !== undefined) {
-                throw new HiddenProviderError(errorText(newAssistant.data.error), {
+                throw new HiddenProviderError(hiddenProviderDetail(newAssistant.data.error), {
                     settled: typeof newAssistant.data.finish === "string",
                     hostError: newAssistant.data.error,
                 });
