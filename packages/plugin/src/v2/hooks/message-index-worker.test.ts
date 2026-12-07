@@ -634,8 +634,9 @@ test("disposing a Location cancels a projected page and a replacement catches up
         await fixture.pass();
         for (const work of queued.splice(0)) work();
         await waitForIndexGate(gate, 2);
-        await fixture.disposeHook();
+        const disposing = fixture.disposeHook();
         expect(cancellation && Atomics.load(cancellation, 0)).toBe(1);
+        await disposing;
         await drainIndex();
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
         Atomics.store(gate, 1, 1);
