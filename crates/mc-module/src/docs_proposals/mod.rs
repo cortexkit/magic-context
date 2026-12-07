@@ -29,6 +29,7 @@ use crate::context_db::ContextDb;
 
 pub(crate) mod file;
 pub(crate) mod flow;
+pub(crate) mod heads;
 
 /// The two documents the task keeps, at the top of the main checkout, in the
 /// order every list of them uses.
@@ -37,7 +38,7 @@ pub(crate) const DOCUMENTS: [&str; 2] = ["ARCHITECTURE.md", "STRUCTURE.md"];
 pub(crate) const EVENT_NAME: &str = "docs_proposal";
 pub(crate) const EVENT_VERSION: u32 = 1;
 /// The headers its notice carries, as the module's manifest declares them.
-pub(crate) const EVENT_HEADERS: [&str; 2] = ["event_key", "project_id"];
+pub(crate) const EVENT_HEADERS: [&str; 3] = ["agent", "event_key", "project_id"];
 
 pub(crate) const PENDING: &str = "pending";
 pub(crate) const APPLIED: &str = "applied";
@@ -118,7 +119,8 @@ impl Proposal {
 }
 
 /// The `docs_proposal` event as the module's manifest declares it: a notice
-/// with no body when a proposal is made, which a flow filters by project.
+/// with no body when a proposal is made. Flows can filter by project or by
+/// the project's head agent when the notice names one.
 pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
     subc_protocol::manifest::EventDeclaration::new(EVENT_NAME, EVENT_VERSION)
         .with_headers(

@@ -5980,7 +5980,7 @@ mod flow_tests {
             json!([{
                 "name": "docs_proposal",
                 "version": 1,
-                "headers": ["event_key", "project_id"],
+                "headers": ["agent", "event_key", "project_id"],
                 "summary": "Magic Context proposed edits to a project's ARCHITECTURE.md and STRUCTURE.md",
             }, {
                 "name": "memory_changed",

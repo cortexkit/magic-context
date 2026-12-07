@@ -1659,6 +1659,7 @@ const TEMPLATE_DATA = [
 "v2 restore: attachment replaced by a note row=\x01 name=\x01 mediaType=\x01 reason=\x01",
 "[magic-context] cleanup: no serverUrl provided, cannot delete messages",
 "[magic-context] home project memory disabled; skipping memory features",
+"ck-mc: bus: docs proposal notices wait unsent until Entorhinal answers",
 "ck-mc: bus: memory change wakes are dropped until the bus is reachable",
 "ck-mc: context.db: WAL switch deferred; continuing in the current mode",
 "ck-mc: dreamer: an interrupted task reached the same-slot resume limit",

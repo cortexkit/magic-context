@@ -2122,7 +2122,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 // Unsent proposal notices are retried every round, also
                 // after the person switched the dreamer off.
                 if let Some(notices) = module.inner.docs_notices.get() {
-                    notices.publish(&db).await;
+                    notices.publish(&db, module.inner.client.as_ref()).await;
                 }
                 // So are unsent attribution facts' events: the wake after a
                 // fact's commit finds the bus down, or a fact was stored

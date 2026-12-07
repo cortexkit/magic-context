@@ -15,18 +15,23 @@ file.
 
 ## The notice
 
-`notice.json`: subject `ck.<account>.event.magic-context.docs_proposal.v1`
-(`box_test` stands for the account), an empty body, and every header the bus
-carries:
+`notice-with-agent.json` shows a project with one live head;
+`notice.json` shows a project without one. Both have subject
+`ck.<account>.event.magic-context.docs_proposal.v1` (`box_test` stands for the
+account), an empty body, and every header the bus carries:
 
 - `Nats-Msg-Id`: the event key, so a notice sent again is the same message;
 - `Ck-Content-Digest`: the SHA-256 of the body `events_get` serves, as bare
   lowercase hex (the bus's codec writes this header itself);
 - `event_key` (`<project>:<proposal id>`) and `project_id`: the headers the
   module's HELLO manifest declares for `docs_proposal` version 1.
+- `agent`: the ID of the one live head whose home project is `project_id`, if
+  there is exactly one. Flows can match their owner with `{"agent": "$self"}`.
 
-A notice is published once, while the proposal is pending; `published_at` in
-`events_get` says when.
+The module looks up the head when it publishes, not when it stores the
+proposal. If the lookup fails, the proposal stays unpublished for another
+outbox round. A notice is sent only while the proposal is pending;
+`published_at` in `events_get` says when the bus acknowledged it.
 
 ## `events_get {event_key, event_name, version}`
 

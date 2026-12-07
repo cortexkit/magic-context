@@ -3384,7 +3384,7 @@ async fn failed_renewal_keeps_three_watches_the_run_reader_and_docs_publisher_wo
         reader.ack().await.unwrap();
     }
     let (proposal, id) = proposed();
-    DocsNotices::over(bus.clone()).publish(&proposal.db).await;
+    super::publish_without_heads(&DocsNotices::over(bus.clone()), &proposal.db).await;
     assert!(proposal.proposal(id).published_at.is_some());
     assert_eq!(reader.binding.generation, generation.id);
     assert_eq!(

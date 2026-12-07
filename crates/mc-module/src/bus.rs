@@ -19,12 +19,12 @@
 //! `ck.<account>.event.magic-context.docs_proposal.v1`, its message id the
 //! event key, its digest the SHA-256 of the body `events_get` serves, and its
 //! headers exactly the ones the manifest's declaration lists (`event_key`,
-//! `project_id`). The proposal's row is the outbox: `published_at` stays null
-//! until the bus acknowledged the notice, and the dreamer's minute tick
-//! publishes every pending row still unsent ([`DocsNotices::publish`]). A row
-//! that stops being pending before it is sent is never sent. The bus being
-//! down, or ck-bus not installed, is logged once and leaves the rows unsent;
-//! nothing else fails.
+//! `project_id`, and `agent` when Entorhinal reports one head for the project).
+//! The proposal's row is the outbox: `published_at` stays null until the bus
+//! acknowledges the notice. The dreamer's minute tick tries to publish each
+//! pending, unsent row ([`DocsNotices::publish`]). A row that stops being
+//! pending before it is sent is never sent. A bus outage or a missing ck-bus
+//! leaves the rows unsent, as does a failed head lookup for the round.
 //!
 //! A runner's run-end event carries no body on the bus either; it names its
 //! session in a `session_ref` header, which is all the reader needs. The
@@ -68,7 +68,9 @@ use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::attribution;
+use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
+use crate::docs_proposals::heads::{self, ProjectHeads};
 use crate::docs_proposals::{self as proposals, Proposal};
 use crate::run_ends::{self, RunEnds};
 
@@ -611,11 +613,12 @@ pub(crate) struct Notice {
 /// The headers of `proposal`'s notice: exactly the names the event's
 /// declaration lists, so a notice never carries a label the manifest doesn't
 /// promise. A header without a value is left out, never sent empty.
-pub(crate) fn notice_headers(proposal: &Proposal) -> Result<Headers, String> {
+pub(crate) fn notice_headers(proposal: &Proposal, agent: Option<&str>) -> Result<Headers, String> {
     let declaration = proposals::event_declaration();
     let mut headers = BTreeMap::new();
     for name in &declaration.headers {
         let value = match name.as_str() {
+            "agent" => agent.unwrap_or_default().to_owned(),
             "event_key" => proposal.event_key(),
             "project_id" => proposal.project.clone(),
             other => {
@@ -637,7 +640,11 @@ pub(crate) fn notice_headers(proposal: &Proposal) -> Result<Headers, String> {
 }
 
 /// The notice of `proposal` in `account`.
-pub(crate) fn notice(account: &AccountNames, proposal: &Proposal) -> Result<Notice, String> {
+pub(crate) fn notice(
+    account: &AccountNames,
+    proposal: &Proposal,
+    agent: Option<&str>,
+) -> Result<Notice, String> {
     let subject = account
         .event_subject(
             crate::MODULE_ID,
@@ -649,7 +656,7 @@ pub(crate) fn notice(account: &AccountNames, proposal: &Proposal) -> Result<Noti
         subject,
         id: proposal.event_key(),
         digest: ContentDigest::of_bytes(proposal.body.as_bytes()),
-        headers: notice_headers(proposal)?,
+        headers: notice_headers(proposal, agent)?,
     })
 }
 
@@ -661,6 +668,7 @@ pub(crate) async fn publish_pending(
     db: &ContextDb,
     account: &AccountNames,
     publisher: &(impl EventPublisher + ?Sized),
+    heads: &ProjectHeads,
 ) -> Result<usize, String> {
     let rows = db
         .with_connection(|conn| proposals::unpublished(conn, BATCH))
@@ -672,7 +680,7 @@ pub(crate) async fn publish_pending(
         if row.status != proposals::PENDING {
             continue;
         }
-        let notice = notice(account, &row)?;
+        let notice = notice(account, &row, heads.unique_head(&row.project))?;
         let receipt = publisher
             .publish(&notice.subject, &notice.id, notice.digest, notice.headers)
             .await?;
@@ -1251,8 +1259,17 @@ impl DocsNotices {
     }
 
     /// One round: publish every pending proposal's unsent notice, opening or
-    /// renewing the session first. A failure is logged once until a round succeeds.
-    pub async fn publish(&self, db: &ContextDb) {
+    /// renewing the session as needed. Resolve recipients afresh so that
+    /// notices name the head at publication, not when the proposal was made.
+    pub async fn publish(&self, db: &ContextDb, client: &impl RunnerClient) {
+        self.publish_with_heads(db, heads::lookup(client)).await;
+    }
+
+    async fn publish_with_heads(
+        &self,
+        db: &ContextDb,
+        lookup: impl Future<Output = Result<ProjectHeads, String>>,
+    ) {
         let has_work = db
             .with_connection(|conn| proposals::unpublished(conn, 1))
             .map(|rows| !rows.is_empty())
@@ -1260,9 +1277,19 @@ impl DocsNotices {
         if !has_work {
             return;
         }
+        let heads = match lookup.await {
+            Ok(heads) => heads,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "ck-mc: bus: docs proposal notices wait unsent until Entorhinal answers"
+                );
+                return;
+            }
+        };
         let result = async {
             let session = self.bus.session().await?;
-            publish_pending(db, &session.account, session.publisher.as_ref()).await
+            publish_pending(db, &session.account, session.publisher.as_ref(), &heads).await
         }
         .await;
         match result {

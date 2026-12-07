@@ -1,6 +1,6 @@
 //! The tagged sample set `mc-docs-proposal-samples-v1`: what a flow sees of
-//! a docs-upkeep proposal on the wire. The notice ck-mc publishes when a
-//! proposal is made (its subject and every header the bus carries), the
+//! a docs-upkeep proposal on the wire. The notice ck-mc publishes with and
+//! without a head agent (its subject and every header the bus carries), the
 //! `events_get` reply for one proposal in each state (the body is the string
 //! stored when the proposal was made, the same in each), the matching
 //! `docs_proposals.state` replies, and the `event_not_visible` refusal for a
@@ -78,27 +78,35 @@ fn samples_v1() {
         let key = event_key(PROJECT, id);
         if state == PENDING {
             let account = cortexkit_bus_naming::AccountNames::derive(ACCOUNT).unwrap();
-            let notice = crate::bus::notice(&account, &fixture.proposal(id)).unwrap();
-            // Every header the bus carries: its own two (the message id and
-            // the content digest, which it writes as bare hex) and the ones
-            // the event's declaration lists. The body is empty.
-            let mut headers = json!({
-                "Nats-Msg-Id": notice.id,
-                "Ck-Content-Digest": notice.digest.to_string(),
-            });
-            for (name, value) in &notice.headers {
-                headers[name] = json!(value);
+            let proposal = fixture.proposal(id);
+            for (name, agent) in [
+                ("notice", None),
+                ("notice-with-agent", Some("agent_alfonso")),
+            ] {
+                let notice = crate::bus::notice(&account, &proposal, agent).unwrap();
+                // Include the message id and bare-hex digest the bus writes itself.
+                let mut headers = json!({
+                    "Nats-Msg-Id": notice.id,
+                    "Ck-Content-Digest": notice.digest.to_string(),
+                });
+                for (name, value) in &notice.headers {
+                    headers[name] = json!(value);
+                }
+                let notice_digest = notice.digest.to_string();
+                assert_eq!(
+                    digest.get_or_insert_with(|| notice_digest.clone()),
+                    &notice_digest
+                );
+                samples.insert(
+                    format!("{name}.json"),
+                    pretty(&json!({
+                        "name": name,
+                        "subject": notice.subject,
+                        "headers": headers,
+                        "body": "",
+                    })),
+                );
             }
-            digest = Some(notice.digest.to_string());
-            samples.insert(
-                "notice.json".into(),
-                pretty(&json!({
-                    "name": "notice",
-                    "subject": notice.subject,
-                    "headers": headers,
-                    "body": "",
-                })),
-            );
         }
         let (bytes, reply) = exchange(
             &format!("state-{state}"),
@@ -141,7 +149,7 @@ fn samples_v1() {
     let body: Value = serde_json::from_str(bodies[0].0.as_str().unwrap()).unwrap();
     assert_eq!(body["status"], PENDING);
     assert_eq!(body["file"], file::relative(1));
-    assert_eq!(samples.len(), 10);
+    assert_eq!(samples.len(), 11);
 
     let mut root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/mc-docs-proposal-samples-v1");

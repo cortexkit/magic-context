@@ -13,6 +13,7 @@ use crate::dreamer::tasks::maintain_docs::tests::PROJECT;
 struct Recording {
     sent: Mutex<Vec<(String, String, ContentDigest, Headers)>>,
     fail: AtomicBool,
+    lose_ack: AtomicBool,
 }
 
 #[async_trait]
@@ -29,6 +30,9 @@ impl EventPublisher for Recording {
         }
         let mut sent = self.sent.lock().unwrap();
         sent.push((subject.into(), id.into(), digest, headers));
+        if self.lose_ack.load(Ordering::Relaxed) {
+            return Err("ack_lost".into());
+        }
         Ok(PublishReceipt::new(sent.len() as u64, false))
     }
 }
@@ -55,15 +59,30 @@ fn account() -> AccountNames {
     AccountNames::derive("box_test").unwrap()
 }
 
+async fn publish_pending_without_heads(
+    db: &ContextDb,
+    account: &AccountNames,
+    publisher: &impl EventPublisher,
+) -> Result<usize, String> {
+    publish_pending(db, account, publisher, &ProjectHeads::default()).await
+}
+
+async fn publish_without_heads(notices: &DocsNotices, db: &ContextDb) {
+    notices
+        .publish_with_heads(db, std::future::ready(Ok(ProjectHeads::default())))
+        .await;
+}
+
 #[test]
 fn a_notice_carries_only_its_declared_headers() {
     let (fixture, id) = proposed();
     let proposal = fixture.proposal(id);
-    let headers = notice_headers(&proposal).unwrap();
+    let headers = notice_headers(&proposal, Some("agent_alfonso")).unwrap();
     assert_eq!(
         headers.keys().map(String::as_str).collect::<Vec<_>>(),
         crate::docs_proposals::EVENT_HEADERS
     );
+    assert_eq!(headers["agent"], "agent_alfonso");
     assert_eq!(headers["event_key"], format!("{PROJECT}:{id}"));
     assert_eq!(headers["project_id"], PROJECT);
 }
@@ -72,7 +91,7 @@ fn a_notice_carries_only_its_declared_headers() {
 fn a_notice_names_the_event_and_carries_the_digest_events_get_serves() {
     let (fixture, id) = proposed();
     let proposal = fixture.proposal(id);
-    let notice = notice(&account(), &proposal).unwrap();
+    let notice = notice(&account(), &proposal, Some("agent_alfonso")).unwrap();
     assert_eq!(
         notice.subject,
         "ck.box_test.event.magic-context.docs_proposal.v1"
@@ -97,7 +116,7 @@ async fn a_pending_proposal_is_published_once_and_marked() {
     let (fixture, id) = proposed();
     let publisher = Recording::default();
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         1
@@ -105,7 +124,7 @@ async fn a_pending_proposal_is_published_once_and_marked() {
     let published_at = fixture.proposal(id).published_at;
     assert!(published_at.is_some());
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         0,
@@ -156,13 +175,13 @@ async fn fleet_join_publishes_an_unsent_proposal_once_under_the_new_project() {
         );
     });
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         0
@@ -185,7 +204,7 @@ async fn fleet_join_keeps_a_published_proposals_original_event_readable() {
     let (fixture, id) = proposed();
     let publisher = Recording::default();
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         1
@@ -215,7 +234,7 @@ async fn fleet_join_keeps_a_published_proposals_original_event_readable() {
         "event_not_visible"
     );
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         0
@@ -247,7 +266,7 @@ async fn fleet_join_stales_only_the_source_when_both_projects_have_pending_propo
     assert_eq!(fixture.proposal(target).status, proposals::PENDING);
     let publisher = Recording::default();
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         1
@@ -296,7 +315,7 @@ async fn fleet_join_an_in_flight_or_lost_ack_does_not_suppress_the_corrected_not
             sent: Recording::default(),
             lose_ack,
         };
-        let first = publish_pending(&fixture.db, &account(), &racing).await;
+        let first = publish_pending_without_heads(&fixture.db, &account(), &racing).await;
         assert_eq!(
             first,
             if lose_ack {
@@ -309,13 +328,13 @@ async fn fleet_join_an_in_flight_or_lost_ack_does_not_suppress_the_corrected_not
 
         let publisher = Recording::default();
         assert_eq!(
-            publish_pending(&fixture.db, &account(), &publisher)
+            publish_pending_without_heads(&fixture.db, &account(), &publisher)
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            publish_pending(&fixture.db, &account(), &publisher)
+            publish_pending_without_heads(&fixture.db, &account(), &publisher)
                 .await
                 .unwrap(),
             0
@@ -340,14 +359,14 @@ async fn the_in_memory_bus_takes_the_notice_and_a_retry_is_a_duplicate() {
     let (fixture, id) = proposed();
     let bus = Memory(InMemoryBus::new(InMemoryConfig::default()));
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &bus)
+        publish_pending_without_heads(&fixture.db, &account(), &bus)
             .await
             .unwrap(),
         1
     );
     // A notice sent again after a crash before its row was marked is the
     // same message to the bus.
-    let notice = notice(&account(), &fixture.proposal(id)).unwrap();
+    let notice = notice(&account(), &fixture.proposal(id), None).unwrap();
     let receipt = bus
         .publish(&notice.subject, &notice.id, notice.digest, notice.headers)
         .await
@@ -363,7 +382,7 @@ async fn a_proposal_that_stopped_being_pending_is_never_sent() {
         .write(&[("STRUCTURE.md", "# Structure\n\nChanged by hand.\n")]);
     let publisher = Recording::default();
     assert_eq!(
-        publish_pending(&fixture.db, &account(), &publisher)
+        publish_pending_without_heads(&fixture.db, &account(), &publisher)
             .await
             .unwrap(),
         0
@@ -418,6 +437,149 @@ impl SessionFactory for Sessions {
     }
 }
 
+fn docs_publisher() -> (Arc<Sessions>, DocsNotices) {
+    let sessions = Arc::new(Sessions {
+        publisher: Arc::new(Recording::default()),
+        down: AtomicBool::new(false),
+        opened: AtomicUsize::new(0),
+    });
+    let notices = DocsNotices::with_factory(sessions.clone());
+    (sessions, notices)
+}
+
+fn fleet(agents: Value) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+    Some(Ok(serde_json::to_vec(&json!({"result": {
+        "incarnation": "0123456789abcdef", "generation": 1, "logPosition": 1,
+        "token": "0123456789abcdef:1", "unchanged": false, "agents": agents,
+    }}))
+    .unwrap()))
+}
+
+#[tokio::test]
+async fn docs_notice_names_the_only_live_head_of_its_project() {
+    let (fixture, id) = proposed();
+    let (sessions, notices) = docs_publisher();
+    let answer = fleet(json!([
+        {"agentId": "agent_head", "role": "head", "project": {"id": PROJECT}},
+        {"agentId": "agent_other", "role": "head", "project": {"id": "pj-other"}},
+        {"agentId": "agent_workspace", "role": "workspace_head", "project": {"id": PROJECT}},
+        {"agentId": "agent_unplaced", "role": "head"},
+    ]));
+    notices
+        .publish_with_heads(&fixture.db, async { heads::decode_answer(answer) })
+        .await;
+    let sent = sessions.publisher.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].3["agent"], "agent_head");
+    assert_eq!(sent[0].3["project_id"], PROJECT);
+    assert!(fixture.proposal(id).published_at.is_some());
+}
+
+#[tokio::test]
+async fn docs_notice_omits_agent_when_no_head_is_home_there() {
+    let (fixture, id) = proposed();
+    let (sessions, notices) = docs_publisher();
+    let answer = fleet(json!([
+        {"agentId": "agent_assistant", "role": "assistant", "project": {"id": PROJECT}},
+        {"agentId": "agent_other", "role": "head", "project": {"id": "pj-other"}},
+    ]));
+    notices
+        .publish_with_heads(&fixture.db, async { heads::decode_answer(answer) })
+        .await;
+    assert!(fixture.proposal(id).published_at.is_some());
+    notices
+        .publish_with_heads(&fixture.db, async { panic!("a sent row needs no lookup") })
+        .await;
+    let sent = sessions.publisher.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].3.contains_key("agent"));
+}
+
+#[tokio::test]
+async fn docs_notice_omits_agent_when_several_heads_are_home_there() {
+    let (fixture, id) = proposed();
+    let (sessions, notices) = docs_publisher();
+    let answer = fleet(json!([
+        {"agentId": "agent_one", "role": "head", "project": {"id": PROJECT}},
+        {"agentId": "agent_two", "role": "head", "project": {"id": PROJECT}},
+        {"agentId": "agent_three", "role": "head", "project": {"id": PROJECT}},
+    ]));
+    notices
+        .publish_with_heads(&fixture.db, async { heads::decode_answer(answer) })
+        .await;
+    assert!(fixture.proposal(id).published_at.is_some());
+    let sent = sessions.publisher.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].3.contains_key("agent"));
+}
+
+#[tokio::test]
+async fn docs_notice_waits_when_entorhinal_does_not_answer_or_refuses() {
+    let (fixture, id) = proposed();
+    let (sessions, notices) = docs_publisher();
+    let log = crate::test_log::capture();
+    for (round, answer) in [
+        None,
+        Some(Err(crate::client::EntorhinalRefusal {
+            code: "not_ready".into(),
+            message: "not ready".into(),
+            detail: None,
+        })),
+        Some(Ok(br#"{"result":{"unchanged":true}}"#.to_vec())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        notices
+            .publish_with_heads(&fixture.db, async { heads::decode_answer(answer) })
+            .await;
+        assert_eq!(fixture.proposal(id).published_at, None);
+        assert!(sessions.publisher.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            log.count("docs proposal notices wait unsent until Entorhinal answers"),
+            round + 1
+        );
+    }
+    let answer = fleet(json!([
+        {"agentId": "agent_recovered", "role": "head", "project": {"id": PROJECT}},
+    ]));
+    notices
+        .publish_with_heads(&fixture.db, async { heads::decode_answer(answer) })
+        .await;
+    assert!(fixture.proposal(id).published_at.is_some());
+    let sent = sessions.publisher.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].3["agent"], "agent_recovered");
+}
+
+#[tokio::test]
+async fn docs_notice_retry_after_a_lost_ack_uses_the_head_of_the_new_round() {
+    let (fixture, id) = proposed();
+    let (sessions, notices) = docs_publisher();
+    let body = fixture.proposal(id).body;
+    sessions.publisher.lose_ack.store(true, Ordering::Relaxed);
+    for agent in ["agent_previous", "agent_replacement"] {
+        let answer = fleet(json!([
+            {"agentId": agent, "role": "head", "project": {"id": PROJECT}},
+        ]));
+        notices
+            .publish_with_heads(&fixture.db, async { heads::decode_answer(answer) })
+            .await;
+        if agent == "agent_previous" {
+            assert_eq!(fixture.proposal(id).published_at, None);
+            sessions.publisher.lose_ack.store(false, Ordering::Relaxed);
+        }
+    }
+    let sent = sessions.publisher.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].3["agent"], "agent_previous");
+    assert_eq!(sent[1].3["agent"], "agent_replacement");
+    assert_eq!(sent[0].1, sent[1].1);
+    assert_eq!(sent[0].2, sent[1].2);
+    assert_eq!(fixture.proposal(id).body, body);
+    assert!(fixture.proposal(id).published_at.is_some());
+}
+
 #[tokio::test]
 async fn a_bus_that_is_down_leaves_the_row_unsent_until_a_later_round() {
     let (fixture, id) = proposed();
@@ -427,22 +589,22 @@ async fn a_bus_that_is_down_leaves_the_row_unsent_until_a_later_round() {
         opened: AtomicUsize::new(0),
     });
     let notices = DocsNotices::with_factory(sessions.clone());
-    notices.publish(&fixture.db).await;
-    notices.publish(&fixture.db).await;
+    publish_without_heads(&notices, &fixture.db).await;
+    publish_without_heads(&notices, &fixture.db).await;
     assert_eq!(fixture.proposal(id).published_at, None);
     assert!(notices.logged.load(Ordering::Relaxed), "logged once");
     sessions.down.store(false, Ordering::Relaxed);
-    notices.publish(&fixture.db).await;
+    publish_without_heads(&notices, &fixture.db).await;
     assert!(fixture.proposal(id).published_at.is_some());
     assert!(!notices.logged.load(Ordering::Relaxed));
     // A failed publish is not an authentication refusal. Keep the row unsent
     // and publish it on the existing session when the stream is reachable.
     sessions.publisher.fail.store(true, Ordering::Relaxed);
     let (second, second_id) = proposed();
-    notices.publish(&second.db).await;
+    publish_without_heads(&notices, &second.db).await;
     assert_eq!(second.proposal(second_id).published_at, None);
     sessions.publisher.fail.store(false, Ordering::Relaxed);
-    notices.publish(&second.db).await;
+    publish_without_heads(&notices, &second.db).await;
     assert!(second.proposal(second_id).published_at.is_some());
     assert_eq!(sessions.opened.load(Ordering::Relaxed), 1);
     assert_eq!(sessions.publisher.sent.lock().unwrap().len(), 2);
@@ -785,7 +947,7 @@ async fn every_user_of_the_bus_shares_one_session() {
     drop(follow);
     // The docs notices publish on it.
     let (fixture, id) = proposed();
-    DocsNotices::over(bus).publish(&fixture.db).await;
+    publish_without_heads(&DocsNotices::over(bus), &fixture.db).await;
     assert!(fixture.proposal(id).published_at.is_some());
     assert_eq!(test_bus.opened.load(Ordering::Relaxed), 1);
 }
@@ -1138,7 +1300,7 @@ async fn publishers_warn_for_an_outage_but_not_for_normal_shutdown() {
         let facts = AttributionEvents::over(bus.clone());
         let mut wakes = Publisher::new(bus, 0);
         let log = crate::test_log::capture();
-        notices.publish(&fixture.db).await;
+        publish_without_heads(&notices, &fixture.db).await;
         facts.publish(&fixture.db).await;
         assert!(wakes.round(&fixture.db, owners.clone()).await.is_empty());
         let text = log.text();
