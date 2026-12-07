@@ -1,8 +1,15 @@
 import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import * as configLoader from "../../config";
 import { MagicContextConfigSchema } from "../../config/schema/magic-context";
+import { acquireLease, releaseLease } from "../../features/magic-context/dreamer/lease";
+import {
+    getTaskScheduleState,
+    writeTaskScheduleState,
+} from "../../features/magic-context/dreamer/storage-task-schedule";
+import { leaseKeyFor } from "../../features/magic-context/dreamer/task-registry";
 import * as scheduler from "../../features/magic-context/dreamer/task-scheduler";
 import * as embedding from "../../features/magic-context/memory/embedding";
+import { insertMemory } from "../../features/magic-context/memory/storage-memory";
 import * as sessionActivity from "../../features/magic-context/session-activity";
 import type { BackfillResult } from "../../features/magic-context/session-project-backfill";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
@@ -25,6 +32,7 @@ import * as embeddingLifecycle from "./embedding-lifecycle";
 import * as sessionBackfill from "./session-project-backfill";
 import * as storageGate from "./storage-gate";
 import type { V2Context } from "./types";
+import { UPDATE_EVENT_TYPES } from "./update-check";
 
 /**
  * The plugin disposer is what OpenCode 2 runs when it reloads the plugin. It
@@ -72,9 +80,11 @@ async function boot(
     onHiddenDispose: () => void | Promise<void>,
     configureHost?: (host: V2Context, db: NonNullable<ReturnType<typeof openDatabase>>) => void,
     dreamsEnabled = false,
+    settings: { checks?: boolean; context?: boolean; directory?: string } = {},
 ) {
     const config = MagicContextConfigSchema.parse({
-        auto_update: false,
+        auto_update: settings.checks === true,
+        enabled: settings.context !== false,
         historian: { disable: true },
         dreamer: { disable: !dreamsEnabled },
         memory: { enabled: false },
@@ -109,7 +119,7 @@ async function boot(
         create.mockRestore();
     });
 
-    const host = fakeHost(projectDirectory());
+    const host = fakeHost(settings.directory ?? projectDirectory());
     configureHost?.(host, db);
     const dispose = await setup(host);
     return { db, dispose, wired };
@@ -129,7 +139,9 @@ test("a pending hidden cleanup cannot prevent RPC stop and reader drain at the s
     const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
     const log = spyOn(logger, "log");
     const cleanupLogs = () =>
-        log.mock.calls.map(([line]) => line).filter((line) => line.includes("v2 hidden cleanup"));
+        log.mock.calls
+            .map(([line]) => line)
+            .filter((line) => /cleanup.*shutdown deadline/.test(line));
     jest.useFakeTimers({ doNotFake: ["setImmediate"] });
     let returned = false;
     const shutdown = dispose().then(() => {
@@ -167,34 +179,95 @@ test("a pending hidden cleanup cannot prevent RPC stop and reader drain at the s
     }
 });
 
-test("a synchronous cleanup error after the deadline is not recorded", async () => {
-    const hidden = Promise.withResolvers<void>();
-    const { dispose } = await boot(() => hidden.promise);
+test.each([
+    "before",
+    "after",
+] as const)("a synchronous cleanup error %s the deadline is logged and later steps run", async (phase) => {
+    const { dispose } = await boot(() => {});
     const stopRpc = MagicContextRpcServer.prototype.stop;
+    const clock = spyOn(performance, "now");
+    let now = 0;
+    clock.mockImplementation(() => now);
     const stop = spyOn(MagicContextRpcServer.prototype, "stop").mockImplementationOnce(function (
         this: MagicContextRpcServer,
     ) {
         stopRpc.call(this);
+        if (phase === "after") now = 5001;
         throw new Error("late synchronous RPC cleanup error");
     });
     const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
     const log = spyOn(logger, "log");
-    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
-    const shutdown = watchShutdown(dispose);
     try {
-        await shutdown.deadline();
+        await dispose();
         expect(stop).toHaveBeenCalledTimes(1);
         expect(drain).toHaveBeenCalledTimes(1);
-        expect(log.mock.calls.map(([line]) => line)).not.toContain(
+        expect(log.mock.calls.map(([line]) => line)).toContain(
             "[magic-context] v2 rpc cleanup failed (Error)",
         );
     } finally {
-        hidden.resolve();
-        await shutdown.done;
-        jest.useRealTimers();
+        clock.mockRestore();
         log.mockRestore();
         drain.mockRestore();
         stop.mockRestore();
+    }
+});
+
+test.each([
+    true,
+    false,
+])("a stalled update check shares the shutdown budget (context: %s)", async (withContext) => {
+    const entered = Promise.withResolvers<void>();
+    const write = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const { dispose } = await boot(
+        () => {
+            events.push("context disposed");
+        },
+        (host) => {
+            host.storage.set = async (key) => {
+                if (key !== "version-check-at") return;
+                entered.resolve();
+                await write.promise;
+            };
+            host.event.subscribe = async function* (options) {
+                if (options.types !== UPDATE_EVENT_TYPES) return;
+                options.signal.addEventListener("abort", () => events.push("check aborted"));
+                yield { type: UPDATE_EVENT_TYPES[0] };
+            };
+        },
+        false,
+        { checks: true, context: withContext },
+    );
+    await entered.promise;
+    const log = spyOn(logger, "log");
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    let returned = false;
+    const stopping = dispose().then(() => {
+        returned = true;
+    });
+    const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+        await turn();
+        jest.advanceTimersByTime(4999);
+        await turn();
+        expect(returned).toBe(false);
+        expect(events).toEqual(
+            withContext ? ["check aborted", "context disposed"] : ["check aborted"],
+        );
+        jest.advanceTimersByTime(1);
+        await turn();
+        await turn();
+        expect(returned).toBe(true);
+        expect(
+            log.mock.calls
+                .map(([line]) => line)
+                .filter((line) => line.includes("cleanup reached the shutdown deadline")),
+        ).toEqual(["[magic-context] v2 update check cleanup reached the shutdown deadline"]);
+    } finally {
+        write.resolve();
+        await stopping;
+        jest.useRealTimers();
+        log.mockRestore();
     }
 });
 
@@ -586,6 +659,105 @@ test("a given-up dream event lookup cannot start a scheduled run or read source 
         jest.useRealTimers();
         drain.mockRestore();
         schedule.mockRestore();
+        trigger.mockRestore();
+    }
+});
+
+test("a scheduled run releases its lease unchanged after reload and the next instance retries it", async () => {
+    const enter = Promise.withResolvers<void>();
+    const currentRead = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<number>();
+    const projectIdentity = "git:reload-probe";
+    const task = "verify";
+    const schedule = "0 3 * * *";
+    const runs: string[] = [];
+    const schedulerPass = scheduler.runDueTasksForProject;
+    const scheduleSpy = spyOn(scheduler, "runDueTasksForProject").mockImplementationOnce(
+        async (args) => {
+            const result = await schedulerPass({
+                ...args,
+                projectIdentity,
+                projectMemoryEnabled: true,
+                tasks: [{ task, schedule, timeoutMinutes: 20 }],
+                executor: async () => {
+                    runs.push("old read started");
+                    enter.resolve();
+                    await currentRead.promise;
+                    runs.push("old read finished");
+                    return { status: "failed", transient: true, error: "old executor disposed" };
+                },
+            });
+            finished.resolve(result);
+            return result;
+        },
+    );
+    const start = dreamTrigger.startDreamTrigger;
+    const trigger = spyOn(dreamTrigger, "startDreamTrigger").mockImplementation((host, args) =>
+        start(host, {
+            ...args,
+            openReader: () => ({ rootSessionActivity: () => new Map(), close() {} }),
+        }),
+    );
+    const { db, dispose } = await boot(
+        () => {},
+        (host, db) => {
+            insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "PROJECT_RULES",
+                content: "Keep the due task.",
+            });
+            writeTaskScheduleState(db, {
+                projectPath: projectIdentity,
+                task,
+                schedule,
+                nextDueAt: Date.now() - 1000,
+                lastRunAt: null,
+                lastStatus: null,
+                lastError: null,
+                retryCount: 0,
+            });
+            host.event.subscribe = async function* (options) {
+                if (options.types === dreamTrigger.DREAM_EVENT_TYPES)
+                    yield {
+                        type: dreamTrigger.DREAM_EVENT_TYPES[0],
+                        data: { sessionID: "dream-event" },
+                    };
+            };
+        },
+        true,
+    );
+    await enter.promise;
+    const before = getTaskScheduleState(db, projectIdentity, task);
+    const next = () =>
+        schedulerPass({
+            db,
+            projectIdentity,
+            tasks: [{ task, schedule, timeoutMinutes: 20 }],
+            executor: async () => {
+                runs.push("new run");
+                return { status: "completed" };
+            },
+        });
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    const shutdown = watchShutdown(dispose);
+    try {
+        await shutdown.deadline();
+        await next();
+        expect(runs).toEqual(["old read started"]);
+        currentRead.resolve();
+        await finished.promise;
+        expect(getTaskScheduleState(db, projectIdentity, task)).toEqual(before);
+        const key = leaseKeyFor(task, projectIdentity);
+        expect(acquireLease(db, "next instance", key)).toBe(true);
+        releaseLease(db, "next instance", key);
+        await next();
+        expect(runs).toEqual(["old read started", "old read finished", "new run"]);
+    } finally {
+        currentRead.resolve();
+        await finished.promise;
+        await shutdown.done;
+        jest.useRealTimers();
+        scheduleSpy.mockRestore();
         trigger.mockRestore();
     }
 });

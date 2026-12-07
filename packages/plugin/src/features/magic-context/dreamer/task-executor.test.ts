@@ -3638,7 +3638,10 @@ describe("carrier host with a parent lookup (OpenCode 2 schedule timer)", () => 
 });
 
 describe("zero-progress causes survive task telemetry", () => {
-    function driver(task: "map-memories" | "compress-cues" | "curate" | "verify") {
+    function driver(
+        task: "map-memories" | "compress-cues" | "curate" | "verify",
+        manualShutdown?: AbortSignal,
+    ) {
         db = freshDb();
         const project = `/repo/zero-progress-${task}`;
         insertMemory(db, {
@@ -3657,6 +3660,7 @@ describe("zero-progress causes survive task telemetry", () => {
             sessionDirectory: project,
             mural: { enabled: true } as never,
             openOpenCodeDb: () => null,
+            manualShutdown,
         });
         const leaseKey = leaseKeyFor(task, project);
         expect(acquireLease(db, "zero-holder", leaseKey)).toBe(true);
@@ -3671,6 +3675,51 @@ describe("zero-progress causes survive task telemetry", () => {
             summary: () => JSON.parse(getDreamRuns(db!, project)[0].tasks_json)[0],
         };
     }
+
+    test.each([
+        "throws",
+        "returns failure",
+    ] as const)("a disposed dream executor records no run when its task %s", async (outcome) => {
+        const shutdown = new AbortController();
+        const f = driver("map-memories", shutdown.signal);
+        const entered = Promise.withResolvers<void>();
+        const read = Promise.withResolvers<void>();
+        const work = spyOn(mapping, "mapMemories").mockImplementation(async () => {
+            entered.resolve();
+            await read.promise;
+            const error = new Error("hidden executor disposed");
+            if (outcome === "throws") throw error;
+            return {
+                mapped: 0,
+                independent: 0,
+                batches: 0,
+                remaining: 1,
+                complete: false,
+                failure: error,
+            };
+        });
+        const pending = f.run().then(
+            (result) => result.status,
+            (error: unknown) => error,
+        );
+        try {
+            await Promise.race([
+                entered.promise,
+                pending.then(() => {
+                    throw new Error("task did not start");
+                }),
+            ]);
+            const cancelled = new Error("instance disposed");
+            shutdown.abort(cancelled);
+            read.resolve();
+            expect(await pending).toBe(outcome === "throws" ? cancelled : "failed");
+            expect(getDreamRuns(db!, f.project)).toEqual([]);
+        } finally {
+            read.resolve();
+            await pending;
+            work.mockRestore();
+        }
+    });
 
     test("incremental verify banks slice progress and monotonic per-child telemetry", async () => {
         const f = driver("verify");

@@ -280,7 +280,7 @@ describe("OpenCode 2 manual /ctx-dream reads the live dreamer configuration", ()
 
         await expect(
             dream.execute({ sessionID: "ses_manual", prompt: { text: "" }, delivery: "steer" }),
-        ).rejects.toThrow("plugin was reloading");
+        ).rejects.toThrow(/^Magic Context was reloading\. Run \/ctx-dream again\.$/);
         expect(runs).toHaveLength(0);
     });
 
