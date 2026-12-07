@@ -44,7 +44,7 @@ export function externalHistorianFailureReason(
     // Keep the provider's fields delimited, as in the original host JSON. The
     // display text "provider.error: 400 tokens" does not establish an HTTP 400.
     const message = terminal
-        ? JSON.stringify({ kinds: terminal.kinds, messages: terminal.messages })
+        ? JSON.stringify({ kinds: terminal.kinds, messages: terminal.texts })
         : typeof error === "string"
           ? error
           : typeof record?.message === "string"
@@ -79,9 +79,15 @@ export function externalHistorianFailureReason(
         .filter((value): value is string => typeof value === "string")
         .join(" ")
         .toLowerCase();
+    // Providers can encode a known error type as an object key, e.g. Azure's
+    // content_filter_result. Keys are not prose and do not supply a status.
+    const providerFields = terminal?.fields.join(" ").toLowerCase();
     const providerType =
         KNOWN_PROVIDER_ERROR_TYPES.find(
-            (value) => normalized.includes(value) || structuredType.includes(value),
+            (value) =>
+                normalized.includes(value) ||
+                structuredType.includes(value) ||
+                providerFields?.includes(value),
         ) ??
         (structuredTypes[0]?.toLowerCase() ||
             (/model not found|unknown model|model does not exist/.test(normalized)

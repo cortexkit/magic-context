@@ -34,7 +34,7 @@ export function isTransientHiddenHistorianFailure(error: unknown): boolean {
     // The host's request timer can fire while the child is still running.
     if (isHostTimeoutError(error)) return false;
     const failure = hiddenTerminalFailure(error) ?? hiddenProviderFailure(error);
-    const { status, kinds, messages } = failure;
+    const { status, kinds, texts } = failure;
     const labels = kinds.join(" ");
     // A provider can report a context refusal under a generic status or mention a
     // retry-like code in its prose. Neither changes the rejected prompt's size.
@@ -43,15 +43,12 @@ export function isTransientHiddenHistorianFailure(error: unknown): boolean {
         detectOverflow(error).isOverflow
     )
         return false;
-    const http = status ?? messages.map(plainTextLeadingStatus).find((code) => code !== undefined);
-    if (NON_TRANSIENT_WORDS.test(labels)) return false;
-    if (http !== undefined) {
-        if (TRANSIENT_HTTP_STATUSES.has(http)) return true;
-        if (http < 500 && http !== 408) return false;
-    }
-    if (messages.some((text) => NON_TRANSIENT_WORDS.test(text))) return false;
+    if (NON_TRANSIENT_WORDS.test(labels) || texts.some((text) => NON_TRANSIENT_WORDS.test(text)))
+        return false;
+    const http = status ?? texts.map(plainTextLeadingStatus).find((code) => code !== undefined);
+    if (http !== undefined && TRANSIENT_HTTP_STATUSES.has(http)) return true;
     return (
         TRANSIENT_PROVIDER_WORDS.test(labels) ||
-        messages.some((text) => TRANSIENT_PROVIDER_WORDS.test(text))
+        texts.some((text) => TRANSIENT_PROVIDER_WORDS.test(text))
     );
 }

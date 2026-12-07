@@ -4,26 +4,28 @@ interface HiddenProviderFailure {
     status?: number;
     retryAfterMs?: number;
     kinds: readonly string[];
+    texts: readonly string[];
+    fields: readonly string[];
     messages: readonly string[];
+    detail: string;
 }
 
 const terminalFailures = new WeakMap<Error, HiddenProviderFailure>();
+const MAX_ERROR_RECORDS = 16;
 
 function httpStatus(value: unknown): number | undefined {
     if (typeof value !== "number" && typeof value !== "string") return undefined;
     return /^[1-5]\d{2}$/.test(String(value).trim()) ? Number(value) : undefined;
 }
 
-/** Read the host error and known provider envelopes, never the surrounding session row. */
-export function hiddenProviderFailure(...values: unknown[]): HiddenProviderFailure {
+function providerDiagnostics(values: unknown[]) {
     const kinds = new Set<string>();
     const messages = new Set<string>();
     const seen = new Set<unknown>();
-    const pending = values;
-    let status: number | undefined;
+    const pending = [...values];
     let retryAfterMs: number | undefined;
     let records = 0;
-    while (pending.length > 0 && records < 16) {
+    while (pending.length > 0 && records < MAX_ERROR_RECORDS) {
         const error = pending.shift();
         if (error == null || seen.has(error)) continue;
         seen.add(error);
@@ -41,11 +43,6 @@ export function hiddenProviderFailure(...values: unknown[]): HiddenProviderFailu
         }
         if (!isRecord(error)) continue;
         records++;
-        status ??=
-            httpStatus(error.statusCode) ??
-            httpStatus(error.status) ??
-            httpStatus(error.status_code) ??
-            httpStatus(error.code);
         if (typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs)) {
             retryAfterMs ??= error.retryAfterMs;
         }
@@ -57,12 +54,73 @@ export function hiddenProviderFailure(...values: unknown[]): HiddenProviderFailu
         pending.push(error.error, error.data, error.responseBody, error.body, error.cause);
         if (isRecord(error.response)) pending.push(error.response.body);
     }
-    return { status, retryAfterMs, kinds: [...kinds], messages: [...messages] };
+    const message = messages.values().next().value;
+    const detail = message ? [...kinds, message].join(": ") : [...kinds].join(": ");
+    return { retryAfterMs, messages: [...messages], detail };
+}
+
+function decodeProviderText(text: string): unknown {
+    let value: unknown = text;
+    for (let layers = 0; layers < MAX_ERROR_RECORDS; layers++) {
+        if (typeof value !== "string" || !/^\s*[[{"]/.test(value)) break;
+        try {
+            value = JSON.parse(value);
+        } catch {
+            break;
+        }
+    }
+    return value;
+}
+
+/** Read the attached provider error, never the surrounding session row. */
+export function hiddenProviderFailure(...values: unknown[]): HiddenProviderFailure {
+    // Policy needs all provider wording, but display, model suggestions and
+    // child retirement still use the messages from known error envelopes.
+    const diagnostics = providerDiagnostics(values);
+    const kinds = new Set<string>();
+    const texts = new Set<string>();
+    const fields = new Set<string>();
+    const seen = new Set<unknown>();
+    const pending = [...values];
+    let status: number | undefined;
+    let records = 0;
+    for (const value of pending) {
+        if (value == null || seen.has(value)) continue;
+        seen.add(value);
+        // A JSON string is an encoding of the same value, not another level
+        // of nesting. Decode before looking for a status at this level.
+        const error = typeof value === "string" ? decodeProviderText(value) : value;
+        if (typeof error === "string") {
+            if (error) texts.add(error);
+            continue;
+        }
+        if (error === null || typeof error !== "object" || records >= MAX_ERROR_RECORDS) continue;
+        records++;
+        if (Array.isArray(error)) {
+            for (const value of error) pending.push(value);
+            continue;
+        }
+        if (!isRecord(error)) continue;
+        status ??=
+            httpStatus(error.statusCode) ??
+            httpStatus(error.status) ??
+            httpStatus(error.status_code) ??
+            httpStatus(error.code);
+        for (const kind of [error.type, error.name, error.code, error._tag]) {
+            if (typeof kind === "string" && /^[a-z][a-z\d_.-]*$/i.test(kind)) kinds.add(kind);
+        }
+        if (error instanceof Error) pending.push(error.message, error.cause);
+        for (const [field, value] of Object.entries(error)) {
+            fields.add(field);
+            pending.push(value);
+        }
+    }
+    return { ...diagnostics, status, kinds: [...kinds], texts: [...texts], fields: [...fields] };
 }
 
 /** Keep useful provider detail in diagnostics without serializing IDs, timestamps or request data. */
-export function hiddenProviderDetail({ kinds, messages }: HiddenProviderFailure): string {
-    return [...kinds, ...messages.slice(0, 1)].join(": ");
+export function hiddenProviderDetail({ detail }: HiddenProviderFailure): string {
+    return detail;
 }
 
 /** Attach policy inputs without changing the exception class, cause or recorded reason. */

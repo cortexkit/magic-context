@@ -430,8 +430,8 @@ export function detectOverflow(error: unknown): OverflowDetection {
         // and messages the provider put in the response body.
         const status =
             terminal.status ??
-            terminal.messages.map(plainTextLeadingStatus).find((code) => code !== undefined);
-        for (const text of [...terminal.kinds, ...terminal.messages]) {
+            terminal.texts.map(plainTextLeadingStatus).find((code) => code !== undefined);
+        for (const text of [...terminal.kinds, ...terminal.texts]) {
             const result = detectOverflowText(error, text, status === 413);
             if (result.isOverflow) return result;
         }
