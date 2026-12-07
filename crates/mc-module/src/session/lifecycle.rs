@@ -138,6 +138,7 @@ impl Session {
             reservation: None,
             image_outputs: std::collections::BTreeMap::new(),
             memory_context: None,
+            last_memory_context_read: None,
             app_memory_packs: None,
             setup_pack_state: None,
             workspace_write_pending: false,
@@ -196,6 +197,31 @@ impl Session {
         self.memory_context.is_some()
     }
 
+    pub(crate) fn memory_context_needs_resolve(&self) -> bool {
+        self.memory_context
+            .as_ref()
+            .is_none_or(crate::memory_profile::MemoryContext::needs_resolve)
+    }
+
+    pub(crate) fn begin_memory_context_read(&mut self, at_setup: bool) -> bool {
+        let now = tokio::time::Instant::now();
+        if !at_setup
+            && self
+                .last_memory_context_read
+                .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(60))
+        {
+            return false;
+        }
+        self.last_memory_context_read = Some(now);
+        true
+    }
+
+    pub(crate) fn memory_pack_is_unavailable(&self) -> bool {
+        self.memory_context
+            .as_ref()
+            .is_some_and(|context| context.profile.state == "unavailable")
+    }
+
     /// Whether the session's memory context was resolved from Entorhinal
     /// refusing its agent as gone (retired or merged).
     pub(crate) fn agent_reported_gone(&self) -> bool {
@@ -252,10 +278,10 @@ impl Session {
         changed
     }
 
-    /// Take the session's memory context. Only its workspace changes
-    /// afterwards ([`Self::follow_workspace`]).
+    /// Take the session's first or newly resolved memory context. Once a
+    /// choice is final, only its workspace can change ([`Self::follow_workspace`]).
     pub fn set_memory_context(&mut self, context: crate::memory_profile::MemoryContext) {
-        if self.memory_context.is_none() {
+        if self.memory_context_needs_resolve() {
             self.authority = crate::memory_levels::Authority::from_context(&context);
             // The authority's categories when there is one, so the view is
             // built once for the context either way.
@@ -266,6 +292,7 @@ impl Session {
             self.app_memory_packs = Some(crate::app_read::memory_packs(Some(&context)));
             self.memory_context = Some(context);
             self.head_classes = None;
+            self.workspace_write_pending = false;
         }
     }
 

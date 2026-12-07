@@ -1477,9 +1477,8 @@ impl Store {
         text.and_then(|text| serde_json::from_str(&text).ok())
     }
 
-    /// Store a session's memory context once. If one is already stored, that
-    /// one is kept and returned: a session's context never changes, apart
-    /// from its workspace ([`Self::set_memory_workspace`]).
+    /// Store the first memory context. If one is already stored, keep and
+    /// return it. Only a successful retry may replace a provisional choice.
     pub fn keep_memory_context(&self, key: &SessionRef, context: MemoryContext) -> MemoryContext {
         let text = serde_json::to_string(&context).expect("memory context serializes");
         let result = self.lock().execute(
@@ -1488,24 +1487,56 @@ impl Store {
             params![key.runner, key.harness, key.session, text],
         );
         if let Err(error) = result {
-            tracing::warn!(
-                session = %key.session,
-                %error,
-                "ck-mc: session: saving its memory context failed"
-            );
+            Self::log_memory_context_write_failure(key, error);
             return context;
         }
         self.memory_context(key).unwrap_or(context)
     }
 
+    /// Replace a provisional choice, never a final one. A failed write must
+    /// not change the live choice while the stored refusal still stands.
+    pub(crate) fn replace_memory_context(
+        &self,
+        key: &SessionRef,
+        context: MemoryContext,
+    ) -> Option<MemoryContext> {
+        let text = serde_json::to_string(&context).expect("memory context serializes");
+        // The nightly engine, apps and doctor use row order to find the
+        // project's last resolved choice. Move the replacement to the end
+        // in the same statement.
+        let result = self.lock().execute(
+            "UPDATE memory_contexts
+                SET context = ?4, rowid = (SELECT max(rowid) + 1 FROM memory_contexts)
+              WHERE runner = ?1 AND harness = ?2 AND session = ?3
+                AND (json_extract(context, '$.profile.state') IN ('unavailable', 'entorhinal_not_answering')
+                     OR json_extract(context, '$.session_read_incomplete') = 1)",
+            params![key.runner, key.harness, key.session, text],
+        );
+        match result {
+            Ok(1) => Some(context),
+            Ok(_) => self.memory_context(key),
+            Err(error) => {
+                Self::log_memory_context_write_failure(key, error);
+                None
+            }
+        }
+    }
+
+    fn log_memory_context_write_failure(key: &SessionRef, error: rusqlite::Error) {
+        tracing::warn!(
+            session = %key.session,
+            %error,
+            "ck-mc: session: saving its memory context failed"
+        );
+    }
+
     /// Of the sessions `keys`, the one whose memory context was resolved
-    /// last, among those that have one stored. A session's context is
-    /// stored once, when it is first resolved ([`Self::keep_memory_context`]
-    /// inserts it and never replaces it), and afterwards only its workspace
-    /// is rewritten in place ([`Self::set_memory_workspace`]), which keeps
-    /// the row and resolves nothing again. SQLite gives each new row of this
-    /// table a rowid one above the largest there, so the largest rowid is
-    /// the context resolved last. VACUUM may renumber the rowids of a table
+    /// last, among those that have one stored. A session's first context is
+    /// inserted ([`Self::keep_memory_context`]); replacing a provisional
+    /// choice also puts it last ([`Self::replace_memory_context`]). A workspace
+    /// change keeps the rowid ([`Self::set_memory_workspace`]) and resolves
+    /// nothing again. SQLite gives each new row a rowid one above the largest
+    /// there. VACUUM may renumber the rowids of a table
     /// without an INTEGER PRIMARY KEY (SQLite keeps their order then, though
     /// it doesn't promise to); nothing in this module vacuums this store.
     /// A runner rekey moves the row to the session's new key and keeps its
@@ -1581,6 +1612,32 @@ impl Store {
         self.lock()
             .pragma_query_value(None, "secure_delete", |row| row.get(0))
             .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_memory_context_writes(&self, count: Arc<std::sync::atomic::AtomicUsize>) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::Ordering;
+
+        self.lock()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(stmt, _) = event {
+                        if [
+                            "INSERT INTO memory_contexts",
+                            "UPDATE memory_contexts",
+                            "DELETE FROM memory_contexts",
+                        ]
+                        .iter()
+                        .any(|&prefix| stmt.sql().starts_with(prefix))
+                        {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }),
+            )
+            .unwrap();
     }
 
     /// Run a person's command whose subject is not a session at most once per

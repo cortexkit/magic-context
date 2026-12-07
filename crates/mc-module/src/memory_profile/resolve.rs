@@ -45,6 +45,20 @@ pub struct MemoryContext {
     /// resolved again from an answer that is not `gone`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_gone: bool,
+    /// The project answered, but the agent's pins could not be read. Older
+    /// contexts treat their recorded choice as final unless its state says otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) session_read_incomplete: bool,
+}
+
+impl MemoryContext {
+    pub(crate) fn reads_answered(&self) -> bool {
+        self.profile.state != "entorhinal_not_answering" && !self.session_read_incomplete
+    }
+
+    pub(crate) fn needs_resolve(&self) -> bool {
+        !self.reads_answered() || self.profile.state == "unavailable"
+    }
 }
 
 pub(crate) fn resolve(
@@ -71,6 +85,7 @@ pub(crate) fn resolve(
         snapshot_digest: None,
         catalog_generations: vec![],
         agent_gone: false,
+        session_read_incomplete: false,
     };
     let ContextAnswer::Answer(reply) = project else {
         select(

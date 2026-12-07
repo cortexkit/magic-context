@@ -1,0 +1,290 @@
+use std::sync::Mutex;
+
+use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest};
+use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
+use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
+use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_routing::{report::ReportRequest, select::*};
+use serde_json::json;
+
+use super::*;
+use crate::client::{Child, ClientError, EntorhinalRefusal};
+use crate::route::Project;
+
+pub(super) const PROJECT: &str = "pj-retry";
+const AGENT: &str = "agent_0000000000000002";
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Reply {
+    Unavailable,
+    ProjectMissing,
+    SessionBusy,
+    Compiled,
+    NoPin,
+    NoProject,
+    Gone,
+}
+
+impl Reply {
+    fn project(self) -> Option<Value> {
+        if matches!(self, Self::ProjectMissing) {
+            return None;
+        }
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../testdata/entorhinal-memory-context-v1/context-project.json"
+        ))
+        .unwrap();
+        if matches!(self, Self::NoProject) {
+            return Some(rows[3]["reply"].clone());
+        }
+        let mut reply = rows[2]["reply"].clone();
+        reply["result"]["project_id"] = json!(PROJECT);
+        Some(reply)
+    }
+
+    fn session(self) -> Value {
+        if matches!(self, Self::Gone) {
+            let rows: Vec<Value> = serde_json::from_str(include_str!(
+                "../../testdata/entorhinal-memory-context-v1/context-session-populated.json"
+            ))
+            .unwrap();
+            return rows[1]["reply"].clone();
+        }
+        if matches!(self, Self::SessionBusy) {
+            return json!({"code":"busy","message":"retry shortly"});
+        }
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../testdata/entorhinal-memory-context-v1/context-session.json"
+        ))
+        .unwrap();
+        if matches!(self, Self::NoPin | Self::NoProject) {
+            return rows[1]["reply"].clone();
+        }
+        let mut reply = rows[0]["reply"].clone();
+        if matches!(self, Self::Compiled) {
+            let pack = crate::memory_profile::bundled_pack_inventory()
+                .into_iter()
+                .find(|pack| pack.name == "@cortexkit/memory-swe")
+                .unwrap();
+            let pin = &mut reply["result"]["pins"][0];
+            pin["name"] = json!(pack.name);
+            pin["version"] = json!(pack.version);
+            pin["manifest_sha256"] = json!(pack.manifest_sha256);
+        }
+        reply
+    }
+}
+
+struct Wire {
+    reply: Reply,
+    sessions: usize,
+    projects: usize,
+    views: Vec<Value>,
+}
+
+#[derive(Clone)]
+pub(super) struct Client(Arc<Mutex<Wire>>);
+
+impl RunnerClient for Client {
+    async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+        Ok(ReadPage::new(vec![], Head::new()))
+    }
+
+    async fn apply_view(
+        &self,
+        _: &SessionRef,
+        request: ApplyViewRequest,
+    ) -> Result<ApplyViewAnswer, ClientError> {
+        self.0.lock().unwrap().views.push(json!(request));
+        Ok(ApplyViewAnswer::Accepted)
+    }
+
+    async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+        Ok(AppliedViewAnswer::default())
+    }
+
+    async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
+        Err(ClientError::new("no reminders in an empty transcript"))
+    }
+
+    async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+        unreachable!("an empty transcript does not start a child")
+    }
+
+    async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
+        unreachable!("an empty transcript does not start a child")
+    }
+
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let mut wire = self.0.lock().unwrap();
+        let reply = match request["method"].as_str().unwrap() {
+            "context.project" => {
+                wire.projects += 1;
+                wire.reply.project()?
+            }
+            "context.session" => {
+                wire.sessions += 1;
+                wire.reply.session()
+            }
+            _ => return None,
+        };
+        Some(Ok(serde_json::to_vec(&reply).unwrap()))
+    }
+}
+
+impl Router for Client {
+    async fn select(&self, _: SelectRequest) -> Result<SelectAnswer, crate::routing::RouteError> {
+        unreachable!("an empty transcript does not route a child")
+    }
+
+    async fn report(&self, _: ReportRequest) {}
+}
+
+pub(super) struct Fixture {
+    dir: tempfile::TempDir,
+    pub(super) route: Route,
+    client: Client,
+}
+
+impl Fixture {
+    pub(super) fn new(reply: Reply) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        drop(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        let folder = dir.path().to_str().unwrap().to_owned();
+        let route = Route {
+            session: SessionRef::new("runner", "mock", "retry"),
+            project: Some(Project {
+                id: PROJECT.into(),
+                root: folder.clone(),
+            }),
+            workdir: Some(folder),
+            agent_id: Some(AGENT.into()),
+        };
+        let client = Client(Arc::new(Mutex::new(Wire {
+            reply,
+            projects: 0,
+            sessions: 0,
+            views: Vec::new(),
+        })));
+        Self { dir, route, client }
+    }
+
+    pub(super) fn start(&self) -> Module<Client> {
+        Module::new(
+            self.client.clone(),
+            Settings::default(),
+            Some(ContextDb::open(&self.dir.path().join("context.db")).unwrap()),
+            Some(Store::open(&self.dir.path().join("sessions.db")).unwrap()),
+        )
+    }
+
+    pub(super) fn reads(&self) -> (usize, usize) {
+        let wire = self.client.0.lock().unwrap();
+        (wire.projects, wire.sessions)
+    }
+
+    pub(super) fn reply(&self, reply: Reply) {
+        self.client.0.lock().unwrap().reply = reply;
+    }
+
+    pub(super) async fn setup(&self, module: &Module<Client>) -> SetupAnswer {
+        let request = SetupRequest::new(
+            "head",
+            ModelRef::new("test", "model"),
+            100_000,
+            1_000,
+            ProviderRules::new(SignedParts::None, EditCost::Suffix),
+            vec![],
+            1,
+        );
+        let setup = module.setup(self.route.clone(), request).unwrap();
+        module.idle_foreground(&self.route.session).await.unwrap();
+        setup
+    }
+
+    pub(super) fn row(&self) -> (i64, String) {
+        rusqlite::Connection::open(self.dir.path().join("sessions.db"))
+            .unwrap()
+            .query_row(
+                "SELECT rowid, context FROM memory_contexts WHERE session = ?1",
+                [&self.route.session.session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    pub(super) async fn write(&self, module: &Module<Client>) -> Result<String, ModuleError> {
+        module
+            .tool(
+                &self.route,
+                "ctx_memory",
+                json!({"action":"write","category":"PROJECT_RULES","content":"Use the test runner for checks."}),
+            )
+            .await
+    }
+}
+
+/// Capture first-Setup output to compare the module before and after context
+/// retries. Only `session_read_incomplete` may differ in the stored context.
+#[tokio::test(start_paused = true)]
+async fn record_first_memory_context() {
+    let mut cases = Vec::new();
+    for reply in [
+        Reply::Unavailable,
+        Reply::ProjectMissing,
+        Reply::SessionBusy,
+        Reply::Compiled,
+    ] {
+        let fixture = Fixture::new(reply);
+        let module = fixture.start();
+        let setup = fixture.setup(&module).await;
+        let (_, row) = fixture.row();
+        let context = serde_json::from_str(&row).unwrap();
+        let prompts = crate::summary::prompts::SummaryPrompts::for_context(Some(&context)).unwrap();
+        let tool = fixture.write(&module).await;
+        assert_eq!(tool.is_err(), matches!(reply, Reply::Unavailable));
+        let reads = fixture.reads();
+        assert_eq!(reads, (1, 1));
+        let catalog = module
+            .catalog(
+                None,
+                &serde_json::from_str(include_str!(
+                    "../catalog/fixtures/tool-catalog/head-full.request.json"
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let views = fixture.client.0.lock().unwrap().views.clone();
+        assert!(!views.is_empty(), "the runner must receive an initial view");
+        let placed = module.context_store().unwrap().with_connection(|conn| {
+            let mut query = conn.prepare("SELECT id, content, category, level, owner_id, origin_profile, origin_category FROM memories ORDER BY id").unwrap();
+            query.query_map([], |r| Ok(json!([
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?
+            ]))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        });
+        assert_eq!(placed.len(), usize::from(tool.is_ok()));
+        cases.push(json!({
+            "case":format!("{reply:?}"), "setup":setup, "views":views, "reads":reads,
+            "row":row, "pack":crate::app_read::memory_packs(Some(&context)),
+            "catalog":String::from_utf8(catalog).unwrap(), "historian_system":prompts.system,
+            "historian_turn_one":prompts.turn_one, "historian_turn_two":prompts.turn_two(&[1]),
+            "tool":tool.unwrap_or_else(|error| match error {
+                ModuleError::Tool(message) => message,
+                other => panic!("{other:?}"),
+            }),
+            "memory_writes":placed,
+        }));
+    }
+    if let Some(path) = std::env::var_os("MC_RECORD_MEMORY_CONTEXT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&cases).unwrap()).unwrap();
+    }
+}

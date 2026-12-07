@@ -367,10 +367,10 @@ pub struct Session {
     /// once, so the answered-images lane can keep the text and mark each
     /// removed image ([`lanes::image_results`]).
     image_outputs: std::collections::BTreeMap<lanes::PartKey, cortexkit_role_compaction::Text>,
-    /// The session's memory context, fixed at its first Setup, or at its
-    /// first `ctx_memory` call if that comes first, and what its writes
-    /// record from it.
+    /// The session's memory context, fixed once it has a final choice, and
+    /// what its writes record from it.
     memory_context: Option<crate::memory_profile::MemoryContext>,
+    last_memory_context_read: Option<tokio::time::Instant>,
     /// The small pack report published in the app snapshot, not a second
     /// copy of the session's memory context.
     app_memory_packs: Option<Value>,

@@ -3204,7 +3204,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // A session that so far only called tools starts
                         // afresh below, like any new one.
                         Some(existing) if existing.compacting() => {
-                            if !ensure_memory_context(&inner, &route, existing).await {
+                            if !ensure_memory_context(&inner, &route, existing, true).await {
                                 read_workspace_again(&inner, &route);
                             }
                             existing
@@ -3244,7 +3244,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             {
                                 fresh.restore(durable);
                             }
-                            if !ensure_memory_context(&inner, &route, &mut fresh).await {
+                            if !ensure_memory_context(&inner, &route, &mut fresh, true).await {
                                 read_workspace_again(&inner, &route);
                             }
                             fresh
@@ -3424,7 +3424,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             ))
                         } else {
                             if name == "ctx_memory" {
-                                ensure_memory_context(&inner, &route, session).await;
+                                ensure_memory_context(&inner, &route, session, false).await;
                                 timing.mark("memory_context");
                             }
                             session
@@ -4237,43 +4237,56 @@ fn read_workspaces<C: RunnerClient + Router + Send + Sync + 'static>(
 }
 
 /// Give `session` its memory context: the one stored for it,
-/// or one read from Entorhinal now and stored for good. A session without a
-/// folder has none, and its new memories stay unplaced. Returns whether it
-/// read Entorhinal just now, so the caller doesn't read the workspace again.
+/// or one read from Entorhinal now. An unavailable pack or incomplete read
+/// is usable as a provisional choice until a fully answered retry. Returns
+/// whether it read Entorhinal just now, so Setup doesn't also read the workspace.
 async fn ensure_memory_context<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Inner<C>,
     route: &Route,
     session: &mut Session,
+    at_setup: bool,
 ) -> bool {
-    if session.has_memory_context() {
+    if !session.memory_context_needs_resolve() {
         return false;
     }
     let Some(folder) = route.workdir.as_deref() else {
         return false;
     };
-    let stored = inner
-        .store
-        .as_ref()
-        .and_then(|store| store.memory_context(&route.session));
-    let read_now = stored.is_none();
-    let context = match stored {
-        Some(context) => context,
-        None => {
-            let read = crate::memory_context::read(
-                inner.client.as_ref(),
-                &route.session,
-                folder,
-                route.agent_id.as_deref(),
-            )
-            .await;
-            match &inner.store {
-                Some(store) => store.keep_memory_context(&route.session, read),
-                None => read,
-            }
+    if !session.has_memory_context() {
+        if let Some(context) = inner
+            .store
+            .as_ref()
+            .and_then(|store| store.memory_context(&route.session))
+        {
+            session.set_memory_context(context);
         }
+    }
+    if !session.memory_context_needs_resolve() || !session.begin_memory_context_read(at_setup) {
+        return false;
+    }
+    let read = crate::memory_context::read(
+        inner.client.as_ref(),
+        &route.session,
+        folder,
+        route.agent_id.as_deref(),
+    )
+    .await;
+    let retry = session.has_memory_context();
+    if retry
+        && (!read.reads_answered()
+            || (session.memory_pack_is_unavailable() && read.profile.state == "unavailable"))
+    {
+        return true;
+    }
+    let context = match (&inner.store, retry) {
+        (Some(store), true) => store.replace_memory_context(&route.session, read),
+        (Some(store), false) => Some(store.keep_memory_context(&route.session, read)),
+        (None, _) => Some(read),
     };
-    session.set_memory_context(context);
-    read_now
+    if let Some(context) = context {
+        session.set_memory_context(context);
+    }
+    true
 }
 
 /// Run the summarizer beside the session's worker, and hand its result back
@@ -4434,6 +4447,14 @@ mod statement_epoch_tests;
 #[cfg(test)]
 #[path = "module_dreamer_tests.rs"]
 mod dreamer_folder_tests;
+
+#[cfg(test)]
+#[path = "module/memory_context_retry_tests.rs"]
+mod memory_context_retry_tests;
+
+#[cfg(test)]
+#[path = "module/memory_context_recording.rs"]
+mod memory_context_recording;
 
 #[cfg(test)]
 mod config_tests {

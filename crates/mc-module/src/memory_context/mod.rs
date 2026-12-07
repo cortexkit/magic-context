@@ -1,9 +1,9 @@
 //! A session's memory context: its project, workspace and
 //! domain from Entorhinal, and the memory profile its agent pins. ck-mc reads
-//! it once, at the session's first Setup (or first `ctx_memory` call, for a
-//! session that only calls tools), and keeps it with the session. Only the
-//! workspace is read again, at each later Setup ([`read_workspace`]), because
-//! a head runs for months and its project can move to another workspace.
+//! it at the session's first Setup (or first `ctx_memory` call) and keeps a
+//! final choice for the session. An unread answer or unavailable pack is
+//! tried again. For a final choice, only the workspace is read again at Setup
+//! ([`read_workspace`]), because a project can move to another workspace.
 //! Ported from the memory-levels card (`crates/mc-module/src/memory_context/`
 //! at `75adf757`).
 
@@ -44,8 +44,9 @@ pub(crate) fn snapshot_digest(project: &ProjectContext) -> String {
 
 /// Resolve a session's memory context: the project read for `folder`, the
 /// agent's pins when the route names an agent, then the profile choice.
-/// Never fails: a read that does not answer resolves to the bundled profile
-/// with state `entorhinal_not_answering`.
+/// A read that does not answer leaves a provisional choice: the bundled
+/// profile if the project didn't answer, or the project's default if the
+/// agent's pins couldn't be read.
 pub(crate) async fn read<C: RunnerClient>(
     client: &C,
     session: &SessionRef,
@@ -86,6 +87,12 @@ pub(crate) async fn read<C: RunnerClient>(
             ..
         }
     );
+    // A terminal `gone` refusal says there can be no pins. An unknown
+    // refusal cannot establish their absence; neither can a failed read.
+    context.session_read_incomplete = matches!(project, ContextAnswer::Answer(_))
+        && agent_id.is_some()
+        && !matches!(agent, ContextAnswer::Answer(_))
+        && !context.agent_gone;
     context
 }
 
