@@ -56,8 +56,7 @@ export type ExactOrdinalReadNotReadyReason =
      */
     | "read-outstanding"
     /** The worker could not start or did not answer. */
-    | "worker-failed"
-    | "cancelled";
+    | "worker-failed";
 
 export type ExactOrdinalIdsAnswer =
     | { kind: "ready"; ids: ReadonlyMap<number, string | null> }
