@@ -102,6 +102,7 @@ struct Inner<C> {
     db: Option<Arc<ContextDb>>,
     /// Where each session's own decisions survive a restart.
     store: Option<Arc<Store>>,
+    pending_delete: crate::user_commands::owner::PendingDelete,
     /// Which sessions a move holds. Checked before a job is queued or a
     /// worker created, and again when a worker takes a job off its queue.
     journal: Arc<crate::agent_data::Journal>,
@@ -527,6 +528,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 config,
                 db: db.map(Arc::new),
                 store: store.map(Arc::new),
+                pending_delete: Default::default(),
                 journal,
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
@@ -2359,12 +2361,39 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .map_err(|_| "worker stopped")?
     }
 
+    #[cfg(test)]
     pub(crate) async fn command_request(
         &self,
         principal: &subc_protocol::Principal,
         body: &[u8],
     ) -> Result<Value, subc_protocol::ErrorBody> {
-        let result = self.command_request_inner(principal, body).await;
+        self.command_request_with_check(
+            principal,
+            body,
+            crate::user_commands::delete_approval::Check::NoRoute,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_delete_at(&self, point: crate::user_commands::owner::DeleteCrash) {
+        *self.inner.pending_delete.crash.lock().unwrap() = Some(point);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_delete_joins(&self) -> mpsc::UnboundedReceiver<()> {
+        let (joined, receiver) = mpsc::unbounded_channel();
+        *self.inner.pending_delete.joins.lock().unwrap() = Some(joined);
+        receiver
+    }
+
+    pub(crate) async fn command_request_with_check(
+        &self,
+        principal: &subc_protocol::Principal,
+        body: &[u8],
+        check: crate::user_commands::delete_approval::Check<'_>,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        let result = self.command_request_inner(principal, body, check).await;
         crate::user_commands::audit(body, &result);
         result
     }
@@ -2373,6 +2402,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self,
         principal: &subc_protocol::Principal,
         body: &[u8],
+        check: crate::user_commands::delete_approval::Check<'_>,
     ) -> Result<Value, subc_protocol::ErrorBody> {
         use crate::user_commands as commands;
         cortexkit_role_user_commands::check_admission(principal, false, false)?;
@@ -2381,7 +2411,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .map_err(|_| commands::invalid("reply"));
         };
         let Some(key) = request.key() else {
-            return self.owner_command(request).await;
+            return self.owner_command(request, check).await;
         };
         // "Summarize history" previewed for a chat that is not in memory:
         // answered from its saved state, with no worker and no read of the
@@ -2509,6 +2539,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     async fn owner_command(
         &self,
         request: crate::user_commands::Request,
+        check: crate::user_commands::delete_approval::Check<'_>,
     ) -> Result<Value, subc_protocol::ErrorBody> {
         use crate::user_commands::{self as commands, owner, Request};
         let subject = match &request {
@@ -2537,7 +2568,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 serde_json::to_value(preview).map_err(|_| commands::invalid("reply"))
             }
             Request::Run(request) => {
-                let reply = owner::run(&context, &request)?;
+                let reply =
+                    owner::run(&context, &request, &self.inner.pending_delete, check).await?;
                 reply.check().map_err(|e| e.refusal())?;
                 serde_json::to_value(reply).map_err(|_| commands::invalid("reply"))
             }

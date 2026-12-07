@@ -47,7 +47,7 @@ async fn a_persons_delete_is_not_undone_by_an_earlier_change_from_another_comput
     b.publish_all().await;
     a.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        crate::memory_writes::person::purge(&tx, id).unwrap();
+        crate::memory_writes::person::purge_replica_tombstone(&tx, id).unwrap();
         tx.commit().unwrap();
     });
     // A reads B's change, then sends its tombstone.

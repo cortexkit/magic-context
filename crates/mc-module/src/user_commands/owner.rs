@@ -15,7 +15,7 @@
 //! retried request id after a restart replays the answer instead of acting
 //! twice.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cortexkit_role_user_commands::{
     Arg, ArgKind, ChoiceOption, Fact, FactValue, Preview, SubjectKind, Table, TableRow,
@@ -23,9 +23,12 @@ use cortexkit_role_user_commands::{
 use serde_json::{json, Map};
 use sha2::{Digest, Sha256};
 
+use super::delete_approval::{self, Approval, Check, Command as DeleteCommand, Targets};
 use super::*;
 use crate::context_db::ContextDb;
-use crate::memory_writes::person::{OwnerRef, PersonError};
+use crate::memory_writes::person::{DeleteTarget, OwnerRef, PersonError};
+use crate::store::{OwnerAnswer, OwnerRequest};
+use tokio::sync::watch;
 
 /// What a command needs from the module.
 pub(crate) struct Context<'a, C> {
@@ -60,6 +63,7 @@ pub(super) type Act<'a> = Box<dyn FnOnce() -> Result<RunReply, Refused> + 'a>;
 pub(super) struct Plan<'a> {
     pub preview: Preview,
     pub act: Option<Act<'a>>,
+    delete: Option<Deletion<'a>>,
 }
 
 impl<'a> Plan<'a> {
@@ -67,13 +71,63 @@ impl<'a> Plan<'a> {
         Self {
             preview,
             act: Some(act),
+            delete: None,
+        }
+    }
+
+    pub(super) fn permanent(preview: Preview, delete: Deletion<'a>) -> Self {
+        Self {
+            preview,
+            act: None,
+            delete: Some(delete),
         }
     }
 
     pub(super) fn unavailable(version: String, reason: &str) -> Self {
         let mut preview = Preview::new(version, false);
         preview.reason = Some(reason.to_owned());
-        Self { preview, act: None }
+        Self {
+            preview,
+            act: None,
+            delete: None,
+        }
+    }
+}
+
+pub(super) enum Deletion<'a> {
+    Memories {
+        db: &'a ContextDb,
+        owner: OwnerRef,
+        rows: Vec<DeleteTarget>,
+    },
+    Notes {
+        db: &'a ContextDb,
+        gate: Option<&'a crate::agent_data::Gate>,
+        project: String,
+        rows: Vec<super::notes::Note>,
+    },
+}
+
+impl Deletion<'_> {
+    fn targets(&self) -> Targets<'_> {
+        match self {
+            Self::Memories { owner, rows, .. } => Targets::Memories(owner, rows),
+            Self::Notes { project, rows, .. } => Targets::Notes(project, rows),
+        }
+    }
+
+    fn apply(&self, approval: Approval<'_>, request_id: &str) -> Result<RunReply, Refused> {
+        match self {
+            Self::Memories { db, owner, rows } => {
+                super::memories::apply_delete(db, owner, rows, approval, request_id)
+            }
+            Self::Notes {
+                db,
+                gate,
+                project,
+                rows,
+            } => super::notes::delete(db, *gate, project, rows, approval, request_id),
+        }
     }
 }
 
@@ -613,11 +667,13 @@ pub(crate) fn preview<
 
 /// `commands.run` for an owner command: replay a stored answer, or plan
 /// again, check the preview's version and write.
-pub(crate) fn run<
+pub(crate) async fn run<
     C: crate::client::RunnerClient + crate::routing::Router + Send + Sync + 'static,
 >(
     context: &Context<'_, C>,
     request: &ModuleRunRequest,
+    deletes: &PendingDelete,
+    check: Check<'_>,
 ) -> Result<RunReply, ErrorBody> {
     let command = declared(&request.id)?;
     let args = command
@@ -633,27 +689,54 @@ pub(crate) fn run<
     let Some(store) = context.store else {
         return Err(unavailable_error());
     };
-    let key = crate::store::OwnerRequest {
+    let key = OwnerRequest {
         subject: &subject,
         request_id: &request.request_id,
         digest: &digest,
         principal: wire::ADMITTED_CALLER,
         caller: &request.caller,
     };
+    if let Some(command) = DeleteCommand::from_id(&request.id) {
+        return deletes
+            .run(
+                context,
+                store,
+                DeleteRun {
+                    request,
+                    args: &args,
+                    key,
+                    command,
+                },
+                check,
+            )
+            .await;
+    }
     let answer = store.owner_command(&key, crate::memory_writes::now_ms(), || {
-        let plan = plan(context, &request.id, &request.subject, &args).map_err(Refused::Error)?;
-        if plan.preview.version != request.preview_version {
-            return Err(Refused::Reply(RunReply::new("preview_stale")));
-        }
-        if let Some(reason) = &plan.preview.reason {
-            return Err(Refused::Reply(RunReply::new(reason.clone())));
-        }
+        let plan = run_plan(context, request, &args)?;
         let act = plan
             .act
             .ok_or_else(|| store_failed(&request.id, "an available preview had no write"))?;
         act()
     });
-    use crate::store::OwnerAnswer;
+    owner_result(answer)
+}
+
+fn run_plan<'a, C: crate::client::RunnerClient + crate::routing::Router + Send + Sync + 'static>(
+    context: &'a Context<'a, C>,
+    request: &ModuleRunRequest,
+    args: &Map<String, Value>,
+) -> Result<Plan<'a>, Refused> {
+    let plan = plan(context, &request.id, &request.subject, args).map_err(Refused::Error)?;
+    if plan.preview.version != request.preview_version {
+        return Err(Refused::Reply(RunReply::new("preview_stale")));
+    }
+    if let Some(reason) = &plan.preview.reason {
+        return Err(Refused::Reply(RunReply::new(reason.clone())));
+    }
+    Ok(plan)
+}
+
+fn owner_result(answer: OwnerAnswer<Refused>) -> Result<RunReply, ErrorBody> {
     match answer {
         OwnerAnswer::Replayed(reply)
         | OwnerAnswer::Ran(reply)
@@ -661,5 +744,184 @@ pub(crate) fn run<
         OwnerAnswer::NotRun(Some(Refused::Reply(reply))) => Ok(reply),
         OwnerAnswer::NotRun(Some(Refused::Error(error))) => Err(error),
         OwnerAnswer::NotRun(None) => Err(unavailable_error()),
+    }
+}
+
+type DeleteReply = Result<RunReply, ErrorBody>;
+
+/// Only one check can be in flight, with any identical retries listening for
+/// its terminal reply. This mutex never covers a daemon call or a join.
+#[derive(Default)]
+pub(crate) struct PendingDelete {
+    waiting: Mutex<Option<Waiting>>,
+    #[cfg(test)]
+    pub(crate) crash: Mutex<Option<DeleteCrash>>,
+    #[cfg(test)]
+    pub(crate) joins: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum DeleteCrash {
+    AfterMarker,
+    AfterDelete,
+}
+
+struct Waiting {
+    subject: String,
+    request_id: String,
+    digest: String,
+    reply: watch::Receiver<Option<DeleteReply>>,
+}
+
+struct DeleteRun<'a> {
+    request: &'a ModuleRunRequest,
+    args: &'a Map<String, Value>,
+    key: OwnerRequest<'a>,
+    command: DeleteCommand,
+}
+
+enum StartDelete<'a> {
+    Ask(Deletion<'a>, Leader<'a>),
+    Join(watch::Receiver<Option<DeleteReply>>),
+    Answer(DeleteReply),
+}
+
+struct Leader<'a> {
+    pending: &'a PendingDelete,
+    reply: watch::Sender<Option<DeleteReply>>,
+}
+
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        // A dropped request leaves the committed marker for retries after a
+        // restart. Closing the sender also lets any existing listeners go.
+        self.pending.waiting.lock().expect("pending delete").take();
+    }
+}
+
+impl PendingDelete {
+    fn start<
+        'a,
+        C: crate::client::RunnerClient + crate::routing::Router + Send + Sync + 'static,
+    >(
+        &'a self,
+        context: &'a Context<'a, C>,
+        store: &crate::store::Store,
+        run: &DeleteRun<'_>,
+        marker: &RunReply,
+    ) -> StartDelete<'a> {
+        let mut pending = self.waiting.lock().expect("pending delete");
+        let key = &run.key;
+        if let Some(waiting) = &*pending {
+            if waiting.subject == key.subject && waiting.request_id == key.request_id {
+                return if waiting.digest == key.digest {
+                    #[cfg(test)]
+                    if let Some(joined) = &*self.joins.lock().unwrap() {
+                        let _ = joined.send(());
+                    }
+                    StartDelete::Join(waiting.reply.clone())
+                } else {
+                    StartDelete::Answer(Ok(RunReply::new("request_conflict")))
+                };
+            }
+        }
+        let mut delete = None;
+        let saved = store.owner_command(key, crate::memory_writes::now_ms(), || {
+            if pending.is_some() {
+                return Ok(RunReply::new(delete_approval::APPROVAL_BUSY));
+            }
+            delete = Some(
+                run_plan(context, run.request, run.args)?
+                    .delete
+                    .ok_or_else(|| {
+                        store_failed(&run.request.id, "an available delete preview had no write")
+                    })?,
+            );
+            Ok(marker.clone())
+        });
+        match (saved, delete) {
+            (OwnerAnswer::Ran(_), Some(delete)) => {
+                let (reply, receiver) = watch::channel(None);
+                *pending = Some(Waiting {
+                    subject: key.subject.to_owned(),
+                    request_id: key.request_id.to_owned(),
+                    digest: key.digest.to_owned(),
+                    reply: receiver,
+                });
+                StartDelete::Ask(
+                    delete,
+                    Leader {
+                        pending: self,
+                        reply,
+                    },
+                )
+            }
+            (OwnerAnswer::RanUnrecorded(_), _) => StartDelete::Answer(Err(unavailable_error())),
+            (answer, _) => StartDelete::Answer(owner_result(answer)),
+        }
+    }
+
+    async fn run<
+        C: crate::client::RunnerClient + crate::routing::Router + Send + Sync + 'static,
+    >(
+        &self,
+        context: &Context<'_, C>,
+        store: &crate::store::Store,
+        run: DeleteRun<'_>,
+        check: Check<'_>,
+    ) -> DeleteReply {
+        let marker = RunReply::new(delete_approval::APPROVAL_UNAVAILABLE);
+        let (delete, leader) = match self.start(context, store, &run, &marker) {
+            StartDelete::Ask(delete, leader) => (delete, leader),
+            StartDelete::Answer(answer) => return answer,
+            StartDelete::Join(mut reply) => {
+                return tokio::select! {
+                    answer = reply.wait_for(Option::is_some) => {
+                        answer.ok().and_then(|value| value.clone()).unwrap_or(Ok(marker))
+                    }
+                    _ = check.cancelled() => Ok(marker),
+                };
+            }
+        };
+        let key = &run.key;
+        let checked =
+            delete_approval::ask(check, run.command, key.request_id, delete.targets()).await;
+        // The marker means the prompt was interrupted, not that a completed
+        // deletion failed. It must be gone even if the answer write crashes.
+        let saved = store.finish_owner_prompt(
+            key,
+            &marker,
+            crate::memory_writes::now_ms(),
+            || {
+                #[cfg(test)]
+                self.crash_at(DeleteCrash::AfterMarker);
+            },
+            || match checked {
+                Err(no) => Ok(no),
+                Ok(approval) => match delete.apply(approval, key.request_id) {
+                    Err(Refused::Reply(stale)) => Ok(stale),
+                    // A store failure keeps its existing unrecorded refusal.
+                    // After a disk failure, a retry plans again and must ask
+                    // anew before deleting any rows that are still present.
+                    answer => {
+                        #[cfg(test)]
+                        if answer.is_ok() {
+                            self.crash_at(DeleteCrash::AfterDelete);
+                        }
+                        answer
+                    }
+                },
+            },
+        );
+        let answer = owner_result(saved);
+        leader.reply.send_replace(Some(answer.clone()));
+        answer
+    }
+
+    #[cfg(test)]
+    fn crash_at(&self, point: DeleteCrash) {
+        let armed = *self.crash.lock().unwrap();
+        assert_ne!(armed, Some(point), "simulated stop at {point:?}");
     }
 }

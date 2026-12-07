@@ -1680,6 +1680,15 @@ impl Store {
         act: impl FnOnce() -> Result<cortexkit_role_user_commands::RunReply, E>,
     ) -> OwnerAnswer<E> {
         let connection = self.lock();
+        Self::owner_command_in(&connection, request, now, act)
+    }
+
+    fn owner_command_in<E>(
+        connection: &Connection,
+        request: &OwnerRequest<'_>,
+        now: i64,
+        act: impl FnOnce() -> Result<cortexkit_role_user_commands::RunReply, E>,
+    ) -> OwnerAnswer<E> {
         if connection.execute_batch("BEGIN IMMEDIATE").is_err() {
             return OwnerAnswer::NotRun(None);
         }
@@ -1749,6 +1758,35 @@ impl Store {
                 OwnerAnswer::RanUnrecorded(reply)
             }
         }
+    }
+
+    /// End the committed prompt marker in its own transaction before applying
+    /// the answer. Keep the connection through both short writes so a different
+    /// command with the same id cannot run in between. This never waits on the prompt.
+    pub(crate) fn finish_owner_prompt<E>(
+        &self,
+        request: &OwnerRequest<'_>,
+        marker: &cortexkit_role_user_commands::RunReply,
+        now: i64,
+        after_marker: impl FnOnce(),
+        act: impl FnOnce() -> Result<cortexkit_role_user_commands::RunReply, E>,
+    ) -> OwnerAnswer<E> {
+        let connection = self.lock();
+        let Ok(answer) = serde_json::to_string(marker) else {
+            return OwnerAnswer::NotRun(None);
+        };
+        if !matches!(
+            connection.execute(
+                "DELETE FROM owner_command_answers
+              WHERE subject = ?1 AND request_id = ?2 AND request_digest = ?3 AND answer = ?4",
+                params![request.subject, request.request_id, request.digest, answer],
+            ),
+            Ok(1)
+        ) {
+            return OwnerAnswer::NotRun(None);
+        }
+        after_marker();
+        Self::owner_command_in(&connection, request, now, act)
     }
 
     #[cfg(test)]

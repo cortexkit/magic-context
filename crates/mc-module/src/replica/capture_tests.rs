@@ -103,10 +103,10 @@ fn global_memory(conn: &Connection, content: &str) -> i64 {
     conn.last_insert_rowid()
 }
 
-#[test]
-fn the_persons_commands_and_undo_queue_one_row_per_memory() {
+#[tokio::test]
+async fn the_persons_commands_and_undo_queue_one_row_per_memory() {
     let (_dir, db) = store();
-    db.with_connection(|conn| {
+    let (owner, id, target) = db.with_connection(|conn| {
         let owner = person::global();
         let id = global_memory(conn, "Likes tea.");
         let target = |conn: &Connection| Target {
@@ -147,9 +147,20 @@ fn the_persons_commands_and_undo_queue_one_row_per_memory() {
         person::set_status(conn, &owner, &[target(conn)], Status::Restore).unwrap();
         assert_captured(conn, &before, &[&format!("memory:{id} restore")]);
 
+        let row = crate::memory_writes::get_memory(conn, id).unwrap().unwrap();
+        (owner, id, person::DeleteTarget::from(&row))
+    });
+    let rows = [target];
+    let approval = crate::user_commands::delete_approval::approve_memories_for_test(
+        &owner,
+        &rows,
+        "capture-delete",
+    )
+    .await;
+    db.with_connection(|conn| {
         mark_sent(conn);
         let before = revisions(conn);
-        person::delete(conn, &owner, &[target(conn)]).unwrap();
+        person::delete(conn, &owner, &rows, approval, "capture-delete").unwrap();
         assert_captured(conn, &before, &[&format!("memory:{id} delete")]);
     });
 }

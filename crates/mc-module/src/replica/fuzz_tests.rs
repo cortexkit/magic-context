@@ -236,7 +236,7 @@ async fn run(seed: u64, steps: usize, kinds: Steps) -> Result<(), String> {
                 if let Some(id) = id {
                     c.db.with_connection(|conn| {
                         let tx = conn.transaction().unwrap();
-                        crate::memory_writes::person::purge(&tx, id).unwrap();
+                        crate::memory_writes::person::purge_replica_tombstone(&tx, id).unwrap();
                         tx.commit().unwrap();
                     });
                 }

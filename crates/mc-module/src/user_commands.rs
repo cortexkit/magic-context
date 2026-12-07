@@ -7,11 +7,14 @@ use cortexkit_role_user_commands as wire;
 use serde_json::Value;
 use wire::{Command, ErrorBody, ModulePreviewRequest, ModuleRunRequest, RunReply, Subject};
 
+pub(crate) mod delete_approval;
 mod docs;
 pub(crate) mod dreamer;
 mod memories;
 mod notes;
 pub(crate) mod owner;
+
+const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
 /// Every command this build declares: the session commands, then the
 /// person's commands on memories, observations, the dreamer and notes, whose
@@ -77,7 +80,7 @@ pub(crate) fn invalid(field: &str) -> ErrorBody {
 /// who opened a command, but cannot grant admission or change its result.
 /// Never log command arguments.
 pub(crate) fn audit(body: &[u8], result: &Result<Value, ErrorBody>) {
-    let envelope = (body.len() <= 64 * 1024)
+    let envelope = (body.len() <= MAX_COMMAND_BYTES)
         .then(|| serde_json::from_slice::<Value>(body).ok())
         .flatten()
         .unwrap_or(Value::Null);
@@ -158,7 +161,7 @@ pub(crate) fn decode(body: &[u8]) -> Result<Option<Request>, ErrorBody> {
         method: String,
         params: Value,
     }
-    if body.len() > 64 * 1024 {
+    if body.len() > MAX_COMMAND_BYTES {
         return Err(invalid("request"));
     }
     let envelope: Envelope = serde_json::from_slice(body).map_err(|_| invalid("request"))?;

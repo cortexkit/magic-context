@@ -377,7 +377,7 @@ async fn a_delete_for_good_reaches_every_computer_and_a_late_snapshot_never_brin
     let create = hub.messages()[0].clone();
     a.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        crate::memory_writes::person::purge(&tx, id).unwrap();
+        crate::memory_writes::person::purge_replica_tombstone(&tx, id).unwrap();
         tx.commit().unwrap();
     });
     a.sync().await;
@@ -1024,7 +1024,7 @@ async fn a_delete_in_the_old_streams_history_reaches_every_computer_after_the_st
     b.sync().await;
     a.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        crate::memory_writes::person::purge(&tx, gone).unwrap();
+        crate::memory_writes::person::purge_replica_tombstone(&tx, gone).unwrap();
         tx.commit().unwrap();
     });
     a.sync().await;
@@ -1156,7 +1156,7 @@ async fn a_delete_sent_to_a_stream_made_anew_is_never_settled_by_an_older_own_ch
     );
     b.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        crate::memory_writes::person::purge(&tx, gone).unwrap();
+        crate::memory_writes::person::purge_replica_tombstone(&tx, gone).unwrap();
         tx.commit().unwrap();
     });
     b.sync().await;

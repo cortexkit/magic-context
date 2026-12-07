@@ -34,7 +34,7 @@ fn purge(computer: &Computer, ids: &[i64]) {
     computer.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
         for id in ids {
-            crate::memory_writes::person::purge(&tx, *id).unwrap();
+            crate::memory_writes::person::purge_replica_tombstone(&tx, *id).unwrap();
         }
         tx.commit().unwrap();
     });

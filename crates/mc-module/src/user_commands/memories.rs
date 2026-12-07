@@ -10,11 +10,11 @@ use serde_json::{json, Map};
 
 use super::owner::{
     before_after, category_for, count, id, ids, joined, not_here, person_refused, plain, read,
-    Plan, KEEP, KEEP_IMPORTANCE,
+    Deletion, Plan, Refused, KEEP, KEEP_IMPORTANCE,
 };
 use super::*;
 use crate::context_db::ContextDb;
-use crate::memory_writes::person::{self, Edit, OwnerRef, Status, Target};
+use crate::memory_writes::person::{self, DeleteTarget, Edit, OwnerRef, Status, Target};
 use crate::memory_writes::{get_memory, history_snapshot, normalized_hash, MemoryRow};
 
 type Stamp<'s> = &'s dyn Fn(Value) -> String;
@@ -452,13 +452,7 @@ fn delete<'a>(
         }
         Ok(total)
     })?;
-    let targets: Vec<Target> = rows
-        .iter()
-        .map(|memory| Target {
-            id: memory.id,
-            revision: memory.revision,
-        })
-        .collect();
+    let targets: Vec<_> = rows.iter().map(DeleteTarget::from).collect();
     let mut preview = Preview::new(version, true);
     preview.effect = Some(format!(
         "Deletes {} for good, with their history, embeddings and search entries.",
@@ -472,20 +466,32 @@ fn delete<'a>(
         count("Memories", targets.len(), Some("memories")),
         count("History entries", history as usize, Some("entries")),
     ]);
-    Ok(Plan::available(
+    Ok(Plan::permanent(
         preview,
-        Box::new(move || {
-            let command = format!("{}_memory_delete", owner.level);
-            db.with_connection(|conn| person::delete(conn, &owner, &targets))
-                .map_err(|error| person_refused(&command, error))?;
-            changed(db, &owner);
-            Ok(applied(vec![count(
-                "Memories deleted",
-                targets.len(),
-                Some("memories"),
-            )]))
-        }),
+        Deletion::Memories {
+            db,
+            owner,
+            rows: targets,
+        },
     ))
+}
+
+pub(super) fn apply_delete(
+    db: &ContextDb,
+    owner: &OwnerRef,
+    targets: &[DeleteTarget],
+    approval: super::delete_approval::Approval<'_>,
+    request_id: &str,
+) -> Result<RunReply, Refused> {
+    let command = format!("{}_memory_delete", owner.level);
+    db.with_connection(|conn| person::delete(conn, owner, targets, approval, request_id))
+        .map_err(|error| person_refused(&command, error))?;
+    changed(db, owner);
+    Ok(applied(vec![count(
+        "Memories deleted",
+        targets.len(),
+        Some("memories"),
+    )]))
 }
 
 /// `<level>_memory_undo {id, revision}`.

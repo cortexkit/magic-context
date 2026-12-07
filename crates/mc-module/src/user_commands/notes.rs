@@ -6,7 +6,7 @@ use cortexkit_role_user_commands::{FactValue, Preview};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map};
 
-use super::owner::{before_after, count, id, ids, joined, not_here, read, Plan, Refused};
+use super::owner::{before_after, count, id, ids, joined, not_here, read, Deletion, Plan, Refused};
 use super::*;
 use crate::context_db::ContextDb;
 
@@ -14,11 +14,12 @@ type Stamp<'s> = &'s dyn Fn(Value) -> String;
 
 /// A project note as these commands read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Note {
+pub(super) struct Note {
     id: i64,
     status: String,
     content: String,
     updated_at: i64,
+    session: Option<(String, String)>,
 }
 
 fn note_state(note: &Note) -> Value {
@@ -42,8 +43,7 @@ fn project_notes(
     ids: &[i64],
     field: &str,
 ) -> Result<Vec<Note>, ErrorBody> {
-    type Row = (Note, Option<(String, String)>);
-    let rows: Vec<Option<Row>> = read(db, |conn| {
+    let rows: Vec<Option<Note>> = read(db, |conn| {
         ids.iter()
             .map(|id| {
                 conn.query_row(
@@ -61,15 +61,13 @@ fn project_notes(
                             (Some(harness), Some(session)) => Some((harness, session)),
                             _ => None,
                         };
-                        Ok((
-                            Note {
-                                id: row.get(0)?,
-                                status: row.get(1)?,
-                                content: row.get(2)?,
-                                updated_at: row.get(3)?,
-                            },
+                        Ok(Note {
+                            id: row.get(0)?,
+                            status: row.get(1)?,
+                            content: row.get(2)?,
+                            updated_at: row.get(3)?,
                             session,
-                        ))
+                        })
                     },
                 )
                 .optional()
@@ -94,9 +92,9 @@ fn project_notes(
             &missing,
         ));
     }
-    let rows: Vec<Row> = rows.into_iter().flatten().collect();
+    let rows: Vec<Note> = rows.into_iter().flatten().collect();
     if let Some(gate) = gate {
-        for (harness, session) in rows.iter().filter_map(|(_, session)| session.as_ref()) {
+        for (harness, session) in rows.iter().filter_map(|note| note.session.as_ref()) {
             if let Err(gated) = gate.check_any_runner(harness, session) {
                 let mut refused = ErrorBody::new(gated.code, gated.message);
                 refused.detail = gated.detail;
@@ -104,7 +102,7 @@ fn project_notes(
             }
         }
     }
-    Ok(rows.into_iter().map(|(note, _)| note).collect())
+    Ok(rows)
 }
 
 /// Apply `write` to each note in one transaction. `write` changes a note only
@@ -143,6 +141,55 @@ fn chars(text: &str) -> FactValue {
     data
 }
 
+fn notes_changed(db: &ContextDb, project: &str) {
+    db.changed(crate::app_read::Change::Notes {
+        project: project.to_owned(),
+        session: None,
+    });
+}
+
+pub(super) fn delete(
+    db: &ContextDb,
+    gate: Option<&crate::agent_data::Gate>,
+    project: &str,
+    notes: &[Note],
+    approval: super::delete_approval::Approval<'_>,
+    request_id: &str,
+) -> Result<RunReply, Refused> {
+    if !approval.matches_notes(request_id, project, notes) {
+        return Err(Refused::Reply(RunReply::new("preview_stale")));
+    }
+    write_notes(db, notes, |tx, note| {
+        if let (Some(gate), Some((harness, session))) = (gate, &note.session) {
+            if gate.check_any_runner(harness, session).is_err() {
+                return Ok(0);
+            }
+        }
+        let (harness, session) = match &note.session {
+            Some((harness, session)) => (Some(harness), Some(session)),
+            None => (None, None),
+        };
+        tx.execute(
+            "DELETE FROM notes
+              WHERE id = ?1 AND project_path = ?2 AND updated_at = ?3 AND status = ?4
+                AND content = ?5
+                AND (CASE WHEN type = 'session' THEN harness END) IS ?6
+                AND (CASE WHEN type = 'session' THEN session_id END) IS ?7",
+            params![
+                note.id,
+                project,
+                note.updated_at,
+                note.status,
+                note.content,
+                harness,
+                session
+            ],
+        )
+    })?;
+    notes_changed(db, project);
+    Ok(applied("Notes deleted", notes.len()))
+}
+
 fn applied(label: &str, notes: usize) -> RunReply {
     let mut reply = RunReply::new("applied");
     reply.facts = Some(vec![count(label, notes, Some("notes"))]);
@@ -152,18 +199,12 @@ fn applied(label: &str, notes: usize) -> RunReply {
 /// `note_edit {id, content}`, `note_dismiss {ids}` and `note_delete {ids}`.
 pub(super) fn plan<'a>(
     db: &'a ContextDb,
-    gate: Option<&crate::agent_data::Gate>,
+    gate: Option<&'a crate::agent_data::Gate>,
     command: &str,
     project: String,
     args: &Map<String, Value>,
     stamp: Stamp<'_>,
 ) -> Result<Plan<'a>, ErrorBody> {
-    let notify = move |db: &ContextDb, project: &str| {
-        db.changed(crate::app_read::Change::Notes {
-            project: project.to_owned(),
-            session: None,
-        })
-    };
     match command {
         "note_edit" => {
             let id = id(args, "id")?;
@@ -200,7 +241,7 @@ pub(super) fn plan<'a>(
                             params![note.id, project, note.updated_at, note.status, content, now],
                         )
                     })?;
-                    notify(db, &project);
+                    notes_changed(db, &project);
                     Ok(applied("Notes changed", 1))
                 }),
             ))
@@ -242,12 +283,12 @@ pub(super) fn plan<'a>(
                             params![note.id, project, note.updated_at, note.status, now],
                         )
                     })?;
-                    notify(db, &project);
+                    notes_changed(db, &project);
                     Ok(applied("Notes dismissed", open.len()))
                 }),
             ))
         }
-        _ => {
+        "note_delete" => {
             let ids = ids(args, "ids")?;
             let notes = project_notes(db, gate, &project, &ids, "ids")?;
             let version = stamp(Value::Array(notes.iter().map(note_state).collect()));
@@ -261,20 +302,16 @@ pub(super) fn plan<'a>(
                 }
             ));
             preview.facts = Some(vec![count("Notes", notes.len(), Some("notes"))]);
-            Ok(Plan::available(
+            Ok(Plan::permanent(
                 preview,
-                Box::new(move || {
-                    write_notes(db, &notes, |tx, note| {
-                        tx.execute(
-                            "DELETE FROM notes
-                              WHERE id = ?1 AND project_path = ?2 AND updated_at = ?3 AND status = ?4",
-                            params![note.id, project, note.updated_at, note.status],
-                        )
-                    })?;
-                    notify(db, &project);
-                    Ok(applied("Notes deleted", notes.len()))
-                }),
+                Deletion::Notes {
+                    db,
+                    gate,
+                    project,
+                    rows: notes,
+                },
             ))
         }
+        _ => Err(invalid("id")),
     }
 }

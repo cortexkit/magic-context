@@ -2014,7 +2014,7 @@ fn tombstone(
                     |row| row.get(0),
                 )?;
                 let fact = fact_of(tx, local)?;
-                crate::memory_writes::person::purge(tx, local)?;
+                crate::memory_writes::person::purge_replica_tombstone(tx, local)?;
                 tx.execute("DELETE FROM replica_derived WHERE local_id = ?1", [local])?;
                 survivor_gone(tx, local)?;
                 if let Some(fact) = fact {

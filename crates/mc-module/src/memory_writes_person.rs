@@ -35,6 +35,45 @@ pub(crate) struct Target {
     pub revision: i64,
 }
 
+/// A delete checks both the revision and the fields represented in the
+/// preview. In particular, applying a replica link can change a memory's
+/// successor without changing its local revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeleteTarget {
+    target: Target,
+    status: String,
+    successor: Option<i64>,
+    category: String,
+    normalized_hash: String,
+    content: String,
+}
+
+impl From<&MemoryRow> for DeleteTarget {
+    fn from(row: &MemoryRow) -> Self {
+        Self {
+            target: Target {
+                id: row.id,
+                revision: row.revision,
+            },
+            status: row.status.clone(),
+            successor: row.superseded_by_memory_id,
+            category: row.category_id.clone(),
+            normalized_hash: row.normalized_hash.clone(),
+            content: row.content.clone(),
+        }
+    }
+}
+
+impl DeleteTarget {
+    fn matches(&self, row: &MemoryRow) -> bool {
+        self.status == row.status
+            && self.successor == row.superseded_by_memory_id
+            && self.category == row.category_id
+            && self.normalized_hash == row.normalized_hash
+            && self.content == row.content
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum PersonError {
     /// A target changed, left the owner or disappeared after the preview.
@@ -378,7 +417,7 @@ fn without_text(snapshot: &Value) -> Value {
 /// evidence, classification excerpts, the standalone plugin's applied-row and
 /// fragment records, its links to other memories, and (through the
 /// `memories_ad` trigger) its search entry.
-pub(crate) fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
+fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
     let keys: Vec<String> = tx
         .prepare("SELECT DISTINCT decision_key FROM memory_history WHERE memory_id = ?1")?
         .query_map(params![id], |row| row.get(0))?
@@ -432,21 +471,32 @@ pub(crate) fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(crate) fn purge_replica_tombstone(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
+    purge(tx, id)
+}
+
 /// Delete every target for good. The journal keeps one entry naming the ids,
 /// with no text, so the delete itself stays on record.
 pub(crate) fn delete(
     conn: &mut Connection,
     owner: &OwnerRef,
-    targets: &[Target],
+    targets: &[DeleteTarget],
+    approval: crate::user_commands::delete_approval::Approval<'_>,
+    request_id: &str,
 ) -> Result<(), PersonError> {
+    if !approval.matches_memories(request_id, owner, targets) {
+        return Err(PersonError::Stale);
+    }
     let tx = immediate(conn)?;
     for target in targets {
-        checked(&tx, owner, *target)?;
+        if !target.matches(&checked(&tx, owner, target.target)?) {
+            return Err(PersonError::Stale);
+        }
     }
-    for target in targets {
-        purge(&tx, target.id)?;
+    let ids: Vec<i64> = targets.iter().map(|target| target.target.id).collect();
+    for id in &ids {
+        purge(&tx, *id)?;
     }
-    let ids: Vec<i64> = targets.iter().map(|target| target.id).collect();
     record_receipt(
         &tx,
         &decision_key(),

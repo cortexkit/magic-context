@@ -47,6 +47,9 @@ mod synapse;
 #[path = "support/agent_data_wire.rs"]
 mod agent_data_wire;
 
+#[cfg(target_os = "linux")]
+#[path = "support/delete_approval_wire.rs"]
+mod delete_approval_wire;
 #[path = "support/harness_switch_wire.rs"]
 mod harness_switch_wire;
 #[path = "support/restart_follow_wire.rs"]
@@ -204,6 +207,16 @@ fn start_stack_with(
     project_root: Option<&Path>,
     observe: bool,
 ) -> Stack {
+    start_stack_with_broker(module, data_home, project_root, observe, None)
+}
+
+fn start_stack_with_broker(
+    module: &Path,
+    data_home: Option<&Path>,
+    project_root: Option<&Path>,
+    observe: bool,
+    broker: Option<(&Path, &str, &str)>,
+) -> Stack {
     let root = std::env::temp_dir().join(format!(
         "mc-wire-{}-{}",
         std::process::id(),
@@ -242,19 +255,27 @@ fn start_stack_with(
             "reserved": true,
         })
     };
+    let mut daemon_config = json!({
+        "version": 1,
+        "modules": {
+            PROVIDER: entry(&module, json!({})),
+            RUNNER: entry(&runner, json!({
+                "MOCK_RUNNER_PROVIDER": PROVIDER,
+                "MC_MOCK_OBSERVE": if observe { "1" } else { "0" },
+            })),
+        },
+    });
+    if let Some((program, test_name, env_key)) = broker {
+        daemon_config["modules"]["occipital"] = json!({
+            // The daemon appends its --subc argument. Libtest must see it
+            // as an unmatched test name, not an unknown switch.
+            "program": program, "args": [test_name, "--exact", "--nocapture", "--test-threads", "1", "--"],
+            "env": { (env_key): connection_file }, "enabled": true, "reserved": true,
+        });
+    }
     fs::write(
         root.join("config/cortexkit/subc.jsonc"),
-        json!({
-            "version": 1,
-            "modules": {
-                PROVIDER: entry(&module, json!({})),
-                RUNNER: entry(&runner, json!({
-                    "MOCK_RUNNER_PROVIDER": PROVIDER,
-                    "MC_MOCK_OBSERVE": if observe { "1" } else { "0" },
-                })),
-            },
-        })
-        .to_string(),
+        daemon_config.to_string(),
     )
     .unwrap();
 
@@ -273,16 +294,20 @@ fn start_stack_with(
         .unwrap();
     }
 
+    let mut env = vec![
+        ("SUBC_PORT", "0"),
+        ("SUBC_CGROUP_PLACEMENT", "disabled"),
+        ("SUBC_TEST_OPERATOR_APP_HARNESS", OPERATOR_APP_HARNESS),
+    ];
+    if broker.is_some() {
+        env.push(("CK_LOG", "info"));
+    }
     let processes = vec![spawn(
         &daemon,
         &[],
         &root,
         data_home.unwrap_or(&private_data),
-        &[
-            ("SUBC_PORT", "0"),
-            ("SUBC_CGROUP_PLACEMENT", "disabled"),
-            ("SUBC_TEST_OPERATOR_APP_HARNESS", OPERATOR_APP_HARNESS),
-        ],
+        &env,
         "subc",
     )];
     let deadline = Instant::now() + START_TIMEOUT;

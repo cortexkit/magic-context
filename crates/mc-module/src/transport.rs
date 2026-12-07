@@ -3322,6 +3322,10 @@ fn refusal(error: ModuleError) -> Refusal {
 
 #[async_trait]
 impl ModuleHandler for Handler {
+    fn request_pools(&self) -> subc_client_rs::RequestPools {
+        crate::user_commands::delete_approval::request_pools()
+    }
+
     async fn health(&self) -> subc_client_rs::HealthReport {
         self.module.health(self.bus.as_deref())
     }
@@ -3733,7 +3737,14 @@ impl ModuleHandler for Handler {
             answer
         } else if let Some(answer) = self.attribution_read(channel, &body) {
             answer
-        } else if let Some(answer) = self.command(channel, &body).await {
+        } else if let Some(answer) = self
+            .command_with_check(
+                channel,
+                &body,
+                crate::user_commands::delete_approval::Check::Daemon(&ctx),
+            )
+            .await
+        {
             match answer {
                 Ok(value) => {
                     HandlerOutcome::Response(serde_json::to_vec(&value).expect("command reply"))
@@ -3794,10 +3805,25 @@ impl Handler {
         })
     }
 
+    #[cfg(test)]
     async fn command(
         &self,
         channel: u16,
         body: &[u8],
+    ) -> Option<Result<Value, subc_protocol::ErrorBody>> {
+        self.command_with_check(
+            channel,
+            body,
+            crate::user_commands::delete_approval::Check::NoRoute,
+        )
+        .await
+    }
+
+    async fn command_with_check(
+        &self,
+        channel: u16,
+        body: &[u8],
+        check: crate::user_commands::delete_approval::Check<'_>,
     ) -> Option<Result<Value, subc_protocol::ErrorBody>> {
         let principal = self
             .command_bound
@@ -3832,7 +3858,11 @@ impl Handler {
             let command = crate::user_commands::method(body)
                 .map_or(admitted, |method| method.starts_with("commands."));
             if command {
-                return Some(self.module.command_request(&principal, body).await);
+                return Some(
+                    self.module
+                        .command_request_with_check(&principal, body, check)
+                        .await,
+                );
             }
         }
         None
@@ -4035,6 +4065,10 @@ mod tool_steps_tests;
 #[cfg(test)]
 #[path = "transport_outcome_tests.rs"]
 mod outcome_tests;
+
+#[cfg(test)]
+#[path = "transport_delete_approval_tests.rs"]
+mod delete_approval_tests;
 #[cfg(test)]
 pub(crate) use outcome_tests::sidekick_catalog_refusal_from_wire;
 

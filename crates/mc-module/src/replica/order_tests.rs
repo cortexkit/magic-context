@@ -74,7 +74,7 @@ async fn a_delete_is_final_even_against_a_change_of_this_computers_own_that_come
     let id: i64 = b.value("SELECT id FROM memories");
     b.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        crate::memory_writes::person::purge(&tx, id).unwrap();
+        crate::memory_writes::person::purge_replica_tombstone(&tx, id).unwrap();
         tx.commit().unwrap();
     });
     b.publish_all().await;

@@ -12,6 +12,9 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[path = "user_commands_delete_tests.rs"]
+mod delete_tests;
+
 const PROJECT: &str = "pj-owner";
 const OTHER: &str = "pj-other";
 
@@ -81,8 +84,21 @@ impl Owner {
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, wire::ErrorBody> {
+        self.call_with_check(method, params, &|_, _| Box::pin(async { Ok(()) }))
+            .await
+    }
+
+    async fn call_with_check(
+        &self,
+        method: &str,
+        params: Value,
+        check: &crate::user_commands::delete_approval::FakeCheck,
+    ) -> Result<Value, wire::ErrorBody> {
+        use crate::user_commands::delete_approval::Check;
         let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-        self.module.command_request(&occipital(), &body).await
+        self.module
+            .command_request_with_check(&occipital(), &body, Check::Fake(check))
+            .await
     }
 
     async fn preview(
