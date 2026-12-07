@@ -83,7 +83,7 @@ cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-role-routing = "=0.8.1"
 # A session moves between machines through the agent-data/v1 contract.
 cortexkit-role-agent-data = "=0.4.2"
-cortexkit-role-user-commands = "=0.1.5"
+cortexkit-role-user-commands = "=0.1.6"
 # Search query embeddings: one HTTPS POST per explicit search, no redirects.
 # A session's memory context comes from Entorhinal, in these
 # published request and reply types.

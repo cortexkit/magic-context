@@ -4,8 +4,7 @@ use super::{notes::Note, wire, RunReply};
 use crate::memory_writes::person::{DeleteTarget, OwnerRef};
 use subc_client_rs::{OperatorConfirmError, RequestClass, RequestCtx, RequestPools};
 
-pub(super) const APPROVAL_UNAVAILABLE: &str = "approval_unavailable";
-pub(super) const APPROVAL_BUSY: &str = "approval_busy";
+pub(super) use wire::outcomes::{APPROVAL_BUSY, APPROVAL_UNAVAILABLE};
 
 fn refusal(error: OperatorConfirmError) -> &'static str {
     use OperatorConfirmError as Error;

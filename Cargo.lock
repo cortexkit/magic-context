@@ -941,9 +941,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-user-commands"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67afaa0c6e9f311e4eb096860b838eec35505c9c16c400f3c61b88e8d708d79"
+checksum = "214ac9ad337a37bc09b51a1cbf5d1f94332f527cdd62b9b54aa55043fdf3d7c7"
 dependencies = [
  "serde",
  "serde_jcs",
