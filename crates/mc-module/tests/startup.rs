@@ -69,6 +69,30 @@ fn manifest_probe_works_without_a_connection_or_a_home() {
     assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
 }
 
+#[test]
+fn manifest_probe_declares_embedding_provider_grants_and_preserves_callosum() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = offline_manifest(manifest_probe(root.path()).output().unwrap());
+    let declarations = &manifest["provider_declarations"];
+    assert_eq!(
+        declarations["claustrum"],
+        serde_json::json!({"v": 1, "grants": [
+            {"category": "embedding-provider", "operation": "list"},
+            {"category": "embedding-provider", "operation": "read"}
+        ]}),
+        "ck-mc --manifest must declare the exact Claustrum embedding-provider grants"
+    );
+    let phone_contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../testdata/phone-declaration-magic-context.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        declarations["callosum"], phone_contract["provider_declarations"]["callosum"],
+        "adding vault grants must not change the Connected Devices declaration"
+    );
+    assert_eq!(declarations.as_object().unwrap().len(), 2);
+}
+
 // Unix passes the launch nonce as an inherited pipe descriptor. Hold another
 // reader on the same pipe to observe whether the child consumes any bytes.
 #[cfg(unix)]
@@ -271,8 +295,9 @@ async fn manifest_probe_matches_the_registration_hello() {
             .expect("the declaration passes the protocol's HELLO checks");
         let mut actual = body["manifest"].take();
         assert_eq!(
-            actual["provider_declarations"], phone_contract["provider_declarations"],
-            "the wire declaration matches the Connected Devices contract"
+            actual["provider_declarations"]["callosum"],
+            phone_contract["provider_declarations"]["callosum"],
+            "the wire's Callosum declaration matches the Connected Devices contract"
         );
         assert_eq!(
             actual["hosts_third_party_code"], phone_contract["hosts_third_party_code"],

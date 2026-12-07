@@ -331,7 +331,7 @@ fn build_manifest(
         .registration_channel(true)
         .hosts_third_party_code(false)
         .provides(provides)
-        .provider_declarations(Some(callosum_declarations()))
+        .provider_declarations(Some(provider_declarations()))
         // Routing reads the consumers a module owns from its catalog entry,
         // so they stay known while the module is stopped.
         .role_declarations(std::collections::BTreeMap::from([(
@@ -2087,11 +2087,10 @@ fn management_app_methods() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
-/// Connected Devices reads this declaration to grant paired phones and desktop
-/// apps access to management operations. Derive it from dispatch's allowlists
-/// so new relayed reads are declared automatically, without advertising any
-/// operation that dispatch would refuse for that audience.
-fn callosum_declarations() -> ProviderDeclarations {
+fn provider_declarations() -> ProviderDeclarations {
+    // Connected Devices grants paired phones and desktop apps access to
+    // management operations. Use dispatch's allowlists so the declaration
+    // advertises only the operations dispatch serves to each audience.
     let mut names: Vec<_> = management_app_methods().collect();
     names.sort_unstable();
     let operations = names
@@ -2105,13 +2104,30 @@ fn callosum_declarations() -> ProviderDeclarations {
             json!({"surface": "management", "name": name, "audience": audience})
         })
         .collect();
-    ProviderDeclarations::from([(
-        "callosum".into(),
-        serde_json::Map::from_iter([
-            ("version".into(), json!(1)),
-            ("phone_operations".into(), Value::Array(operations)),
-        ]),
-    )])
+    ProviderDeclarations::from([
+        (
+            "callosum".into(),
+            serde_json::Map::from_iter([
+                ("version".into(), json!(1)),
+                ("phone_operations".into(), Value::Array(operations)),
+            ]),
+        ),
+        // Search reads the embedding and rerank keys named in settings from
+        // Claustrum's embedding-provider credential group.
+        (
+            "claustrum".into(),
+            serde_json::Map::from_iter([
+                ("v".into(), json!(1)),
+                (
+                    "grants".into(),
+                    json!([
+                        {"category": "embedding-provider", "operation": "list"},
+                        {"category": "embedding-provider", "operation": "read"}
+                    ]),
+                ),
+            ]),
+        ),
+    ])
 }
 
 fn app_methods() -> impl Iterator<Item = &'static str> {

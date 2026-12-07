@@ -471,6 +471,10 @@ impl Fixture {
             "../testdata/phone-declaration-magic-context.json"
         ))
         .unwrap();
+        let mut expected_declarations = phone_contract["provider_declarations"].clone();
+        let manifest = mc_module::transport::offline_manifest_for(PROVIDER, false);
+        expected_declarations["claustrum"] =
+            Value::Object(manifest.provider_declarations.unwrap()["claustrum"].clone());
         let entry = timeout(HANG_GUARD, async {
             loop {
                 let mut probe = connect(&self.connection).await;
@@ -501,7 +505,7 @@ impl Fixture {
         );
         for field in ["requested_declarations", "effective_declarations"] {
             assert_eq!(
-                entry[field], phone_contract["provider_declarations"],
+                entry[field], expected_declarations,
                 "the supervised module's declaration appears in catalog.list as {field}"
             );
             let operations = entry[field]["callosum"]["phone_operations"]
