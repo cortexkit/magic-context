@@ -1722,11 +1722,10 @@ function casUpdateJsonArrayColumn<T>(
         if (encoded === currentBlob) return true;
         // Keep updates within one size step so SQLite need not rewrite the
         // adjacent wide columns. JSON readers ignore the trailing spaces.
-        const stepBytes = 8 * 1024;
         let nextBlob = encoded;
         if (column === "auto_search_hint_decisions") {
-            const remainder = Buffer.byteLength(encoded) % stepBytes;
-            if (remainder !== 0) nextBlob += " ".repeat(stepBytes - remainder);
+            const remainder = Buffer.byteLength(encoded) % AUTO_SEARCH_HINT_PAD_BYTES;
+            if (remainder !== 0) nextBlob += " ".repeat(AUTO_SEARCH_HINT_PAD_BYTES - remainder);
         }
         if (nextBlob === rawCurrent) return true;
         const result = db
@@ -1907,6 +1906,7 @@ export function pruneAutoSearchHintDecisions(
 
 const pendingAutoSearchRetirements = new WeakMap<Database, Map<string, Set<string>>>();
 export const AUTO_SEARCH_DECISION_SOFT_LIMIT = 2000;
+const AUTO_SEARCH_HINT_PAD_BYTES = 8 * 1024;
 
 /** Record IDs removed under a history summary in memory, without a SQLite write on replay. */
 export function queueAutoSearchHintDecisionRetirement(
