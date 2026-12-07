@@ -730,10 +730,25 @@
         "provider": {
           "type": "string",
           "default": "synapse",
-          "enum": [
-            "synapse",
-            "openai-compatible",
-            "off"
+          "oneOf": [
+            {
+              "const": "synapse",
+              "title": "Local AI Engine",
+              "description": "Runs on this computer.",
+              "x-ck-requires": [
+                "local-embed-rerank/v1"
+              ]
+            },
+            {
+              "const": "openai-compatible",
+              "title": "OpenAI-compatible service",
+              "description": "A remote endpoint with the OpenAI embeddings API."
+            },
+            {
+              "const": "off",
+              "title": "Off",
+              "description": "Search by words only."
+            }
           ],
           "title": "Embedding provider",
           "description": "Who embeds text: the Local AI Engine (synapse), an OpenAI-compatible endpoint, or off (search by words only).",
@@ -1193,9 +1208,20 @@
         "provider": {
           "type": "string",
           "default": "synapse",
-          "enum": [
-            "synapse",
-            "remote"
+          "oneOf": [
+            {
+              "const": "synapse",
+              "title": "Local AI Engine",
+              "description": "Runs on this computer.",
+              "x-ck-requires": [
+                "local-embed-rerank/v1"
+              ]
+            },
+            {
+              "const": "remote",
+              "title": "Remote service",
+              "description": "A hosted /rerank endpoint."
+            }
           ],
           "title": "Reranker provider",
           "description": "Who reranks: the Local AI Engine (synapse), or a hosted /rerank endpoint.",

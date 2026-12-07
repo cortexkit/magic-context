@@ -147,6 +147,135 @@ fn declared_schema() -> Value {
     schema_value().clone()
 }
 
+const PROVIDER_FIELDS: [&str; 2] = ["embedding", "rerank_backend"];
+const REQUIRES: &str = "x-ck-requires";
+// The Local AI Engine module declares this capability when the engine is
+// present, even when no model is installed.
+const LOCAL_ENGINE: &str = "local-embed-rerank/v1";
+
+fn provider_schema<'a>(declaration: &'a Value, group: &str) -> &'a Value {
+    &declaration["properties"][group]["properties"]["provider"]
+}
+
+#[test]
+fn provider_choices_pin_the_declared_labels_and_values() {
+    let declaration = declared_schema();
+    let local_engine = json!({
+        "const": "synapse",
+        "title": "Local AI Engine",
+        "description": "Runs on this computer."
+    });
+    let expected = [
+        json!([
+            local_engine,
+            {"const": "openai-compatible", "title": "OpenAI-compatible service", "description": "A remote endpoint with the OpenAI embeddings API."},
+            {"const": "off", "title": "Off", "description": "Search by words only."}
+        ]),
+        json!([
+            local_engine,
+            {"const": "remote", "title": "Remote service", "description": "A hosted /rerank endpoint."}
+        ]),
+    ];
+    for (group, choices) in PROVIDER_FIELDS.into_iter().zip(expected) {
+        let provider = provider_schema(&declaration, group);
+        assert_eq!(provider["type"], "string", "/{group}/provider");
+        assert_eq!(provider["default"], "synapse", "/{group}/provider");
+        assert!(provider.get("enum").is_none(), "/{group}/provider");
+        let mut branches = provider["oneOf"].as_array().unwrap().clone();
+        for branch in &mut branches {
+            branch.as_object_mut().unwrap().remove(REQUIRES);
+        }
+        assert_eq!(json!(branches), choices, "/{group}/provider");
+    }
+}
+
+#[test]
+fn synapse_provider_choices_require_the_local_engine() {
+    let declaration = declared_schema();
+    for group in PROVIDER_FIELDS {
+        let local = provider_schema(&declaration, group)["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["const"] == "synapse")
+            .expect("a synapse choice");
+        assert_eq!(local[REQUIRES], json!([LOCAL_ENGINE]), "/{group}/provider");
+    }
+}
+
+#[test]
+fn no_other_provider_choice_requires_the_local_engine() {
+    let declaration = declared_schema();
+    for group in PROVIDER_FIELDS {
+        let provider = provider_schema(&declaration, group);
+        assert!(provider.get(REQUIRES).is_none(), "/{group}/provider");
+        for branch in provider["oneOf"].as_array().unwrap() {
+            if branch["const"] != "synapse" {
+                assert!(
+                    branch.get(REQUIRES).is_none(),
+                    "/{group}/provider: {} must not carry a requirement",
+                    branch["const"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn titled_provider_choices_validate_like_the_previous_enums() {
+    use subc_config::{Refusal, RefusalCode, RefusalRule, Schema};
+
+    let enums: [&[&str]; 2] = [
+        &["synapse", "openai-compatible", "off"],
+        &["synapse", "remote"],
+    ];
+    let titled = declared_schema();
+    let mut previous = titled.clone();
+    for (group, values) in PROVIDER_FIELDS.into_iter().zip(enums) {
+        let field = previous["properties"][group]["properties"]["provider"]
+            .as_object_mut()
+            .unwrap();
+        field.remove("oneOf");
+        field.insert("enum".into(), json!(values));
+    }
+    let [previous, titled] =
+        [previous, titled].map(|declaration| Schema::new(declaration).unwrap());
+    let context = context();
+    let review = |schema: &Schema, value| {
+        schema.review_tuple(&[LayerValue::new(Layer::User, value)], &context)
+    };
+
+    let defaults = review(&previous, json!({})).unwrap();
+    assert_eq!(review(&titled, json!({})).unwrap(), defaults);
+    for embedding in enums[0] {
+        for rerank in enums[1] {
+            let user = json!({
+                "embedding": {"provider": embedding},
+                "rerank_backend": {"provider": rerank}
+            });
+            let old = review(&previous, user.clone()).unwrap();
+            let new = review(&titled, user).unwrap();
+            assert_eq!(new.effective["embedding"]["provider"], *embedding);
+            assert_eq!(new.effective["rerank_backend"]["provider"], *rerank);
+            assert_eq!(new, old);
+        }
+    }
+
+    for (group, values) in PROVIDER_FIELDS.into_iter().zip(enums) {
+        let user = json!({(group): {"provider": "not-a-provider"}});
+        let expected = Refusal::new(
+            RefusalCode::ValueInvalid,
+            format!("/{group}/provider"),
+            None,
+        )
+        .with_rule(RefusalRule::Enum {
+            values: values.iter().map(|value| json!(value)).collect(),
+        });
+        assert_eq!(review(&previous, user.clone()).unwrap_err(), expected);
+        assert_eq!(review(&titled, user).unwrap_err(), expected);
+    }
+}
+
 #[test]
 fn shown_when_annotations_name_other_visible_leaves() {
     check_shown_when(&declared_schema()).unwrap_or_else(|error| panic!("{error}"));
@@ -484,6 +613,13 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
     let mut nodes = Vec::new();
     walk(schema_value(), String::new(), &mut nodes);
     assert!(nodes.len() > 100, "{}", nodes.len());
+    let titled_values: BTreeSet<_> = nodes
+        .iter()
+        .filter(|(_, node)| node["type"] == "string")
+        .filter_map(|(_, node)| node["oneOf"].as_array())
+        .flatten()
+        .map(std::ptr::from_ref)
+        .collect();
     for (path, node) in nodes {
         let map = node.as_object().expect("a schema node is an object");
         for refused in [
@@ -496,6 +632,19 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
             "$dynamicRef",
         ] {
             assert!(!map.contains_key(refused), "{path}: {refused}");
+        }
+        if !path.is_empty() {
+            assert!(
+                node["description"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "{path}: no description"
+            );
+        }
+        // A titled value labels a scalar choice; layer and apply policy belong
+        // to the string field, not to its individual choices.
+        if titled_values.contains(&std::ptr::from_ref(node)) {
+            continue;
         }
         assert_eq!(node["x-ck-apply"], "live", "{path}");
         let shared = path.is_empty()
@@ -535,13 +684,7 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
         if path.is_empty() {
             continue;
         }
-        assert!(
-            node["description"]
-                .as_str()
-                .is_some_and(|text| !text.trim().is_empty()),
-            "{path}: no description"
-        );
-        let union = map.contains_key("oneOf");
+        let union = map.contains_key("oneOf") && node["type"] != "string";
         if union {
             // A union carries no default: the default is merged as the
             // lowest layer, and a layer may not switch a union's variant.
