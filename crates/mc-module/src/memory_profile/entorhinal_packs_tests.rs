@@ -167,8 +167,9 @@ async fn a_served_manifest_is_hashed_and_parsed_by_the_loader() {
     let chunk = decode(record["reply_bytes"].as_str().unwrap().as_bytes()).unwrap();
     assert_eq!((chunk.offset, chunk.total), (0, 398));
     assert_eq!(chunk.bytes.len(), 398);
-    // Its hash matches, so the loader parses it: a skill, which the memory
-    // pack schema refuses. One read; no file of it is read.
+    // Its hash matches, so the loader parses it: a skill's manifest, which
+    // the memory pack schema refuses. One read, of ck.json; no listed file
+    // is read.
     let (failure, calls) = load(record.clone(), None).await;
     assert_eq!(failure.code, "profile_schema_invalid", "{failure:?}");
     assert_eq!(calls.len(), 1);
