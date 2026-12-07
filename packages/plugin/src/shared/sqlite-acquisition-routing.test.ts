@@ -35,24 +35,32 @@ for (const mode of ["default", "immediate", "exclusive", "literal"] as const) {
         const dir = createTestTempDirFromPath(join(tmpdir(), "mc-routed-acquisition-"));
         const path = join(dir, "context.db");
         const begins: string[] = [];
-        const probe = observeSqliteBusy(
-            (sql, method) => method === "exec" && sql.startsWith("BEGIN "),
-            (_, sql) => begins.push(sql),
-        );
-        const db = new Database(path);
-        db.exec(
-            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=50; CREATE TABLE result(value TEXT); CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER)",
-        );
-        const locker = await startGatedSqliteWriteLocker(path);
-        const clock = startSqliteRetryClock();
-        const abort = new AbortController();
-        let calls = 0;
-        const write = () => {
-            calls++;
-            db.prepare("INSERT INTO result VALUES (?)").run("once");
-            return "managed";
-        };
+        let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+        let opened: Database | undefined;
+        let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+        let clockToRestore: ReturnType<typeof startSqliteRetryClock> | undefined;
         try {
+            const probe = observeSqliteBusy(
+                (sql, method) => method === "exec" && sql.startsWith("BEGIN "),
+                (_, sql) => begins.push(sql),
+            );
+            probeToRestore = probe;
+            const db = new Database(path);
+            opened = db;
+            db.exec(
+                "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=50; CREATE TABLE result(value TEXT); CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER)",
+            );
+            const locker = await startGatedSqliteWriteLocker(path);
+            holder = locker;
+            const clock = startSqliteRetryClock();
+            clockToRestore = clock;
+            const abort = new AbortController();
+            let calls = 0;
+            const write = () => {
+                calls++;
+                db.prepare("INSERT INTO result VALUES (?)").run("once");
+                return "managed";
+            };
             await withSqliteTransformPass(async () => {
                 const admission = withAsyncPrivilegedWriter(db, () => undefined, {
                     signal: abort.signal,
@@ -92,12 +100,15 @@ for (const mode of ["default", "immediate", "exclusive", "literal"] as const) {
             ]);
             expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "once" }]);
         } finally {
-            clock.restore();
-            locker.release();
-            await locker.exited;
-            db.close();
-            probe.restore();
-            rmSync(dir, { recursive: true, force: true });
+            clockToRestore?.restore();
+            try {
+                holder?.release();
+                await holder?.exited;
+                opened?.close();
+            } finally {
+                probeToRestore?.restore();
+                rmSync(dir, { recursive: true, force: true });
+            }
         }
     });
 }

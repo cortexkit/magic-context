@@ -37,27 +37,31 @@ for (const method of ["run", "get", "all"] as const) {
     test(`a rollback-journal commit BUSY retries ${method} exactly once after the reader leaves`, () => {
         const sql = "UPDATE result SET n = n + 1 WHERE id = 1 RETURNING n";
         let reader: NativeDatabase | undefined;
-        const probe = observeSqliteBusy(
-            (statement, api) => statement === sql && api === method,
-            (timeout) => {
-                // End the reader between the real zero-wait failure and the native retry.
-                if (timeout === 2000) reader?.exec("COMMIT");
-            },
-        );
-        const { db, path, close } = fixture();
-        const statement = db.prepare(sql);
-        reader = new NativeDatabase(path);
-        reader.exec("BEGIN; SELECT * FROM result");
+        let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+        let opened: ReturnType<typeof fixture> | undefined;
         try {
+            const probe = observeSqliteBusy(
+                (statement, api) => statement === sql && api === method,
+                (timeout) => {
+                    // End the reader between the real zero-wait failure and the native retry.
+                    if (timeout === 2000) reader?.exec("COMMIT");
+                },
+            );
+            probeToRestore = probe;
+            opened = fixture();
+            const { db, path } = opened;
+            const statement = db.prepare(sql);
+            reader = new NativeDatabase(path);
+            reader.exec("BEGIN; SELECT * FROM result");
             expect(() => withSqliteTransformPass(() => statement[method]())).not.toThrow();
             expect(probe.timeouts).toEqual([0, 2000]);
             expect(reader.inTransaction).toBe(false);
             expect(db.prepare("SELECT * FROM result").all()).toEqual([{ id: 1, n: 1 }]);
             expect(db.inTransaction).toBe(false);
         } finally {
-            reader.close();
-            close();
-            probe.restore();
+            reader?.close();
+            opened?.close();
+            probeToRestore?.restore();
         }
     });
 }

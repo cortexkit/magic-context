@@ -1,7 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
-import * as storage from "@magic-context/core/features/magic-context/storage";
 import {
 	getTagsBySession,
 	queuePendingOp,
@@ -10,8 +9,6 @@ import {
 	captureSlot,
 	getSlot,
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
-import { Database } from "@magic-context/core/shared/sqlite";
-import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	fixture,
@@ -19,12 +16,12 @@ import {
 	opus,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import { underWriterLock } from "./__tests__/pi-writer-lock.fixture";
 import {
 	contentText,
 	hostText,
 	hostView,
 } from "./__tests__/rich-text-host-view";
-import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import * as recovery from "./provider-error-recovery-pi";
 import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 
@@ -178,7 +175,6 @@ test("a rich row sent twice in the host's form with different bytes releases the
 });
 
 test("stated limit (busy store as a turn begins): a warm process resends its saved copy as it was, with a message dropped since", async () => {
-	const admission = observePiWriterAdmission();
 	const { dir, cleanup } = createTestTempDir("rich-stale-warm-");
 	const path = join(dir, "context.db");
 	const session = "rich-stale-warm-admission";
@@ -194,7 +190,6 @@ test("stated limit (busy store as a turn begins): a warm process resends its sav
 		settledStore,
 		"recordPiRichTextRowsSettledAt",
 	).mockImplementation(() => false);
-	let locker: Database | undefined;
 	try {
 		const oldServed = await f.pass(0, input);
 		expect(hostText(rowAt(oldServed, start + 1))).toBe("STALE DROPPED SECRET");
@@ -216,20 +211,9 @@ test("stated limit (busy store as a turn begins): a warm process resends its sav
 				content: [{ type: "text", text: "NEW TAIL" }],
 			},
 		];
-		f.db.exec("PRAGMA busy_timeout=0");
-		locker = new Database(path);
-		locker.exec("BEGIN IMMEDIATE");
-		// The fixture writes session meta before each pass; under the held lock
-		// only the handler's own writer admission may wait.
-		const meta = spyOn(storage, "updateSessionMeta").mockImplementation(
-			() => undefined as never,
-		);
-		let out: Message[];
-		try {
-			out = await f.pass(0, raw);
-		} finally {
-			meta.mockRestore();
-		}
+		const out = await underWriterLock(f.db, path, () => f.pass(0, raw), {
+			releaseBeforeBackoff: false,
+		});
 		expect(f.logs.join("\n")).toContain("LKG replay served");
 		expect(await f.check(hostView(out))).toBeDefined();
 		// The saved copy byte for byte (it holds no signed thinking to release),
@@ -239,11 +223,6 @@ test("stated limit (busy store as a turn begins): a warm process resends its sav
 		expect(hostText(rowAt(out, start + 1))).toBe("STALE DROPPED SECRET");
 	} finally {
 		write.mockRestore();
-		if (locker) {
-			locker.exec("ROLLBACK");
-			closeQuietly(locker);
-		}
-		admission.restore();
 		cleanup();
 	}
 });

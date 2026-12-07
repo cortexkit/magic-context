@@ -144,12 +144,6 @@ it("upper-only reservations compare-and-set before work and release only a faile
 it("failed upper-reclaim cleanup never waits for a competing writer", async () => {
 	const { dir } = createTestTempDir("pi-fit-cleanup-");
 	const path = join(dir, "claims.db");
-	const probe = observeSqliteBusy(
-		(sql, method) =>
-			method === "run" &&
-			sql.startsWith("UPDATE session_meta SET trailing_blank_decisions"),
-	);
-	const db = createTestDb(path);
 	const sessionId = "fit-cleanup-busy";
 	const cursor = piUpperReclaimCursor({
 		sessionId,
@@ -158,7 +152,17 @@ it("failed upper-reclaim cleanup never waits for a competing writer", async () =
 		input: [userMessage("same", 1)],
 	});
 	if (!cursor) throw new Error("fixture cursor missing");
+	let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+	let opened: ReturnType<typeof createTestDb> | undefined;
 	try {
+		const probe = observeSqliteBusy(
+			(sql, method) =>
+				method === "run" &&
+				sql.startsWith("UPDATE session_meta SET trailing_blank_decisions"),
+		);
+		probeToRestore = probe;
+		const db = createTestDb(path);
+		opened = db;
 		const reservation = reservePiUpperEstimateReclaim(db, cursor);
 		if (!reservation) throw new Error("reservation missing");
 		db.exec("PRAGMA busy_timeout=5000");
@@ -182,8 +186,8 @@ it("failed upper-reclaim cleanup never waits for a competing writer", async () =
 		).toBeUndefined();
 	} finally {
 		clearPiUpperReclaimSession(sessionId);
-		db.close();
-		probe.restore();
+		opened?.close();
+		probeToRestore?.restore();
 		rmSync(dir, { recursive: true, force: true });
 	}
 }, 10000);

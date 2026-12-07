@@ -16,29 +16,39 @@ describe("writer acquisition", () => {
     test("exhausted async admission preserves the foreground budget and never invokes the callback", async () => {
         const dir = createTestTempDirFromPath(join(tmpdir(), "mc-writer-budget-"));
         const path = join(dir, "context.db");
-        const probe = observeSqliteBusy(
-            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
-        );
-        const db = new Database(path);
-        db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
-            CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER);
-            CREATE TABLE result(value TEXT)`);
-        const locker = await startGatedSqliteWriteLocker(path);
-        const clock = startSqliteRetryClock();
         const abort = new AbortController();
-        let calls = 0;
-        let settled = false;
-        const write = () => {
-            calls++;
-            db.exec("INSERT INTO result VALUES ('once')");
-        };
-        const pending = withAsyncPrivilegedWriter(db, write, { signal: abort.signal }).finally(
-            () => {
-                settled = true;
-            },
-        );
-        void pending.catch(() => {});
+        let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+        let opened: Database | undefined;
+        let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+        let clockToRestore: ReturnType<typeof startSqliteRetryClock> | undefined;
+        let admission: Promise<void> | undefined;
         try {
+            const probe = observeSqliteBusy(
+                (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+            );
+            probeToRestore = probe;
+            const db = new Database(path);
+            opened = db;
+            db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+                CREATE TABLE context_privilege_state(id INTEGER PRIMARY KEY, enabled INTEGER);
+                CREATE TABLE result(value TEXT)`);
+            const locker = await startGatedSqliteWriteLocker(path);
+            holder = locker;
+            const clock = startSqliteRetryClock();
+            clockToRestore = clock;
+            let calls = 0;
+            let settled = false;
+            const write = () => {
+                calls++;
+                db.exec("INSERT INTO result VALUES ('once')");
+            };
+            const pending = withAsyncPrivilegedWriter(db, write, { signal: abort.signal }).finally(
+                () => {
+                    settled = true;
+                },
+            );
+            admission = pending;
+            void pending.catch(() => {});
             await clock.advance(0);
             await clock.advance(500);
             for (let retry = 0; retry < 15; retry++) await clock.advance(1000);
@@ -60,13 +70,16 @@ describe("writer acquisition", () => {
             expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "once" }]);
         } finally {
             abort.abort();
-            await pending.catch(() => {});
-            clock.restore();
-            locker.release();
-            await locker.exited;
-            db.close();
-            probe.restore();
-            rmSync(dir, { recursive: true, force: true });
+            await admission?.catch(() => {});
+            clockToRestore?.restore();
+            try {
+                holder?.release();
+                await holder?.exited;
+                opened?.close();
+            } finally {
+                probeToRestore?.restore();
+                rmSync(dir, { recursive: true, force: true });
+            }
         }
     });
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
 import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { beginTestWriterLock } from "@magic-context/core/shared/sqlite-writer-lock-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	clearContextHandlerSession,
@@ -124,7 +125,7 @@ test("a rebuild deferred by writer contention is consumed exactly once after rel
 			PiContextBudget.prototype,
 			"writerAllowance",
 		).mockReturnValue(80);
-		locker.exec("BEGIN IMMEDIATE");
+		await beginTestWriterLock(locker);
 		try {
 			await pass(raw(), true);
 			expect(freshRenders).toBe(0);
@@ -159,7 +160,7 @@ test("writer contention still refuses an oversized LKG replay with a complete fi
 			PiContextBudget.prototype,
 			"writerAllowance",
 		).mockReturnValue(80);
-		locker.exec("BEGIN IMMEDIATE");
+		await beginTestWriterLock(locker);
 		try {
 			const raw = [
 				userMessage("saved prefix", 1),

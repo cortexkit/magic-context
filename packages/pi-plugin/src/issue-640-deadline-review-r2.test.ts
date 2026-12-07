@@ -33,28 +33,34 @@ for (const held of [false, true]) {
 			const path = join(fixture.dir, "context.db");
 			const sessionId = `writer-and-historian-${held}`;
 			let acquiring = Promise.withResolvers<void>();
-			const probe = observePiWriterAdmission(() => acquiring.resolve());
-			const db = createTestDb(path);
 			const history = Promise.withResolvers<void>();
 			const joining = Promise.withResolvers<void>();
 			const elapsed = PiContextBudget.prototype.elapsed;
-			const joinStage = spyOn(
-				PiContextBudget.prototype,
-				"elapsed",
-			).mockImplementation(function (this: PiContextBudget) {
-				if (this.stage === "emergency historian") joining.resolve();
-				return elapsed.call(this);
-			});
-			const restoreHistory = __test.setInFlightHistorianForTests(
-				sessionId,
-				history.promise,
-			);
+			let probe: ReturnType<typeof observePiWriterAdmission> | undefined;
+			let opened: ReturnType<typeof createTestDb> | undefined;
+			let restoreJoinStage: (() => void) | undefined;
+			let restoreHistory: (() => void) | undefined;
 			let locker:
 				| Awaited<ReturnType<typeof startGatedSqliteWriteLocker>>
 				| undefined;
 			let clock: ReturnType<typeof startSqliteRetryClock> | undefined;
 			let jitter: ReturnType<typeof spyOn<typeof Math, "random">> | undefined;
 			try {
+				probe = observePiWriterAdmission(() => acquiring.resolve());
+				const db = createTestDb(path);
+				opened = db;
+				const joinStage = spyOn(
+					PiContextBudget.prototype,
+					"elapsed",
+				).mockImplementation(function (this: PiContextBudget) {
+					if (this.stage === "emergency historian") joining.resolve();
+					return elapsed.call(this);
+				});
+				restoreJoinStage = () => joinStage.mockRestore();
+				restoreHistory = __test.setInFlightHistorianForTests(
+					sessionId,
+					history.promise,
+				);
 				const raw = [userMessage("request at emergency pressure", 1)];
 				const fake = createFakePi();
 				const refusals: string[] = [];
@@ -147,15 +153,15 @@ for (const held of [false, true]) {
 				expect(textOf(served.messages[0])).toContain("§");
 			} finally {
 				history.resolve();
-				restoreHistory();
 				jitter?.mockRestore();
 				clock?.restore();
-				joinStage.mockRestore();
 				locker?.release();
+				restoreHistory?.();
+				restoreJoinStage?.();
+				probe?.restore();
 				if (locker) expect(await locker.exited).toBe(0);
 				clearContextHandlerSession(sessionId);
-				db.close();
-				probe.restore();
+				opened?.close();
 				fixture.cleanup();
 				__setPiHarnessKindForTesting(undefined);
 			}

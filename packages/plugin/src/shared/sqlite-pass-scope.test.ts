@@ -46,16 +46,22 @@ async function withHeldWriter(
         rows: () => unknown;
     }) => Promise<void>,
 ) {
-    const probe = observeSqliteBusy(
-        (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
-    );
-    const { db, path, close } = fixture();
-    const locker = await startGatedSqliteWriteLocker(path);
-    const release = async () => {
-        locker.release();
-        expect(await locker.exited).toBe(0);
-    };
+    let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+    let opened: ReturnType<typeof fixture> | undefined;
+    let holder: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
     try {
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "exec" && sql === "BEGIN IMMEDIATE",
+        );
+        probeToRestore = probe;
+        opened = fixture();
+        const { db, path } = opened;
+        const locker = await startGatedSqliteWriteLocker(path);
+        holder = locker;
+        const release = async () => {
+            locker.release();
+            expect(await locker.exited).toBe(0);
+        };
         await run({
             db,
             timeouts: probe.timeouts,
@@ -64,10 +70,13 @@ async function withHeldWriter(
             rows: () => db.prepare("SELECT * FROM result").all(),
         });
     } finally {
-        locker.release();
-        await locker.exited;
-        close();
-        probe.restore();
+        try {
+            holder?.release();
+            await holder?.exited;
+            opened?.close();
+        } finally {
+            probeToRestore?.restore();
+        }
     }
 }
 

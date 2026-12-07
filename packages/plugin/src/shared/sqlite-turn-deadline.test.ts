@@ -22,16 +22,20 @@ async function fixture(
 ) {
     const root = createTestTempDirFromPath(join(tmpdir(), "sqlite-turn-deadline-"));
     const path = join(root, "context.db");
-    const probe = observeSqliteBusy(matches);
-    const db = createSqliteTurnDatabase(path);
-    db.exec(
-        "PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=900; CREATE TABLE t(value); INSERT INTO t VALUES(1)",
-    );
+    let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+    let opened: ReturnType<typeof createSqliteTurnDatabase> | undefined;
     try {
+        const probe = observeSqliteBusy(matches);
+        probeToRestore = probe;
+        const db = createSqliteTurnDatabase(path);
+        opened = db;
+        db.exec(
+            "PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=900; CREATE TABLE t(value); INSERT INTO t VALUES(1)",
+        );
         await run(db, path, probe.timeouts);
     } finally {
-        db.close();
-        probe.restore();
+        opened?.close();
+        probeToRestore?.restore();
         rmSync(root, { recursive: true, force: true });
     }
 }

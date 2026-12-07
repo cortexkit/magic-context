@@ -84,6 +84,7 @@ import {
     type SqliteWriteLocker,
     startSqliteWriteLocker,
 } from "../../shared/sqlite-write-locker-test-support";
+import { beginTestWriterLock } from "../../shared/sqlite-writer-lock-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { applyProvenInputFloor, deriveWindowGeometry } from "../../shared/window-geometry";
 import { createCtxSearchTools } from "../../tools/ctx-search/tools";
@@ -6169,7 +6170,7 @@ describe("Rust mode authority adapter", () => {
         try {
             db.exec("PRAGMA busy_timeout=0");
             blocker.exec("PRAGMA busy_timeout=0");
-            blocker.exec("BEGIN IMMEDIATE");
+            await beginTestWriterLock(blocker);
             const secondOutput = { messages: [...input] as unknown[] };
             await transform.run(sessionId, input, secondOutput, makeMeta(db, sessionId));
             expect(JSON.stringify(secondOutput.messages)).toContain("module output 2");
@@ -6252,7 +6253,7 @@ describe("Rust mode authority adapter", () => {
                 const blocker = new Database(path);
                 try {
                     db.exec("PRAGMA busy_timeout=0");
-                    blocker.exec("BEGIN IMMEDIATE");
+                    await beginTestWriterLock(blocker);
                     const second = await serve();
                     expect(JSON.stringify(second.messages)).toContain("module output 2");
                     blocker.exec("ROLLBACK");
@@ -6262,7 +6263,7 @@ describe("Rust mode authority adapter", () => {
                         hasCleanLkgRecoveryFence(sessionId, loadPersistedLkgSlot(db, sessionId)!),
                     ).toBe(true);
                     if (newerReturn) {
-                        blocker.exec("BEGIN IMMEDIATE");
+                        await beginTestWriterLock(blocker);
                         const third = await serve();
                         blocker.exec("ROLLBACK");
                         expect(JSON.stringify(third.messages)).toContain("module output 3");

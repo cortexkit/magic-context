@@ -21,6 +21,7 @@ import { getServedCheckCountersForTest } from "@magic-context/core/hooks/magic-c
 import * as loggerModule from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import { beginTestWriterLock } from "@magic-context/core/shared/sqlite-writer-lock-test-support";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import {
 	__test,
@@ -127,19 +128,19 @@ test("Pi: ordinary turns and a plain replay log nothing; a replay with a drop th
 			db.exec(
 				"CREATE TEMP TRIGGER busy_tag BEFORE INSERT ON tags BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
 			);
-		if (busy) {
-			// Another connection holds SQLite's writer for the whole pass.
-			db.exec("PRAGMA busy_timeout=0");
-			locker.exec("BEGIN IMMEDIATE");
-		}
 		try {
+			if (busy) {
+				// Another connection holds SQLite's writer for the whole pass.
+				db.exec("PRAGMA busy_timeout=0");
+				await beginTestWriterLock(locker);
+			}
 			return await withEvents(() =>
 				handler({ messages: messages as never[] }, ctx as never),
 			);
 		} finally {
 			if (failTagWrites) db.exec("DROP TRIGGER IF EXISTS temp.busy_tag");
 			if (busy) {
-				locker.exec("ROLLBACK");
+				if (locker.inTransaction) locker.exec("ROLLBACK");
 				db.exec("PRAGMA busy_timeout=5000");
 			}
 			await new Promise<void>((resolve) => setImmediate(resolve));

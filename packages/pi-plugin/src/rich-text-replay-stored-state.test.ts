@@ -1,7 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
-import * as storage from "@magic-context/core/features/magic-context/storage";
 import {
 	getTagsBySession,
 	queuePendingOp,
@@ -21,9 +20,9 @@ import {
 	opus,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import { underWriterLock } from "./__tests__/pi-writer-lock.fixture";
 import { contentText, hostText } from "./__tests__/rich-text-host-view";
 import { queuePiIdentityRebuild } from "./pi-tag-identity-repair";
-import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import {
 	applyPiStoredStateToReplay,
 	PiReplayUnattributedDropError,
@@ -67,40 +66,6 @@ const tagOf = (
 	return tag;
 };
 
-/**
- * Holds the store's writer lock on a second connection while `run` starts a
- * pass, until the handler's first retry had its chance to resend the saved
- * request; then the pass gets the writer.
- */
-async function underWriterLock<T>(
-	f: ReturnType<typeof fixture>,
-	path: string,
-	run: () => Promise<T>,
-): Promise<T> {
-	let locker: Database | undefined = new Database(path);
-	const release = () => {
-		if (!locker) return;
-		locker.exec("ROLLBACK");
-		closeQuietly(locker);
-		locker = undefined;
-	};
-	const admission = observePiWriterAdmission(undefined, release);
-	f.db.exec("PRAGMA busy_timeout=0");
-	locker.exec("BEGIN IMMEDIATE");
-	// The fixture writes session meta before each pass; under the held lock
-	// only the handler's own writer admission may wait.
-	const meta = spyOn(storage, "updateSessionMeta").mockImplementation(
-		() => undefined as never,
-	);
-	try {
-		return await run();
-	} finally {
-		meta.mockRestore();
-		release();
-		admission.restore();
-	}
-}
-
 test("stated limit (a resent request while the store cannot be read): the writer-admission replay goes out as this process saved it", async () => {
 	const { dir, cleanup } = createTestTempDir("rich-replay-unreadable-");
 	const path = join(dir, "context.db");
@@ -138,7 +103,7 @@ test("stated limit (a resent request while the store cannot be read): the writer
 		try {
 			// A resend that removes no reasoning records no rewrite.
 			({ out, decisions } = await resendDecisions(session, () =>
-				underWriterLock(f, path, () =>
+				underWriterLock(f.db, path, () =>
 					f.pass(0, [
 						...input,
 						{
@@ -206,7 +171,7 @@ test("a writer-admission replay goes out as saved, with a message dropped since;
 			content: [{ type: "text", text: "NEW TAIL" }],
 		},
 	];
-	const out = await underWriterLock(f, path, () => f.pass(0, withTail));
+	const out = await underWriterLock(f.db, path, () => f.pass(0, withTail));
 	const logs = f.logs.join("\n");
 	expect(logs).toContain("LKG replay served");
 	expect(logs).not.toContain("lkg-reasoning-prefix-changed");
@@ -532,7 +497,7 @@ test("a writer-admission resend that goes out without kept reasoning reports the
 	const s = await supersededCopy("rich-resend-report-admission");
 	try {
 		const { out, decisions } = await resendDecisions(s.session, () =>
-			underWriterLock(s.f, s.path, () => s.f.pass(0, [...s.input, tail])),
+			underWriterLock(s.f.db, s.path, () => s.f.pass(0, [...s.input, tail])),
 		);
 		const logs = s.f.logs.join("\n");
 		expect(logs).toContain("LKG replay served");

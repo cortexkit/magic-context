@@ -23,15 +23,19 @@ async function underLock(
 ) {
 	const dir = createTestTempDirFromPath(join(tmpdir(), "pi-historian-native-"));
 	const path = join(dir, "context.db");
-	const probe = observeSqliteBusy(
-		(sql, method) => sql === "SELECT * FROM t" && method === "get",
-	);
-	const db = createSqliteTurnDatabase(path);
-	db.exec(
-		"PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=900; CREATE TABLE t(value); INSERT INTO t VALUES(1)",
-	);
-	const read = db.prepare("SELECT * FROM t");
+	let probeToRestore: ReturnType<typeof observeSqliteBusy> | undefined;
+	let opened: ReturnType<typeof createSqliteTurnDatabase> | undefined;
 	try {
+		const probe = observeSqliteBusy(
+			(sql, method) => sql === "SELECT * FROM t" && method === "get",
+		);
+		probeToRestore = probe;
+		const db = createSqliteTurnDatabase(path);
+		opened = db;
+		db.exec(
+			"PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=900; CREATE TABLE t(value); INSERT INTO t VALUES(1)",
+		);
+		const read = db.prepare("SELECT * FROM t");
 		const locker = await startGatedSqliteLocker(path, "exclusive");
 		const clock = startSqliteRetryClock();
 		try {
@@ -43,8 +47,8 @@ async function underLock(
 		}
 		expect(read.get()).toEqual({ value: 1 });
 	} finally {
-		db.close();
-		probe.restore();
+		opened?.close();
+		probeToRestore?.restore();
 		rmSync(dir, { recursive: true, force: true });
 	}
 }

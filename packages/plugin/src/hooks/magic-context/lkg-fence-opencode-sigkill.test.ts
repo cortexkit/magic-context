@@ -21,6 +21,7 @@ import { createMessagesTransformHandler } from ${path("../../plugin/messages-tra
 import { loadPersistedLkgSlot } from ${path("lkg-persist.ts")};
 import { setCtxReduceRegisteredGlobally } from ${path("ctx-reduce-availability.ts")};
 import { Database } from ${path("../../shared/sqlite.ts")};
+import { beginTestWriterLock } from ${path("../../shared/sqlite-writer-lock-test-support.ts")};
 import { adaptPayload } from ${path("../../v2/hooks/payload.ts")};
 const root = ${JSON.stringify(root)};
 const id = 'independent-killed-${host}';
@@ -82,7 +83,7 @@ ${
         : `const {__test:fence} = await import(${path("lkg-recovery-fence.ts")});
 ${point === "before-dirty" ? "fence.setIoObserver(op=>{if(op==='mutex') kill();});" : ""}
 ${point === "dirty" || point === "temp-synced" ? `fence.setObserver(phase=>{if(phase===${JSON.stringify(point)}) kill();});` : ""}
-const locker = new Database(root+'/context.db'); locker.exec('BEGIN IMMEDIATE');`
+const locker = new Database(root+'/context.db'); await beginTestWriterLock(locker);`
 }
 const result = await pass(raw);
 writeFileSync(root+'/model-saw.json',JSON.stringify(result));

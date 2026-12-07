@@ -1,14 +1,15 @@
+import { Database as NativeDatabase } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
+import * as messageIndex from "@magic-context/core/features/magic-context/message-index-async";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
-import * as storage from "@magic-context/core/features/magic-context/storage";
 import {
 	getTagsBySession,
 	queuePendingOp,
 } from "@magic-context/core/features/magic-context/storage";
 import * as decisionLog from "@magic-context/core/features/magic-context/transform-decision-log";
-import { Database } from "@magic-context/core/shared/sqlite";
-import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import * as warmup from "@magic-context/core/hooks/magic-context/raw-ordinal-warmup";
+import * as sqlite from "@magic-context/core/shared/sqlite";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	fixture,
@@ -16,6 +17,7 @@ import {
 	opus,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import { underWriterLock } from "./__tests__/pi-writer-lock.fixture";
 import { contentText } from "./__tests__/rich-text-host-view";
 import { observePiWriterAdmission } from "./pi-writer-admission-test-support";
 import { forgetPiRichTextSettleStateForTests } from "./rich-text-settle-time-pi";
@@ -63,33 +65,97 @@ const signaturesAfter = (messages: readonly Message[], index: number) =>
 				: [],
 		);
 
-/** Runs `run` while a second connection holds the store's writer lock. */
-async function underWriterLock<T>(
-	f: ReturnType<typeof fixture>,
-	path: string,
-	run: () => Promise<T>,
-): Promise<T> {
-	let locker: Database | undefined = new Database(path);
-	const release = () => {
-		if (!locker) return;
-		locker.exec("ROLLBACK");
-		closeQuietly(locker);
-		locker = undefined;
-	};
-	const admission = observePiWriterAdmission(undefined, release);
-	f.db.exec("PRAGMA busy_timeout=0");
-	locker.exec("BEGIN IMMEDIATE");
-	const meta = spyOn(storage, "updateSessionMeta").mockImplementation(
-		() => undefined as never,
+test("writer lock waits for the previous Pi pass's incremental FTS transaction", async () => {
+	const { dir, cleanup } = createTestTempDir("rich-resend-index-commit-");
+	const path = join(dir, "context.db");
+	const session = "rich-resend-index-commit";
+	const input = [rich(1, "FIRST QUESTION")];
+	const f = fixture(session, input, opus, {}, true, path);
+	const commitGate = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT);
+	const gate = new Int32Array(commitGate);
+	const startWorker = warmup.runSessionWarmupWorker;
+	let indexing: ReturnType<typeof startWorker> | undefined;
+	// Give the incremental job an unindexed row even if reconciliation runs first.
+	const reconcile = spyOn(
+		messageIndex,
+		"scheduleReconciliation",
+	).mockImplementation(() => {});
+	const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(
+		(input, options) => {
+			if (input.sessionId !== session || !input.indexMessage)
+				return startWorker(input, options);
+			const job = { ...input, commitGate };
+			indexing = startWorker(job, {
+				...options,
+				entry: new URL(
+					"./__tests__/pause-index-commit-worker-test-support.ts",
+					import.meta.url,
+				),
+			});
+			return indexing;
+		},
 	);
+	const releaseCommit = () => {
+		Atomics.store(gate, 1, 1);
+		Atomics.notify(gate, 1);
+	};
 	try {
-		return await run();
+		await f.pass(0, input);
+		const started = Atomics.waitAsync(gate, 0, 0, 5_000);
+		if (started.async) expect(await started.value).toBe("ok");
+		expect(Atomics.load(gate, 0)).toBe(1);
+		const held = underWriterLock(f.db, path, async () => "acquired");
+		// Without foreground admission, BEGIN IMMEDIATE runs while COMMIT is still paused.
+		queueMicrotask(releaseCommit);
+		expect(await held).toBe("acquired");
+		expect(await indexing).toMatchObject({ inserted: true });
 	} finally {
-		meta.mockRestore();
-		release();
+		releaseCommit();
+		await indexing;
+		worker.mockRestore();
+		reconcile.mockRestore();
+		cleanup();
+	}
+});
+
+test("a failed test writer lock restores admission before the next Pi pass", async () => {
+	const { dir, cleanup } = createTestTempDir("rich-resend-lock-cleanup-");
+	const path = join(dir, "context.db");
+	const input = [rich(1, "FIRST QUESTION")];
+	const f = fixture("rich-resend-lock-cleanup", input, opus, {}, true, path);
+	const blocker = new sqlite.Database(path);
+	const nativeExec = NativeDatabase.prototype.exec;
+	const nativePrepare = NativeDatabase.prototype.prepare;
+	f.db.exec("PRAGMA busy_timeout=37");
+	try {
+		blocker.exec("BEGIN IMMEDIATE");
+		const run = () => Promise.reject(new Error("pass should not start"));
+		await expect(underWriterLock(f.db, path, run)).rejects.toThrow(
+			"database is locked",
+		);
+		blocker.exec("ROLLBACK");
+		// Installing a fresh observer must not wrap a spy left by the failed acquisition.
+		await underWriterLock(f.db, path, async () => {});
+		expect(NativeDatabase.prototype.exec).toBe(nativeExec);
+		expect(NativeDatabase.prototype.prepare).toBe(nativePrepare);
+		expect(f.db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 37 });
+		expect(await f.pass(0, input)).toBeDefined();
+	} finally {
+		blocker.close();
+		cleanup();
+	}
+});
+
+test("Pi writer admission refuses to wrap a leaked spy", () => {
+	const admission = observePiWriterAdmission();
+	try {
+		expect(observePiWriterAdmission).toThrow(
+			"Leaked withAsyncPrivilegedWriter spy",
+		);
+	} finally {
 		admission.restore();
 	}
-}
+});
 
 /**
  * The sequence: a served request; a drop of the newest row and a failed pass
@@ -135,7 +201,7 @@ async function sequence(session: string, restartBeforeBusyTurn: boolean) {
 		const record = spyOn(decisionLog, "recordPendingPiTransformDecision");
 		let out: Message[] | undefined;
 		try {
-			out = await underWriterLock(f, path, () => f.pass(0, answered));
+			out = await underWriterLock(f.db, path, () => f.pass(0, answered));
 		} finally {
 			record.mockRestore();
 		}
@@ -188,10 +254,10 @@ test("two busy-store resends in a row with nothing served in between keep the re
 		await f.pass(0, first.slice(0, 1));
 		await f.pass(0, first);
 		const once = [...first, reasoned(4, "sig-b"), rich(5, "FIFTH")];
-		const out1 = await underWriterLock(f, path, () => f.pass(0, once));
+		const out1 = await underWriterLock(f.db, path, () => f.pass(0, once));
 		expect(signaturesAfter(out1, -1)).toEqual(["sig-a", "sig-b"]);
 		const twice = [...once, reasoned(6, "sig-c"), rich(7, "SEVENTH")];
-		const out2 = await underWriterLock(f, path, () => f.pass(0, twice));
+		const out2 = await underWriterLock(f.db, path, () => f.pass(0, twice));
 		expect(
 			f.logs.filter((line) => line.includes("LKG replay served")).length,
 		).toBe(2);

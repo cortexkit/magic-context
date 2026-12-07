@@ -1,16 +1,13 @@
 import { spyOn } from "bun:test";
 import * as settledStore from "@magic-context/core/features/magic-context/pi-rich-text-settled-at";
-import * as storage from "@magic-context/core/features/magic-context/storage";
 import { getSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import * as servedCheck from "@magic-context/core/hooks/magic-context/served-check";
 import * as logger from "@magic-context/core/shared/logger";
-import { Database } from "@magic-context/core/shared/sqlite";
-import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
-import { observePiWriterAdmission } from "../pi-writer-admission-test-support";
 import * as recovery from "../provider-error-recovery-pi";
 import { piRichTextReplayMarked } from "../rich-text-settle-time-pi";
 import * as tagSnapshot from "../tag-snapshot-pi";
 import type { fixture, Message } from "./kept-call-fixture";
+import { underWriterLock } from "./pi-writer-lock.fixture";
 import type { RichMessage } from "./rich-text-host-view";
 
 /*
@@ -211,41 +208,6 @@ export async function runModelPass(
 	if (request.failNext) f.failNextAfterPipeline();
 	const replays = spyOn(servedCheck, "noteServedReplay");
 	spies.push(replays);
-	// Another connection holds the writer lock until the handler's first
-	// retry has had its chance to resend the saved request; it is released
-	// right after that chance, so the outcome is decided by the handler's own
-	// steps, not by a timer.
-	let locker: Database | undefined;
-	const release = () => {
-		if (!locker) return;
-		try {
-			locker.exec("ROLLBACK");
-		} finally {
-			closeQuietly(locker);
-			locker = undefined;
-		}
-	};
-	let busyTimeout: number | undefined;
-	if (request.lockWriter && request.path) {
-		const admission = observePiWriterAdmission(undefined, release);
-		spies.push({ mockRestore: () => admission.restore() });
-		busyTimeout = (
-			f.db.prepare("PRAGMA busy_timeout").get() as { timeout?: number }
-		)?.timeout;
-		f.db.exec("PRAGMA busy_timeout=0");
-		locker = new Database(request.path);
-		// A process's background work (a deferred write after its last pass)
-		// can still hold the writer for a moment; the lock is taken after it.
-		locker.exec("PRAGMA busy_timeout=30000");
-		locker.exec("BEGIN IMMEDIATE");
-		// The fixture writes session meta before each pass; under the held lock
-		// only the handler's own writer admission may wait.
-		spies.push(
-			spyOn(storage, "updateSessionMeta").mockImplementation(
-				() => undefined as never,
-			),
-		);
-	}
 	const savedBefore = getSlot(session)?.jsonPrefix;
 	const idless = new Set(request.idless);
 	const pairTimes = new Set(request.pairTimes);
@@ -265,28 +227,37 @@ export async function runModelPass(
 			return sessionLog(id, ...parts);
 		}),
 	);
-	try {
-		result.out = (await f.pass(
-			request.percent,
-			request.input,
-			undefined,
-			undefined,
-			{
-				onBranch: (message) => !idless.has(message.timestamp as number),
-				idOf: (message, index) => {
-					if (message.timestamp === request.writer?.target) live = message;
-					// The two rows of a pair share a timestamp; once the host gives
-					// them entry ids they are told apart by place.
-					return pairTimes.has(message.timestamp as number)
-						? `entry-${String(message.timestamp)}-${index}`
-						: `entry-${String(message.timestamp)}`;
+	const runPass = async () => {
+		try {
+			result.out = (await f.pass(
+				request.percent,
+				request.input,
+				undefined,
+				undefined,
+				{
+					onBranch: (message) => !idless.has(message.timestamp as number),
+					idOf: (message, index) => {
+						if (message.timestamp === request.writer?.target) live = message;
+						// The two rows of a pair share a timestamp; once the host gives
+						// them entry ids they are told apart by place.
+						return pairTimes.has(message.timestamp as number)
+							? `entry-${String(message.timestamp)}-${index}`
+							: `entry-${String(message.timestamp)}`;
+					},
 				},
-			},
-		)) as RichMessage[];
-	} catch (error) {
-		result.refused = error instanceof Error ? error.message : String(error);
+			)) as RichMessage[];
+		} catch (error) {
+			result.refused = error instanceof Error ? error.message : String(error);
+		}
+	};
+	try {
+		if (request.lockWriter && request.path)
+			// The independent owner's indexing worker does not share this process's reservation.
+			await underWriterLock(f.db, request.path, runPass, {
+				lockerBusyTimeout: 30_000,
+			});
+		else await runPass();
 	} finally {
-		release();
 		result.replayed = replays.mock.calls.length > 0;
 		// The writer-admission replay is the one recovery that starts as a
 		// writer retry and is served without a failed pass behind it.
@@ -297,8 +268,6 @@ export async function runModelPass(
 			!passLogs.some((line) => line.includes("attempt=failed_pass")) &&
 			passLogs.some((line) => line.includes("LKG replay served"));
 		for (const spy of spies.reverse()) spy.mockRestore();
-		if (busyTimeout !== undefined)
-			f.db.exec(`PRAGMA busy_timeout=${busyTimeout}`);
 	}
 	result.held =
 		result.replayed &&
