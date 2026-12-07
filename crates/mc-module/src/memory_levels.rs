@@ -393,7 +393,7 @@ mod tests {
     /// it: the bundled software profile.
     fn context() -> MemoryContext {
         let records: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../testdata/entorhinal-memory-context-v1/context-project.json"
+            "../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
         ))
         .unwrap();
         let mut result = records[0]["reply"]["result"].clone();

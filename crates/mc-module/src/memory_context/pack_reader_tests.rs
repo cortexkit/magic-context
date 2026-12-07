@@ -1,0 +1,255 @@
+use std::path::Path;
+
+use serde_json::json;
+
+use super::*;
+use crate::summary::prompts::SummaryPrompts;
+
+const CONTEXT: &str = "memory-context-v1";
+const PACK: &str = "memory-pack-v1";
+const OLD: &str = "pre-1.4";
+const NEW: &str = "v1.4";
+
+const SHARED_PACK_FILES: &[&str] = &[
+    "agent-part-via-persona.json",
+    "no-project.json",
+    "project-pack-set-blocked.json",
+    "project-pack-set-local.json",
+    "project-pack-set-missing.json",
+    "project-pack-unset.json",
+];
+
+const NEW_PACK_FILES: &[&str] = &[
+    "project-pack-v1.4-certified.json",
+    "project-pack-v1.4-third-party.json",
+    "project-pack-v1.4-unresolved.json",
+];
+
+fn exchanges(version: &str, group: &str, file: &str) -> Vec<Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/entorhinal-memory")
+        .join(version)
+        .join(group)
+        .join(file);
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let rows: Vec<_> = serde_json::from_slice(&bytes).unwrap();
+    assert!(!rows.is_empty(), "{}", path.display());
+    rows
+}
+
+fn decode<T: ContextReply>(reply: &Value) -> ContextAnswer<T> {
+    decode_reply(&serde_json::to_vec(reply).unwrap())
+}
+
+fn session(reply: &Value) -> SessionContext {
+    match decode(reply) {
+        ContextAnswer::Answer(answer) => answer,
+        other => panic!("session reply did not decode: {other:?}; {reply}"),
+    }
+}
+
+fn project(version: &str) -> ContextAnswer<ProjectContext> {
+    let rows = exchanges(version, CONTEXT, "context-project.json");
+    // The agentless project has no domain, so its default is the coding pack.
+    let project = decode(&rows[2]["reply"]);
+    assert!(matches!(project, ContextAnswer::Answer(_)));
+    project
+}
+
+#[test]
+fn both_releases_decode_every_recorded_context_reply() {
+    for version in [OLD, NEW] {
+        for exchange in exchanges(version, CONTEXT, "context-project.json") {
+            assert_eq!(exchange["op"], "context.project");
+            assert!(
+                matches!(
+                    decode::<ProjectContext>(&exchange["reply"]),
+                    ContextAnswer::Answer(_)
+                ),
+                "{version}: {exchange}"
+            );
+        }
+        for file in ["context-session.json", "context-session-populated.json"] {
+            for exchange in exchanges(version, CONTEXT, file) {
+                assert_eq!(exchange["op"], "context.session");
+                let reply = &exchange["reply"];
+                if reply["code"] == "gone" {
+                    assert!(
+                        matches!(
+                            decode::<SessionContext>(reply),
+                            ContextAnswer::Refused {
+                                code: RefusalCode::Gone,
+                                ..
+                            }
+                        ),
+                        "{version}/{file}: {exchange}"
+                    );
+                } else {
+                    session(reply);
+                }
+            }
+        }
+        let additions = if version == NEW { NEW_PACK_FILES } else { &[] };
+        for file in SHARED_PACK_FILES.iter().chain(additions) {
+            for exchange in exchanges(version, PACK, file) {
+                assert_eq!(exchange["op"], "context.session");
+                let reply = &exchange["reply"];
+                session(reply);
+                assert_eq!(
+                    reply["result"].get("project_pack").is_some(),
+                    *file != "no-project.json"
+                );
+            }
+        }
+    }
+}
+
+fn remove_pack_metadata(reply: &mut Value) {
+    if let Some(pins) = reply["result"]["pins"].as_array_mut() {
+        for pin in pins {
+            pin.as_object_mut().unwrap().remove("publisher");
+        }
+    }
+    if let Some(record) = reply["result"]
+        .get_mut("project_pack")
+        .and_then(Value::as_object_mut)
+    {
+        record.remove("dependencies");
+        if let Some(pack) = record.get_mut("pack").and_then(Value::as_object_mut) {
+            pack.remove("publisher");
+        }
+    }
+}
+
+fn compare_contexts(old: &Value, new: &Value, label: &str) {
+    let installed = crate::memory_profile::installed();
+    let old = resolve(
+        &project(OLD),
+        &ContextAnswer::Answer(session(old)),
+        &installed,
+    );
+    let mut new = resolve(
+        &project(NEW),
+        &ContextAnswer::Answer(session(new)),
+        &installed,
+    );
+    assert_eq!(
+        SummaryPrompts::for_context(Some(&old)).unwrap(),
+        SummaryPrompts::for_context(Some(&new)).unwrap(),
+        "historian prompts: {label}"
+    );
+    assert_eq!(
+        crate::app_read::memory_packs(Some(&old)),
+        crate::app_read::memory_packs(Some(&new)),
+        "app pack projection: {label}"
+    );
+    assert_eq!(
+        crate::memory_levels::Authority::from_context(&old),
+        crate::memory_levels::Authority::from_context(&new),
+        "memory write authority: {label}"
+    );
+    if let Some(pin) = new.profile.pin.as_mut().and_then(Value::as_object_mut) {
+        pin.remove("publisher");
+    }
+    assert_eq!(old, new, "resolved context: {label}");
+}
+
+#[test]
+fn pack_metadata_does_not_change_resolution_prompts_or_authority() {
+    for (group, file) in SHARED_PACK_FILES
+        .iter()
+        .map(|&file| (PACK, file))
+        .chain([(CONTEXT, "context-session.json")])
+    {
+        let old = exchanges(OLD, group, file);
+        let new = exchanges(NEW, group, file);
+        assert_eq!(old.len(), new.len(), "{file}");
+        for (old, new) in old.iter().zip(&new) {
+            assert_eq!(old["request"], new["request"], "{file}");
+            compare_contexts(&old["reply"], &new["reply"], file);
+        }
+    }
+
+    // None of the paired recordings has `publisher.first_party: true`.
+    // Compare each new recording to the same reply without the new members.
+    let certified = exchanges(NEW, PACK, NEW_PACK_FILES[0]);
+    assert_eq!(
+        certified[0]["reply"]["result"]["project_pack"]["pack"]["publisher"]["first_party"],
+        true
+    );
+    for file in NEW_PACK_FILES {
+        for exchange in exchanges(NEW, PACK, file) {
+            let reply = &exchange["reply"];
+            let mut older_shape = reply.clone();
+            remove_pack_metadata(&mut older_shape);
+            compare_contexts(&older_shape, reply, file);
+        }
+    }
+}
+
+#[test]
+fn unresolved_dependencies_stay_absent_and_a_resolved_empty_closure_stays_present() {
+    let unresolved = exchanges(NEW, PACK, "project-pack-v1.4-unresolved.json");
+    let reply = session(&unresolved[0]["reply"]);
+    // Absent means the closure has not been resolved on this computer.
+    // Inspect the decoded type's serialization, not the input JSON.
+    assert_eq!(
+        serde_json::to_value(reply).unwrap()["project_pack"].get("dependencies"),
+        None
+    );
+
+    let certified = exchanges(NEW, PACK, "project-pack-v1.4-certified.json");
+    let mut empty = certified[0]["reply"].clone();
+    empty["result"]["project_pack"]["dependencies"] = json!([]);
+    let reply = session(&empty);
+    assert_eq!(
+        serde_json::to_value(reply).unwrap()["project_pack"].get("dependencies"),
+        Some(&json!([]))
+    );
+}
+
+#[test]
+fn an_unrelated_unknown_member_still_does_not_answer() {
+    for version in [OLD, NEW] {
+        let projects = exchanges(version, CONTEXT, "context-project.json");
+        let mut reply = projects[0]["reply"].clone();
+        assert!(matches!(
+            decode::<ProjectContext>(&reply),
+            ContextAnswer::Answer(_)
+        ));
+        reply["result"]["not_a_context_member"] = json!(true);
+        assert_eq!(
+            decode::<ProjectContext>(&reply),
+            ContextAnswer::NotAnswering
+        );
+
+        let sessions = exchanges(version, CONTEXT, "context-session.json");
+        let mut reply = sessions[0]["reply"].clone();
+        session(&reply);
+        reply["result"]["pins"][0]["not_a_pin_member"] = json!(true);
+        assert_eq!(
+            decode::<SessionContext>(&reply),
+            ContextAnswer::NotAnswering
+        );
+    }
+}
+
+#[test]
+fn the_stored_raw_memory_pin_preserves_the_publisher_object() {
+    let rows = exchanges(NEW, CONTEXT, "context-session.json");
+    let reply = &rows[0]["reply"];
+    let installed = crate::memory_profile::installed();
+    let context = resolve(
+        &project(NEW),
+        &ContextAnswer::Answer(session(reply)),
+        &installed,
+    );
+    let row = serde_json::to_string(&context).unwrap();
+    let stored: Value = serde_json::from_str(&row).unwrap();
+    let publisher = &reply["result"]["pins"][0]["publisher"];
+    assert!(publisher.is_object());
+    assert_eq!(&stored["profile"]["pin"]["publisher"], publisher);
+    if let Some(path) = std::env::var_os("MC_RECORD_PUBLISHER_PIN_ROW") {
+        std::fs::write(path, row).unwrap();
+    }
+}

@@ -96,7 +96,7 @@ fn store() -> (tempfile::TempDir, Arc<ContextDb>) {
 /// the profile choice give it.
 fn context(domain: Option<&str>) -> MemoryContext {
     let records: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory-context-v1/context-project.json"
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut result = records[0]["reply"]["result"].clone();

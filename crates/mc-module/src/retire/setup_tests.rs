@@ -282,7 +282,7 @@ fn a_stored_context_without_the_mark_reads_and_writes_the_same_bytes() {
     // Contexts as the resolver stores them, with and without a project.
     let project: crate::memory_context::ProjectContext = serde_json::from_value(
         serde_json::from_str::<Vec<Value>>(include_str!(
-            "../../testdata/entorhinal-memory-context-v1/context-project.json"
+            "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
         ))
         .unwrap()[0]["reply"]["result"]
             .clone(),

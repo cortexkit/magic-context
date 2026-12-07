@@ -457,7 +457,7 @@ fn third_party_profile_warns_and_cannot_claim_foreign_default() {
 
 fn project(domain: Option<&str>) -> ContextAnswer<ProjectContext> {
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory-context-v1/context-project.json"
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut value = records[0]["reply"]["result"].clone();
@@ -467,7 +467,7 @@ fn project(domain: Option<&str>) -> ContextAnswer<ProjectContext> {
 
 fn session(pins: Vec<Value>) -> ContextAnswer<SessionContext> {
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory-context-v1/context-session-populated.json"
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-session-populated.json"
     ))
     .unwrap();
     let mut value = records[0]["reply"]["result"].clone();

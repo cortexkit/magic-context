@@ -1,0 +1,3 @@
+[
+  {"op":"project.set_pack","request":{"name":"@example/project-memory","project_id":"served-project","request_key":"bad-role","version":"0.9.0"},"principal":{"kind":"direct"},"reply":{"code":"not_project_pack","detail":{"name":"@example/project-memory","version":"0.9.0"},"message":"package must be a memory profile with role project"}}
+]
