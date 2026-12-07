@@ -194,13 +194,13 @@ async function olderBuildSession(session: string) {
 function failRemovalWrites(which: "all" | "first") {
 	const real = persisted.addMergedReasoningStrippedIds;
 	let calls = 0;
-	return spyOn(persisted, "addMergedReasoningStrippedIds").mockImplementation(
-		((...args: Parameters<typeof real>) => {
-			calls += 1;
-			if (which === "all" || calls === 1) throw new Error("disk I/O error");
-			return real(...args);
-		}) as never,
-	);
+	return spyOn(persisted, "addMergedReasoningStrippedIds").mockImplementation(((
+		...args: Parameters<typeof real>
+	) => {
+		calls += 1;
+		if (which === "all" || calls === 1) throw new Error("disk I/O error");
+		return real(...args);
+	}) as never);
 }
 
 test("a first settling pass whose every removal write fails is refused, and no kept reasoning leaves", async () => {
@@ -227,9 +227,9 @@ test("a first settling pass whose first removal write fails and a later one succ
 		writes.mockRestore();
 	}
 	expect(thinkingOf(out)).toEqual([]);
-	expect(persisted.getMergedReasoningStrippedIds(f.db, session).size).toBeGreaterThan(
-		before,
-	);
+	expect(
+		persisted.getMergedReasoningStrippedIds(f.db, session).size,
+	).toBeGreaterThan(before);
 });
 
 test("a first settling pass that also carries a queued drop, with every removal write failing, sends no kept reasoning behind the placeholder", async () => {
@@ -251,6 +251,7 @@ test("a first settling pass that also carries a queued drop, with every removal 
 	// Refused, or sent without the reasoning made behind the dropped text.
 	if (out) {
 		const first = out.find((message) => message.timestamp === at(1)) as Message;
-		if (textOf(first).startsWith("[dropped")) expect(thinkingOf(out)).toEqual([]);
+		if (textOf(first).startsWith("[dropped"))
+			expect(thinkingOf(out)).toEqual([]);
 	}
 });

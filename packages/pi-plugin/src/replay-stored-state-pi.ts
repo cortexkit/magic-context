@@ -32,7 +32,9 @@ import { createPiTranscript } from "./transcript-pi";
  * Every resent request (the saved request with the host's newest messages
  * behind it, served instead of a pass's own output) goes through one
  * function: the writer-admission replay of a pass that cannot get the store's
- * writer, the held tag-identity replay, and the replay of a pass that failed.
+ * writer, the held tag-identity replay (a pass that finds the store's tag
+ * numbers being repaired by another writer, and so cannot trust them, resends
+ * the saved request instead), and the replay of a pass that failed.
  *
  * The first two resend the saved request as it was saved (`asSaved`): the
  * store is busy as the turn begins, and waiting for it, or refusing the turn,

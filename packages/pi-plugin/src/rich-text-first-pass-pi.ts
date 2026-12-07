@@ -92,8 +92,8 @@ function withoutHostOnlyFields(
  * only. Oh My Pi can write a message's fields in another order after reading
  * the session file back (its model-agents notice does), and its conversion
  * reads a message's top-level fields by name, so their order never reaches a
- * request (the host lane checks this with the installed conversion and
- * serializers). Nested values keep their own order: an object below the top
+ * request (packages/e2e-tests/tests/omp-rich-text-host-only-fields.test.ts
+ * checks this with the installed host's conversion and serializers). Nested values keep their own order: an object below the top
  * level, such as a tool call's arguments, can be written into a request as it
  * is, so a different key order there is still a different message.
  */

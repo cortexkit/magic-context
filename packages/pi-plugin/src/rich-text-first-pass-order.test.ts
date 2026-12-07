@@ -15,9 +15,9 @@ import { assistantMessage, heavyReasoningUsage } from "./test-utils.test";
 // Oh My Pi can read a message back from its session file with the same fields
 // in another order: on 19.4.4 its model-agents notice comes back with
 // `display` moved in front of `details`. A message's top-level fields are
-// compared as a set, so that costs no kept reasoning; the key order inside a
-// field (a tool call's arguments) still counts, because it can reach the
-// request.
+// compared as a set, so the signed reasoning behind the notice is kept; the
+// key order inside a field (a tool call's arguments) still counts, because it
+// can reach the request.
 
 afterEach(runCleanups);
 

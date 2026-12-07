@@ -442,12 +442,18 @@ describe(`Oh My Pi ${hostVersion}: the order of a message's top-level fields`, (
 		test(`${String(message.role)}${message.customType ? ` (${String(message.customType)})` : ""}${message.richText ? " (rich)" : ""}${message.steering ? " (steering)" : ""}${message.providerPayload ? " (carrier)" : ""} #${index}: every rotation and the reverse of its top-level fields give the same request`, () => {
 			const keys = Object.keys(message);
 			const orders = [
-				...keys.map((_, shift) => [...keys.slice(shift), ...keys.slice(0, shift)]),
+				...keys.map((_, shift) => [
+					...keys.slice(shift),
+					...keys.slice(0, shift),
+				]),
 				[...keys].reverse(),
 			];
 			for (const order of orders) {
 				const messages = everyKind();
-				messages[index] = reordered(messages[index] as Record<string, unknown>, order);
+				messages[index] = reordered(
+					messages[index] as Record<string, unknown>,
+					order,
+				);
 				expect(requests(messages)).toEqual(base);
 			}
 		});
@@ -456,25 +462,45 @@ describe(`Oh My Pi ${hostVersion}: the order of a message's top-level fields`, (
 		const index = kinds.findIndex(
 			(message) => message.customType === "session-agent-notice",
 		);
-		const inMemory = ["role", "customType", "content", "details", "attribution", "display", "timestamp"];
-		const reloaded = ["role", "customType", "content", "display", "details", "attribution", "timestamp"];
+		const inMemory = [
+			"role",
+			"customType",
+			"content",
+			"details",
+			"attribution",
+			"display",
+			"timestamp",
+		];
+		const reloaded = [
+			"role",
+			"customType",
+			"content",
+			"display",
+			"details",
+			"attribution",
+			"timestamp",
+		];
 		const first = everyKind();
 		first[index] = reordered(first[index] as Record<string, unknown>, inMemory);
 		const second = everyKind();
-		second[index] = reordered(second[index] as Record<string, unknown>, reloaded);
+		second[index] = reordered(
+			second[index] as Record<string, unknown>,
+			reloaded,
+		);
 		expect(requests(second)).toEqual(requests(first));
 	});
 
 	test("a control: the key order of a tool call's arguments reaches the request", () => {
 		const messages = everyKind();
-		const call = (messages[9]?.content as Record<string, unknown>[])[2] as Record<
-			string,
-			unknown
-		>;
+		const call = (
+			messages[9]?.content as Record<string, unknown>[]
+		)[2] as Record<string, unknown>;
 		call.arguments = { offset: 1, path: "a" };
 		const changed = requests(messages);
 		expect(
-			Object.keys(base).filter((provider) => changed[provider] !== base[provider]),
+			Object.keys(base).filter(
+				(provider) => changed[provider] !== base[provider],
+			),
 		).not.toEqual([]);
 	});
 });
