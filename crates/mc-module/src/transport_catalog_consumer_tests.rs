@@ -41,8 +41,8 @@ fn reserved(module_id: &str) -> Principal {
 /// which are answered without a read.
 fn compiled_request(file: &str, method: &str) -> Vec<u8> {
     let samples: Vec<Value> = serde_json::from_str(match file {
-        "check" => include_str!("../testdata/entorhinal-catalog/consumer-v1.1/check.json"),
-        _ => include_str!("../testdata/entorhinal-catalog/consumer-v1.1/prefetch.json"),
+        "check" => include_str!("../testdata/entorhinal-catalog/catalog-consumer-v1/check.json"),
+        _ => include_str!("../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch.json"),
     })
     .unwrap();
     let mut params = samples[0]["requests"][0]["params"].clone();

@@ -55,8 +55,17 @@ impl<C: RunnerClient + Send + Sync + 'static> PackSource for EntorhinalPacks<C> 
 }
 
 /// The `catalog.read_member` request for `length` bytes of `path` from
-/// `offset`.
+/// `offset`. A first page names neither: Entorhinal then serves from the
+/// start up to its page size, which is [`super::fetch::MAX_FILE_BYTES`], the
+/// most any file of a pack may have, and the module checks the length it
+/// gets against what it expects either way.
 pub(crate) fn member_request(archive_sha256: &str, path: &str, offset: u64, length: u64) -> Value {
+    if offset == 0 {
+        return json!({
+            "method": "catalog.read_member",
+            "params": {"archive_sha256": archive_sha256, "path": path},
+        });
+    }
     json!({
         "method": "catalog.read_member",
         "params": {
@@ -93,3 +102,7 @@ pub(crate) fn decode(reply: &[u8]) -> Result<Chunk, ReadError> {
         Some(code) => Err(ReadError::Refused(code.to_owned())),
     }
 }
+
+#[cfg(test)]
+#[path = "entorhinal_packs_tests.rs"]
+mod tests;

@@ -1,0 +1,52 @@
+[
+{
+  "refusal": {
+    "code": "consumer_refused",
+    "detail": {
+      "module_id": "fake-flow-consumer",
+      "refusals": [
+        {
+          "package": "@example/vector-flow",
+          "reason": "sample prefetch refusal"
+        }
+      ]
+    },
+    "message": "fake-flow-consumer refused the plan"
+  },
+  "refusal_reply": {
+    "ready": false,
+    "refusals": [
+      {
+        "package": "@example/vector-flow",
+        "reason": "sample prefetch refusal"
+      }
+    ]
+  },
+  "requests": [
+    {
+      "consumer_module": "fake-flow-consumer",
+      "declared_capability": "ck-catalog-consumer-flow/v1",
+      "method": "catalog_consumer.prefetch",
+      "params": {
+        "generation_id": "generation:catalog-consumer-v1-fake",
+        "packages": [
+          {
+            "archive_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+            "capabilities": [],
+            "has_scripts": false,
+            "kind": "flow",
+            "manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "name": "@example/vector-flow",
+            "publisher_fingerprint": "6666666666666666666666666666666666666666666666666666666666666666",
+            "range": "^2.0.0",
+            "root": true,
+            "root_certified": false,
+            "trust": "trusted",
+            "version": "2.0.0"
+          }
+        ]
+      }
+    }
+  ]
+}
+]

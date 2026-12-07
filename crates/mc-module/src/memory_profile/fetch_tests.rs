@@ -355,7 +355,7 @@ async fn a_parent_comes_from_the_compiled_packs_then_from_the_packs_sent_along()
 
 fn recorded(case: &str) -> Value {
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-catalog/member-v1/records.json"
+        "../../testdata/entorhinal-catalog/catalog-member-v1/records.json"
     ))
     .unwrap();
     records.into_iter().find(|r| r["case"] == case).unwrap()

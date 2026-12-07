@@ -1,0 +1,49 @@
+[
+{
+  "accepted_reply": {
+    "ready": true
+  },
+  "requests": [
+    {
+      "consumer_module": "fake-memory-consumer",
+      "declared_capability": "ck-catalog-consumer-memory-profile/v1",
+      "method": "catalog_consumer.prefetch",
+      "params": {
+        "generation_id": "generation:catalog-consumer-v1-memory",
+        "packages": [
+          {
+            "archive_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "capabilities": [],
+            "has_scripts": false,
+            "kind": "memory-profile",
+            "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "name": "@example/project-memory",
+            "publisher_fingerprint": "3333333333333333333333333333333333333333333333333333333333333333",
+            "range": "^1.0.0",
+            "role": "project",
+            "root": true,
+            "root_certified": false,
+            "trust": "trusted",
+            "version": "1.0.0"
+          },
+          {
+            "archive_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+            "capabilities": [],
+            "has_scripts": false,
+            "kind": "memory-profile",
+            "manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "name": "@example/base-memory",
+            "publisher_fingerprint": "3333333333333333333333333333333333333333333333333333333333333333",
+            "range": null,
+            "role": "base",
+            "root": false,
+            "root_certified": false,
+            "trust": "trusted",
+            "version": "1.0.0"
+          }
+        ]
+      }
+    }
+  ]
+}
+]

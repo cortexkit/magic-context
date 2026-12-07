@@ -1,0 +1,3 @@
+[
+  {"case":"manifest_digest_mismatch","request_bytes":"{\"method\":\"catalog.read_member\",\"params\":{\"archive_sha256\":\"59637727dea3f3f68ef236d9a8b640a33a2c36f48e478013ca2e794ae01a148d\",\"path\":\"ck.json\"}}","outcome":"error","reply_bytes":"{\"code\":\"blob_corrupt\",\"detail\":null,\"message\":\"archive manifest does not match the recorded digest\"}"}
+]

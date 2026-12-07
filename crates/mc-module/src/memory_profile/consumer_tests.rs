@@ -27,16 +27,29 @@ const SAMPLES: [(&str, &str, bool); 4] = [
 
 fn sample(file: &str) -> Value {
     let text = match file {
-        "check.json" => include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/check.json"),
+        "check.json" => {
+            include_str!("../../testdata/entorhinal-catalog/catalog-consumer-v1/check.json")
+        }
         "check-agent.json" => {
-            include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/check-agent.json")
+            include_str!("../../testdata/entorhinal-catalog/catalog-consumer-v1/check-agent.json")
         }
         "prefetch.json" => {
-            include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/prefetch.json")
+            include_str!("../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch.json")
         }
         "prefetch-agent.json" => {
-            include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/prefetch-agent.json")
+            include_str!(
+                "../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-agent.json"
+            )
         }
+        "check-memory-dependency.json" => include_str!(
+            "../../testdata/entorhinal-catalog/catalog-consumer-v1/check-memory-dependency.json"
+        ),
+        "prefetch-memory-dependency.json" => include_str!(
+            "../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-memory-dependency.json"
+        ),
+        "prefetch-refused.json" => include_str!(
+            "../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-refused.json"
+        ),
         other => panic!("no sample {other}"),
     };
     let samples: Vec<Value> = serde_json::from_str(text).unwrap();
@@ -331,4 +344,78 @@ async fn the_consent_card_counts_what_a_chat_gets_and_nothing_a_pack_wrote() {
     let text = card(&[&wordy]).await;
     assert!(!text.contains("SENTINEL"), "{text}");
     assert_eq!(text, has("", 6, one_task));
+}
+
+/// `params` with each package's identity (name, version, both hashes)
+/// replaced by `packs`, in order, every other member kept as recorded.
+fn with_identities(params: &Value, packs: &[&PackRef]) -> Value {
+    let mut params = params.clone();
+    for (package, pack) in params["packages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(packs)
+    {
+        package["name"] = json!(pack.id.name);
+        package["version"] = json!(pack.id.version);
+        package["manifest_sha256"] = json!(pack.id.manifest_sha256);
+        package["archive_sha256"] = json!(pack.archive_sha256);
+    }
+    params
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_base_sent_along_is_checked_as_a_dependency_in_the_recorded_shapes() {
+    let child = legal(|env| {
+        env["body"]["role"] = json!("project");
+        env["requires"]["packages"]["@cortexkit/memory-base"] = json!("^1.3.0");
+    });
+    let base = compiled_at(0, "1.3.0");
+    for (file, method) in [
+        ("check-memory-dependency.json", CHECK),
+        ("prefetch-memory-dependency.json", PREFETCH),
+    ] {
+        let recorded = sample(file);
+        let params = recorded_params(file).remove(0);
+        // As recorded: the project pack at the root, its base after it with
+        // `role: "base"`, `root: false` and no range.
+        assert_eq!(params["packages"][0]["root"], true);
+        assert_eq!(params["packages"][1]["role"], "base");
+        assert_eq!(params["packages"][1]["root"], false);
+        assert!(params["packages"][1]["range"].is_null());
+        let params = with_identities(&params, &[&child.pack, &base.pack]);
+        let fake = Fake::serving(&[&child, &base]);
+        let loader: Arc<Loader> = Arc::default();
+        let answer = super::answer(&loader, fake, method, params).await.unwrap();
+        let accepted = &recorded["accepted_reply"];
+        assert_eq!(keys(&answer), keys(accepted), "{file}");
+        if method == PREFETCH {
+            assert_eq!(&answer, accepted);
+        } else {
+            // The card is the root pack's; the base only counts in it.
+            assert_eq!(
+                answer["card_section"],
+                "This project memory pack has 6 memory categories and 1 background maintenance task. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks."
+            );
+        }
+        assert!(loader.held(base.id()).is_some(), "{file}: the base is held");
+        assert!(loader.held(child.id()).is_some(), "{file}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_prefetch_has_the_recorded_shape() {
+    let recorded = sample("prefetch-refused.json");
+    let shape = &recorded["refusal_reply"];
+    let params = recorded_params("prefetch-refused.json").remove(0);
+    let answer = super::answer(&Arc::default(), Arc::new(NoReads), PREFETCH, params.clone())
+        .await
+        .unwrap();
+    assert_eq!(answer["ready"], false);
+    assert_eq!(keys(&answer), keys(shape));
+    assert_eq!(keys(&answer["refusals"][0]), keys(&shape["refusals"][0]));
+    assert_eq!(
+        answer["refusals"][0]["package"],
+        params["packages"][0]["name"]
+    );
 }
