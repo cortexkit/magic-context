@@ -583,9 +583,9 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cortexkit-agent-identity"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b9e00e5967d3130e196e73bdcc1e2e90a448d826cd4143f14a9bab71bbf7519"
+checksum = "70a3dc1535f82b4655aacdf7982551bc66e3580a8e0868d37468054a39e4c9ec"
 dependencies = [
  "cortexkit-project-identity",
  "serde",

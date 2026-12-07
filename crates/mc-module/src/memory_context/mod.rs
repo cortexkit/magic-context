@@ -237,69 +237,7 @@ mod entorhinal_sample_tests {
             .unwrap()
             .contains("stale_since_ms"));
     }
-
-    /// Entorhinal's recorded `context.session` answers with the memory-pack
-    /// members (see `testdata/entorhinal-memory/ORIGIN.md`): a `role`
-    /// on a memory-profile pin and the project's pack record in each of its
-    /// states. This reader accepts an answer only when it decodes every
-    /// member, so each must be taken whole. Nothing reads the new members
-    /// yet; the test proves they don't make a real answer unreadable.
-    #[test]
-    fn entorhinal_memory_pack_replies_are_answers() {
-        let files = [
-            (
-                "project-pack-unset",
-                include_str!(
-                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-unset.json"
-                ),
-            ),
-            (
-                "project-pack-set-local",
-                include_str!(
-                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-set-local.json"
-                ),
-            ),
-            (
-                "project-pack-set-missing",
-                include_str!(
-                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-set-missing.json"
-                ),
-            ),
-            (
-                "project-pack-set-blocked",
-                include_str!(
-                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-set-blocked.json"
-                ),
-            ),
-            (
-                "agent-part-via-persona",
-                include_str!(
-                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/agent-part-via-persona.json"
-                ),
-            ),
-            (
-                "no-project",
-                include_str!(
-                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/no-project.json"
-                ),
-            ),
-        ];
-        for (name, file) in files {
-            let exchanges: Vec<serde_json::Value> = serde_json::from_str(file).unwrap();
-            assert!(!exchanges.is_empty(), "{name} holds no exchange");
-            for exchange in &exchanges {
-                assert_eq!(exchange["op"], "context.session", "{name}");
-                let reply = serde_json::to_vec(&exchange["reply"]).unwrap();
-                let answer = decode_reply::<SessionContext>(&reply);
-                assert!(
-                    matches!(answer, ContextAnswer::Answer(_)),
-                    "{name} was not accepted: {answer:?}"
-                );
-                // An agent without a project has no pack record at all; every
-                // other answer names the project's pack state.
-                let has_record = exchange["reply"]["result"].get("project_pack").is_some();
-                assert_eq!(has_record, name != "no-project", "{name}");
-            }
-        }
-    }
 }
+
+#[cfg(test)]
+mod pack_reader_tests;
