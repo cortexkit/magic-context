@@ -413,6 +413,9 @@ forEachHost(import.meta.url, "long-running OpenCode Magic Context session", (hos
                 execute_threshold_percentage: 20,
                 embedding: { provider: "off" },
                 protected_tags: 1,
+                // Pi only registers todowrite when explicitly enabled. The
+                // scenario needs it both to trigger the nudge and to replay todos.
+                ...(host === "pi" ? { todowrite: { enabled: true } } : {}),
                 memory: {
                     enabled: true,
                     auto_promote: false,
@@ -454,13 +457,13 @@ forEachHost(import.meta.url, "long-running OpenCode Magic Context session", (hos
     // version on macOS local runs the same 23 turns in ~6 seconds. The
     // bug is in OpenCode's HTTP server bring-up under Linux+Bun-compiled
     // binary, not in Magic Context, but it blocks our CI gate.
-    // Skip on CI until OpenCode either ships a fix or we can pin to a
-    // verified-good build (1.15.4 was tried; the symptom returned).
+    // Keep the existing CI exclusion for OpenCode variants; Pi doesn't
+    // start an OpenCode server and isn't subject to this startup hang.
     // The infinite-loop production bug this test originally caught
     // (95% emergency notification re-firing) is fixed and locked in
     // by transform-compartment-phase.test.ts ("95% emergency
     // notification idempotency" describe block).
-    it.skipIf(Boolean(process.env.CI))(host === "opencode2" ? "exercises execute, notes, reduce, historian, native folds, and auto-search without native todos" : "exercises execute, notes, reduce, historian, todo synthesis, and auto-search over one realistic session", async () => {
+    it.skipIf(Boolean(process.env.CI) && (host === "opencode" || host === "opencode2"))(host === "opencode2" ? "exercises execute, notes, reduce, historian, native folds, and auto-search without native todos" : "exercises execute, notes, reduce, historian, todo synthesis, and auto-search over one realistic session", async () => {
         await resetMock("start long-running session");
 
         const historianCaptures: HistorianCapture[] = [];
@@ -535,9 +538,9 @@ forEachHost(import.meta.url, "long-running OpenCode Magic Context session", (hos
         // (routine need-blind age-drops are gone; these are need-driven).
 
         // Phase 3: ctx_note write plus terminal todo trigger. The nudge is delayed to a fresh user turn and then replayed.
-        // OpenCode 2 validates the write against its advertised required
-        // note_ids field; the empty selector denotes a new note.
-        emitToolOnce(/^ctx_note$/, { action: "write", content: "Revisit the long-running OpenCode assertions after verification.", ...(h instanceof OpenCode2TestHarness ? { note_ids: [] } : {}) });
+        // Pi and OpenCode 2 validate ctx_note's required note_ids field.
+        // A new note doesn't select any existing IDs.
+        emitToolOnce(/^ctx_note$/, { action: "write", content: "Revisit the long-running OpenCode assertions after verification.", note_ids: [] });
         await send(sessionId, "turn 7: write a deferred session note with ctx_note", "phase 3 after note write");
         expect(
             h.contextDb().prepare("SELECT COUNT(*) AS n FROM notes WHERE session_id = ?").get(sessionId) as { n: number },
@@ -737,7 +740,7 @@ forEachHost(import.meta.url, "long-running OpenCode Magic Context session", (hos
             seedMemory(autoSearchMemory);
         }
         const beforeAutoSearch = h.mock.requests().length;
-        emitToolOnce(/^ctx_note$/, { action: "read" });
+        emitToolOnce(/^ctx_note$/, { action: "read", content: "", note_ids: [] });
         await send(
             sessionId,
             "turn 23: zebra cache ritual question should surface vague recall from memory",
