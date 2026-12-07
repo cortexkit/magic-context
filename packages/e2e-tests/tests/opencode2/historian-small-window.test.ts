@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import {
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    realpathSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { type RpcPortFileRecord, rpcPortDir } from "../../../plugin/src/shared/rpc-utils";
 import { buildMockHistorianPayload, historianRangeInRequest } from "../../src/mock-historian";
@@ -18,11 +26,14 @@ const providerID = "local";
 const small = "qwen3.5-2b";
 const big = "qwen3.8-flash-next";
 const bigOnWire = "halogen-qwen3.8-flash-next";
+const refusalChild = "ses_aut_a503b001-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 type Host = Awaited<ReturnType<typeof spawnOpencode2>>;
 
 function assertThrowawayDatabases(host: Host): void {
     if (!host.pid) throw new Error("Missing host PID for database inventory");
-    const listing = execFileSync("lsof", ["-p", String(host.pid), "-Fn"], { encoding: "utf8" });
+    const listing = execFileSync("lsof", ["-p", String(host.pid), "-Fn"], {
+        encoding: "utf8",
+    });
     const databases = [
         ...new Set(
             listing
@@ -54,9 +65,16 @@ async function historianNotices(host: Host, sessionId: string): Promise<string[]
     });
     const done = Promise.withResolvers<string[]>();
     const signal = AbortSignal.timeout(10_000);
-    signal.addEventListener("abort", () => done.reject(signal.reason), { once: true });
+    signal.addEventListener("abort", () => done.reject(signal.reason), {
+        once: true,
+    });
     const notices: string[] = [];
-    const hello = JSON.stringify({ type: "hello", protocol: 2, token, sessionId });
+    const hello = JSON.stringify({
+        type: "hello",
+        protocol: 2,
+        token,
+        sessionId,
+    });
     let acked = false;
     socket.addEventListener("open", () => socket.send(hello));
     socket.addEventListener("error", () => done.reject(new Error("Notification socket failed")));
@@ -84,18 +102,45 @@ async function historianNotices(host: Host, sessionId: string): Promise<string[]
     }
 }
 
+function pinRefusedChild(root: string): string {
+    const plugin = join(root, "pinned-historian-child");
+    mkdirSync(plugin);
+    // Keep the shipped plugin and host behavior; change only the supplied ID on
+    // the first background child so its terminal row contains a status-like number.
+    writeFileSync(
+        join(plugin, "server.js"),
+        `
+import mc from ${JSON.stringify(resolve(import.meta.dir, "../../../plugin/dist/index.js"))};
+export default { id: mc.id, setup(context) {
+    let pinned = false;
+    const session = { ...context.session, create(input) {
+        if (!pinned && input.parentID && input.id?.startsWith("ses_aut_")) {
+            pinned = true;
+            input.id = ${JSON.stringify(refusalChild)};
+        }
+        return context.session.create(input);
+    }};
+    return mc.setup({ ...context, session });
+}};
+`,
+    );
+    return plugin;
+}
+
 async function observeHistorian(withFallback: boolean) {
-    const taskRoot = join(e2eTempRoot(), "magic-context", "issue-1068");
+    const taskRoot = join(e2eTempRoot(), "magic-context", "historian-small-window");
     mkdirSync(taskRoot, { recursive: true });
     const root = realpathSync(mkdtempSync(join(taskRoot, "oc2-")));
     let host: Host | undefined;
     let reader: ReturnType<typeof openTestDb> | undefined;
+    const releaseFirstReply = Promise.withResolvers<void>();
     const releaseLaterRuns = Promise.withResolvers<void>();
     try {
         const fixture = isolation(root);
         fixture.env.OPENCODE_DISABLE_MODELS_FETCH = "true";
         host = await spawnOpencode2({
             existingIsolation: fixture,
+            ...(withFallback ? {} : { magicContextPlugin: pinRefusedChild(root) }),
             providerID,
             defaultModelID: big,
             compactionConfig: { auto: false, prune: false, background: false },
@@ -105,7 +150,9 @@ async function observeHistorian(withFallback: boolean) {
                 historian: {
                     opencode: {
                         model: `${providerID}/${small}`,
-                        ...(withFallback && { fallback_models: [`${providerID}/${big}`] }),
+                        ...(withFallback && {
+                            fallback_models: [`${providerID}/${big}`],
+                        }),
                     },
                 },
                 dreamer: { disable: true },
@@ -135,7 +182,11 @@ async function observeHistorian(withFallback: boolean) {
                         [small]: {
                             name: small,
                             modelID: small,
-                            capabilities: { tools: false, input: ["text"], output: ["text"] },
+                            capabilities: {
+                                tools: false,
+                                input: ["text"],
+                                output: ["text"],
+                            },
                             limit: { context: 16_384, output: 2_048 },
                         },
                     },
@@ -144,7 +195,9 @@ async function observeHistorian(withFallback: boolean) {
         });
         const client = OpenCode.make({
             baseUrl: host.url,
-            headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` },
+            headers: {
+                authorization: `Basic ${btoa(`opencode:${host.password}`)}`,
+            },
         });
         await waitForPluginActive(client, host.cwd);
         const session = await client.session.create({
@@ -159,19 +212,26 @@ async function observeHistorian(withFallback: boolean) {
         const firstRun = db.query<{ status: string; failure_reason: string | null }, [string]>(
             "SELECT status, failure_reason FROM historian_runs WHERE session_id = ? AND status IN ('failed', 'success') ORDER BY id LIMIT 1",
         );
-        const models: unknown[] = [];
         const firstRunModels: unknown[] = [];
-        const normal = { text: "source answer", usage: { input_tokens: 100, output_tokens: 10 } };
+        const normal = {
+            text: "source answer",
+            usage: { input_tokens: 100, output_tokens: 10 },
+        };
         host.mock.setDefault(normal);
         host.mock.addMatcher((body) => {
             const range = historianRangeInRequest(body);
             if (!range) return null;
-            // A later pass may start another run as soon as the first settles. Record
-            // its model, but hold its reply so it cannot change the first run's effects.
+            // The first reply waits for the serving turn. The run writes its row
+            // before releasing its lease, so a request after that row can belong to
+            // a new run. Hold those replies to keep the first run's effects intact.
             const afterFirstRun = firstRun.get(session.id) !== null;
+            const firstRequest = !afterFirstRun && firstRunModels.length === 0;
             if (!afterFirstRun) firstRunModels.push(body.model);
-            models.push(body.model);
-            const until = afterFirstRun ? releaseLaterRuns.promise : undefined;
+            const until = afterFirstRun
+                ? releaseLaterRuns.promise
+                : firstRequest
+                  ? releaseFirstReply.promise
+                  : undefined;
             if (body.model === small)
                 return {
                     until,
@@ -213,9 +273,15 @@ async function observeHistorian(withFallback: boolean) {
         await turn("Prime organic pressure for the next turn.");
         host.mock.setDefault(normal);
         await turn("Observe organic historian attempt.");
+        await waitForOpenCode2Observation(host, "first historian request or local refusal", () =>
+            firstRunModels.length > 0 || firstRun.get(session.id) ? true : undefined,
+        );
+        releaseFirstReply.resolve();
 
-        const run = await waitForOpenCode2Observation(host, "substantive historian run", () =>
-            firstRun.get(session.id) ?? undefined,
+        const run = await waitForOpenCode2Observation(
+            host,
+            "substantive historian run",
+            () => firstRun.get(session.id) ?? undefined,
         );
         const compartments = db
             .query<{ count: number }, [string]>(
@@ -230,13 +296,28 @@ async function observeHistorian(withFallback: boolean) {
         const notices = await historianNotices(host, session.id);
         assertThrowawayDatabases(host);
         console.log(
-            JSON.stringify({ withFallback, models, firstRunModels, run, compartments, failures, notices }),
+            JSON.stringify({
+                withFallback,
+                firstRunModels,
+                run,
+                compartments,
+                failures,
+                notices,
+            }),
         );
-        return { models, firstRunModels, run, compartments, failures, notices, log: host.pluginLog() };
+        return {
+            firstRunModels,
+            run,
+            compartments,
+            failures,
+            notices,
+            log: host.pluginLog(),
+        };
     } finally {
         try {
             await host?.stop();
         } finally {
+            releaseFirstReply.resolve();
             releaseLaterRuns.resolve();
             reader?.close();
             rmSync(root, { recursive: true, force: true });
@@ -246,8 +327,9 @@ async function observeHistorian(withFallback: boolean) {
 
 test("OpenCode 2 skips the hinted historian and publishes once on the configured fallback", async () => {
     const observed = await observeHistorian(true);
+    // A fitting configured fallback skips the unfit hint on the first run.
     expect(observed.firstRunModels).toEqual([bigOnWire]);
-    expect([...new Set(observed.models)]).toEqual([bigOnWire]);
+    // The fallback succeeds, publishes one compartment and leaves no failure or warning.
     expect(observed.run.status).toBe("success");
     expect(observed.compartments).toBe(1);
     expect(observed.failures).toBe(0);
@@ -259,12 +341,17 @@ test("OpenCode 2 skips the hinted historian and publishes once on the configured
 
 test("OpenCode 2 still sends the hinted historian without a fallback and counts its refusal", async () => {
     const observed = await observeHistorian(false);
+    expect(observed.log).toContain(`hidden child ${refusalChild} created role=historian`);
+    // Without a fallback, the explicitly named hint is tried; an ID containing
+    // a status-like number cannot make a context refusal transient within that run.
     expect(observed.firstRunModels).toEqual([small]);
-    expect([...new Set(observed.models)]).toEqual([small]);
+    // The failed run carries the provider's context-length reason, not a local fit refusal.
     expect(observed.run.status).toBe("failed");
-    expect(observed.run.failure_reason).not.toContain("producer_prompt_unfit");
     expect(observed.run.failure_reason).toMatch(/(?:^|:)context_length_exceeded(?::|$)/);
+    // The refusal publishes nothing, counts once and tells the person once.
     expect(observed.compartments).toBe(0);
     expect(observed.failures).toBe(1);
-    expect(observed.notices.filter((message) => message.includes("MC-H05"))).toEqual([]);
+    expect(observed.notices).toEqual([
+        "## Magic Context\n\nHistory compression could not finish this turn. It will retry automatically. (MC-H01)",
+    ]);
 }, 120_000);

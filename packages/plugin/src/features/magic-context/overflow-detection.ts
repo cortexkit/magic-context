@@ -1,4 +1,5 @@
 import type { ContextLimitProvenance } from "../../shared/context-limit-provenance";
+import { hiddenTerminalFailure } from "../../shared/hidden-provider-failure";
 
 /**
  * Provider-agnostic context-overflow error detection.
@@ -423,10 +424,30 @@ function has413OverflowWord(message: string): boolean {
  * rejection, and optionally extract the reported limit.
  */
 export function detectOverflow(error: unknown): OverflowDetection {
+    const terminal = hiddenTerminalFailure(error);
+    if (terminal) {
+        // The wrapper has a short display message; policy also needs the status
+        // and messages the provider put in the response body.
+        const status =
+            terminal.status ??
+            terminal.texts.map(plainTextLeadingStatus).find((code) => code !== undefined);
+        for (const text of [...terminal.kinds, ...terminal.texts]) {
+            const result = detectOverflowText(error, text, status === 413);
+            if (result.isOverflow) return result;
+        }
+        return { isOverflow: false };
+    }
     const message = extractErrorMessage(error);
+    return detectOverflowText(error, message, /\b413\b/.test(message));
+}
 
+function detectOverflowText(
+    error: unknown,
+    message: string,
+    status413: boolean,
+): OverflowDetection {
     // A 413 alone also covers non-context limits, such as image upload sizes.
-    const hasStatus413 = /\b413\b/.test(message) && has413OverflowWord(message);
+    const hasStatus413 = status413 && has413OverflowWord(message);
 
     const matched = OVERFLOW_PATTERNS.find((pattern) => pattern.test(message));
     if (!matched && !hasStatus413 && !hasColdRequestCode(error)) {
