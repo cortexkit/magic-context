@@ -19,8 +19,8 @@
 //! lease: a vector is saved only while the memory still has the text it was
 //! computed from, so a duplicate run costs one request and changes nothing.
 //!
-//! History chunks use the plugin's canonical raw conversation and windows,
-//! but only for sessions the module currently owns in this project.
+//! A bounded drain also fills history-chunk vectors using the plugin's canonical
+//! raw conversation and windows, only for sessions the module currently owns.
 //! The plugin's scheduled model tasks (verifying, curating and classifying
 //! memories) remain separate.
 //!
@@ -122,8 +122,22 @@ impl Plan {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub memories_embedded: usize,
+    /// Vector windows saved; a long summary can have many windows.
     pub chunks_embedded: usize,
+    /// Summaries whose complete set of windows was saved in the round.
+    pub chunk_summaries_embedded: usize,
+    /// Absent if the project had no eligible provider or owned sessions.
+    pub chunk_stop: Option<ChunkStop>,
     pub sweep: Option<Sweep>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChunkStop {
+    Done,
+    Budget,
+    Deadline,
+    Refusal,
+    StoreError,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,7 +196,11 @@ pub(crate) async fn run_project_scoped(
         report.memories_embedded = embed_memories(db, Some(project), provider).await;
     }
     if let Some(provider) = embedding {
-        report.chunks_embedded = chunks::embed(db, project, provider, clock, owned).await;
+        if let Some(chunks) = chunks::embed(db, project, provider, clock, owned).await {
+            report.chunks_embedded = chunks.windows;
+            report.chunk_summaries_embedded = chunks.summaries;
+            report.chunk_stop = Some(chunks.stop);
+        }
     }
     if let Some(git) = plan.git.filter(|_| !missing_root(project, root)) {
         report.sweep = Some(sweep_commits(db, project, root, git, embedding, clock).await);

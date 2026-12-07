@@ -3,8 +3,15 @@
 use super::*;
 use crate::chunk_embedding::{self, FtsRow, Window};
 
-const COMPARTMENTS_PER_RUN: i64 = 10;
+const SCAN_PAGE: i64 = 64;
 const VECTOR_BATCH: usize = 16;
+// At 250 ms per request the generated backlog drained about 320 summaries in
+// 90 seconds. Bound fast providers by attempts and slow ones by elapsed time
+// so the project leaves time for the rest of the 15-minute upkeep round.
+const CHUNK_BUDGET: Budget = Budget {
+    summaries: 320,
+    time: Duration::from_secs(90),
+};
 
 fn cursor_key(project: &str) -> String {
     format!("ck_mc_chunk_cursor:{project}")
@@ -135,44 +142,111 @@ fn current(
             .all(|((index, hash), w)| *index == w.window_index && hash == &w.chunk_hash))
 }
 
+#[derive(Debug)]
+pub(super) struct DrainReport {
+    pub windows: usize,
+    pub summaries: usize,
+    pub stop: ChunkStop,
+}
+
+#[derive(Clone, Copy)]
+struct Budget {
+    summaries: usize,
+    time: Duration,
+}
+
 pub(super) async fn embed(
     db: &ContextDb,
     project: &str,
     provider: &Provider,
     clock: &(impl Fn() -> i64 + Sync),
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
-) -> usize {
+) -> Option<DrainReport> {
+    drain(
+        db,
+        project,
+        provider,
+        clock,
+        owned,
+        CHUNK_BUDGET,
+        Instant::now,
+    )
+    .await
+}
+
+async fn drain(
+    db: &ContextDb,
+    project: &str,
+    provider: &Provider,
+    clock: &(impl Fn() -> i64 + Sync),
+    owned: &(impl Fn() -> Vec<(String, String)> + Sync),
+    budget: Budget,
+    now: impl Fn() -> Instant,
+) -> Option<DrainReport> {
+    let deadline = now() + budget.time;
     let scope = owned();
     if scope.is_empty() {
-        return 0;
+        return None;
     }
+    let scope = serde_json::to_string(&scope).expect("session scope serializes");
     let cursor_key = cursor_key(project);
-    let candidates = db.with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
-        let cursor: i64 = conn.query_row("SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1", [&cursor_key], |r| r.get(0)).optional()?.unwrap_or(0);
-        let scope = serde_json::to_string(&scope).expect("session scope serializes");
-        let mut statement = conn.prepare_cached(
-            "SELECT c.id FROM compartments c WHERE c.id > ?1 AND EXISTS (
-                SELECT 1 FROM json_each(?2) scope WHERE c.harness = json_extract(scope.value, '$[0]')
-                AND c.session_id = json_extract(scope.value, '$[1]')) ORDER BY c.id LIMIT ?3",
-        )?;
-        let mut ids = statement.query_map(params![cursor, scope, COMPARTMENTS_PER_RUN], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
-        if ids.is_empty() && cursor != 0 {
-            ids = statement.query_map(params![0, scope, COMPARTMENTS_PER_RUN], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        }
-        Ok(ids)
+    let cursor = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1",
+            [&cursor_key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
     });
-    let Ok(candidates) = candidates else {
-        return 0;
+    let Ok(cursor) = cursor else {
+        return Some(DrainReport {
+            windows: 0,
+            summaries: 0,
+            stop: ChunkStop::StoreError,
+        });
     };
     let model = provider.chunk_model_id();
-    let deadline = Instant::now() + COMMIT_DRAIN_DEADLINE;
-    let mut saved = 0;
-    for id in candidates {
-        if Instant::now() >= deadline {
-            break;
+    let mut last_id = cursor.unwrap_or(0);
+    let mut allow_wrap = last_id != 0;
+    let mut candidates = Vec::new().into_iter();
+    let (mut attempted, mut saved, mut summaries) = (0, 0, 0);
+    let stop = 'scan: loop {
+        if attempted >= budget.summaries {
+            break ChunkStop::Budget;
         }
+        if now() >= deadline {
+            break ChunkStop::Deadline;
+        }
+        let id = if let Some(id) = candidates.next() {
+            id
+        } else {
+            let page = db.with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
+                let mut statement = conn.prepare_cached(
+                    "SELECT c.id FROM compartments c WHERE c.id > ?1 AND EXISTS (
+                        SELECT 1 FROM json_each(?2) scope WHERE c.harness = json_extract(scope.value, '$[0]')
+                        AND c.session_id = json_extract(scope.value, '$[1]')) ORDER BY c.id LIMIT ?3",
+                )?;
+                let mut after = |id| {
+                    statement.query_map(params![id, scope, SCAN_PAGE], |r| r.get(0))?.collect()
+                };
+                let ids: Vec<i64> = after(last_id)?;
+                if ids.is_empty() && allow_wrap { after(0) } else { Ok(ids) }
+            });
+            // Wrap only at the start of a round, never back into work from
+            // this round. The persisted cursor is also used by project joins.
+            allow_wrap = false;
+            let Ok(page) = page else {
+                break ChunkStop::StoreError;
+            };
+            candidates = page.into_iter();
+            let Some(id) = candidates.next() else {
+                break ChunkStop::Done;
+            };
+            id
+        };
         // Rotate even past current or not-yet-mapped compartments, so an old
         // unmapped span cannot starve newer summaries or later repairs.
+        last_id = id;
         let _ = db.with_connection(|conn| conn.execute(
             "INSERT INTO schema_migrations_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![cursor_key, id.to_string()],
@@ -200,24 +274,30 @@ pub(super) async fn embed(
                 .with_connection(|conn| current(conn, &snapshot, project, &model, &windows))
                 .unwrap_or(true)
         {
+            // Charge attempts, not saves: empty slots and concurrent edits
+            // still spend provider capacity. Current hashes cost no attempt.
+            attempted += 1;
             let mut vectors = Vec::new();
             for batch in windows.chunks(VECTOR_BATCH) {
-                if Instant::now() >= deadline
-                    || !owned().contains(&(snapshot.harness.clone(), snapshot.session.clone()))
-                {
-                    break;
+                if now() >= deadline {
+                    break 'scan ChunkStop::Deadline;
+                }
+                if !owned().contains(&(snapshot.harness.clone(), snapshot.session.clone())) {
+                    continue 'scan;
                 }
                 let texts = batch.iter().map(|w| w.text.clone()).collect::<Vec<_>>();
-                let Some(batch) = provider.embed_documents(&texts).await else {
-                    break;
+                let Some(answer) = provider.embed_documents(&texts).await else {
+                    break 'scan ChunkStop::Refusal;
                 };
-                let Some(batch) = batch.into_iter().collect::<Option<Vec<_>>>() else {
-                    break;
+                let Some(answer) = answer.into_iter().collect::<Option<Vec<_>>>() else {
+                    // A missing window is not a refusal. Leave this summary
+                    // unchanged and give later summaries a chance this round.
+                    continue 'scan;
                 };
-                vectors.extend(batch);
+                vectors.extend(answer);
             }
             if vectors.len() != windows.len() {
-                break;
+                continue;
             }
             match save(
                 db,
@@ -229,19 +309,26 @@ pub(super) async fn embed(
                 clock(),
                 owned,
             ) {
-                Ok(count) => saved += count,
+                Ok(count) => {
+                    saved += count;
+                    summaries += usize::from(count > 0);
+                }
                 Err(error) => {
                     tracing::warn!(
                         %project,
                         %error,
                         "ck-mc: upkeep could not save history vectors"
                     );
-                    break;
+                    break ChunkStop::StoreError;
                 }
             }
         }
-    }
-    saved
+    };
+    Some(DrainReport {
+        windows: saved,
+        summaries,
+        stop,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -268,6 +355,7 @@ fn save(
         .chunks(VECTOR_BATCH)
         .zip(vectors.chunks(VECTOR_BATCH))
     {
+        let blobs: Vec<_> = vectors.iter().map(|v| encode(v)).collect();
         let written = db.with_connection(|conn| -> rusqlite::Result<bool> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !valid(&tx)? {
@@ -281,7 +369,6 @@ fn save(
                    AND window_index BETWEEN ?3 AND ?4",
                 params![snapshot.id, model, batch[0].window_index as i64, batch.last().unwrap().window_index as i64],
             )?;
-            let blobs: Vec<_> = vectors.iter().map(|v| encode(v)).collect();
             for ((w, vector), blob) in batch.iter().zip(vectors).zip(blobs) {
                 tx.execute(
                     "INSERT INTO compartment_chunk_embeddings

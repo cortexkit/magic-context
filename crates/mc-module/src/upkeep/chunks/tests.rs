@@ -22,7 +22,23 @@ fn compartment(db: &ContextDb, session: &str, content: &str) -> i64 {
 
 type DuringRequest = Box<dyn FnMut() + Send>;
 
-async fn endpoint(action: DuringRequest) -> (Provider, Arc<Mutex<Vec<Vec<String>>>>) {
+async fn endpoint(mut action: DuringRequest) -> (Provider, Arc<Mutex<Vec<Vec<String>>>>) {
+    endpoint_replies(move || {
+        action();
+        Reply::Complete
+    })
+    .await
+}
+
+enum Reply {
+    Complete,
+    Empty,
+    RateLimited,
+}
+
+async fn endpoint_replies(
+    mut reply: impl FnMut() -> Reply + Send + 'static,
+) -> (Provider, Arc<Mutex<Vec<Vec<String>>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider = Provider::for_test(
@@ -32,7 +48,6 @@ async fn endpoint(action: DuringRequest) -> (Provider, Arc<Mutex<Vec<Vec<String>
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let captured = inputs.clone();
     tokio::spawn(async move {
-        let mut action = action;
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut bytes = Vec::new();
             let body = loop {
@@ -58,16 +73,21 @@ async fn endpoint(action: DuringRequest) -> (Provider, Arc<Mutex<Vec<Vec<String>
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let texts: Vec<String> = serde_json::from_value(request["input"].clone()).unwrap();
             assert_eq!(request["model"], "mock-embed");
-            let data: Vec<_> = texts
-                .iter()
-                .enumerate()
-                .map(|(index, _)| serde_json::json!({"index": index, "embedding": [3.0, 4.0]}))
-                .collect();
+            let count = texts.len();
             captured.lock().unwrap().push(texts);
-            action();
+            let (status, data) = match reply() {
+                Reply::Complete => (
+                    "200 OK",
+                    (0..count)
+                        .map(|index| serde_json::json!({"index": index, "embedding": [3.0, 4.0]}))
+                        .collect::<Vec<_>>(),
+                ),
+                Reply::Empty => ("200 OK", Vec::new()),
+                Reply::RateLimited => ("429 Too Many Requests", Vec::new()),
+            };
             let body = serde_json::json!({"model": "mock-embed", "data": data}).to_string();
             let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
@@ -75,6 +95,11 @@ async fn endpoint(action: DuringRequest) -> (Provider, Arc<Mutex<Vec<Vec<String>
     });
     (provider, inputs)
 }
+
+const TEST_BUDGET: Budget = Budget {
+    summaries: 5,
+    time: Duration::from_secs(30),
+};
 
 async fn upkeep(
     db: &ContextDb,
@@ -116,16 +141,212 @@ fn cursor(db: &ContextDb, project: &str) -> Option<i64> {
 }
 
 #[tokio::test]
+async fn chunk_drain_budget_counts_attempts_not_just_saves() {
+    let (_dir, db) = database();
+    let first = compartment(&db, "first", "No vector returned.");
+    let second = compartment(&db, "second", "Gets a vector.");
+    let third = compartment(&db, "third", "Waits for the next round.");
+    let owned = || {
+        ["first", "second", "third"]
+            .map(|s| ("opencode".into(), s.into()))
+            .to_vec()
+    };
+    let mut replies = [Reply::Empty, Reply::Complete].into_iter();
+    let (provider, inputs) =
+        endpoint_replies(move || replies.next().unwrap_or(Reply::Complete)).await;
+    let budget = Budget {
+        summaries: 2,
+        ..TEST_BUDGET
+    };
+    let report = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 1,
+        &owned,
+        budget,
+        Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.stop, ChunkStop::Budget);
+    assert_eq!(report.summaries, 1);
+    assert_eq!(inputs.lock().unwrap().len(), 2);
+    assert!(row_dump(&db, first).is_empty());
+    assert_eq!(row_dump(&db, second).len(), 1);
+    assert!(row_dump(&db, third).is_empty());
+    assert_eq!(cursor(&db, "project"), Some(second));
+
+    let report = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 2,
+        &owned,
+        budget,
+        Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.stop, ChunkStop::Done);
+    assert_eq!(row_dump(&db, third).len(), 1);
+    assert!(row_dump(&db, first).is_empty());
+}
+
+#[tokio::test]
+async fn chunk_drain_deadline_stops_before_next_summary() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, db) = database();
+    let first = compartment(&db, "first", "Already in flight at the deadline.");
+    let second = compartment(&db, "second", "Must not be sent.");
+    let owned = || {
+        vec![
+            ("opencode".into(), "first".into()),
+            ("opencode".into(), "second".into()),
+        ]
+    };
+    let elapsed = Arc::new(AtomicBool::new(false));
+    let after_request = Arc::clone(&elapsed);
+    let (provider, inputs) = endpoint(Box::new(move || {
+        after_request.store(true, Ordering::SeqCst)
+    }))
+    .await;
+    let start = Instant::now();
+    let now = || {
+        if elapsed.load(Ordering::SeqCst) {
+            start + TEST_BUDGET.time
+        } else {
+            start
+        }
+    };
+    let report = drain(&db, "project", &provider, &|| 1, &owned, TEST_BUDGET, now)
+        .await
+        .unwrap();
+    assert_eq!(report.stop, ChunkStop::Deadline);
+    assert_eq!(report.summaries, 1);
+    assert_eq!(inputs.lock().unwrap().len(), 1);
+    assert_eq!(row_dump(&db, first).len(), 1);
+    assert!(row_dump(&db, second).is_empty());
+    assert_eq!(cursor(&db, "project"), Some(first));
+}
+
+#[tokio::test]
+async fn chunk_drain_stops_at_first_refusal_and_resumes_after_cursor() {
+    let (_dir, db) = database();
+    let first = compartment(&db, "first", "Saved before refusal.");
+    let second = compartment(&db, "second", "The provider rate limits this request.");
+    let third = compartment(&db, "third", "Waits until next round.");
+    let owned = || {
+        ["first", "second", "third"]
+            .map(|s| ("opencode".into(), s.into()))
+            .to_vec()
+    };
+    let mut replies = [Reply::Complete, Reply::RateLimited].into_iter();
+    let (provider, inputs) =
+        endpoint_replies(move || replies.next().unwrap_or(Reply::Complete)).await;
+    let report = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 1,
+        &owned,
+        TEST_BUDGET,
+        Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.stop, ChunkStop::Refusal);
+    assert_eq!(report.summaries, 1);
+    assert_eq!(inputs.lock().unwrap().len(), 2);
+    assert_eq!(row_dump(&db, first).len(), 1);
+    assert!(row_dump(&db, second).is_empty());
+    assert!(row_dump(&db, third).is_empty());
+    assert_eq!(cursor(&db, "project"), Some(second));
+
+    let report = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 2,
+        &owned,
+        TEST_BUDGET,
+        Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.summaries, 1);
+    assert_eq!(
+        inputs.lock().unwrap()[2],
+        ["History\nWaits until next round."]
+    );
+    assert_eq!(row_dump(&db, third).len(), 1);
+    let report = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 3,
+        &owned,
+        TEST_BUDGET,
+        Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.summaries, 1);
+    assert_eq!(row_dump(&db, second).len(), 1);
+}
+
+#[tokio::test]
+async fn chunk_drain_passes_empty_answers_without_saving_partial_summaries() {
+    let (_dir, db) = database();
+    let first = compartment(
+        &db,
+        "first",
+        &"Detailed history of the SQLite store. ".repeat(2000),
+    );
+    let second = compartment(&db, "second", "Gets a vector this round.");
+    let owned = || {
+        vec![
+            ("opencode".into(), "first".into()),
+            ("opencode".into(), "second".into()),
+        ]
+    };
+    let mut replies = [Reply::Complete, Reply::Empty].into_iter();
+    let (provider, inputs) =
+        endpoint_replies(move || replies.next().unwrap_or(Reply::Complete)).await;
+    let report = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 1,
+        &owned,
+        TEST_BUDGET,
+        Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.stop, ChunkStop::Done);
+    assert_eq!(report.summaries, 1);
+    assert!(row_dump(&db, first).is_empty());
+    assert_eq!(row_dump(&db, second).len(), 1);
+    let inputs = inputs.lock().unwrap();
+    assert_eq!(inputs.len(), 3);
+    assert_eq!(inputs[0].len(), VECTOR_BATCH);
+    assert_eq!(inputs[2], ["History\nGets a vector this round."]);
+    assert_eq!(cursor(&db, "project"), Some(second));
+}
+
+#[tokio::test]
 async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows() {
     for keep_cursor in [false, true] {
         let (_dir, db) = database();
         let (provider, inputs) = endpoint(Box::new(|| {})).await;
+        let current_count = SCAN_PAGE as usize + 3;
         let owned = || {
-            (0..=10)
+            (0..=current_count)
                 .map(|i| ("opencode".into(), format!("managed-{i}")))
                 .collect()
         };
-        let last = (0..10)
+        let last = (0..current_count)
             .map(|i| {
                 compartment(
                     &db,
@@ -135,10 +356,29 @@ async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows()
             })
             .last()
             .unwrap();
-        let next = compartment(&db, "managed-10", "A new summary after the cursor.");
-        assert_eq!(embed(&db, "project", &provider, &|| 1, &owned).await, 10);
+        let next = compartment(
+            &db,
+            &format!("managed-{current_count}"),
+            "A new summary after the cursor.",
+        );
+        let report = drain(
+            &db,
+            "project",
+            &provider,
+            &|| 1,
+            &owned,
+            Budget {
+                summaries: current_count,
+                ..TEST_BUDGET
+            },
+            Instant::now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.summaries, current_count);
+        assert_eq!(report.stop, ChunkStop::Budget);
         assert_eq!(cursor(&db, "project"), Some(last));
-        assert_eq!(inputs.lock().unwrap().len(), 10);
+        assert_eq!(inputs.lock().unwrap().len(), current_count);
         inputs.lock().unwrap().clear();
 
         crate::legacy_projects::joins::apply_project_join_for_test(&db, "project", "pj-joined");
@@ -154,21 +394,17 @@ async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows()
             })
             .unwrap();
         }
-        let saved = embed(&db, "pj-joined", &provider, &|| 2, &owned).await;
+        let report = embed(&db, "pj-joined", &provider, &|| 2, &owned)
+            .await
+            .unwrap();
         let requests = inputs.lock().unwrap();
-        println!("chunk upkeep (cursor carried: {keep_cursor}): {} embedding requests, {saved} chunks saved", requests.len());
-        if keep_cursor {
-            assert_eq!(cursor(&db, "pj-joined"), Some(next));
-            assert_eq!(saved, 1);
-            assert_eq!(
-                *requests,
-                [vec!["History\nA new summary after the cursor.".to_owned()]]
-            );
-        } else {
-            assert_eq!(cursor(&db, "pj-joined"), Some(last));
-            assert_eq!(saved, 0);
-            assert!(requests.is_empty());
-        }
+        assert_eq!(cursor(&db, "pj-joined"), Some(next));
+        assert_eq!(report.summaries, 1);
+        assert_eq!(report.stop, ChunkStop::Done);
+        assert_eq!(
+            *requests,
+            [vec!["History\nA new summary after the cursor.".to_owned()]]
+        );
     }
 }
 
