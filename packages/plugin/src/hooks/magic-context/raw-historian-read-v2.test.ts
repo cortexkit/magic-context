@@ -1,4 +1,4 @@
-import { expect, it, spyOn } from "bun:test";
+import { expect, it, jest, spyOn } from "bun:test";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import {
@@ -1028,6 +1028,35 @@ it("queues a competing session and cancels only the held session on its sixth pa
             worker.mockRestore();
         }
     }, 879);
+});
+
+it("expires a queued request at 20 seconds while the first transport is held", async () => {
+    await withLargeV2History(async ({ path, snapshot, historian }) => {
+        type WorkerResult = Awaited<ReturnType<typeof warmup.runSessionWarmupWorker>>;
+        const held = Promise.withResolvers<WorkerResult>();
+        const signals: Array<AbortSignal | undefined> = [];
+        const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation((_, options) => {
+            signals.push(options.signal);
+            return held.promise;
+        });
+        jest.useFakeTimers();
+        try {
+            const request = { kind: "validated-chunk", snapshot, offset: 1, args: [100, 1, 5] } as const;
+            const first = historian.read(path, SESSION, { ...request, args: [100, 1, 5] }, () => true);
+            const queued = historian.read(path, "queued", { ...request, args: [100, 1, 5] }, () => true);
+            expect(worker).toHaveBeenCalledTimes(2);
+            jest.advanceTimersByTime(19_999);
+            expect(signals[1]?.aborted).toBe(false);
+            jest.advanceTimersByTime(1);
+            expect(signals[1]?.aborted).toBe(true);
+            expect(await queued).toEqual({ kind: "not-ready", reason: "worker-failed", cause: "deadline" });
+            await first;
+        } finally {
+            held.resolve({ failure: "stopped", detail: "held read stopped" });
+            jest.useRealTimers();
+            worker.mockRestore();
+        }
+    }, 17);
 });
 
 it("aborts active validation when the historian reader stops", async () => {
