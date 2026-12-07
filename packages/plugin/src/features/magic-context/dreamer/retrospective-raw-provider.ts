@@ -296,12 +296,32 @@ function logSkippedRetrospectiveCohort(
     );
 }
 
+function readMessagePages<T, R>(
+    sessions: readonly T[],
+    read: (session: T) => R | Promise<R>,
+    signal?: AbortSignal,
+): Promise<R[]> {
+    if (!signal) return Promise.all(sessions.map(read));
+    return (async () => {
+        const results: R[] = [];
+        for (const session of sessions) {
+            signal.throwIfAborted();
+            results.push(await read(session));
+            // Yield so a host reload can stop the next read.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        signal.throwIfAborted();
+        return results;
+    })();
+}
+
 export async function readRetrospectiveScanWindow(
     provider: RetrospectiveRawProvider,
     projectIdentity: string,
     watermarkMs: number,
     overlapUserCount: number,
     options?: {
+        signal?: AbortSignal;
         maxMessagesPerRun?: number;
         capPerSession?: number;
         maxSessionsPerRun?: number;
@@ -327,6 +347,7 @@ export async function readRetrospectiveScanWindow(
     const promptInputLimitTokens = producerInputTokenLimit(options?.usableInputTokens, 0);
 
     try {
+        options?.signal?.throwIfAborted();
         const allSessions = await provider.listProjectSessions(projectIdentity);
         const eligibleSessions = allSessions
             .map((session, index) => ({ session, index }))
@@ -363,14 +384,15 @@ export async function readRetrospectiveScanWindow(
         const sinceReads: RetrospectiveSinceRead[] = [];
         if (sessionsToRead.length > 0) {
             sinceReads.push(
-                ...(await Promise.all(
-                    sessionsToRead.map((session) =>
+                ...(await readMessagePages(
+                    sessionsToRead,
+                    (session) =>
                         provider.readUserMessagesSince(
                             session.sessionId,
                             scanSinceMs,
                             capPerSession,
                         ),
-                    ),
+                    options?.signal,
                 )),
             );
         }
@@ -463,14 +485,15 @@ export async function readRetrospectiveScanWindow(
         );
         const overlapBatches =
             overlapUserCount > 0 && watermarkMs > 0 && watermarkMs >= recencyCutoffMs
-                ? await Promise.all(
-                      overlapSessions.map((session) =>
+                ? await readMessagePages(
+                      overlapSessions,
+                      (session) =>
                           provider.readUserMessagesBefore(
                               session.sessionId,
                               watermarkMs,
                               overlapUserCount,
                           ),
-                      ),
+                      options?.signal,
                   )
                 : [];
 

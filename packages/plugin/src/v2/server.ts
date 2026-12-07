@@ -11,6 +11,7 @@ import { flushLogger, log } from "../shared/logger";
 import { registerStandalonePluginMarker } from "../standalone-plugin-marker";
 import type { V2Context } from "./hooks/types";
 import { startUpdateChecks } from "./hooks/update-check";
+import { SHUTDOWN_WAIT_MS, shutdownTurn } from "./shutdown-budget";
 
 registerStandalonePluginMarker(packageMetadata.version);
 
@@ -74,10 +75,37 @@ export async function setup(context: V2Context) {
     // during boot still leaves a record that setup completed.
     log("[magic-context] @cortexkit/opencode-magic-context v2 setup");
     flushLogger();
-    return async () => {
-        await checks?.dispose();
-        await duties?.dispose();
-    };
+    let disposal: Promise<void> | undefined;
+    return () => (disposal ??= dispose());
+
+    async function dispose() {
+        const deadline = performance.now() + SHUTDOWN_WAIT_MS;
+        // The abort is synchronous. A pending version-check-at write can finish later;
+        // the worker checks its signal before it sends a toast.
+        const update = checks?.dispose().then(() => true);
+        try {
+            await duties?.dispose(deadline);
+        } finally {
+            if (update && !(await joinUpdateCheck(update, deadline))) {
+                log("[magic-context] v2 update check cleanup reached the shutdown deadline");
+            }
+        }
+    }
+}
+
+async function joinUpdateCheck(update: Promise<boolean>, deadline: number): Promise<boolean> {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return Promise.race([update, shutdownTurn()]);
+    const elapsed = Promise.withResolvers<false>();
+    const timer = setTimeout(elapsed.resolve, remaining, false);
+    try {
+        return (
+            (await Promise.race([update, elapsed.promise])) ||
+            Promise.race([update, shutdownTurn()])
+        );
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 export default {

@@ -516,6 +516,8 @@ export interface V2MessageTimeVersion {
     updated: number | null;
 }
 
+export const RETROSPECTIVE_SESSION_PAGE_SIZE = 500;
+
 /** Opens an existing store read-only; missing/corrupt stores propagate errors, never an empty history. */
 export class V2StoreReader {
     private readonly db: Database;
@@ -860,8 +862,12 @@ export class V2StoreReader {
      * activity keys in Magic Context's store. */
     rootSessionActivity(sessionIDs: readonly string[]): Map<string, number> {
         const roots = new Map<string, number>();
-        for (let offset = 0; offset < sessionIDs.length; offset += 500) {
-            const chunk = sessionIDs.slice(offset, offset + 500);
+        for (
+            let offset = 0;
+            offset < sessionIDs.length;
+            offset += RETROSPECTIVE_SESSION_PAGE_SIZE
+        ) {
+            const chunk = sessionIDs.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE);
             const rows = this.prepare(`SELECT id, (
                     SELECT MAX(time_created) FROM session_message
                     WHERE session_id = session_v2.id AND type = 'user'
@@ -882,8 +888,12 @@ export class V2StoreReader {
         sinceMs: number,
     ): Map<string, number> {
         const result = new Map<string, number>();
-        for (let offset = 0; offset < sessionIDs.length; offset += 500) {
-            const chunk = sessionIDs.slice(offset, offset + 500);
+        for (
+            let offset = 0;
+            offset < sessionIDs.length;
+            offset += RETROSPECTIVE_SESSION_PAGE_SIZE
+        ) {
+            const chunk = sessionIDs.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE);
             const rows =
                 this.prepare(`SELECT session_id, MIN(time_created) AS time FROM session_message
                 WHERE type = 'user' AND time_created > ? AND session_id IN (${chunk.map(() => "?").join(",")})
