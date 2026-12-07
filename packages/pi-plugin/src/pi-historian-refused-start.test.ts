@@ -3,7 +3,10 @@ import {
 	appendCompartments,
 	getCompartments,
 } from "@magic-context/core/features/magic-context/compartment-storage";
-import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
+import {
+	getHistorianFailureState,
+	updateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
 import {
 	getOverflowState,
 	getPendingPiCompactionMarkerState,
@@ -66,6 +69,7 @@ function fixture(
 		headless?: boolean;
 		harness?: "pi" | "omp";
 		toolResultTail?: boolean;
+		abortResult?: boolean;
 	} = {},
 ) {
 	const db = createTestDb();
@@ -87,19 +91,29 @@ function fixture(
 	const producerStarted = Promise.withResolvers<void>();
 	const publish = Promise.withResolvers<void>();
 	let chunkEnd = 0;
-	const produce = mock(async (args: { userMessage?: string }) => {
-		const match = /Messages (\d+)-(\d+):/.exec(args.userMessage ?? "");
-		if (!match) throw new Error("historian did not receive a chunk");
-		const [, start, end] = match;
-		chunkEnd = Number(end);
-		producerStarted.resolve();
-		await publish.promise;
-		return {
-			ok: true as const,
-			assistantText: `<compartment start="${start}" end="${end}" title="Records reviewed"><p1>Compared the historical records and preserved the recent turns.</p1></compartment>`,
-			durationMs: 1,
-		};
-	});
+	const produce = mock(
+		async (args: { userMessage?: string; signal?: AbortSignal }) => {
+			const match = /Messages (\d+)-(\d+):/.exec(args.userMessage ?? "");
+			if (!match) throw new Error("historian did not receive a chunk");
+			const [, start, end] = match;
+			chunkEnd = Number(end);
+			producerStarted.resolve();
+			await publish.promise;
+			if (options.abortResult && args.signal?.aborted) {
+				return {
+					ok: false as const,
+					reason: "abort" as const,
+					error: "pi subagent aborted by caller",
+					durationMs: 1,
+				};
+			}
+			return {
+				ok: true as const,
+				assistantText: `<compartment start="${start}" end="${end}" title="Records reviewed"><p1>Compared the historical records and preserved the recent turns.</p1></compartment>`,
+				durationMs: 1,
+			};
+		},
+	);
 	registerPiContextHandler(
 		{
 			...fake.pi,
@@ -268,8 +282,32 @@ function fixture(
 		start,
 		producerStarted,
 		publish,
+		produce,
 		runner,
 		pass,
+		async startPublication() {
+			await pass();
+			expect(invoke).toHaveBeenCalledTimes(1);
+			const finished = awaitInFlightHistorians(sessionId);
+			start.resolve();
+			const outcome = await Promise.race([
+				producerStarted.promise.then(() => "model started"),
+				finished.then(() =>
+					log.mock.calls
+						.map(([, line]) => line)
+						.filter((line) => String(line).startsWith("historian")),
+				),
+			]);
+			expect(outcome).toBe("model started");
+			return { finished };
+		},
+		latestRun() {
+			return db
+				.prepare(
+					"SELECT status, failure_reason FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+				)
+				.get(sessionId);
+		},
 		changeBranch(change: BranchChange) {
 			if (!changeBranch) throw new Error("no live branch");
 			changeBranch(change);
@@ -425,29 +463,13 @@ for (const harness of ["pi", "omp"] as const) {
 				});
 				try {
 					if (headless) await f.arm();
-					await f.pass();
-					expect(f.invoke).toHaveBeenCalledTimes(1);
-					const finished = awaitInFlightHistorians(sessionId);
-					f.start.resolve();
-					const outcome = await Promise.race([
-						f.producerStarted.promise.then(() => "model started"),
-						finished.then(() =>
-							f.log.mock.calls
-								.map(([, line]) => line)
-								.filter((line) => String(line).startsWith("historian")),
-						),
-					]);
-					expect(outcome).toBe("model started");
+					const { finished } = await f.startPublication();
 					if (change === "shutdown") abortInFlightHistorians(sessionId);
 					else if (change !== "unchanged") f.changeBranch(change);
 					f.publish.resolve();
 					await finished;
 					const published = getCompartments(f.db, sessionId);
-					const run = f.db
-						.prepare(
-							"SELECT status, failure_reason FROM historian_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
-						)
-						.get(sessionId);
+					const run = f.latestRun();
 					if (change === "unchanged" || change === "move-result") {
 						expect(published).toHaveLength(1);
 						expect(run).toEqual({ status: "success", failure_reason: null });
@@ -472,3 +494,61 @@ for (const harness of ["pi", "omp"] as const) {
 		}
 	}
 }
+
+it("does not publish when tree navigation removes the stored summary anchor", async () => {
+	const f = fixture({ realPublisher: true, headless: false });
+	try {
+		appendCompartments(f.db, sessionId, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 2,
+				startMessageId: "entry-1",
+				endMessageId: "entry-2",
+				title: "Opening exchange",
+				content: "The assistant agreed to review the records.",
+				p1: "The assistant agreed to review the records.",
+			},
+		]);
+		const existing = getCompartments(f.db, sessionId);
+		const { finished } = await f.startPublication();
+		f.changeBranch("move");
+		f.publish.resolve();
+		await finished;
+		expect(getCompartments(f.db, sessionId)).toEqual(existing);
+		expect(getPendingPiCompactionMarkerState(f.db, sessionId)).toBeNull();
+		expect(f.latestRun()).toEqual({
+			status: "noop",
+			failure_reason: "live publication branch unavailable",
+		});
+	} finally {
+		await f.close();
+	}
+});
+
+it("does not count a historian failure when the producer returns abort during shutdown", async () => {
+	const f = fixture({
+		realPublisher: true,
+		headless: false,
+		abortResult: true,
+	});
+	try {
+		const { finished } = await f.startPublication();
+		const before = getHistorianFailureState(f.db, sessionId).failureCount;
+		abortInFlightHistorians(sessionId);
+		f.publish.resolve();
+		await finished;
+		expect(await f.produce.mock.results[0]?.value).toMatchObject({
+			ok: false,
+			reason: "abort",
+		});
+		expect(getHistorianFailureState(f.db, sessionId).failureCount).toBe(before);
+		expect(f.latestRun()).toEqual({
+			status: "noop",
+			failure_reason: "live publication branch unavailable",
+		});
+		expect(getCompartments(f.db, sessionId)).toEqual([]);
+	} finally {
+		await f.close();
+	}
+});
