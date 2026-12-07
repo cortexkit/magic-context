@@ -140,6 +140,7 @@ struct Rows {
 #[derive(Default)]
 struct Table {
     all: Multiset,
+    startup_rows: Multiset,
     cases: Vec<Rows>,
 }
 
@@ -260,6 +261,17 @@ impl Snapshot {
         capture: bool,
         phase: &str,
     ) -> Result<Self> {
+        Self::read_with_startup_rules(pair, level, names, capture, phase, None)
+    }
+
+    pub(super) fn read_with_startup_rules(
+        pair: &Pair,
+        level: Level,
+        names: &[Compared<'_>],
+        capture: bool,
+        phase: &str,
+        decision_cutoff: Option<u64>,
+    ) -> Result<Self> {
         let started = Instant::now();
         let mut tick = ScanTick {
             phase,
@@ -285,6 +297,7 @@ impl Snapshot {
                 capture,
                 owners,
                 documents: BTreeMap::new(),
+                decision_cutoff,
             };
             let mut inventory = tables(&conn, name, level)?;
             inventory.extend([
@@ -314,6 +327,14 @@ impl Snapshot {
 
     pub(super) fn same_all(&self, other: &Self, level: Level) -> Result<()> {
         self.compare(other, level, "all rows", |a, b| a.all == b.all)
+    }
+
+    /// Compare everything except the two projections independently checked
+    /// by the startup audit. Finish comparisons still include these rows.
+    pub(super) fn same_outside_startup(&self, other: &Self, level: Level) -> Result<()> {
+        self.compare(other, level, "rows outside startup maintenance", |a, b| {
+            a.all.without(&a.startup_rows) == b.all.without(&b.startup_rows)
+        })
     }
 
     pub(super) fn same_others(&self, case: usize, other: &Self, level: Level) -> Result<()> {
@@ -384,6 +405,7 @@ struct Scan<'a> {
     capture: bool,
     owners: Vec<Owners>,
     documents: BTreeMap<i64, Vec<usize>>,
+    decision_cutoff: Option<u64>,
 }
 
 impl Scan<'_> {
@@ -438,6 +460,11 @@ impl Scan<'_> {
         };
         let mut statement = conn.prepare(&sql)?;
         let count = statement.column_count();
+        let decision_at = if table == "view_decisions" && self.decision_cutoff.is_some() {
+            Some(statement.column_index("at_ms")?)
+        } else {
+            None
+        };
         let mut query = statement.query(params_from_iter(
             self.names.iter().take(flags).flat_map(|n| {
                 [
@@ -449,8 +476,8 @@ impl Scan<'_> {
             }),
         ))?;
         let mut result = Table {
-            all: Multiset::default(),
             cases: (0..self.names.len()).map(|_| Rows::default()).collect(),
+            ..Table::default()
         };
         let mut row_bytes = Vec::new();
         let mut chosen = Vec::new();
@@ -506,6 +533,20 @@ impl Scan<'_> {
             progress(row_bytes.len() as u64);
             let hash = Sha256::digest(&row_bytes).into();
             result.all.add(hash);
+            if let Some(cutoff) = self.decision_cutoff {
+                let expected_touch = if let Some(at) = decision_at {
+                    crate::store::read_unsigned::<u64>(row, at)? < cutoff
+                } else if matches!(rule, Scope::Metadata) {
+                    row.get_ref(0)?
+                        .as_str()?
+                        .starts_with(crate::agent_data::outgoing::PREFIX)
+                } else {
+                    false
+                };
+                if expected_touch {
+                    result.startup_rows.add(hash);
+                }
+            }
             for &(i, moved) in &chosen {
                 let case = &mut result.cases[i];
                 case.excluded.add(hash);

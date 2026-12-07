@@ -644,6 +644,9 @@ impl Store {
         let lease = lock_store(path, false)?;
         let connection = open_sessions_file(path)
             .map_err(|error| format!("store {}: {error}", path.display()))?;
+        #[cfg(test)]
+        let connection =
+            crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("store {}: {error}", path.display()))?;
@@ -1644,6 +1647,11 @@ impl Store {
                 }),
             )
             .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rehearsal_total_changes(&self) -> u64 {
+        self.lock().total_changes()
     }
 
     #[cfg(test)]

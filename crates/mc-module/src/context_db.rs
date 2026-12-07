@@ -413,6 +413,11 @@ impl ContextDb {
             .busy_timeout(CONTEXT_BUSY_TIMEOUT)
             .map_err(|error| error.to_string())?;
         let mut connection = connection;
+        #[cfg(test)]
+        if establish_wal {
+            connection =
+                crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
+        }
         let mut found = live_schema_version(&connection)
             .map_err(|error| format!("context.db {}: {error}", path.display()))?;
         // Only the foreground owner migrates; the background indexer waits

@@ -48,6 +48,19 @@ fn find(path: &Path) -> Option<Totals> {
     METERS.lock().unwrap().get(path).cloned()
 }
 
+/// The first startup write happens inside the store opener, before a
+/// returned Store or ContextDb can have its connection traced by a test.
+pub(crate) fn attach_on_open(mut conn: Connection, path: &Path) -> Connection {
+    if let Some(totals) = find(path) {
+        conn.trace_v2(
+            Events::SQLITE_TRACE_STMT | Events::SQLITE_TRACE_PROFILE,
+            Some(trace(totals, false)),
+        )
+        .expect("startup write trace");
+    }
+    conn
+}
+
 pub(crate) fn mover_hold(conn: &Connection, held: Duration) {
     if let Some(totals) = conn.path().and_then(|path| find(Path::new(path))) {
         let mut totals = totals.lock().unwrap();

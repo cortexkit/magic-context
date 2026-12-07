@@ -37,7 +37,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{handle, list, result_bytes, run_answer, MoveParams, Outcome, MOVE_CHECK, MOVE_RUN};
-use crate::agent_data::Journal;
 use crate::client::{Child, ClientError, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::module::Module;
@@ -57,6 +56,8 @@ mod fixture;
 mod fts;
 #[path = "rehearsal_selection.rs"]
 mod selection;
+#[path = "rehearsal_startup.rs"]
+mod startup;
 #[path = "rehearsal_timing.rs"]
 pub(crate) mod timing;
 
@@ -188,6 +189,7 @@ enum Control {
     OmittedMessage,
     CorruptPosting,
     ChangeDocument,
+    PruneFreshDecision,
 }
 
 struct SyntheticMove {
@@ -378,31 +380,6 @@ impl Router for PageRunner {
     }
     async fn report(&self, _: cortexkit_role_routing::report::ReportRequest) {
         panic!("rehearsal attempted to report model usage")
-    }
-}
-
-fn start(pair: &Pair, runner: PageRunner, repair: bool) -> Result<Module<PageRunner>> {
-    let db = ContextDb::open(&pair.context)?;
-    let store = Store::open(&pair.sessions)?;
-    let module = |db, journal| {
-        Module::with_journal(
-            runner,
-            Settings::default(),
-            Some(db),
-            Some(store),
-            journal,
-            false,
-        )
-    };
-    if repair {
-        Ok(crate::start::start(db, &pair.context, false, module)?)
-    } else {
-        let journal = pair
-            .journal
-            .clone()
-            .map(Journal::load)
-            .unwrap_or_else(Journal::in_memory);
-        Ok(module(db, Arc::new(journal)))
     }
 }
 
@@ -607,11 +584,16 @@ struct Finished {
     pair: Pair,
     runner: PageRunner,
     snapshot: Snapshot,
+    clock: u64,
 }
 
 impl Finished {
     fn restart(&self, level: Level) -> Result<()> {
-        drop(start(&self.pair, self.runner.clone(), true)?);
+        drop(startup::open_unchanged(
+            &self.pair,
+            self.runner.clone(),
+            self.clock,
+        )?);
         self.snapshot
             .same_all(
                 &Snapshot::read(&self.pair, level, &[], false, "restart")?,
@@ -622,7 +604,6 @@ impl Finished {
 }
 
 struct Case<'a> {
-    input: &'a Pair,
     baseline: &'a Pair,
     baseline_rows: &'a Snapshot,
     case_index: usize,
@@ -633,13 +614,13 @@ struct Case<'a> {
     coordinates: &'a [(u64, String)],
     control: Control,
     level: Level,
+    clock: u64,
     progress: &'a std::sync::mpsc::Sender<Progress>,
 }
 
 impl Case<'_> {
     async fn run(self, row: &mut ReportRow) -> Result<Option<Finished>> {
         let Self {
-            input,
             baseline,
             baseline_rows,
             case_index,
@@ -650,13 +631,13 @@ impl Case<'_> {
             coordinates,
             control,
             level,
+            clock,
             progress,
         } = self;
         case_step(progress, row, "copying the service stores", false)?;
-        let service = input.copy_to(&directory.join("service"))?;
+        let service = baseline.copy_to(&directory.join("service"))?;
         let page_runner = work.runner()?;
-        let mut module = start(&service, page_runner.clone(), false)?;
-        let meter = timing::Meter::for_path(&service.context);
+        let mut module = startup::open_unchanged(&service, page_runner.clone(), clock)?;
         let mut names = Compared {
             source: &chat.name,
             target: &work.target,
@@ -666,10 +647,15 @@ impl Case<'_> {
         };
 
         case_step(progress, row, "move.check on the untouched copy", false)?;
+        let meter = timing::Meter::for_path(&service.context);
         let started = Instant::now();
         let check = settle(&module, MOVE_CHECK, &work.params).await?;
         row.check_ms = millis(started.elapsed());
         row.check = summarize_check(&check)?;
+        if meter.result().0 != 0 {
+            return Err("move.check wrote to the stores".into());
+        }
+        drop(meter);
         let mut summary = None;
         if row.check["code"] != "ok" {
             let obstacles = row.check["obstacles"].as_object();
@@ -693,9 +679,6 @@ impl Case<'_> {
                 let after = Snapshot::read(&service, level, &[], false, "refused check")?;
                 row.service_scan = Some(after.audit.clone());
                 baseline_rows.same_all(&after, level)?;
-                if meter.result().0 != 0 {
-                    return Err("move.check wrote on refusal".into());
-                }
                 return Ok(None);
             }
         }
@@ -714,7 +697,7 @@ impl Case<'_> {
             // Fork only after publication closes, so both movers start with
             // the same stored values without normalizing away any column.
             let reference = service.copy_to(&reference_path)?;
-            module = start(&service, page_runner.clone(), false)?;
+            module = startup::open_unchanged(&service, page_runner.clone(), clock)?;
             names.placeholder = true;
             case_step(
                 progress,
@@ -723,9 +706,13 @@ impl Case<'_> {
                 false,
             )?;
             let started = Instant::now();
+            let meter = timing::Meter::for_path(&service.context);
             row.prepared_check =
                 summarize_check(&settle(&module, MOVE_CHECK, &work.params).await?)?;
             row.prepared_check_ms = Some(millis(started.elapsed()));
+            if meter.result().0 != 0 {
+                return Err("prepared move.check wrote to the stores".into());
+            }
             if row.prepared_check["code"] != "ok" {
                 return Err("move.check did not pass after placeholder publication".into());
             }
@@ -734,13 +721,11 @@ impl Case<'_> {
         } else {
             case_step(progress, row, "copying the reference stores", false)?;
             row.wrap_up = "stored";
-            input.copy_to(&reference_path)?
+            baseline.copy_to(&reference_path)?
         };
-        if meter.result().0 != 0 {
-            return Err("move.check wrote to the stores".into());
-        }
 
         case_step(progress, row, "move.run through the service", false)?;
+        let meter = timing::Meter::for_path(&service.context);
         let started = Instant::now();
         let moved = settle(&module, MOVE_RUN, &work.params)
             .await?
@@ -778,6 +763,18 @@ impl Case<'_> {
             );
         }
         drop(module);
+        drop(meter);
+        case_step(
+            progress,
+            row,
+            "checking for startup writes after move.run",
+            false,
+        )?;
+        drop(startup::open_unchanged(
+            &service,
+            page_runner.clone(),
+            clock,
+        )?);
 
         case_step(
             progress,
@@ -861,6 +858,7 @@ impl Case<'_> {
                     pair: service.copy_to(path)?,
                     runner: page_runner,
                     snapshot: service_rows,
+                    clock,
                 })
             })
             .transpose()
@@ -876,6 +874,8 @@ struct Report {
     pairs_covered: BTreeSet<(String, String)>,
     pairs_not_covered: BTreeSet<(String, String)>,
     startup: &'static str,
+    startup_maintenance: Option<startup::Audit>,
+    refusals: BTreeMap<String, BTreeMap<String, usize>>,
     rows: Vec<ReportRow>,
 }
 
@@ -900,6 +900,7 @@ impl Report {
             }
         );
         println!("census: {}", serde_json::to_string(&self.census)?);
+        println!("refusals: {}", serde_json::to_string(&self.refusals)?);
         println!(
             "covered: {:?}; not covered: {:?}; startup: {}",
             self.pairs_covered, self.pairs_not_covered, self.startup
@@ -1035,11 +1036,17 @@ async fn rehearse(
         input_scan: Audit::default(),
         census,
         startup: "not_run",
+        startup_maintenance: None,
+        refusals: BTreeMap::new(),
         pairs_covered: BTreeSet::new(),
         pairs_not_covered: all_pairs,
         rows: Vec::new(),
     };
     let mut rotation = BTreeMap::<&str, usize>::new();
+    let quota = match &select {
+        Select::Pick(n, _) => Some(*n),
+        Select::Chats(_) => None,
+    };
     let mut planned = Vec::new();
     let mut compare_cases = Vec::new();
     for chat in selection::picks(&chats, select) {
@@ -1087,9 +1094,24 @@ async fn rehearse(
         })
         .collect();
     report.save(output)?;
-    progress.send(Progress::Scan("reading the one input digest"))?;
-    let baseline_rows = Snapshot::read(&baseline, level, &compare_cases, false, "input")?;
+    progress.send(Progress::Scan(
+        "auditing startup and reading the normalized input digest",
+    ))?;
+    let clock = crate::app_read::now_ms();
+    let (maintenance, baseline_rows) = startup::normalize(
+        &baseline,
+        startup::runner(),
+        level,
+        &compare_cases,
+        clock,
+        |pair| fixture::apply_startup_control(control, pair),
+    )?;
     report.input_scan = baseline_rows.audit.clone();
+    println!(
+        "startup maintenance: {}",
+        serde_json::to_string(&maintenance)?
+    );
+    report.startup_maintenance = Some(maintenance);
     report.save(output)?;
     println!(
         "report: {}; input_scan={}",
@@ -1098,8 +1120,20 @@ async fn rehearse(
     );
     let restart_copy = output.join("restart-copy");
     let mut finished: Option<Finished> = None;
+    let mut moved_chats = BTreeSet::new();
+    let mut moved_by_harness = BTreeMap::<&str, usize>::new();
     let result: Result<()> = async {
         for (number, (chat, mut row, index)) in planned.into_iter().enumerate() {
+            if quota.is_some_and(|n| {
+                moved_by_harness
+                    .get(chat.name.harness.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    >= n
+            }) && !moved_chats.contains(&chat.name)
+            {
+                continue;
+            }
             println!(
                 "{}/{} start target={} step={}",
                 row.harness,
@@ -1120,7 +1154,6 @@ async fn rehearse(
                 let coordinates = selection::coordinates(&baseline, chat)?;
                 let work = SyntheticMove::new(chat, &coordinates, &row.target, number, control)?;
                 Case {
-                    input: &input,
                     baseline: &baseline,
                     baseline_rows: &baseline_rows,
                     case_index,
@@ -1131,12 +1164,26 @@ async fn rehearse(
                     coordinates: &coordinates,
                     control,
                     level,
+                    clock,
                     progress: &progress,
                 }
                 .run(&mut row)
                 .await
             }
             .await;
+            if let Some(obstacles) = row.check["obstacles"].as_object() {
+                let refusals = report.refusals.entry(row.harness.clone()).or_default();
+                for code in obstacles.keys() {
+                    *refusals.entry(code.clone()).or_default() += 1;
+                }
+            } else if let Some(code) = row.check["code"].as_str().filter(|code| *code != "ok") {
+                *report
+                    .refusals
+                    .entry(row.harness.clone())
+                    .or_default()
+                    .entry(code.to_owned())
+                    .or_default() += 1;
+            }
             if row.comparison == "several_uncovered_ranges" {
                 let group = report.census.get_mut(&row.harness).expect("known harness");
                 *group.skips.entry("several_uncovered_ranges").or_default() += 1;
@@ -1148,6 +1195,9 @@ async fn rehearse(
                 row.failure_phase = None;
             }
             if row.comparison == "equal" {
+                if moved_chats.insert(chat.name.clone()) {
+                    *moved_by_harness.entry(&chat.name.harness).or_default() += 1;
+                }
                 let pair = (chat.name.harness.clone(), row.target.clone());
                 report.pairs_not_covered.remove(&pair);
                 report.pairs_covered.insert(pair);

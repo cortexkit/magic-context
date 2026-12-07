@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_data::journal::{Moving, MovingState};
+use crate::agent_data::journal::{Journal, Moving, MovingState};
 use crate::move_in::tests::memory_scan_measurement::{
     seed_other_search_chunk, seed_search_rows_for,
 };
@@ -17,6 +17,7 @@ const FIRST_WRAP: (&str, &str) = ("opencode2", "fixture-first-wrap");
 const NO_ROWS: (&str, &str) = ("pi", "fixture-no-rows");
 const GAP: (&str, &str) = ("pi", "fixture-coordinate-gap");
 const NO_TIP: (&str, &str) = ("pi", "fixture-tip-disagrees");
+const REFUSED_FIRST: (&str, &str) = ("pi", "fixture-adjacent-summary-end");
 
 fn name((h, s): (&str, &str)) -> Name {
     Name::new(h, s)
@@ -78,7 +79,20 @@ pub(super) fn apply_control(
                 )?;
             }
         }
-        Control::None | Control::OmittedMessage => {}
+        Control::None | Control::OmittedMessage | Control::PruneFreshDecision => {}
+    }
+    Ok(())
+}
+
+pub(super) fn apply_startup_control(control: Control, pair: &Pair) -> Result<()> {
+    if control == Control::PruneFreshDecision {
+        let rows = Connection::open(&pair.sessions)?.execute(
+            "DELETE FROM view_decisions WHERE harness=?1 AND session=?2 AND view_version=2",
+            params![LARGE.0, LARGE.1],
+        )?;
+        if rows != 1 {
+            return Err("fresh decision control did not remove its row".into());
+        }
     }
     Ok(())
 }
@@ -104,6 +118,7 @@ fn populate(dir: &Path) -> Result<Pair> {
         (NO_ROWS, 0, &[][..]),
         (GAP, 4, &[][..]),
         (NO_TIP, 4, &[][..]),
+        (REFUSED_FIRST, 130, &[(1, 12)][..]),
     ] {
         let (harness, id) = chat;
         let key = SessionRef::new(target_runner(harness).unwrap(), harness, id);
@@ -134,7 +149,14 @@ fn populate(dir: &Path) -> Result<Pair> {
                 start_message: *first,
                 end_message: *last,
                 start_message_id: format!("s{first}"),
-                end_message_id: format!("s{last}"),
+                end_message_id: format!(
+                    "s{}",
+                    if chat == REFUSED_FIRST {
+                        last - 1
+                    } else {
+                        *last
+                    }
+                ),
                 title: "fixture title".into(),
                 content: "fixture summary".into(),
                 p1: Some("fixture summary".into()),
@@ -161,6 +183,36 @@ fn populate(dir: &Path) -> Result<Pair> {
     crate::retire::tests::fixture_tests::seed_row(&conn, "notes", LARGE.1, LARGE.0, 1)?;
     conn.execute("INSERT INTO session_meta_chunks(session_id,column_name,chunk,body) VALUES (?1,'column','0',X'00'),(?1,'column','1',X'01')", [LARGE.1])?;
     conn.execute("INSERT INTO retire_chats(session,agent_id,state,state_at) VALUES (?1,'fixture-agent','deleted',1)", [RETIRED.1])?;
+    journal
+        .change(|data| {
+            for id in [
+                "fixture-outgoing-new",
+                "fixture-outgoing-repaired",
+                RETIRED.1,
+            ] {
+                let harness = if id == RETIRED.1 { RETIRED.0 } else { "pi" };
+                data.session_mut("thalamus-harness", harness, id).moving = Some(Moving {
+                    cut: "fixture-freeze".into(),
+                    state: MovingState::Frozen,
+                });
+            }
+        })
+        .map_err(|_| "could not write outgoing fixture journal")?;
+    for id in ["fixture-outgoing-repaired", "fixture-outgoing-stale"] {
+        conn.execute("INSERT INTO schema_migrations_meta(key,value) VALUES (?1,'{\"version\":1,\"cut\":\"stale\"}')",
+            [crate::agent_data::outgoing::key("pi",id)])?;
+    }
+    let decisions = Connection::open(&sessions)?;
+    let now = crate::app_read::now_ms();
+    let retention = crate::store::VIEW_DECISION_RETENTION_MS;
+    for (version, at_ms) in [
+        (1, now.saturating_sub(retention * 2)),
+        (2, now - retention / 2),
+    ] {
+        decisions.execute("INSERT INTO view_decisions(runner,harness,session,view_version,at_ms,record) VALUES ('thalamus-harness',?1,?2,?3,?4,'{}')",
+            params![LARGE.0,LARGE.1,version,crate::store::bind_unsigned(at_ms)?])?;
+    }
+    drop(decisions);
     drop(conn);
     drop(db);
     drop(store);
@@ -274,6 +326,7 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
             "missing" => Control::OmittedMessage,
             "posting" => Control::CorruptPosting,
             "document" => Control::ChangeDocument,
+            "startup-prune-fresh" => Control::PruneFreshDecision,
             _ => return Err("unrecognized MC_SWITCH_FIXTURE_RED control".into()),
         };
         return run(
@@ -313,7 +366,7 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
     };
     let selected = pick();
     assert_eq!(selected, pick());
-    for largest in [LARGE, TAIL, CLAUDE, BROCA] {
+    for largest in [LARGE, REFUSED_FIRST, CLAUDE, BROCA] {
         assert!(selected.contains(&&name(largest)));
     }
     for unverifiable in [NO_ROWS, GAP, NO_TIP] {
@@ -330,6 +383,20 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
         Level::Postings,
     )?;
     assert_eq!(report.startup, "unchanged");
+    let startup = report.startup_maintenance.as_ref().unwrap();
+    assert_eq!(startup.rows[0].removed, 1);
+    assert_eq!(startup.rows[0].remaining, 1);
+    assert_eq!(
+        (
+            startup.rows[1].inserted,
+            startup.rows[1].updated,
+            startup.rows[1].removed,
+            startup.rows[1].remaining
+        ),
+        (1, 1, 1, 2)
+    );
+    assert!(startup.longest_hold_ms > 0.0);
+    assert_eq!(report.census["pi"].adjacent_summary_end, 1);
     for chat in [LARGE, TAIL, CLAUDE, BROCA, FIRST_WRAP] {
         assert!(rows_for(&report, chat).next().is_some());
         for row in rows_for(&report, chat) {
@@ -388,6 +455,10 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
             Control::ChangeDocument,
             "other rows differ in context.message_history_fts",
         ),
+        (
+            Control::PruneFreshDecision,
+            "rows outside startup maintenance differ in sessions.view_decisions",
+        ),
     ] {
         let result = run(
             from_fixture(&pair, &scratch)?,
@@ -422,5 +493,75 @@ fn harness_switch_rehearsal_generated_stores_and_red_controls() -> Result<()> {
         Level::Postings,
     )?;
     assert!(!output.path().join("restart-copy").exists());
+    Ok(())
+}
+
+#[test]
+fn harness_switch_rehearsal_retries_refused_candidates_and_audits_first_start() -> Result<()> {
+    std::fs::create_dir_all(scratch_root())?;
+    let scratch = scratch_root().canonicalize()?;
+    let fixture = tempfile::tempdir_in(&scratch)?;
+    let input = populate(fixture.path())?;
+    let output = tempfile::tempdir_in(&scratch)?;
+    let first = input.copy_to(&output.path().join("first-start"))?;
+    let clock = crate::app_read::now_ms();
+    let (audit, second) = startup::rehearse_pair(first, Level::Content, clock)?;
+    assert_eq!(audit.rows[0].removed, 1);
+    assert_eq!(
+        (
+            audit.rows[1].inserted,
+            audit.rows[1].updated,
+            audit.rows[1].removed
+        ),
+        (1, 1, 1)
+    );
+    assert!(audit.longest_hold_ms > 0.0);
+    second?;
+
+    let absent = Pair {
+        context: input.context.clone(),
+        sessions: input.sessions.clone(),
+        journal: None,
+    }
+    .copy_to(&output.path().join("start-without-journal"))?;
+    let (audit, second) = startup::rehearse_pair(absent, Level::Content, clock)?;
+    second?;
+    assert!(!audit.journal_copy);
+    assert_eq!(
+        (
+            audit.rows[1].inserted,
+            audit.rows[1].updated,
+            audit.rows[1].removed,
+            audit.rows[1].remaining
+        ),
+        (0, 0, 2, 0)
+    );
+
+    let report = run(
+        from_fixture(&input, &scratch)?,
+        output.path(),
+        Select::Pick(1, 1207),
+        targets(Some("runner"))?,
+        Control::None,
+        Level::Content,
+    )?;
+    let first = rows_for(&report, REFUSED_FIRST)
+        .next()
+        .expect("largest candidate was tried");
+    assert_eq!(first.check["obstacles"]["ordinal_mismatch"], 1);
+    assert_eq!(first.check["obstacles"][WRAPUP_REQUIRED], 117);
+    assert!(first.run.is_null());
+    assert!(first.prepared_check.is_null());
+    assert_eq!(first.comparison, "not_run");
+    let pi: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|row| row.harness == "pi")
+        .collect();
+    assert_eq!(pi.first().unwrap().chat, name(REFUSED_FIRST).short());
+    assert_eq!(pi.last().unwrap().comparison, "equal");
+    assert!(pi.len() <= 10);
+    assert_eq!(pi.iter().filter(|row| row.comparison == "equal").count(), 1);
+    assert_eq!(report.refusals["pi"]["ordinal_mismatch"], 1);
     Ok(())
 }

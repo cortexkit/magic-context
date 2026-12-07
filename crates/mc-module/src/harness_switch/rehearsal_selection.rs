@@ -8,6 +8,7 @@ use super::{read_db, Pair, Result};
 use crate::rehearsal_test_support::guarded_copy;
 
 const DEFAULT_SEED: u64 = 1207;
+const MAX_CANDIDATES: usize = 10;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Name {
@@ -54,8 +55,8 @@ impl Select {
                 let n = pick
                     .parse()
                     .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or("MC_SWITCH_PICK must be positive")?;
+                    .filter(|n| (1..=MAX_CANDIDATES).contains(n))
+                    .ok_or("MC_SWITCH_PICK must be from 1 through 10")?;
                 let seed = env("MC_SWITCH_SEED")
                     .map(|raw| raw.parse())
                     .transpose()
@@ -72,6 +73,7 @@ impl Select {
 pub(super) struct Census {
     pub total: usize,
     pub eligible: usize,
+    pub adjacent_summary_end: usize,
     pub skips: BTreeMap<&'static str, usize>,
 }
 
@@ -117,6 +119,17 @@ pub(super) fn census(pair: &Pair) -> Result<(BTreeMap<Name, Chat>, BTreeMap<Stri
         })?
         .collect::<rusqlite::Result<_>>()?;
     names.extend(summaries.keys().cloned());
+    // Use observed source coordinates, not summary endpoints as evidence
+    // for themselves. Count each chat once even if several summaries match.
+    let adjacent = self::names(
+        &c,
+        "SELECT DISTINCT c.harness,c.session_id FROM compartments c
+        WHERE c.end_message > 1 AND c.end_message_id IS NOT NULL AND c.end_message_id <> ''
+          AND EXISTS (SELECT 1 FROM message_history_source m WHERE m.harness=c.harness
+                       AND m.session_id=c.session_id AND m.message_id=c.end_message_id
+                       AND m.message_ordinal=c.end_message-1)",
+    )?;
+    names.extend(adjacent.iter().cloned());
     let mut holders = BTreeMap::<String, usize>::new();
     for name in &names {
         *holders.entry(name.session.clone()).or_default() += 1;
@@ -141,6 +154,7 @@ pub(super) fn census(pair: &Pair) -> Result<(BTreeMap<Name, Chat>, BTreeMap<Stri
         };
         let group = groups.entry(name.harness.clone()).or_default();
         group.total += 1;
+        group.adjacent_summary_end += usize::from(adjacent.contains(&name));
         match runner {
             Ok(_) => group.eligible += 1,
             Err(reason) => *group.skips.entry(reason).or_default() += 1,
@@ -253,7 +267,7 @@ pub(super) fn picks(chats: &BTreeMap<Name, Chat>, select: Select) -> Vec<&Chat> 
                     sha.update(chat.name.session.as_bytes());
                     sha.finalize()
                 });
-                selected.extend(group.into_iter().take(n));
+                selected.extend(group.into_iter().take(MAX_CANDIDATES.saturating_sub(n)));
             }
             selected
         }

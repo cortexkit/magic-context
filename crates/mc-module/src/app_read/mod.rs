@@ -1544,6 +1544,19 @@ thread_local! {
     static FROZEN_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// Scope the existing test clock to synchronous work on the caller's thread.
+#[cfg(test)]
+pub(crate) fn with_frozen_now<T>(now: u64, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FROZEN_NOW_MS.with(|clock| clock.set(self.0));
+        }
+    }
+    let _restore = Restore(FROZEN_NOW_MS.with(|clock| clock.replace(Some(now))));
+    work()
+}
+
 pub(crate) fn now_ms() -> u64 {
     #[cfg(test)]
     if let Some(frozen) = FROZEN_NOW_MS.with(std::cell::Cell::get) {
