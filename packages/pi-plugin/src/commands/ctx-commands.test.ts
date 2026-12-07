@@ -1613,6 +1613,76 @@ describe("Pi Magic Context commands", () => {
 		}
 	});
 
+	it.each([
+		"journal and notifications",
+		"footer",
+	] as const)("keeps detached recomp out of the current session's %s after a switch", async (surface) => {
+		const sessionId = `ses-recomp-source-${surface}`;
+		const db = createDb();
+		const { pi, handlers, sent } = createMockPi();
+		const runStarted = deferred();
+		const releaseRun = deferred();
+		let activeSessionId = sessionId;
+		const ctx = createCtx(sessionId);
+		const notifications: string[] = [];
+		const footer: { sessionId: string; text: string }[] = [];
+		ctx.mode = "rpc";
+		ctx.ui.notify = (text) => notifications.push(text);
+		ctx.ui.setStatus = (_key, text) => {
+			footer.push({ sessionId: activeSessionId, text });
+		};
+		ctx.sessionManager.getSessionId = () => activeSessionId;
+		registerCtxRecompCommand(pi as never, {
+			db,
+			runner: {
+				run: async ({ userMessage }) => {
+					runStarted.resolve();
+					await releaseRun.promise;
+					return {
+						ok: true,
+						assistantText: validCompartmentForPrompt(userMessage),
+						durationMs: 1,
+						cost: 0,
+					};
+				},
+			},
+			historianModel: "anthropic/claude",
+			historianChunkTokens: 10_000,
+			memoryEnabled: false,
+			autoPromote: false,
+		});
+		try {
+			const command = handlers.get("ctx-recomp")!;
+			await command("", ctx);
+			await command("", ctx);
+			await runStarted.promise;
+			expect(sent.at(-1)?.data.text).toContain("Recomp started");
+			expect(footer.at(-1)?.text).toEndWith(" · recomp");
+			sent.length = 0;
+			notifications.length = 0;
+			footer.length = 0;
+			// A fork can share the entire verified prefix with the source.
+			// Keep the branch contents and change only the active session id.
+			activeSessionId = `${sessionId}-destination`;
+			releaseRun.resolve();
+			await awaitInFlightRecomps(sessionId);
+			expect(getCompartments(db, sessionId)).toHaveLength(1);
+			expect(getCompartments(db, activeSessionId)).toEqual([]);
+			if (surface === "footer") {
+				expect(footer).toEqual([]);
+			} else {
+				expect(sent).toEqual([]);
+				expect(notifications).toEqual([]);
+			}
+		} finally {
+			releaseRun.resolve();
+			await awaitInFlightRecomps(sessionId);
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
 	it("fences /ctx-recomp side effects when an aborted runner settles late", async () => {
 		const sessionId = "ses-recomp-late";
 		const db = createDb();

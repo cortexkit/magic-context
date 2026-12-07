@@ -223,6 +223,22 @@ export function registerCtxRecompCommand(
 				readMessages: () => snapshot.rawMessages,
 			} satisfies RawMessageProvider;
 
+			// The command context can follow a session switch while the rebuild
+			// still belongs to the session that supplied its snapshot.
+			const loggedStatusSkips = new Set<string | undefined>();
+			const canShowStatus = () => {
+				const activeSessionId = resolveSessionId(ctx);
+				if (activeSessionId === sessionId) return true;
+				if (!loggedStatusSkips.has(activeSessionId)) {
+					loggedStatusSkips.add(activeSessionId);
+					sessionLog(
+						sessionId,
+						`/ctx-recomp: status not shown (rebuild session=${sessionId}, current session=${activeSessionId ?? "unknown"})`,
+					);
+				}
+				return false;
+			};
+
 			// Detached: the recomp runs in the background so the Pi REPL stays
 			// responsive (parity with OpenCode's `void runManagedRecomp`). The
 			// command handler returns right after this call. Provider registration,
@@ -231,13 +247,20 @@ export function registerCtxRecompCommand(
 			spawnPiRecompRun({
 				sessionId,
 				provider,
-				onStatusChange: () =>
+				onStatusChange: () => {
+					if (!canShowStatus()) return;
 					updateStatusLine(ctx, {
 						db: currentDeps.db,
 						projectIdentity: cwd,
-					}),
+					});
+				},
 				work: async (signal) => {
-					const detachedSendStatus = createCtxStatusSender(pi, ctx, signal);
+					const detachedSendStatus = createCtxStatusSender(
+						pi,
+						ctx,
+						signal,
+						canShowStatus,
+					);
 					const result = await executeContextRecompWithResult(
 						{
 							client: createPiHistorianClient({

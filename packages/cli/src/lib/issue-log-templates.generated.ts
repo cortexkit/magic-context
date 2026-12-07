@@ -1677,6 +1677,8 @@ const TEMPLATE_DATA = [
 "[magic-context] slow write transaction: site=clear-session held=\x01ms",
 "channelNudgeAccounting abandoned: work budget exhausted elapsed=\x01ms",
 "historian publish stage: stage=embeddings status=failed elapsed=\x01ms",
+"/ctx-recomp: status not shown (rebuild session=\x01, current session=\x01)\x020s,1s",
+"/ctx-recomp: status not shown (rebuild session=\x01, current session=\x01)\x021s",
 "proactive thinking strip: busting pass froze thinking of \x01 entry [\x01]",
 "[dreamer] maintain-docs protected-region enforcement failed for \x01: \x01",
 "[magic-context] conflict-warning: Desktop state file not found at \x01",

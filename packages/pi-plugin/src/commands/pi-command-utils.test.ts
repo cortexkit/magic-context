@@ -366,4 +366,41 @@ describe("ctx-status entries", () => {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(notifications).toBe(0);
 	});
+
+	it.each([
+		"no-op",
+		"failed",
+	] as const)("suppresses the fallback notification when a %s dialog settles after a session switch", async (outcome) => {
+		const skipped: string[] = [];
+		const notifications: string[] = [];
+		const entries: unknown[] = [];
+		let activeSession = "source";
+		const { promise, resolve, reject } = Promise.withResolvers<undefined>();
+		const ctx = {
+			mode: "rpc",
+			ui: {
+				custom: () => promise,
+				notify: (text: string) => notifications.push(text),
+			},
+		};
+		sendCtxStatusMessage(
+			{ appendEntry: (_type, data) => entries.push(data) },
+			{ title: "/ctx-recomp", text: "Complete", level: "success" },
+			undefined,
+			ctx as never,
+			undefined,
+			() => {
+				if (activeSession === "source") return true;
+				skipped.push(activeSession);
+				return false;
+			},
+		);
+		expect(entries).toHaveLength(1);
+		activeSession = "destination";
+		if (outcome === "failed") reject(new Error("unsupported"));
+		else resolve(undefined);
+		await new Promise((done) => setTimeout(done, 0));
+		expect(notifications).toEqual([]);
+		expect(skipped).toEqual(["destination"]);
+	});
 });
