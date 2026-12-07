@@ -103,12 +103,23 @@ pub(crate) fn hash_ok(hash: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// A version range, quoted when it is one, described otherwise.
+/// A version range, quoted only when it is plain: within the length cap,
+/// valid, with no pre-release or build part and no whitespace around it,
+/// so a range a pack's author wrote can't carry words into a reason a
+/// person may read. Any other range is described.
 fn range_text(range: &str) -> String {
-    if range.len() <= MAX_VERSION_BYTES && semver::VersionReq::parse(range).is_ok() {
+    let plain = range.len() <= MAX_VERSION_BYTES
+        && range.trim() == range
+        && !range.contains('+')
+        && semver::VersionReq::parse(range).is_ok_and(|req| {
+            req.comparators
+                .iter()
+                .all(|comparator| comparator.pre.is_empty())
+        });
+    if plain {
         range.to_owned()
     } else {
-        format!("a version range of {} bytes that is not valid", range.len())
+        "a version range this module does not show".to_owned()
     }
 }
 
