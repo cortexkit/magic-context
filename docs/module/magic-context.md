@@ -133,6 +133,8 @@ Some features depend on the session, not the platform:
 
 The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
 
+On macOS, Magic Context asks the drive to flush its cache when it checkpoints the write-ahead logs for `context.db` and `sessions.db` and when SQLite writes a new log header after a restart. This protects checkpoints and log restarts against power loss when the flush reaches the disk, but recent writes can still be lost: `context.db` normally does not sync every commit, and `sessions.db` syncs each commit without asking the drive to flush its cache.
+
 **Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
 
 **What needs your approval.**

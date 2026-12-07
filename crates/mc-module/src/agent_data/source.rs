@@ -1101,7 +1101,7 @@ pub(crate) async fn blocking_store_task<T: Send + 'static>(
 /// it, or a power loss could leave facts reserved under a cut the journal
 /// says was aborted.
 pub(crate) fn connect(db: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(
+    let conn = crate::sqlite_checkpoint::open_context(
         db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )

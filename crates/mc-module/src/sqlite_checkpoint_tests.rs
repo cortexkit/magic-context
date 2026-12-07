@@ -1,0 +1,183 @@
+use std::path::Path;
+
+use super::{assert_readback, checkpoint_pragma_statements, StoreFile};
+use crate::context_db::ContextDb;
+
+#[test]
+fn checkpoint_policy_adds_exactly_one_statement_on_macos_and_none_elsewhere() {
+    for store in [StoreFile::Context, StoreFile::Sessions] {
+        assert_eq!(
+            checkpoint_pragma_statements("macos", store),
+            ["PRAGMA checkpoint_fullfsync=ON;"]
+        );
+        for os in ["linux", "windows", "freebsd", "ios"] {
+            assert!(checkpoint_pragma_statements(os, store).is_empty(), "{os}");
+        }
+    }
+}
+
+#[test]
+fn checkpoint_flush_readback_for_context_openers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let created = ContextDb::create(&path).unwrap();
+    created.with_connection(|conn| assert_readback(conn, "new foreground context store"));
+    drop(created);
+
+    for (name, open) in [
+        (
+            "foreground context store",
+            ContextDb::open as fn(&Path) -> _,
+        ),
+        ("search indexer context store", ContextDb::open_background),
+        ("offline move context store", ContextDb::open_for_move),
+    ] {
+        let db = open(&path).unwrap();
+        db.with_connection(|conn| assert_readback(conn, name));
+    }
+
+    let agent_data = crate::agent_data::source::connect(&path).unwrap();
+    assert_readback(&agent_data, "agent-data context writer");
+}
+
+fn closing(bytes: &[u8], open: usize, left: u8, right: u8) -> usize {
+    let mut depth = 1;
+    open + 1
+        + bytes[open + 1..]
+            .iter()
+            .position(|byte| {
+                if *byte == left {
+                    depth += 1;
+                } else if *byte == right {
+                    depth -= 1;
+                }
+                depth == 0
+            })
+            .expect("balanced source delimiter")
+}
+
+fn production_source(
+    source: &str,
+    strings_comments: &regex::Regex,
+    test_items: &regex::Regex,
+) -> String {
+    let mut code = source.as_bytes().to_owned();
+    let blank = |bytes: &mut [u8]| {
+        for byte in bytes {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    };
+    for token in strings_comments.find_iter(source) {
+        blank(&mut code[token.range()]);
+    }
+    let masked = std::str::from_utf8(&code).unwrap();
+    let ranges: Vec<_> = test_items
+        .find_iter(masked)
+        .map(|item| {
+            let end = item.end() - 1;
+            item.start()..=if code[end] == b'{' {
+                closing(&code, end, b'{', b'}')
+            } else {
+                end
+            }
+        })
+        .collect();
+    for range in ranges {
+        blank(&mut code[range]);
+    }
+    String::from_utf8(code).unwrap()
+}
+
+fn fixture_source(path: &str) -> bool {
+    let path = Path::new(path);
+    let test_name = |name: &str| {
+        matches!(name, "test" | "tests" | "test_support")
+            || name.ends_with("_tests")
+            || name.ends_with("-tests")
+            || name.starts_with("test_")
+    };
+    if path
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .is_some_and(test_name)
+        || path
+            .parent()
+            .unwrap()
+            .components()
+            .any(|part| part.as_os_str().to_str().is_some_and(test_name))
+    {
+        return true;
+    }
+    // These sources are imported only from test-only module declarations.
+    matches!(
+        path.to_str().unwrap(),
+        "context_db_creation_probe.rs"
+            | "store_commit_probe.rs"
+            | "legacy_projects/r2_joins_perf.rs"
+            | "move_in/finished_store_pin.rs"
+            | "retire/metadata_test_guard.rs"
+    )
+}
+
+#[test]
+fn checkpoint_policy_is_the_only_raw_writable_open_for_existing_stores() {
+    use regex::Regex;
+    let text = Regex::new(r####"(?s)r###".*?"###|r##".*?"##|r#".*?"#|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|//[^\n]*|/\*.*?\*/"####).unwrap();
+    let test_items = Regex::new(r"(?m)^\s*#\[cfg\(test\)\]\s*(?:#\[[^\]\n]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl)\b[^;{]*[;{]").unwrap();
+    let open = Regex::new(r"\b(\w+)\s*::\s*open(?:_with_flags(?:_and_vfs)?)?\s*\(").unwrap();
+    let alias =
+        Regex::new(r"\bConnection\s+as\s+(\w+)|\btype\s+(\w+)\s*=\s*(?:rusqlite::)?Connection\s*;")
+            .unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut directories = vec![root.clone()];
+    let mut actual = Vec::new();
+    while let Some(dir) = directories.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                if fixture_source(&relative) {
+                    continue;
+                }
+                let source = crate::embedded_text_tests::source_text(&path);
+                let code = production_source(&source, &text, &test_items);
+                let aliases: Vec<_> = alias
+                    .captures_iter(&code)
+                    .map(|name| name.get(1).or_else(|| name.get(2)).unwrap().as_str())
+                    .collect();
+                for call in open.captures_iter(&code) {
+                    if &call[1] != "Connection" && !aliases.contains(&&call[1]) {
+                        continue;
+                    }
+                    let starts = call.get(0).unwrap();
+                    let end = closing(code.as_bytes(), starts.end() - 1, b'(', b')');
+                    let expression = &code[starts.start()..=end];
+                    if expression.contains("OpenFlags::SQLITE_OPEN_READ_ONLY") {
+                        continue;
+                    }
+                    let compact: String = expression
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .collect();
+                    actual.push(format!("{relative}: {compact}"));
+                }
+            }
+        }
+    }
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        ["sqlite_checkpoint.rs: Connection::open_with_flags(path,flags)"],
+        "On-disk writers must open through sqlite_checkpoint"
+    );
+}

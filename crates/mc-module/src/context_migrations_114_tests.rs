@@ -3,6 +3,20 @@
 use super::*;
 use crate::context_db::{live_schema_version, ContextDb, FRESH_SCHEMA};
 
+#[test]
+fn checkpoint_flush_readback_for_context_schema_rollback_openers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    drop(ContextDb::create(&path).unwrap());
+    let writer = open_rollback_store(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    crate::sqlite_checkpoint::assert_readback(&writer, "context schema rollback writer");
+    let reader = open_rollback_store(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let checkpoint_fullfsync: i32 = reader
+        .pragma_query_one(None, "checkpoint_fullfsync")
+        .unwrap();
+    assert_eq!(checkpoint_fullfsync, 0, "read-only rollback preflight");
+}
+
 /// A store at schema version 113, made as the module made one before
 /// migration 114.
 pub(crate) fn store_at_113(path: &std::path::Path) -> Connection {

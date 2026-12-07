@@ -149,6 +149,7 @@ pub mod search_write_timing;
 pub mod serving_lock;
 pub mod session;
 mod spoken;
+pub(crate) mod sqlite_checkpoint;
 /// What a module process does, in order, before it serves.
 pub mod start;
 mod stop_session;

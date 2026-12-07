@@ -208,6 +208,16 @@ pub fn rekey_runner(
     })
 }
 
+fn open_rekey_store(path: &Path) -> Result<Connection, String> {
+    let connection =
+        crate::sqlite_checkpoint::open_sessions(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|error| format!("store_open: {error}"))?;
+    connection
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(|error| error.to_string())?;
+    Ok(connection)
+}
+
 fn rekey_with_check(
     path: &Path,
     context_path: &Path,
@@ -224,11 +234,7 @@ fn rekey_with_check(
     refuse_context_dependencies(context_path, request)?;
     // Store::open migrates and creates tables. Offline rekeys must instead
     // reject every other schema version without modifying the store.
-    let mut connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|error| format!("store_open: {error}"))?;
-    connection
-        .busy_timeout(std::time::Duration::ZERO)
-        .map_err(|error| error.to_string())?;
+    let mut connection = open_rekey_store(&path)?;
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| format!("store_in_use: {error}"))?;

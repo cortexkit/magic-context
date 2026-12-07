@@ -398,7 +398,7 @@ impl ContextDb {
     }
 
     fn open_writable(path: &Path, establish_wal: bool, offline_move: bool) -> Result<Self, String> {
-        let connection = Connection::open_with_flags(
+        let connection = crate::sqlite_checkpoint::open_context(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
@@ -555,7 +555,9 @@ impl ContextDb {
         let temp = dir.join(format!("context.db.creating-{}", std::process::id()));
         let _ = std::fs::remove_file(&temp);
         let written = (|| {
-            let mut connection = Connection::open(&temp).map_err(|error| error.to_string())?;
+            let mut connection =
+                crate::sqlite_checkpoint::open_context(&temp, OpenFlags::default())
+                    .map_err(|error| error.to_string())?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_millis() as i64)
@@ -585,7 +587,8 @@ impl ContextDb {
         if path.exists() {
             return Err(format!("{} already exists", path.display()));
         }
-        let mut connection = Connection::open(path).map_err(|error| error.to_string())?;
+        let mut connection = crate::sqlite_checkpoint::open_context(path, OpenFlags::default())
+            .map_err(|error| error.to_string())?;
         // The snapshot binds the migration time as a named parameter.
         let schema = FRESH_SCHEMA.replace(":applied_at", "0");
         initialize_fresh_schema(&mut connection, &schema)

@@ -635,11 +635,15 @@ fn migrate_view_decisions(connection: &Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn open_sessions_file(path: &Path) -> rusqlite::Result<Connection> {
+    crate::sqlite_checkpoint::open_sessions(path, rusqlite::OpenFlags::default())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         let lease = lock_store(path, false)?;
-        let connection =
-            Connection::open(path).map_err(|error| format!("store {}: {error}", path.display()))?;
+        let connection = open_sessions_file(path)
+            .map_err(|error| format!("store {}: {error}", path.display()))?;
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("store {}: {error}", path.display()))?;
@@ -740,9 +744,11 @@ impl Store {
     /// the two-store move has passed preflight.
     pub fn open_for_move(path: &Path) -> Result<Self, String> {
         let lease = lock_store(path, false)?;
-        let connection =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(|error| format!("store {}: {error}", path.display()))?;
+        let connection = crate::sqlite_checkpoint::open_sessions(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|error| format!("store {}: {error}", path.display()))?;
         connection
             .busy_timeout(Duration::ZERO)
             .map_err(|error| error.to_string())?;
@@ -1776,6 +1782,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checkpoint_flush_readback_for_sessions_openers() {
+        use crate::sqlite_checkpoint::assert_readback;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let store = Store::open(&path).unwrap();
+        assert_readback(&store.lock(), "foreground sessions writer");
+        drop(store);
+        let store = Store::open_for_move(&path).unwrap();
+        assert_readback(&store.lock(), "offline sessions mover");
+        drop(store);
+        let rollback = open_sessions_file(&path).unwrap();
+        assert_readback(&rollback, "offline removal of retire metadata");
+    }
+
+    #[test]
     fn bundled_sqlite_has_wal_reset_fix() {
         let conn = Connection::open_in_memory().expect("open temporary SQLite database");
         let version: String = conn
@@ -2241,7 +2262,7 @@ pub fn rollback_agent_gone(path: &std::path::Path) -> Result<usize, String> {
     if !path.is_file() {
         return Ok(0);
     }
-    let conn = Connection::open(path).map_err(|error| error.to_string())?;
+    let conn = open_sessions_file(path).map_err(|error| error.to_string())?;
     let has_table: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_contexts')",

@@ -2,6 +2,15 @@ use super::*;
 use crate::store::{Durable, Store};
 use cortexkit_role_compaction::read::SessionRef;
 
+#[test]
+fn checkpoint_flush_readback_for_offline_runner_rekey() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    drop(Store::open(&path).unwrap());
+    let writer = open_rekey_store(&path).unwrap();
+    crate::sqlite_checkpoint::assert_readback(&writer, "offline runner rekey");
+}
+
 const TABLES: [&str; 8] = [
     "app_read_headers",
     "app_read_message_index",
