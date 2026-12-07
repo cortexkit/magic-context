@@ -92,7 +92,7 @@ async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refus
     ] {
         assert_eq!(
             checked(&swe_with_line(file, line)).await,
-            [reason.clone()],
+            std::slice::from_ref(reason),
             "{file}: {line}"
         );
     }
