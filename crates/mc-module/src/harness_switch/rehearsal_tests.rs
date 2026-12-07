@@ -10,8 +10,15 @@
 //!
 //! Use `MC_SWITCH_CHATS='<harness>:<session id>,...'` instead of `PICK` to
 //! name chats; set `MC_SWITCH_SEED`, `MC_SWITCH_TARGETS` (comma-separated),
-//! or `MC_SWITCH_JOURNAL_COPY` to override the defaults. The synthetic
-//! lists show mover parity at store size, not actual runner conversion.
+//! or `MC_SWITCH_JOURNAL_COPY` to override the defaults.
+//!
+//! What a pass proves: for the stored rows of a real chat, at real store
+//! size, the app's move service leaves both stores exactly as the operator's
+//! mover does. What it does not prove: the message list a real runner would
+//! send for that chat. The test builds that list itself from the store (one
+//! new id per stored message), so a runner that folds, drops or adds
+//! messages while it translates a transcript is covered only by the
+//! recorded runner samples in the service's own tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
