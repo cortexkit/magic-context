@@ -24,7 +24,9 @@
 //! stored the bytes yet) is tried again with growing pauses while anyone
 //! still waits. A refusal that will not change on its own, and every failed
 //! check, ends the load; a new load of that pack starts at most once a
-//! minute.
+//! minute. A load never waits for a load that waits for it, directly or
+//! through others: each load records the parent load it waits for, and a
+//! wait that would close a loop is refused (`profile_chain_invalid`).
 //!
 //! What callers can make the loader hold is bounded by constants: at most
 //! [`MAX_LOADS`] loads read at a time in the whole module, at most
@@ -265,6 +267,19 @@ impl Failure {
         }
     }
 
+    /// The pack's parent builds on the pack itself, directly or through
+    /// other packs, so neither could ever finish loading. A fault of the
+    /// pack, remembered like its other faults.
+    fn looped(id: &PackId) -> Self {
+        Self::check(
+            "profile_chain_invalid",
+            format!(
+                "{} {}: the chain of packs it builds on leads back to itself",
+                id.name, id.version
+            ),
+        )
+    }
+
     fn read(id: &PackId, what: &str, error: &ReadError) -> Self {
         Self {
             code: error.code().to_owned(),
@@ -369,10 +384,23 @@ impl Held {
 
 type Outcome = Result<Arc<Held>, Failure>;
 
-/// One load in flight: its result once it ends, and how many wait for it.
+/// Why a pack was not got.
+enum Missed {
+    Failed(Failure),
+    /// The pack's load waits, directly or through the loads it waits for,
+    /// for the load that asked for it as a parent: waiting would never end.
+    Loop,
+}
+
+/// One load in flight: its result once it ends, how many wait for it, and
+/// the parent load it waits for, if any.
 struct Inflight {
     result: watch::Sender<Option<Outcome>>,
     waiters: watch::Sender<usize>,
+    /// The pack whose load this one waits for as its parent. Set and read
+    /// under the loader's state lock, so a loop between loads is seen by
+    /// whichever load closes it.
+    waits_for: Mutex<Option<PackId>>,
 }
 
 impl Inflight {
@@ -380,7 +408,14 @@ impl Inflight {
         Arc::new(Self {
             result: watch::Sender::new(None),
             waiters: watch::Sender::new(0),
+            waits_for: Mutex::new(None),
         })
+    }
+
+    fn waits_for(&self) -> std::sync::MutexGuard<'_, Option<PackId>> {
+        self.waits_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether anyone still waits for this load.
@@ -396,18 +431,39 @@ impl Inflight {
     }
 
     /// Count a caller as waiting for this load until the guard is dropped.
-    fn waiting(self: &Arc<Self>) -> Waiting {
+    /// A caller that is the load of a pack built on this one (`child`) is
+    /// recorded as waiting for it for as long, too.
+    fn waiting(self: &Arc<Self>, id: &PackId, child: Option<&Arc<Inflight>>) -> Waiting {
         self.waiters.send_modify(|count| *count += 1);
-        Waiting(self.clone())
+        if let Some(child) = child {
+            *child.waits_for() = Some(id.clone());
+        }
+        Waiting {
+            load: self.clone(),
+            id: id.clone(),
+            child: child.cloned(),
+        }
     }
 }
 
 /// Counts a caller as waiting for a load until it is dropped.
-struct Waiting(Arc<Inflight>);
+struct Waiting {
+    load: Arc<Inflight>,
+    /// The pack `load` loads.
+    id: PackId,
+    /// The load of the pack built on this one, when that is the caller.
+    child: Option<Arc<Inflight>>,
+}
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0
+        if let Some(child) = &self.child {
+            let mut waits_for = child.waits_for();
+            if waits_for.as_ref() == Some(&self.id) {
+                *waits_for = None;
+            }
+        }
+        self.load
             .waiters
             .send_modify(|count| *count = count.saturating_sub(1));
     }
@@ -415,25 +471,25 @@ impl Drop for Waiting {
 
 /// How long a caller waits for a load: until its deadline, or, for a load
 /// of a parent started by the pack built on it, as long as anyone waits for
-/// that pack.
+/// that pack (`child`, the load of the pack `id`).
 #[derive(Clone)]
 enum Until {
     Deadline(Instant),
-    Wanted(Arc<Inflight>),
+    Wanted { child: Arc<Inflight>, id: PackId },
 }
 
 impl Until {
     fn passed(&self) -> bool {
         match self {
             Self::Deadline(deadline) => Instant::now() >= *deadline,
-            Self::Wanted(child) => !child.wanted(),
+            Self::Wanted { child, .. } => !child.wanted(),
         }
     }
 
     async fn reached(&self) {
         match self {
             Self::Deadline(deadline) => tokio::time::sleep_until(*deadline).await,
-            Self::Wanted(child) => child.abandoned().await,
+            Self::Wanted { child, .. } => child.abandoned().await,
         }
     }
 }
@@ -502,6 +558,29 @@ impl State {
         }
         self.refused.insert(id.clone(), (now, failure));
     }
+
+    /// Whether the load of `from` is the load of `to`, or waits for it
+    /// through the parent loads it waits for. Each wait is recorded under
+    /// this state's lock before it starts and checked here first, so the
+    /// records never form a loop and the walk ends; it is bounded anyway by
+    /// the longest chain a pack may have.
+    fn waits_on(&self, from: &PackId, to: &PackId) -> bool {
+        let mut at = from.clone();
+        for _ in 0..=super::load::MAX_LAYERS {
+            if at == *to {
+                return true;
+            }
+            let next = self
+                .inflight
+                .get(&at)
+                .and_then(|load| load.waits_for().clone());
+            match next {
+                Some(next) => at = next,
+                None => return false,
+            }
+        }
+        false
+    }
 }
 
 /// The packs this module loaded, and the loads in flight.
@@ -533,14 +612,22 @@ impl Loader {
         closure: &[PackRef],
         deadline: Instant,
     ) -> Outcome {
-        self.get_from(
-            source,
-            pack.clone(),
-            closure.to_vec(),
-            Vec::new(),
-            Until::Deadline(deadline),
-        )
-        .await
+        let got = self
+            .get_from(
+                source,
+                pack.clone(),
+                closure.to_vec(),
+                Vec::new(),
+                Until::Deadline(deadline),
+            )
+            .await;
+        match got {
+            Ok(held) => Ok(held),
+            Err(Missed::Failed(failure)) => Err(failure),
+            // Only a parent wait can close a loop; a caller with a deadline
+            // waits for no load.
+            Err(Missed::Loop) => Err(Failure::looped(&pack.id)),
+        }
     }
 
     /// The held pack with exactly this identity, if any. Compiled packs are
@@ -569,31 +656,37 @@ impl Loader {
         closure: Vec<PackRef>,
         ancestors: Vec<PackId>,
         until: Until,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Arc<Held>, Missed>> + Send + '_>>
+    {
         Box::pin(async move {
             // Nothing of a pin of another shape is kept or quoted.
             if !pack.valid() {
-                return Err(Failure {
+                return Err(Missed::Failed(Failure {
                     code: "identity_invalid".to_owned(),
                     reason: "a pin whose name, version or hashes do not have a valid shape"
                         .to_owned(),
                     retried: false,
                     remembered: false,
-                });
+                }));
             }
             if let Some(at) = pack.id.compiled() {
                 return Ok(Arc::new(Held::compiled(at)));
             }
             match self.join(source, pack, closure, ancestors, &until) {
-                Ok((inflight, waiting)) => self.wait(inflight, waiting, until).await,
-                Err(outcome) => outcome,
+                Ok((inflight, waiting)) => self
+                    .wait(inflight, waiting, until)
+                    .await
+                    .map_err(Missed::Failed),
+                Err(got) => got,
             }
         })
     }
 
     /// Under the lock: the held pack or a remembered final failure, or the
     /// load in flight for `pack` (started now if none is and the caller can
-    /// still wait), with this caller counted as waiting for it.
+    /// still wait), with this caller counted as waiting for it. A caller
+    /// that is the load of a pack built on `pack` is refused instead when
+    /// the load of `pack` already waits for it, directly or through others.
     fn join(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
@@ -601,7 +694,7 @@ impl Loader {
         closure: Vec<PackRef>,
         ancestors: Vec<PackId>,
         until: &Until,
-    ) -> Result<(Arc<Inflight>, Waiting), Outcome> {
+    ) -> Result<(Arc<Inflight>, Waiting), Result<Arc<Held>, Missed>> {
         let mut state = self.lock();
         state.tick += 1;
         let tick = state.tick;
@@ -611,22 +704,31 @@ impl Loader {
         }
         if let Some((at, failure)) = state.refused.get(&pack.id) {
             if at.elapsed() < REFUSED_FOR {
-                return Err(Err(failure.clone()));
+                return Err(Err(Missed::Failed(failure.clone())));
             }
             state.refused.remove(&pack.id);
         }
         if until.passed() {
-            return Err(Err(Failure::loading()));
+            return Err(Err(Missed::Failed(Failure::loading())));
         }
+        let child = match until {
+            Until::Wanted { child, id } => {
+                if state.waits_on(&pack.id, id) {
+                    return Err(Err(Missed::Loop));
+                }
+                Some(child)
+            }
+            Until::Deadline(_) => None,
+        };
         if let Some(inflight) = state.inflight.get(&pack.id) {
-            let waiting = inflight.waiting();
+            let waiting = inflight.waiting(&pack.id, child);
             return Ok((inflight.clone(), waiting));
         }
         let inflight = Inflight::new();
         state.inflight.insert(pack.id.clone(), inflight.clone());
         // Counted before the load starts, so its first look already sees
         // this caller waiting.
-        let waiting = inflight.waiting();
+        let waiting = inflight.waiting(&pack.id, child);
         let ending = Ending {
             loader: self.clone(),
             id: pack.id.clone(),
@@ -876,11 +978,11 @@ impl Loader {
         let range = text(&manifest["requires"]["packages"], parent);
         // The chain from the base pack to this one may have at most
         // `MAX_LAYERS` packs, so a parent is at most that minus one deep.
-        if ancestors.len() + 2 > super::load::MAX_LAYERS || ancestors.contains(id) {
+        if ancestors.len() + 2 > super::load::MAX_LAYERS {
             return Err(Failure::check(
                 "profile_chain_invalid",
                 format!(
-                    "{} {}: the chain of packs it extends is longer than {} or loops",
+                    "{} {}: the chain of packs it extends is longer than {}",
                     id.name,
                     id.version,
                     super::load::MAX_LAYERS
@@ -921,16 +1023,24 @@ impl Loader {
         };
         let mut ancestors = ancestors.to_vec();
         ancestors.push(id.clone());
-        let held = self
+        let got = self
             .get_from(
                 source,
                 candidate,
                 closure.to_vec(),
                 ancestors,
-                Until::Wanted(inflight.clone()),
+                Until::Wanted {
+                    child: inflight.clone(),
+                    id: id.clone(),
+                },
             )
-            .await
-            .map_err(|failure| Failure {
+            .await;
+        match got {
+            Ok(held) => Ok(Parent::Loaded(held)),
+            // The parent builds on this pack, directly or through others: a
+            // fault of this pack's chain, refused before any wait starts.
+            Err(Missed::Loop) => Err(Failure::looped(id)),
+            Err(Missed::Failed(failure)) => Err(Failure {
                 code: failure.code,
                 reason: bounded(format!(
                     "{} {}: its parent {parent} could not be loaded: {}",
@@ -938,8 +1048,8 @@ impl Loader {
                 )),
                 retried: failure.retried,
                 remembered: false,
-            })?;
-        Ok(Parent::Loaded(held))
+            }),
+        }
     }
 }
 
@@ -1244,3 +1354,7 @@ mod tests;
 #[cfg(test)]
 #[path = "fetch_bounds_tests.rs"]
 mod bounds_tests;
+
+#[cfg(test)]
+#[path = "fetch_loop_tests.rs"]
+mod loop_tests;
