@@ -173,6 +173,7 @@ fn samples_v1() {
             "mc.clock_note:counter:7",
             &DeliveryOrder::new(delivery(turn_system))
                 .with_dedupe_key(KIND)
+                .with_expires_at_ms(now_ms + DEFAULT_INTERVAL_MS)
                 .with_template(note(now_ms)),
         );
         let body = cortexkit_role_compaction::wire::encode(

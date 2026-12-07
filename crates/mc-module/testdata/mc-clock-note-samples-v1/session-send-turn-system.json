@@ -9,6 +9,7 @@
         "turn_system",
         "tool_result"
       ],
+      "expires_at_ms": 1795044120000,
       "send_id": "mc.clock_note:counter:7",
       "template": {
         "digest": "448f2e8833f3eae08f113aff7dffb55edc15752aeba2afb7c75c0bc9c8e769c4",

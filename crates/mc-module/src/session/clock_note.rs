@@ -27,6 +27,7 @@ impl Session {
             send_id,
             &DeliveryOrder::new(modes)
                 .with_dedupe_key(crate::clock_note::KIND)
+                .with_expires_at_ms(now_ms.saturating_add(interval_ms))
                 .with_template(crate::clock_note::note(now_ms)),
         );
         match client.send(&self.key, request).await {

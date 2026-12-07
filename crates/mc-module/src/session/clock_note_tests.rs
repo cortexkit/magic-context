@@ -104,6 +104,8 @@ async fn the_first_tool_turn_gets_a_clock_note_as_a_datetime_template() {
     let notes = clock_notes(&client);
     assert_eq!(notes.len(), 1);
     let note = &notes[0];
+    let expires_at_ms = T0 + 59_999 + 30 * MINUTE;
+    assert_eq!(note.expires_at_ms, Some(expires_at_ms));
     assert_eq!(note.modes, vec![Mode::TurnSystem, Mode::ToolResult]);
     assert_eq!(note.dedupe_key.as_deref(), Some(crate::clock_note::KIND));
     let template = note.template.as_ref().unwrap();
@@ -120,8 +122,16 @@ async fn the_first_tool_turn_gets_a_clock_note_as_a_datetime_template() {
         "Now: Wed 18 Nov 22:52Z"
     );
     let sent = client.sent.lock().unwrap();
-    assert!(sent[0].send_id.starts_with("mc.clock_note:counter:"));
-    assert_eq!(sent[0].prompt, None, "a template send carries no free text");
+    // The frozen request captured before notes had a deadline.
+    let before_expiry = concat!(
+        r#"{"send_id":"mc.clock_note:counter:1","delivery":["turn_system","tool_result"],"#,
+        r#""dedupe_key":"mc.clock_note","template":{"digest":"448f2e8833f3eae08f113aff7dffb55edc15752aeba2afb7c75c0bc9c8e769c4","#,
+        r#""id":"mc.clock_note.v1","slots":{"now":1795042379}}}"#,
+    );
+    let request = serde_json::to_string(&sent[0]).unwrap();
+    let with_expiry = format!(r#","expires_at_ms":{expires_at_ms},"template":"#);
+    let expected = before_expiry.replacen(r#","template":"#, &with_expiry, 1);
+    assert_eq!(request, expected);
     drop(sent);
     // Saved with the session.
     assert_eq!(session.durable().clock_note.last_sent_ms, Some(T0 + 59_999));
@@ -226,15 +236,19 @@ async fn the_configured_interval_decides_and_false_turns_the_note_off() {
     let (mut session, client, _, _, mut settings) = session_on(datetime_runner());
     settings.clock_note = Some(10 * MINUTE);
     notice_of(&mut session, &client, &settings, tool_call(2), T0).await;
+    settings.clock_note = Some(20 * MINUTE);
     notice_of(
         &mut session,
         &client,
         &settings,
         tool_call(3),
-        T0 + 10 * MINUTE,
+        T0 + 20 * MINUTE,
     )
     .await;
-    assert_eq!(clock_notes(&client).len(), 2);
+    let notes = clock_notes(&client);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].expires_at_ms, Some(T0 + 10 * MINUTE));
+    assert_eq!(notes[1].expires_at_ms, Some(T0 + 40 * MINUTE));
     settings.clock_note = None;
     notice_of(
         &mut session,

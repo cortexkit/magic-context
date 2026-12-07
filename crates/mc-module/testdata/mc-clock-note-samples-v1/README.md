@@ -32,7 +32,8 @@ clock-notice sample of the llm-runner contract (`cortexkit-role-llm-runner`
 0.8.62, `CONTRACT.md`, §9.7), so it renders `Now: Wed 18 Nov 22:52Z`.
 `send_id` is `mc.clock_note:counter:<n>`, from the session's reminder
 counter; `dedupe_key` is `mc.clock_note`, so a newer note replaces one the
-runner still holds queued.
+runner still holds queued. `expires_at_ms` is the note's timestamp in
+milliseconds plus the configured interval (30 minutes in these samples).
 
 A runner that does not declare `template_datetime` gets no clock note and no
 fallback text.
