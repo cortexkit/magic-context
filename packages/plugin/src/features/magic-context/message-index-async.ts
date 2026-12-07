@@ -105,6 +105,7 @@ function isDatabaseLockedError(error: unknown): boolean {
 const INCREMENTAL_DEBOUNCE_MS = 100;
 const RECONCILIATION_BATCH_SIZE = 100;
 const MAX_STALE_PAGE_ATTEMPTS = 3;
+const MAX_STALL_REASONS_PER_SESSION = 8;
 
 class MagicContextMessageIndexHeapHolder {
     readonly reconciledSessions = new Set<string>();
@@ -250,7 +251,7 @@ function serializedMessageBytes(messages: readonly RawMessage[]): number {
 
 function logReconciliationStall(sessionId: string, reason: string): void {
     const reasons = heapHolder.stalledSessions.get(sessionId) ?? new Set<string>();
-    if (reasons.has(reason)) return;
+    if (reasons.has(reason) || reasons.size >= MAX_STALL_REASONS_PER_SESSION) return;
     reasons.add(reason);
     heapHolder.stalledSessions.set(sessionId, reasons);
     sessionLog(sessionId, `message FTS reconciliation stalled: ${reason}; will retry`);
