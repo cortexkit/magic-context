@@ -440,3 +440,74 @@ async fn a_task_its_pack_turns_off_is_not_counted() {
         "This project memory pack has 12 memory categories and 11 background maintenance tasks. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks."
     );
 }
+
+/// The approved wording of every sentence form, word for word: one pack with
+/// and without a role and a parent, a parent that brings categories, tasks,
+/// both or neither, several packs with no, one, two or three parents, and
+/// counts of zero, one and more. A change of any word turns this red; the
+/// wording was approved as it stands.
+#[test]
+fn every_card_sentence_form_has_its_approved_wording() {
+    let brought = |categories, tasks| {
+        Some(Brought {
+            parent: "@cortexkit/memory-base",
+            categories,
+            tasks,
+        })
+    };
+    let one = [
+        (
+            one_pack_card("base ", 5, 1, None),
+            "This base memory pack has 5 memory categories and 1 background maintenance task.",
+        ),
+        (
+            one_pack_card("", 0, 0, None),
+            "This memory pack has no memory categories and no background maintenance tasks.",
+        ),
+        (
+            one_pack_card("agent ", 1, 2, None),
+            "This agent memory pack has 1 memory category and 2 background maintenance tasks.",
+        ),
+        (
+            one_pack_card("project ", 12, 12, brought(5, 1)),
+            "This project memory pack has 12 memory categories and 12 background maintenance tasks. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks.",
+        ),
+        (
+            one_pack_card("", 6, 1, brought(5, 1)),
+            "This memory pack has 6 memory categories and 1 background maintenance task. It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks.",
+        ),
+        (
+            one_pack_card("project ", 6, 0, brought(5, 0)),
+            "This project memory pack has 6 memory categories and no background maintenance tasks. It builds on @cortexkit/memory-base, which brings 5 of the categories.",
+        ),
+        (
+            one_pack_card("project ", 1, 1, brought(0, 1)),
+            "This project memory pack has 1 memory category and 1 background maintenance task. It builds on @cortexkit/memory-base, which brings 1 of the tasks.",
+        ),
+        (
+            one_pack_card("project ", 2, 0, brought(0, 0)),
+            "This project memory pack has 2 memory categories and no background maintenance tasks. It builds on @cortexkit/memory-base.",
+        ),
+    ];
+    let several = [
+        (
+            packs_card(2, 13, 12, &["@cortexkit/memory-base"]),
+            "These 2 memory packs have 13 memory categories and 12 background maintenance tasks together. They build on @cortexkit/memory-base.",
+        ),
+        (
+            packs_card(2, 12, 12, &[]),
+            "These 2 memory packs have 12 memory categories and 12 background maintenance tasks together.",
+        ),
+        (
+            packs_card(3, 1, 0, &["@a/one", "@b/two"]),
+            "These 3 memory packs have 1 memory category and no background maintenance tasks together. They build on @a/one and @b/two.",
+        ),
+        (
+            packs_card(4, 0, 1, &["@a/one", "@b/two", "@c/three"]),
+            "These 4 memory packs have no memory categories and 1 background maintenance task together. They build on @a/one, @b/two and @c/three.",
+        ),
+    ];
+    for (built, approved) in one.iter().chain(&several) {
+        assert_eq!(built, approved);
+    }
+}

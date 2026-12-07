@@ -291,13 +291,9 @@ fn inherited(entries: &[&Value], name: &str) -> usize {
 /// manifest gives, how many memory categories and background maintenance
 /// tasks a chat using the pack gets (parents included), and the name of the
 /// pack it builds on with how many of those the parent brings. No text of a
-/// pack goes into it, so a pack cannot write its own consent card.
+/// pack goes into it, so a pack cannot write its own consent card. A request
+/// naming no package is refused before a card is built.
 pub(crate) fn card_section(packs: &[&Held]) -> String {
-    const CATEGORY: (&str, &str) = ("memory category", "memory categories");
-    const TASK: (&str, &str) = (
-        "background maintenance task",
-        "background maintenance tasks",
-    );
     if let [pack] = packs {
         let (categories, tasks) = effective(pack);
         let role = match pack.role() {
@@ -306,30 +302,13 @@ pub(crate) fn card_section(packs: &[&Held]) -> String {
             Some(super::load::Role::Base) => "base ",
             None => "",
         };
-        let first = format!(
-            "This {role}memory pack has {} and {}.",
-            counted(categories.len(), CATEGORY),
-            counted(tasks.len(), TASK),
-        );
-        let Some(parent) = pack.extends() else {
-            return first;
-        };
         let name = text(&pack.package().env, "name");
-        let brought: Vec<String> = [
-            (inherited(&categories, name), "categories"),
-            (inherited(&tasks, name), "tasks"),
-        ]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, what)| format!("{count} of the {what}"))
-        .collect();
-        return match brought.as_slice() {
-            [] => format!("{first} It builds on {parent}."),
-            _ => format!(
-                "{first} It builds on {parent}, which brings {}.",
-                brought.join(" and ")
-            ),
-        };
+        let parent = pack.extends().map(|parent| Brought {
+            parent,
+            categories: inherited(&categories, name),
+            tasks: inherited(&tasks, name),
+        });
+        return one_pack_card(role, categories.len(), tasks.len(), parent);
     }
     // Several packs: the distinct entries of all of them, so a parent they
     // share is counted once.
@@ -349,14 +328,63 @@ pub(crate) fn card_section(packs: &[&Held]) -> String {
         .filter_map(|pack| pack.extends())
         .filter(|parent| !names.contains(parent))
         .collect();
-    let first = format!(
-        "These {} memory packs have {} and {} together.",
-        packs.len(),
-        counted(categories.len(), CATEGORY),
-        counted(tasks.len(), TASK),
-    );
     let parents: Vec<&str> = parents.into_iter().collect();
-    match parents.as_slice() {
+    packs_card(packs.len(), categories.len(), tasks.len(), &parents)
+}
+
+const CATEGORY: (&str, &str) = ("memory category", "memory categories");
+const TASK: (&str, &str) = (
+    "background maintenance task",
+    "background maintenance tasks",
+);
+
+/// The pack one pack builds on, and how many of the categories and tasks a
+/// chat gets come from it.
+struct Brought<'a> {
+    parent: &'a str,
+    categories: usize,
+    tasks: usize,
+}
+
+/// The card of one pack, from its counts. `role` is empty or a role word
+/// followed by a space.
+fn one_pack_card(role: &str, categories: usize, tasks: usize, parent: Option<Brought>) -> String {
+    let first = format!(
+        "This {role}memory pack has {} and {}.",
+        counted(categories, CATEGORY),
+        counted(tasks, TASK),
+    );
+    let Some(Brought {
+        parent,
+        categories,
+        tasks,
+    }) = parent
+    else {
+        return first;
+    };
+    let brought: Vec<String> = [(categories, "categories"), (tasks, "tasks")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} of the {what}"))
+        .collect();
+    match brought.as_slice() {
+        [] => format!("{first} It builds on {parent}."),
+        _ => format!(
+            "{first} It builds on {parent}, which brings {}.",
+            brought.join(" and ")
+        ),
+    }
+}
+
+/// The card of several packs, from their distinct counts and the packs they
+/// build on that are not among them.
+fn packs_card(packs: usize, categories: usize, tasks: usize, parents: &[&str]) -> String {
+    let first = format!(
+        "These {packs} memory packs have {} and {} together.",
+        counted(categories, CATEGORY),
+        counted(tasks, TASK),
+    );
+    match parents {
         [] => first,
         [parent] => format!("{first} They build on {parent}."),
         [rest @ .., last] => format!("{first} They build on {} and {last}.", rest.join(", ")),
