@@ -89,6 +89,8 @@ async function observeHistorian(withFallback: boolean) {
     mkdirSync(taskRoot, { recursive: true });
     const root = realpathSync(mkdtempSync(join(taskRoot, "oc2-")));
     let host: Host | undefined;
+    let reader: ReturnType<typeof openTestDb> | undefined;
+    const releaseLaterRuns = Promise.withResolvers<void>();
     try {
         const fixture = isolation(root);
         fixture.env.OPENCODE_DISABLE_MODELS_FETCH = "true";
@@ -150,15 +152,29 @@ async function observeHistorian(withFallback: boolean) {
             location: { directory: host.cwd },
             model: { providerID, id: big },
         });
+        const db = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), {
+            readonly: true,
+        });
+        reader = db;
+        const firstRun = db.query<{ status: string; failure_reason: string | null }, [string]>(
+            "SELECT status, failure_reason FROM historian_runs WHERE session_id = ? AND status IN ('failed', 'success') ORDER BY id LIMIT 1",
+        );
         const models: unknown[] = [];
+        const firstRunModels: unknown[] = [];
         const normal = { text: "source answer", usage: { input_tokens: 100, output_tokens: 10 } };
         host.mock.setDefault(normal);
         host.mock.addMatcher((body) => {
             const range = historianRangeInRequest(body);
             if (!range) return null;
+            // A later pass may start another run as soon as the first settles. Record
+            // its model, but hold its reply so it cannot change the first run's effects.
+            const afterFirstRun = firstRun.get(session.id) !== null;
+            if (!afterFirstRun) firstRunModels.push(body.model);
             models.push(body.model);
+            const until = afterFirstRun ? releaseLaterRuns.promise : undefined;
             if (body.model === small)
                 return {
+                    until,
                     error: {
                         status: 400,
                         type: "context_length_exceeded",
@@ -167,6 +183,7 @@ async function observeHistorian(withFallback: boolean) {
                     },
                 };
             return {
+                until,
                 text: buildMockHistorianPayload({
                     ...range,
                     title: "Bounded history",
@@ -197,43 +214,31 @@ async function observeHistorian(withFallback: boolean) {
         host.mock.setDefault(normal);
         await turn("Observe organic historian attempt.");
 
-        const db = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), {
-            readonly: true,
-        });
-        try {
-            const run = await waitForOpenCode2Observation(
-                host,
-                "substantive historian run",
-                () =>
-                    db
-                        .query<{ status: string; failure_reason: string | null }, [string]>(
-                            "SELECT status, failure_reason FROM historian_runs WHERE session_id = ? AND status IN ('failed', 'success') ORDER BY id",
-                        )
-                        .get(session.id) ?? undefined,
-            );
-            const compartments = db
-                .query<{ count: number }, [string]>(
-                    "SELECT count(*) AS count FROM compartments WHERE session_id = ?",
-                )
-                .get(session.id)?.count;
-            const failures = db
-                .query<{ count: number }, [string]>(
-                    "SELECT historian_failure_count AS count FROM session_meta WHERE session_id = ?",
-                )
-                .get(session.id)?.count;
-            const notices = await historianNotices(host, session.id);
-            assertThrowawayDatabases(host);
-            console.log(
-                JSON.stringify({ withFallback, models, run, compartments, failures, notices }),
-            );
-            return { models, run, compartments, failures, notices, log: host.pluginLog() };
-        } finally {
-            db.close();
-        }
+        const run = await waitForOpenCode2Observation(host, "substantive historian run", () =>
+            firstRun.get(session.id) ?? undefined,
+        );
+        const compartments = db
+            .query<{ count: number }, [string]>(
+                "SELECT count(*) AS count FROM compartments WHERE session_id = ?",
+            )
+            .get(session.id)?.count;
+        const failures = db
+            .query<{ count: number }, [string]>(
+                "SELECT historian_failure_count AS count FROM session_meta WHERE session_id = ?",
+            )
+            .get(session.id)?.count;
+        const notices = await historianNotices(host, session.id);
+        assertThrowawayDatabases(host);
+        console.log(
+            JSON.stringify({ withFallback, models, firstRunModels, run, compartments, failures, notices }),
+        );
+        return { models, firstRunModels, run, compartments, failures, notices, log: host.pluginLog() };
     } finally {
         try {
             await host?.stop();
         } finally {
+            releaseLaterRuns.resolve();
+            reader?.close();
             rmSync(root, { recursive: true, force: true });
         }
     }
@@ -241,7 +246,8 @@ async function observeHistorian(withFallback: boolean) {
 
 test("OpenCode 2 skips the hinted historian and publishes once on the configured fallback", async () => {
     const observed = await observeHistorian(true);
-    expect(observed.models).toEqual([bigOnWire]);
+    expect(observed.firstRunModels).toEqual([bigOnWire]);
+    expect([...new Set(observed.models)]).toEqual([bigOnWire]);
     expect(observed.run.status).toBe("success");
     expect(observed.compartments).toBe(1);
     expect(observed.failures).toBe(0);
@@ -253,9 +259,11 @@ test("OpenCode 2 skips the hinted historian and publishes once on the configured
 
 test("OpenCode 2 still sends the hinted historian without a fallback and counts its refusal", async () => {
     const observed = await observeHistorian(false);
-    expect(observed.models).toEqual([small]);
+    expect(observed.firstRunModels).toEqual([small]);
+    expect([...new Set(observed.models)]).toEqual([small]);
     expect(observed.run.status).toBe("failed");
     expect(observed.run.failure_reason).not.toContain("producer_prompt_unfit");
+    expect(observed.run.failure_reason).toMatch(/(?:^|:)context_length_exceeded(?::|$)/);
     expect(observed.compartments).toBe(0);
     expect(observed.failures).toBe(1);
     expect(observed.notices.filter((message) => message.includes("MC-H05"))).toEqual([]);
