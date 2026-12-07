@@ -722,6 +722,9 @@ it("sends the current compartment offset when the trigger offset is stale", asyn
             expect(
                 read.mock.calls.map(([, , input]) => [input.snapshot.offset, input.offset]),
             ).toEqual([[1, 2]]);
+            expect(db.prepare("SELECT status, failure_reason FROM historian_runs").all()).toEqual([
+                { status: "noop", failure_reason: "stale_snapshot" },
+            ]);
         } finally {
             read.mockRestore();
         }
