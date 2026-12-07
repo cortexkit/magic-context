@@ -32,7 +32,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::load::{merge_chain, parent_matches, validate_manifest, validate_members, Role};
-use super::{bundled, list, load_chain, render, sha256, text, Package, Profile, FRAMES};
+use super::{bundled, load_chain, render, sha256, text, Package, Profile, FRAMES};
 
 /// Most bytes a pack's `ck.json` may have, the cap the compiled packs'
 /// decoder applies too.
@@ -881,14 +881,6 @@ fn render_all(profile: &Profile) -> super::Result<()> {
         render(profile, document, FRAMES)?;
     }
     Ok(())
-}
-
-/// How many memory categories and nightly tasks `package` itself defines.
-pub(crate) fn own_counts(package: &Package) -> (usize, usize) {
-    (
-        list(&package.env["body"], "categories").len(),
-        list(&package.env["body"], "tasks").len(),
-    )
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@
 //!   read.
 //! - `catalog_consumer.prefetch {generation_id, packages[], agent_id?}`: the
 //!   packs are loaded and held, and the answer is `{ready: true}` only when
-//!   every one of them is held; otherwise a refusal.
+//!   every one of them is held; otherwise `{ready: false, refusals}`.
 //!
 //! Entorhinal waits at most 20 seconds for either answer and then refuses
 //! the whole install, so the module bounds its loads at [`LOAD_BOUND`] and
@@ -19,6 +19,7 @@
 //! and members this build does not know are ignored, as Entorhinal asks of
 //! its consumers.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +27,8 @@ use cortexkit_role_compaction::wire::Refusal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::fetch::{own_counts, Failure, Held, Loader, PackId, PackRef, PackSource};
+use super::fetch::{Failure, Held, Loader, PackId, PackRef, PackSource};
+use super::{list, text};
 
 /// The capability whose declaration makes Entorhinal send this module
 /// every memory-pack install.
@@ -178,15 +180,7 @@ async fn load_all(
 
 async fn check(loader: &Arc<Loader>, source: Arc<dyn PackSource>, packages: &[Package]) -> Value {
     let outcomes = load_all(loader, source, packages).await;
-    let refusals: Vec<Value> = outcomes
-        .iter()
-        .filter_map(|(package, outcome)| {
-            outcome
-                .as_ref()
-                .err()
-                .map(|failure| json!({"package": package.name, "reason": failure.reason}))
-        })
-        .collect();
+    let refusals = refusals(&outcomes);
     if !refusals.is_empty() {
         return json!({"ok": false, "refusals": refusals});
     }
@@ -203,13 +197,26 @@ async fn check(loader: &Arc<Loader>, source: Arc<dyn PackSource>, packages: &[Pa
     json!({"ok": true, "card_section": card_section(&described)})
 }
 
+/// `{ready: true}` once every pack is held. A pack that could not be
+/// loaded is an answer too, `{ready: false, refusals}` in the shape of a
+/// refused check: Entorhinal keeps the generation unactivated and tries the
+/// prefetch again later. Only a request that does not decode is an error.
 async fn prefetch(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     packages: &[Package],
 ) -> Result<Value, Refusal> {
     let outcomes = load_all(loader, source, packages).await;
-    let refusals: Vec<Value> = outcomes
+    let refusals = refusals(&outcomes);
+    if refusals.is_empty() {
+        return Ok(json!({"ready": true}));
+    }
+    Ok(json!({"ready": false, "refusals": refusals}))
+}
+
+/// `{package, reason}` for every package that could not be loaded.
+fn refusals(outcomes: &[(Package, Result<Arc<Held>, Failure>)]) -> Vec<Value> {
+    outcomes
         .iter()
         .filter_map(|(package, outcome)| {
             outcome
@@ -217,63 +224,112 @@ async fn prefetch(
                 .err()
                 .map(|failure| json!({"package": package.name, "reason": failure.reason}))
         })
-        .collect();
-    if refusals.is_empty() {
-        return Ok(json!({"ready": true}));
-    }
-    Err(Refusal::new(
-        "pack_unavailable",
-        "A memory pack of this generation could not be loaded on this computer.",
-        Some(json!({"refusals": refusals})),
-    ))
+        .collect()
+}
+
+/// The memory categories and background maintenance tasks a chat using
+/// `held` gets: its whole chain merged, parents included (a pack adds
+/// entries with new ids and replaces a parent's entry only with `override:
+/// true`; see `merge_entries` in `load.rs`). An abstract pack has no merged
+/// profile; it extends nothing, so its own entries are the whole set.
+fn effective(held: &Held) -> (Vec<&Value>, Vec<&Value>) {
+    let body = match &held.profile {
+        Some(profile) => &profile.body,
+        None => &held.package().env["body"],
+    };
+    (
+        list(body, "categories").iter().collect(),
+        list(body, "tasks").iter().collect(),
+    )
+}
+
+/// How many of `entries` came from a pack other than `name` (a parent).
+/// The merge marks each entry with the pack it came from (`_from`).
+fn inherited(entries: &[&Value], name: &str) -> usize {
+    entries
+        .iter()
+        .filter(|entry| entry["_from"].as_str().is_some_and(|from| from != name))
+        .count()
 }
 
 /// The consent card's text for `packs`: one or two plain sentences built
-/// only from what the module counted in the checked packs (their role, how
-/// many memory categories and nightly tasks each defines itself, and the
-/// name of the pack each extends). No text of a pack goes into it, so a pack
-/// cannot write its own consent card.
+/// only from what the module counted in the checked packs: the role a
+/// manifest gives, how many memory categories and background maintenance
+/// tasks a chat using the pack gets (parents included), and the name of the
+/// pack it builds on with how many of those the parent brings. No text of a
+/// pack goes into it, so a pack cannot write its own consent card.
 pub(crate) fn card_section(packs: &[&Held]) -> String {
-    let counts = |held: &Held| own_counts(held.package());
+    const CATEGORY: (&str, &str) = ("memory category", "memory categories");
+    const TASK: (&str, &str) = (
+        "background maintenance task",
+        "background maintenance tasks",
+    );
     if let [pack] = packs {
-        let (categories, tasks) = counts(pack);
+        let (categories, tasks) = effective(pack);
         let role = match pack.role() {
             Some(super::load::Role::Project) => "project ",
             Some(super::load::Role::Agent) => "agent ",
             Some(super::load::Role::Base) => "base ",
             None => "",
         };
-        let extends = match pack.extends() {
-            Some(parent) => format!("It extends {parent}."),
-            None => "It extends no other pack.".to_owned(),
-        };
-        return format!(
-            "This {role}memory pack defines {} and {}. {extends}",
-            counted(categories, "memory category", "memory categories"),
-            counted(tasks, "nightly task", "nightly tasks"),
+        let first = format!(
+            "This {role}memory pack has {} and {}.",
+            counted(categories.len(), CATEGORY),
+            counted(tasks.len(), TASK),
         );
+        let Some(parent) = pack.extends() else {
+            return first;
+        };
+        let name = text(&pack.package().env, "name");
+        let brought: Vec<String> = [
+            (inherited(&categories, name), "categories"),
+            (inherited(&tasks, name), "tasks"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} of the {what}"))
+        .collect();
+        return match brought.as_slice() {
+            [] => format!("{first} It builds on {parent}."),
+            _ => format!(
+                "{first} It builds on {parent}, which brings {}.",
+                brought.join(" and ")
+            ),
+        };
     }
-    let (categories, tasks) = packs.iter().fold((0, 0), |(c, t), pack| {
-        let (categories, tasks) = counts(pack);
-        (c + categories, t + tasks)
-    });
-    let mut parents: Vec<&str> = packs.iter().filter_map(|pack| pack.extends()).collect();
-    parents.sort_unstable();
-    parents.dedup();
-    let extends = match parents.as_slice() {
-        [] => "None of them extends another pack.".to_owned(),
-        [parent] => format!("They extend {parent}."),
-        [rest @ .., last] => format!("They extend {} and {last}.", rest.join(", ")),
-    };
-    format!(
-        "These {} memory packs define {} and {} together. {extends}",
+    // Several packs: the distinct entries of all of them, so a parent they
+    // share is counted once.
+    let mut categories = BTreeSet::new();
+    let mut tasks = BTreeSet::new();
+    for pack in packs {
+        let (own_categories, own_tasks) = effective(pack);
+        categories.extend(own_categories.iter().map(|entry| entry["id"].to_string()));
+        tasks.extend(own_tasks.iter().map(|entry| entry["id"].to_string()));
+    }
+    let names: BTreeSet<&str> = packs
+        .iter()
+        .map(|pack| text(&pack.package().env, "name"))
+        .collect();
+    let parents: BTreeSet<&str> = packs
+        .iter()
+        .filter_map(|pack| pack.extends())
+        .filter(|parent| !names.contains(parent))
+        .collect();
+    let first = format!(
+        "These {} memory packs have {} and {} together.",
         packs.len(),
-        counted(categories, "memory category", "memory categories"),
-        counted(tasks, "nightly task", "nightly tasks"),
-    )
+        counted(categories.len(), CATEGORY),
+        counted(tasks.len(), TASK),
+    );
+    let parents: Vec<&str> = parents.into_iter().collect();
+    match parents.as_slice() {
+        [] => first,
+        [parent] => format!("{first} They build on {parent}."),
+        [rest @ .., last] => format!("{first} They build on {} and {last}.", rest.join(", ")),
+    }
 }
 
-fn counted(count: usize, one: &str, many: &str) -> String {
+fn counted(count: usize, (one, many): (&str, &str)) -> String {
     match count {
         0 => format!("no {many}"),
         1 => format!("1 {one}"),

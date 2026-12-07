@@ -115,19 +115,22 @@ async fn the_recorded_shapes_are_answered() {
         let recorded = sample(file);
         for params in recorded_params(file) {
             // The recorded packages are skills and flows: refused by name,
-            // in the recorded refusal's shape, without a read.
-            let answer = super::answer(&loader, Arc::new(NoReads), method, params.clone()).await;
-            if method == CHECK {
-                let answer = answer.unwrap();
-                assert_eq!(answer["ok"], false, "{file}");
-                let refusal = &answer["refusals"][0];
-                assert_eq!(refusal["package"], params["packages"][0]["name"]);
-                if let Some(shape) = recorded.get("refusal_reply") {
-                    assert_eq!(keys(&answer), keys(shape));
-                    assert_eq!(keys(refusal), keys(&shape["refusals"][0]));
-                }
-            } else {
-                assert_eq!(answer.unwrap_err().code, "pack_unavailable", "{file}");
+            // in the recorded refusal's shape, without a read. A refused
+            // prefetch is `ready: false` in the same shape.
+            let answer = super::answer(&loader, Arc::new(NoReads), method, params.clone())
+                .await
+                .unwrap();
+            let done = if method == CHECK { "ok" } else { "ready" };
+            assert_eq!(answer[done], false, "{file}");
+            let refusal = &answer["refusals"][0];
+            assert_eq!(refusal["package"], params["packages"][0]["name"]);
+            assert_eq!(
+                keys(&answer),
+                BTreeSet::from([done.to_owned(), "refusals".to_owned()])
+            );
+            if let Some(shape) = recorded.get("refusal_reply") {
+                assert_eq!(keys(&answer), keys(shape));
+                assert_eq!(keys(refusal), keys(&shape["refusals"][0]));
             }
             // The same request for the compiled packs is accepted without a
             // read, in the recorded accepted shape, unknown members and all.
@@ -227,17 +230,21 @@ async fn prefetch_is_ready_only_once_the_pack_is_held() {
     assert_eq!(answer, json!({"ready": true}));
     assert!(loader.held(pack.id()).is_some());
 
-    // A failed load is a refusal naming the pack, never `ready`.
+    // A failed load is an answer that is not ready, naming the pack and
+    // why, in the shape of a refused check; never an error.
     let broken = legal(|env| env["version"] = json!("1.0.9"));
     let fake = Fake::serving(&[&broken]);
     fake.always("ck.json", ReadError::Refused("version_tombstoned".into()));
     let params = with_packages(&params, &[(&broken.pack, true)]);
-    let refusal = super::answer(&loader, fake, PREFETCH, params)
+    let answer = super::answer(&loader, fake, PREFETCH, params)
         .await
-        .unwrap_err();
-    assert_eq!(refusal.code, "pack_unavailable");
-    let detail = refusal.detail.unwrap();
-    assert_eq!(detail["refusals"][0]["package"], "@acme/memory-legal");
+        .unwrap();
+    assert_eq!(answer["ready"], false);
+    assert_eq!(answer["refusals"][0]["package"], "@acme/memory-legal");
+    assert!(answer["refusals"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("version_tombstoned"));
     assert!(loader.held(broken.id()).is_none());
 }
 
@@ -252,15 +259,11 @@ async fn both_answers_go_out_before_entorhinal_gives_up() {
         let answer = super::answer(&Arc::default(), fake, method, params).await;
         assert_eq!(start.elapsed(), LOAD_BOUND, "{file}");
         assert!(LOAD_BOUND < Duration::from_secs(20));
-        let reason = match answer {
-            Ok(answer) => answer["refusals"][0]["reason"].as_str().unwrap().to_owned(),
-            Err(refusal) => refusal.detail.unwrap()["refusals"][0]["reason"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        };
+        let answer = answer.unwrap();
+        let done = if method == CHECK { "ok" } else { "ready" };
+        assert_eq!(answer[done], false, "{file}");
         assert_eq!(
-            reason,
+            answer["refusals"][0]["reason"],
             "@acme/memory-legal 1.0.0 could not be read on this computer within 15 seconds"
         );
     }
@@ -291,36 +294,34 @@ async fn compiled_card(at: usize) -> String {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_consent_card_is_built_from_counted_facts_only() {
+async fn the_consent_card_counts_what_a_chat_gets_and_nothing_a_pack_wrote() {
+    const BUILDS_ON_BASE: &str =
+        "It builds on @cortexkit/memory-base, which brings 5 of the categories and 1 of the tasks.";
+    let has = |role: &str, categories, tasks: &str| {
+        format!("This {role}memory pack has {categories} memory categories and {tasks}. {BUILDS_ON_BASE}")
+    };
     assert_eq!(
         compiled_card(1).await,
-        "This project memory pack defines 7 memory categories and 11 nightly tasks. It extends @cortexkit/memory-base."
+        has("project ", 12, "12 background maintenance tasks")
     );
     assert_eq!(
         compiled_card(0).await,
-        "This base memory pack defines 5 memory categories and 1 nightly task. It extends no other pack."
+        "This base memory pack has 5 memory categories and 1 background maintenance task."
     );
-    assert_eq!(
-        card(&[&legal(|_| {})]).await,
-        "This memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
-    );
+    let one_task = "1 background maintenance task";
+    assert_eq!(card(&[&legal(|_| {})]).await, has("", 6, one_task));
     let project = legal(|env| env["body"]["role"] = json!("project"));
-    assert_eq!(
-        card(&[&project]).await,
-        "This project memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
-    );
+    assert_eq!(card(&[&project]).await, has("project ", 6, one_task));
     let agent = legal(|env| {
         env["body"]["role"] = json!("agent");
         env["body"].as_object_mut().unwrap().remove("default_for");
     });
-    assert_eq!(
-        card(&[&agent]).await,
-        "This agent memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
-    );
+    assert_eq!(card(&[&agent]).await, has("agent ", 6, one_task));
+    // Two packs on one base: the base's entries count once.
     let swe = compiled_at(1, "1.3.0");
     assert_eq!(
         card(&[&swe, &legal(|_| {})]).await,
-        "These 2 memory packs define 8 memory categories and 11 nightly tasks together. They extend @cortexkit/memory-base."
+        "These 2 memory packs have 13 memory categories and 12 background maintenance tasks together. They build on @cortexkit/memory-base."
     );
     // A pack's own words never reach its card.
     let wordy = legal(|env| {
@@ -329,8 +330,5 @@ async fn the_consent_card_is_built_from_counted_facts_only() {
     });
     let text = card(&[&wordy]).await;
     assert!(!text.contains("SENTINEL"), "{text}");
-    assert_eq!(
-        text,
-        "This memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
-    );
+    assert_eq!(text, has("", 6, one_task));
 }
