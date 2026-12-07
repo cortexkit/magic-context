@@ -21,6 +21,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Wh
 
 ## Unreleased
 
+- OpenCode could compact sessions far too early when a model advertised a context window above 3 million tokens. OpenCode and Pi now accept catalog windows up to 10 million tokens and explain which fallback applies when the model in use reports an invalid window. When a model advertises 4,194,304 tokens for both context and output in a shared window, Magic Context reserves a quarter for output, leaving 3,145,728 usable tokens and putting the default 65% compaction threshold near 2.04 million tokens. Set `execute_threshold_tokens` if you want compaction to start earlier.
+
 - OMP WebSocket continuations reuse the LKG root bookkeeping projection, avoiding false refusals when only `completedAt` or `contextSnapshot` changes; nested tool arguments remain part of history identity.
 
 The prompt surface is now split cleanly between desk-oriented system guidance and tool/parameter contracts: agents get a shorter orientation with explicit filing, search, pinboard, tray, and stamping triggers, while each tool owns its operational details. Dreamer bulk memory enumeration moved from `ctx_memory(action="list")` to the dreamer-only `ctx_memory_list` tool, which never appears in a primary provider tool list. Because the system prompt and tool schemas change, every existing session pays one prompt-cache rewrite on its first turn after upgrading.

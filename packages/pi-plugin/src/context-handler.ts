@@ -336,10 +336,14 @@ import { getHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { log, sessionLog } from "@magic-context/core/shared/logger";
 import type { ModelInput } from "@magic-context/core/shared/model-resolution";
-import { isSaneLimit } from "@magic-context/core/shared/models-dev-cache";
+import {
+	isSaneLimit,
+	logRejectedModelLimit,
+} from "@magic-context/core/shared/models-dev-cache";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import {
 	guardSqliteTransformPass,
+	isTransientSqliteError,
 	type Statement as PreparedStatement,
 	SqliteAcquisitionBusyError,
 	withAsyncPrivilegedWriter,
@@ -357,6 +361,15 @@ import {
 	clearAutoSearchForPiSession,
 	runAutoSearchHintForPi,
 } from "./auto-search-pi";
+import {
+	beginPiCloneSession,
+	isCurrentPiCloneSession,
+	type PiCloneInheritanceDeps,
+	type PiCloneSession,
+	preparePiCloneSession,
+	recordPiCloneAdmissionBusy,
+	writePiCloneInAdmission,
+} from "./clone-inheritance";
 import { clearPiEmbedSessionState } from "./commands/ctx-embed";
 import { sendCtxStatusMessage } from "./commands/pi-command-utils";
 import {
@@ -454,11 +467,15 @@ import {
 	piMessageTagNumbersByEntryId,
 	protectedPiPassTagNumbers,
 } from "./pass-tag-projection-pi";
-import { writePendingPiSpawnedSession } from "./pi-agent-identity";
+import {
+	recordPiSpawnedSession,
+	writePendingPiSpawnedSession,
+} from "./pi-agent-identity";
 import { adaptPiAppendCompaction } from "./pi-append-compaction";
 import {
 	PI_CONTEXT_BUDGET,
 	PI_LATE_LKG_RECOVERY,
+	type PiContextBudget,
 	PiContextDeadlineError,
 	PiHistorianJoinDeadlineError,
 } from "./pi-context-budget";
@@ -4841,9 +4858,12 @@ function loadPiHistorianStateSnapshot(
 export function registerPiContextHandler(
 	pi: ExtensionAPI,
 	baseOptions: PiContextHandlerOptions,
+	cloneInheritance?: PiCloneInheritanceDeps,
 ): ProviderRefusalCounts {
 	const refusalCounts = new ProviderRefusalCounts();
 	const tagger = createTagger();
+	// Capture the lifetime before the guarded hook can wait for foreground admission.
+	const cloneSessionsByPass = new WeakMap<PiContextBudget, PiCloneSession>();
 	const lkgCoordinator = createPiLkgCoordinator(
 		baseOptions.db,
 		undefined,
@@ -5133,8 +5153,23 @@ export function registerPiContextHandler(
 				);
 				if (hydration) await guardAwait(hydration);
 			}
+			const cloneSession = cloneSessionsByPass.get(budget);
+			const pendingClone =
+				cloneInheritance &&
+				cloneSession?.sessionId === sessionId &&
+				preparePiCloneSession(
+					ctx,
+					cloneInheritance,
+					cloneSession,
+					assertCurrentPass,
+				);
+			const clone =
+				pendingClone instanceof Promise
+					? await guardAwait(pendingClone)
+					: pendingClone;
 			const deliveryModelKey = resolvePiContextModelKey(ctx);
-			if (!budget.sideTurn && deliveryModelKey) {
+			const beginSystemPromptRequest = () => {
+				if (budget.sideTurn || !deliveryModelKey) return;
 				const parentId = ctx.sessionManager.getLeafId?.();
 				beginPiSystemPromptRequest(
 					options.db,
@@ -5144,7 +5179,10 @@ export function registerPiContextHandler(
 						? { parentId, readBranch: () => ctx.sessionManager.getBranch() }
 						: undefined,
 				);
-			}
+			};
+			// Prompt bootstrapping can create the metadata row that distinguishes
+			// a fresh clone from a resume. Let the copy's guard see it first.
+			if (!clone) beginSystemPromptRequest();
 			const schedulerConfig = options.scheduler ?? DEFAULT_SCHEDULER_CONFIG;
 			const scheduler = schedulerFor(options);
 			lkgCompactionOff = options.compactionOff === true;
@@ -5164,7 +5202,7 @@ export function registerPiContextHandler(
 					snapshotRefusalHistory(event.messages, readPiRefusalMessage),
 				);
 			assertCurrentPass();
-			if (!budget.sideTurn)
+			if (!clone && !budget.sideTurn)
 				repairPiHistoryBoundary(options.db, sessionId, ctx, branchEntries);
 			// Pi's live usage figure is a whole-raw-branch estimate while a context
 			// edit or compaction follows the last recorded usage (e.g. after a
@@ -5240,7 +5278,7 @@ export function registerPiContextHandler(
 			// numbers under them, so it waits.
 			const indexOrdinalsPlaceable = (): boolean =>
 				!isPiOrdinalAlignmentUnanchored(ordinalAlignment());
-			if (indexOrdinalsPlaceable())
+			if (!clone && indexOrdinalsPlaceable())
 				scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
 			const alignedEntryIds =
 				branchEntries === null
@@ -5291,8 +5329,53 @@ export function registerPiContextHandler(
 			let checkedReplay = false;
 			budget.stage = "writer admission";
 			assertCurrentPass();
+			let publishClone: (() => boolean) | undefined;
+			let inheritedInAdmission = false;
 			let publishSpawnedIdentity: (() => void) | undefined;
-			const sessionMetaForUsage = await guardAwait(
+			let admissionBusy: unknown;
+			let admissionCommitted = false;
+			const waitForAdmission =
+				clone && cloneInheritance && cloneSession
+					? async <T>(admission: Promise<T>) => {
+							try {
+								return await guardAwait(
+									admission.then(
+										(meta) => {
+											admissionCommitted = true;
+											inheritedInAdmission = publishClone?.() ?? false;
+											return meta;
+										},
+										(error: unknown) => {
+											if (isTransientSqliteError(error)) admissionBusy = error;
+											throw error;
+										},
+									),
+								);
+							} catch (error) {
+								if (
+									admissionBusy &&
+									!admissionCommitted &&
+									!budget.isCancelled(error) &&
+									!(error instanceof PiContextSupersededError)
+								) {
+									// The refusal may create session_meta. Read now, before it
+									// does, whether this session has no metadata row yet: only
+									// then is the postponed copy still allowed later. The read
+									// runs outside the expired admission budget.
+									withoutSqliteTransformPass(() =>
+										recordPiCloneAdmissionBusy(
+											clone,
+											cloneInheritance,
+											cloneSession,
+											admissionBusy,
+										),
+									);
+								}
+								throw error;
+							}
+						}
+					: guardAwait;
+			const sessionMetaForUsage = await waitForAdmission(
 				withAsyncPrivilegedWriter(
 					options.db,
 					() => {
@@ -5301,6 +5384,21 @@ export function registerPiContextHandler(
 						// releasing an empty transaction would let another writer win before
 						// this write. Subsequent tagging/materialization failures refuse the
 						// turn rather than rerunning already committed work.
+						// An ended lifetime cannot start a copy in the reopened session's store.
+						if (
+							clone &&
+							cloneInheritance &&
+							cloneSession &&
+							isCurrentPiCloneSession(cloneSession)
+						) {
+							publishClone = writePiCloneInAdmission(
+								clone,
+								ctx,
+								cloneInheritance,
+								cloneSession,
+							);
+							recordPiSpawnedSession(options.db, sessionId, ctx, true);
+						}
 						publishSpawnedIdentity = writePendingPiSpawnedSession(
 							options.db,
 							sessionId,
@@ -5313,6 +5411,7 @@ export function registerPiContextHandler(
 						assertCurrentPass,
 						jitter: true,
 						beforeRetry: (error) => {
+							admissionBusy = error;
 							assertCurrentPass();
 							if (!lkgCompactionOff)
 								assertPiTagSnapshotReady(options.db, sessionId);
@@ -5427,6 +5526,24 @@ export function registerPiContextHandler(
 			);
 			publishSpawnedIdentity?.();
 			assertCurrentPass();
+			if (clone) {
+				if (inheritedInAdmission && !options.compactionOff) {
+					// The snapshot loaded before admission predates the copied tags.
+					// Refresh it outside the lock before the tagger consumes it.
+					const hydration = ensurePiTagSnapshotReady(
+						options.db,
+						sessionId,
+						budget,
+						"pass",
+					);
+					if (hydration) await guardAwait(hydration);
+				}
+				beginSystemPromptRequest();
+				if (!budget.sideTurn)
+					repairPiHistoryBoundary(options.db, sessionId, ctx, branchEntries);
+				if (indexOrdinalsPlaceable())
+					scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
+			}
 			// A subagent has no history head: no m[0]/m[1], so no summaries, project
 			// docs, user profile or memories (ARCHITECTURE.md, Session modes). Time
 			// markers are not part of the head and still follow options.injection.
@@ -6014,6 +6131,14 @@ export function registerPiContextHandler(
 				provenInputTokens: provenInputTokens || undefined,
 			});
 			usageContextLimit = windowGeometry?.usableSoft;
+			if (!isSaneLimit(piUsage?.contextWindow)) {
+				logRejectedModelLimit(
+					`${ctx.model?.provider ?? "unknown"}/${ctx.model?.id ?? "unknown"}`,
+					"reported contextWindow",
+					piUsage?.contextWindow,
+					usageContextLimit,
+				);
+			}
 			const effectiveExecuteThresholdPercentage = resolveExecuteThreshold(
 				schedulerConfig.executeThresholdPercentage,
 				modelKey,
@@ -8728,6 +8853,11 @@ export function registerPiContextHandler(
 			async () => (await runHandler(...args)) ?? undefined,
 		);
 	registerPiGuardedContext(pi, contextHandler, {
+		onPassStart:
+			cloneInheritance &&
+			((sessionId, budget) => {
+				cloneSessionsByPass.set(budget, beginPiCloneSession(sessionId));
+			}),
 		compactionOff: (ctx) =>
 			(baseOptions.resolveForProject?.(ctx.cwd) ?? baseOptions)
 				.compactionOff === true,
@@ -9485,6 +9615,14 @@ function maybeFireHistorian(args: {
 					),
 				}) || undefined,
 		});
+		if (!isSaneLimit(piUsage?.contextWindow)) {
+			logRejectedModelLimit(
+				`${ctx.model?.provider ?? "unknown"}/${ctx.model?.id ?? "unknown"}`,
+				"reported contextWindow",
+				piUsage?.contextWindow,
+				usageContextLimit,
+			);
+		}
 		if (args.pressureSnapshot) {
 			usage = args.pressureSnapshot;
 			usageSource = "request snapshot";

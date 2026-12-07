@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { MagicContextConfigSchema } from "@magic-context/core/config/schema/magic-context";
 import {
 	getCompartments,
+	getRecompPartialRange,
 	getRecompStaging,
 	replaceAllCompartmentState,
 } from "@magic-context/core/features/magic-context/compartment-storage";
@@ -21,6 +22,7 @@ import {
 	clearProducerModelObservations,
 	observeProducerModelsForTest,
 } from "@magic-context/core/hooks/magic-context/producer-window-test-support";
+import * as rawSession from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { Database } from "@magic-context/core/shared/sqlite";
 import {
 	hostTurn,
@@ -1328,6 +1330,283 @@ describe("Pi Magic Context commands", () => {
 				]);
 			}
 		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
+	it.each([
+		{ name: "full", changed: 7, kept: 6, starts: [1, 3, 5, 7, 9, 11] },
+		{
+			name: "full with lookahead",
+			changed: 7,
+			kept: 4,
+			readLength: 3,
+			starts: [1, 3, 5, 7, 9, 11],
+		},
+		{ name: "first pass", changed: 1, kept: 0, starts: [1, 3, 5, 7, 9, 11] },
+		{
+			name: "shifted position",
+			removed: 6,
+			kept: 4,
+			starts: [1, 3, 5, 7, 9, 11],
+		},
+		{
+			name: "shifted position in lookahead",
+			removed: 5,
+			kept: 2,
+			readLength: 3,
+			starts: [1, 3, 5, 7, 9, 11],
+		},
+		{
+			name: "range",
+			args: "3-12",
+			changed: 9,
+			kept: 7,
+			starts: [3, 5, 7, 9, 11],
+		},
+		{
+			name: "range with lookahead",
+			args: "3-12",
+			changed: 9,
+			kept: 5,
+			readLength: 3,
+			starts: [3, 5, 7, 9, 11],
+		},
+		{ name: "stopped", stopAt: 9, changed: 5, kept: 4, starts: [1, 3, 5, 7] },
+		{
+			name: "stopped with lookahead",
+			stopAt: 9,
+			changed: 5,
+			kept: 2,
+			readLength: 3,
+			starts: [1, 3, 5, 7],
+		},
+	])("cuts and resumes at the verified pass boundary through /ctx-recomp ($name)", async (scenario) => {
+		const db = createDb();
+		const sessionId = `ses-recomp-prefix-${scenario.name.replaceAll(" ", "-")}`;
+		const ctx = createCtx(sessionId, 22);
+		const entries = ctx.sessionManager.getBranch?.() as Array<{
+			message: { content: unknown };
+		}>;
+		const padding = " payload".repeat(240);
+		for (const [index, entry] of entries.entries()) {
+			const text = `message ${index + 1}${padding}`;
+			entry.message.content = index % 2 ? [{ type: "text", text }] : text;
+		}
+		const { pi, handlers, sent } = createMockPi();
+		const readStaging = () =>
+			db
+				.prepare(
+					"SELECT * FROM recomp_compartments WHERE session_id = ? ORDER BY sequence",
+				)
+				.all(sessionId);
+		const starts: number[] = [];
+		let beforeCheck: unknown[] = [];
+		let changeOnCheck = false;
+		let resumed = false;
+		ctx.sessionManager.getBranch = () => {
+			if (changeOnCheck) {
+				beforeCheck = readStaging();
+				changeOnCheck = false;
+				if (scenario.removed) entries.splice(scenario.removed - 1, 1);
+				if (scenario.changed)
+					entries[scenario.changed - 1].message.content =
+						`Edited input${padding}`;
+			}
+			return entries;
+		};
+		try {
+			if (scenario.args) {
+				replaceAllCompartmentState(
+					db,
+					sessionId,
+					[
+						[1, 2],
+						[3, 12],
+						[13, 14],
+					].map(([start, end], sequence) => ({
+						sequence,
+						startMessage: start,
+						endMessage: end,
+						startMessageId: `m${start}`,
+						endMessageId: `m${end}`,
+						title: "Original",
+						content: "Published before the rebuild",
+					})),
+					[],
+				);
+			}
+			const original = getCompartments(db, sessionId);
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						const match = userMessage.match(/Messages (\d+)-(\d+):/);
+						if (!match)
+							throw new Error("historian did not receive a raw range");
+						const start = Number(match[1]);
+						const end = Math.min(Number(match[2]), start + 1);
+						starts.push(start);
+						if (!resumed && (end === 12 || start === scenario.stopAt))
+							changeOnCheck = true;
+						return {
+							ok: true,
+							assistantText:
+								!resumed && start === scenario.stopAt
+									? "Invalid history response"
+									: `<output>${Array.from(
+											{ length: end - start + 1 },
+											(_, i) => {
+												const n = start + i;
+												return `<compartment start="${n}" end="${n}" title="Summary ${n}"><p1>Covered ${n}; prompt ${userMessage.includes("Edited input") ? "saw" : "did not see"} the edit.</p1></compartment>`;
+											},
+										).join(
+											"",
+										)}<unprocessed_from>${end + 1}</unprocessed_from></output>`,
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: (scenario.readLength ?? 2) * 240 + 80,
+			});
+			const run = async () => {
+				const args = scenario.args ?? "";
+				await handlers.get("ctx-recomp")?.(args, ctx);
+				await handlers.get("ctx-recomp")?.(args, ctx);
+				await awaitInFlightRecomps(sessionId);
+			};
+			await run();
+			expect([...new Set(starts)]).toEqual(
+				scenario.stopAt
+					? [...scenario.starts, scenario.stopAt]
+					: scenario.starts,
+			);
+			expect(sent.at(-1)?.data.text).toStartWith("## Magic Recomp — Deferred");
+			expect(getCompartments(db, sessionId)).toEqual(original);
+			expect(beforeCheck).toHaveLength(
+				scenario.stopAt ? 8 : scenario.args ? 11 : 12,
+			);
+			expect(readStaging()).toEqual(beforeCheck.slice(0, scenario.kept));
+			if (!scenario.kept) {
+				expect(sent.at(-1)?.data.text).toBe(
+					"## Magic Recomp — Deferred\n\nRaw history changed while the historian was running. Your current history is unchanged. Run /ctx-recomp again to read the current messages.",
+				);
+				return;
+			}
+			expect(sent.at(-1)?.data.text).toContain(
+				`Kept ${scenario.kept - (scenario.args ? 1 : 0)} rebuilt summaries`,
+			);
+			if (scenario.args)
+				expect(getRecompPartialRange(db, sessionId)).toEqual({
+					start: 3,
+					end: 12,
+				});
+			starts.length = 0;
+			resumed = true;
+			await run();
+			expect(starts).toEqual(
+				[1, 3, 5, 7, 9, 11].filter((start) => start > scenario.kept),
+			);
+			expect(sent.at(-1)?.data.text).toContain(
+				scenario.args ? "Partial Complete" : "— Complete",
+			);
+			expect(readStaging()).toEqual([]);
+		} finally {
+			consumeDeferredHistoryRefresh(sessionId);
+			consumeDeferredMaterialization(sessionId);
+			db.close();
+		}
+	});
+
+	it("reads the Pi snapshot outside the stopped publication write lock", async () => {
+		const db = createDb();
+		const sessionId = "ses-pi-stopped-publication-lock";
+		const ctx = createCtx(sessionId, 22);
+		const { pi, handlers, sent } = createMockPi();
+		const ordinalReads: { id: string; locked: boolean }[] = [];
+		let stopping = false;
+		let committed = false;
+		const register = rawSession.setRawMessageProvider;
+		const providerSpy = spyOn(
+			rawSession,
+			"setRawMessageProvider",
+		).mockImplementation((id, provider) =>
+			id !== sessionId
+				? register(id, provider)
+				: register(id, {
+						...provider,
+						readMessageOrdinalById: (messageId) => {
+							if (stopping && !committed)
+								ordinalReads.push({ id: messageId, locked: db.inTransaction });
+							return (
+								provider
+									.readMessages()
+									.find((message) => message.id === messageId)?.ordinal ?? null
+							);
+						},
+					}),
+		);
+		try {
+			replaceAllCompartmentState(
+				db,
+				sessionId,
+				[
+					{
+						sequence: 0,
+						startMessage: 1,
+						endMessage: 2,
+						startMessageId: "m1",
+						endMessageId: "m2",
+						title: "Original",
+						content: "Published before the rebuild",
+					},
+				],
+				[],
+			);
+			const exec = db.exec.bind(db);
+			const transactions: string[] = [];
+			spyOn(db, "exec").mockImplementation((sql) => {
+				if (stopping && !committed) {
+					transactions.push(sql);
+					if (sql === "COMMIT") committed = true;
+				}
+				return exec(sql);
+			});
+			registerCtxRecompCommand(pi as never, {
+				db,
+				runner: {
+					run: async ({ userMessage }) => {
+						const first = userMessage.includes("Messages 1-");
+						if (!first) stopping = true;
+						return {
+							ok: true,
+							assistantText: first
+								? '<output><compartment start="1" end="2" title="Rebuilt"><p1>Covered messages 1 and 2.</p1></compartment><unprocessed_from>3</unprocessed_from></output>'
+								: "Invalid history response",
+							durationMs: 1,
+						};
+					},
+				},
+				historianModel: "anthropic/claude",
+				historianChunkTokens: 10_000,
+			});
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await handlers.get("ctx-recomp")?.("", ctx);
+			await awaitInFlightRecomps(sessionId);
+			expect(sent.at(-1)?.data.text).toContain("Magic Recomp — Partial");
+			expect(getCompartments(db, sessionId).map((row) => row.title)).toEqual([
+				"Rebuilt",
+			]);
+			expect(transactions).toEqual(["BEGIN IMMEDIATE", "COMMIT"]);
+			expect(ordinalReads).toEqual([
+				{ id: "m2", locked: false },
+				{ id: "m2", locked: false },
+			]);
+		} finally {
+			providerSpy.mockRestore();
 			consumeDeferredHistoryRefresh(sessionId);
 			consumeDeferredMaterialization(sessionId);
 			db.close();

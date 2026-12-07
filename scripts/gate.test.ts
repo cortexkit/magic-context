@@ -16,6 +16,7 @@ import {
     JobBudget,
     laneDependencies,
     lanes,
+    localRunCommand,
     preflightGroups,
     resources,
     serializeTasks,
@@ -173,15 +174,28 @@ test("dashboard archive cache actions are skipped without dropping the local ins
     expect(shouldRunStep(install, {}, false, false)).toBe(true);
 });
 
+test("preflight maps the GitHub workspace cache action to the real frozen install", () => {
+    const install = workflow.jobs.preflight!.steps.find(
+        (step) => step.name === "Install dependencies",
+    )!;
+    expect(install.uses).toBe("./.github/actions/install-workspace");
+    expect(shouldRunStep(install, {}, false, false)).toBe(true);
+    expect(shouldRunStep(install, {}, true, false)).toBe(false);
+    const command = localRunCommand(install)!;
+    expect(command).toBe("bash scripts/ci/install-workspace.sh --frozen-lockfile");
+    expect(writesWorkspace(command, "preflight")).toBe(true);
+});
+
 test("every non-transport CI check is runnable locally and shared scripts have no Actions expressions", async () => {
     const files = new Set<string>();
     for (const lane of lanes(workflow.jobs)) {
         for (const step of lane.job.steps) {
-            if (!step.run || githubOnly.has(step.name ?? "")) continue;
-            expand(step.run, lane.matrix, root, "target/test-temp");
-            const match = step.run.match(/^bash (scripts\/ci\/[\w-]+\.sh)/);
+            const command = localRunCommand(step);
+            if (!command || githubOnly.has(step.name ?? "")) continue;
+            expand(command, lane.matrix, root, "target/test-temp");
+            const match = command.match(/^bash (scripts\/ci\/[\w-]+\.sh)/);
             if (match) files.add(match[1]!);
-            else if (step.run.trim() !== "bun install --frozen-lockfile")
+            else if (command.trim() !== "bun install --frozen-lockfile")
                 expect([
                     "Reject tracked ignored CortexKit files",
                     "Reject internal documentation in docs",
@@ -190,7 +204,7 @@ test("every non-transport CI check is runnable locally and shared scripts have n
                     "Restore executable and auxiliary binaries",
                     "Restore staged native driver",
                     "Fetch pinned master baseline",
-                ]).toContain(step.name ?? step.run);
+                ]).toContain(step.name ?? command);
         }
     }
     expect(files.size).toBeGreaterThan(35);

@@ -140,7 +140,7 @@ for (const finding of [
     });
 }
 
-test("owner decisions retain master's exact JSON and older-reader replay", () => {
+test("owner decisions retain canonical JSON and older-reader replay with padding", () => {
     const { db } = fixture();
     const decision = { messageId: "user", decision: "hint" as const, text: "served" };
     const clock = spyOn(performance, "now").mockReturnValue(0);
@@ -150,13 +150,14 @@ test("owner decisions retain master's exact JSON and older-reader replay", () =>
         clock.mockRestore();
     }
     expect(olderGetter()(db, "owner")).toEqual([decision]);
-    expect(
-        db
-            .prepare(
-                "SELECT auto_search_hint_decisions AS decisions FROM session_meta WHERE session_id='owner'",
-            )
-            .get(),
-    ).toEqual({ decisions: '[{"decision":"hint","messageId":"user","text":"served"}]' });
+    const { decisions } = db
+        .prepare(
+            "SELECT auto_search_hint_decisions AS decisions FROM session_meta WHERE session_id='owner'",
+        )
+        .get() as { decisions: string };
+    const compact = '[{"decision":"hint","messageId":"user","text":"served"}]';
+    expect(decisions.slice(0, compact.length)).toBe(compact);
+    expect(decisions.slice(compact.length)).toMatch(/^ +$/);
 });
 
 test("re-review control: exhausted publication budget returns no hint without waiting for a writer", async () => {

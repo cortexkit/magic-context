@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { convertToModelMessages, type UIMessage } from "ai";
@@ -904,6 +904,39 @@ for (const host of ["opencode", "opencode2"] as const) {
                 },
             };
         }
+
+        it("keeps one new prompt's postprocess writes on a wide row within eight WAL pages", async () => {
+            const fixture = setup("prompt-wal-budget");
+            try {
+                const { db, sessionId } = fixture;
+                const wal = join(fixture.directory, "context.db-wal");
+                await fixture.invoke("u1");
+                const ledger = Array.from(
+                    { length: 40_000 },
+                    (_, index) => `msg_${index.toString(36).padStart(37, "0")}`,
+                );
+                db.prepare(
+                    "UPDATE session_meta SET merged_reasoning_stripped_ids = ? WHERE session_id = ?",
+                ).run(JSON.stringify(ledger), sessionId);
+                db.exec("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)");
+                expect(statSync(wal).size).toBe(0);
+
+                const served = await fixture.invoke("u2");
+                expect(served.userBytes).toContain(replayHint.content);
+                expect(
+                    replayStorage
+                        .getAutoSearchHintDecisions(db, sessionId)
+                        .map(({ messageId }) => messageId),
+                ).toEqual(["u1", "u2"]);
+                const { page_size } = db.prepare("PRAGMA page_size").get() as { page_size: number };
+                const walBytes = statSync(wal).size;
+                console.log({ host, walBytes, pageBytes: page_size });
+                expect(walBytes).toBeGreaterThan(0);
+                expect(walBytes).toBeLessThanOrEqual(32 + 8 * (page_size + 24));
+            } finally {
+                fixture.close();
+            }
+        });
 
         it("full host processor logs a disabled auto-search turn without searching", async () => {
             const fixture = setup("disabled-logging");

@@ -33,6 +33,8 @@ export const githubOnly = new Set([
 ]);
 const aggregates = new Set(["check-plugin", "check-pi-plugin", "rust-crates", "ci-summary"]);
 const restoreDists = "./.github/actions/restore-ci-dists";
+const installWorkspace = "./.github/actions/install-workspace";
+const frozenWorkspaceInstall = "bash scripts/ci/install-workspace.sh --frozen-lockfile";
 // Remove these exclusions when build jobs have an approved Docker-compatible engine with Linux/amd64 support.
 export const ciOnlyJobs = new Map([
     ["e2e-opencode", "OpenCode Docker"],
@@ -43,6 +45,7 @@ export const ciOnlyJobs = new Map([
 const localActions = new Set([
     "actions/checkout@v5",
     "./.github/actions/setup-bun",
+    installWorkspace,
     "actions/setup-node@v4",
     "dtolnay/rust-toolchain@stable",
     "taiki-e/install-action@v2",
@@ -135,8 +138,12 @@ export function shouldRunStep(
         throw new Error(`Local implementation required for workflow action: ${step.uses}`);
     // Transport and setup actions are not executed here, so their GitHub-only
     // conditions cannot affect the checks that the gate actually runs.
-    if (step.uses && !step.run && step.uses !== restoreDists) return false;
+    if (step.uses && !localRunCommand(step) && step.uses !== restoreDists) return false;
     return condition(step.if, matrix, failed, distsRestored);
+}
+
+export function localRunCommand(step: Step): string | undefined {
+    return step.uses === installWorkspace ? frozenWorkspaceInstall : step.run;
 }
 
 export function dependencies(id: string): string[] {
@@ -297,10 +304,8 @@ export function serializeTasks() {
 // including installs inside package test wrappers, so serialize those writers.
 export function writesWorkspace(command: string, id: string): boolean {
     return (
-        [
-            "bun install --frozen-lockfile",
-            "bash scripts/ci/install-workspace.sh --frozen-lockfile",
-        ].includes(command.trim()) || resources(id).lock === "package-tests"
+        ["bun install --frozen-lockfile", frozenWorkspaceInstall].includes(command.trim()) ||
+        resources(id).lock === "package-tests"
     );
 }
 
@@ -374,12 +379,13 @@ async function main() {
         for (const lane of selected) {
             console.log(lane.key);
             for (const step of lane.job.steps) {
+                const command = localRunCommand(step);
                 if (
-                    step.run &&
+                    command &&
                     !githubOnly.has(step.name ?? "") &&
                     condition(step.if, lane.matrix, false, true)
                 )
-                    console.log(`  ${expand(step.run, lane.matrix)}`);
+                    console.log(`  ${expand(command, lane.matrix)}`);
             }
         }
         return;
@@ -564,7 +570,8 @@ async function main() {
                             await utimes(join(root, "packages/plugin/dist/index.js"), now, now);
                             restored = true;
                         }
-                        if (!step.run || githubOnly.has(step.name ?? "")) continue;
+                        const command = localRunCommand(step);
+                        if (!command || githubOnly.has(step.name ?? "")) continue;
                         const extra = Object.fromEntries(
                             Object.entries(step.env ?? {}).map(([key, value]) => [
                                 key,
@@ -573,8 +580,8 @@ async function main() {
                         );
                         if (
                             !(await check(
-                                step.name ?? step.run,
-                                expand(step.run, lane.matrix, root, groupEnv.RUNNER_TEMP),
+                                step.name ?? command,
+                                expand(command, lane.matrix, root, groupEnv.RUNNER_TEMP),
                                 extra,
                                 groupEnv,
                             ))

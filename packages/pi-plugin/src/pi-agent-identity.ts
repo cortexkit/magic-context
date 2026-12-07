@@ -45,8 +45,8 @@ function readAgentKind(ctx: unknown): unknown {
  * Oh My Pi also runs forks of a session as "sub": a `/tan` clone of the
  * current session, and a task child forked from an earlier session (Oh My
  * Pi's "seance" agent). When the
- * session_start handler's clone inheritance (which runs before this record)
- * copied the source session's compartments into the new session, the session
+ * clone inheritance (which runs before this record) copied the source
+ * session's compartments into the new session, the session
  * continues that one and stays primary, keeping the history head that renders
  * those compartments, as a fork does on OpenCode. The compartments are what
  * decides it, not the session header's parent: an ordinary task child names
@@ -56,6 +56,7 @@ export function recordPiSpawnedSession(
 	db: ContextDatabase,
 	sessionId: string,
 	ctx: unknown,
+	deferUntilAdmission = false,
 ): void {
 	if (checkedSessions.has(sessionId)) return;
 	const identity =
@@ -63,6 +64,13 @@ export function recordPiSpawnedSession(
 		(readAgentKind(ctx) === "sub" ? spawnedIdentity : undefined);
 	if (!identity) {
 		checkedSessions.set(sessionId, true);
+		return;
+	}
+	// A copy of the parent's state that a busy store postponed may still give
+	// this child history. Save its original kind
+	// without classifying an empty destination that has not inherited yet.
+	if (deferUntilAdmission) {
+		pendingIdentities.set(sessionId, identity);
 		return;
 	}
 	let decision: SpawnDecision;

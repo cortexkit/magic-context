@@ -485,6 +485,7 @@ export function registerPiGuardedContext(
 		| Promise<void>,
 	options: {
 		compactionOff?: (ctx: ExtensionContext) => boolean;
+		onPassStart?: (sessionId: string, budget: PiContextBudget) => void;
 		onRefusal?: (
 			ctx: ExtensionContext,
 			budget: PiContextBudget,
@@ -1111,6 +1112,7 @@ export function registerPiGuardedContext(
 			owner,
 		);
 		budget.assertOwner = assertOwner;
+		if (typeof key === "string") options.onPassStart?.(key, budget);
 		try {
 			// Do not start storage work for the post-tool context hook that Pi may
 			// invoke while the cancelled run is unwinding.

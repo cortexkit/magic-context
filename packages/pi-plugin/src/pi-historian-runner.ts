@@ -169,6 +169,7 @@ import type {
 import {
 	belowFloorProducerHint,
 	isSaneLimit,
+	logRejectedModelLimit,
 } from "@magic-context/core/shared/models-dev-cache";
 import type { Database } from "@magic-context/core/shared/sqlite";
 import type {
@@ -573,12 +574,18 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 	const primaryModelKey = piModelRefToCanonical(
 		historianModel ?? fallbackModelId ?? "",
 	);
-	const trustedHostWindow = (key: string) => {
-		const window = deps.resolveHostContextLimit?.(key);
-		return isSaneLimit(window) ? window : undefined;
-	};
-	const primaryWindow =
-		trustedHostWindow(primaryModelKey) ?? historianContextLimit;
+	const primaryHostWindow = deps.resolveHostContextLimit?.(primaryModelKey);
+	const primaryWindow = isSaneLimit(primaryHostWindow)
+		? primaryHostWindow
+		: historianContextLimit;
+	if (!isSaneLimit(primaryHostWindow)) {
+		logRejectedModelLimit(
+			primaryModelKey,
+			"registry contextWindow",
+			primaryHostWindow,
+			primaryWindow,
+		);
+	}
 	const maxOutputTokens =
 		configuredMaxOutputTokens ??
 		(primaryWindow === undefined
@@ -601,7 +608,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		model: string,
 		logWindow = true,
 	): number | undefined => {
-		const hostWindow = trustedHostWindow(model);
+		const rawHostWindow = deps.resolveHostContextLimit?.(model);
+		const hostWindow = isSaneLimit(rawHostWindow) ? rawHostWindow : undefined;
 		const primaryWindow =
 			model === piModelRefToCanonical(historianModel)
 				? historianContextLimit
@@ -610,6 +618,14 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		const cachedWindow = resolveKnownHistorianContextLimit(model);
 		const window =
 			hostWindow ?? primaryWindow ?? suppliedWindow ?? cachedWindow;
+		if (hostWindow === undefined) {
+			logRejectedModelLimit(
+				model,
+				"registry contextWindow",
+				rawHostWindow,
+				window,
+			);
+		}
 		if (logWindow && !loggedProducerWindows.has(model)) {
 			loggedProducerWindows.add(model);
 			sessionLog(

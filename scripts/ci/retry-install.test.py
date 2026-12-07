@@ -2,6 +2,9 @@
 """Exercise bounded installs with local stub commands, not a package registry."""
 
 import csv
+from contextlib import redirect_stderr
+import errno
+import io
 import os
 from pathlib import Path
 import signal
@@ -9,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -155,6 +159,158 @@ class RetryInstallTests(unittest.TestCase):
                 pid = int(pid_file.read_text())
                 if process_alive(pid):
                     os.kill(pid, signal.SIGTERM)
+
+
+class RetryCleanupTests(unittest.TestCase):
+    command = ["stub-installer"]
+
+    def setUp(self):
+        self.trace = mock.Mock()
+
+    def timeout(self, seconds):
+        return subprocess.TimeoutExpired(self.command, seconds)
+
+    def run_attempts(self, waits, *options, platform="posix", taskkill_errors=()):
+        helper = load_helper(HELPER)
+        children = []
+        for pid, outcomes in enumerate(waits, 1):
+            wait = getattr(self.trace, f"wait{pid}")
+            wait.side_effect = outcomes
+            children.append(SimpleNamespace(pid=pid, wait=wait))
+        self.trace.launch.side_effect = children
+        self.trace.taskkill.side_effect = taskkill_errors
+        argv = [str(HELPER), "--label", "stub install", "--timeout", "120", *options, "--", *self.command]
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(helper, "os", SimpleNamespace(name=platform, killpg=self.trace.killpg)),
+            mock.patch.multiple(subprocess, Popen=self.trace.launch, run=self.trace.taskkill),
+            mock.patch.object(helper, "time", SimpleNamespace(sleep=self.trace.sleep)),
+            mock.patch.object(signal, "signal"),
+            mock.patch.object(sys, "argv", argv),
+            redirect_stderr(stderr),
+        ):
+            status = helper.main()
+        return status, stderr.getvalue().splitlines()
+
+    def test_unreaped_second_attempt_still_runs_third(self):
+        status, _ = self.run_attempts([[self.timeout(120), -9], [self.timeout(120), self.timeout(30)], [0]])
+        self.assertEqual(self.trace.mock_calls, [
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait1(timeout=120),
+            mock.call.killpg(1, signal.SIGKILL),
+            mock.call.wait1(timeout=30),
+            mock.call.sleep(2),
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait2(timeout=120),
+            mock.call.killpg(2, signal.SIGKILL),
+            mock.call.wait2(timeout=30),
+            mock.call.sleep(2),
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait3(timeout=120),
+        ])
+        self.assertEqual(status, 0)
+
+    def test_third_failure_after_unreaped_second_preserves_final_status_and_reason(self):
+        status, lines = self.run_attempts([[9], [self.timeout(120), self.timeout(30)], [17]])
+        self.assertEqual(status, 17)
+        self.assertEqual(lines, [
+            "retry-install: stub install: attempt 1/3 failed (exit code 9); retrying",
+            "retry-install: stub install: attempt 2/3: installer child not reaped after 30s",
+            "retry-install: stub install: attempt 2/3 failed (timeout after 120s); retrying",
+            "retry-install: stub install failed after 3 attempts (exit code 17)",
+        ])
+
+    def test_reset_removal_error_is_reported_and_retried(self):
+        self.trace.unlink.side_effect = [PermissionError(errno.EACCES, "scratch is held"), None]
+        with mock.patch.object(Path, "is_dir", return_value=False), mock.patch.object(
+            Path, "unlink", autospec=True, side_effect=self.trace.unlink,
+        ):
+            status, lines = self.run_attempts(
+                [[self.timeout(120), self.timeout(30)], [9], [0]], "--reset", "partial",
+            )
+        self.assertEqual(status, 0)
+        self.assertIn("retry-install: stub install: attempt 1/3: could not reset partial: scratch is held", lines)
+        self.assertEqual(self.trace.unlink.call_args_list, [mock.call(Path("partial"), missing_ok=True)] * 2)
+        self.assertEqual([call[0] for call in self.trace.mock_calls], [
+            "launch", "wait1", "killpg", "wait1", "unlink", "sleep",
+            "launch", "wait2", "unlink", "sleep", "launch", "wait3",
+        ])
+
+    def test_failed_or_slow_taskkill_is_reported_and_retried(self):
+        status, lines = self.run_attempts(
+            [[self.timeout(120)], [self.timeout(120)], [0]], platform="nt",
+            taskkill_errors=[
+                subprocess.CalledProcessError(1, "taskkill"), subprocess.TimeoutExpired("taskkill", 5),
+            ],
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(self.trace.launch.call_args_list, [mock.call(self.command, start_new_session=False)] * 3)
+        self.assertEqual(self.trace.taskkill.call_args_list, [
+            mock.call(["taskkill", "/F", "/T", "/PID", str(pid)], check=True, timeout=5, stdout=subprocess.DEVNULL)
+            for pid in (1, 2)
+        ])
+        self.assertEqual([call[0] for call in self.trace.mock_calls], [
+            "launch", "wait1", "taskkill", "sleep", "launch", "wait2", "taskkill", "sleep", "launch", "wait3",
+        ])
+        self.assertIn("attempt 1/3: taskkill failed", lines[0])
+        self.assertIn("attempt 2/3: taskkill failed", lines[2])
+
+    def test_wrapper_cancellation_is_not_masked_by_reap_timeout(self):
+        cancellation_status = 128 + signal.SIGTERM
+        with self.assertRaises(SystemExit) as canceled:
+            self.run_attempts([[SystemExit(cancellation_status), self.timeout(30)]])
+        self.assertEqual(canceled.exception.code, cancellation_status)
+        self.assertEqual(self.trace.mock_calls, [
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait1(timeout=120),
+            mock.call.killpg(1, signal.SIGKILL),
+            mock.call.wait1(timeout=30),
+        ])
+
+    def test_pause_marks_timeout_and_ordinary_exit_for_retry(self):
+        for waits, expected_status, expected_reason in (
+            ([self.timeout(120), -9], 124, "timeout after 120s"),
+            ([17], 17, "exit code 17"),
+        ):
+            with self.subTest(reason=expected_reason), tempfile.TemporaryDirectory() as temp:
+                self.trace.reset_mock()
+                reason = Path(temp) / "reason"
+                status, lines = self.run_attempts([waits], "--pause-after-first", str(reason))
+                self.assertEqual(status, expected_status)
+                self.assertEqual(reason.read_text(), expected_reason + "\n")
+                self.assertEqual(lines, [])
+                self.trace.launch.assert_called_once()
+                self.trace.sleep.assert_called_once_with(2)
+
+    def test_resume_retries_ordinary_exit_and_reports_third_attempt_status(self):
+        status, lines = self.run_attempts([[17], [42]], "--resume-after-first")
+        self.assertEqual(status, 42)
+        self.assertEqual(lines, [
+            "retry-install: stub install: attempt 2/3 failed (exit code 17); retrying",
+            "retry-install: stub install failed after 3 attempts (exit code 42)",
+        ])
+        self.assertEqual(self.trace.mock_calls, [
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait1(timeout=120),
+            mock.call.sleep(2),
+            mock.call.launch(self.command, start_new_session=True),
+            mock.call.wait2(timeout=120),
+        ])
+
+    def test_pause_does_not_authorize_retries_on_permanent_exit_or_cancellation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            reason = Path(temp) / "reason"
+            status, lines = self.run_attempts([[64]], "--pause-after-first", str(reason), "--no-retry-exit", "64")
+            self.assertEqual((status, lines), (64, []))
+            self.assertFalse(reason.exists())
+            self.trace.sleep.assert_not_called()
+
+            canceled_status = 128 + signal.SIGTERM
+            with self.assertRaises(SystemExit) as canceled:
+                self.run_attempts([[SystemExit(canceled_status), -9]], "--pause-after-first", str(reason))
+            self.assertEqual(canceled.exception.code, canceled_status)
+            self.assertFalse(reason.exists())
+            self.trace.sleep.assert_not_called()
 
 
 def process_alive(pid):
