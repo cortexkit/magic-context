@@ -626,7 +626,7 @@ export class V2StoreReader {
         | "missing-anchor" {
         const seq = afterId ? this.sequenceForId(sessionId, afterId) : undefined;
         if (afterId !== undefined && seq === undefined) return "missing-anchor";
-        const row = this.prepare(`SELECT id, type, octet_length(data) AS bytes
+        const row = this.prepare(`SELECT id, type, length(CAST(data AS BLOB)) AS bytes
                 FROM session_message WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
                 AND seq > ? ORDER BY seq LIMIT 1 OFFSET ?`).get(
             sessionId,
@@ -640,7 +640,7 @@ export class V2StoreReader {
             row.type === "assistant" && this.hasPartTable()
                 ? (
                       this.prepare(
-                          "SELECT coalesce(sum(octet_length(data)),0) AS bytes FROM session_part WHERE message_id = ?",
+                          "SELECT coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM session_part WHERE message_id = ?",
                       ).get(row.id) as { bytes: number }
                   ).bytes
                 : 0;
