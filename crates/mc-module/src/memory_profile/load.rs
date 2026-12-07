@@ -947,6 +947,12 @@ pub(crate) fn task_fills(kind: &str) -> Option<&'static [&'static str]> {
     interface(kind).map(|interface| interface.fills)
 }
 
+/// Every prompt role a task of kind `kind` may declare, the required ones
+/// first, or `None` for a kind no profile may declare.
+pub(crate) fn task_prompt_roles(kind: &str) -> Option<Vec<&'static str>> {
+    interface(kind).map(|interface| [interface.roles, interface.optional].concat())
+}
+
 fn frames(body: &Value, profile: Option<&Profile>, doc: &str) -> Result<Option<BTreeSet<String>>> {
     let mut out = BTreeSet::new();
     // An MC frame marker standing alone on its line.

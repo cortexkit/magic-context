@@ -328,14 +328,40 @@ pub(crate) fn task_prompts(
     inputs: &[(&str, &str)],
     values: &[(&str, &str)],
 ) -> Result<(String, String), String> {
+    let document = |role: &str| {
+        run_document(kind, task_id, &Value::Null, role)
+            .ok_or_else(|| format!("a {kind} run reads the documents its task declares"))
+    };
     document_prompts(
         profile,
         kind,
-        &format!("dreamer/{task_id}/system"),
-        &format!("dreamer/{task_id}/{user}"),
+        &document("system")?,
+        &document(user)?,
         inputs,
         values,
     )
+}
+
+/// The prompt document a run of task `task_id`, of kind `kind`, reads for
+/// prompt role `role` (`system`, `user`, `user_without_diff`), when its
+/// declaration names `prompts`. The verify kinds read the documents their
+/// declaration names; every other kind reads the documents named after its
+/// task id (`dreamer/<task id>/system`, `dreamer/<task id>/user`), whatever
+/// its declaration names. `None` for a role a verify task does not declare.
+/// A memory pack's check asks this same lookup which documents a task
+/// reads.
+pub(crate) fn run_document(
+    kind: &str,
+    task_id: &str,
+    prompts: &Value,
+    role: &str,
+) -> Option<String> {
+    use super::tasks::verify::{VERIFY, VERIFY_BROAD};
+    if kind == VERIFY || kind == VERIFY_BROAD {
+        prompts[role].as_str().map(str::to_owned)
+    } else {
+        Some(format!("dreamer/{task_id}/{role}"))
+    }
 }
 
 /// [`task_prompts`] for documents named in full, for a task whose

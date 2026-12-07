@@ -1084,21 +1084,13 @@ fn is_abstract_refusal(refusal: &super::Refusal) -> bool {
 
 /// Build what the module's users of a profile build from it, so a pack they
 /// would refuse is refused here, before anyone is asked to install it:
-/// every prompt document rendered as the summarizer and the nightly tasks
-/// render it, the summarizer's prompt set with its calibration corpus
-/// parsed and its decisions frame found, the category list, and each
-/// category's decay class.
+/// every prompt document rendered once, every document each nightly task
+/// reads rendered as its run renders it, the summarizer's prompt set with
+/// its calibration corpus parsed and its decisions frame found, the
+/// category list, and each category's decay class.
 fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
     render_all(profile).map_err(|refusal| Failure::refused_by(id, &refusal))?;
-    render_tasks(profile).map_err(|_| {
-        Failure::check(
-            "prompt_invalid",
-            format!(
-                "{} {}: the prompt documents of one of its nightly tasks do not render",
-                id.name, id.version
-            ),
-        )
-    })?;
+    render_tasks(profile).map_err(|refused| refused.failure(id))?;
     crate::summary::prompts::SummaryPrompts::from_profile(profile).map_err(|_| {
         Failure::check(
             "prompt_invalid",
@@ -1375,42 +1367,96 @@ fn render_all(profile: &Profile) -> super::Result<()> {
     Ok(())
 }
 
-/// Render every prompt document of every nightly task `profile` would run
-/// as the task's run renders it, through the same function: each of
-/// Magic Context's frames holds an input, and each runtime marker the
-/// task's kind fills holds a value. A marker no run fills, or a stray
-/// opening bracket, refuses the pack here instead of failing every run
-/// after the pack was approved. The documents are the ones the task's
-/// declaration names and the ones its id names
-/// (`dreamer/<task id>/system` and `/user`), which some kinds read instead.
-fn render_tasks(profile: &Profile) -> Result<(), String> {
+/// Why a nightly task's documents fail a pack's check. The task id and the
+/// document name are identifiers the schema's grammar checked; a reason
+/// still quotes them only through [`id_text`].
+enum TaskDocument {
+    /// The task declares no document for a prompt role its run reads.
+    Undeclared { task: String, role: &'static str },
+    /// The run reads a document the pack does not have.
+    Missing { task: String, document: String },
+    /// The document does not render as the run renders it.
+    Unrendered { task: String, document: String },
+}
+
+impl TaskDocument {
+    fn failure(&self, id: &PackId) -> Failure {
+        let what = match self {
+            Self::Undeclared { task, role } => format!(
+                "its nightly task {} reads a prompt document for the role {role}, which the task does not declare",
+                id_text(task)
+            ),
+            Self::Missing { task, document } => format!(
+                "its nightly task {} reads the prompt document {}, which the pack does not have",
+                id_text(task),
+                id_text(document)
+            ),
+            Self::Unrendered { task, document } => format!(
+                "its nightly task {}: the prompt document {} does not render",
+                id_text(task),
+                id_text(document)
+            ),
+        };
+        Failure::check(
+            "prompt_invalid",
+            format!("{} {}: {what}", id.name, id.version),
+        )
+    }
+}
+
+/// A task id or document name, quoted when it has the shape the schema
+/// gives them, described otherwise.
+fn id_text(name: &str) -> String {
+    static GRAMMAR: LazyLock<Regex> =
+        LazyLock::new(|| compile_regex(r"^[a-z0-9][a-z0-9:/._-]{0,127}$").unwrap());
+    if GRAMMAR.is_match(name) {
+        name.to_owned()
+    } else {
+        format!("a name of {} bytes that is not valid", name.len())
+    }
+}
+
+/// Render every prompt document every nightly task `profile` would run
+/// reads, as the task's run renders it: the documents come from the run's
+/// own lookup ([`crate::dreamer::task::run_document`]) for every prompt
+/// role the task's kind has, and each renders through the run's function
+/// with an input in each of Magic Context's frames and a value in each
+/// runtime marker the kind fills. A document the run would read that is
+/// missing, a marker no run fills, or a stray opening bracket refuses the
+/// pack here instead of failing every run after the pack was approved.
+fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
+    use crate::dreamer::task::{document_prompts, run_document};
     let inputs: Vec<(&str, &str)> = FRAMES.iter().map(|(name, _)| (*name, "input")).collect();
     for task in super::list(&profile.body, "tasks") {
         if !task["enabled"].as_bool().unwrap_or(true) {
             continue;
         }
         let kind = text(task, "kind");
+        let id = text(task, "id");
         let values: Vec<(&str, &str)> = super::task_fills(kind)
             .unwrap_or_default()
             .iter()
             .map(|name| (*name, "value"))
             .collect();
-        let id = text(task, "id");
-        let declared = task["prompts"]
-            .as_object()
-            .into_iter()
-            .flat_map(|prompts| prompts.values())
-            .filter_map(Value::as_str)
-            .map(str::to_owned);
-        let named = ["system", "user"]
-            .map(|role| format!("dreamer/{id}/{role}"))
-            .into_iter()
-            .filter(|document| profile.body["prompts"].get(document).is_some());
-        let documents: BTreeSet<String> = declared.chain(named).collect();
-        for document in &documents {
-            crate::dreamer::task::document_prompts(
-                profile, kind, document, document, &inputs, &values,
-            )?;
+        for role in super::task_prompt_roles(kind).unwrap_or_default() {
+            let Some(document) = run_document(kind, id, &task["prompts"], role) else {
+                return Err(TaskDocument::Undeclared {
+                    task: id.to_owned(),
+                    role,
+                });
+            };
+            if profile.body["prompts"].get(&document).is_none() {
+                return Err(TaskDocument::Missing {
+                    task: id.to_owned(),
+                    document,
+                });
+            }
+            if document_prompts(profile, kind, &document, &document, &inputs, &values).is_err() {
+                return Err(TaskDocument::Unrendered {
+                    task: id.to_owned(),
+                    document,
+                });
+            }
         }
     }
     Ok(())

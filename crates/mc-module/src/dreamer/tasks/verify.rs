@@ -67,7 +67,9 @@ use super::LIVE_MEMORY;
 use crate::dreamer::branches::{main_checkout, Refs};
 use crate::dreamer::checkout::{Checkout, Limits, SEARCH_LIMITS};
 use crate::dreamer::run::{StepCap, TaskInput, TaskReply, STEP_CAP};
-use crate::dreamer::task::{document_prompts, Applied, Batch, Owner, Task, TaskContext};
+use crate::dreamer::task::{
+    document_prompts, run_document, Applied, Batch, Owner, Task, TaskContext,
+};
 use crate::memory_writes::table_exists;
 use crate::summary::fit::Window;
 
@@ -730,7 +732,16 @@ impl Verify {
             ));
         };
         let declared = Arc::new(Declared::of(context.declaration, self.kind()));
-        let document = |key: &str| context.declaration["prompts"][key].as_str();
+        // The run reads the documents `run_document` names, the lookup a
+        // pack's check renders too.
+        let document = |role: &str| {
+            run_document(
+                self.kind(),
+                context.task_id(),
+                &context.declaration["prompts"],
+                role,
+            )
+        };
         let system = document("system")
             .ok_or_else(|| format!("{} declares no system prompt", declared.task))?;
         let pool = context
@@ -858,7 +869,7 @@ impl Verify {
                     ),
                     None => (
                         INPUT_FRAME,
-                        read_document,
+                        read_document.clone(),
                         input(&plan.memories, &group.lookup),
                     ),
                 };
@@ -876,8 +887,8 @@ impl Verify {
                 let (system, message) = document_prompts(
                     context.profile,
                     self.kind(),
-                    system,
-                    user,
+                    &system,
+                    &user,
                     &[(frame, text.as_str())],
                     &[("projectIdentity", project.as_str())],
                 )?;

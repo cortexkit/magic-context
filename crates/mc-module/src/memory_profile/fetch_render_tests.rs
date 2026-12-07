@@ -58,23 +58,41 @@ async fn checked(pack: &Built) -> Vec<String> {
 
 const MAP_SYSTEM: &str = "prompts/dreamer/map-memories/system.md";
 const REVIEW_USER: &str = "prompts/dreamer/review-user-memories/user.swe-categories.md";
-const TASK_REFUSED: &str =
-    "@cortexkit/memory-swe 9.9.9: the prompt documents of one of its nightly tasks do not render";
+/// The reason a check of the software pack at 9.9.9 gives when the
+/// document `document` of its nightly task `task` does not render.
+fn unrendered(task: &str, document: &str) -> String {
+    format!(
+        "@cortexkit/memory-swe 9.9.9: its nightly task {task}: the prompt document {document} does not render"
+    )
+}
 
 #[tokio::test(start_paused = true)]
 async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refused_at_check() {
-    for (file, line) in [
+    let map = unrendered("swe:map-memories", "dreamer/swe:map-memories/system");
+    let review = unrendered(
+        "base:review-user-memories",
+        "dreamer/base:review-user-memories/user",
+    );
+    for (file, line, reason) in [
         // A name no task kind fills.
-        (MAP_SYSTEM, "Reviewer note: \u{27e6}reviewer-note\u{27e7}"),
+        (
+            MAP_SYSTEM,
+            "Reviewer note: \u{27e6}reviewer-note\u{27e7}",
+            &map,
+        ),
         // An opening bracket that starts no marker.
-        (MAP_SYSTEM, "A bracket \u{27e6} alone"),
+        (MAP_SYSTEM, "A bracket \u{27e6} alone", &map),
         // A name another kind fills, in a document of a kind that fills
         // nothing.
-        (REVIEW_USER, "Project: \u{27e6}projectIdentity\u{27e7}"),
+        (
+            REVIEW_USER,
+            "Project: \u{27e6}projectIdentity\u{27e7}",
+            &review,
+        ),
     ] {
         assert_eq!(
             checked(&swe_with_line(file, line)).await,
-            [TASK_REFUSED],
+            [reason.clone()],
             "{file}: {line}"
         );
     }
@@ -86,6 +104,65 @@ async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refus
         ))
         .await,
         Vec::<String>::new()
+    );
+}
+
+/// The software pack republished at 9.9.9 after `edit` changed its
+/// manifest.
+fn swe_edited(edit: impl FnOnce(&mut Value)) -> Built {
+    let swe = &bundled::packages()[1];
+    let mut env = swe.env.clone();
+    env["version"] = json!("9.9.9");
+    edit(&mut env);
+    build(env, swe.files.clone())
+}
+
+/// The task of `env` whose id is `id`.
+fn task<'a>(env: &'a mut Value, id: &str) -> &'a mut Value {
+    env["body"]["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|task| task["id"] == id)
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_kind_that_reads_documents_named_after_its_id_is_checked_on_those() {
+    // Every kind but the verify kinds reads `dreamer/<task id>/system` and
+    // `/user`, whatever its declaration names. Renamed, with the declaration
+    // following the new names, every document still exists and renders, but
+    // not the ones the task's run reads.
+    let pack = swe_edited(|env| {
+        for role in ["system", "user"] {
+            let old = format!("dreamer/swe:map-memories/{role}");
+            let new = format!("{old}.renamed");
+            let prompts = env["body"]["prompts"].as_object_mut().unwrap();
+            let document = prompts.remove(&old).unwrap();
+            prompts.insert(new.clone(), document);
+            task(env, "swe:map-memories")["prompts"][role] = json!(new);
+        }
+    });
+    assert_eq!(
+        checked(&pack).await,
+        ["@cortexkit/memory-swe 9.9.9: its nightly task swe:map-memories reads the prompt document dreamer/swe:map-memories/system, which the pack does not have"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verify_task_is_checked_on_every_document_its_declaration_names_for_its_run() {
+    // The verify kinds read the documents their declaration names, the
+    // optional one for memories without a diff included: `verify` reads it
+    // for every memory that has no diff.
+    let pack = swe_edited(|env| {
+        task(env, "swe:verify")["prompts"]
+            .as_object_mut()
+            .unwrap()
+            .remove("user_without_diff");
+    });
+    assert_eq!(
+        checked(&pack).await,
+        ["@cortexkit/memory-swe 9.9.9: its nightly task swe:verify reads a prompt document for the role user_without_diff, which the task does not declare"]
     );
 }
 
