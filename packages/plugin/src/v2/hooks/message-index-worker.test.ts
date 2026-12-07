@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import * as chunkWriter from "../../features/magic-context/chunk-embedding-writer";
 import {
     getLastIndexedOrdinal,
@@ -16,6 +16,7 @@ import { createMessageIndexReconciler } from "../../features/magic-context/messa
 import { reconcileFtsPage } from "../../features/magic-context/message-index-reconcile-worker";
 import { LATEST_SUPPORTED_VERSION } from "../../features/magic-context/storage-db";
 import * as bootQuiet from "../../plugin/boot-quiet";
+import * as logger from "../../shared/logger";
 import * as reusableWorker from "../../shared/reusable-worker";
 import {
     getSqliteDatabasePath,
@@ -35,6 +36,7 @@ function holdIndexWorker(
     gate: Int32Array<SharedArrayBuffer>,
     observe?: (flag: Int32Array<SharedArrayBuffer>) => void,
     reply?: (reply: { error?: string; value?: { kind?: string } }) => void,
+    opened?: (worker: ReturnType<typeof reusableWorker.reuseWorker>) => void,
 ) {
     const reuse = reusableWorker.reuseWorker;
     return spyOn(reusableWorker, "reuseWorker").mockImplementation((entry, options, idle) => {
@@ -55,6 +57,7 @@ function holdIndexWorker(
                     post(message);
                 };
             }
+            opened?.(worker);
             return worker;
         }
         return reuse(entry, options, idle);
@@ -1198,6 +1201,69 @@ test("disposing a Location cancels a projected page and a replacement catches up
         Atomics.notify(gate, 1);
         workers.mockRestore();
         schedule.mockRestore();
+        await fixture.cleanup();
+        bootQuiet.setBootQuietPeriodForTests(null);
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
+test("a held reconciliation worker uses only the remaining shutdown budget", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(1124, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    const gate = new Int32Array(new SharedArrayBuffer(12));
+    const closing = Promise.withResolvers<void>();
+    const exited = Promise.withResolvers<void>();
+    let cancelled: Int32Array | undefined;
+    let forced = 0;
+    const workers = holdIndexWorker(
+        gate,
+        (flag) => {
+            cancelled = flag;
+        },
+        undefined,
+        (worker) => {
+            worker.once("exit", () => exited.resolve());
+            const post = worker.postMessage.bind(worker);
+            worker.postMessage = (message: unknown) => {
+                if (message && typeof message === "object" && "kind" in message && message.kind === "close")
+                    closing.resolve();
+                post(message);
+            };
+            const terminate = worker.terminate.bind(worker);
+            worker.terminate = () => {
+                forced++;
+                return terminate();
+            };
+        },
+    );
+    const logs = spyOn(logger, "log");
+    let disposing: Promise<void> | undefined;
+    try {
+        await fixture.pass();
+        await waitForIndexGate(gate, 2);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        disposing = fixture.disposeHook(performance.now() + 100);
+        expect(cancelled && Atomics.load(cancelled, 0)).toBe(1);
+        await closing.promise;
+        expect(forced).toBe(0);
+        jest.advanceTimersByTime(100);
+        expect(forced).toBe(1);
+        await disposing;
+        jest.useRealTimers();
+        await exited.promise;
+        await drainIndex();
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+        expect(logs.mock.calls.flat().filter((line) => String(line).includes("v2 indexReconciler cleanup")))
+            .toEqual(["[magic-context] v2 indexReconciler cleanup reached the shutdown deadline"]);
+    } finally {
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        jest.advanceTimersByTime(1500);
+        jest.useRealTimers();
+        await disposing;
+        logs.mockRestore();
+        workers.mockRestore();
         await fixture.cleanup();
         bootQuiet.setBootQuietPeriodForTests(null);
         __resetMessageIndexAsyncForTests();

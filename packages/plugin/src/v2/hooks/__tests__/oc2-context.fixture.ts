@@ -432,10 +432,10 @@ async function createOc2ContextFixture(
     // release's module graph loaded by a test (see `useRelease`).
     let release: (context: V2Context) => ReturnType<typeof registerContext> = registerContext;
     const cleanups: (() => Promise<void> | void)[] = [];
-    const disposeHook = async () => {
+    const disposeHook = async (deadline?: number) => {
         const current = duties;
         duties = undefined;
-        await current?.dispose();
+        await current?.dispose(deadline);
     };
     teardown.stop = async () => {
         await disposeHook();
