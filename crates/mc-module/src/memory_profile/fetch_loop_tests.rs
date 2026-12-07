@@ -472,9 +472,14 @@ async fn a_check_carrying_a_loop_changes_nothing_for_the_next_check() {
         package(&y.pack, false),
         package(&x10.pack, false),
     ]);
-    let alone = consumer::answer(&Arc::default(), fake.clone(), consumer::CHECK, second.clone())
-        .await
-        .unwrap();
+    let alone = consumer::answer(
+        &Arc::default(),
+        fake.clone(),
+        consumer::CHECK,
+        second.clone(),
+    )
+    .await
+    .unwrap();
     assert_eq!(alone["ok"], true, "{alone}");
     let loader: Arc<Loader> = Arc::default();
     let one = consumer::answer(&loader, fake.clone(), consumer::CHECK, first)
