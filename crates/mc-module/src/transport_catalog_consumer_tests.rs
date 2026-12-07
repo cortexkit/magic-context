@@ -212,3 +212,33 @@ async fn the_handler_answers_a_consumer_request_through_its_request_path() {
     }
     harness.shutdown().await;
 }
+
+/// Entorhinal may add a `connect_ref` member (32 lowercase hex) to every
+/// request. The module does not read it: a `check` or `prefetch` carrying
+/// it, accepted or refused, is answered exactly as the same request
+/// without it.
+#[tokio::test]
+async fn a_request_carrying_a_connect_ref_is_answered_as_one_without_it() {
+    let handler = handler();
+    handler
+        .on_bind(&consumer_route(Some(reserved("entorhinal"))))
+        .await;
+    for (file, op) in [("check", CHECK), ("prefetch", PREFETCH)] {
+        let accepted: Value = serde_json::from_slice(&compiled_request(file, op)).unwrap();
+        // The same request with one package of another kind: refused.
+        let mut refused = accepted.clone();
+        refused["params"]["packages"][0]["kind"] = json!("agent-skill");
+        for request in [accepted, refused] {
+            let mut carrying = request.clone();
+            carrying["params"]["connect_ref"] = json!("0123456789abcdef0123456789abcdef");
+            let without = served(&handler, CHANNEL, &serde_json::to_vec(&request).unwrap())
+                .await
+                .unwrap();
+            let with = served(&handler, CHANNEL, &serde_json::to_vec(&carrying).unwrap())
+                .await
+                .unwrap();
+            assert!(without.is_ok(), "{op}: {without:?}");
+            assert_eq!(with, without, "{op}");
+        }
+    }
+}
