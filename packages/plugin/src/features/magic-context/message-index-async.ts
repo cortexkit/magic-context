@@ -746,7 +746,6 @@ export function isSessionReconciled(sessionId: string): boolean {
 
 export function clearSessionTracking(sessionId: string): void {
     invalidateIncrementalWork(sessionId);
-    rebuildingSessions.delete(sessionId);
     heapHolder.clearAndReindexScheduledSessions.delete(sessionId);
     heapHolder.reconciledSessions.delete(sessionId);
     heapHolder.reconciledSnapshots.delete(sessionId);
@@ -754,6 +753,11 @@ export function clearSessionTracking(sessionId: string): void {
     heapHolder.reconciliationScheduledSessions.delete(sessionId);
     heapHolder.sessionLocks.delete(sessionId);
     heapHolder.activeReconcilerBuffers.delete(sessionId);
+}
+
+export function forgetDeletedSessionIndex(sessionId: string): void {
+    clearSessionTracking(sessionId);
+    rebuildingSessions.delete(sessionId);
 }
 
 function invalidateIncrementalWork(sessionId: string): void {

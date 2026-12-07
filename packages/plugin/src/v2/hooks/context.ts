@@ -32,7 +32,7 @@ import {
     setHomeProjectPermission,
 } from "../../features/magic-context/memory/project-identity";
 import {
-    clearSessionTracking,
+    forgetDeletedSessionIndex,
     scheduleClearAndReindex,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
@@ -2641,7 +2641,7 @@ async function setupContext(
                         }
                         if (event.type === "session.deleted") {
                             indexReconciler?.forget(sessionID);
-                            clearSessionTracking(sessionID);
+                            forgetDeletedSessionIndex(sessionID);
                             recoveredInstructions.delete(sessionID);
                             overflowRecovery.forget(sessionID);
                             hostFoldIdle?.active(sessionID);

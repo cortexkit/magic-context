@@ -11,6 +11,8 @@ import { getLastIndexedOrdinal } from "../../features/magic-context/message-inde
 import {
     __resetMessageIndexAsyncForTests,
     getMessageIndexQueueHeapStats,
+    isMessageIndexSearchable,
+    scheduleClearAndReindex,
 } from "../../features/magic-context/message-index-async";
 import { searchMessageHistory } from "../../features/magic-context/search";
 import {
@@ -141,11 +143,14 @@ test("deleting a session after FTS projection prevents the page from writing", a
         while (!Atomics.load(release, 2) && getMessageIndexQueueHeapStats().queueLength > 0)
             await new Promise<void>((resolve) => setImmediate(resolve));
         expect(Atomics.load(release, 2)).toBe(1);
+        scheduleClearAndReindex(fixture.db, fixture.session, () => []);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
         const deleted = events.emit({
             type: "session.deleted",
             data: { sessionID: fixture.session },
         });
         await deleted;
+        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
         expect(cancelled && Atomics.load(cancelled, 0)).toBe(1);
         Atomics.store(release, 1, 1);
         Atomics.notify(release, 1);

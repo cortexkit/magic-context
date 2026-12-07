@@ -6,10 +6,10 @@ import {
 } from "../../features/magic-context/message-index";
 import {
     __resetMessageIndexAsyncForTests,
-    clearSessionTracking,
     getMessageIndexQueueHeapStats,
     isMessageIndexSearchable,
     scheduleClearAndReindex,
+    scheduleReconciliation,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 import * as bootQuiet from "../../plugin/boot-quiet";
@@ -204,7 +204,7 @@ test("a missing first anchor returns stale without committing from OFFSET", asyn
     }
 });
 
-test("a scheduled clear survives disposal until replacement catch-up; deletion releases its search block", async () => {
+test("a scheduled clear survives disposal until replacement catch-up", async () => {
     __resetMessageIndexAsyncForTests();
     const fixture = await oc2ContextFixture(1104, { temporal: false, instructions: false });
     const path = getSqliteDatabasePath(fixture.raw)!;
@@ -225,12 +225,9 @@ test("a scheduled clear survives disposal until replacement catch-up; deletion r
         await old.stop();
         await drainIndex(queued);
         expect(isMessageIndexSearchable(fixture.session)).toBe(false);
-        scheduleClearAndReindex(fixture.db, fixture.session, source);
+        scheduleReconciliation(fixture.db, fixture.session, source);
+        expect(queued).toHaveLength(1);
         await drainIndex(queued);
-        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
-        scheduleClearAndReindex(fixture.db, fixture.session, source);
-        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
-        clearSessionTracking(fixture.session);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
     } finally {
         schedule.mockRestore();
