@@ -4836,7 +4836,13 @@ describe("Rust mode authority adapter", () => {
         };
         const logSpy = spyOn(logger, "sessionLog").mockImplementation(() => {});
         try {
-            const transform = createRustModeTransform(makeDeps(db, moduleClient), { moduleClient });
+            // The final-page retry gets what is left of a 45-second budget that
+            // starts just before it, so a real clock can give 44,999. Freeze the
+            // time: no timer has to fire here, the stub fails both final pages at once.
+            const transform = createRustModeTransform(makeDeps(db, moduleClient), {
+                moduleClient,
+                clockForTests: { setTimeout, clearTimeout, now: () => 1_000_000 },
+            });
             const output = { messages: [] as unknown[] };
             await expect(
                 transform.run(sessionId, messages, output, makeMeta(db, sessionId)),
@@ -6637,7 +6643,12 @@ describe("Rust mode authority adapter", () => {
         };
         const deps = makeDeps(db, moduleClient);
         deps.pendingMaterializationSessions.add(sessionId);
-        const transform = createRustModeTransform(deps, { moduleClient });
+        // The final-page retry gets what is left of a 45-second budget that starts
+        // just before it; a frozen time keeps it exact. No timer has to fire here.
+        const transform = createRustModeTransform(deps, {
+            moduleClient,
+            clockForTests: { setTimeout, clearTimeout, now: () => 1_000_000 },
+        });
         const output = { messages: [] as unknown[] };
         await transform.run(sessionId, makeMessages(sessionId), output, makeMeta(db, sessionId));
         expect(calls).toHaveLength(2);
