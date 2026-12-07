@@ -174,14 +174,15 @@ async function runOc2(wide: boolean) {
     }
 }
 
-for (const [host, run] of [
-    ["OpenCode 1", runOc1],
-    ["OpenCode 2", runOc2],
+for (const [host, run, smallFrames] of [
+    ["OpenCode 1", runOc1, 23],
+    ["OpenCode 2", runOc2, 27],
 ] as const) {
-    test(`${host} full prompt WAL stays within four extra pages on a wide row`, async () => {
+    test(`${host} full prompt WAL fits the small-row and wide-row budgets`, async () => {
         const narrow = await run(false);
         const wide = await run(true);
         console.log({ host, narrow, wide });
+        expect(narrow.total).toBeLessThanOrEqual(32 + smallFrames * narrow.frameBytes);
         expect(wide.total).toBeGreaterThan(wide.afterRequest);
         expect(wide.total - narrow.total).toBeLessThanOrEqual(4 * wide.frameBytes);
     });

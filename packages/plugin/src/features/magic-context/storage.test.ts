@@ -439,6 +439,41 @@ describe("magic-context storage", () => {
         }
     });
 
+    it("pads non-ASCII hint decisions by UTF-8 bytes", () => {
+        const db = makeMemoryDatabase();
+        try {
+            const hint = { messageId: "u1", decision: "hint" as const, text: "résumé 節 🍎" };
+            const step = 8 * 1024;
+            const baseBytes = Buffer.byteLength(stableStringify([hint]));
+            hint.text += "x".repeat(step - baseBytes);
+            expect(appendAutoSearchHintDecision(db, "utf8-hint", hint).ok).toBe(true);
+            const row = db
+                .prepare(
+                    "SELECT auto_search_hint_decisions AS value FROM session_meta WHERE session_id = ?",
+                )
+                .get("utf8-hint") as { value: string };
+            expect(Buffer.byteLength(row.value)).toBe(step);
+            expect(row.value).toBe(stableStringify([hint]));
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("stores note nudge anchors as compact JSON", () => {
+        const db = makeMemoryDatabase();
+        try {
+            expect(appendNoteNudgeAnchor(db, "compact-anchor", "u1", "Read the note.")).toBe(true);
+            const row = db
+                .prepare(
+                    "SELECT note_nudge_anchors AS value FROM session_meta WHERE session_id = ?",
+                )
+                .get("compact-anchor") as { value: string };
+            expect(row.value).toBe(stableStringify([{ messageId: "u1", text: "Read the note." }]));
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     it("busting cleanup caps only hidden omissions and preserves visible decisions", () => {
         const db = makeMemoryDatabase();
         const sessionId = "ses-hidden-omission-cap";
