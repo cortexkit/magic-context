@@ -491,6 +491,14 @@ pub struct State {
     pub ceiling_sent: bool,
 }
 
+/// The cadence an ordinary reminder advances when it fires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Cadence {
+    last_level: Option<Level>,
+    last_u: u64,
+    last_fire_turn: Option<u64>,
+}
+
 /// What a pass sends.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reminders {
@@ -514,6 +522,20 @@ fn refire_tokens(t: u64) -> u64 {
 }
 
 impl State {
+    pub(crate) fn cadence(&self) -> Cadence {
+        Cadence {
+            last_level: self.last_level,
+            last_u: self.last_u,
+            last_fire_turn: self.last_fire_turn,
+        }
+    }
+
+    pub(crate) fn restore_cadence(&mut self, cadence: Cadence) {
+        self.last_level = cadence.last_level;
+        self.last_u = cadence.last_u;
+        self.last_fire_turn = cadence.last_fire_turn;
+    }
+
     /// The model called `ctx_reduce`.
     pub fn reduced(&mut self) {
         self.grace_pending = true;

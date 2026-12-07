@@ -66,6 +66,9 @@ mod broca_plan_note_writer_tests;
 #[path = "reminder_delivery_tests.rs"]
 mod reminder_delivery_tests;
 
+#[path = "reminder_expiry_tests.rs"]
+mod reminder_expiry_tests;
+
 #[path = "reduce_reminder_tests.rs"]
 mod reduce_reminder_tests;
 
@@ -231,6 +234,11 @@ struct Client {
     sent: Mutex<Vec<SendRequest>>,
     /// Refusals the next sends get, one each, before sends are accepted.
     send_refusals: Mutex<VecDeque<crate::client::ClientError>>,
+    send_replies: Mutex<VecDeque<SendReply>>,
+    status_calls: Mutex<Vec<String>>,
+    status_replies: Mutex<VecDeque<reminder_expiry_tests::StatusReply>>,
+    status_started: tokio::sync::Notify,
+    read_token_family: Option<String>,
 }
 
 impl RunnerClient for Client {
@@ -256,6 +264,17 @@ impl RunnerClient for Client {
     async fn turn_system_cleared(&self, session: &SessionRef) -> bool {
         self.capabilities
             .turn_system_cleared(&session.runner, 1, async {
+                self.descriptions
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(serde_json::json!({})))
+            })
+            .await
+    }
+    async fn send_status_available(&self, session: &SessionRef) -> Option<bool> {
+        self.capabilities
+            .send_status(&session.runner, 1, async {
                 self.descriptions
                     .lock()
                     .unwrap()
@@ -299,7 +318,9 @@ impl RunnerClient for Client {
             })
             .cloned()
             .collect();
-        Ok(ReadPage::new(selected, head))
+        let mut page = ReadPage::new(selected, head);
+        page.token_family.clone_from(&self.read_token_family);
+        Ok(page)
     }
     async fn apply_view(
         &self,
@@ -357,7 +378,30 @@ impl RunnerClient for Client {
         self.sent.lock().unwrap().push(request);
         match self.send_refusals.lock().unwrap().pop_front() {
             Some(refusal) => Err(refusal),
-            None => Ok(SendReply::new("pending")),
+            None => Ok(self
+                .send_replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| SendReply::new("pending"))),
+        }
+    }
+    async fn send_status(
+        &self,
+        _: &SessionRef,
+        request: cortexkit_role_llm_runner::send_status::SendStatusRequest,
+    ) -> Result<SendReply, crate::client::ClientError> {
+        self.status_calls.lock().unwrap().push(request.send_id);
+        self.status_started.notify_one();
+        let reply = self
+            .status_replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected status call");
+        match reply {
+            reminder_expiry_tests::StatusReply::Reply(reply) => *reply,
+            reminder_expiry_tests::StatusReply::Hold => std::future::pending().await,
         }
     }
     async fn send_child(

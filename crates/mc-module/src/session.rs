@@ -335,6 +335,7 @@ pub struct Session {
     lost_view_offer: Option<LostViewOffer>,
     /// The `ctx_reduce` reminders' cadence.
     nudges: crate::nudges::State,
+    reminder_records: ReminderRecords,
     reduce_reminder_plan: reminders::ReduceReminderPlan,
     /// When the session last got a clock note, and whether its plan refused
     /// one ([`crate::clock_note`]).
@@ -1374,6 +1375,7 @@ mod publish;
 mod reads;
 mod recent;
 mod reminders;
+pub use reminders::ReminderRecords;
 pub(crate) mod render_failed;
 pub(crate) mod stand_in;
 mod summaries;

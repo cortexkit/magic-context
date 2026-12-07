@@ -2,10 +2,138 @@
 
 use super::*;
 use crate::{client::ClientError, nudges};
+use cortexkit_role_llm_runner::{
+    errors,
+    send::{delivered_as, states, SendReply},
+    send_status::SendStatusRequest,
+};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::time::{timeout_at, Instant};
 
 const FALLBACK_INTERVAL: Duration = Duration::from_secs(3_600);
+// The exact lifetime doesn't matter because a reminder that expired unread can be sent again when due.
+const REMINDER_LIFETIME_MS: u64 = 30 * 60 * 1_000;
+// Stay well below the shortest example ride deadline (1.5 s): a missed lookup only postpones a reminder.
+const STATUS_BUDGET: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Ordinary,
+    Ceiling,
+    Keep,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Ordinary, Self::Ceiling, Self::Keep];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ordinary => nudges::REMINDER_KIND,
+            Self::Ceiling => nudges::CEILING_KIND,
+            Self::Keep => KEEP_KIND,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Fate {
+    Unknown,
+    Delivered,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReminderSend {
+    send_id: String,
+    expires_at_ms: u64,
+    fate: Fate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cadence_before_send: Option<nudges::Cadence>,
+}
+
+/// Send records and log rate limits survive the session being saved and reloaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReminderRecords {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ordinary: Option<ReminderSend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ceiling: Option<ReminderSend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep: Option<ReminderSend>,
+    failures_logged: u8,
+    unsupported_logged: bool,
+}
+
+impl ReminderRecords {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ordinary.is_none()
+            && self.ceiling.is_none()
+            && self.keep.is_none()
+            && self.failures_logged == 0
+            && !self.unsupported_logged
+    }
+
+    fn slot(&mut self, kind: Kind) -> &mut Option<ReminderSend> {
+        match kind {
+            Kind::Ordinary => &mut self.ordinary,
+            Kind::Ceiling => &mut self.ceiling,
+            Kind::Keep => &mut self.keep,
+        }
+    }
+
+    fn due(&self, now: u64) -> [Option<&ReminderSend>; 3] {
+        [&self.ordinary, &self.ceiling, &self.keep].map(|record| {
+            record
+                .as_ref()
+                .filter(|send| send.fate == Fate::Unknown && now >= send.expires_at_ms)
+        })
+    }
+}
+
+fn receipt_is_final(reply: &SendReply) -> bool {
+    reply.delivered.as_ref().is_some_and(|receipt| {
+        // The runner passed an `unknown` receipt's reminder on, so resending risks a duplicate.
+        matches!(
+            receipt.r#as.as_str(),
+            delivered_as::STEP | delivered_as::TURN | delivered_as::UNKNOWN
+        )
+    })
+}
+
+enum Resolution {
+    Delivered,
+    Unread,
+    Uncertain(&'static str),
+}
+
+fn resolve_status(result: Result<SendReply, ClientError>) -> Resolution {
+    match result {
+        Ok(reply) if receipt_is_final(&reply) => Resolution::Delivered,
+        Ok(reply) => match reply.delivered.as_ref() {
+            Some(receipt) if receipt.r#as == delivered_as::PENDING => Resolution::Unread,
+            None if matches!(
+                reply.state.as_str(),
+                states::PENDING | states::EXPIRED | states::SUPERSEDED
+            ) =>
+            {
+                Resolution::Unread
+            }
+            _ => Resolution::Uncertain("unknown reply"),
+        },
+        Err(error)
+            if !error.outcome_unknown
+                && matches!(
+                    error.code.as_deref(),
+                    Some(errors::UNKNOWN_SEND | errors::SEND_RETRACTED)
+                ) =>
+        {
+            Resolution::Unread
+        }
+        Err(_) => Resolution::Uncertain("status call failed"),
+    }
+}
 
 /// A runner's plan can outlive a module build, but Setup can also replace it.
 /// Keep the observation in memory, separate from the durable reminder cadence.
@@ -54,6 +182,113 @@ fn refused_template(error: &ClientError) -> bool {
 }
 
 impl Session {
+    /// Resolve all due sends after publishing the view, before either reminder decision.
+    pub(super) async fn resolve_expired_reminders<C: RunnerClient>(&mut self, client: &C) {
+        let due = self.reminder_records.due(crate::clock_note::now_ms());
+        if due.iter().all(Option::is_none) {
+            return;
+        }
+        let deadline = Instant::now() + STATUS_BUDGET;
+        match timeout_at(deadline, client.send_status_available(&self.key)).await {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
+                if !self.reminder_records.unsupported_logged {
+                    self.reminder_records.unsupported_logged = true;
+                    tracing::info!(
+                        session = %self.key.session,
+                        "ck-mc: session: an expired reminder cannot be sent again because the runner does not declare send_status"
+                    );
+                }
+                return;
+            }
+            unknown => {
+                let reason = if unknown.is_err() {
+                    "lookup timed out"
+                } else {
+                    "runner discovery failed"
+                };
+                let due = due.map(|record| record.is_some());
+                for (kind, due) in Kind::ALL.into_iter().zip(due) {
+                    if due {
+                        self.log_status_miss(kind, reason);
+                    }
+                }
+                return;
+            }
+        }
+        let lookup = |record: Option<&ReminderSend>| {
+            let request = record.map(|send| SendStatusRequest::new(send.send_id.clone()));
+            let key = &self.key;
+            async move {
+                let request = request?;
+                Some(
+                    match timeout_at(deadline, client.send_status(key, request)).await {
+                        Ok(result) => resolve_status(result),
+                        Err(_) => Resolution::Uncertain("lookup timed out"),
+                    },
+                )
+            }
+        };
+        let [ordinary, ceiling, keep] = due;
+        let (ordinary, ceiling, keep) =
+            tokio::join!(lookup(ordinary), lookup(ceiling), lookup(keep));
+        for (kind, resolution) in Kind::ALL.into_iter().zip([ordinary, ceiling, keep]) {
+            match resolution {
+                Some(Resolution::Delivered) => {
+                    self.reminder_records.slot(kind).as_mut().unwrap().fate = Fate::Delivered;
+                }
+                Some(Resolution::Unread) => {
+                    let record = self.reminder_records.slot(kind).take().unwrap();
+                    match kind {
+                        Kind::Ordinary => {
+                            if let Some(cadence) = record.cadence_before_send {
+                                self.nudges.restore_cadence(cadence);
+                            }
+                        }
+                        Kind::Ceiling => self.nudges.ceiling_sent = false,
+                        Kind::Keep => self.keep_requested = false,
+                    }
+                }
+                Some(Resolution::Uncertain(reason)) => self.log_status_miss(kind, reason),
+                None => {}
+            }
+        }
+    }
+
+    fn log_status_miss(&mut self, kind: Kind, reason: &str) {
+        let bit = 1 << kind as u8;
+        if self.reminder_records.failures_logged & bit == 0 {
+            self.reminder_records.failures_logged |= bit;
+            tracing::info!(
+                session = %self.key.session,
+                kind = kind.key(),
+                reason,
+                "ck-mc: session: reminder delivery status is unknown; will check again on a later pass"
+            );
+        }
+    }
+
+    fn record_reminder(
+        &mut self,
+        kind: Kind,
+        send_id: String,
+        expires_at_ms: u64,
+        reply: &SendReply,
+        cadence_before_send: Option<nudges::Cadence>,
+    ) {
+        let fate = if receipt_is_final(reply) {
+            Fate::Delivered
+        } else {
+            Fate::Unknown
+        };
+        *self.reminder_records.slot(kind) = Some(ReminderSend {
+            send_id,
+            expires_at_ms,
+            fate,
+            cadence_before_send,
+        });
+    }
+
     /// Send the `ctx_reduce` reminders this pass calls for (see
     /// [`crate::nudges`]), measured on what the model sees now.
     pub(super) async fn remind<C: RunnerClient>(
@@ -81,19 +316,24 @@ impl Session {
         let protected_from = lanes::protected_cutoff(&context, floor);
         let measurement = nudges::measure(&context, protected_from, &self.queued, self.cut);
         let turns = self.pruned_turns + nudges::person_turns(self.index.entries());
+        let cadence_before_send = self.nudges.cadence();
         let reminders = self.nudges.decide(&measurement, rebuilt, turns, cut_moved);
         let sends = [
-            (reminders.tool_result, nudges::REMINDER_KIND),
-            (reminders.ceiling, nudges::CEILING_KIND),
+            (
+                reminders.tool_result,
+                Kind::Ordinary,
+                Some(cadence_before_send),
+            ),
+            (reminders.ceiling, Kind::Ceiling, None),
         ];
-        for (template_kind, kind) in sends {
+        for (template_kind, kind, cadence) in sends {
             let Some(template_kind) = template_kind else {
                 continue;
             };
             if self
-                .send_reduce_reminder(client, &measurement, template_kind, kind)
+                .send_reduce_reminder(client, &measurement, template_kind, kind, cadence)
                 .await
-                && kind == nudges::CEILING_KIND
+                && matches!(kind, Kind::Ceiling)
             {
                 self.nudges.ceiling_sent = true;
             }
@@ -105,11 +345,12 @@ impl Session {
         client: &C,
         measurement: &nudges::Measurement,
         template_kind: &str,
-        kind: &str,
+        kind: Kind,
+        cadence: Option<nudges::Cadence>,
     ) -> bool {
         let mut v1 = self.reduce_reminder_plan.use_v1(Instant::now());
         loop {
-            let Some(send_id) = self.next_reminder_id(kind) else {
+            let Some(send_id) = self.next_reminder_id(kind.key()) else {
                 return false;
             };
             let template = if v1 {
@@ -117,9 +358,15 @@ impl Session {
             } else {
                 nudges::reminder(template_kind, measurement)
             };
-            let request = self.reminder(client, send_id, template, kind).await;
-            let Err(error) = client.send(&self.key, request).await else {
-                return true;
+            let (request, expires_at_ms) = self
+                .reminder(client, send_id.clone(), template, kind.key())
+                .await;
+            let error = match client.send(&self.key, request).await {
+                Ok(reply) => {
+                    self.record_reminder(kind, send_id, expires_at_ms, &reply, cadence);
+                    return true;
+                }
+                Err(error) => error,
             };
             if v1 || !refused_template(&error) {
                 tracing::warn!(
@@ -205,16 +452,19 @@ impl Session {
         let Some(send_id) = self.next_reminder_id(KEEP_KIND) else {
             return;
         };
-        let request = self
+        let (request, expires_at_ms) = self
             .reminder(
                 client,
-                send_id,
+                send_id.clone(),
                 crate::nudges::keep_request(usage, freed),
                 KEEP_KIND,
             )
             .await;
         match client.send(&self.key, request).await {
-            Ok(_) => self.keep_requested = true,
+            Ok(reply) => {
+                self.keep_requested = true;
+                self.record_reminder(Kind::Keep, send_id, expires_at_ms, &reply, None);
+            }
             Err(error) => tracing::warn!(
                 session = %self.key.session,
                 ?error,
@@ -231,14 +481,17 @@ impl Session {
         send_id: String,
         template: TemplateUse,
         kind: &str,
-    ) -> SendRequest {
+    ) -> (SendRequest, u64) {
         let cleared = client.turn_system_cleared(&self.key).await;
-        SendRequest::template(
+        let expires_at_ms = crate::clock_note::now_ms().saturating_add(REMINDER_LIFETIME_MS);
+        let request = SendRequest::template(
             send_id,
             &DeliveryOrder::new(crate::nudges::delivery(&template.id, cleared))
                 .with_dedupe_key(kind)
+                .with_expires_at_ms(expires_at_ms)
                 .with_template(template),
-        )
+        );
+        (request, expires_at_ms)
     }
 
     /// The runner's soft budget is diagnostic only. Log existing counts at a

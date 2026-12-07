@@ -42,6 +42,10 @@ fn no_command_answers(answers: &Arc<Vec<CommandAnswer>>) -> bool {
     answers.is_empty()
 }
 
+#[cfg(test)]
+#[path = "store_live_reader_803f807b83.rs"]
+pub(crate) mod live_reader;
+
 /// What a session keeps across a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
@@ -82,6 +86,11 @@ pub struct Durable {
     /// Reserved reminder ids, independent of the runner's notice numbering.
     #[serde(default)]
     pub reminder_counter: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::session::ReminderRecords::is_empty"
+    )]
+    pub reminder_records: crate::session::ReminderRecords,
     /// Host rendering fallbacks live in the existing session JSON, so older
     /// stores load with no exclusions and need no schema migration.
     #[serde(

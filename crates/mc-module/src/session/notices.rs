@@ -71,12 +71,19 @@ impl Session {
         }
         let version = self.latest.as_ref().map(|view| view.version);
         let cut = self.cut_ordinal();
-        let summary = self.handle_notice(client, settings, notice, standing).await;
+        let mut keep_recovery = None;
+        let summary = self
+            .handle_notice(client, settings, notice, standing, &mut keep_recovery)
+            .await;
         if !self.index_ready {
             return summary;
         }
         let rebuilt = self.latest.as_ref().map(|view| view.version) != version;
         let cut_moved = self.cut_ordinal() > cut;
+        self.resolve_expired_reminders(client).await;
+        if let Some(freed) = keep_recovery {
+            self.ask_for_keep_if_short(client, settings, freed).await;
+        }
         self.remind(client, settings, rebuilt, cut_moved).await;
         self.send_clock_note_if_due(client, settings).await;
         summary
@@ -88,6 +95,7 @@ impl Session {
         settings: &Settings,
         notice: NoticeRequest,
         standing: Standing,
+        keep_recovery: &mut Option<u64>,
     ) -> Option<run::Request> {
         let _timing = crate::notice_cost_timing::span("session.handle_notice");
         self.seq = notice.seq;
@@ -397,7 +405,7 @@ impl Session {
                 self.publish(client, view).await;
             }
             if !decision.head_stale {
-                self.ask_for_keep_if_short(client, settings, freed).await;
+                *keep_recovery = Some(freed);
             }
         }
         decision.summary

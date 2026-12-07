@@ -44,6 +44,7 @@ impl Session {
             preset: crate::catalog::Preset::parse(&request.preset)
                 .unwrap_or(crate::catalog::Preset::Head),
             reminder_counter: 0,
+            reminder_records: Default::default(),
             render_failed: Default::default(),
             conditions: conditions_of(request),
             limits: crate::reads::Limits::from_setup(request.limits.as_ref()),
@@ -427,6 +428,7 @@ impl Session {
             head_stale: self.head_stale,
             marker_possible: self.marker_possible,
             reminder_counter: self.reminder_counter,
+            reminder_records: self.reminder_records.clone(),
             render_failed: self.render_failed.clone(),
             version: self.version,
             newest_applied: self.newest_applied,
@@ -489,6 +491,7 @@ impl Session {
         self.head_stale = durable.head_stale;
         self.marker_possible = durable.marker_possible;
         self.reminder_counter = durable.reminder_counter;
+        self.reminder_records = durable.reminder_records;
         self.render_failed = durable.render_failed;
         self.version = durable.version;
         self.newest_applied = durable.newest_applied;

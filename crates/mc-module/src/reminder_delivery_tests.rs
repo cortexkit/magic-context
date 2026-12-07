@@ -6,6 +6,18 @@ use serde_json::json;
 
 const ROUTINE: &str = "mc.ctx_reduce.gentle.n0.h0.v2";
 const CEILING: &str = "mc.ctx_reduce.ceiling.n0.h0.v2";
+const T0: u64 = 1_795_042_320_000;
+const EXPIRES: u64 = T0 + 1_800_000;
+
+fn assert_only_expiry_added(actual: SendRequest, before: &SendRequest) {
+    let before = serde_json::to_string(before).unwrap();
+    let expected = before.replacen(
+        r#","template":"#,
+        &format!(r#","expires_at_ms":{EXPIRES},"template":"#),
+        1,
+    );
+    assert_eq!(serde_json::to_string(&actual).unwrap(), expected);
+}
 
 fn describe(modes: Value) -> Value {
     json!({
@@ -24,6 +36,7 @@ fn old_send(id: &str, mode: Mode) -> SendRequest {
 }
 
 async fn assert_sends(description: Value, cleared: bool) {
+    crate::clock_note::set_test_now(Some(T0));
     let (session, client, _, _, _) = fixture();
     client
         .descriptions
@@ -38,7 +51,7 @@ async fn assert_sends(description: Value, cleared: bool) {
             } else {
                 Mode::ToolResult
             };
-        let actual = session
+        let (actual, _) = session
             .reminder(
                 &client,
                 "send-id".into(),
@@ -56,12 +69,9 @@ async fn assert_sends(description: Value, cleared: bool) {
         } else {
             old_send(id, fallback)
         };
-        assert_eq!(
-            serde_json::to_vec(&actual).unwrap(),
-            serde_json::to_vec(&expected).unwrap(),
-            "{id}"
-        );
+        assert_only_expiry_added(actual, &expected);
     }
+    crate::clock_note::set_test_now(None);
 }
 
 #[tokio::test]
@@ -87,6 +97,7 @@ async fn other_runners_get_byte_identical_old_sends() {
 
 #[tokio::test]
 async fn setup_withdraws_clearing_system_support_before_the_next_send() {
+    crate::clock_note::set_test_now(Some(T0));
     let (session, client, _, _, _) = fixture();
     client.descriptions.lock().unwrap().extend([
         Ok(describe(json!(["turn_system_cleared"]))),
@@ -99,7 +110,7 @@ async fn setup_withdraws_clearing_system_support_before_the_next_send() {
         (CEILING, Mode::Steer),
         (crate::nudges::KEEP_TEMPLATE, Mode::Steer),
     ] {
-        let actual = session
+        let (actual, _) = session
             .reminder(
                 &client,
                 "send-id".into(),
@@ -107,11 +118,9 @@ async fn setup_withdraws_clearing_system_support_before_the_next_send() {
                 "kind",
             )
             .await;
-        assert_eq!(
-            serde_json::to_vec(&actual).unwrap(),
-            serde_json::to_vec(&old_send(id, fallback)).unwrap()
-        );
+        assert_only_expiry_added(actual, &old_send(id, fallback));
     }
+    crate::clock_note::set_test_now(None);
 }
 
 #[tokio::test]
@@ -187,7 +196,7 @@ const OLD_CEILING: &str = "mc.ctx_reduce.ceiling.many.h2.v1";
 const NEW_CEILING: &str = "mc.ctx_reduce.ceiling.n0.h2.v2";
 const FALLBACK_LOG: &str = "the runner's plan predates this build's reminder templates";
 
-fn ceiling_transcript() -> Vec<Entry> {
+pub(super) fn ceiling_transcript() -> Vec<Entry> {
     use cortexkit_role_compaction::part::{ToolPart, ToolStatus};
     use cortexkit_role_compaction::tokens::PartTokens;
 
@@ -216,7 +225,7 @@ fn send_refusal(body: Value) -> crate::client::ClientError {
     crate::transport::send_refusal_from_wire_for_test(&serde_json::to_vec(&body).unwrap())
 }
 
-fn template_refusal() -> crate::client::ClientError {
+pub(super) fn template_refusal() -> crate::client::ClientError {
     send_refusal(json!({"code":"invalid_params", "message":"cannot render",
         "detail":{"field":"template"}}))
 }
