@@ -14,8 +14,8 @@ No approval carries over to another run.
 | Outcome | What to tell the person | What the app can do |
 | --- | --- | --- |
 | `approval_declined` | You declined the computer's check. Nothing was deleted. | A new run can ask again. |
-| `approval_expired` | The computer's check expired. Nothing was deleted. | Offer a new run. This means the module's own wait expired; a daemon-side failure that the SDK cannot distinguish still returns `approval_unavailable`. |
-| `approval_unavailable` | The computer could not complete its check. | Refresh the list and preview again. This also covers a restart while the check was open, an unsupported platform, an older daemon, or an incomplete check. On Linux, if setup is missing, run `ck setup operator-prompt`. The reply does not distinguish these causes. |
+| `approval_expired` | The computer's check expired. Nothing was deleted. | Offer a new run. This appears only when the daemon gave no answer within the module's own wait (290 seconds). |
+| `approval_unavailable` | The computer could not complete its check. | Refresh the list and preview again. This is also what a person gets who leaves the prompt unanswered: the daemon ends the prompt itself (120 seconds on screen) and the module cannot tell that apart from its other failures. It also covers a restart while the check was open, an unsupported platform, an older daemon, or an incomplete check. On Linux, if setup is missing, run `ck setup operator-prompt`. The reply does not distinguish these causes. |
 | `approval_busy` | A check is already pending, or the computer is pausing checks after repeated declines. Nothing was deleted by this run. | Wait before making a new run. The reply does not distinguish the two causes or carry a wait time. |
 
 If the app loses the reply, it can repeat the same request under the same
