@@ -126,6 +126,8 @@ struct HostClient {
     /// What the stand-in Entorhinal answers `context.project` with (the
     /// reply's `result`); without one it does not answer.
     entorhinal: Arc<Mutex<Option<Value>>>,
+    /// What Entorhinal answers `context.session` with, if anything.
+    entorhinal_session: Arc<Mutex<Option<Value>>>,
     /// Every Entorhinal read ck-mc made: its method and folder or agent.
     entorhinal_reads: Arc<Mutex<Vec<(String, String)>>>,
     /// When set, each view handed over first copies ck-mc's store from this
@@ -455,9 +457,12 @@ impl RunnerClient for HostClient {
             .lock()
             .unwrap()
             .push((method.clone(), subject));
-        let result = self.entorhinal.lock().unwrap().clone()?;
-        (method == "context.project")
-            .then(|| Ok(serde_json::to_vec(&json!({"result": result})).unwrap()))
+        let result = match method.as_str() {
+            "context.project" => self.entorhinal.lock().unwrap().clone(),
+            "context.session" => self.entorhinal_session.lock().unwrap().clone(),
+            _ => None,
+        }?;
+        Some(Ok(serde_json::to_vec(&json!({"result": result})).unwrap()))
     }
 }
 
@@ -3621,13 +3626,20 @@ async fn saved_memories_record_their_project_level_from_a_context_read_once() {
     result["domain"] = Value::Null;
     let client = HostClient::default();
     *client.entorhinal.lock().unwrap() = Some(result);
+    let records: Vec<Value> = serde_json::from_str(include_str!(
+        "../testdata/entorhinal-memory-context-v1/context-session.json"
+    ))
+    .unwrap();
+    let unpinned = records[1]["reply"]["result"].clone();
+    let agent = unpinned["agent"]["agent_id"].as_str().unwrap().to_owned();
+    *client.entorhinal_session.lock().unwrap() = Some(unpinned);
     let mut runner = start_with_client(
         client.clone(),
         config,
         Settings::default(),
         Some(dir.clone()),
         false,
-        |route| route.agent_id = Some("agent-1".into()),
+        |route| route.agent_id = Some(agent.clone()),
     )
     .await;
     let memory = |content: &str| {
@@ -3655,7 +3667,7 @@ async fn saved_memories_record_their_project_level_from_a_context_read_once() {
         reads[..2],
         [
             ("context.project".to_owned(), root.clone()),
-            ("context.session".to_owned(), "agent-1".to_owned()),
+            ("context.session".to_owned(), agent),
         ],
         "one context read, kept across the restart"
     );

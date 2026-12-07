@@ -203,6 +203,12 @@ impl Session {
             .is_none_or(crate::memory_profile::MemoryContext::needs_resolve)
     }
 
+    pub(crate) fn memory_context_needs_agent_read(&self) -> bool {
+        self.memory_context
+            .as_ref()
+            .is_some_and(|context| context.profile.pin.is_some() || context.session_read_incomplete)
+    }
+
     pub(crate) fn begin_memory_context_read(&mut self, at_setup: bool) -> bool {
         let now = tokio::time::Instant::now();
         if !at_setup

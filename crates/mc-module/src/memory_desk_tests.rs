@@ -358,6 +358,52 @@ async fn a_stored_refused_context_without_its_id_lookup_still_saves_nothing() {
     }
 }
 
+#[tokio::test]
+async fn a_stored_pin_needs_an_agent_route_before_it_can_be_replaced() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (_, unavailable, _) = REFUSED[3];
+    let mut previous = context_read_for(unavailable).await;
+    previous.category_ids = None;
+    let (_, domain, reason) = REFUSED[0];
+    let (dir, _, mut route) = module(domain);
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    store.keep_memory_context(&route.session, previous);
+    let writes = Arc::new(AtomicUsize::new(0));
+    store.count_memory_context_writes(writes.clone());
+    let module = Module::new(
+        Desk { domain },
+        crate::pass::Settings::default(),
+        Some(ContextDb::open(&dir.path().join("context.db")).unwrap()),
+        Some(store),
+    );
+    let input =
+        json!({"action":"write","category":"ARCHITECTURE","content":"The desk has two drawers."});
+    assert_eq!(
+        ctx_memory(&module, &route, input.clone()).await,
+        "Error: This session's memory pack is not on this computer; memory was not saved."
+    );
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+
+    route.agent_id = Some(AGENT.into());
+    for _ in 0..2 {
+        // This time both reads answer, and Entorhinal reports no pin.
+        assert_eq!(
+            ctx_memory(&module, &route, input.clone()).await,
+            format!("Error: {reason}; memory was not saved.")
+        );
+    }
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
+    let saved = crate::store::Store::open(&dir.path().join("sessions.db"))
+        .unwrap()
+        .memory_context(&route.session)
+        .unwrap();
+    assert_eq!(saved.profile.state, "unresolved");
+    assert!(saved.profile.pin.is_none());
+    assert!(filed(&dir).is_empty());
+}
+
 /// A module whose session `route` has `context` stored as its memory
 /// context, as a session set up by an earlier run of the module has.
 fn module_with_stored(

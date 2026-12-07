@@ -4239,7 +4239,7 @@ fn read_workspaces<C: RunnerClient + Router + Send + Sync + 'static>(
 /// Give `session` its memory context: the one stored for it,
 /// or one read from Entorhinal now. An unavailable pack or incomplete read
 /// is usable as a provisional choice until a fully answered retry. Returns
-/// whether it read Entorhinal just now, so Setup doesn't also read the workspace.
+/// whether Setup should skip its separate workspace read.
 async fn ensure_memory_context<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Inner<C>,
     route: &Route,
@@ -4261,7 +4261,16 @@ async fn ensure_memory_context<C: RunnerClient + Router + Send + Sync + 'static>
             session.set_memory_context(context);
         }
     }
-    if !session.memory_context_needs_resolve() || !session.begin_memory_context_read(at_setup) {
+    if !session.memory_context_needs_resolve() {
+        return false;
+    }
+    // A provisional context built from an agent's pin (or a failed read of
+    // its pins) still needs that agent's answer. A route without an agent ID
+    // can resolve a new agentless chat, but it cannot replace this choice.
+    if route.agent_id.is_none() && session.memory_context_needs_agent_read() {
+        return true;
+    }
+    if !session.begin_memory_context_read(at_setup) {
         return false;
     }
     let read = crate::memory_context::read(
@@ -4453,7 +4462,7 @@ mod dreamer_folder_tests;
 mod memory_context_retry_tests;
 
 #[cfg(test)]
-#[path = "module/memory_context_recording.rs"]
+#[path = "module/memory_context_recording_tests.rs"]
 mod memory_context_recording;
 
 #[cfg(test)]
