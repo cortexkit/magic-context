@@ -79,6 +79,22 @@ serveWorkerJobs<AutoSearchWorkerInput>(async (initial, port) => {
     // embedding snapshot and reset its query dimensions before running search.
     db = new Database(input.path, input.job === "backfill" ? undefined : { readonly: true });
     db.exec("PRAGMA busy_timeout = 250");
+    // The backfill connection writes, so it takes the macOS checkpoint pragma.
+    // The full context policy would also switch journal mode and synchronous
+    // here; the backfill keeps its existing settings and takes only the pragma.
+    // Search and message jobs stay read-only and untouched.
+    let backfillCheckpointFullfsync: number | undefined;
+    if (input.job === "backfill") {
+        const { applyCheckpointFullfsyncPragma } = await import(
+            "../../shared/sqlite-context-pragmas"
+        );
+        applyCheckpointFullfsyncPragma(db, false, input.platform ?? process.platform);
+        backfillCheckpointFullfsync = (
+            db.prepare("PRAGMA checkpoint_fullfsync").get() as {
+                checkpoint_fullfsync?: number;
+            }
+        ).checkpoint_fullfsync;
+    }
     if (persistent && input.job === "search") keepWorkerMemoryEmbeddings(db);
     // The owner disposes this worker by asking it to close: the connection must be
     // closed here, before the thread ends, or Bun 1.4.4's teardown blocks the
@@ -181,7 +197,11 @@ serveWorkerJobs<AutoSearchWorkerInput>(async (initial, port) => {
                         });
                     }
                 }
-                post({ kind: "result", results: [] });
+                post({
+                    kind: "result",
+                    results: [],
+                    checkpointFullfsync: backfillCheckpointFullfsync,
+                });
             } else if (input.job === "messages") {
                 if (!input.messageRequest) throw new Error("message search job carries no request");
                 const outcome = searchMessageHistory(db, input.messageRequest);

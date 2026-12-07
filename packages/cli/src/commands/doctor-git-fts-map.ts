@@ -8,6 +8,7 @@ import {
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import type { Database } from "@magic-context/core/shared/sqlite";
+import { applyCheckpointFullfsyncPragma } from "@magic-context/core/shared/sqlite-context-pragmas";
 import {
     ensureStorageDirectorySync,
     writeStorageFileSync,
@@ -58,6 +59,8 @@ export function inspectGitFtsMap(db: Database): GitFtsMapInventory {
 interface Options {
     repair?: boolean;
     backupRoot?: string;
+    /** Test override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
 }
 interface Dependencies {
     storageDir: string;
@@ -165,6 +168,12 @@ export function runDoctorGitFtsMap(
             throw new Error(
                 "Unexpected map schema; update the plugin/CLI before repairing, without converting or retokenizing FTS",
             );
+        // The raw opener above deliberately skips the shared policy (it must
+        // not mint the store UUID or enforce the mutation floor before backup).
+        // The repair still checkpoints when it commits, so it takes only the
+        // macOS checkpoint pragma here; journal mode, synchronous and the busy
+        // timeouts stay exactly as they were.
+        applyCheckpointFullfsyncPragma(db, false, options.platform ?? process.platform);
         db.exec("PRAGMA busy_timeout=5000");
         db.exec("BEGIN IMMEDIATE");
         contextLocked = true;

@@ -58,6 +58,8 @@ export interface RawOrdinalWarmupInput {
     exactOrdinalIds?: number[];
     v2HistorianRead?: HistorianRead;
     ftsRowidBackfill?: boolean;
+    /** Test override for the macOS checkpoint pragma; production uses the host platform. */
+    platform?: NodeJS.Platform;
     /** Archive rendering uses explicit store paths; workers never discover a host store. */
     searchArchive?: {
         start: number;
@@ -79,7 +81,7 @@ export type RawOrdinalWarmupReply =
     | { kind: "exact-ordinal-ids"; ids: Array<[number, string | null]> }
     | { kind: "v2-historian"; payload: string }
     | { kind: "search-archive"; text: string | null }
-    | { kind: "fts-rowid-backfill" }
+    | { kind: "fts-rowid-backfill"; checkpointFullfsync?: number }
     | { kind: "error"; error: string; code?: string; errcode?: number };
 
 /**
@@ -251,7 +253,8 @@ export function runSessionWarmupWorker(
             else if (reply.kind === "exact-ordinal-ids") finish({ exactOrdinalIds: reply.ids });
             else if (reply.kind === "v2-historian") finish({ v2Historian: reply.payload });
             else if (reply.kind === "search-archive") finish({ searchArchive: reply.text });
-            else if (reply.kind === "fts-rowid-backfill") finish({ ftsRowidBackfill: true });
+            else if (reply.kind === "fts-rowid-backfill")
+                finish({ ftsRowidBackfill: true, checkpointFullfsync: reply.checkpointFullfsync });
             else
                 finish({
                     failure: "worker-error",
@@ -371,7 +374,7 @@ type WorkerResult =
     | { exactOrdinalIds: Array<[number, string | null]> }
     | { v2Historian: string }
     | { searchArchive: string | null }
-    | { ftsRowidBackfill: true }
+    | { ftsRowidBackfill: true; checkpointFullfsync?: number }
     | { failure: RawOrdinalWarmupFailureReason; detail: string; code?: string; errcode?: number };
 
 /** One worker scan of a store and session, shared by every connection that asks meanwhile. */
