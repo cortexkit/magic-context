@@ -4,9 +4,9 @@ import { isHostUnservedRow } from "./host-served-rows";
 import { validateBoundarySnapshotFromSource } from "./protected-tail-boundary";
 import type { HistorianRead, HistorianReply } from "./raw-historian-read";
 import {
-    readRawSessionMessageRange,
     readSessionChunk,
     setBoundedRawMessageProvider,
+    visitRawSessionMessages,
 } from "./read-session-chunk";
 import type { SessionChunkLine } from "./read-session-formatting";
 import { computeRawRangeFingerprint } from "./read-session-true-raw-tokens";
@@ -14,6 +14,8 @@ import { computeRawRangeFingerprint } from "./read-session-true-raw-tokens";
 const MAX_READ_ROWS = 4096;
 const MAX_READ_BYTES = 128 * 1024 * 1024;
 const MAX_HISTORIAN_REPLY_BYTES = 4 * 1024 * 1024;
+// Check cancellation between small pages, also for large tool outputs.
+const READ_PAGE_ROWS = 16;
 
 export function readV2Historian(
     path: string,
@@ -39,7 +41,8 @@ export function readV2Historian(
         const readPage = provider.readMessagePage;
         provider.readMessagePage = (after, limit, through, anchor) => {
             check();
-            const page = readPage(after, Math.min(limit, 16), through, anchor);
+            const page = readPage(after, Math.min(limit, READ_PAGE_ROWS), through, anchor);
+            if (read.kind === "validation") return page;
             rows += page.length;
             if (rows > MAX_READ_ROWS) throw new Error("Historian read exceeds its row limit");
             for (const message of page) {
@@ -55,13 +58,6 @@ export function readV2Historian(
         try {
             const result = raw.withReadSnapshot((): HistorianReply => {
                 switch (read.kind) {
-                    case "ids":
-                        if (read.ordinals.length > MAX_READ_ROWS)
-                            throw new Error("Historian id read exceeds its row limit");
-                        return {
-                            kind: "ids",
-                            ids: read.ordinals.map((ordinal) => [ordinal, idAt(ordinal)]),
-                        };
                     case "validation": {
                         const { snapshot, currentContextLimit, offset } = read;
                         return {
@@ -71,16 +67,26 @@ export function readV2Historian(
                                 count: provider.getMessageCount,
                                 idAt,
                                 offset: () => offset,
-                                fingerprint: () =>
-                                    computeRawRangeFingerprint(
-                                        readRawSessionMessageRange(
-                                            sessionId,
-                                            snapshot.offset,
-                                            snapshot.eligibleEndOrdinal - 1,
-                                        ),
+                                fingerprint: () => {
+                                    const pieces: string[] = [];
+                                    visitRawSessionMessages(
+                                        sessionId,
                                         snapshot.offset,
-                                        snapshot.eligibleEndOrdinal,
-                                    ),
+                                        snapshot.eligibleEndOrdinal - 1,
+                                        (message) => {
+                                            pieces.push(
+                                                computeRawRangeFingerprint(
+                                                    [message],
+                                                    snapshot.offset,
+                                                    snapshot.eligibleEndOrdinal,
+                                                ),
+                                            );
+                                            return true;
+                                        },
+                                        { pageSize: READ_PAGE_ROWS },
+                                    );
+                                    return pieces.join("|");
+                                },
                             }),
                         };
                     }

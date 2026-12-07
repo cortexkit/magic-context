@@ -467,9 +467,14 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
     const worker = deps.refreshBoundarySnapshot ? undefined : workerSource?.historian;
     const isCurrent = () =>
         !deps.isHistorianInstanceDisposed?.() && rawMessageWorkerSource(sessionId) === workerSource;
+    const recordDisposedRun = () => {
+        telemetry.status = "noop";
+        telemetry.failureReason = "hidden_instance_disposed";
+    };
     const deferWorkerRead = (reason: string) => {
         if (!isCurrent() || reason === "cancelled") return;
         worker?.defer(sessionId);
+        sessionLog(sessionId, `historian: off-thread read deferred reason=${reason}`);
         telemetry.status = "noop";
         telemetry.failureReason = `historian_read_not_ready: ${reason}`;
     };
@@ -615,7 +620,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const readRevision =
             !useFallback && workerSource ? worker?.capture(workerSource.path) : undefined;
         if (worker && !useFallback && !readRevision) {
-            deferWorkerRead("worker-failed");
+            if (deps.isHistorianInstanceDisposed?.()) recordDisposedRun();
+            else deferWorkerRead("worker-failed");
             return;
         }
         if (boundarySnapshot.rawRangeFingerprint.length > 0) {
@@ -664,7 +670,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 !validation.ok &&
                 validation.reason === "stale_snapshot"
             ) {
-                deferWorkerRead("source-changed");
+                deferWorkerRead("stale_snapshot");
                 return;
             }
         }
@@ -1827,14 +1833,6 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             `historian publish completed: compartments=${persistedCompartments.length} range=${offset}-${lastCompartmentEnd}`,
         );
     } catch (error: unknown) {
-        if (worker && !isCurrent()) return;
-        if (error instanceof RawOrdinalsNotReady && !historianRunStarted) {
-            // A bounded read (count, fingerprint or chunk) found its ordinal
-            // ranks still warming. Nothing was sent to the historian yet.
-            deferUntilOrdinalsReady("bounded read refused");
-            return;
-        }
-        const desc = describeError(error);
         if (publishCommitted) {
             // The publication is durable and was signaled right after COMMIT. Counting this
             // as a historian failure would warn the user about a run that succeeded and
@@ -1843,10 +1841,19 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             telemetry.failureReason = `post_publish_exception: ${externalHistorianFailureReason(error, "exception")}`;
             sessionLog(
                 sessionId,
-                `historian post-publish step failed; publication stands: ${desc.brief}`,
+                `historian post-publish step failed; publication stands: ${describeError(error).brief}`,
             );
             return;
         }
+        if (worker && !isCurrent()) {
+            if (deps.isHistorianInstanceDisposed?.()) recordDisposedRun();
+            return;
+        }
+        if (error instanceof RawOrdinalsNotReady && !historianRunStarted) {
+            deferUntilOrdinalsReady("bounded read refused");
+            return;
+        }
+        const desc = describeError(error);
         // Historian runs are fail-closed because they update durable compartment state.
         telemetry.failureReason = externalHistorianFailureReason(error, "exception");
         sessionLog(

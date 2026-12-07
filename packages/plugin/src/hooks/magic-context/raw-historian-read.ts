@@ -13,7 +13,6 @@ const PASS_CAP = 6;
 const DEFER_CAP = 3;
 
 export type HistorianRead =
-    | { kind: "ids"; ordinals: number[] }
     | {
           kind: "validation";
           snapshot: ProtectedTailBoundarySnapshot;
@@ -35,7 +34,6 @@ export type WireChunk = Omit<SessionChunk, "inputDigests" | "lines" | "filteredN
 };
 
 export type HistorianReply =
-    | { kind: "ids"; ids: Array<[number, string | null]> }
     | { kind: "validation"; result: BoundarySnapshotValidationResult }
     | { kind: "chunk"; chunk: WireChunk };
 

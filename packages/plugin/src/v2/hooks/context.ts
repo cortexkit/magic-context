@@ -1651,7 +1651,10 @@ async function setupContext(
             reader.close();
         }
     }, isDisposed);
-    cleanup.historianReader = () => historianReads.stop();
+    cleanup.historianReader = () =>
+        settleWithin(historianReads.stop(), DEFAULT_DISPOSE_DRAIN_MS).then((joined) => {
+            if (!joined) log("[magic-context] v2 historian reader still running after cleanup");
+        });
     let poolDrainExpired = false;
     cleanup.readerPool = (_failedSetup, deadlinePassed) => {
         const drain = readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS);

@@ -26,13 +26,15 @@ test("continues OpenCode 2 disposal when the historian reader does not stop", as
     const stop = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
     const create = historianRead.createV2HistorianReader;
-    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation((...args) => ({
-        ...create(...args),
-        stop: () => {
-            entered.resolve();
-            return stop.promise;
-        },
-    }));
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation(
+        (...args) => ({
+            ...create(...args),
+            stop: () => {
+                entered.resolve();
+                return stop.promise;
+            },
+        }),
+    );
     const f = await oc2ContextFixture(10654, { area: "historian-dispose", historian: true });
     try {
         await f.pass();

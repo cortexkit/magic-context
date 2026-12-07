@@ -1,13 +1,16 @@
 import { expect, it, spyOn } from "bun:test";
 import { join } from "node:path";
-import { acquireCompartmentLease } from "../../features/magic-context/compartment-lease";
-import { appendCompartments, getCompartments } from "../../features/magic-context/compartment-storage";
 import {
     contextStore,
     fixture,
     messageId,
     SESSION,
 } from "../../features/magic-context/__tests__/host-stalls.fixture";
+import { acquireCompartmentLease } from "../../features/magic-context/compartment-lease";
+import {
+    appendCompartments,
+    getCompartments,
+} from "../../features/magic-context/compartment-storage";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { createV2RawMessageProvider, createV2RawMessageReader } from "../../v2/hooks/store";
@@ -25,8 +28,8 @@ import {
     decodeHistorianChunk,
     type V2HistorianReader,
 } from "./raw-historian-read";
-import * as warmup from "./raw-ordinal-warmup";
 import { readV2Historian } from "./raw-historian-worker-read";
+import * as warmup from "./raw-ordinal-warmup";
 import {
     readRawSessionMessageRange,
     readSessionChunk,
@@ -221,13 +224,17 @@ it("validates a V2 historian boundary without reading host pages on the serving 
 });
 
 it("validates a backlog of 5,000 rows without a serving-thread read", async () => {
-    await withLargeV2History(async ({ db, snapshot, rowsRead }) => {
-        expect(await validateBoundarySnapshotOffThread({ db, snapshot })).toEqual({
-            kind: "validated",
-            result: { ok: true },
-        });
-        expect(rowsRead()).toBe(0);
-    }, 17, 4999);
+    await withLargeV2History(
+        async ({ db, snapshot, rowsRead }) => {
+            expect(await validateBoundarySnapshotOffThread({ db, snapshot })).toEqual({
+                kind: "validated",
+                result: { ok: true },
+            });
+            expect(rowsRead()).toBe(0);
+        },
+        17,
+        4999,
+    );
 });
 
 it("preserves served boundaries, filtered noise and tool expansion in worker chunks", async () => {
@@ -237,13 +244,18 @@ it("preserves served boundaries, filtered noise and tool expansion in worker chu
             const expected = readSessionChunk(SESSION, 20_000, start, end, options);
             clearRows();
             const reply = await historian.read(
-                path, SESSION, { kind: "chunk", args: [20_000, start, end, options] }, () => true,
+                path,
+                SESSION,
+                { kind: "chunk", args: [20_000, start, end, options] },
+                () => true,
             );
             expect(rowsRead()).toBe(0);
             if (reply.kind !== "chunk") throw new Error(JSON.stringify(reply));
             const actual = decodeHistorianChunk(reply.chunk);
             expect(actual).toEqual(expected);
-            expect(actual.lines.map(isHostUnservedRow)).toEqual(expected.lines.map(isHostUnservedRow));
+            expect(actual.lines.map(isHostUnservedRow)).toEqual(
+                expected.lines.map(isHostUnservedRow),
+            );
             expect(actual.filteredNoiseLines?.map(isHostUnservedRow)).toEqual(
                 expected.filteredNoiseLines?.map(isHostUnservedRow),
             );
@@ -254,8 +266,12 @@ it("preserves served boundaries, filtered noise and tool expansion in worker chu
         const terminal = [{ startMessage: 1, endMessage: 2, endMessageId: "instruction" }];
         const boundary = snapTerminalCompartmentToServedRow(terminal, expanded.expected.lines);
         expect(boundary.compartments[0]?.endMessageId).toBe(messageId(1));
-        expect(snapTerminalCompartmentToServedRow(terminal, expanded.actual.lines)).toEqual(boundary);
-        raw.prepare("UPDATE session_message SET data = ? WHERE id = 'instruction'").run('{"content":[]}');
+        expect(snapTerminalCompartmentToServedRow(terminal, expanded.actual.lines)).toEqual(
+            boundary,
+        );
+        raw.prepare("UPDATE session_message SET data = ? WHERE id = 'instruction'").run(
+            '{"content":[]}',
+        );
         const noise = await chunk(2, 3);
         expect(noise.actual.filteredNoiseLines).toEqual([{ ordinal: 2, messageId: "instruction" }]);
         expect(noise.actual.filteredNoiseLines?.map(isHostUnservedRow)).toEqual([true]);
@@ -267,15 +283,23 @@ it("defers a stale trigger snapshot before selecting or publishing and names the
         const trace = spyOn(logger, "sessionLog");
         try {
             await runCompartmentAgent({
-                client: undefined, db, directory, sessionId: SESSION,
+                client: undefined,
+                db,
+                directory,
+                sessionId: SESSION,
                 boundarySnapshot: { ...snapshot, rawLastMessageIdAtTrigger: "previous-tail" },
-                historianChunkTokens: 20_000, memoryEnabled: false, forceDrainQuota: true,
-                onChunkSelected: () => { throw new Error("stale snapshot selected a chunk"); },
+                historianChunkTokens: 20_000,
+                memoryEnabled: false,
+                forceDrainQuota: true,
+                onChunkSelected: () => {
+                    throw new Error("stale snapshot selected a chunk");
+                },
             });
             expect(getCompartments(db, SESSION)).toEqual([]);
             expect(rowsRead()).toBe(0);
             expect(trace.mock.calls).toContainEqual([
-                SESSION, "historian: off-thread read deferred reason=stale_snapshot",
+                SESSION,
+                "historian: off-thread read deferred reason=stale_snapshot",
             ]);
         } finally {
             trace.mockRestore();
@@ -292,9 +316,14 @@ it("records a run disposed before worker capture as a noop", async () => {
         });
         try {
             await runCompartmentAgent({
-                client: undefined, db, directory, sessionId: SESSION,
+                client: undefined,
+                db,
+                directory,
+                sessionId: SESSION,
                 boundarySnapshot: snapshot,
-                historianChunkTokens: 20_000, memoryEnabled: false, forceDrainQuota: true,
+                historianChunkTokens: 20_000,
+                memoryEnabled: false,
+                forceDrainQuota: true,
                 isHistorianInstanceDisposed: () => disposed,
             });
             expect(rowsRead()).toBe(0);
@@ -322,21 +351,29 @@ it("records a committed publication as success if a post-commit step disposes an
                 const { start, end } = range;
                 return {
                     text: `<output><compartment start="${start}" end="${end}" title="Review notes"><p1>The review collects project requirements and implementation details.</p1></compartment><unprocessed_from>${end + 1}</unprocessed_from></output>`,
-                    reasoning: null, lengthCapped: false,
+                    reasoning: null,
+                    lengthCapped: false,
                     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
                 };
             },
             close: async () => {},
         };
         await runCompartmentAgent({
-            client: undefined, db, directory, sessionId: SESSION,
+            client: undefined,
+            db,
+            directory,
+            sessionId: SESSION,
             boundarySnapshot: snapshot,
-            historianChunkTokens: 20_000, memoryEnabled: false, forceDrainQuota: true,
+            historianChunkTokens: 20_000,
+            memoryEnabled: false,
+            forceDrainQuota: true,
             forceKeepLastCompartment: true,
             compartmentLeaseHolderId: holder,
             hiddenCompletionExecutor: executor,
             isHistorianInstanceDisposed: () => disposed,
-            onChunkSelected: (selected) => { range = selected; },
+            onChunkSelected: (selected) => {
+                range = selected;
+            },
             onCompartmentStatePublished: () => {
                 disposed = true;
                 throw new Error("disposed after publication");
@@ -344,7 +381,9 @@ it("records a committed publication as success if a post-commit step disposes an
         });
         expect(getCompartments(db, SESSION)).toHaveLength(1);
         expect(disposed).toBe(true);
-        expect(db.prepare("SELECT status FROM historian_runs").all()).toEqual([{ status: "success" }]);
+        expect(db.prepare("SELECT status FROM historian_runs").all()).toEqual([
+            { status: "success" },
+        ]);
     }, 17);
 });
 
@@ -401,18 +440,26 @@ it("matches synchronous chunk text, ordinals and digests across generated V2 sto
 
 it("rejects a chunk if the published end ID moves while the worker reads", async () => {
     await withLargeV2History(async ({ db, directory, snapshot, historian, rowsRead }) => {
-        appendCompartments(db, SESSION, [{
-            sequence: 1, startMessage: 1, endMessage: 1,
-            startMessageId: messageId(1), endMessageId: messageId(1),
-            title: "Prior history", content: "An earlier summary.",
-        }]);
+        appendCompartments(db, SESSION, [
+            {
+                sequence: 1,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: messageId(1),
+                endMessageId: messageId(1),
+                title: "Prior history",
+                content: "An earlier summary.",
+            },
+        ]);
         const original = historian.read;
         let moved = false;
         const read = spyOn(historian, "read").mockImplementation(async (...args) => {
             const result = await original(...args);
             if (result.kind === "chunk") {
-                db.prepare("UPDATE compartments SET end_message_id = ? WHERE session_id = ?")
-                    .run(messageId(2), SESSION);
+                db.prepare("UPDATE compartments SET end_message_id = ? WHERE session_id = ?").run(
+                    messageId(2),
+                    SESSION,
+                );
                 moved = true;
             }
             return result;
@@ -420,10 +467,18 @@ it("rejects a chunk if the published end ID moves while the worker reads", async
         let selected = false;
         try {
             await runCompartmentAgent({
-                client: undefined, db, directory, sessionId: SESSION,
+                client: undefined,
+                db,
+                directory,
+                sessionId: SESSION,
                 boundarySnapshot: { ...snapshot, offset: 2, rawRangeFingerprint: "" },
-                historianChunkTokens: 20_000, memoryEnabled: false, forceDrainQuota: true,
-                onChunkSelected: () => { selected = true; throw new Error("stale chunk selected"); },
+                historianChunkTokens: 20_000,
+                memoryEnabled: false,
+                forceDrainQuota: true,
+                onChunkSelected: () => {
+                    selected = true;
+                    throw new Error("stale chunk selected");
+                },
             });
             expect(moved).toBe(true);
             expect(selected).toBe(false);
@@ -438,14 +493,18 @@ it("stops validation between pages when the worker is cancelled", async () => {
     const messagePage = V2StoreReader.prototype.messagePage;
     await withLargeV2History(async ({ path, snapshot }) => {
         const cancel = new Int32Array(new SharedArrayBuffer(4));
-        const page = spyOn(V2StoreReader.prototype, "messagePage").mockImplementation(function (this: V2StoreReader, ...args) {
+        const page = spyOn(V2StoreReader.prototype, "messagePage").mockImplementation(function (
+            this: V2StoreReader,
+            ...args
+        ) {
             const result = messagePage.apply(this, args);
             Atomics.store(cancel, 0, 1);
             return result;
         });
         try {
-            expect(() => readV2Historian(path, SESSION, { kind: "validation", snapshot, offset: 1 }, cancel))
-                .toThrow("Historian read stopped");
+            expect(() =>
+                readV2Historian(path, SESSION, { kind: "validation", snapshot, offset: 1 }, cancel),
+            ).toThrow("Historian read stopped");
             expect(page).toHaveBeenCalledTimes(1);
         } finally {
             page.mockRestore();
@@ -455,13 +514,21 @@ it("stops validation between pages when the worker is cancelled", async () => {
 
 it("sets a 20-second result deadline on validation", async () => {
     await withLargeV2History(async ({ path, snapshot, historian }) => {
-        const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(async (_, options) => {
-            expect(options.resultMs).toBe(20_000);
-            return { failure: "no-result", detail: "deadline reached" };
-        });
+        const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(
+            async (_, options) => {
+                expect(options.resultMs).toBe(20_000);
+                return { failure: "no-result", detail: "deadline reached" };
+            },
+        );
         try {
-            expect(await historian.read(path, SESSION, { kind: "validation", snapshot, offset: 1 }, () => true))
-                .toEqual({ kind: "not-ready", reason: "worker-failed" });
+            expect(
+                await historian.read(
+                    path,
+                    SESSION,
+                    { kind: "validation", snapshot, offset: 1 },
+                    () => true,
+                ),
+            ).toEqual({ kind: "not-ready", reason: "worker-failed" });
             expect(worker).toHaveBeenCalledTimes(1);
             expect(worker.mock.calls[0]?.[1].resultMs).toBe(20_000);
         } finally {
@@ -471,25 +538,40 @@ it("sets a 20-second result deadline on validation", async () => {
 });
 
 it("bounds the rows materialized for a worker chunk", async () => {
-    await withLargeV2History(async ({ path, historian, rowsRead }) => {
-        expect(await historian.read(path, SESSION, { kind: "chunk", args: [100, 1, 4098] }, () => true))
-            .toEqual({ kind: "not-ready", reason: "worker-failed" });
-        expect(rowsRead()).toBe(0);
-    }, 17, 4097);
+    await withLargeV2History(
+        async ({ path, historian, rowsRead }) => {
+            expect(
+                await historian.read(
+                    path,
+                    SESSION,
+                    { kind: "chunk", args: [100, 1, 4098] },
+                    () => true,
+                ),
+            ).toEqual({ kind: "not-ready", reason: "worker-failed" });
+            expect(rowsRead()).toBe(0);
+        },
+        17,
+        4097,
+    );
 });
 
 it("bounds the converted bytes materialized for a worker chunk", async () => {
     const messagePage = V2StoreReader.prototype.messagePage;
     await withLargeV2History(async ({ path }) => {
         const payload = "a".repeat(12 * 1024 * 1024);
-        const page = spyOn(V2StoreReader.prototype, "messagePage").mockImplementation(function (this: V2StoreReader, ...args) {
+        const page = spyOn(V2StoreReader.prototype, "messagePage").mockImplementation(function (
+            this: V2StoreReader,
+            ...args
+        ) {
             return messagePage.apply(this, args).map((row) => ({
-                ...row, data: { ...row.data, content: [{ type: "reasoning", text: payload }] },
+                ...row,
+                data: { ...row.data, content: [{ type: "reasoning", text: payload }] },
             }));
         });
         try {
-            expect(() => readV2Historian(path, SESSION, { kind: "chunk", args: [100, 1, 24] }))
-                .toThrow("Historian read exceeds its byte limit");
+            expect(() =>
+                readV2Historian(path, SESSION, { kind: "chunk", args: [100, 1, 24] }),
+            ).toThrow("Historian read exceeds its byte limit");
         } finally {
             page.mockRestore();
         }
@@ -607,6 +689,37 @@ it("defers competing reads and cancels a held read on the sixth pass", async () 
             worker.mockRestore();
         }
     }, 879);
+});
+
+it("aborts active validation when the historian reader stops", async () => {
+    await withLargeV2History(async ({ path, snapshot, historian, rowsRead }) => {
+        type WorkerResult = Awaited<ReturnType<typeof warmup.runSessionWarmupWorker>>;
+        const held = Promise.withResolvers<WorkerResult>();
+        const cancelled = { failure: "stopped", detail: "held read stopped" } as const;
+        let signal: AbortSignal | undefined;
+        const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation((_, options) => {
+            signal = options.signal;
+            return held.promise;
+        });
+        try {
+            const result = historian.read(
+                path,
+                SESSION,
+                { kind: "validation", snapshot, offset: 1 },
+                () => true,
+            );
+            expect(signal?.aborted).toBe(false);
+            const stopping = historian.stop();
+            expect(signal?.aborted).toBe(true);
+            expect(await result).toEqual({ kind: "not-ready", reason: "cancelled" });
+            held.resolve(cancelled);
+            await stopping;
+            expect(rowsRead()).toBe(0);
+        } finally {
+            held.resolve(cancelled);
+            worker.mockRestore();
+        }
+    }, 17);
 });
 
 it("selects the same V2 historian range without reading host pages on the serving thread", async () => {

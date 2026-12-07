@@ -267,11 +267,11 @@ export function runSessionWarmupWorker(
 }
 
 function rawWorkerJobKind(input: RawOrdinalWarmupInput): string {
-    if (input.indexMessage) return "index-message";
+    if (input.v2HistorianRead) return "v2-historian";
     if (input.ftsRowidBackfill) return "fts-rowid-backfill";
     if (input.searchArchive) return "search-archive";
     if (input.exactOrdinalIds) return "exact-ordinal-ids";
-    if (input.v2HistorianRead) return "v2-historian";
+    if (input.indexMessage) return "index-message";
     if (input.tagRatio !== undefined) return input.tagState ? "tag-delta" : "tag-summary";
     return "ordinal-scan";
 }

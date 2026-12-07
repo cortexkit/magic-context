@@ -100,22 +100,6 @@ export function readExactRawMessageIdsOffThread(
     ordinals: readonly number[],
     options: RawOrdinalWarmupOptions = {},
 ): Promise<ExactOrdinalIdsAnswer> | null {
-    const source = rawMessageWorkerSource(sessionId);
-    if (source?.historian) {
-        return source.historian
-            .read(
-                source.path,
-                sessionId,
-                { kind: "ids", ordinals: [...new Set(ordinals)] },
-                () => rawMessageWorkerSource(sessionId) === source,
-            )
-            .then((answer): ExactOrdinalIdsAnswer => {
-                if (answer.kind === "not-ready") return answer;
-                return answer.kind === "ids"
-                    ? { kind: "ready", ids: new Map(answer.ids) }
-                    : { kind: "not-ready", reason: "worker-failed" };
-            });
-    }
     const path = readStorePath(sessionId);
     if (!path) return null;
     const wanted = [...new Set(ordinals)].sort((left, right) => left - right);
