@@ -3869,6 +3869,7 @@ const SOURCE_FILE_DATA = [
 "r:embedding-activity.ts",
 "s:xit-abort-registry.ts",
 "r:hidden-model-cooldown.ts",
+"y:provider-failure.ts",
 "y:zen-read.ts",
 "t:storian-tool-template.ts",
 "s:ost-limitations.ts",
