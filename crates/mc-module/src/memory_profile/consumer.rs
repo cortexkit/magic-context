@@ -112,6 +112,9 @@ pub(crate) async fn answer(
             None,
         )
     };
+    // Dropped after the answer's own hold on its packs ends, even when the
+    // caller stops waiting for it.
+    let _trim = Trim(loader.as_ref());
     match method {
         CHECK => {
             let params: CheckParams = serde_json::from_value(params).map_err(invalid)?;
@@ -124,6 +127,16 @@ pub(crate) async fn answer(
             prefetch(loader, source, &params.packages).await
         }
         other => Err(Refusal::unknown_method(other)),
+    }
+}
+
+/// Trims the loader's held packs when dropped: the packs a request held
+/// while it answered count towards the limit only while it runs.
+struct Trim<'a>(&'a Loader);
+
+impl Drop for Trim<'_> {
+    fn drop(&mut self) {
+        self.0.trim();
     }
 }
 

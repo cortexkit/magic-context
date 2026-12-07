@@ -517,3 +517,47 @@ async fn a_request_is_refused_whole_before_anything_is_read_or_remembered() {
         }
     }
 }
+
+/// How many packs the loader holds.
+fn held_count(loader: &Loader) -> usize {
+    loader.lock().held.len()
+}
+
+#[tokio::test(start_paused = true)]
+async fn once_the_requests_that_held_packs_end_no_more_than_the_limit_stay_held() {
+    // Ten requests at once, each checking 32 distinct packs: while they
+    // answer, every pack a request holds counts as in use.
+    let packs: Vec<Built> = (0..10 * consumer::MAX_PACKAGES)
+        .map(|i| legal(|env| env["version"] = json!(format!("1.{}.{}", i / 32, i % 32))))
+        .collect();
+    let fake = Fake::serving(&packs.iter().collect::<Vec<_>>());
+    *fake.delay.lock().unwrap() = Duration::from_millis(10);
+    let loader: Arc<Loader> = Arc::default();
+    let requests: Vec<_> = packs
+        .chunks(consumer::MAX_PACKAGES)
+        .map(|chunk| {
+            let packages: Vec<Value> = chunk.iter().map(|pack| package(&pack.pack)).collect();
+            let (loader, fake) = (loader.clone(), fake.clone());
+            tokio::spawn(async move {
+                consumer::answer(
+                    &loader,
+                    fake,
+                    consumer::CHECK,
+                    request(consumer::CHECK, packages),
+                )
+                .await
+            })
+        })
+        .collect();
+    for request in requests {
+        let answer = request.await.unwrap().unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+    }
+    assert!(
+        held_count(&loader) <= MAX_HELD,
+        "{} held right after the last request",
+        held_count(&loader)
+    );
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(held_count(&loader) <= MAX_HELD);
+}

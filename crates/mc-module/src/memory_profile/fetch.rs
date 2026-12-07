@@ -643,6 +643,14 @@ impl Loader {
         })
     }
 
+    /// Drop the least recently used held packs beyond [`MAX_HELD`] that
+    /// nobody holds any more. A request calls it once it lets go of the
+    /// packs it held while it answered, so once no request runs the loader
+    /// holds at most [`MAX_HELD`] packs besides those a chat still uses.
+    pub(crate) fn trim(&self) {
+        evict(&mut self.lock().held);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         // Every change to the state is made whole under the lock, so a panic
         // elsewhere can't leave it half-changed.
