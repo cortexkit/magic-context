@@ -4,7 +4,12 @@ use super::{notes::Note, wire, RunReply};
 use crate::memory_writes::person::{DeleteTarget, OwnerRef};
 use subc_client_rs::{OperatorConfirmError, RequestClass, RequestCtx, RequestPools};
 
+mod confirmed;
+pub(super) use confirmed::ask;
+pub(crate) use confirmed::Approval;
 pub(super) use wire::outcomes::{APPROVAL_BUSY, APPROVAL_UNAVAILABLE};
+
+pub(super) const DELETE_SLOTS: usize = 8;
 
 fn refusal(error: OperatorConfirmError) -> &'static str {
     use OperatorConfirmError as Error;
@@ -12,15 +17,13 @@ fn refusal(error: OperatorConfirmError) -> &'static str {
         Error::Declined => wire::outcomes::APPROVAL_DECLINED,
         Error::Backoff { .. } => APPROVAL_BUSY,
         Error::PresenceUnsupportedPlatform => APPROVAL_UNAVAILABLE,
+        // The pinned SDK reports both daemon-side prompt contention and a
+        // prompt that cannot be shown as PresenceUnavailable.
         Error::PresenceUnavailable => APPROVAL_UNAVAILABLE,
         Error::SummaryInvalid => APPROVAL_UNAVAILABLE,
         Error::OperationInvalid => APPROVAL_UNAVAILABLE,
         Error::NotPermitted => APPROVAL_UNAVAILABLE,
         Error::Unsupported => APPROVAL_UNAVAILABLE,
-        // PresenceTimedOut => approval_expired when the SDK separates timeout.
-        // PresenceSetupRequired => approval_unavailable.
-        // PresenceBusy => approval_busy.
-        // ConnectionLost => approval_unavailable.
         _ => APPROVAL_UNAVAILABLE,
     }
 }
@@ -56,13 +59,20 @@ impl Command {
         })
     }
 
-    fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             Self::GlobalMemory => "global_memory_delete",
             Self::WorkspaceMemory => "workspace_memory_delete",
             Self::ProjectMemory => "project_memory_delete",
             Self::AgentMemory => "agent_memory_delete",
             Self::Note => "note_delete",
+        }
+    }
+
+    pub(super) fn row_kind(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            _ => "memory",
         }
     }
 
@@ -84,10 +94,9 @@ impl Command {
 }
 
 pub(crate) fn request_pools() -> RequestPools {
-    // Only the five deletion runs may spend these eight slots waiting. The
-    // SDK queues excess runs in this pool; a different delete is answered
-    // busy as soon as its handler is admitted while another check is pending.
-    RequestPools::new().with_long_held(8, classify)
+    // Keep approval waits out of the ordinary pool. The SDK can still queue
+    // bursts before admission; the pending check may hold only seven slots.
+    RequestPools::new().with_long_held(DELETE_SLOTS, classify)
 }
 
 fn classify(body: &[u8]) -> RequestClass {
@@ -121,37 +130,11 @@ pub(super) enum Targets<'a> {
 }
 
 impl Targets<'_> {
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         match self {
             Self::Memories(_, rows) => rows.len(),
             Self::Notes(_, rows) => rows.len(),
         }
-    }
-}
-
-/// A yes may be used only to delete the memories or notes named by that run.
-pub(crate) struct Approval<'a> {
-    command: Command,
-    request_id: &'a str,
-    targets: Targets<'a>,
-}
-
-impl Approval<'_> {
-    pub(crate) fn matches_memories(
-        &self,
-        request_id: &str,
-        owner: &OwnerRef,
-        rows: &[DeleteTarget],
-    ) -> bool {
-        Some(self.command) == Command::for_memory_level(&owner.level)
-            && self.request_id == request_id
-            && self.targets == Targets::Memories(owner, rows)
-    }
-
-    pub(super) fn matches_notes(&self, request_id: &str, project: &str, rows: &[Note]) -> bool {
-        self.command == Command::Note
-            && self.request_id == request_id
-            && self.targets == Targets::Notes(project, rows)
     }
 }
 
@@ -180,11 +163,7 @@ impl Check<'_> {
             Self::Daemon(ctx) => {
                 let module = ctx.module_handle();
                 let route = ctx.route_handle();
-                tokio::select! {
-                    biased;
-                    _ = ctx.cancelled() => Err(OperatorConfirmError::PresenceUnavailable),
-                    answer = module.confirm_operation(&summary, &route, operation) => answer,
-                }
+                module.confirm_operation(&summary, &route, operation).await
             }
             #[cfg(test)]
             Self::Fake(check) => check(summary, operation).await,
@@ -199,23 +178,6 @@ impl Check<'_> {
             #[cfg(test)]
             _ => std::future::pending().await,
         }
-    }
-}
-
-pub(super) async fn ask<'a>(
-    check: Check<'_>,
-    command: Command,
-    request_id: &'a str,
-    targets: Targets<'a>,
-) -> Result<Approval<'a>, RunReply> {
-    let summary = command.summary(targets.count());
-    match check.request(summary, command.id()).await {
-        Ok(()) => Ok(Approval {
-            command,
-            request_id,
-            targets,
-        }),
-        Err(error) => Err(RunReply::new(refusal(error))),
     }
 }
 

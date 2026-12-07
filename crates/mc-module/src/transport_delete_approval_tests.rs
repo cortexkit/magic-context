@@ -7,6 +7,20 @@ use tokio::net::{TcpListener, TcpStream};
 const COMMAND: u16 = 7;
 const APP: u16 = 8;
 
+#[test]
+fn manifest_does_not_declare_any_operation_confirmable_ahead_of_time() {
+    for moves in [false, true] {
+        let manifest = serde_json::to_value(offline_manifest_for(crate::MODULE_ID, moves)).unwrap();
+        assert!(
+            manifest.get("confirm_operations").is_none_or(|value| {
+                value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+            }),
+            "the manifest must not predeclare operations for confirmation: {:?}",
+            manifest.get("confirm_operations")
+        );
+    }
+}
+
 struct WireFixture {
     _dir: tempfile::TempDir,
     wire: TcpStream,
@@ -74,6 +88,7 @@ impl WireFixture {
             )
         });
         let (mut wire, _) = listener.accept().await.unwrap();
+        wire.set_nodelay(true).unwrap();
         authenticate_server(
             &mut wire,
             &info.key,
@@ -161,7 +176,11 @@ impl WireFixture {
     }
 
     async fn next(&mut self) -> Frame {
-        read_frame(&mut self.wire).await.unwrap().unwrap()
+        tokio::time::timeout(Duration::from_secs(15), read_frame(&mut self.wire))
+            .await
+            .expect("the expected wire reply did not arrive while the prompt was held")
+            .unwrap()
+            .unwrap()
     }
 
     async fn answer(&mut self, correlation: u64) -> Value {
@@ -191,42 +210,138 @@ impl WireFixture {
         params["request_id"] = json!(id);
         json!({"method":"commands.run", "params":params})
     }
+
+    fn delete_slots(&self) -> (usize, usize, usize) {
+        let pool = self
+            .handle
+            .request_pool_snapshots()
+            .into_iter()
+            .find(|pool| pool.pool == RequestPool::LongHeld)
+            .unwrap();
+        (pool.limit, pool.in_use, pool.waiting)
+    }
+
+    fn answers(&self, id: &str) -> Vec<String> {
+        rusqlite::Connection::open(self._dir.path().join("sessions.db"))
+            .unwrap()
+            .prepare("SELECT answer FROM owner_command_answers WHERE request_id = ?1")
+            .unwrap()
+            .query_map([id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn memories(&self) -> Vec<Vec<rusqlite::types::Value>> {
+        let conn = rusqlite::Connection::open(self._dir.path().join("context.db")).unwrap();
+        let mut query = conn.prepare("SELECT * FROM memories ORDER BY id").unwrap();
+        let columns = query.column_count();
+        query
+            .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    async fn open_prompt(&mut self, run: &Value) -> Frame {
+        self.send(FrameType::Request, COMMAND, 101, run.clone())
+            .await;
+        let frame = self.next().await;
+        assert_eq!(
+            (frame.header.channel, frame.header.ty),
+            (0, FrameType::Request)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            json!({
+                "op":"operator.confirm", "kind":"operation", "route_channel":COMMAND,
+                "route_epoch":1, "operation":"global_memory_delete", "summary":"Delete 1 global memory for good"
+            })
+        );
+        frame
+    }
+
+    async fn fill_repeat_slots(&mut self, run: &Value) {
+        for corr in 102..=107 {
+            self.send(FrameType::Request, COMMAND, corr, run.clone())
+                .await;
+        }
+        for _ in 0..6 {
+            self.joins.recv().await.unwrap();
+        }
+        assert_eq!(self.delete_slots(), (8, 7, 0));
+    }
+
+    async fn refuse_excess_repeat(&mut self, run: &Value) {
+        self.send(FrameType::Request, COMMAND, 108, run.clone())
+            .await;
+        assert_excess_repeat(self.next().await, 108);
+        let id = run["params"]["request_id"].as_str().unwrap();
+        assert_eq!(self.answers(id), [r#"{"outcome":"approval_unavailable"}"#]);
+    }
+
+    async fn joined_replies(&mut self, outcome: &str, withdrawn: Option<u64>) -> Value {
+        let mut replies = std::collections::BTreeMap::new();
+        while replies.len() < 7 {
+            let frame = self.next().await;
+            if frame.header.ty == FrameType::Cancel {
+                assert_eq!(frame.header.channel, 0);
+                assert_eq!(Some(frame.header.corr), withdrawn);
+                continue;
+            }
+            assert_eq!(
+                (frame.header.channel, frame.header.ty),
+                (COMMAND, FrameType::Response)
+            );
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(body["outcome"], outcome);
+            assert!(replies.insert(frame.header.corr, body).is_none());
+        }
+        assert!(replies.keys().copied().eq(101..=107));
+        let answer = replies.remove(&101).unwrap();
+        assert!(replies.values().all(|joined| *joined == answer));
+        answer
+    }
+
+    async fn assert_stored_replay(&mut self, run: Value, first_answer: Value) {
+        let id = run["params"]["request_id"].as_str().unwrap().to_owned();
+        let stored = self.answers(&id);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored[0]).unwrap(),
+            first_answer
+        );
+        let rows = self.memories();
+        self.send(FrameType::Request, COMMAND, 112, run).await;
+        assert_eq!(self.answer(112).await, first_answer);
+        assert_eq!(self.answers(&id), stored);
+        assert_eq!(self.memories(), rows);
+    }
+}
+
+fn assert_excess_repeat(frame: Frame, corr: u64) {
+    assert_eq!(
+        (frame.header.channel, frame.header.corr, frame.header.ty),
+        (COMMAND, corr, FrameType::Error)
+    );
+    let error: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(error["code"], "unavailable");
+    assert!(error["detail"].is_null(), "{error}");
 }
 
 #[tokio::test]
-async fn eight_delete_slots_queue_only_deletes_and_a_freed_slot_refuses_the_ninth() {
+async fn six_repeats_leave_a_slot_for_other_deletes_and_ordinary_work() {
     let mut fixture = WireFixture::start().await;
     let first = fixture.prepare(fixture.ids[0], "leader", 10).await;
     let ninth = fixture.prepare(fixture.ids[1], "other", 11).await;
-    tokio::time::pause();
-    // Socket readiness is a real event; do not let an idle Tokio timer move
-    // the confirmation deadline while this test holds the daemon's answer.
-    let (release_clock, held) = tokio::sync::oneshot::channel::<()>();
-    let hold_clock = tokio::task::spawn_blocking(move || {
-        let _ = held.blocking_recv();
-    });
-
-    fixture
-        .send(FrameType::Request, COMMAND, 101, first.clone())
-        .await;
-    let prompt = fixture.next().await;
-    assert_eq!(prompt.header.channel, 0);
-    let body: Value = serde_json::from_slice(&prompt.body).unwrap();
-    assert_eq!(
-        body,
-        json!({"op":"operator.confirm", "kind":"operation", "route_channel":COMMAND,
-        "route_epoch":1, "operation":"global_memory_delete", "summary":"Delete 1 global memory for good"})
-    );
-
-    for corr in 102..=108 {
-        fixture
-            .send(FrameType::Request, COMMAND, corr, first.clone())
-            .await;
-    }
-    for _ in 0..7 {
-        fixture.joins.recv().await.unwrap();
-    }
+    let prompt = fixture.open_prompt(&first).await;
+    fixture.fill_repeat_slots(&first).await;
+    fixture.refuse_excess_repeat(&first).await;
     fixture.send(FrameType::Request, COMMAND, 109, ninth).await;
+    assert_eq!(
+        fixture.answer(109).await,
+        json!({"outcome":"approval_busy"})
+    );
     fixture
         .send(
             FrameType::Request,
@@ -256,30 +371,7 @@ async fn eight_delete_slots_queue_only_deletes_and_a_freed_slot_refuses_the_nint
         "{}",
         ordinary[&111]
     );
-    let pools = fixture.handle.request_pool_snapshots();
-    let deletes = pools
-        .iter()
-        .find(|pool| pool.pool == RequestPool::LongHeld)
-        .unwrap();
-    assert_eq!((deletes.limit, deletes.in_use, deletes.waiting), (8, 8, 1));
-
-    // Cancelling a repeat frees its request slot without cancelling the
-    // leader. The different delete reaches the busy refusal, not the daemon.
-    fixture
-        .send(FrameType::Cancel, COMMAND, 108, Value::Null)
-        .await;
-    let mut busy = None;
-    for _ in 0..2 {
-        let frame = fixture.next().await;
-        assert!(
-            matches!(frame.header.corr, 108 | 109),
-            "unexpected frame: {frame:?}"
-        );
-        if frame.header.corr == 109 {
-            busy = Some(serde_json::from_slice::<Value>(&frame.body).unwrap());
-        }
-    }
-    assert_eq!(busy.unwrap(), json!({"outcome":"approval_busy"}));
+    assert_eq!(fixture.delete_slots(), (8, 7, 0));
 
     fixture
         .send(
@@ -289,18 +381,150 @@ async fn eight_delete_slots_queue_only_deletes_and_a_freed_slot_refuses_the_nint
             json!({"code":"operator_declined","message":"declined"}),
         )
         .await;
-    let mut answered = Vec::new();
-    for _ in 101..=107 {
-        let frame = fixture.next().await;
-        assert_eq!(frame.header.ty, FrameType::Response);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&frame.body).unwrap(),
-            json!({"outcome":"approval_declined"})
-        );
-        answered.push(frame.header.corr);
+    let first_answer = fixture.joined_replies("approval_declined", None).await;
+    fixture.assert_stored_replay(first, first_answer).await;
+}
+
+#[tokio::test]
+async fn three_thousand_delete_arrivals_drain_without_releasing_the_prompt() {
+    let mut fixture = WireFixture::start().await;
+    let first = fixture.prepare(fixture.ids[0], "leader", 10).await;
+    let malformed = json!({"method":"commands.run", "params":{
+        "id":"note_delete", "pad":"x".repeat(59_900)
+    }});
+    let before = fixture.memories();
+    let prompt = fixture.open_prompt(&first).await;
+    fixture.fill_repeat_slots(&first).await;
+
+    // Send small bursts while the seven holders remain pinned. Unlike the
+    // holders, each burst must drain completely before the daemon answers.
+    const BURST: u64 = 8;
+    let mut sampled_max = 0;
+    for start in (10_000..13_000).step_by(BURST as usize) {
+        for corr in start..start + BURST {
+            let body = if corr % 2 == 0 { &first } else { &malformed };
+            fixture
+                .send(FrameType::Request, COMMAND, corr, body.clone())
+                .await;
+            sampled_max = sampled_max.max(fixture.delete_slots().2);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..BURST {
+            let frame = fixture.next().await;
+            let corr = frame.header.corr;
+            assert_eq!(
+                frame.header.channel, COMMAND,
+                "unexpected control frame: {frame:?}"
+            );
+            assert!((start..start + BURST).contains(&corr) && seen.insert(corr));
+            if corr % 2 == 1 {
+                assert_eq!(frame.header.ty, FrameType::Error);
+                let error: Value = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(error["code"], "invalid_params");
+            } else {
+                assert_excess_repeat(frame, corr);
+            }
+            sampled_max = sampled_max.max(fixture.delete_slots().2);
+        }
+        assert_eq!(fixture.delete_slots(), (8, 7, 0), "arrivals did not drain");
     }
-    answered.sort_unstable();
-    assert_eq!(answered, (101..=107).collect::<Vec<_>>());
-    drop(release_clock);
-    hold_clock.await.unwrap();
+    assert!(
+        sampled_max < BURST as usize,
+        "waiting reached {sampled_max}"
+    );
+    println!("3,000 arrivals while a prompt waited: sampled waiting maximum {sampled_max}, zero between bursts");
+    assert_eq!(
+        fixture.answers("leader"),
+        [r#"{"outcome":"approval_unavailable"}"#]
+    );
+    fixture
+        .send(
+            FrameType::Error,
+            0,
+            prompt.header.corr,
+            json!({
+                "code":"operator_declined", "message":"declined"
+            }),
+        )
+        .await;
+    let first_answer = fixture.joined_replies("approval_declined", None).await;
+    fixture.assert_stored_replay(first, first_answer).await;
+    assert_eq!(fixture.memories(), before);
+}
+
+#[tokio::test]
+async fn the_callers_cancel_refuses_the_run_and_ignores_a_late_yes() {
+    let mut fixture = WireFixture::start().await;
+    let run = fixture.prepare(fixture.ids[0], "cancelled", 10).await;
+    let before = fixture.memories();
+    let prompt = fixture.open_prompt(&run).await;
+    fixture.fill_repeat_slots(&run).await;
+    fixture.refuse_excess_repeat(&run).await;
+    fixture
+        .send(FrameType::Cancel, COMMAND, 101, Value::Null)
+        .await;
+    // The following response is for the prompt's correlation, not for the run.
+    // Send it after cancellation on the same connection so their order is fixed.
+    fixture
+        .send(
+            FrameType::Response,
+            0,
+            prompt.header.corr,
+            json!({
+                "op":"operator.confirm", "outcome":"confirmed"
+            }),
+        )
+        .await;
+    let withheld = fixture
+        .joined_replies("approval_unavailable", Some(prompt.header.corr))
+        .await;
+    assert_eq!(fixture.memories(), before);
+    fixture.assert_stored_replay(run, withheld).await;
+}
+
+#[tokio::test]
+async fn excess_repeats_replay_applied_expired_or_unavailable_after_completion() {
+    for (outcome, reply) in [
+        (
+            "applied",
+            Some((
+                FrameType::Response,
+                json!({"op":"operator.confirm", "outcome":"confirmed"}),
+            )),
+        ),
+        (
+            "approval_unavailable",
+            Some((
+                FrameType::Error,
+                json!({"code":"operator_presence_unavailable", "message":"unavailable"}),
+            )),
+        ),
+        ("approval_expired", None),
+    ] {
+        let mut fixture = WireFixture::start().await;
+        let run = fixture.prepare(fixture.ids[0], "leader", 10).await;
+        let rows = fixture.memories();
+        let prompt = fixture.open_prompt(&run).await;
+        fixture.fill_repeat_slots(&run).await;
+        fixture.refuse_excess_repeat(&run).await;
+        let withdrawn = if let Some((kind, body)) = reply {
+            fixture.send(kind, 0, prompt.header.corr, body).await;
+            None
+        } else {
+            // Advance only after the refusal has proved the original prompt
+            // is open. Socket IO uses real time for the rest of the test.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(290)).await;
+            tokio::time::resume();
+            Some(prompt.header.corr)
+        };
+        let answer = fixture.joined_replies(outcome, withdrawn).await;
+        let expected = if outcome == "applied" {
+            &rows[1..]
+        } else {
+            &rows[..]
+        };
+        assert_eq!(fixture.memories(), expected);
+        fixture.assert_stored_replay(run, answer).await;
+    }
 }

@@ -774,6 +774,8 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Dismiss notes | Dismisses the project's notes, so agents stop seeing them. |
 | Delete notes | Deletes the project's notes for good. |
 
+After a permanent delete is cancelled or refused as busy, trying again starts a new run with a new request ID.
+
 **Going back to an older build.** When a new build upgrades the memory store, it ships a command that takes the store back one version, for the case that you must return to the build before it: `ck-mc rollback-context-<version> --db PATH [--check]`. `--check` verifies that the rollback is possible without changing the store's content. Stop every program that uses the store before you run it.
 
 An older build still enforces the move journal but ignores the newer outgoing chat hold records; if it ends a hold without removing its record, the next start of a build that recognizes the record repairs it.

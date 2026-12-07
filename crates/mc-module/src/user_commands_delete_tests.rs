@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "user_commands_delete_guards_tests.rs"]
+mod guards;
 use crate::user_commands::delete_approval::FakeReply;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use subc_client_rs::OperatorConfirmError as CheckError;
@@ -116,6 +119,13 @@ fn snapshot(conn: &Connection) -> Snapshot {
 
 fn no_prompt(_: String, operation: &'static str) -> FakeReply {
     panic!("a new check was sent for {operation}")
+}
+
+fn check_that_answers_too_late(_: String, _: &'static str) -> FakeReply {
+    Box::pin(async {
+        tokio::time::sleep(std::time::Duration::from_secs(291)).await;
+        Ok(())
+    })
 }
 
 #[tokio::test(start_paused = true)]
@@ -257,7 +267,7 @@ async fn ready_to_release<F: std::future::Future>(
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_held_check_joins_repeats_and_does_not_hold_other_work() {
     use std::{
         future::{poll_fn, Future},
@@ -537,6 +547,7 @@ async fn invalid_or_stale_runs_do_not_start_a_check() {
         "preview_stale"
     );
     request["preview_version"] = version;
+    request["request_id"] = json!("invalid-args");
     request["args"]["ids"] = json!("");
     assert_eq!(
         owner
@@ -621,9 +632,15 @@ async fn the_memory_sink_rejects_a_yes_for_another_run_or_target() {
 #[test]
 fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     use crate::embedded_text_tests::{production_source, relative_name, rust_sources, source_text};
-    let approval = include_str!("user_commands/delete_approval.rs");
+    let approval = include_str!("user_commands/delete_approval/confirmed.rs");
     let constructor = regex::Regex::new(r"\bApproval\s*\{").unwrap();
+    let self_constructor = regex::Regex::new(r"\bSelf\s*\{").unwrap();
     let affirmative_arm = regex::Regex::new(r"Ok\(\(\)\)\s*=>\s*Ok\(Approval\s*\{").unwrap();
+    assert_eq!(
+        self_constructor.find_iter(approval).count(),
+        0,
+        "approval constructed as Self outside the check's success arm"
+    );
     assert_eq!(
         constructor.find_iter(approval).count(),
         1,
@@ -655,7 +672,7 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
         if source.contains("purge_replica_tombstone") {
             tombstone_sites.push(name.clone());
         }
-        if constructor.is_match(&text) {
+        if constructor.is_match(&source) {
             approval_sites.push(name.clone());
         }
         if name.starts_with("user_commands/") {
@@ -677,12 +694,12 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     );
     assert_eq!(
         approval_sites,
-        ["user_commands/delete_approval.rs"],
+        ["user_commands/delete_approval/confirmed.rs"],
         "only the check may construct an approval"
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn owner_commands_record_v9_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v8"));
@@ -715,10 +732,13 @@ async fn owner_commands_record_v9_samples() {
                 )
                 .is_none());
         }
-        // The contract names this outcome already, although this SDK cannot
-        // distinguish an expired check from other kinds of unavailability.
-        let expired = wire::RunReply::new(wire::outcomes::APPROVAL_EXPIRED);
-        let body = serde_json::to_value(expired).unwrap();
+        let request = command
+            .params(&owner, "approval_expired", &command.ids)
+            .await;
+        let body = owner
+            .call_with_check("commands.run", request, &check_that_answers_too_late)
+            .await
+            .unwrap();
         assert_eq!(contract_reply(&body).outcome, "approval_expired");
         assert!(samples
             .insert(

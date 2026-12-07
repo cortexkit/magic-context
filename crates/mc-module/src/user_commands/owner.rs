@@ -749,8 +749,8 @@ fn owner_result(answer: OwnerAnswer<Refused>) -> Result<RunReply, ErrorBody> {
 
 type DeleteReply = Result<RunReply, ErrorBody>;
 
-/// Only one check can be in flight, with any identical retries listening for
-/// its terminal reply. This mutex never covers a daemon call or a join.
+/// Only one check can be in flight, with a bounded number of identical retries
+/// listening for its terminal reply. This mutex never covers a daemon call or a join.
 #[derive(Default)]
 pub(crate) struct PendingDelete {
     waiting: Mutex<Option<Waiting>>,
@@ -771,7 +771,7 @@ struct Waiting {
     subject: String,
     request_id: String,
     digest: String,
-    reply: watch::Receiver<Option<DeleteReply>>,
+    reply: watch::Sender<Option<DeleteReply>>,
 }
 
 struct DeleteRun<'a> {
@@ -790,6 +790,12 @@ enum StartDelete<'a> {
 struct Leader<'a> {
     pending: &'a PendingDelete,
     reply: watch::Sender<Option<DeleteReply>>,
+}
+
+/// An excess repeat starts no run. A run reply here could differ from the
+/// first run's eventual stored answer, breaking replay for this request id.
+fn excess_delete_repeat() -> ErrorBody {
+    unavailable_error()
 }
 
 impl Drop for Leader<'_> {
@@ -815,39 +821,45 @@ impl PendingDelete {
         let key = &run.key;
         if let Some(waiting) = &*pending {
             if waiting.subject == key.subject && waiting.request_id == key.request_id {
-                return if waiting.digest == key.digest {
-                    #[cfg(test)]
-                    if let Some(joined) = &*self.joins.lock().unwrap() {
-                        let _ = joined.send(());
-                    }
-                    StartDelete::Join(waiting.reply.clone())
-                } else {
-                    StartDelete::Answer(Ok(RunReply::new("request_conflict")))
-                };
+                if waiting.digest != key.digest {
+                    return StartDelete::Answer(Ok(RunReply::new("request_conflict")));
+                }
+                // Keep one delete slot available for other arrivals. A
+                // cancelled listener drops its receiver and frees its place.
+                if waiting.reply.receiver_count() >= delete_approval::DELETE_SLOTS - 2 {
+                    return StartDelete::Answer(Err(excess_delete_repeat()));
+                }
+                let listener = waiting.reply.subscribe();
+                #[cfg(test)]
+                if let Some(joined) = &*self.joins.lock().unwrap() {
+                    let _ = joined.send(());
+                }
+                return StartDelete::Join(listener);
             }
         }
         let mut delete = None;
         let saved = store.owner_command(key, crate::memory_writes::now_ms(), || {
+            let planned = match run_plan(context, run.request, run.args) {
+                Ok(plan) => plan.delete.ok_or_else(|| {
+                    store_failed(&run.request.id, "an available delete preview had no write")
+                })?,
+                Err(Refused::Reply(refusal)) => return Ok(refusal),
+                Err(error) => return Err(error),
+            };
             if pending.is_some() {
                 return Ok(RunReply::new(delete_approval::APPROVAL_BUSY));
             }
-            delete = Some(
-                run_plan(context, run.request, run.args)?
-                    .delete
-                    .ok_or_else(|| {
-                        store_failed(&run.request.id, "an available delete preview had no write")
-                    })?,
-            );
+            delete = Some(planned);
             Ok(marker.clone())
         });
         match (saved, delete) {
             (OwnerAnswer::Ran(_), Some(delete)) => {
-                let (reply, receiver) = watch::channel(None);
+                let (reply, _) = watch::channel(None);
                 *pending = Some(Waiting {
                     subject: key.subject.to_owned(),
                     request_id: key.request_id.to_owned(),
                     digest: key.digest.to_owned(),
-                    reply: receiver,
+                    reply: reply.clone(),
                 });
                 StartDelete::Ask(
                     delete,
@@ -885,8 +897,11 @@ impl PendingDelete {
             }
         };
         let key = &run.key;
-        let checked =
-            delete_approval::ask(check, run.command, key.request_id, delete.targets()).await;
+        let targets = delete.targets();
+        let row_count = targets.count();
+        let started = tokio::time::Instant::now();
+        let checked = delete_approval::ask(check, run.command, key.request_id, targets).await;
+        let prompt_ms = started.elapsed().as_millis() as u64;
         // The marker means the prompt was interrupted, not that a completed
         // deletion failed. It must be gone even if the answer write crashes.
         let saved = store.finish_owner_prompt(
@@ -915,6 +930,18 @@ impl PendingDelete {
             },
         );
         let answer = owner_result(saved);
+        let outcome = match &answer {
+            Ok(reply) => reply.outcome.as_str(),
+            Err(error) => error.code.as_str(),
+        };
+        tracing::info!(
+            command_id = run.command.id(),
+            row_kind = run.command.row_kind(),
+            row_count,
+            outcome,
+            prompt_ms,
+            "ck-mc: permanent delete finished"
+        );
         leader.reply.send_replace(Some(answer.clone()));
         answer
     }

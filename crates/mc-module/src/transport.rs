@@ -319,6 +319,8 @@ fn build_manifest(
             None
         }
     };
+    // Leave confirm_operations unset so the daemon requires the computer's
+    // check for every permanent delete, even from a trusted app.
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .display_name(display_name)
         .expect("the display name was validated just above")

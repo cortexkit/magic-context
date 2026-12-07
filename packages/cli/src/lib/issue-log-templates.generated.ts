@@ -3312,6 +3312,7 @@ const TEMPLATE_DATA = [
 "ck-mc: app session lookup failed",
 "ck-mc: attribution method failed",
 "ck-mc: dreamer: a task run ended",
+"ck-mc: permanent delete finished",
 "ck-mc: turn two: gave up a stage",
 "ck-mc: turn two: recovery failed",
 "ck-mc: wrap-up retry tries spent",

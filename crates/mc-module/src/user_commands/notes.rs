@@ -10,6 +10,9 @@ use super::owner::{before_after, count, id, ids, joined, not_here, read, Deletio
 use super::*;
 use crate::context_db::ContextDb;
 
+#[cfg(test)]
+mod delete_tests;
+
 type Stamp<'s> = &'s dyn Fn(Value) -> String;
 
 /// A project note as these commands read it.
