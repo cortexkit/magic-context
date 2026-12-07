@@ -79,6 +79,7 @@ impl Reply {
 
 struct Wire {
     reply: Reply,
+    project_reply: Option<Value>,
     sessions: usize,
     projects: usize,
     views: Vec<Value>,
@@ -127,7 +128,9 @@ impl RunnerClient for Client {
         let reply = match request["method"].as_str().unwrap() {
             "context.project" => {
                 wire.projects += 1;
-                wire.reply.project()?
+                wire.project_reply
+                    .clone()
+                    .or_else(|| wire.reply.project())?
             }
             "context.session" => {
                 wire.sessions += 1;
@@ -169,6 +172,7 @@ impl Fixture {
         };
         let client = Client(Arc::new(Mutex::new(Wire {
             reply,
+            project_reply: None,
             projects: 0,
             sessions: 0,
             views: Vec::new(),
@@ -287,4 +291,91 @@ async fn record_first_memory_context() {
     if let Some(path) = std::env::var_os("MC_RECORD_MEMORY_CONTEXT") {
         std::fs::write(path, serde_json::to_vec_pretty(&cases).unwrap()).unwrap();
     }
+}
+
+async fn project_pack_setup(reply: Value) -> (String, Vec<u8>) {
+    let mut fixture = Fixture::new(Reply::NoPin);
+    fixture.route.agent_id = None;
+    fixture.route.project.as_mut().unwrap().id =
+        reply["result"]["project_id"].as_str().unwrap().to_owned();
+    fixture.client.0.lock().unwrap().project_reply = Some(reply);
+    let module = fixture.start();
+    let setup = fixture.setup(&module).await;
+    assert_eq!(fixture.reads(), (1, 0));
+
+    let (_, row) = fixture.row();
+    let context: crate::memory_profile::MemoryContext = serde_json::from_str(&row).unwrap();
+    assert_eq!(
+        context.profile.name.as_deref(),
+        Some("@cortexkit/memory-swe")
+    );
+    assert_eq!(context.profile.state, "resolved");
+    assert_eq!(
+        context.profile.resolution.as_deref(),
+        Some("bundled_default")
+    );
+    let prompts = crate::summary::prompts::SummaryPrompts::for_context(Some(&context)).unwrap();
+    let catalog = module
+        .catalog(
+            None,
+            &serde_json::from_str(include_str!(
+                "../catalog/fixtures/tool-catalog/head-full.request.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let views = fixture.client.0.lock().unwrap().views.clone();
+    assert!(!views.is_empty(), "the runner must receive an initial view");
+    let output = serde_json::to_vec(&json!({
+        "setup": setup,
+        "views": views,
+        "pack": crate::app_read::memory_packs(Some(&context)),
+        "catalog": String::from_utf8(catalog).unwrap(),
+        "historian_system": prompts.system,
+        "historian_turn_one": prompts.turn_one,
+        "historian_turn_two": prompts.turn_two(&[1]),
+    }))
+    .unwrap();
+    (row, output)
+}
+
+async fn assert_project_pack_ignored(case: &str) {
+    use sha2::{Digest, Sha256};
+
+    let reply = crate::memory_context::project_pack_tests::project_pack_reply(case);
+    let mut without = reply.clone();
+    without["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("project_pack");
+    let (old_row, old_output) = project_pack_setup(without).await;
+    let (row, output) = project_pack_setup(reply).await;
+    assert_eq!(row, old_row, "stored context for {case}");
+    assert_eq!(output, old_output, "Setup and prompt bytes for {case}");
+
+    if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::write(dir.join(format!("{case}.json")), &row).unwrap();
+        std::fs::write(dir.join(format!("{case}.without.json")), old_row).unwrap();
+        println!(
+            "round2 case {case}: identical Setup and prompt bytes: {} bytes, SHA256 {:x}",
+            output.len(),
+            Sha256::digest(output)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn round2_setup_unset() {
+    assert_project_pack_ignored("unset").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn round2_setup_certified() {
+    assert_project_pack_ignored("set-certified").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn round2_setup_third_party() {
+    assert_project_pack_ignored("set-third-party").await;
 }

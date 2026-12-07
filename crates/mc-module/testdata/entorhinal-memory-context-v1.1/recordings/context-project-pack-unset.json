@@ -1,0 +1,3 @@
+[
+  {"op":"context.project","request":{"folder":"/fixture/project"},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"document":null,"domain":null,"members_digest":"ce30499fa826fda299973158dc2a3a8520250d2d04797d92263f3cab31c96d6c","project_id":"served-project","project_pack":{"project_id":"served-project","state":"unset"},"stamp":{"generation":2,"incarnation":"0123456789abcdef","logPosition":0},"via":"root","workspace_id":"served-workspace"}}}
+]
