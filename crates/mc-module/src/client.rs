@@ -424,6 +424,19 @@ pub trait RunnerClient: Send + Sync + 'static {
     ) -> impl Future<Output = Option<Result<Vec<u8>, EntorhinalRefusal>>> + Send {
         async { None }
     }
+    /// One read of a memory pack's bytes from Entorhinal's catalog
+    /// (`catalog.read_member`), on this module's own behalf rather than a
+    /// session's: Entorhinal admits it by the route's attested caller and
+    /// the catalog consumer capability this module declares. `body` is the
+    /// whole serialized request; the answer is as for
+    /// [`Self::entorhinal_call`]. Without Entorhinal no read answers, which
+    /// is the default here.
+    fn catalog_call(
+        &self,
+        _body: Vec<u8>,
+    ) -> impl Future<Output = Option<Result<Vec<u8>, EntorhinalRefusal>>> + Send {
+        async { None }
+    }
     /// Where the dreamer opens its role lease watches
     /// ([`crate::dreamer::lease`]): on this module's own route to
     /// Entorhinal's management surface. Without Entorhinal no watch opens,

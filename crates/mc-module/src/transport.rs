@@ -218,6 +218,19 @@ fn build_manifest(
             .map(str::to_owned)
             .collect(),
     });
+    // Entorhinal checks and prefetches every memory pack it installs through
+    // this service, once the module claims the memory-pack consumer
+    // capability below. Both go together: a claim without the service would
+    // make Entorhinal refuse every memory-pack install.
+    provides.push(ProviderRole::InternalService {
+        service_id: crate::memory_profile::consumer::SERVICE_ID.into(),
+        transport: subc_protocol::manifest::InternalTransport::Bulk,
+        agent_facing: false,
+        operations: crate::memory_profile::consumer::OPS
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    });
     // Callosum relays only management operations, so the reads used by
     // remote apps are also declared here as queries. Dispatch still checks
     // the caller's allowlist.
@@ -252,6 +265,9 @@ fn build_manifest(
         subc_protocol::peer::OBSERVED_PEER_CAPABILITY.to_owned(),
         subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_owned(),
         "memory-pack/v1".to_owned(),
+        // Entorhinal sends this module every memory-pack install to check
+        // and prefetch, and admits its reads of pack bytes, by this claim.
+        crate::memory_profile::consumer::CAPABILITY.to_owned(),
         COMPACTION_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES.to_owned(),
@@ -1444,6 +1460,40 @@ impl RunnerClient for SubcRunnerClient {
         }
     }
 
+    /// On Entorhinal's management surface under this module's own principal
+    /// (`reserved:magic-context`): Entorhinal admits a catalog read by that
+    /// caller and the catalog consumer capability the module declares, so
+    /// the bind identity grants nothing and only says what the call is for.
+    async fn catalog_call(
+        &self,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        let consumer = self.consumer().await.ok()?;
+        let reply = consumer
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: "entorhinal".to_owned(),
+                },
+                BindIdentity::new("magic-context", "catalog"),
+                body,
+                CallOptions {
+                    timeout: crate::memory_profile::READ_DEADLINE,
+                    ..CallOptions::default()
+                },
+            )
+            .await;
+        match reply {
+            Ok(bytes) => Some(Ok(bytes)),
+            Err(error) => error.established_refusal().map(|body| {
+                Err(crate::client::EntorhinalRefusal {
+                    code: body.code.clone(),
+                    message: body.message.clone(),
+                    detail: body.detail.clone(),
+                })
+            }),
+        }
+    }
+
     /// The modules in the daemon's catalog that claim `capability` and are
     /// ready and nonce-verified. `resolve_providers` matches the claim
     /// alone, and would list a module the daemon would not open a route to.
@@ -1909,6 +1959,8 @@ pub struct Handler {
     app_refusals: AppRefusalLog,
     command_bound: Mutex<HashMap<u16, Principal>>,
     pack_preview_bound: Mutex<HashSet<u16>>,
+    /// Routes bound to the catalog consumer service, by Entorhinal only.
+    catalog_consumer_bound: Mutex<HashSet<u16>>,
     local_lab_routes: Mutex<std::collections::HashSet<u16>>,
     context_bound: Mutex<std::collections::HashSet<u16>>,
     /// Every bound `agent-data` route, by channel, with the caller the
@@ -2292,6 +2344,28 @@ fn harness_switch_route(request: &RouteBindRequest) -> bool {
     matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::harness_switch::SERVICE_ID)
 }
 
+fn catalog_consumer_route(request: &RouteBindRequest) -> bool {
+    matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::memory_profile::consumer::SERVICE_ID)
+}
+
+/// A catalog consumer route is bound only on ck-mc's own service, and only
+/// for Entorhinal's module, by the principal the daemon stamped on the bind.
+fn catalog_consumer_admission(request: &RouteBindRequest) -> Result<(), Refusal> {
+    let target = matches!(&request.target,
+        RouteTarget::InternalService { module_id, service_id }
+        if module_id == crate::MODULE_ID && service_id == crate::memory_profile::consumer::SERVICE_ID);
+    let caller = matches!(&request.principal,
+        Some(Principal::Reserved { module_id }) if module_id == "entorhinal");
+    if !target || !caller {
+        return Err(Refusal::new(
+            "not_permitted",
+            "Only reserved:entorhinal may open a catalog consumer route to ck-mc.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// A harness switch route is bound only on ck-mc's own service, and only for
 /// prefrontal's module, by the principal the daemon stamped on the bind;
 /// nothing in a request decides who the caller is.
@@ -2497,6 +2571,34 @@ impl Handler {
         Some(self.module.app_read().pack_change_preview(params).await)
     }
 
+    /// `catalog_consumer.check` or `catalog_consumer.prefetch` on a bound
+    /// catalog consumer route: the answer or the refusal. `None` for any
+    /// other channel.
+    async fn catalog_consumer_dispatch(
+        &self,
+        channel: u16,
+        body: &[u8],
+    ) -> Option<Result<Value, Refusal>> {
+        if !self
+            .catalog_consumer_bound
+            .lock()
+            .expect("catalog consumer routes")
+            .contains(&channel)
+        {
+            return None;
+        }
+        let mut request = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let method = match request.get("method").and_then(Value::as_str) {
+            Some(method) if crate::memory_profile::consumer::OPS.contains(&method) => {
+                method.to_owned()
+            }
+            Some(other) => return Some(Err(Refusal::unknown_method(other))),
+            None => return Some(Err(crate::app_read::invalid("method"))),
+        };
+        let params = request["params"].take();
+        Some(self.module.catalog_consumer(&method, params).await)
+    }
+
     pub fn new(module: Module<SubcRunnerClient>) -> Self {
         Self {
             module,
@@ -2506,6 +2608,7 @@ impl Handler {
             app_refusals: AppRefusalLog::default(),
             command_bound: Mutex::default(),
             pack_preview_bound: Mutex::default(),
+            catalog_consumer_bound: Mutex::default(),
             local_lab_routes: Mutex::default(),
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
@@ -3495,6 +3598,10 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("pack preview routes")
             .remove(&request.handle.channel);
+        self.catalog_consumer_bound
+            .lock()
+            .expect("catalog consumer routes")
+            .remove(&request.handle.channel);
         self.local_lab_routes
             .lock()
             .expect("lab command routes")
@@ -3503,6 +3610,28 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("flow routes")
             .remove(&request.handle.channel);
+        // A route to the catalog consumer service is judged by its caller
+        // alone, Entorhinal, and reaches the two consumer operations and
+        // nothing else.
+        if catalog_consumer_route(request) {
+            return match catalog_consumer_admission(request) {
+                Ok(()) => {
+                    self.catalog_consumer_bound
+                        .lock()
+                        .expect("catalog consumer routes")
+                        .insert(request.handle.channel);
+                    BindDecision::accept()
+                }
+                Err(refusal) => {
+                    tracing::warn!(
+                        target = ?request.target,
+                        principal = ?request.principal,
+                        "ck-mc refused a catalog consumer route at bind: only reserved:entorhinal may open one"
+                    );
+                    BindDecision::reject(refusal.code, refusal.message)
+                }
+            };
+        }
         // First: a route to the harness switch service is judged by its
         // caller alone, whatever scope it was opened under, and reaches that
         // service and nothing else.
@@ -3753,7 +3882,10 @@ impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let started = Instant::now();
         let channel = ctx.route_handle().channel;
-        let outcome = if let Some(answer) = self.pack_preview_dispatch(channel, &body).await {
+        let outcome = if let Some(answer) = match self.pack_preview_dispatch(channel, &body).await {
+            Some(answer) => Some(answer),
+            None => self.catalog_consumer_dispatch(channel, &body).await,
+        } {
             match answer {
                 Ok(result) => HandlerOutcome::Response(crate::app_read::result_bytes(result)),
                 Err(error) => match error.detail {
@@ -5322,6 +5454,10 @@ mod manifest_tests {
 #[cfg(test)]
 #[path = "transport_pack_preview_tests.rs"]
 mod pack_preview_route_tests;
+
+#[cfg(test)]
+#[path = "transport_catalog_consumer_tests.rs"]
+mod catalog_consumer_route_tests;
 
 #[cfg(test)]
 mod flow_tests {

@@ -295,3 +295,32 @@ fn the_stored_raw_memory_pin_preserves_the_publisher_object() {
         .unwrap();
     }
 }
+
+/// The project's own pack record (`project_pack`) does not choose a chat's
+/// pack yet: that needs the record on every route, also the agentless one,
+/// whose `context.project` read does not carry it, or two chats of one
+/// project could get different packs. Until then a session answer whose
+/// record names another pack still resolves the project's default, here the
+/// built-in software pack. Deliberate; change it only together with applying
+/// the record on every route.
+#[test]
+fn a_project_pack_record_does_not_choose_the_chats_pack_yet() {
+    let mut reply = exchanges(NEW, PACK, "project-pack-v1.4-certified.json")[0]["reply"].clone();
+    let record = &mut reply["result"]["project_pack"];
+    record["pack"]["name"] = json!("@example/project-memory");
+    record["pack"]["manifest_sha256"] =
+        json!("57c0106e5484715cbe37fbd078b2ce8f78e259335c04305d592253bf209d384f");
+    record["dependencies"] = json!([]);
+    let session = ContextAnswer::Answer(session(&reply));
+    let context = resolve(&project(NEW), &session, &[]);
+    assert_eq!(context.profile.state, "resolved");
+    assert_eq!(
+        context.profile.name.as_deref(),
+        Some("@cortexkit/memory-swe")
+    );
+    assert_eq!(
+        context.profile.resolution.as_deref(),
+        Some("bundled_default")
+    );
+    assert!(context.profile.pin.is_none());
+}

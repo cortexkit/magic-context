@@ -160,6 +160,9 @@ struct Inner<C> {
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
     /// The `mc-harness-switch/v1` service's checks and moves, by switch id.
     harness_switch: crate::harness_switch::Switch,
+    /// The memory packs read through Entorhinal and held in memory, and the
+    /// loads in flight ([`crate::memory_profile::fetch`]).
+    packs: Arc<crate::memory_profile::Loader>,
     #[cfg(test)]
     workspace_reads: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
     /// Passes of every session worker's loop, so a test can show an idle
@@ -555,6 +558,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
                 harness_switch: Default::default(),
+                packs: Arc::default(),
                 #[cfg(test)]
                 workspace_reads: Mutex::default(),
                 #[cfg(test)]
@@ -621,6 +625,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// App requests read an independent projection, never a session job.
     pub fn app_read(&self) -> &crate::app_read::AppRead {
         &self.inner.app_read
+    }
+
+    /// Entorhinal's `catalog_consumer.check` or `catalog_consumer.prefetch`
+    /// for memory packs: `params` as sent, the answer's result or a
+    /// refusal. Pack bytes are read through Entorhinal on this module's own
+    /// route.
+    pub(crate) async fn catalog_consumer(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, cortexkit_role_compaction::wire::Refusal> {
+        let source = Arc::new(crate::memory_profile::EntorhinalPacks::new(Arc::clone(
+            &self.inner.client,
+        )));
+        crate::memory_profile::consumer::answer(&self.inner.packs, source, method, params).await
     }
 
     /// Observe the app reader closing its store connections after its last sender drops.

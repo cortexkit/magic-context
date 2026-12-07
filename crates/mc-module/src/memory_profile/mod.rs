@@ -7,6 +7,9 @@
 //! (`crates/mc-module/src/memory_profile/` at `75adf757`).
 
 mod bundled;
+pub(crate) mod consumer;
+mod entorhinal_packs;
+pub(crate) mod fetch;
 mod frames;
 mod history;
 mod load;
@@ -29,6 +32,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use bundled::{bundled_pack_inventory, BundledPack};
+pub(crate) use entorhinal_packs::{EntorhinalPacks, READ_DEADLINE};
+pub(crate) use fetch::Loader;
 pub(crate) use frames::FRAMES;
 pub(crate) use history::history_settings;
 pub(crate) use load::{load_chain, Package, Profile};
@@ -146,6 +151,9 @@ fn regex_builds() -> usize {
 
 #[cfg(test)]
 pub(crate) mod desk_tests;
+#[cfg(test)]
+#[path = "pack_fixtures_tests.rs"]
+pub(crate) mod pack_fixtures;
 #[cfg(test)]
 mod preview_tests;
 #[cfg(test)]

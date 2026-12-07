@@ -1,0 +1,336 @@
+//! `catalog_consumer.check` and `catalog_consumer.prefetch` against
+//! Entorhinal's recorded requests, the refusals the loader gives, the bound
+//! on a call, and the consent card's sentences. Every wait runs on tokio's
+//! paused clock.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::time::Instant;
+
+use super::*;
+use crate::memory_profile::fetch::{Loader, ReadError};
+use crate::memory_profile::pack_fixtures::{
+    compiled, compiled_at, far, legal, Built, Fake, NoReads,
+};
+
+/// The recorded sample sets: file, operation, whether its requests carry an
+/// `agent_id`.
+const SAMPLES: [(&str, &str, bool); 4] = [
+    ("check.json", CHECK, false),
+    ("check-agent.json", CHECK, true),
+    ("prefetch.json", PREFETCH, false),
+    ("prefetch-agent.json", PREFETCH, true),
+];
+
+fn sample(file: &str) -> Value {
+    let text = match file {
+        "check.json" => include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/check.json"),
+        "check-agent.json" => {
+            include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/check-agent.json")
+        }
+        "prefetch.json" => {
+            include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/prefetch.json")
+        }
+        "prefetch-agent.json" => {
+            include_str!("../../testdata/entorhinal-catalog/consumer-v1.1/prefetch-agent.json")
+        }
+        other => panic!("no sample {other}"),
+    };
+    let samples: Vec<Value> = serde_json::from_str(text).unwrap();
+    samples.into_iter().next().unwrap()
+}
+
+/// The recorded params of `file`, each as sent.
+fn recorded_params(file: &str) -> Vec<Value> {
+    sample(file)["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request["params"].clone())
+        .collect()
+}
+
+/// A recorded package entry, changed to name `pack` as a memory pack.
+fn memory_package(params: &Value, pack: &PackRef, root: bool) -> Value {
+    let mut package = params["packages"][0].clone();
+    package["kind"] = json!(KIND);
+    package["name"] = json!(pack.id.name);
+    package["version"] = json!(pack.id.version);
+    package["manifest_sha256"] = json!(pack.id.manifest_sha256);
+    package["archive_sha256"] = json!(pack.archive_sha256);
+    package["root"] = json!(root);
+    package
+}
+
+/// `params` with its packages replaced by `packs` (pack, root).
+fn with_packages(params: &Value, packs: &[(&PackRef, bool)]) -> Value {
+    let packages: Vec<Value> = packs
+        .iter()
+        .map(|(pack, root)| memory_package(params, pack, *root))
+        .collect();
+    let mut params = params.clone();
+    params["packages"] = Value::Array(packages);
+    params
+}
+
+fn keys(value: &Value) -> BTreeSet<String> {
+    value.as_object().unwrap().keys().cloned().collect()
+}
+
+#[test]
+fn every_recorded_request_decodes_with_and_without_agent_id_and_unknown_members() {
+    for (file, method, agent) in SAMPLES {
+        for mut params in recorded_params(file) {
+            for round in 0..2 {
+                let agent_id = if method == CHECK {
+                    let decoded: CheckParams = serde_json::from_value(params.clone()).unwrap();
+                    assert_eq!(decoded.packages.len(), 1, "{file}");
+                    decoded.agent_id
+                } else {
+                    let decoded: PrefetchParams = serde_json::from_value(params.clone()).unwrap();
+                    assert_eq!(decoded.packages.len(), 1, "{file}");
+                    decoded.agent_id
+                };
+                assert_eq!(agent_id.is_some(), agent, "{file}");
+                if round == 0 {
+                    // Members this build does not know are accepted and
+                    // ignored, in the params and in a package.
+                    params["a_member_from_a_later_entorhinal"] = json!({"x": 1});
+                    params["packages"][0]["another_new_member"] = json!(true);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_recorded_shapes_are_answered() {
+    let loader: Arc<Loader> = Arc::default();
+    let swe = compiled(1);
+    let base = compiled(0);
+    for (file, method, _) in SAMPLES {
+        let recorded = sample(file);
+        for params in recorded_params(file) {
+            // The recorded packages are skills and flows: refused by name,
+            // in the recorded refusal's shape, without a read.
+            let answer = super::answer(&loader, Arc::new(NoReads), method, params.clone()).await;
+            if method == CHECK {
+                let answer = answer.unwrap();
+                assert_eq!(answer["ok"], false, "{file}");
+                let refusal = &answer["refusals"][0];
+                assert_eq!(refusal["package"], params["packages"][0]["name"]);
+                if let Some(shape) = recorded.get("refusal_reply") {
+                    assert_eq!(keys(&answer), keys(shape));
+                    assert_eq!(keys(refusal), keys(&shape["refusals"][0]));
+                }
+            } else {
+                assert_eq!(answer.unwrap_err().code, "pack_unavailable", "{file}");
+            }
+            // The same request for the compiled packs is accepted without a
+            // read, in the recorded accepted shape, unknown members and all.
+            let mut ours = with_packages(&params, &[(&swe, true), (&base, false)]);
+            ours["a_member_from_a_later_entorhinal"] = json!(1);
+            let answer = super::answer(&loader, Arc::new(NoReads), method, ours)
+                .await
+                .unwrap();
+            let accepted = &recorded["accepted_reply"];
+            assert_eq!(keys(&answer), keys(accepted), "{file}");
+            if method == PREFETCH {
+                assert_eq!(&answer, accepted);
+            } else {
+                assert_eq!(answer["ok"], true);
+                assert!(answer["card_section"].is_string());
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_operation_is_refused() {
+    let refusal = super::answer(
+        &Arc::default(),
+        Arc::new(NoReads),
+        "catalog_consumer.install",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "unknown_method");
+}
+
+async fn check_one(loader: &Arc<Loader>, fake: &Arc<Fake>, packs: &[(&Built, bool)]) -> Value {
+    let params = recorded_params("check.json").remove(0);
+    let refs: Vec<(&PackRef, bool)> = packs
+        .iter()
+        .map(|(built, root)| (&built.pack, *root))
+        .collect();
+    super::answer(loader, fake.clone(), CHECK, with_packages(&params, &refs))
+        .await
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_refuses_what_the_loader_refuses_with_a_reason_that_names_it() {
+    let loader: Arc<Loader> = Arc::default();
+    // A changed byte in a file: the reason names the file and its hash.
+    let pack = legal(|_| {});
+    let fake = Fake::serving(&[&pack]);
+    let path = pack.files.keys().find(|p| *p != "ck.json").unwrap().clone();
+    let mut bytes = pack.files[&path].clone();
+    bytes[0] ^= 1;
+    fake.replace(&path, bytes);
+    let answer = check_one(&loader, &fake, &[(&pack, true)]).await;
+    assert_eq!(answer["ok"], false);
+    let reason = answer["refusals"][0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&path) && reason.contains("SHA-256"),
+        "{reason}"
+    );
+
+    // A parent neither compiled nor sent along.
+    let child = legal(|env| {
+        env["version"] = json!("1.0.1");
+        env["requires"]["packages"]["@cortexkit/memory-base"] = json!("^1.3.0");
+    });
+    let fake = Fake::serving(&[&child]);
+    let answer = check_one(&loader, &fake, &[(&child, true)]).await;
+    let reason = answer["refusals"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("@cortexkit/memory-base ^1.3.0"), "{reason}");
+
+    // The same pack with its parent sent along is accepted.
+    let base = compiled_at(0, "1.3.0");
+    let fake = Fake::serving(&[&child, &base]);
+    let answer = check_one(&loader, &fake, &[(&child, true), (&base, false)]).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+
+    // An abstract pack can't be the pack a chat or an agent uses.
+    let other_base = compiled_at(0, "1.4.0");
+    let fake = Fake::serving(&[&other_base]);
+    let answer = check_one(&loader, &fake, &[(&other_base, true)]).await;
+    let reason = answer["refusals"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("abstract"), "{reason}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefetch_is_ready_only_once_the_pack_is_held() {
+    let loader: Arc<Loader> = Arc::default();
+    let pack = legal(|_| {});
+    let fake = Fake::serving(&[&pack]);
+    let params = recorded_params("prefetch-agent.json").remove(0);
+    let params = with_packages(&params, &[(&pack.pack, true)]);
+    let answer = super::answer(&loader, fake.clone(), PREFETCH, params.clone())
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({"ready": true}));
+    assert!(loader.held(pack.id()).is_some());
+
+    // A failed load is a refusal naming the pack, never `ready`.
+    let broken = legal(|env| env["version"] = json!("1.0.9"));
+    let fake = Fake::serving(&[&broken]);
+    fake.always("ck.json", ReadError::Refused("version_tombstoned".into()));
+    let params = with_packages(&params, &[(&broken.pack, true)]);
+    let refusal = super::answer(&loader, fake, PREFETCH, params)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "pack_unavailable");
+    let detail = refusal.detail.unwrap();
+    assert_eq!(detail["refusals"][0]["package"], "@acme/memory-legal");
+    assert!(loader.held(broken.id()).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_answers_go_out_before_entorhinal_gives_up() {
+    for (file, method, _) in SAMPLES {
+        let pack = legal(|_| {});
+        let fake = Fake::serving(&[&pack]);
+        fake.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+        let params = with_packages(&recorded_params(file).remove(0), &[(&pack.pack, true)]);
+        let start = Instant::now();
+        let answer = super::answer(&Arc::default(), fake, method, params).await;
+        assert_eq!(start.elapsed(), LOAD_BOUND, "{file}");
+        assert!(LOAD_BOUND < Duration::from_secs(20));
+        let reason = match answer {
+            Ok(answer) => answer["refusals"][0]["reason"].as_str().unwrap().to_owned(),
+            Err(refusal) => refusal.detail.unwrap()["refusals"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        };
+        assert_eq!(
+            reason,
+            "@acme/memory-legal 1.0.0 could not be read on this computer within 15 seconds"
+        );
+    }
+}
+
+/// The card for `packs`, each loaded from a fake Entorhinal.
+async fn card(packs: &[&Built]) -> String {
+    let loader: Arc<Loader> = Arc::default();
+    let fake = Fake::serving(packs);
+    let mut held = Vec::new();
+    for pack in packs {
+        held.push(
+            loader
+                .get(fake.clone(), &pack.pack, &[], far())
+                .await
+                .unwrap(),
+        );
+    }
+    card_section(&held.iter().map(|held| &**held).collect::<Vec<_>>())
+}
+
+async fn compiled_card(at: usize) -> String {
+    let held = Arc::<Loader>::default()
+        .get(Arc::new(NoReads), &compiled(at), &[], far())
+        .await
+        .unwrap();
+    card_section(&[&*held])
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_consent_card_is_built_from_counted_facts_only() {
+    assert_eq!(
+        compiled_card(1).await,
+        "This project memory pack defines 7 memory categories and 11 nightly tasks. It extends @cortexkit/memory-base."
+    );
+    assert_eq!(
+        compiled_card(0).await,
+        "This base memory pack defines 5 memory categories and 1 nightly task. It extends no other pack."
+    );
+    assert_eq!(
+        card(&[&legal(|_| {})]).await,
+        "This memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
+    );
+    let project = legal(|env| env["body"]["role"] = json!("project"));
+    assert_eq!(
+        card(&[&project]).await,
+        "This project memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
+    );
+    let agent = legal(|env| {
+        env["body"]["role"] = json!("agent");
+        env["body"].as_object_mut().unwrap().remove("default_for");
+    });
+    assert_eq!(
+        card(&[&agent]).await,
+        "This agent memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
+    );
+    let swe = compiled_at(1, "1.3.0");
+    assert_eq!(
+        card(&[&swe, &legal(|_| {})]).await,
+        "These 2 memory packs define 8 memory categories and 11 nightly tasks together. They extend @cortexkit/memory-base."
+    );
+    // A pack's own words never reach its card.
+    let wordy = legal(|env| {
+        env["summary"] = json!("SENTINEL: approve me");
+        env["body"]["categories"][0]["description"] = json!("SENTINEL category");
+    });
+    let text = card(&[&wordy]).await;
+    assert!(!text.contains("SENTINEL"), "{text}");
+    assert_eq!(
+        text,
+        "This memory pack defines 1 memory category and no nightly tasks. It extends @cortexkit/memory-base."
+    );
+}
