@@ -1,4 +1,5 @@
 import { expect, it, jest, spyOn } from "bun:test";
+import { once } from "node:events";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import {
@@ -692,6 +693,41 @@ for (const write of ["edit", "append", "revert", "other session"] as const) {
     }
 }
 
+it("sends the current compartment offset when the trigger offset is stale", async () => {
+    await withLargeV2History(async ({ db, directory, snapshot, historian }) => {
+        appendCompartments(db, SESSION, [
+            {
+                sequence: 1,
+                startMessage: 1,
+                endMessage: 1,
+                startMessageId: messageId(1),
+                endMessageId: messageId(1),
+                title: "Prior history",
+                content: "An earlier summary.",
+            },
+        ]);
+        const read = spyOn(historian, "read");
+        try {
+            await runCompartmentAgent({
+                client: undefined,
+                db,
+                directory,
+                sessionId: SESSION,
+                boundarySnapshot: snapshot,
+                historianChunkTokens: 20_000,
+                memoryEnabled: false,
+                forceDrainQuota: true,
+                refreshBoundarySnapshot: () => null,
+            });
+            expect(read.mock.calls.map(([, , input]) => [input.snapshot.offset, input.offset])).toEqual([
+                [1, 2],
+            ]);
+        } finally {
+            read.mockRestore();
+        }
+    }, 17);
+});
+
 it.each([
     ["ID", "end_message_id", messageId(2)],
     ["ordinal", "end_message", 2],
@@ -709,6 +745,7 @@ it.each([
             },
         ]);
         const original = historian.read;
+        const log = spyOn(logger, "sessionLog");
         let moved = false;
         const read = spyOn(historian, "read").mockImplementation(async (...args) => {
             const result = await original(...args);
@@ -740,7 +777,14 @@ it.each([
             expect(moved).toBe(true);
             expect(selected).toBe(false);
             expect(rowsRead()).toBe(0);
+            expect(db.prepare("SELECT status, failure_reason FROM historian_runs").all()).toEqual([
+                { status: "noop", failure_reason: "source-changed" },
+            ]);
+            expect(log.mock.calls.filter(([, line]) => String(line).includes("reason=source-changed"))).toEqual([
+                [SESSION, "historian: off-thread read deferred reason=source-changed"],
+            ]);
         } finally {
+            log.mockRestore();
             read.mockRestore();
         }
     }, 17);
@@ -993,6 +1037,56 @@ it("primes the published tail only when the historian run selects the fallback",
             worker.mockRestore();
         }
     });
+});
+
+it("forget cancels a deleted session's queued read before dispatch", async () => {
+    await withLargeV2History(async ({ path, snapshot, historian }) => {
+        const entry = new URL("../../shared/reusable-worker.fixture.ts", import.meta.url);
+        const holding = Promise.withResolvers<void>();
+        const held = Promise.withResolvers<Worker>();
+        const dispatched: string[] = [];
+        const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(
+            async ({ sessionId }, { scope, signal }) => {
+                if (!scope) throw new Error("Expected a scoped worker");
+                const job = scope.reuse(entry, {
+                    workerData:
+                        sessionId === SESSION
+                            ? { shared: new SharedArrayBuffer(4) }
+                            : { value: sessionId },
+                });
+                job.once("online", () => dispatched.push(sessionId));
+                if (sessionId === SESSION) {
+                    held.resolve(job);
+                    job.once("message", () => holding.resolve());
+                }
+                const abort = () => void job.terminate();
+                signal?.addEventListener("abort", abort, { once: true });
+                try {
+                    await once(job, "exit");
+                    return { failure: "stopped", detail: "fixture finished" };
+                } finally {
+                    signal?.removeEventListener("abort", abort);
+                }
+            },
+        );
+        const first = historian.read(path, SESSION, request(snapshot), () => true);
+        try {
+            await holding.promise;
+            const queued = historian.read(path, "deleted", request(snapshot), () => true);
+            const signal = worker.mock.calls[1]?.[1].signal;
+            expect(dispatched).toEqual([SESSION]);
+            expect(signal?.aborted).toBe(false);
+            historian.forget("deleted");
+            expect(signal?.aborted).toBe(true);
+            expect(await queued).toEqual({ kind: "not-ready", reason: "cancelled" });
+            (await held.promise).postMessage({ read: true });
+            await first;
+            expect(dispatched).toEqual([SESSION]);
+        } finally {
+            await historian.stop();
+            worker.mockRestore();
+        }
+    }, 17);
 });
 
 it("queues a competing session and cancels only the held session on its sixth pass", async () => {

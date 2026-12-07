@@ -161,6 +161,30 @@ describe("reusable job workers", () => {
         expect([a.value, b.value]).toEqual(["a", "b"]);
     });
 
+    test("a scoped worker starts queued jobs in arrival order", async () => {
+        const scope = createReusableWorkerScope();
+        try {
+            const shared = new SharedArrayBuffer(4);
+            const held = scope.reuse(entry, { workerData: { shared } });
+            const [reply] = await once(held, "message");
+            expect(reply.shared).toBe(0);
+            const heldExit = once(held, "exit");
+            const order: string[] = [];
+            const enqueue = (value: string) => {
+                const job = scope.reuse(entry, { workerData: { value } });
+                job.once("message", (message) => order.push(message.value));
+                return once(job, "exit");
+            };
+            const first = enqueue("first");
+            const second = enqueue("second");
+            held.postMessage({ read: true });
+            await Promise.all([heldExit, first, second]);
+            expect(order).toEqual(["first", "second"]);
+        } finally {
+            await scope.stop();
+        }
+    });
+
     test("a crash does not fail a queued job that never entered the thread", async () => {
         const path = `queued-crash-${++key}`;
         const crashed = start(path, { crash: true });
