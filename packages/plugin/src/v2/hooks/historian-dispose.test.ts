@@ -1,4 +1,4 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, jest, mock, spyOn, test } from "bun:test";
 import { getCompartmentLeaseBlocker } from "../../features/magic-context/compartment-lease";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
 import {
@@ -12,14 +12,121 @@ import {
     recordHistorianDrainFailure,
 } from "../../features/magic-context/storage-meta-persisted";
 import * as runner from "../../hooks/magic-context/compartment-runner";
-import * as exactRead from "../../hooks/magic-context/raw-exact-ordinal-read";
+import * as historianRead from "../../hooks/magic-context/raw-historian-read";
 import * as rawHistory from "../../hooks/magic-context/read-session-chunk";
 import * as v1Reader from "../../hooks/magic-context/read-session-db";
+import * as logger from "../../shared/logger";
 import * as hiddenCompletion from "../hidden-completion";
 import { V2StoreReaderPool } from "../store-reader";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 
 type Fixture = Awaited<ReturnType<typeof oc2ContextFixture>>;
+
+test("continues OpenCode 2 disposal when the historian reader does not stop", async () => {
+    const stop = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const create = historianRead.createV2HistorianReader;
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation(
+        (...args) => ({
+            ...create(...args),
+            stop: () => {
+                entered.resolve();
+                return stop.promise;
+            },
+        }),
+    );
+    const f = await oc2ContextFixture(10654, { area: "historian-dispose", historian: true });
+    try {
+        await f.pass();
+        expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const disposing = f.disposeHook();
+        try {
+            await entered.promise;
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+            jest.advanceTimersByTime(1999);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+            jest.advanceTimersByTime(1);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
+        } finally {
+            stop.resolve();
+            jest.useRealTimers();
+            await disposing;
+        }
+    } finally {
+        reader.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("a stalled historian reader uses only the shared time left after hidden cleanup", async () => {
+    const hidden = Promise.withResolvers<void>();
+    const stop = Promise.withResolvers<void>();
+    const createHidden = hiddenCompletion.createV2HiddenCompletionExecutor;
+    const executor = spyOn(hiddenCompletion, "createV2HiddenCompletionExecutor").mockImplementation(
+        async (...args) => ({ ...(await createHidden(...args)), dispose: () => hidden.promise }),
+    );
+    const createReader = historianRead.createV2HistorianReader;
+    const stopReader = mock(() => stop.promise);
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation(
+        (...args) => ({
+            ...createReader(...args),
+            stop: stopReader,
+        }),
+    );
+    const f = await oc2ContextFixture(10655, { area: "historian-dispose", historian: true });
+    const settle = spyOn(hiddenCompletion, "settleWithin");
+    const log = spyOn(logger, "log");
+    const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+        await f.pass();
+        expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const disposing = f.disposeHook();
+        try {
+            await turn();
+            jest.advanceTimersByTime(4000);
+            hidden.resolve();
+            await turn();
+            expect(stopReader).toHaveBeenCalledTimes(1);
+            expect(settle).toHaveBeenCalledWith(stop.promise, 1000);
+            jest.advanceTimersByTime(999);
+            await turn();
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+            jest.advanceTimersByTime(1);
+            await disposing;
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
+            expect(
+                log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) => line.includes("historianReader cleanup")),
+            ).toEqual(["[magic-context] v2 historianReader cleanup reached the shutdown deadline"]);
+            const report = () =>
+                log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) =>
+                        line.includes("historian reader still running after cleanup"),
+                    );
+            expect(report()).toEqual([]);
+            stop.resolve();
+            await turn();
+            expect(report()).toEqual([]);
+        } finally {
+            hidden.resolve();
+            stop.resolve();
+            jest.useRealTimers();
+            await disposing;
+        }
+    } finally {
+        log.mockRestore();
+        settle.mockRestore();
+        reader.mockRestore();
+        executor.mockRestore();
+        await f.cleanup();
+    }
+});
 
 function captureScheduledHistorian(f: Fixture) {
     const start = runner.startCompartmentAgent;
@@ -199,10 +306,18 @@ async function runnableFixture(seed: number) {
 
 test.each([
     "ordinal preparation",
-    "boundary validation",
+    "combined worker read",
 ] as const)("stops history reads if the instance was disposed while awaiting %s", async (stage) => {
-    const f = await runnableFixture(stage === "ordinal preparation" ? 10651 : 10652);
     const gate = runGate();
+    const create = historianRead.createV2HistorianReader;
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation((...args) => {
+        const instance = create(...args);
+        return stage === "combined worker read"
+            ? { ...instance, read: (...request) => gate.hold(instance.read(...request)) }
+            : instance;
+    });
+    const f = await runnableFixture(stage === "ordinal preparation" ? 10651 : 10652);
+    f.onCleanup(() => reader.mockRestore());
     try {
         await f.pass();
         const before = runState(f);
@@ -214,18 +329,18 @@ test.each([
                 (...args) => gate.hold(prepare(...args)),
             );
             f.onCleanup(() => spy.mockRestore());
-        } else {
-            const validate = exactRead.validateBoundarySnapshotOffThread;
-            const spy = spyOn(exactRead, "validateBoundarySnapshotOffThread").mockImplementation(
-                (...args) => gate.hold(validate(...args)),
-            );
-            f.onCleanup(() => spy.mockRestore());
         }
         const readers = observeReaders(f);
         resume();
         await gate.expectReached(f, run);
-        expect(readers.v2.mock.calls.length).toBeGreaterThan(0);
+        if (stage === "ordinal preparation")
+            expect(readers.v2.mock.calls.length).toBeGreaterThan(0);
 
+        const countRuns = () =>
+            f.db
+                .prepare("SELECT COUNT(*) AS runs FROM historian_runs WHERE session_id = ?")
+                .get(f.session);
+        const beforeRuns = countRuns();
         await f.restart();
         expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
         readers.v1.mockClear();
@@ -237,6 +352,7 @@ test.each([
         readers.expectNoReads();
         expect(runState(f)).toEqual({ ...before, inProgress: false });
         expectNoRunErrors(f, beforeLogs);
+        if (stage === "combined worker read") expect(countRuns()).toEqual(beforeRuns);
     } finally {
         gate.release();
         await f.cleanup();

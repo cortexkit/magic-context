@@ -69,6 +69,21 @@ serveWorkerJobs<RawOrdinalWarmupInput>(async (input, port) => {
             ) {
                 throw new Error("warm-up owner closed before database open");
             }
+            if (input.v2HistorianRead) {
+                const { readV2Historian } = await import("./raw-historian-worker-read");
+                const result = readV2Historian(
+                    input.path,
+                    input.sessionId,
+                    input.v2HistorianRead,
+                    input.openCancellation ? new Int32Array(input.openCancellation) : undefined,
+                );
+                port.postMessage({
+                    kind: "v2-historian",
+                    ...result,
+                } satisfies RawOrdinalWarmupReply);
+                closePort();
+                return;
+            }
             db =
                 input.indexMessage || input.ftsRowidBackfill
                     ? new Database(input.path)
