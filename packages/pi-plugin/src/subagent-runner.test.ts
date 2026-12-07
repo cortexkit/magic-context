@@ -1599,8 +1599,10 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 				continue;
 			expect(options.env[key]).toBe(saved[key]);
 		}
-		// Captured before changing the runner. Only inherited entries and the
-		// random prompt filename are normalized; key order and undefined slots matter.
+		// The child's command, arguments and environment must stay exactly what
+		// they were when the command is found by its name. Only inherited entries
+		// and the random prompt filename are normalized; key order and undefined
+		// slots matter.
 		expect(
 			JSON.stringify([
 				command,

@@ -1540,8 +1540,9 @@ export class PiSubagentRunner implements SubagentRunner {
 				windowsHide: true,
 				cwd: options.cwd,
 				// Merge over the parent env so PATH/HOME/auth variables flow
-				// through for provider extensions. The guard only disables Magic
-				// Context's full entry; it must not replace the process env.
+				// through for provider extensions. The subagent variable set
+				// below only makes the child skip registering the whole Magic
+				// Context extension; it must not replace the process env.
 				env: {
 					...parentEnv,
 					...(this.invocation.targetHarness === "omp"
