@@ -1718,8 +1718,18 @@ function casUpdateJsonArrayColumn<T>(
         const current = parseJsonArray(currentBlob, validator);
         const next = mutate(current);
         if (next === null) return true;
-        const nextBlob = stableStringify(next);
-        if (nextBlob === currentBlob) return true;
+        const encoded = stableStringify(next);
+        if (encoded === currentBlob) return true;
+        // Keep updates within one size step so SQLite need not rewrite the
+        // adjacent wide columns. JSON readers ignore the trailing spaces.
+        // A callback that returns an equivalent array can repad a value from
+        // another step, but public callers return null for a no-op.
+        let nextBlob = encoded;
+        if (column === "auto_search_hint_decisions") {
+            const remainder = Buffer.byteLength(encoded) % AUTO_SEARCH_HINT_PAD_BYTES;
+            if (remainder !== 0) nextBlob += " ".repeat(AUTO_SEARCH_HINT_PAD_BYTES - remainder);
+        }
+        if (nextBlob === rawCurrent) return true;
         const result = db
             .prepare(
                 `UPDATE session_meta SET ${column} = ? WHERE session_id = ? AND ${column} IS ?`,
@@ -1898,6 +1908,7 @@ export function pruneAutoSearchHintDecisions(
 
 const pendingAutoSearchRetirements = new WeakMap<Database, Map<string, Set<string>>>();
 export const AUTO_SEARCH_DECISION_SOFT_LIMIT = 2000;
+const AUTO_SEARCH_HINT_PAD_BYTES = 8 * 1024;
 
 /** Record IDs removed under a history summary in memory, without a SQLite write on replay. */
 export function queueAutoSearchHintDecisionRetirement(
