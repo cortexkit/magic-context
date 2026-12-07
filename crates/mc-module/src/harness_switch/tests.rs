@@ -600,6 +600,25 @@ async fn a_run_needs_a_successful_check_of_the_same_list_in_this_process() {
 }
 
 #[tokio::test]
+async fn harness_switch_leaves_pi_settled_at_rows_at_the_source_id() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    let conn = Connection::open(fixture.path("context.db")).unwrap();
+    let expected = seed_pi_settled_at(&conn, &source().session);
+    assert_ne!(source().session, destination().session);
+    assert_eq!(
+        fixture.settle(MOVE_CHECK, &forward("s1")).await,
+        Ok(ok_check())
+    );
+    let moved = fixture.settle(MOVE_RUN, &forward("s1")).await.unwrap();
+    assert_eq!(moved["state"], "done", "{moved}");
+    assert!(moved.get("late_source_rows").is_none());
+    assert_eq!(pi_settled_at_rows(&conn), expected);
+}
+
+#[tokio::test]
 async fn a_run_moves_and_a_repeat_answers_the_same_bytes_writing_nothing() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();

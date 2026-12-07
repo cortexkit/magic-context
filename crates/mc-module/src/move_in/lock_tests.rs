@@ -501,13 +501,17 @@ fn fts_metadata_fast_path_and_public_fallback_preserve_search_and_integrity() {
 
 #[test]
 fn pi_resume_keeps_original_alignment_after_summaries_commit() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
     let dir = tempfile::tempdir().unwrap();
-    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
     db.with_connection(|conn| conn.execute_batch("INSERT INTO compartments(session_id,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at,harness)
         VALUES ('moving',1,1,2,'u1','a2','before','before','before',1,'pi'),
                ('moving',2,3,6,'u3','synth-user-t6','middle','middle','middle',1,'pi'),
                ('moving',3,7,9,'a7','a9','after','after','after',1,'pi');").unwrap());
     drop(db);
+    let expected = seed_pi_settled_at(&Connection::open(&path).unwrap(), "moving");
     let mut request = request(8);
     request.session.harness = "pi".into();
     request.source_harness = None;
@@ -548,7 +552,8 @@ fn pi_resume_keeps_original_alignment_after_summaries_commit() {
     );
     let moved = run(dir.path(), &request).unwrap();
     assert!(!moved.warnings.is_empty());
-    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let conn = Connection::open(path).unwrap();
+    assert_eq!(pi_settled_at_rows(&conn), expected);
     let ranges: Vec<(i64, i64)> = conn
         .prepare("SELECT start_message,end_message FROM compartments ORDER BY sequence")
         .unwrap()
@@ -557,6 +562,24 @@ fn pi_resume_keeps_original_alignment_after_summaries_commit() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(ranges, [(1, 2), (3, 5), (6, 8)]);
+}
+
+#[test]
+fn plugin_move_with_a_harness_rekey_leaves_pi_settled_at_rows_unchanged() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let (db, _) = fixture(&path, 3, 0);
+    drop(db);
+    let expected = seed_pi_settled_at(&Connection::open(&path).unwrap(), "moving");
+
+    let moved = run(dir.path(), &request(3)).unwrap();
+    assert!(!moved.source_advanced && moved.late_source_rows.is_empty());
+    assert_eq!(
+        pi_settled_at_rows(&Connection::open(path).unwrap()),
+        expected
+    );
 }
 
 /// Moving a session in changes only what belongs to this computer (session

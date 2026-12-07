@@ -285,6 +285,20 @@ fn same_id() -> MoveRequest {
 }
 
 #[test]
+fn translated_runner_move_leaves_pi_settled_at_rows_at_the_source_id() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
+    let fixture = Fixture::new();
+    let conn = Connection::open(fixture.path("context.db")).unwrap();
+    let expected = seed_pi_settled_at(&conn, SOURCE);
+    let req = request(FORWARD);
+    assert!(req.translates_ids() && req.session.session != SOURCE);
+    let moved = fixture.run(&req).unwrap();
+    assert!(!moved.source_advanced && moved.late_source_rows.is_empty());
+    assert_eq!(pi_settled_at_rows(&conn), expected);
+}
+
+#[test]
 fn runner_move_refuses_bad_source_mid_without_a_write() {
     Fixture::new().refuses_unchanged(&request(REFUSE), "ordinal_mismatch:");
 }

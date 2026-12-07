@@ -467,6 +467,24 @@ fn install(conn: &mut Connection, encoded: &snapshot::Encoded, cut: &str) {
 }
 
 #[test]
+fn cross_computer_move_does_not_transfer_pi_settled_at_rows() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = store(dir.path(), "source.db");
+    compartment(&source, SESSION, HARNESS, 1);
+    let source_rows = seed_pi_settled_at(&source, SESSION);
+    let encoded = read(&mut source);
+
+    let mut receiver = store(dir.path(), "receiver.db");
+    let receiver_rows = seed_pi_settled_at(&receiver, "receiver-only");
+    install(&mut receiver, &encoded, "cut-1");
+    assert_eq!(id(&receiver, "SELECT count(*) FROM compartments"), 1);
+    assert_eq!(pi_settled_at_rows(&source), source_rows);
+    assert_eq!(pi_settled_at_rows(&receiver), receiver_rows);
+}
+
+#[test]
 fn an_install_clears_receiver_stretches_without_carrying_source_stretches() {
     fn add_stretch(conn: &Connection, session: &str, harness: &str, index: i64) {
         conn.execute(

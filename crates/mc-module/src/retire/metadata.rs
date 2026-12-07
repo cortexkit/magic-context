@@ -54,6 +54,7 @@ const FAMILIES: &[(&str, Class)] = &[
     // Standalone plugin keys (including families the Rust mover can update).
     (move_batches::SEARCH_SKIP_PREFIX, IndexSkip),
     ("retrospective_activity:", Session),
+    ("pi_rich_text_rows_settled_at:", Session),
     ("tag_revision:", Session),
     ("tag_identity_revision:", Session),
     ("tag_revision_owner:", TagOwner),

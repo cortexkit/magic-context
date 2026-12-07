@@ -141,6 +141,23 @@ fn loaded_session(
 }
 
 #[test]
+fn runner_name_rekey_leaves_pi_settled_at_rows_unchanged() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at, store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    basic_fixture(&path);
+    drop(store(dir.path()));
+    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let expected = seed_pi_settled_at(&conn, "head-one");
+
+    let mut req = request();
+    req.sessions.truncate(1);
+    assert_eq!(rekey_runner(&path, &req).unwrap().sessions_rekeyed, 1);
+    assert_eq!(pi_settled_at_rows(&conn), expected);
+}
+
+#[test]
 fn rekey_preserves_every_table_and_restores_session_state() {
     use crate::app_read::{IndexRow, Message, Snapshot};
     use crate::context_db::ContextDb;

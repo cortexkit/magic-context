@@ -106,6 +106,18 @@ fn append(path: &Path) {
     );
 }
 
+#[test]
+fn runner_only_move_leaves_pi_settled_at_rows_unchanged() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
+    let fixture = Fixture::new();
+    let conn = Connection::open(&fixture.context).unwrap();
+    let expected = seed_pi_settled_at(&conn, &fixture.old.session);
+    let moved = fixture.run().unwrap();
+    assert!(!moved.source_advanced && moved.late_source_rows.is_empty());
+    assert_eq!(pi_settled_at_rows(&conn), expected);
+}
+
 #[tokio::test]
 async fn runner_only_move_refuses_search_rows_before_start_and_after_replay() {
     let control = Fixture::new();

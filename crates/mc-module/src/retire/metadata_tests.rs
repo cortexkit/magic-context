@@ -2,7 +2,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
 use crate::retire::delete::delete_session;
-use crate::retire::tests::fixture_tests::{everything, store, HARNESS};
+use crate::retire::tests::fixture_tests::{
+    everything, pi_settled_at_rows, seed_pi_settled_at, store, HARNESS,
+};
 
 fn save(conn: &Connection, key: &str, value: &str) {
     conn.execute(
@@ -29,6 +31,7 @@ fn skip(chat: &str) -> String {
 fn session_keys(chat: &str) -> Vec<String> {
     let mut keys = [
         "retrospective_activity:",
+        "pi_rich_text_rows_settled_at:",
         "tag_revision:",
         "tag_identity_revision:",
         "legacy_ck_tag_import:",
@@ -41,6 +44,21 @@ fn session_keys(chat: &str) -> Vec<String> {
     keys.push(format!("tag_revision_owner:{}:old:harness", json!(chat)));
     keys.push(skip(chat));
     keys
+}
+
+#[test]
+fn retire_removes_only_the_requested_pi_settled_at_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    drop(store(dir.path()));
+    let chat = "pi:chosen";
+    // Seed through SQLite as an older plugin would, before the module opens the store.
+    let mut expected = seed_pi_settled_at(&Connection::open(&path).unwrap(), chat);
+    expected.remove(chat);
+
+    let mut conn = crate::retire::metadata::test_guard::open(path).unwrap();
+    delete_session(&mut conn, everything(HARNESS, chat)).unwrap();
+    assert_eq!(pi_settled_at_rows(&conn), expected);
 }
 
 #[test]

@@ -224,6 +224,20 @@ fn unknown_metadata_is_left_and_reported_without_holding_the_chat() {
 }
 
 #[test]
+fn doctor_recognizes_pi_settled_at_rows_and_leaves_them_stored() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
+    let dir = tempfile::tempdir().unwrap();
+    drop(store(dir.path()));
+    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let expected = seed_pi_settled_at(&conn, "private-pi-chat");
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(pi_settled_at_rows(&conn), expected);
+}
+
+#[test]
 fn the_left_stored_finding_names_the_unknown_tables_of_both_stores() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());

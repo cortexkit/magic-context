@@ -17,6 +17,18 @@ fn plugin_store() -> Connection {
     connection
 }
 
+#[test]
+fn plugin_store_upgrade_preserves_pi_settled_at_rows() {
+    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
+
+    let mut conn = plugin_store();
+    let from = i64::from(PLUGIN_SCHEMA_VERSION);
+    assert_eq!(version(&conn), from);
+    let expected = seed_pi_settled_at(&conn, "pi-chat");
+    assert_eq!(upgrade(&mut conn, from).unwrap(), i64::from(SCHEMA_VERSION));
+    assert_eq!(pi_settled_at_rows(&conn), expected);
+}
+
 fn insert_memory(
     connection: &Connection,
     id: i64,

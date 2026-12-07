@@ -36,6 +36,33 @@ pub(crate) fn store(dir: &std::path::Path) -> Connection {
     conn
 }
 
+pub(crate) fn seed_pi_settled_at(conn: &Connection, session: &str) -> BTreeMap<String, String> {
+    let rows = BTreeMap::from([
+        (session.to_owned(), "1760000000000".into()),
+        (format!("{session}:other"), "1760000000001".into()),
+    ]);
+    for (id, value) in &rows {
+        conn.execute(
+            "INSERT INTO schema_migrations_meta VALUES ('pi_rich_text_rows_settled_at:' || ?1, ?2)",
+            params![id, value],
+        )
+        .unwrap();
+    }
+    rows
+}
+
+pub(crate) fn pi_settled_at_rows(conn: &Connection) -> BTreeMap<String, String> {
+    conn.prepare(
+        "SELECT substr(key, length('pi_rich_text_rows_settled_at:') + 1), value
+         FROM schema_migrations_meta WHERE key GLOB 'pi_rich_text_rows_settled_at:*'",
+    )
+    .unwrap()
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
 /// Every table with a `session_id` column, and whether it has `harness`.
 pub(crate) fn session_tables(conn: &Connection) -> Vec<(String, bool)> {
     conn.prepare(
