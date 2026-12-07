@@ -980,6 +980,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                         lastEnd !== getLastCompartmentEndMessage(db, sessionId) ||
                         lastEndId !== getLastCompartmentEndMessageId(db, sessionId)
                     ) {
+                        sessionLog(
+                            sessionId,
+                            "historian: off-thread read deferred reason=source-changed",
+                        );
                         telemetry.status = "noop";
                         telemetry.failureReason = "source-changed";
                         return;

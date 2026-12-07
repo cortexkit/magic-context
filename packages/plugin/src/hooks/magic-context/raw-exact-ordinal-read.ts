@@ -57,7 +57,6 @@ export type ExactOrdinalReadNotReadyReason =
     | "read-outstanding"
     /** The worker could not start or did not answer. */
     | "worker-failed"
-    | "source-changed"
     | "cancelled";
 
 export type ExactOrdinalIdsAnswer =

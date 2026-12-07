@@ -719,9 +719,9 @@ it("sends the current compartment offset when the trigger offset is stale", asyn
                 forceDrainQuota: true,
                 refreshBoundarySnapshot: () => null,
             });
-            expect(read.mock.calls.map(([, , input]) => [input.snapshot.offset, input.offset])).toEqual([
-                [1, 2],
-            ]);
+            expect(
+                read.mock.calls.map(([, , input]) => [input.snapshot.offset, input.offset]),
+            ).toEqual([[1, 2]]);
         } finally {
             read.mockRestore();
         }
@@ -780,9 +780,9 @@ it.each([
             expect(db.prepare("SELECT status, failure_reason FROM historian_runs").all()).toEqual([
                 { status: "noop", failure_reason: "source-changed" },
             ]);
-            expect(log.mock.calls.filter(([, line]) => String(line).includes("reason=source-changed"))).toEqual([
-                [SESSION, "historian: off-thread read deferred reason=source-changed"],
-            ]);
+            expect(
+                log.mock.calls.filter(([, line]) => String(line).includes("reason=source-changed")),
+            ).toEqual([[SESSION, "historian: off-thread read deferred reason=source-changed"]]);
         } finally {
             log.mockRestore();
             read.mockRestore();
