@@ -705,7 +705,6 @@ export function scheduleClearAndReindex(
                     typeof pending.source === "function"
                         ? undefined
                         : pending.source.reconciliationWorker;
-                if (currentWorker?.disposed) return;
                 // An older boot-quiet reconciliation can finish after this clear was
                 // scheduled, so invalidate process state under the same session lock
                 // that clears the durable index.
@@ -713,6 +712,11 @@ export function scheduleClearAndReindex(
                 heapHolder.reconciledSnapshots.delete(sessionId);
                 clearCompletedIncrementalKeys(sessionId);
                 clearIndexedMessages(db, sessionId);
+                if (currentWorker?.disposed) {
+                    // Search can use the empty index, but the disposed source cannot refill it.
+                    rebuildingSessions.delete(sessionId);
+                    return;
+                }
                 cleared = true;
             })
                 .then(() =>

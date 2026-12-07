@@ -138,29 +138,30 @@ test("deleting a session after FTS projection prevents the page from writing", a
         },
     );
     try {
-        await fixture.pass();
-        for (const work of queued.splice(0)) work();
-        while (!Atomics.load(release, 2) && getMessageIndexQueueHeapStats().queueLength > 0)
-            await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(Atomics.load(release, 2)).toBe(1);
-        scheduleClearAndReindex(fixture.db, fixture.session, () => []);
-        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
-        const deleted = events.emit({
-            type: "session.deleted",
-            data: { sessionID: fixture.session },
-        });
-        await deleted;
-        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
-        expect(cancelled && Atomics.load(cancelled, 0)).toBe(1);
-        Atomics.store(release, 1, 1);
-        Atomics.notify(release, 1);
+        try {
+            await fixture.pass();
+            for (const work of queued.splice(0)) work();
+            while (!Atomics.load(release, 2) && getMessageIndexQueueHeapStats().queueLength > 0)
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(Atomics.load(release, 2)).toBe(1);
+            scheduleClearAndReindex(fixture.db, fixture.session, () => []);
+            expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+            const deleted = events.emit({
+                type: "session.deleted",
+                data: { sessionID: fixture.session },
+            });
+            await deleted;
+            expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+            expect(cancelled && Atomics.load(cancelled, 0)).toBe(1);
+        } finally {
+            Atomics.store(release, 1, 1);
+            Atomics.notify(release, 1);
+            workers.mockRestore();
+            schedule.mockRestore();
+        }
         await drained();
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
     } finally {
-        Atomics.store(release, 1, 1);
-        Atomics.notify(release, 1);
-        workers.mockRestore();
-        schedule.mockRestore();
         try {
             await drained();
         } finally {

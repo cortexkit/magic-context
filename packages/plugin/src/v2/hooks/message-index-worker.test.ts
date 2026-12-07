@@ -663,6 +663,12 @@ test("a queued clear removes old rows after disposal before replacement catch-up
     const path = getSqliteDatabasePath(fixture.raw)!;
     const source = createV2RawMessageReader(() => new V2StoreReader(path), path);
     const old = createMessageIndexReconciler(fixture.db, () => false);
+    const indexed = () =>
+        fixture.db
+            .query<{ count: number }, [string]>(
+                "SELECT count(*) AS count FROM message_history_fts WHERE session_id = ?",
+            )
+            .get(fixture.session)?.count;
     const queued: Array<() => void> = [];
     const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
         queued.push(work);
@@ -672,18 +678,23 @@ test("a queued clear removes old rows after disposal before replacement catch-up
         await fixture.pass();
         await drainIndex(queued);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+        expect(indexed()).toBeGreaterThan(0);
+        fixture.revertBefore(fixture.rows[3]!.id);
         scheduleClearAndReindex(fixture.db, fixture.session, {
             ...source,
             reconciliationWorker: old,
         });
         await old.stop();
+        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
         await drainIndex(queued);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+        expect(indexed()).toBe(0);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
         scheduleReconciliation(fixture.db, fixture.session, source);
         expect(queued).toHaveLength(1);
         await drainIndex(queued);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(3);
     } finally {
         schedule.mockRestore();
         await fixture.cleanup();
