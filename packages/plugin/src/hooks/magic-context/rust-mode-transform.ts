@@ -3453,7 +3453,7 @@ export function createRustModeTransform(
                 deps.executeThresholdPercentage,
                 modelKey ?? undefined,
                 deps.executeThresholdTokens,
-                resolvedContextLimit,
+                contextLimit,
             );
             const requestObservedAtMs = Date.now();
             const recoveryNoHeadEscape =
@@ -3504,10 +3504,22 @@ export function createRustModeTransform(
                     : undefined;
             const mural = muralInputForWire(resolvedMural);
             logStage(sessionId, "muralResolve", muralResolveStartedAt, timings);
+            // A protection fold rewrites the served prefix, so the outgoing
+            // request is cold. Cap its geometry and history budget at the
+            // configured new-token limit before the module renders it.
+            const inputCap = model ? resolveInputCap(model.providerID, model.modelID) : undefined;
+            const coldCapPass = protectionFloorCacheBustingPass && inputCap !== undefined;
+            const wireGeometry = coldCapPass
+                ? capGeometryForInputCap(transformGeometry, inputCap, 0, true)
+                : transformGeometry;
+            const wireContextLimit = coldCapPass ? Math.min(contextLimit, inputCap) : contextLimit;
+            const wireHistoryBudgetTokens = coldCapPass
+                ? Math.min(historyBudgetTokens, inputCap)
+                : historyBudgetTokens;
             const protectionFloorResolution = resolveEpochFloorForPass(deps.db, sessionId, {
                 configuredOverride: deps.protectedTokens,
                 tierOverrides: deps.protectedTokenTierOverrides,
-                usableSoft: transformGeometry?.usable_soft ?? 128_000,
+                usableSoft: wireGeometry?.usable_soft ?? 128_000,
                 isCacheBustingPass: protectionFloorCacheBustingPass,
                 onRejectedProjectOverride: (warning) => sessionLog(sessionId, warning),
             });
@@ -3543,13 +3555,13 @@ export function createRustModeTransform(
                 now_ms: requestObservedAtMs,
                 model_key: modelKey,
                 provider_id: model?.providerID ?? null,
-                usage: passUsage(usage, contextLimit),
-                geometry: transformGeometry,
+                usage: passUsage(usage, wireContextLimit),
+                geometry: wireGeometry,
                 effective_execute_threshold: threshold,
                 auto_search_enabled: deps.autoSearch?.enabled ?? true,
                 auto_search_score_threshold: deps.autoSearch?.scoreThreshold ?? 0.6,
                 auto_search_min_prompt_chars: deps.autoSearch?.minPromptChars ?? 20,
-                history_budget_tokens: historyBudgetTokens,
+                history_budget_tokens: wireHistoryBudgetTokens,
                 historian_model_chain: historianChain,
                 historian_model_variants: resolvedHistorianModelVariants(historianModels),
                 historian_timeout_ms:

@@ -20,6 +20,29 @@ for (const location of ["native", "state"]) {
     });
 }
 
+test("rejects a present but invalid cache-read count", () => {
+    const content = [
+        {
+            type: "reasoning",
+            native: {
+                signature: `cortexkit-server-fallback-usage-v1:${JSON.stringify({
+                    iterations: [
+                        {
+                            type: "fallback_message",
+                            input_tokens: 100,
+                            cache_read_input_tokens: "bad",
+                        },
+                    ],
+                })}`,
+            },
+        },
+    ];
+    expect(completion.readServerFallbackUsage(content)).toEqual({
+        kind: "boundary",
+        invalidUsage: true,
+    });
+});
+
 test("keeps the fallback cache-read count", () => {
     const content = [
         {

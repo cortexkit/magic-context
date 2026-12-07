@@ -22,12 +22,16 @@ function parseServerFallbackUsage(
             if (isRecord(entry) && entry.type === "fallback_message") last = entry;
         }
         if (!isRecord(last)) return undefined;
-        const cacheReadTokens =
-            typeof last.cache_read_input_tokens === "number" &&
-            Number.isFinite(last.cache_read_input_tokens) &&
-            last.cache_read_input_tokens >= 0
-                ? last.cache_read_input_tokens
-                : 0;
+        const rawCacheReadTokens = last.cache_read_input_tokens;
+        if (
+            rawCacheReadTokens !== undefined &&
+            rawCacheReadTokens !== null &&
+            (typeof rawCacheReadTokens !== "number" ||
+                !Number.isFinite(rawCacheReadTokens) ||
+                rawCacheReadTokens < 0)
+        )
+            return undefined;
+        const cacheReadTokens = typeof rawCacheReadTokens === "number" ? rawCacheReadTokens : 0;
         const counts = [last.input_tokens, cacheReadTokens, last.cache_creation_input_tokens ?? 0];
         if (
             !counts.every(
