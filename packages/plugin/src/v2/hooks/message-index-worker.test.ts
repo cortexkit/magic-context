@@ -657,7 +657,7 @@ test("a missing first anchor returns stale without committing from OFFSET", asyn
     }
 });
 
-test("a scheduled clear survives disposal until replacement catch-up", async () => {
+test("a queued clear removes old rows after disposal before replacement catch-up", async () => {
     __resetMessageIndexAsyncForTests();
     const fixture = await oc2ContextFixture(1104, { temporal: false, instructions: false });
     const path = getSqliteDatabasePath(fixture.raw)!;
@@ -671,13 +671,15 @@ test("a scheduled clear survives disposal until replacement catch-up", async () 
     try {
         await fixture.pass();
         await drainIndex(queued);
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
         scheduleClearAndReindex(fixture.db, fixture.session, {
             ...source,
             reconciliationWorker: old,
         });
         await old.stop();
         await drainIndex(queued);
-        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
         scheduleReconciliation(fixture.db, fixture.session, source);
         expect(queued).toHaveLength(1);
         await drainIndex(queued);
