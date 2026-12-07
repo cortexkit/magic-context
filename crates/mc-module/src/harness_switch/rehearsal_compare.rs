@@ -329,8 +329,12 @@ impl Snapshot {
         self.compare(other, level, "all rows", |a, b| a.all == b.all)
     }
 
-    /// Compare everything except the two projections independently checked
-    /// by the startup audit. Finish comparisons still include these rows.
+    /// Compare every row except the two kinds the module's own start-up may
+    /// change: view decisions older than the pruning cutoff in the session
+    /// store, and the records that hold a chat for an outgoing move, which
+    /// start-up rebuilds from the move journal. The start-up audit checks
+    /// those two against their own rules. Comparisons made after a move
+    /// finishes still include them.
     pub(super) fn same_outside_startup(&self, other: &Self, level: Level) -> Result<()> {
         self.compare(other, level, "rows outside startup maintenance", |a, b| {
             a.all.without(&a.startup_rows) == b.all.without(&b.startup_rows)

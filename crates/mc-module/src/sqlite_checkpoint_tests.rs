@@ -121,7 +121,8 @@ fn fixture_source(path: &str) -> bool {
     ) || rehearsal_support(path.to_str().unwrap())
 }
 
-/// A support file of the chat-move rehearsal: every `rehearsal_*.rs` beside
+/// A support file of the rehearsal tests, which run a chat's move to another
+/// harness on copies of real stores: every `rehearsal_*.rs` beside
 /// `harness_switch/rehearsal_tests.rs` except that file itself. They open
 /// generated stores and store copies directly, and they are test code: the
 /// rehearsal module is compiled only for tests and imports each of them by
