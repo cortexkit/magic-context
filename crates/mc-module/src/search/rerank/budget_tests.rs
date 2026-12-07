@@ -245,7 +245,12 @@ async fn refused_retry_keeps_the_pin_but_timeout_and_wrong_count_forget_it() {
         client.score_steps([oversized(500), end]);
         let output = crate::test_log::capture();
         let answer = search(&mut session, &client, Reranker::Synapse(module.into())).await;
-        assert_eq!(answer, ordinary);
+        let line = if reason == "deadline_exceeded" {
+            "Reranking skipped: timeout"
+        } else {
+            "Reranking skipped: engine_error"
+        };
+        assert_eq!(answer, format!("{ordinary}\n{line}"));
         assert_eq!(
             client.calls(),
             calls_to(module, &["models.list", "rerank.score", "rerank.score"])
@@ -280,7 +285,10 @@ async fn retry_requires_at_least_one_hundred_milliseconds() {
         client.score_steps([oversized(first_ms), scored(&[0.0, 1.0])]);
         let answer = search(&mut session, &client, Reranker::Synapse(module.into())).await;
         if first_ms == 1401 {
-            assert_eq!(answer, ordinary);
+            assert_eq!(
+                answer,
+                format!("{ordinary}\nReranking skipped: engine_error")
+            );
             assert_eq!(
                 client.calls(),
                 calls_to(module, &["models.list", "rerank.score"])
@@ -307,7 +315,10 @@ async fn non_size_refusals_never_retry_and_keep_the_ordinary_answer() {
         client.score_steps((0..2).map(|_| ScoreStep::Reply(0, refused(code, token_details()))));
         for _ in 0..2 {
             let answer = search(&mut session, &client, Reranker::Synapse(module.into())).await;
-            assert_eq!(answer.as_bytes(), ordinary.as_bytes());
+            assert_eq!(
+                answer,
+                format!("{ordinary}\nReranking skipped: engine_error")
+            );
         }
         assert_eq!(
             client.calls(),

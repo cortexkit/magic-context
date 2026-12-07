@@ -94,6 +94,17 @@ pub enum Provider {
     Synapse(synapse::Synapse),
 }
 
+/// A configured remote provider whose endpoint or model cannot be used.
+pub(crate) struct InvalidRemoteConfiguration;
+
+/// A missing query vector, without provider data or error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchFailure {
+    Unavailable,
+    TimedOut,
+    Failed,
+}
+
 impl Provider {
     /// The provider from the two configuration tiers, or `None` when search
     /// has no embedding. The user tier arrives with `{env:}`/`{file:}`
@@ -103,20 +114,27 @@ impl Provider {
     /// loader resolves settings with [`Provider::from_tiers_in`].
     pub fn from_tiers(user: &Value, project: &Value, _user_path: &Path) -> Option<Self> {
         Self::from_tiers_in(user, project, &Vault::none())
+            .ok()
+            .flatten()
     }
 
     /// [`Provider::from_tiers`], reading a `{vault:}` key in the user tier
     /// from `vault`. A project may set its own key, but only as text. Only
     /// the user picks the provider and the Synapse module
     /// (`embedding.module`, read as `rerank.module` is).
-    pub(crate) fn from_tiers_in(user: &Value, project: &Value, vault: &Vault) -> Option<Self> {
+    pub(crate) fn from_tiers_in(
+        user: &Value,
+        project: &Value,
+        vault: &Vault,
+    ) -> Result<Option<Self>, InvalidRemoteConfiguration> {
         let mut merged = json!({"provider": "local"});
         merge(&mut merged, &user["embedding"], &USER_KEYS);
         merge(&mut merged, &project["embedding"], &PROJECT_KEYS);
         match merged["provider"].as_str() {
             Some("openai-compatible") => Http::from_merged(&merged, user, project, vault)
-                .map(|http| Self::Http(Box::new(http))),
-            Some("synapse" | "local") => Some(Self::Synapse(synapse::Synapse::new(
+                .map(|http| Some(Self::Http(Box::new(http))))
+                .ok_or(InvalidRemoteConfiguration),
+            Some("synapse" | "local") => Ok(Some(Self::Synapse(synapse::Synapse::new(
                 user["embedding"]["module"]
                     .as_str()
                     .and_then(crate::search::rerank::module_id)
@@ -126,9 +144,9 @@ impl Provider {
                 crate::config::integer(&merged["max_input_tokens"]).filter(|n| *n > 0),
                 FETCH_TIMEOUT,
                 QUERY_EMBEDDING_TIMEOUT,
-            ))),
+            )))),
             // `off`, or a provider ck-mc doesn't serve.
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -271,9 +289,28 @@ impl Provider {
     /// serves. `,probe` follows when an endpoint request was the one probe an
     /// open circuit lets through.
     pub async fn embed_search_query_traced(&self, query: &str) -> (Option<Vec<f32>>, &'static str) {
+        let (vector, timing) = self.search_query_outcome(query).await;
+        (vector.ok(), timing)
+    }
+
+    pub(crate) async fn search_query_outcome(
+        &self,
+        query: &str,
+    ) -> (Result<Vec<f32>, SearchFailure>, &'static str) {
         match self {
-            Self::Http(http) => http.embed_search_query_traced(query).await,
-            Self::Synapse(provider) => provider.query(query, provider.query_timeout()).await,
+            Self::Http(http) => {
+                let (vector, timing) = http.embed_search_query_traced(query).await;
+                let vector = vector.ok_or(match timing {
+                    "timeout" | "timeout,probe" => SearchFailure::TimedOut,
+                    _ => SearchFailure::Failed,
+                });
+                (vector, timing)
+            }
+            Self::Synapse(provider) => {
+                provider
+                    .query_outcome(query, provider.query_timeout())
+                    .await
+            }
         }
     }
 

@@ -158,7 +158,7 @@ impl Session {
                 // Embedded once, before the store is touched, so the request
                 // to the endpoint never holds the connection.
                 let query = input.get("query").and_then(Value::as_str).unwrap_or("");
-                let embedded = match &settings.embedding {
+                let (embedded, meaning_note) = match &settings.embedding {
                     Some(provider)
                         if crate::search::needs_embedding(
                             input,
@@ -166,16 +166,36 @@ impl Session {
                             settings.git_commits_enabled,
                         ) =>
                     {
-                        let (vector, outcome) =
-                            provider.embed_search_query_traced(query.trim()).await;
+                        let (vector, outcome) = provider.search_query_outcome(query.trim()).await;
                         timing.mark_detail("embed", outcome);
-                        vector
-                            .map(|vector| (vector, provider.model_id(), provider.chunk_model_id()))
+                        match vector {
+                            Ok(vector) => (
+                                Some((vector, provider.model_id(), provider.chunk_model_id())),
+                                None,
+                            ),
+                            Err(reason) => (None, Some(meaning_skipped(reason))),
+                        }
                     }
-                    _ => None,
+                    None if settings.invalid_remote_embedding => (
+                        None,
+                        Some("Matched by words only: the remote meaning search service is not set up correctly."),
+                    ),
+                    _ => (None, None),
                 };
-                self.search_reranked(client, settings, db, scope, embedded, input, fork, timing)
-                    .await
+                let meaning_note =
+                    meaning_note.filter(|_| crate::search::wants_meaning(input, &scope));
+                self.search_reranked(
+                    client,
+                    settings,
+                    db,
+                    scope,
+                    embedded,
+                    meaning_note,
+                    input,
+                    fork,
+                    timing,
+                )
+                .await
             }
             "ctx_note" => {
                 let db = self.db.as_ref().ok_or("ctx_note needs the context store")?;
@@ -244,6 +264,7 @@ impl Session {
         db: Arc<ContextDb>,
         scope: Arc<crate::search::OwnedScope>,
         embedded: Option<(Vec<f32>, String, String)>,
+        meaning_note: Option<&str>,
         input: &Value,
         fork: bool,
         timing: &mut crate::tool_timing::ToolTiming,
@@ -259,6 +280,7 @@ impl Session {
         // Synapse costs no extra retrieval. Only the module the settings name
         // is asked, here and for the scores.
         let mut pinned = None;
+        let mut skipped_note = None;
         if let (true, Reranker::Synapse(module)) = (prose, &settings.rerank) {
             match rerank::pin_synapse(
                 module,
@@ -268,7 +290,10 @@ impl Session {
             .await
             {
                 Ok(pin) => pinned = Some(pin),
-                Err(failure) => failure.log(module),
+                Err(failure) => {
+                    failure.log(module);
+                    skipped_note = Some(failure.line());
+                }
             }
             timing.mark_detail(
                 "pin",
@@ -307,7 +332,6 @@ impl Session {
         timing.append(&stamps);
         timing.mark("read_end");
         let mut prepared = prepared?;
-        let mut skipped_note = None;
         if !prepared.candidates().is_empty() {
             let texts = prepared.candidates().to_vec();
             let scored = match (&settings.rerank, &pinned) {
@@ -346,11 +370,9 @@ impl Session {
             );
             match (scored, &settings.rerank) {
                 (Ok(scores), _) => prepared.reorder(&scores),
-                (Err(_), Reranker::Synapse(_)) => {}
+                (Err(skip), Reranker::Synapse(_)) => skipped_note = Some(skip.local_line()),
                 (Err(Skipped(reason)), reranker) => {
                     rerank::log_fallback(&reason);
-                    // Only a hosted reranker's skip is shown to the model, as
-                    // the plugin does.
                     if matches!(reranker, Reranker::Remote(_)) {
                         skipped_note = Some(rerank::skipped_line(&reason));
                     }
@@ -381,9 +403,12 @@ impl Session {
             .await
         };
         timing.append(&stamps);
-        if let Some(line) = skipped_note {
+        for line in [meaning_note, skipped_note.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             answer.push('\n');
-            answer.push_str(&line);
+            answer.push_str(line);
         }
         Ok(answer)
     }
@@ -735,6 +760,21 @@ impl Session {
         // Leave the mark armed during a wait or a spent drain window, but let
         // the work land now rather than hold it for a run that cannot start.
         self.features.summarizer && (self.summarizing || self.floor_lift_ready(settings))
+    }
+}
+
+fn meaning_skipped(reason: crate::embedding::SearchFailure) -> &'static str {
+    use crate::embedding::SearchFailure;
+    match reason {
+        SearchFailure::Unavailable => {
+            "Matched by words only: meaning search is not available on this computer."
+        }
+        SearchFailure::TimedOut => {
+            "Matched by words only: the meaning search provider did not answer in time."
+        }
+        SearchFailure::Failed => {
+            "Matched by words only: the meaning search provider refused or failed."
+        }
     }
 }
 

@@ -1,5 +1,13 @@
 use super::*;
-use crate::embedding::synapse::{tests as embeddings, Link, DEFAULT_MODEL};
+use crate::embedding::synapse::{tests as embeddings, Link, Refusal, DEFAULT_MODEL};
+
+const NO_MEANING: &str = "Matched by words only: meaning search is not available on this computer.";
+const MEANING_TIMEOUT: &str =
+    "Matched by words only: the meaning search provider did not answer in time.";
+const MEANING_FAILED: &str =
+    "Matched by words only: the meaning search provider refused or failed.";
+const BAD_REMOTE: &str =
+    "Matched by words only: the remote meaning search service is not set up correctly.";
 
 fn no_results(query: &str) -> String {
     format!(
@@ -154,4 +162,183 @@ async fn vector_and_successful_rerank_preserve_answer_bytes() {
         client.calls(),
         calls_to(module, &["models.list", "rerank.score"])
     );
+}
+
+#[tokio::test]
+async fn no_embedding_lane_adds_one_line_for_message_search_with_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let client = Modules::serving("notices-no-embedding-lane", 'a');
+    let fake = embeddings::Fake::serving(Vec::new());
+    let settings = Settings {
+        embedding: Some(embeddings::linked(&Link::over(Arc::clone(&fake)))),
+        ..settings(json!({"provider": "off"}))
+    };
+    let query = "where is the aardvark";
+    let input = json!({"query": query, "sources": ["message"]});
+    let answer = search(&mut session, &client, &settings, &input).await;
+    assert_eq!(answer, format!("{}\n{NO_MEANING}", no_results(query)));
+    assert_eq!(fake.params("models.list").len(), 1);
+    assert!(fake.params("embed.query").is_empty());
+}
+
+#[tokio::test]
+async fn an_unbound_engine_adds_one_meaning_unavailable_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let client = Modules::serving("notices-unbound-embedding", 'a');
+    let settings = settings(json!({"provider": "synapse"}));
+    let input = json!({"query": "aardvark", "sources": ["memory"]});
+    let answer = search(&mut session, &client, &settings, &input).await;
+    assert_eq!(answer, format!("{}\n{NO_MEANING}", no_results("aardvark")));
+}
+
+async fn check_embedding_refusal(code: &str, notice: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let client = Modules::serving("notices-embedding-refusal", 'a');
+    for method in ["models.list", "embed.query"] {
+        let fake = embeddings::Fake::serving(embeddings::lanes(DEFAULT_MODEL, [true; 4]));
+        fake.refuse(method, Refusal::new(code));
+        let link = Link::over(Arc::clone(&fake));
+        let settings = Settings {
+            embedding: Some(embeddings::linked(&link)),
+            ..settings(json!({"provider": "off"}))
+        };
+        let input = json!({"query": "aardvark", "sources": ["memory"]});
+        let answer = search(&mut session, &client, &settings, &input).await;
+        assert_eq!(
+            answer,
+            format!("{}\n{notice}", no_results("aardvark")),
+            "{method}"
+        );
+        assert_eq!(fake.params(method).len(), 1);
+        if method == "models.list" {
+            let cached = Settings {
+                embedding: Some(embeddings::linked(&link)),
+                ..settings
+            };
+            assert_eq!(search(&mut session, &client, &cached, &input).await, answer);
+            assert_eq!(fake.params(method).len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn embedding_timeout_adds_one_timeout_line() {
+    check_embedding_refusal("deadline_exceeded", MEANING_TIMEOUT).await;
+}
+
+#[tokio::test]
+async fn embedding_failure_adds_one_line_without_engine_error_text() {
+    check_embedding_refusal("private engine refusal", MEANING_FAILED).await;
+}
+
+#[tokio::test]
+async fn invalid_remote_embedding_adds_one_setup_line_without_endpoint_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let client = Modules::serving("notices-bad-remote-embedding", 'a');
+    for remote in [
+        json!({"provider": "openai-compatible", "model": "private model"}),
+        json!({"provider": "openai-compatible", "endpoint": "https://example.com"}),
+        json!({"provider": "openai-compatible", "endpoint": "file:///private", "model": "private model"}),
+    ] {
+        let settings = settings(remote);
+        assert!(settings.embedding.is_none());
+        let input = json!({"query": "aardvark", "sources": ["memory"]});
+        assert_eq!(
+            search(&mut session, &client, &settings, &input).await,
+            format!("{}\n{BAD_REMOTE}", no_results("aardvark"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn meaning_and_no_rerank_lane_lines_follow_results_and_existing_diagnostics() {
+    let module = "notices-no-rerank-lane";
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let client = Modules::with_lanes(module, Vec::new());
+    let mut settings = settings(json!({"provider": "off"}));
+    settings.git_commits_enabled = true;
+    let mut input = query();
+    input["sources"] = json!(["memory", "git_commit"]);
+    let ordinary = search(&mut session, &client, &settings, &input).await;
+    assert!(ordinary
+        .ends_with("Git commits: no git repository — commit search unavailable for this project."));
+    settings.embedding = Some(embeddings::linked(&Link::over(embeddings::Fake::serving(
+        Vec::new(),
+    ))));
+    settings.rerank = Reranker::Synapse(module.into());
+    let answer = search(&mut session, &client, &settings, &input).await;
+    assert_eq!(
+        answer,
+        format!("{ordinary}\n{NO_MEANING}\nReranking skipped: no_model")
+    );
+    assert_eq!(
+        client.calls(),
+        calls_to(module, &["models.list", "models.catalog"])
+    );
+}
+
+async fn check_rerank_refusal(
+    code: &'static str,
+    notice: &str,
+    pin_module: &'static str,
+    score_module: &'static str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let mut settings = settings(json!({"provider": "off"}));
+    let client = Modules::serving(pin_module, 'a');
+    let ordinary = search(&mut session, &client, &settings, &query()).await;
+    assert!(!zebra_first(&ordinary), "{ordinary}");
+    assert!(client.calls().is_empty());
+
+    *client.list_error.lock().unwrap() = Some(code);
+    settings.rerank = Reranker::Synapse(pin_module.into());
+    let expected = format!("{ordinary}\nReranking skipped: {notice}");
+    assert_eq!(
+        search(&mut session, &client, &settings, &query()).await,
+        expected
+    );
+    assert_eq!(client.calls(), calls_to(pin_module, &["models.list"]));
+
+    let client = Modules::serving(score_module, 'a');
+    client.score_steps([ScoreStep::Reply(
+        0,
+        json!({"result": {"error": {"code": code}}}),
+    )]);
+    settings.rerank = Reranker::Synapse(score_module.into());
+    assert_eq!(
+        search(&mut session, &client, &settings, &query()).await,
+        expected
+    );
+    assert_eq!(
+        client.calls(),
+        calls_to(score_module, &["models.list", "rerank.score"])
+    );
+}
+
+#[tokio::test]
+async fn local_reranker_timeout_adds_one_timeout_line() {
+    check_rerank_refusal(
+        "deadline_exceeded",
+        "timeout",
+        "notices-pin-timeout",
+        "notices-score-timeout",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn local_reranker_failure_adds_one_line_without_engine_error_text() {
+    check_rerank_refusal(
+        "private engine refusal",
+        "engine_error",
+        "notices-pin-failed",
+        "notices-score-failed",
+    )
+    .await;
 }

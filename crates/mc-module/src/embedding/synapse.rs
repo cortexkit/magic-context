@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use super::SearchFailure;
 use crate::client::RunnerClient;
 use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 
@@ -169,6 +170,8 @@ struct Choice {
     lane: Option<Lane>,
     /// When the catalog was last listed, or a lane last stopped serving.
     listed: Option<Instant>,
+    /// Why the last attempt left the choice without a lane.
+    unavailable: Option<SearchFailure>,
     /// Why no lane serves, as last logged.
     cause: Option<Cause>,
     /// The identity of the lane pinned last, so a new lane is logged once.
@@ -214,18 +217,18 @@ impl Link {
     /// The lane `module` serves `model` on: the pinned one, or the first
     /// admitted lane the catalog lists, unless the catalog was listed less
     /// than a minute ago.
-    async fn lane(self: &Arc<Self>, module: &str, model: &str) -> Option<Lane> {
-        let list = self.with_choice(module, model, |choice| {
+    async fn lane(self: &Arc<Self>, module: &str, model: &str) -> Result<Lane, SearchFailure> {
+        let known = self.with_choice(module, model, |choice| {
             if let Some(lane) = &choice.lane {
-                return Err(Some(lane.clone()));
+                return Some(Ok(lane.clone()));
             }
             if choice.listed.is_some_and(|at| at.elapsed() < RELIST_AFTER) {
-                return Err(None);
+                return Some(Err(choice.unavailable.unwrap_or(SearchFailure::Failed)));
             }
             choice.listed = Some(Instant::now());
-            Ok(())
+            None
         });
-        if let Err(known) = list {
+        if let Some(known) = known {
             return known;
         }
         let link = Arc::clone(self);
@@ -235,29 +238,45 @@ impl Link {
         // with a short budget) doesn't lose an answer the next minute of
         // searches depends on.
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => runtime.spawn(listing).await.ok().flatten(),
+            Ok(runtime) => runtime
+                .spawn(listing)
+                .await
+                .unwrap_or(Err(SearchFailure::Failed)),
             Err(_) => listing.await,
         }
     }
 
     /// List the catalog and pin `model`'s lane, or record why none serves.
-    async fn list(self: &Arc<Self>, module: &str, model: &str) -> Option<Lane> {
+    async fn list(self: &Arc<Self>, module: &str, model: &str) -> Result<Lane, SearchFailure> {
         let answer = self
             .call
             .call(module, "models.list", json!({}), CATALOG_DEADLINE)
             .await
             .and_then(body);
-        let (chosen, ignored) = match answer {
-            Ok(catalog) => choose(&catalog, model),
+        let catalog = match answer {
+            Ok(catalog) => catalog,
             Err(refusal) => {
-                if let Some(cause) = Cause::of(&refusal.code, model) {
-                    self.with_choice(module, model, |choice| choice.record(module, cause));
+                let cause = Cause::of(&refusal.code, model);
+                let reason = if cause.is_some() {
+                    SearchFailure::Unavailable
+                } else if refusal.code == "deadline_exceeded" {
+                    SearchFailure::TimedOut
                 } else {
+                    SearchFailure::Failed
+                };
+                self.with_choice(module, model, |choice| {
+                    choice.unavailable = Some(reason);
+                    if let Some(cause) = cause {
+                        choice.record(module, cause);
+                    }
+                });
+                if reason != SearchFailure::Unavailable {
                     self.note_failure("models.list", &refusal.code);
                 }
-                return None;
+                return Err(reason);
             }
         };
+        let (chosen, ignored) = choose(&catalog, model);
         self.with_choice(module, model, |choice| {
             if ignored && !std::mem::replace(&mut choice.ignored_logged, true) {
                 tracing::info!(
@@ -284,11 +303,18 @@ impl Link {
                         ),
                     }
                     choice.lane = Some(lane.clone());
-                    Some(lane)
+                    choice.unavailable = None;
+                    Ok(lane)
                 }
                 None => {
+                    let reason = if catalog["models"].is_array() || catalog["entries"].is_array() {
+                        SearchFailure::Unavailable
+                    } else {
+                        SearchFailure::Failed
+                    };
+                    choice.unavailable = Some(reason);
                     self.diagnose(module, model, choice);
-                    None
+                    Err(reason)
                 }
             }
         })
@@ -358,6 +384,11 @@ impl Link {
             let pinned = choice.lane.as_ref() == Some(lane);
             if pinned {
                 choice.lane = None;
+                choice.unavailable = Some(if cause.is_some() {
+                    SearchFailure::Unavailable
+                } else {
+                    SearchFailure::Failed
+                });
             }
             match cause {
                 Some(cause) => {
@@ -493,7 +524,7 @@ impl Link {
             self.note_failure(method, &refusal.code);
         }
         if unavailable {
-            Failure::Unavailable
+            Failure::Unavailable(SearchFailure::Unavailable)
         } else if refusal.code == "deadline_exceeded" {
             Failure::TimedOut
         } else {
@@ -965,8 +996,8 @@ fn request_key(lane: &Lane, ids: &[String], hashes: &[String]) -> String {
 
 /// How an embedding request ended without vectors.
 enum Failure {
-    /// No lane serves.
-    Unavailable,
+    /// No lane was obtained. Timing still says `unavailable`; the reason is for the answer.
+    Unavailable(SearchFailure),
     TimedOut,
     Failed,
     /// An answer with no usable vector.
@@ -976,10 +1007,18 @@ enum Failure {
 impl Failure {
     fn word(&self) -> &'static str {
         match self {
-            Self::Unavailable => "unavailable",
+            Self::Unavailable(_) => "unavailable",
             Self::TimedOut => "timeout",
             Self::Failed => "failed",
             Self::Unusable => "unusable",
+        }
+    }
+
+    fn reason(self) -> SearchFailure {
+        match self {
+            Self::Unavailable(reason) => reason,
+            Self::TimedOut => SearchFailure::TimedOut,
+            Self::Failed | Self::Unusable => SearchFailure::Failed,
         }
     }
 }
@@ -1074,29 +1113,30 @@ impl Synapse {
     }
 
     /// The bound lane, listing the catalog first when this provider has none.
-    async fn bound_lane(&self) -> Option<(Arc<Link>, Lane)> {
-        let link = self.link.as_ref()?;
-        match self.bound.get() {
-            Some(Some(lane)) => return Some((Arc::clone(link), lane.clone())),
-            Some(None) => {
-                // This provider embeds nothing, but the catalog is listed for
-                // the providers resolved after it.
-                link.lane(&self.module, &self.model).await;
-                return None;
-            }
-            None => {}
+    async fn bound_lane(&self) -> Result<(Arc<Link>, Lane), SearchFailure> {
+        let link = self.link.as_ref().ok_or(SearchFailure::Unavailable)?;
+        if let Some(Some(lane)) = self.bound.get() {
+            return Ok((Arc::clone(link), lane.clone()));
         }
+        // Even a provider already bound to no lane refreshes the catalog for
+        // future providers, but does not adopt a newly discovered lane.
         let lane = link.lane(&self.module, &self.model).await;
+        let reason = lane
+            .as_ref()
+            .err()
+            .copied()
+            .unwrap_or(SearchFailure::Unavailable);
         self.bound
-            .get_or_init(|| lane)
+            .get_or_init(|| lane.ok())
             .clone()
             .map(|lane| (Arc::clone(link), lane))
+            .ok_or(reason)
     }
 
     /// Learn the lane before the first id is read, so a run that reads ids
     /// before it embeds uses one lane throughout. `false` when no lane serves.
     pub(crate) async fn prepare(&self) -> bool {
-        self.bound_lane().await.is_some()
+        self.bound_lane().await.is_ok()
     }
 
     /// The id this provider's vectors are stored under.
@@ -1139,9 +1179,18 @@ impl Synapse {
         query: &str,
         timeout: Duration,
     ) -> (Option<Vec<f32>>, &'static str) {
+        let (vector, timing) = self.query_outcome(query, timeout).await;
+        (vector.ok(), timing)
+    }
+
+    pub(crate) async fn query_outcome(
+        &self,
+        query: &str,
+        timeout: Duration,
+    ) -> (Result<Vec<f32>, SearchFailure>, &'static str) {
         let deadline = Instant::now() + timeout;
         let work = async {
-            let (link, lane) = self.bound_lane().await.ok_or(Failure::Unavailable)?;
+            let (link, lane) = self.bound_lane().await.map_err(Failure::Unavailable)?;
             let mut text = format!(
                 "{QUERY_INSTRUCTION}{}",
                 if query.trim().is_empty() { " " } else { query }
@@ -1175,9 +1224,12 @@ impl Synapse {
             vector(row).ok_or(Failure::Unusable)
         };
         match tokio::time::timeout(timeout, work).await {
-            Ok(Ok(vector)) => (Some(vector), "ok"),
-            Ok(Err(failure)) => (None, failure.word()),
-            Err(_) => (None, "timeout"),
+            Ok(Ok(vector)) => (Ok(vector), "ok"),
+            Ok(Err(failure)) => {
+                let timing = failure.word();
+                (Err(failure.reason()), timing)
+            }
+            Err(_) => (Err(SearchFailure::TimedOut), "timeout"),
         }
     }
 
@@ -1190,7 +1242,7 @@ impl Synapse {
         }
         let deadline = Instant::now() + self.fetch_timeout;
         let work = async {
-            let (link, lane) = self.bound_lane().await.ok_or(Failure::Unavailable)?;
+            let (link, lane) = self.bound_lane().await.map_err(Failure::Unavailable)?;
             let inputs: Vec<String> = texts
                 .iter()
                 .map(|text| {

@@ -873,8 +873,10 @@ fn resolve_layers(
             settings.git_max_commits = commits as u64;
         }
     }
-    settings.embedding =
+    let embedding =
         embedding::Provider::from_tiers_in(user, overlays.last().copied().unwrap_or(&empty), vault);
+    settings.invalid_remote_embedding = embedding.is_err();
+    settings.embedding = embedding.ok().flatten();
     settings.rerank = crate::search::rerank::Reranker::from_layers_in(user, overlays, vault);
     settings.caveman = caveman(user, tiers());
     settings.commit_clusters = commit_clusters(tiers());

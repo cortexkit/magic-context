@@ -67,6 +67,8 @@ pub struct Settings {
     /// The embedding provider `ctx_search` scores by meaning with; `None`
     /// leaves search to its word lanes.
     pub embedding: Option<crate::embedding::Provider>,
+    /// A remote embedding provider was requested but could not be configured.
+    pub invalid_remote_embedding: bool,
     /// `rerank.*`: who scores an explicit prose search's best candidates.
     pub rerank: crate::search::rerank::Reranker,
     /// `clock_note`: the least time between two clock notes, in
@@ -142,6 +144,7 @@ impl Default for Settings {
             git_max_commits: 2000,
             auto_promote: true,
             embedding: None,
+            invalid_remote_embedding: false,
             rerank: crate::search::rerank::Reranker::local_synapse(),
             clock_note: Some(crate::clock_note::DEFAULT_INTERVAL_MS),
             mural_enabled: false,

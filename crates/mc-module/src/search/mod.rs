@@ -687,6 +687,21 @@ pub fn needs_embedding(input: &Value, memory_enabled: bool, git_commits_enabled:
     })
 }
 
+/// A failed embedding matters only when a requested meaning lane could read
+/// this scope. The message lane needs a project to search summary chunks.
+pub(crate) fn wants_meaning(input: &Value, scope: &OwnedScope) -> bool {
+    parse(input).is_ok_and(|request| {
+        id_query(request.query).is_none()
+            && ((scope.project.is_some()
+                && (request.active("message")
+                    || (scope.memory_enabled && request.active("primer"))
+                    || (scope.git_commits_enabled && request.active("git_commit"))))
+                || (scope.memory_enabled
+                    && (scope.project.is_some() || scope.workspace.is_some())
+                    && request.active("memory")))
+    })
+}
+
 /// Fuse the message lane with the summary lane by reciprocal rank, as the
 /// plugin does: a message inside a summary's range adds its rank to that
 /// summary and lends it its text as the snippet, instead of being listed on

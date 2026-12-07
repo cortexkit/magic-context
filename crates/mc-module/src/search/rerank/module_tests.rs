@@ -580,7 +580,7 @@ async fn no_admitted_lane_keeps_the_ordinary_ranking_and_relists_once_a_minute()
             .tool(&client, &settings, "ctx_search", &query())
             .await
             .unwrap();
-        assert_eq!(answer, ordinary);
+        assert_eq!(answer, format!("{ordinary}\nReranking skipped: no_model"));
         assert_eq!(
             client.calls(),
             calls_to(module, &["models.list", "models.catalog"].repeat(calls))
@@ -897,7 +897,10 @@ async fn a_named_remote_synapse_is_the_only_module_called() {
             .tool(&client, &settings, "ctx_search", &query())
             .await
             .unwrap();
-        assert_eq!(answer, ordinary);
+        assert_eq!(
+            answer,
+            format!("{ordinary}\nReranking skipped: engine_error")
+        );
     }
     assert_eq!(
         client.calls(),

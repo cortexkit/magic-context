@@ -618,9 +618,18 @@ fn positive(value: &Value) -> Option<u64> {
 /// A rerank that did not happen, by a fixed reason. A Synapse module's
 /// reason is logged when the module starts falling back
 /// ([`SynapseCatalog::fell_back`]); a hosted reranker's is logged once per reason
-/// and also shown under the results.
+/// ([`log_fallback`]). Both show a redacted reason under the results.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skipped(pub String);
+
+impl Skipped {
+    pub(crate) fn local_line(&self) -> String {
+        reranking_skipped(match self.0.as_str() {
+            "deadline_exceeded" => "timeout",
+            _ => "engine_error",
+        })
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PinFailure {
@@ -634,6 +643,13 @@ impl PinFailure {
     pub(crate) fn log(&self, module: &str) {
         if let Self::Failed(Skipped(reason)) = self {
             SYNAPSE_CATALOGS.module(module).fell_back(module, reason);
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        match self {
+            Self::Unadmitted => reranking_skipped("no_model"),
+            Self::Failed(skip) => skip.local_line(),
         }
     }
 }
@@ -1289,10 +1305,11 @@ pub fn skipped_line(reason: &str) -> String {
     ) || (reason.len() == 8
         && reason.starts_with("http_")
         && reason[5..].bytes().all(|byte| byte.is_ascii_digit()));
-    format!(
-        "Reranking skipped: {}",
-        if known { reason } else { "remote_error" }
-    )
+    reranking_skipped(if known { reason } else { "remote_error" })
+}
+
+fn reranking_skipped(reason: &str) -> String {
+    format!("Reranking skipped: {reason}")
 }
 
 /// Log a hosted reranker's fallback to the ordinary ranking once per
