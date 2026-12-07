@@ -327,6 +327,43 @@ test("a 300-row catch-up takes three pages despite host commits during row reads
     }
 });
 
+test("skipped split-part text still counts toward the raw page limit", async () => {
+    const fixture = await oc2ContextFixture(1123, { temporal: false, instructions: false });
+    try {
+        fixture.raw.exec("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT)");
+        const insert = fixture.raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)");
+        const part = fixture.raw.prepare("INSERT INTO session_part VALUES (?,1,?)");
+        const data = JSON.stringify({ type: "text", text: "x".repeat(2 * 1024 * 1024) });
+        for (let i = 1; i <= 6; i++) {
+            insert.run(`large-${i}`, "large", "assistant", i, i, i, '{"content":[]}');
+            part.run(`large-${i}`, data);
+        }
+        const page = {
+            hostPath: getSqliteDatabasePath(fixture.raw)!,
+            sessionId: "large",
+            cursor: 0,
+            watermark: 6,
+            cancelled: new SharedArrayBuffer(4),
+            ...indexCoordinationInput(),
+        };
+        expect(await reconcileFtsPage(fixture.db, page)).toMatchObject({
+            kind: "committed",
+            cursor: 3,
+            bytes: 0,
+        });
+        expect(await reconcileFtsPage(fixture.db, { ...page, cursor: 3 })).toMatchObject({
+            kind: "committed",
+            cursor: 6,
+            bytes: 0,
+        });
+        markMessageIndexDirty(fixture.db, "large", 1);
+        expect(await reconcileFtsPage(fixture.db, page)).toMatchObject({ kind: "fallback" });
+        expect(getLastIndexedOrdinal(fixture.db, "large")).toBe(6);
+    } finally {
+        await fixture.cleanup();
+    }
+});
+
 test("one Location can write while another Location still holds its writer lease", async () => {
     const fixture = await oc2ContextFixture(1112, { temporal: false, instructions: false });
     const hostPath = getSqliteDatabasePath(fixture.raw)!;
