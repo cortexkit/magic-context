@@ -62,13 +62,18 @@ impl Package {
     }
 
     /// `ck` read by the module's strict JSON reader (a repeated key at any
-    /// depth is refused), with every number the schema could accept as an
-    /// integer held as that exact integer, so each later reader of an
-    /// integer field reads the value the schema accepted.
+    /// depth is refused), with every number in the body that the schema
+    /// could accept as an integer held as that exact integer, so each later
+    /// reader of an integer field reads the value the schema accepted. The
+    /// envelope's integers (a file's `bytes`) must be written as integers:
+    /// no pack Entorhinal records writes them otherwise, and a size written
+    /// `431.0` is refused as no size.
     pub(crate) fn read_manifest(ck: &[u8]) -> Result<Value> {
         let mut env = crate::strict_json::from_slice(ck)
             .map_err(|error| refuse("profile_schema_invalid", error))?;
-        crate::strict_json::integral_numbers_as_integers(&mut env);
+        if let Some(body) = env.get_mut("body") {
+            crate::strict_json::integral_numbers_as_integers(body);
+        }
         Ok(env)
     }
 

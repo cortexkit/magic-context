@@ -29,7 +29,8 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<Value, String> {
 /// integer into that exact integer (`3.0` into `3`). A memory pack's schema
 /// calls such a number an integer, and the module reads integer fields as
 /// integers, so this keeps "accepted by the schema" and "read by the code"
-/// the same value. Applied once, where a manifest is read.
+/// the same value. Applied once, to a manifest's body, where the manifest
+/// is read.
 pub(crate) fn integral_numbers_as_integers(value: &mut Value) {
     match value {
         Value::Number(number) if number.is_f64() => {

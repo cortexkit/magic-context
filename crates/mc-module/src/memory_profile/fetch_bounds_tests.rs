@@ -606,3 +606,55 @@ async fn a_parent_range_carrying_words_is_described_not_quoted() {
         )
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_file_size_written_with_a_fraction_is_no_size() {
+    let path = "prompts/historian/persona.md";
+    let (mut env, mut files) = legal_parts();
+    let bytes = files[path].len();
+    for size in [format!("{bytes}.0"), format!("{bytes}e0")] {
+        env["files"] = files
+            .iter()
+            .filter(|(listed, _)| *listed != "ck.json")
+            .map(|(listed, content)| {
+                // A placeholder, replaced in the text by the number under
+                // test, so it keeps the form it is written in.
+                let written = if listed == path {
+                    json!("SIZE")
+                } else {
+                    json!(content.len())
+                };
+                json!({"path": listed, "sha256": sha256(content), "bytes": written})
+            })
+            .collect();
+        let ck = serde_json::to_string(&env)
+            .unwrap()
+            .replace(r#""SIZE""#, &size);
+        files.insert("ck.json".to_owned(), ck.into_bytes());
+        let pack = Built {
+            pack: PackRef {
+                id: PackId {
+                    name: text(&env, "name").to_owned(),
+                    version: text(&env, "version").to_owned(),
+                    manifest_sha256: sha256(&files["ck.json"]),
+                },
+                archive_sha256: "e".repeat(64),
+            },
+            files: files.clone(),
+        };
+        let fake = Fake::serving(&[&pack]);
+        let refusal = failure(
+            Arc::<Loader>::default()
+                .get(fake, &pack.pack, &[], far())
+                .await,
+        );
+        assert_eq!(refusal.code, "profile_schema_invalid", "{size}");
+        assert!(
+            refusal
+                .reason
+                .ends_with(&format!("ck.json gives no size for {path}")),
+            "{size}: {}",
+            refusal.reason
+        );
+    }
+}
