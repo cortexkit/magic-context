@@ -241,3 +241,6 @@ mod entorhinal_sample_tests {
 
 #[cfg(test)]
 mod pack_reader_tests;
+
+#[cfg(test)]
+pub(crate) mod project_pack_tests;
