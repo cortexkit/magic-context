@@ -19,6 +19,7 @@ import {
 	piMessageTagNumbersByEntryId,
 	projectPiReplayDrops,
 } from "./pass-tag-projection-pi";
+import { piServedOtherThanSavedCopy } from "./resend-copy-state-pi";
 import { piUserRowFromRichText } from "./rich-text-parts-pi";
 import { finishPiRichTextReplay } from "./rich-text-release-pi";
 import { piRichTextBytesRecorded } from "./rich-text-settle-time-pi";
@@ -204,9 +205,20 @@ function savedCopyIsStale(
 		(stored.capture_sequence ?? null) !== (own.captureSequence ?? null) ||
 		(stored.row_version ?? null) !== (own.rowVersion ?? null) ||
 		(!piRichTextBytesRecorded(db, sessionId) &&
-			(readPiRichTextRowsSettledAt(db, sessionId) !== undefined ||
-				messages.some(piUserRowFromRichText)) &&
+			hasRichTextRows(db, sessionId, messages) &&
 			answeredBehindUncaptured(messages, own))
+	);
+}
+
+/** The session has rich-text rows: a settle time, or a rich row in the request. */
+function hasRichTextRows(
+	db: Database,
+	sessionId: string,
+	messages: readonly unknown[],
+): boolean {
+	return (
+		readPiRichTextRowsSettledAt(db, sessionId) !== undefined ||
+		messages.some(piUserRowFromRichText)
 	);
 }
 
@@ -245,11 +257,18 @@ export function applyPiStoredStateToReplay(args: {
 		} catch (error) {
 			throw new PiReplayStoreUnreadableError(error);
 		}
+		// In a session with rich-text rows, a copy behind which this process
+		// has since served other bytes is stale too: an answer to that request
+		// carries reasoning bound to bytes this resend does not send
+		// (resend-copy-state-pi.ts).
 		const rich = finishPiRichTextReplay({
 			messages: args.messages,
 			provider: args.model?.provider,
 			model: args.model?.id,
-			stale: savedCopyIsStale(db, sessionId, args.messages, stored),
+			stale:
+				savedCopyIsStale(db, sessionId, args.messages, stored) ||
+				(piServedOtherThanSavedCopy(sessionId) &&
+					hasRichTextRows(db, sessionId, args.messages)),
 			asSaved: true,
 		});
 		return {

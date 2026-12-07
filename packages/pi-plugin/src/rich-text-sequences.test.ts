@@ -1605,21 +1605,26 @@ const LENGTH = 10;
 // 13466, 43871; an id-less row recorded and later sent otherwise: 29767;
 // drops first carried out by a pass that was not the next served main pass,
 // excused as an open fault before the record of unserved saved changes
-// existed: 8693, 14302, 30736, 50187; an ambiguous id-less drop: 8933; a process that resent its last good
-// request, while the other process served: 2807, 5302, 30884, 41575, 50228).
+// existed: 8693, 14302, 30736, 50187; an ambiguous id-less drop: 8933; a
+// process that resent its last good request, while the other process served:
+// 2807, 5302, 30884, 41575, 50228; a busy-store resend of a copy behind which a
+// failed pass's resend had sent a drop: 8520, 20985, 48636).
 const COMMITTED_SEEDS = [
 	...Array.from({ length: 40 }, (_, index) => index + 1),
 	2807,
 	5302,
+	8520,
 	8693,
 	8933,
 	13466,
 	14302,
+	20985,
 	29767,
 	30736,
 	30884,
 	41575,
 	43871,
+	48636,
 	50187,
 	50228,
 ];

@@ -628,6 +628,12 @@ import {
 	applyPiStoredStateToReplay,
 	PiReplayStoreUnreadableError,
 } from "./replay-stored-state-pi";
+import {
+	clearPiResendCopyState,
+	notePiRequestHandedToHost,
+	notePiResendAsSavedForm,
+	notePiSavedCopyCaptured,
+} from "./resend-copy-state-pi";
 import { reportPiResendThinkingRemoved } from "./resend-thinking-report-pi";
 import { finishPiRichTextRows } from "./rich-text-release-pi";
 import {
@@ -5441,6 +5447,7 @@ export function registerPiContextHandler(
 								// A copy: the replay's tail is the pass snapshot's own, and this
 								// request may not be sent.
 								const messages = structuredClone(replay.messages);
+								notePiResendAsSavedForm(messages, JSON.stringify(messages));
 								// Resent as it was saved, as before rich-text rows existed: the
 								// store is busy as the turn begins, and a wait for it here (or a
 								// refused turn) costs more than one request that still carries a
@@ -6795,6 +6802,7 @@ export function registerPiContextHandler(
 						// writer-admission replay): only a stale copy loses its signed
 						// thinking, and a store that cannot be read sends it unchanged.
 						const messages = structuredClone(replay.messages);
+						notePiResendAsSavedForm(messages, JSON.stringify(messages));
 						let thinkingReleased = false;
 						try {
 							thinkingReleased = applyPiStoredStateToReplay({
@@ -8303,6 +8311,7 @@ export function registerPiContextHandler(
 						assertCurrentPass: budget.assertOutcome,
 						onCommitted: (slot) => {
 							committedSlot = slot;
+							notePiSavedCopyCaptured(sessionId, outputMessages);
 						},
 						hostEnvelopeSignature,
 						snapshot: lkgPassSnapshot,
@@ -8700,6 +8709,10 @@ export function registerPiContextHandler(
 							lkgPassSnapshot,
 							timing.start,
 						);
+						notePiResendAsSavedForm(
+							replay.messages,
+							JSON.stringify(replay.messages),
+						);
 						// A store that cannot be read refuses this replay, as before.
 						const { changed, recoveryIds, thinkingReleased } =
 							applyPiStoredStateToReplay({
@@ -8843,9 +8856,21 @@ export function registerPiContextHandler(
 	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
 		...args
 	) =>
-		withTransformTimingSummary(
-			async () => (await runHandler(...args)) ?? undefined,
-		);
+		withTransformTimingSummary(async () => {
+			const result = (await runHandler(...args)) ?? undefined;
+			// Every main request handed to the host, whichever path built it, is
+			// compared here with the saved copy a busy-store resend would send
+			// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
+			// its own messages.
+			const [event, ctx, budget] = args;
+			const sessionId = resolveSessionId(ctx);
+			if (sessionId && !budget.sideTurn)
+				notePiRequestHandedToHost(
+					sessionId,
+					result ? result.messages : event.messages,
+				);
+			return result;
+		});
 	registerPiGuardedContext(pi, contextHandler, {
 		onPassStart:
 			cloneInheritance &&
@@ -15113,6 +15138,7 @@ export function clearContextHandlerSession(sessionId: string): void {
 	invalidateTrueRawTokenCache({ sessionId, reason: "pi.branch.changed" });
 	clearPiLiveUsageClassification(sessionId);
 	clearPiLkgSessionState(sessionId);
+	clearPiResendCopyState(sessionId);
 	clearPiServedArraySession(sessionId);
 	activeContextHandlerSessions.delete(sessionId);
 	clearAutoSearchForPiSession(sessionId);
