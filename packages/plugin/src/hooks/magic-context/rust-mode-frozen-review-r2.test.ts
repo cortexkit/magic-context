@@ -726,5 +726,8 @@ describe("frozen native transport", () => {
         expect(full.bytes).toBeGreaterThan(8_000_000);
         expect(delta.bytes).toBeLessThan(full.bytes / 8);
         expect(delta.deltas).toBe(99);
-    });
+        // Two hundred transform passes, half of them sending the whole
+        // request (about 9 MB in all), take 20 to 40 seconds on a loaded CI
+        // runner. The limit only catches a hang, so it is sized to the work.
+    }, 120_000);
 });
