@@ -2,11 +2,11 @@
 //! under ck-mc, as the standalone plugin's maintenance timer does it
 //! (`dream-timer.ts`, `runProjectMaintenance`):
 //!
-//! - one batch of the project's active memories that have no vector for the
-//!   configured embedding model, so `ctx_search` and the memory hint find
+//! - a bounded drain of the project's active memories that have no vector for
+//!   the configured embedding model, so `ctx_search` and the memory hint find
 //!   them by meaning;
-//! - once per round, a batch of workspace memories using the user's model,
-//!   even when none of their source projects are active;
+//! - the same drain for workspace memories using the user's model, even when
+//!   none of their source projects are active;
 //! - when `memory.git_commit_indexing.enabled`, a sweep of new commits on the
 //!   project's HEAD into `git_commits` (the `ctx_search` commit source), then
 //!   their vectors.
@@ -29,6 +29,7 @@
 //! fresh transaction that re-checks what it depends on.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -49,8 +50,12 @@ pub const BOOT_QUIET: Duration = Duration::from_secs(30);
 /// project nobody works in stops costing embedding requests and git runs.
 pub const PROJECT_TTL_MS: i64 = 60 * 60_000;
 
-/// Memories embedded per run (`embedUnembeddedMemoriesForProject`).
-const MEMORY_BATCH: usize = 10;
+/// Memories handed to the local provider at a time; it splits requests itself.
+const MEMORY_PAGE: usize = 64;
+/// The HTTP provider sends one request per page, so keep its existing size.
+const HTTP_MEMORY_PAGE: usize = 10;
+const MEMORY_DRAIN_MAX: usize = 5_000;
+const MEMORY_DRAIN_DEADLINE: Duration = Duration::from_secs(60);
 /// Commits embedded per request, and the most one sweep embeds
 /// (`COMMIT_DRAIN_BATCH_SIZE`, `COMMIT_DRAIN_MAX_PER_SWEEP`).
 const COMMIT_BATCH: usize = 16;
@@ -227,65 +232,130 @@ pub(crate) async fn run_workspace(db: &ContextDb, user: &crate::pass::Settings) 
     embed_memories(db, None, provider).await
 }
 
-/// Embed one batch missing vectors for this model: either project-owned
-/// memories or workspace facts, never both in one request.
+/// Embed missing vectors for this model: either project-owned memories or
+/// workspace facts, never both in one request.
 async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provider) -> usize {
     let model_id = provider.model_id();
+    let page_size = match provider {
+        Provider::Http(_) => HTTP_MEMORY_PAGE,
+        Provider::Synapse(_) => MEMORY_PAGE,
+    };
+    drain_memories(
+        db,
+        project,
+        &model_id,
+        page_size,
+        Instant::now,
+        |texts| async move { provider.embed_documents(&texts).await },
+    )
+    .await
+}
+
+const MISSING_MEMORIES: &str = "FROM memories m
+    LEFT JOIN memory_embeddings me ON m.id = me.memory_id AND me.model_id = ?1
+    WHERE ((m.level = 'project' AND m.owner_id = ?2)
+           OR (?2 IS NULL AND m.level = 'workspace'))
+        AND m.status IN ('active', 'permanent') AND me.memory_id IS NULL";
+
+type MemoryRow = (i64, String, String);
+
+async fn drain_memories<F>(
+    db: &ContextDb,
+    project: Option<&str>,
+    model_id: &str,
+    page_size: usize,
+    now: impl Fn() -> Instant,
+    embed: impl Fn(Vec<String>) -> F,
+) -> usize
+where
+    F: Future<Output = Option<Vec<Option<Vec<f32>>>>>,
+{
+    let deadline = now() + MEMORY_DRAIN_DEADLINE;
     let scope = project.unwrap_or("workspace memories");
-    let rows = db.with_connection(|conn| -> rusqlite::Result<Vec<(i64, String, String)>> {
-        let mut statement = conn.prepare(
-            "SELECT m.id, m.content, m.normalized_hash FROM memories m \
-             LEFT JOIN memory_embeddings me ON m.id = me.memory_id AND me.model_id = ?1 \
-             WHERE ((m.level = 'project' AND m.owner_id = ?2)
-                    OR (?2 IS NULL AND m.level = 'workspace'))
-                AND m.status IN ('active', 'permanent')
-                AND me.memory_id IS NULL ORDER BY m.id LIMIT ?3",
-        )?;
-        let rows = statement
-            .query_map(params![model_id, project, MEMORY_BATCH as i64], |row| {
+    let select = format!(
+        "SELECT m.id, m.content, m.normalized_hash {MISSING_MEMORIES}
+         AND m.id > ?3 ORDER BY m.id LIMIT ?4"
+    );
+    let (mut last_id, mut attempted, mut saved) = (0, 0, 0);
+    // Let an in-flight page finish. Charge the row budget for every attempt,
+    // not just vectors that were returned and are still valid at save time.
+    while attempted < MEMORY_DRAIN_MAX && now() < deadline {
+        let limit = page_size.min(MEMORY_DRAIN_MAX - attempted) as i64;
+        let read = db.with_connection(|conn| -> rusqlite::Result<Vec<MemoryRow>> {
+            let mut statement = conn.prepare_cached(&select)?;
+            let rows = statement.query_map(params![model_id, project, last_id, limit], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect();
-        rows
-    });
-    let rows = match rows {
-        Ok(rows) if !rows.is_empty() => rows,
-        Ok(_) => return 0,
-        Err(error) => {
-            tracing::warn!(%scope, %error, "ck-mc: upkeep could not read memories");
-            return 0;
-        }
-    };
-    let texts: Vec<String> = rows.iter().map(|(_, text, _)| text.clone()).collect();
-    let Some(vectors) = provider.embed_documents(&texts).await else {
-        return 0;
-    };
-    let saved = db.with_connection(|conn| -> rusqlite::Result<usize> {
-        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut saved = 0;
+            })?;
+            rows.collect()
+        });
+        let rows = match read {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => return saved,
+            Err(error) => {
+                tracing::warn!(%scope, %error, "ck-mc: upkeep could not read memories");
+                return saved;
+            }
+        };
+        // Even a row with no usable vector must not block later ids. The
+        // cursor is local so the next round can try the skipped row again.
+        last_id = rows.last().expect("nonempty memory page").0;
+        attempted += rows.len();
+        let texts = rows.iter().map(|(_, text, _)| text.clone()).collect();
+        let Some(vectors) = embed(texts).await else {
+            return saved;
+        };
+        match db
+            .with_connection(|conn| save_memory_vectors(conn, project, model_id, &rows, vectors))
         {
-            // The plugin's hash-guarded save: a memory edited while its vector
-            // was computed keeps no vector, and gets one on a later run.
-            let mut statement = transaction.prepare(
-                "INSERT INTO memory_embeddings (memory_id, embedding, model_id) \
-                 SELECT ?1, ?2, ?3 FROM memories WHERE id = ?1 AND normalized_hash = ?4
-                   AND ((level = 'project' AND owner_id = ?5)
-                     OR (?5 IS NULL AND level = 'workspace' AND status IN ('active', 'permanent'))) \
-                 ON CONFLICT(memory_id, model_id) DO UPDATE SET embedding = excluded.embedding",
-            )?;
-            for ((id, _, hash), vector) in rows.iter().zip(vectors) {
-                if let Some(vector) = vector {
-                    saved += statement.execute(params![id, encode(&vector), model_id, hash, project])?;
-                }
+            Ok(count) => saved += count,
+            Err(error) => {
+                tracing::warn!(%scope, %error, "ck-mc: upkeep could not save memory vectors");
+                return saved;
             }
         }
-        transaction.commit()?;
-        Ok(saved)
+    }
+    let remaining = db.with_connection(|conn| {
+        conn.query_row(
+            &format!("SELECT COUNT(*) {MISSING_MEMORIES}"),
+            params![model_id, project],
+            |row| row.get::<_, i64>(0),
+        )
     });
-    saved.unwrap_or_else(|error| {
-        tracing::warn!(%scope, %error, "ck-mc: upkeep could not save memory vectors");
-        0
-    })
+    if let Ok(remaining @ 1..) = remaining {
+        tracing::info!(%scope, embedded_count = %saved, remaining_count = %remaining,
+            "ck-mc: memory embedding drain reached its round budget");
+    }
+    saved
+}
+
+fn save_memory_vectors(
+    conn: &mut Connection,
+    project: Option<&str>,
+    model_id: &str,
+    rows: &[MemoryRow],
+    vectors: Vec<Option<Vec<f32>>>,
+) -> rusqlite::Result<usize> {
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut saved = 0;
+    {
+        // The plugin's hash-guarded save: a memory edited while its vector
+        // was computed keeps no vector, and gets one on a later run.
+        let mut statement = transaction.prepare(
+            "INSERT INTO memory_embeddings (memory_id, embedding, model_id) \
+             SELECT ?1, ?2, ?3 FROM memories WHERE id = ?1 AND normalized_hash = ?4
+               AND ((level = 'project' AND owner_id = ?5)
+                 OR (?5 IS NULL AND level = 'workspace' AND status IN ('active', 'permanent'))) \
+             ON CONFLICT(memory_id, model_id) DO UPDATE SET embedding = excluded.embedding",
+        )?;
+        for ((id, _, hash), vector) in rows.iter().zip(vectors) {
+            if let Some(vector) = vector {
+                saved +=
+                    statement.execute(params![id, encode(&vector), model_id, hash, project])?;
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(saved)
 }
 
 /// Index the project's new commits and embed what has no vector yet, under
@@ -886,6 +956,8 @@ mod tests {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    mod memory_drain;
+
     fn scratch(name: &str) -> std::path::PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -1184,7 +1256,7 @@ mod tests {
         let provider = Provider::for_test(&url, "mock-embed");
         add_memory(&db, PROJECT, "An archived rule.", "archived");
         add_memory(&db, "pj-other", "Another project's rule.", "permanent");
-        let ids: Vec<_> = (0..=MEMORY_BATCH)
+        let ids: Vec<_> = (0..=10)
             .map(|index| {
                 let status = if index % 2 == 0 {
                     "permanent"
@@ -1199,11 +1271,11 @@ mod tests {
             embedding: Some(provider.clone()),
             git: None,
         };
-        let embedded_ids = || {
+        let embeddings = || {
             db.with_connection(|conn| {
-                conn.prepare("SELECT memory_id FROM memory_embeddings WHERE model_id = ?1 ORDER BY memory_id")
+                conn.prepare("SELECT memory_id, embedding FROM memory_embeddings WHERE model_id = ?1 ORDER BY memory_id")
                     .unwrap()
-                    .query_map([provider.model_id()], |row| row.get::<_, i64>(0))
+                    .query_map([provider.model_id()], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap()
@@ -1211,13 +1283,18 @@ mod tests {
         };
         let run = || run_project(&db, PROJECT, dir.path(), &plan, &|| 1_000);
 
-        assert_eq!(run().await.memories_embedded, MEMORY_BATCH);
-        assert_eq!(embedded_ids(), ids[..MEMORY_BATCH]);
-        assert_eq!(run().await.memories_embedded, 1);
-        assert_eq!(embedded_ids(), ids);
+        assert_eq!(run().await.memories_embedded, 11);
+        // The endpoint numbers the vectors within each request. The index
+        // resets on the second request, which must contain only the last id.
+        let expected = ids
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| (id, encode(&[1.0, (index % 10) as f32])))
+            .collect::<Vec<_>>();
+        assert_eq!(embeddings(), expected);
         assert_eq!(run().await.memories_embedded, 0);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
-        assert_eq!(inputs.load(Ordering::SeqCst), MEMORY_BATCH + 1);
+        assert_eq!(inputs.load(Ordering::SeqCst), 11);
     }
 
     #[tokio::test]

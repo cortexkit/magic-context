@@ -2336,6 +2336,7 @@ const TEMPLATE_DATA = [
 "ck-mc: could not read active notes after saving a note",
 "ck-mc: docs proposal: its markdown copy wasn't removed",
 "ck-mc: dreamer: slow role lease notice acknowledgement",
+"ck-mc: memory embedding drain reached its round budget",
 "ck-mc: moving one source row exceeded the write budget",
 "ck-mc: session: the request never ran: handover_failed",
 "ck-mc: session: transcript keeps changing under a read",
