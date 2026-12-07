@@ -32,6 +32,8 @@ mod cold_wrapup_command_tests;
 mod first_call_tests;
 #[path = "holds_and_cleanup_tests.rs"]
 mod holds_and_cleanup_tests;
+#[path = "owner_end_tests.rs"]
+mod owner_end_tests;
 #[path = "retire_tests.rs"]
 mod retire_tests;
 #[path = "setup_tests.rs"]

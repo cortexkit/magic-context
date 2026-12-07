@@ -387,6 +387,114 @@ fn a_summary_naming_other_messages_refuses_and_changes_nothing() {
         .is_empty());
 }
 
+fn runner_rows() -> Vec<HostMessage> {
+    (1..=5)
+        .map(|ordinal| HostMessage {
+            mid: format!("runner-{ordinal}"),
+            entry: Some(ordinal),
+            source_entry: Some(Some(ordinal)),
+            source_mid: None,
+            merged_into: None,
+            finished_summary: false,
+            added: false,
+            pi: None,
+        })
+        .collect()
+}
+
+fn refuses_summary_end(
+    numbering: &Numbering,
+    start: (i64, &str),
+    end: (i64, &str),
+    mismatches: &[(i64, &str, &str)],
+) {
+    let store = Store::new(&format!("refused-summary-end-{}-{}", start.1, end.1));
+    store.summary(1, start, end);
+    let mut conn = store.conn();
+    let bytes = |conn: &Connection| {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        std::fs::read(&store.path).unwrap()
+    };
+    let before = bytes(&conn);
+    let report = std::cell::RefCell::new(RunnerMoveObstacles::default());
+    plan_with_report(
+        &conn,
+        (HARNESS, SESSION),
+        numbering,
+        &crate::move_batches::Plan::default(),
+        None,
+        Some(&report),
+    )
+    .unwrap();
+    let expected: Vec<_> = mismatches.iter().map(|(ordinal, stored, actual)| {
+        format!("ordinal_mismatch: summary 1 of {SESSION} stores message {stored} at {ordinal}, but the transcript has {actual} there")
+    }).collect();
+    let report = report.into_inner();
+    assert_eq!(report.details, expected);
+    assert_eq!(report.counts["ordinal_mismatch"], mismatches.len() as u64);
+    assert_eq!(
+        renumber(&mut conn, HARNESS, SESSION, numbering),
+        Err(expected[0].clone())
+    );
+    assert!(bytes(&conn) == before, "refusal changed the store");
+}
+
+fn runner_numbering() -> Numbering {
+    Numbering::runner(&runner_rows(), &Cursor::new(5, "runner-5", "digest")).unwrap()
+}
+
+#[test]
+fn legacy_owner_end_refuses_two_rows_before() {
+    refuses_summary_end(
+        &runner_numbering(),
+        (1, "runner-1"),
+        (4, "runner-2"),
+        &[(4, "runner-2", "runner-4")],
+    );
+}
+
+#[test]
+fn legacy_owner_end_refuses_row_after() {
+    refuses_summary_end(
+        &runner_numbering(),
+        (1, "runner-1"),
+        (4, "runner-5"),
+        &[(4, "runner-5", "runner-4")],
+    );
+}
+
+#[test]
+fn legacy_owner_end_refuses_shifted_start_and_end() {
+    refuses_summary_end(
+        &runner_numbering(),
+        (2, "runner-1"),
+        (4, "runner-3"),
+        &[(2, "runner-1", "runner-2"), (4, "runner-3", "runner-4")],
+    );
+}
+
+#[test]
+fn legacy_owner_end_refuses_missing_start() {
+    refuses_summary_end(
+        &runner_numbering(),
+        (2, ""),
+        (4, "runner-3"),
+        &[(4, "runner-3", "runner-4")],
+    );
+}
+
+#[test]
+fn legacy_owner_end_refuses_another_transcript() {
+    // Even if the first message agrees, an id not in the list does not.
+    refuses_summary_end(
+        &runner_numbering(),
+        (1, "runner-1"),
+        (4, "different-chat-3"),
+        &[(4, "different-chat-3", "runner-4")],
+    );
+}
+
 #[test]
 fn a_range_covering_only_marker_rows_refuses() {
     let store = Store::new("unmapped");

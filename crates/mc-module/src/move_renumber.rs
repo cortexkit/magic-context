@@ -945,6 +945,19 @@ impl Numbering {
             .filter(|mid| !mid.is_empty())
     }
 
+    fn summary_end_matches_owner(
+        &self,
+        (start, start_id): (i64, &str),
+        (end, end_id): (i64, &str),
+    ) -> bool {
+        // The OpenCode 1 move to Model Runner kept the tool caller's id at
+        // the number of its added results entry. Require an exact start id
+        // so a transcript with all its numbers shifted still refuses.
+        self.source_ordinals.is_some()
+            && self.mid(start) == Some(start_id)
+            && end.checked_sub(1).and_then(|owner| self.mid(owner)) == Some(end_id)
+    }
+
     /// Whether the plugin kept `ordinal` for a message its branch walk no
     /// longer reaches.
     fn unreachable(&self, ordinal: i64) -> bool {
@@ -1430,8 +1443,7 @@ impl Rewrite<'_> {
         ))
     }
 
-    /// Summary ranges, after checking that each summary's stored message ids
-    /// name the messages the transcript has at its numbers.
+    /// Validate summary endpoints against the transcript before mapping the ranges.
     fn summaries(&self) -> Step {
         self.plan.phase("renumber/compartments");
         let rows: Vec<(i64, i64, i64, i64, String, String)> = self
@@ -1463,14 +1475,20 @@ impl Rewrite<'_> {
                 )?;
                 continue;
             }
-            for (ordinal, stored) in [(start, &start_id), (end, &end_id)] {
+            for (ordinal, stored, is_end) in [(start, &start_id, false), (end, &end_id, true)] {
                 let actual = self.numbering.mid(ordinal);
                 // A number kept for a message the Pi branch no longer reaches
                 // has nothing to compare; its message is gone from the file.
                 if self.numbering.unreachable(ordinal) {
                     continue;
                 }
-                if !stored.is_empty() && actual != Some(stored.as_str()) {
+                if !stored.is_empty()
+                    && actual != Some(stored.as_str())
+                    && !(is_end
+                        && self
+                            .numbering
+                            .summary_end_matches_owner((start, &start_id), (end, &end_id)))
+                {
                     self.obstacle("ordinal_mismatch", 1, Failure(format!(
                         "ordinal_mismatch: summary {sequence} of {} stores message {stored} at {ordinal}, but the transcript has {} there",
                         self.session,
