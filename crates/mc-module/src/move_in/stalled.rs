@@ -25,8 +25,10 @@ pub(crate) fn overdue(conn: &Connection, unix_ms: i64) -> rusqlite::Result<Vec<O
         return Ok(Vec::new());
     };
     let end = format!("{};", FENCE_PREFIX.trim_end_matches(':'));
-    // Restrict the read to the fence key range. A moving source carries the
-    // prepared view's clock; the destination does not start another move.
+    // Read only the fence records, through the key index. A move leaves one
+    // record under each of its two chats; only the one under the source chat
+    // is reported, so a move is listed once. Its age is counted from the
+    // `moved_at` time in its `prepared` part.
     let mut statement = conn.prepare(
         "SELECT key,value FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
          WHERE key >= ?1 AND key < ?2 ORDER BY key",
