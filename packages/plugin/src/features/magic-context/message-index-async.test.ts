@@ -654,6 +654,10 @@ describe("message-index-async", () => {
     it("limits distinct reconciliation stalls and clears the limit with session tracking", async () => {
         const diagnostic = spyOn(logger, "sessionLog").mockImplementation(() => {});
         const session = "moving-gap";
+        const stalls = () =>
+            diagnostic.mock.calls.filter(
+                ([id, line]) => id === session && line.startsWith("message FTS reconciliation stalled:"),
+            );
         let count = 1;
         let pages = 0;
         const reader = {
@@ -674,13 +678,13 @@ describe("message-index-async", () => {
         try {
             await run();
             await run();
-            expect(diagnostic).toHaveBeenCalledTimes(1);
+            expect(stalls()).toHaveLength(1);
             for (count = 2; count <= 16; count++) await run();
             expect(getLastIndexedOrdinal(db, session)).toBe(15);
-            expect(diagnostic).toHaveBeenCalledTimes(8);
+            expect(stalls()).toHaveLength(8);
             clearSessionTracking(session);
             await run();
-            expect(diagnostic).toHaveBeenCalledTimes(9);
+            expect(stalls()).toHaveLength(9);
         } finally {
             diagnostic.mockRestore();
         }

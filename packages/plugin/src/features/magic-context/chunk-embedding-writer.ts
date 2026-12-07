@@ -48,6 +48,7 @@ export function createChunkEmbeddingWriter(
     db: Database,
     job?: "fts-reconciliation",
     poolScope?: string,
+    giveUp?: AbortSignal,
 ) {
     const path = getSqliteDatabasePath(db);
     if (!path) return null;
@@ -77,6 +78,7 @@ export function createChunkEmbeddingWriter(
         worker,
         job ?? "chunk-embedding-writer",
         job ? 1500 : timeout + 2_000,
+        giveUp,
     );
     let pending: { resolve: (value: unknown) => void; reject: (error: Error) => void } | undefined;
     let failure: Error | undefined;

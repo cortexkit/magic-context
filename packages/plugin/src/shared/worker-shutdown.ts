@@ -118,6 +118,7 @@ export function createWorkerShutdown(
     worker: Worker,
     site: string,
     deadlineMs: number,
+    giveUp?: AbortSignal,
 ): WorkerShutdown {
     let exited = false;
     let forced = false;
@@ -135,6 +136,7 @@ export function createWorkerShutdown(
         outcomes.set(site, counts);
     };
     const terminate = () => {
+        if (exited || forced) return;
         forced = true;
         void worker.terminate().catch(() => {});
     };
@@ -150,13 +152,14 @@ export function createWorkerShutdown(
             } catch {
                 terminate();
             }
-            const fallback = setTimeout(() => {
-                if (!exited) terminate();
-            }, deadlineMs);
+            giveUp?.addEventListener("abort", terminate, { once: true });
+            if (giveUp?.aborted) terminate();
+            const fallback = setTimeout(terminate, deadlineMs);
             // A host that is exiting must not wait for this timer.
             fallback.unref?.();
             closing = exit.then(() => {
                 clearTimeout(fallback);
+                giveUp?.removeEventListener("abort", terminate);
                 record();
             });
             return closing;

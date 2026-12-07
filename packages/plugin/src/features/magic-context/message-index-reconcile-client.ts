@@ -7,7 +7,11 @@ import type { ReconcilePageInput, ReconcilePageResult } from "./message-index-re
 const MAX_CONSECUTIVE_FAILURES = 2;
 const COOLDOWN_RUNS = 2;
 
-export function createMessageIndexReconciler(db: Database, isDisposed: () => boolean) {
+export function createMessageIndexReconciler(
+    db: Database,
+    isDisposed: () => boolean,
+    giveUp?: AbortSignal,
+) {
     const active = new Map<string, Set<Int32Array>>();
     const coordination = indexCoordinationInput();
     let writer: ReturnType<typeof createChunkEmbeddingWriter>;
@@ -91,7 +95,12 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
                 }
                 if (!writer) {
                     try {
-                        writer = createChunkEmbeddingWriter(db, "fts-reconciliation", poolScope);
+                        writer = createChunkEmbeddingWriter(
+                            db,
+                            "fts-reconciliation",
+                            poolScope,
+                            giveUp,
+                        );
                         if (!writer) throw new Error("no writable context store path");
                     } catch {
                         startUnavailable = true;
@@ -157,7 +166,7 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
         },
         async retire() {
             activeRuns--;
-            if (activeRuns > 0 || active.size > 0 || !writer) return;
+            if (disposed || isDisposed() || activeRuns > 0 || active.size > 0 || !writer) return;
             closing = close();
             await closing;
         },

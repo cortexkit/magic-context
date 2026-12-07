@@ -1226,7 +1226,12 @@ test("a held reconciliation worker uses only the remaining shutdown budget", asy
             worker.once("exit", () => exited.resolve());
             const post = worker.postMessage.bind(worker);
             worker.postMessage = (message: unknown) => {
-                if (message && typeof message === "object" && "kind" in message && message.kind === "close")
+                if (
+                    message &&
+                    typeof message === "object" &&
+                    "kind" in message &&
+                    message.kind === "close"
+                )
                     closing.resolve();
                 post(message);
             };
@@ -1239,10 +1244,12 @@ test("a held reconciliation worker uses only the remaining shutdown budget", asy
     );
     const logs = spyOn(logger, "log");
     let disposing: Promise<void> | undefined;
+    let fakeClock = false;
     try {
         await fixture.pass();
         await waitForIndexGate(gate, 2);
         jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        fakeClock = true;
         disposing = fixture.disposeHook(performance.now() + 100);
         expect(cancelled && Atomics.load(cancelled, 0)).toBe(1);
         await closing.promise;
@@ -1251,16 +1258,22 @@ test("a held reconciliation worker uses only the remaining shutdown budget", asy
         expect(forced).toBe(1);
         await disposing;
         jest.useRealTimers();
+        fakeClock = false;
         await exited.promise;
         await drainIndex();
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
-        expect(logs.mock.calls.flat().filter((line) => String(line).includes("v2 indexReconciler cleanup")))
-            .toEqual(["[magic-context] v2 indexReconciler cleanup reached the shutdown deadline"]);
+        expect(
+            logs.mock.calls
+                .flat()
+                .filter((line) => String(line).includes("v2 indexReconciler cleanup")),
+        ).toEqual(["[magic-context] v2 indexReconciler cleanup reached the shutdown deadline"]);
     } finally {
         Atomics.store(gate, 1, 1);
         Atomics.notify(gate, 1);
-        jest.advanceTimersByTime(1500);
-        jest.useRealTimers();
+        if (fakeClock) {
+            jest.advanceTimersByTime(1500);
+            jest.useRealTimers();
+        }
         await disposing;
         logs.mockRestore();
         workers.mockRestore();

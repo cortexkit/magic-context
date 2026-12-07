@@ -2001,7 +2001,7 @@ async function setupContext(
         get reconciliationWorker() {
             return (indexReconciler ??=
                 !isDisposed() && db && isDatabasePersisted(db)
-                    ? createMessageIndexReconciler(db, isDisposed)
+                    ? createMessageIndexReconciler(db, isDisposed, giveUpSignal)
                     : undefined);
         },
     };
