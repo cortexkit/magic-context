@@ -213,9 +213,9 @@ test.each([
 });
 
 test.each([
-    true,
-    false,
-])("a stalled update check shares the shutdown budget (context: %s)", async (withContext) => {
+    ["with a context", true],
+    ["without a context", false],
+] as const)("a stalled update check shares the shutdown budget %s", async (_, withContext) => {
     const entered = Promise.withResolvers<void>();
     const write = Promise.withResolvers<void>();
     const releaseContext = Promise.withResolvers<void>();
