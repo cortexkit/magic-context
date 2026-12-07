@@ -38,7 +38,9 @@ import {
 import { registerActiveCompartmentRun } from "../../hooks/magic-context/compartment-runner";
 import * as rustModeTransform from "../../hooks/magic-context/rust-mode-transform";
 import { getServedRecordForTest } from "../../hooks/magic-context/served-check";
+import * as bootQuiet from "../../plugin/boot-quiet";
 import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import * as reusableWorker from "../../shared/reusable-worker";
 import { contentTagOwnerMessageId } from "../../shared/tag-owner-id";
 import { openTestDb } from "../../shared/test-db";
 import { createCtxReduceTools } from "../../tools/ctx-reduce/tools";
@@ -95,6 +97,69 @@ function eventBus() {
         },
     };
 }
+
+test("deleting a session after FTS projection prevents the page from writing", async () => {
+    const events = eventBus();
+    const fixture = await oc2ContextFixture(1096, {
+        temporal: false,
+        instructions: false,
+        eventStream: events.stream,
+    });
+    setBootQuietPeriodForTests(null);
+    const queued: Array<() => void> = [];
+    const schedule = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+        queued.push(work);
+        return setTimeout(() => {}, 0);
+    });
+    const release = new Int32Array(new SharedArrayBuffer(12));
+    let cancelled: Int32Array | undefined;
+    const reuse = reusableWorker.reuseWorker;
+    const workers = spyOn(reusableWorker, "reuseWorker").mockImplementation(
+        (entry, options, idle) => {
+            if (options.workerData?.job !== "fts-reconciliation")
+                return reuse(entry, options, idle);
+            const worker = reuse(
+                entry,
+                { ...options, workerData: { ...options.workerData, writeGate: release.buffer } },
+                idle,
+            );
+            const post = worker.postMessage.bind(worker);
+            worker.postMessage = (message: unknown) => {
+                if (message && typeof message === "object" && "input" in message) {
+                    const input = message.input as { cancelled?: SharedArrayBuffer };
+                    if (input.cancelled) cancelled = new Int32Array(input.cancelled);
+                }
+                post(message);
+            };
+            return worker;
+        },
+    );
+    try {
+        await fixture.pass();
+        for (const work of queued.splice(0)) work();
+        while (!Atomics.load(release, 2) && getMessageIndexQueueHeapStats().queueLength > 0)
+            await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(Atomics.load(release, 2)).toBe(1);
+        const deleted = events.emit({
+            type: "session.deleted",
+            data: { sessionID: fixture.session },
+        });
+        await deleted;
+        expect(cancelled && Atomics.load(cancelled, 0)).toBe(1);
+        Atomics.store(release, 1, 1);
+        Atomics.notify(release, 1);
+        await drained();
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+    } finally {
+        Atomics.store(release, 1, 1);
+        Atomics.notify(release, 1);
+        await drained();
+        workers.mockRestore();
+        schedule.mockRestore();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+    }
+});
 
 async function drained() {
     const deadline = performance.now() + 10000;

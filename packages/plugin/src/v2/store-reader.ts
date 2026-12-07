@@ -545,6 +545,45 @@ export class V2StoreReader {
             .digest("hex");
     }
 
+    reconciliationRevision(): number | null {
+        if (fileIdentity(this.path) !== this.connection.identity) return null;
+        return (this.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
+    }
+
+    /** Check the byte limit in the same read snapshot as hydration. */
+    reconciliationRow(
+        sessionId: string,
+        after: number,
+        afterId: string | undefined,
+        maxBytes: number,
+    ): StoreRow | null | "oversized" {
+        this.db.exec("BEGIN");
+        try {
+            const seq = afterId ? this.sequenceForId(sessionId, afterId) : undefined;
+            const row = this.prepare(`SELECT id, type, length(CAST(data AS BLOB)) AS bytes
+                FROM session_message WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
+                AND seq > ? ORDER BY seq LIMIT 1 OFFSET ?`).get(
+                sessionId,
+                ...RAW_MESSAGE_TYPES,
+                seq ?? -1,
+                seq === undefined ? after : 0,
+            ) as { id: string; type: string; bytes: number } | null;
+            if (!row) return null;
+            const parts =
+                row.type === "assistant" && this.hasPartTable()
+                    ? (
+                          this.prepare(
+                              "SELECT coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM session_part WHERE message_id = ?",
+                          ).get(row.id) as { bytes: number }
+                      ).bytes
+                    : 0;
+            if (row.bytes + parts > maxBytes) return "oversized";
+            return this.messageById(sessionId, row.id);
+        } finally {
+            this.db.exec("ROLLBACK");
+        }
+    }
+
     private prepare(sql: string): Statement {
         if (this.closed) throw new Error("Store reader is closed");
         const statements = this.connection.statements;

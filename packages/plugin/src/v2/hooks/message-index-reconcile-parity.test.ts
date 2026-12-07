@@ -1,0 +1,204 @@
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+import {
+    getLastIndexedOrdinal,
+    markMessageIndexDirty,
+} from "../../features/magic-context/message-index";
+import {
+    clearSessionTracking,
+    getMessageIndexQueueHeapStats,
+    isMessageIndexSearchable,
+    scheduleClearAndReindex,
+    scheduleReconciliation,
+} from "../../features/magic-context/message-index-async";
+import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
+import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
+import type { Database } from "../../shared/sqlite";
+import { openTestDatabase, openTestDb } from "../../shared/test-db";
+import { createTestTempDir } from "../../shared/test-temp-dir";
+import { V2StoreReader } from "../store-reader";
+import { createV2RawMessageReader } from "./store";
+
+async function drain() {
+    while (getMessageIndexQueueHeapStats().queueLength > 0)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function rows(db: Database, session: string) {
+    return [
+        db
+            .prepare(`SELECT rowid, session_id, message_ordinal, message_id, role, content
+            FROM message_history_fts WHERE session_id = ? ORDER BY rowid`)
+            .all(session),
+        db
+            .prepare(`SELECT * FROM message_fts_rowid_map WHERE session_id = ?
+            ORDER BY message_ordinal`)
+            .all(session),
+        db
+            .prepare(`SELECT last_indexed_ordinal, dirty_floor_ordinal, harness
+            FROM message_history_index WHERE session_id = ?`)
+            .all(session),
+        db
+            .prepare(`SELECT message_id, message_ordinal, source_version, normalized_content_hash, role, harness
+            FROM message_history_source WHERE session_id=? ORDER BY message_ordinal`)
+            .all(session),
+        db
+            .prepare(`SELECT key,value FROM schema_migrations_meta WHERE key LIKE ? ORDER BY key`)
+            .all(`%${session}%`),
+    ];
+}
+
+test("worker reconciliation matches the existing index after catch-up, edits and revert", async () => {
+    setBootQuietPeriodForTests(null);
+    _resetHarnessForTesting();
+    setHarness("opencode2");
+    const root = createTestTempDir("fts-worker-differential-");
+    const path = join(root.dir, "host.db");
+    const raw = openTestDb(path);
+    const control = await openTestDatabase(join(root.dir, "control.db"));
+    const target = await openTestDatabase(join(root.dir, "target.db"));
+    const worker = createMessageIndexReconciler(target, () => false);
+    const rssBefore = process.memoryUsage.rss();
+    let rssPeak = rssBefore;
+    const sample = setInterval(() => {
+        rssPeak = Math.max(rssPeak, process.memoryUsage.rss());
+    }, 10);
+    sample.unref();
+    const source = createV2RawMessageReader(() => new V2StoreReader(path), path);
+    const offThread = { ...source, reconciliationWorker: worker };
+    let clears = 0;
+    let dirtyFallbacks = 0;
+    const run = async (session: string, clear = false) => {
+        for (const [db, reader] of [
+            [control, source],
+            [target, offThread],
+        ] as const) {
+            clearSessionTracking(session);
+            if (clear) {
+                scheduleClearAndReindex(db, session, reader);
+                expect(isMessageIndexSearchable(session)).toBe(false);
+            } else scheduleReconciliation(db, session, reader);
+            await drain();
+            expect(isMessageIndexSearchable(session)).toBe(true);
+        }
+        if (clear) clears++;
+        expect(rows(target, session)).toEqual(rows(control, session));
+    };
+    try {
+        raw.exec(`PRAGMA journal_mode=WAL; CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            CREATE INDEX session_message_seq ON session_message(session_id,seq);`);
+        const insert = raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?)");
+        for (let seed = 1; seed <= 4; seed++) {
+            const session = `diff-${seed}`;
+            raw.transaction(() => {
+                for (let i = 1; i <= 222; i++) {
+                    const body = `${seed} ${i} ${"words ".repeat(i % 7 === 0 ? 24500 : 10100)}`;
+                    const data =
+                        i % 2
+                            ? { text: body }
+                            : {
+                                  content: [
+                                      {
+                                          type: "tool",
+                                          id: `c${i}`,
+                                          name: "bash",
+                                          state: {
+                                              status: "completed",
+                                              content: [{ type: "text", text: body }],
+                                          },
+                                      },
+                                  ],
+                              };
+                    insert.run(
+                        `${session}-${i}`,
+                        session,
+                        i % 2 ? "user" : "assistant",
+                        i,
+                        i,
+                        JSON.stringify(data),
+                    );
+                }
+            }).immediate();
+            await run(session);
+            expect(getLastIndexedOrdinal(target, session)).toBe(222);
+            raw.prepare("UPDATE session_message SET data=? WHERE id=?").run(
+                JSON.stringify({ text: "edited" }),
+                `${session}-31`,
+            );
+            markMessageIndexDirty(control, session, 31);
+            markMessageIndexDirty(target, session, 31);
+            const before = worker.stats().fallbacks;
+            await run(session);
+            dirtyFallbacks += worker.stats().fallbacks - before;
+            raw.prepare("DELETE FROM session_message WHERE session_id=? AND seq>120").run(session);
+            await run(session, true);
+            expect(getLastIndexedOrdinal(target, session)).toBe(120);
+        }
+        expect(clears).toBe(4);
+        expect(dirtyFallbacks).toBe(4);
+        expect(worker.stats().maxBytes).toBeLessThanOrEqual(256 * 1024);
+        const sized = "s".repeat(65_536);
+        const capped = "cap-dirty";
+        insert.run(`${capped}-1`, capped, "user", 1, 1, JSON.stringify({ text: sized }));
+        insert.run(`${capped}-2`, capped, "user", 2, 2, JSON.stringify({ text: sized }));
+        await run(capped);
+        markMessageIndexDirty(control, capped, 1);
+        markMessageIndexDirty(target, capped, 1);
+        await run(capped);
+        expect(worker.stats().maxDirtyBytes).toBe(256 * 1024);
+        const oldLimit = "cap-old";
+        for (let i = 1; i <= 4; i++)
+            insert.run(`${oldLimit}-${i}`, oldLimit, "user", i, i, JSON.stringify({ text: sized }));
+        await run(oldLimit);
+        raw.prepare("UPDATE session_message SET data=? WHERE session_id=?").run(
+            JSON.stringify({ text: "replacement" }),
+            oldLimit,
+        );
+        markMessageIndexDirty(control, oldLimit, 1);
+        markMessageIndexDirty(target, oldLimit, 1);
+        const beforeDirty = worker.stats().fallbacks;
+        await run(oldLimit);
+        const oldTextFallbacks = worker.stats().fallbacks - beforeDirty;
+        expect(oldTextFallbacks).toBe(1);
+        const over = "cap-raw";
+        insert.run(
+            `${over}-1`,
+            over,
+            "user",
+            1,
+            1,
+            JSON.stringify({ text: "b".repeat(8 * 1024 * 1024) }),
+        );
+        const before = worker.stats().fallbacks;
+        await run(over);
+        const rawFallbacks = worker.stats().fallbacks - before;
+        expect(rawFallbacks).toBe(1);
+        expect(getLastIndexedOrdinal(target, over)).toBe(1);
+        console.log(
+            JSON.stringify({
+                differential: {
+                    clears,
+                    dirtyFallbacks,
+                    oldTextFallbacks,
+                    rawFallbacks,
+                    ...worker.stats(),
+                },
+                processRss: { before: rssBefore, idle: process.memoryUsage.rss(), peak: rssPeak },
+            }),
+        );
+    } finally {
+        clearInterval(sample);
+        await worker.stop();
+        raw.close();
+        control.close();
+        target.close();
+        root.cleanup();
+        for (let seed = 1; seed <= 4; seed++) clearSessionTracking(`diff-${seed}`);
+        clearSessionTracking("cap-dirty");
+        clearSessionTracking("cap-old");
+        clearSessionTracking("cap-raw");
+        _resetHarnessForTesting();
+    }
+}, 90_000);

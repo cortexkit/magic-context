@@ -23,6 +23,7 @@ import {
     isMessageIndexSourceCurrent,
 } from "./message-index";
 import type { IndexWorkerMeasurements } from "./message-index-bounded";
+import type { createMessageIndexReconciler } from "./message-index-reconcile-client";
 
 // Session teardown prevents queued indexing from starting; workers check cancellation before COMMIT.
 const indexCancellations = new Map<string, Set<Int32Array>>();
@@ -170,6 +171,8 @@ type FullReadMessages = ((sessionId: string) => RawMessage[]) & {
     RevisionedSource;
 
 export interface BoundedMessageReconciliationSource extends PreparedSource, RevisionedSource {
+    reconciliationWorker?: ReturnType<typeof createMessageIndexReconciler>;
+    storePath?: string;
     readPage(
         sessionId: string,
         afterOrdinal: number,
@@ -256,6 +259,10 @@ async function reconcileSessionIndex(
     readMessages: MessageReconciliationSource,
     epoch = getMessageIndexEpoch(sessionId),
 ): Promise<boolean> {
+    const worker =
+        typeof readMessages === "function" ? undefined : readMessages.reconciliationWorker;
+    const hostPath = typeof readMessages === "function" ? undefined : readMessages.storePath;
+    if (worker?.disposed) return true;
     // Wait for the warm-up outside the session lock, so live indexing of this
     // session is not held behind it.
     if (!(await sourceReady(readMessages, sessionId))) {
@@ -263,9 +270,11 @@ async function reconcileSessionIndex(
         return false;
     }
     await runWithSessionLock(sessionId, async () => {
-        if (getMessageIndexEpoch(sessionId) !== epoch) return;
+        const current = () => getMessageIndexEpoch(sessionId) === epoch && !worker?.disposed;
+        if (!current()) return;
         if (!readMessages.getRevision && heapHolder.reconciledSessions.has(sessionId)) return;
 
+        worker?.begin();
         let fallbackSnapshot: RawMessage[] | null = null;
         try {
             const fullReader = typeof readMessages === "function" ? readMessages : null;
@@ -289,8 +298,36 @@ async function reconcileSessionIndex(
             let cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
             let after = cursor === previous?.count ? previous.after : undefined;
 
+            let useWorker = Boolean(worker && hostPath);
+            let staleRetries = 0;
             while (cursor < finalWatermark) {
-                if (getMessageIndexEpoch(sessionId) !== epoch) return;
+                if (!current()) return;
+                if (useWorker && worker && hostPath) {
+                    const result = await worker.page({
+                        hostPath,
+                        sessionId,
+                        cursor,
+                        watermark: finalWatermark,
+                        after,
+                    });
+                    if (!current() || result.kind === "cancelled") return;
+                    if (result.kind === "committed") {
+                        cursor = result.cursor;
+                        after = result.after;
+                        staleRetries = 0;
+                        continue;
+                    }
+                    if (result.kind === "stale") {
+                        if (++staleRetries >= 3) break;
+                        cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
+                        after = undefined;
+                        await yieldToEventLoop();
+                        continue;
+                    }
+                    if (result.kind === "gap") break;
+                    useWorker = false;
+                    if (result.kind === "fallback") worker.logFallback(sessionId, result.reason);
+                }
                 const pageEnd = Math.min(finalWatermark, cursor + RECONCILIATION_BATCH_SIZE);
                 const messages = readMessages.readPage
                     ? readMessages.readPage(
@@ -329,14 +366,14 @@ async function reconcileSessionIndex(
                 }
             }
 
-            if (getMessageIndexEpoch(sessionId) !== epoch) return;
+            if (!current()) return;
             if (isMessageIndexReconciledThrough(db, sessionId, finalWatermark)) {
                 heapHolder.reconciledSessions.add(sessionId);
                 rebuildingSessions.delete(sessionId);
                 if (revision !== undefined) {
                     // A rebase may already cover the entire store. Capture its last
                     // row once so later appends start with a keyset seek, not OFFSET.
-                    if (!after && finalWatermark > 0 && readMessages.readPage) {
+                    if (!useWorker && !after && finalWatermark > 0 && readMessages.readPage) {
                         const last = readMessages
                             .readPage(sessionId, finalWatermark - 1, 1, finalWatermark)
                             .at(-1);
@@ -357,6 +394,7 @@ async function reconcileSessionIndex(
             }
         } finally {
             heapHolder.activeReconcilerBuffers.delete(sessionId);
+            await worker?.retire();
         }
     });
     return true;
@@ -367,6 +405,7 @@ export function scheduleReconciliation(
     sessionId: string,
     readMessages: MessageReconciliationSource,
 ): void {
+    if (typeof readMessages !== "function" && readMessages.reconciliationWorker?.disposed) return;
     if (rebuildingSessions.has(sessionId)) {
         // A normal append reconciliation must not certify the old watermark
         // while an authoritative clear is still queued or needs a retry.
@@ -571,6 +610,10 @@ export function scheduleClearAndReindex(
     sessionId: string,
     readMessages: MessageReconciliationSource,
 ): void {
+    const worker =
+        typeof readMessages === "function" ? undefined : readMessages.reconciliationWorker;
+    if (worker?.disposed) return;
+    worker?.cancel(sessionId);
     // Block search before yielding: the durable clear may wait behind boot quiet
     // or a writer, and old FTS rows must not leak during that interval.
     rebuildingSessions.add(sessionId);
@@ -600,6 +643,11 @@ export function scheduleClearAndReindex(
                 // Coalesce removals only until the clear starts. A removal during
                 // paged reconciliation must schedule another authoritative rebuild.
                 heapHolder.clearAndReindexScheduledSessions.delete(sessionId);
+                const currentWorker =
+                    typeof pending.source === "function"
+                        ? undefined
+                        : pending.source.reconciliationWorker;
+                if (currentWorker?.disposed) return;
                 // An older boot-quiet reconciliation can finish after this clear was
                 // scheduled, so invalidate process state under the same session lock
                 // that clears the durable index.
