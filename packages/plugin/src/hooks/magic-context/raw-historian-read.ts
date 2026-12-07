@@ -12,21 +12,13 @@ const RESULT_MS = 20_000;
 const PASS_CAP = 6;
 const DEFER_CAP = 3;
 
-export type HistorianRead =
-    | {
-          kind: "validation";
-          snapshot: ProtectedTailBoundarySnapshot;
-          offset: number;
-          currentContextLimit?: number;
-      }
-    | { kind: "chunk"; args: Tail<Parameters<typeof readSessionChunk>> }
-    | {
-          kind: "validated-chunk";
-          snapshot: ProtectedTailBoundarySnapshot;
-          offset: number;
-          currentContextLimit?: number;
-          args: Tail<Parameters<typeof readSessionChunk>>;
-      };
+export interface HistorianRead {
+    kind: "validated-chunk";
+    snapshot: ProtectedTailBoundarySnapshot;
+    offset: number;
+    currentContextLimit?: number;
+    args: Tail<Parameters<typeof readSessionChunk>>;
+}
 
 type Tail<T> = T extends [unknown, ...infer Rest] ? Rest : never;
 
@@ -40,13 +32,10 @@ export type WireChunk = Omit<SessionChunk, "inputDigests" | "lines" | "filteredN
     filteredNoiseLines?: WireLine[];
 };
 
-export type HistorianReply =
-    | { kind: "validation"; result: BoundarySnapshotValidationResult }
-    | { kind: "chunk"; chunk: WireChunk }
-    | ({ kind: "validated-chunk" } & (
-          | { chunk: WireChunk }
-          | { result: BoundarySnapshotValidationResult }
-      ));
+export type HistorianReply = { kind: "validated-chunk" } & (
+    | { chunk: WireChunk }
+    | { result: BoundarySnapshotValidationResult }
+);
 
 export function decodeHistorianChunk(wire: WireChunk): SessionChunk {
     const { inputDigests, lines, filteredNoiseLines, ...chunk } = wire;

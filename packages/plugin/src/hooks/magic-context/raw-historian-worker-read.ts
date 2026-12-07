@@ -39,7 +39,7 @@ export function readV2Historian(
         const provider = createV2RawMessageProvider(reader, sessionId);
         let rows = 0;
         let bytes = 0;
-        let materializingChunk = read.kind === "chunk";
+        let materializingChunk = false;
         const readPage = provider.readMessagePage;
         provider.readMessagePage = (after, limit, through, anchor) => {
             check();
@@ -65,41 +65,37 @@ export function readV2Historian(
         const unregister = setBoundedRawMessageProvider(sessionId, provider);
         try {
             const result = raw.withReadSnapshot((): HistorianReply => {
-                if (read.kind !== "chunk") {
-                    const { snapshot, currentContextLimit, offset } = read;
-                    const result =
-                        !snapshot.rawRangeFingerprint && read.kind === "validated-chunk"
-                            ? { ok: true }
-                            : validateBoundarySnapshotFromSource(snapshot, {
-                                  currentContextLimit,
-                                  count: provider.getMessageCount,
-                                  idAt,
-                                  offset: () => offset,
-                                  fingerprint: () => {
-                                      const pieces: string[] = [];
-                                      visitRawSessionMessages(
-                                          sessionId,
-                                          snapshot.offset,
-                                          snapshot.eligibleEndOrdinal - 1,
-                                          (message) => {
-                                              pieces.push(
-                                                  computeRawRangeFingerprint(
-                                                      [message],
-                                                      snapshot.offset,
-                                                      snapshot.eligibleEndOrdinal,
-                                                  ),
-                                              );
-                                              return true;
-                                          },
-                                          { pageSize: READ_PAGE_ROWS },
+                const { snapshot, currentContextLimit, offset } = read;
+                const result = !snapshot.rawRangeFingerprint
+                    ? { ok: true }
+                    : validateBoundarySnapshotFromSource(snapshot, {
+                          currentContextLimit,
+                          count: provider.getMessageCount,
+                          idAt,
+                          offset: () => offset,
+                          fingerprint: () => {
+                              const pieces: string[] = [];
+                              visitRawSessionMessages(
+                                  sessionId,
+                                  snapshot.offset,
+                                  snapshot.eligibleEndOrdinal - 1,
+                                  (message) => {
+                                      pieces.push(
+                                          computeRawRangeFingerprint(
+                                              [message],
+                                              snapshot.offset,
+                                              snapshot.eligibleEndOrdinal,
+                                          ),
                                       );
-                                      return pieces.join("|");
+                                      return true;
                                   },
-                              });
-                    if (read.kind === "validation") return { kind: "validation", result };
-                    if (!result.ok) return { kind: "validated-chunk", result };
-                    materializingChunk = true;
-                }
+                                  { pageSize: READ_PAGE_ROWS },
+                              );
+                              return pieces.join("|");
+                          },
+                      });
+                if (!result.ok) return { kind: "validated-chunk", result };
+                materializingChunk = true;
                 const chunk = readSessionChunk(sessionId, ...read.args);
                 const line = (value: SessionChunkLine) => ({
                     ...value,
@@ -112,9 +108,7 @@ export function readV2Historian(
                     filteredNoiseLines: chunk.filteredNoiseLines?.map(line),
                     inputDigests: chunk.inputDigests && [...chunk.inputDigests],
                 };
-                return read.kind === "chunk"
-                    ? { kind: "chunk", chunk: wireChunk }
-                    : { kind: "validated-chunk", chunk: wireChunk };
+                return { kind: "validated-chunk", chunk: wireChunk };
             });
             check();
             const payload = JSON.stringify(result);

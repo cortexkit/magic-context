@@ -24,14 +24,8 @@
  * running until it finishes, so the next attempt cannot start a second scan of
  * the same session; that attempt reads afresh once the first one has finished.
  *
- * OpenCode 1 supplies its store file. OpenCode 2 supplies a read-only source
- * and a worker scope. Other providers keep their synchronous reads because
- * another connection cannot see their store.
+ * OpenCode 1 supplies its store file. This helper validates other providers synchronously.
  */
-import {
-    getLastCompartmentEndMessage,
-    getLastCompartmentEndMessageId,
-} from "../../features/magic-context/compartment-storage";
 import { sessionLog } from "../../shared/logger";
 import { getSqliteDatabasePath } from "../../shared/sqlite";
 import {
@@ -203,26 +197,6 @@ export async function validateBoundarySnapshotOffThread(
     // A changed context limit fails validation before any id is read.
     if (args.currentContextLimit && args.currentContextLimit !== snapshot.contextLimit)
         return { kind: "validated", result: validateBoundarySnapshot(args) };
-    const source = rawMessageWorkerSource(snapshot.sessionId);
-    if (source?.historian) {
-        const getOffset = () =>
-            Math.max(1, getLastCompartmentEndMessage(args.db, snapshot.sessionId) + 1);
-        const getAnchor = () => getLastCompartmentEndMessageId(args.db, snapshot.sessionId);
-        const offset = getOffset();
-        const anchor = getAnchor();
-        const answer = await source.historian.read(
-            source.path,
-            snapshot.sessionId,
-            { kind: "validation", snapshot, offset, currentContextLimit: args.currentContextLimit },
-            () => rawMessageWorkerSource(snapshot.sessionId) === source,
-        );
-        if (answer.kind === "not-ready") return answer;
-        if (offset !== getOffset() || anchor !== getAnchor())
-            return { kind: "not-ready", reason: "source-changed" };
-        return answer.kind === "validation"
-            ? { kind: "validated", result: answer.result }
-            : { kind: "not-ready", reason: "worker-failed" };
-    }
     const request = readExactRawMessageIdsOffThread(
         snapshot.sessionId,
         boundarySnapshotIdChecks(snapshot).map(([ordinal]) => ordinal),
