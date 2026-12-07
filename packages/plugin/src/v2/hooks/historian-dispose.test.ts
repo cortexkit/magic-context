@@ -15,6 +15,7 @@ import * as runner from "../../hooks/magic-context/compartment-runner";
 import * as historianRead from "../../hooks/magic-context/raw-historian-read";
 import * as rawHistory from "../../hooks/magic-context/read-session-chunk";
 import * as v1Reader from "../../hooks/magic-context/read-session-db";
+import * as logger from "../../shared/logger";
 import * as hiddenCompletion from "../hidden-completion";
 import { V2StoreReaderPool } from "../store-reader";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
@@ -53,6 +54,64 @@ test("continues OpenCode 2 disposal when the historian reader does not stop", as
         }
     } finally {
         reader.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("a stalled historian reader uses only the shared time left after hidden cleanup", async () => {
+    const hidden = Promise.withResolvers<void>();
+    const stop = Promise.withResolvers<void>();
+    const createHidden = hiddenCompletion.createV2HiddenCompletionExecutor;
+    const executor = spyOn(hiddenCompletion, "createV2HiddenCompletionExecutor").mockImplementation(
+        async (...args) => ({ ...(await createHidden(...args)), dispose: () => hidden.promise }),
+    );
+    const createReader = historianRead.createV2HistorianReader;
+    const stopReader = mock(() => stop.promise);
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation((...args) => ({
+        ...createReader(...args),
+        stop: stopReader,
+    }));
+    const f = await oc2ContextFixture(10655, { area: "historian-dispose", historian: true });
+    const settle = spyOn(hiddenCompletion, "settleWithin");
+    const log = spyOn(logger, "log");
+    const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+        await f.pass();
+        expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const disposing = f.disposeHook();
+        try {
+            await turn();
+            jest.advanceTimersByTime(4000);
+            hidden.resolve();
+            await turn();
+            expect(stopReader).toHaveBeenCalledTimes(1);
+            expect(settle).toHaveBeenCalledWith(stop.promise, 1000);
+            jest.advanceTimersByTime(999);
+            await turn();
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(true);
+            jest.advanceTimersByTime(1);
+            await disposing;
+            expect(rawHistory.hasRawMessageProvider(f.session)).toBe(false);
+            const report = () =>
+                log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) => line.includes("historian reader still running after cleanup"));
+            expect(report()).toEqual([]);
+            stop.resolve();
+            await turn();
+            expect(report()).toEqual([]);
+        } finally {
+            hidden.resolve();
+            stop.resolve();
+            jest.useRealTimers();
+            await disposing;
+        }
+    } finally {
+        log.mockRestore();
+        settle.mockRestore();
+        reader.mockRestore();
+        executor.mockRestore();
         await f.cleanup();
     }
 });
