@@ -35,6 +35,7 @@ import {
 	PROTECTED_TOKENS_MIN,
 } from "@magic-context/core/config/schema/magic-context";
 import { substituteConfigVariables } from "@magic-context/core/config/variable";
+import { setProviderErrorPatterns } from "@magic-context/core/features/magic-context/overflow-detection";
 import {
 	CONFIG_WARNING_CLASS,
 	type ConfigParseFailure,
@@ -44,7 +45,10 @@ import {
 	isPrototypePollutionKey,
 	parseJsoncRecovering,
 } from "@magic-context/core/shared/jsonc-parser";
-import { setOutputReserveConfig } from "@magic-context/core/shared/models-dev-cache";
+import {
+	setInputCapConfig,
+	setOutputReserveConfig,
+} from "@magic-context/core/shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "@magic-context/core/shared/prompt-surface";
 
 export interface LoadPiConfigOptions {
@@ -730,6 +734,11 @@ export function loadPiConfigDetailed(
 		parsed.config.profile = profileResolution.activeProfile;
 	if (applyRuntimeGlobals) {
 		setOutputReserveConfig(parsed.config.output_reserve);
+		setInputCapConfig(
+			parsed.config.input_cap,
+			parsed.config.input_cap_cache_ttl_ms,
+		);
+		setProviderErrorPatterns(parsed.config.provider_error_patterns);
 	}
 	applyCommitRetentionRecovery(
 		parsed.config,

@@ -246,6 +246,7 @@ import {
 	piMessageAnchorsLiveUsage,
 	piPressureEvidenceLimit,
 	piUsageInputTokens,
+	recordPiCacheRead,
 	recordPiLiveUsageClassification,
 	recordPiProviderUsageValidity,
 } from "./pi-pressure";
@@ -823,6 +824,12 @@ export async function persistPiPressureFromMessageEnd(args: {
 		);
 	}
 	const requestSucceeded = requestAccepted && !rejectedUsage;
+	// Only an accepted response proves the provider's cache still holds this
+	// prefix. A failed or rejected reading would make the next pass look warm
+	// when it is not.
+	if (requestSucceeded && typeof usage?.cacheRead === "number") {
+		recordPiCacheRead(args.sessionId, usage.cacheRead);
+	}
 
 	// The floor is proof about the model that served it; see pi-proven-floor.ts.
 	// Resolved before the row is read, because an unkeyed floor is cleared here.

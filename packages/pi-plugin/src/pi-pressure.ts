@@ -29,6 +29,7 @@
  */
 
 import { sessionLog } from "@magic-context/core/shared/logger";
+import type { InputCapUsageEntry } from "@magic-context/core/shared/models-dev-cache";
 import {
 	hasTrustedAbsoluteWall,
 	MIN_PLAUSIBLE_CONTEXT_LIMIT,
@@ -39,6 +40,46 @@ import {
 // authoritative window, a larger billing counter is not proof of capacity.
 // Catalog windows remain advisory so accepted measurements can repair them.
 export const MAX_UNKNOWN_PI_INPUT_TOKENS = 3_000_000;
+
+// The cached-input count of the last accepted response, per session. Missing
+// entries mean the cache is cold: a restart, a first request, or a prefix that
+// a fold invalidated. The map is deliberately in memory; a persisted count
+// could claim warmth the provider no longer has.
+const lastCacheReadBySession = new Map<
+	string,
+	{ cacheReadTokens: number; at: number }
+>();
+
+/** Remember the cached-input count from the last accepted response. */
+export function recordPiCacheRead(
+	sessionId: string,
+	cacheReadTokens: number,
+	at = Date.now(),
+): void {
+	if (!Number.isFinite(cacheReadTokens)) return;
+	lastCacheReadBySession.set(sessionId, {
+		cacheReadTokens: Math.max(0, cacheReadTokens),
+		at,
+	});
+}
+
+/** The cache fields the input cap needs; missing means the cache is cold. */
+export function piInputCapUsageEntry(
+	sessionId: string,
+): InputCapUsageEntry | undefined {
+	const entry = lastCacheReadBySession.get(sessionId);
+	if (!entry) return undefined;
+	return {
+		lastResponseTime: entry.at,
+		updatedAt: entry.at,
+		cacheReadTokens: entry.cacheReadTokens,
+	};
+}
+
+/** A rewritten prefix invalidates the cached count for the next request. */
+export function clearPiCacheRead(sessionId: string): void {
+	lastCacheReadBySession.delete(sessionId);
+}
 
 export function piPressureEvidenceLimit(
 	geometry?: WindowGeometryResult,

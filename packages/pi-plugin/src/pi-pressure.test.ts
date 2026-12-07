@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { computePiPressure, extractAssistantUsage } from "./pi-pressure";
+import { resolveInputCapAdmission } from "@magic-context/core/shared/models-dev-cache";
+import {
+	clearPiCacheRead,
+	computePiPressure,
+	extractAssistantUsage,
+	piInputCapUsageEntry,
+	recordPiCacheRead,
+} from "./pi-pressure";
 
 interface SessionUsageFixture {
 	assistant_message: {
@@ -66,5 +73,35 @@ describe("Pi prompt usage accounting", () => {
 
 		expect(pressure?.inputTokens).toBe(140_654);
 		expect(pressure?.inputTokens).not.toBe(usage.totalTokens);
+	});
+});
+
+describe("Pi input cap cache state", () => {
+	test("treats a missing entry as cold", () => {
+		clearPiCacheRead("ses-cold");
+		expect(piInputCapUsageEntry("ses-cold")).toBeUndefined();
+		expect(
+			resolveInputCapAdmission(piInputCapUsageEntry("ses-cold"), 1_000, 10_000),
+		).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+	});
+
+	test("keeps the cached count warm within the TTL", () => {
+		recordPiCacheRead("ses-warm", 120_000, 1_000);
+		expect(
+			resolveInputCapAdmission(piInputCapUsageEntry("ses-warm"), 5_000, 10_000),
+		).toEqual({ cachedInputTokens: 120_000, cacheIsCold: false });
+	});
+
+	test("treats an expired entry as cold", () => {
+		recordPiCacheRead("ses-old", 120_000, 1_000);
+		expect(
+			resolveInputCapAdmission(piInputCapUsageEntry("ses-old"), 20_000, 10_000),
+		).toEqual({ cachedInputTokens: 0, cacheIsCold: true });
+	});
+
+	test("clears the cached count when the prefix is rewritten", () => {
+		recordPiCacheRead("ses-clear", 50_000, 1_000);
+		clearPiCacheRead("ses-clear");
+		expect(piInputCapUsageEntry("ses-clear")).toBeUndefined();
 	});
 });

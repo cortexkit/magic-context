@@ -339,6 +339,8 @@ import type { ModelInput } from "@magic-context/core/shared/model-resolution";
 import {
 	isSaneLimit,
 	logRejectedModelLimit,
+	resolveInputCap,
+	resolveInputCapAdmission,
 } from "@magic-context/core/shared/models-dev-cache";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import {
@@ -356,6 +358,7 @@ import {
 	TEXT_TAG_IDENTITY_MARKER,
 	tagTranscript,
 } from "@magic-context/core/shared/tag-transcript";
+import { capGeometryForInputCap } from "@magic-context/core/shared/window-geometry";
 import { logSlowWriteTransaction } from "@magic-context/core/shared/write-transaction-timing";
 import {
 	clearAutoSearchForPiSession,
@@ -542,10 +545,12 @@ import {
 	resolvePiOverflowRecoveryUsage,
 } from "./pi-overflow-recovery";
 import {
+	clearPiCacheRead,
 	clearPiLiveUsageClassification,
 	formatPiPressureForLog,
 	isPiLiveUsageRawBranchEstimate,
 	noteRejectedPiUsage,
+	piInputCapUsageEntry,
 	piPressureEvidenceLimit,
 	piProviderUsageWasRejected,
 	recordPiLiveUsageClassification,
@@ -6126,13 +6131,25 @@ export function registerPiContextHandler(
 				providerInputLimit,
 			});
 
-			const windowGeometry = resolvePiWindowGeometry({
-				rawContextWindow: usageContextLimit,
-				rawContextWindowSource: usageContextWindowSource,
-				model: ctx.model,
-				detectedContextLimit,
-				provenInputTokens: provenInputTokens || undefined,
-			});
+			const inputCap = resolveInputCap(
+				ctx.model?.provider ?? "unknown",
+				ctx.model?.id ?? "unknown",
+			);
+			const inputCapAdmission = resolveInputCapAdmission(
+				piInputCapUsageEntry(sessionId),
+			);
+			const windowGeometry = capGeometryForInputCap(
+				resolvePiWindowGeometry({
+					rawContextWindow: usageContextLimit,
+					rawContextWindowSource: usageContextWindowSource,
+					model: ctx.model,
+					detectedContextLimit,
+					provenInputTokens: provenInputTokens || undefined,
+				}),
+				inputCap,
+				inputCapAdmission.cachedInputTokens,
+				inputCapAdmission.cacheIsCold,
+			);
 			usageContextLimit = windowGeometry?.usableSoft;
 			if (!isSaneLimit(piUsage?.contextWindow)) {
 				logRejectedModelLimit(
@@ -11559,6 +11576,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			args.sessionId,
 			`pi m[0] HARD fold decision: reason=${preFoldInjectionResult?.m0Reason ?? foldDueDecision.reason ?? "soft_refresh"}${mismatch} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
 		);
+		// The fold rewrote the served prefix, so the next request's cache is cold.
+		if (foldBustsServedPrefixThisPass) clearPiCacheRead(args.sessionId);
 	}
 	// A changed head written above raised the counter in its own transaction:
 	// that is this pass's raise (taken when the request is recorded as served).

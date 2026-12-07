@@ -69,4 +69,29 @@ describe("Pi project config security", () => {
 		expect(raw.dreamer).toEqual({ model: "x" });
 		expect(warnings.join("\n")).toContain("embedding.dimensions");
 	});
+
+	it("strips provider_error_patterns from project config", () => {
+		const raw: Record<string, unknown> = {
+			provider_error_patterns: { cold_request: ["too large to resume"] },
+			dreamer: { model: "x" },
+		};
+		const warnings = stripUnsafeProjectConfigFields(raw);
+
+		expect("provider_error_patterns" in raw).toBe(false);
+		expect(raw.dreamer).toEqual({ model: "x" });
+		expect(warnings.join("\n")).toContain("provider_error_patterns");
+	});
+
+	it("strips input_cap from project config", () => {
+		const raw: Record<string, unknown> = {
+			input_cap: 350_000,
+			input_cap_cache_ttl_ms: 14_400_000,
+			dreamer: { model: "x" },
+		};
+		const warnings = stripUnsafeProjectConfigFields(raw);
+
+		expect("input_cap" in raw).toBe(false);
+		expect("input_cap_cache_ttl_ms" in raw).toBe(false);
+		expect(warnings.join("\n")).toContain("input_cap");
+	});
 });
