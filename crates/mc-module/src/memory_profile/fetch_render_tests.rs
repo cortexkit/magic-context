@@ -366,9 +366,9 @@ fn the_summarizer_refuses_a_document_placing_a_task_input() {
         .as_array_mut()
         .unwrap()
         .push(json!({"id": "probe", "mc": "dreamer/curate.input"}));
-    let error = crate::summary::prompts::SummaryPrompts::from_profile(&profile)
-        .err()
-        .expect("refused");
+    let Err(error) = crate::summary::prompts::SummaryPrompts::from_profile(&profile) else {
+        panic!("the summarizer rendered a document placing a task's input frame");
+    };
     assert!(
         error.contains("MC frame dreamer/curate.input not found"),
         "{error}"
@@ -439,7 +439,7 @@ async fn every_built_in_pack_passes_the_check() {
             let child = stacked_on(&copy);
             let fake = Fake::serving(&[&copy, &child]);
             let held = Arc::<Loader>::default()
-                .get(fake, &child.pack, &[copy.pack.clone()], far())
+                .get(fake, &child.pack, std::slice::from_ref(&copy.pack), far())
                 .await;
             assert!(
                 held.as_ref().err().is_none(),
