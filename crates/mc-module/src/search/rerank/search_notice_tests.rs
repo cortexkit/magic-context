@@ -1,5 +1,6 @@
 use super::*;
-use crate::embedding::synapse::{tests as embeddings, Link, Refusal, DEFAULT_MODEL};
+use crate::embedding::synapse::{tests as embeddings, Link, Refusal};
+use embeddings::DEFAULT_MODEL;
 
 const NO_MEANING: &str = "Matched by words only: meaning search is not available on this computer.";
 const MEANING_TIMEOUT: &str =
@@ -276,10 +277,7 @@ async fn meaning_and_no_rerank_lane_lines_follow_results_and_existing_diagnostic
         answer,
         format!("{ordinary}\n{NO_MEANING}\nReranking skipped: no_model")
     );
-    assert_eq!(
-        client.calls(),
-        calls_to(module, &["models.list", "models.catalog"])
-    );
+    assert_eq!(client.calls(), calls_to(module, &["models.list"]));
 }
 
 async fn check_rerank_refusal(

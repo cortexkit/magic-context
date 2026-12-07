@@ -14,7 +14,7 @@
 //!    unscored candidates in fused order, cut to the search's limit.
 //!
 //! Any failure keeps the ordinary ranking. The reranker is a Synapse module
-//! by default (`models.list` pins its reranker lane, `rerank.score`
+//! by default (`models.list` pins the lane marked for reranking, `rerank.score`
 //! scores), a hosted endpoint when the user configures one, or off. The
 //! Synapse module is the local `synapse` unless the user's `rerank.module`
 //! names another, such as one that Callosum re-exports from another paired
@@ -37,12 +37,8 @@ use crate::vault::{Keyed, Sent};
 
 /// The Synapse module a search reranks with when `rerank.module` names none.
 pub const SYNAPSE_MODULE: &str = "synapse";
-/// The Synapse model that reranks search results, without a backend suffix.
-pub const MODEL: &str = "gte-reranker-modernbert-base";
-/// Synapse has one lane per GPU backend: prefer native Metal on Apple and
-/// CUDA over Vulkan where NVIDIA's backend is available. This model has no
-/// Neural Engine lane.
-const LANE_ORDER: [&str; 3] = ["metal", "cuda", "vulkan"];
+/// Order backend diagnostics consistently, independent of lane selection.
+const DIAGNOSTIC_BACKENDS: [&str; 4] = ["metal", "cuda", "vulkan", "ane"];
 /// How many hits of each lane are fused.
 pub const LANE_LIMIT: usize = 25;
 /// The most candidates one rerank scores.
@@ -733,7 +729,9 @@ struct NoLaneRetry {
 enum Fallback {
     None,
     Generic,
-    NoLane(DiagnosticCause),
+    NoDefault,
+    Unmarked,
+    NoLane(String, DiagnosticCause),
 }
 
 impl SynapseCatalog {
@@ -825,18 +823,17 @@ impl SynapseCatalog {
             (state.pin_generation, state.retry_at)
         };
         let reply = listing.await.map_err(Skipped);
-        let retry = {
+        let (retry, absent) = {
             let mut state = self.state.lock().expect("Synapse catalog state");
-            let previous_lane = state.pinned.as_ref().map(|(pin, _)| pin.lane.as_str());
-            match reply.and_then(|value| pin_keeping(value, previous_lane)) {
-                Ok(Some(pin)) => {
+            match reply.and_then(select) {
+                Ok(Selection::Pinned(pin)) => {
                     state.pinned = Some((pin.clone(), Instant::now()));
                     state.pin_generation += 1;
                     state.unavailable = None;
                     state.retry_at = None;
                     return Ok(pin);
                 }
-                Ok(None) => {
+                Ok(Selection::Unavailable(absent)) => {
                     // A pin published during the list wins over an empty
                     // snapshot, even if scoring has already forgotten it.
                     if state.pin_generation != generation {
@@ -861,7 +858,7 @@ impl SynapseCatalog {
                     };
                     state.pinned = None;
                     state.unavailable = Some(retry);
-                    retry
+                    (retry, absent)
                 }
                 Err(Skipped(code)) => {
                     state.pinned = None;
@@ -886,9 +883,22 @@ impl SynapseCatalog {
                 }
             }
         };
-        // Deliberately wait for the cause here, but spend only the remainder
-        // of the caller's existing pin budget.
-        let cause = catalog_diagnostics::diagnose(diagnostic, deadline, MODEL, &LANE_ORDER).await;
+        let next = match absent {
+            NoPin::NoDefault => Fallback::NoDefault,
+            NoPin::Unmarked => Fallback::Unmarked,
+            NoPin::Unadmitted(model) => {
+                // Only a known model can be diagnosed, and only before the
+                // caller's deadline.
+                let cause = catalog_diagnostics::diagnose(
+                    diagnostic,
+                    deadline,
+                    &model,
+                    &DIAGNOSTIC_BACKENDS,
+                )
+                .await;
+                Fallback::NoLane(model, cause)
+            }
+        };
         if self
             .state
             .lock()
@@ -897,10 +907,15 @@ impl SynapseCatalog {
             == Some(retry)
         {
             let mut fallback = self.fallback.lock().expect("Synapse state");
-            let next = Fallback::NoLane(cause);
             if *fallback != next {
-                if let Fallback::NoLane(cause) = &next {
-                    log_no_lane(module, cause);
+                match &next {
+                    Fallback::NoLane(model, cause) => log_no_lane(module, model, cause),
+                    Fallback::NoDefault => tracing::info!(
+                        %module,
+                        "ck-mc: the Synapse module lists no default reranker, so search keeps its ordinary ranking"
+                    ),
+                    Fallback::Unmarked => catalog_diagnostics::report_unmarked(module),
+                    _ => {}
                 }
                 *fallback = next;
             }
@@ -909,7 +924,7 @@ impl SynapseCatalog {
     }
 }
 
-fn log_no_lane(module: &str, cause: &DiagnosticCause) {
+fn log_no_lane(module: &str, model: &str, cause: &DiagnosticCause) {
     match cause {
         DiagnosticCause::NoBackend(reasons) => tracing::info!(
             %module,
@@ -918,12 +933,12 @@ fn log_no_lane(module: &str, cause: &DiagnosticCause) {
         ),
         DiagnosticCause::NotInstalled => tracing::info!(
             %module,
-            model = MODEL,
+            %model,
             "ck-mc: reranker is off: the Synapse module has not downloaded the model, so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`"
         ),
         DiagnosticCause::General(state) => tracing::info!(
             %module,
-            model = MODEL,
+            %model,
             self_check = state.as_deref(),
             "ck-mc: reranker is off: the Synapse module lists no lane for the model that admits requests, so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
         ),
@@ -1038,10 +1053,24 @@ fn unwrap_reply(value: Value) -> Result<Value, ReplyError> {
 /// invalid epoch or model array), or malformed pin data on the selected
 /// admitted row, gives `Err(catalog_validation)` instead.
 pub fn pin(reply: Value) -> Result<Option<Pinned>, Skipped> {
-    pin_keeping(reply, None)
+    select(reply).map(|selection| match selection {
+        Selection::Pinned(pinned) => Some(pinned),
+        Selection::Unavailable(_) => None,
+    })
 }
 
-fn pin_keeping(reply: Value, previous_lane: Option<&str>) -> Result<Option<Pinned>, Skipped> {
+enum Selection {
+    Pinned(Pinned),
+    Unavailable(NoPin),
+}
+
+enum NoPin {
+    NoDefault,
+    Unmarked,
+    Unadmitted(String),
+}
+
+fn select(reply: Value) -> Result<Selection, Skipped> {
     let body = unwrap_reply(reply).map_err(|error| error.skip)?;
     let invalid = || Skipped("catalog_validation".into());
     let table_epoch = body["table_epoch"]
@@ -1049,20 +1078,23 @@ fn pin_keeping(reply: Value, previous_lane: Option<&str>) -> Result<Option<Pinne
         .filter(|epoch| epoch.unsigned_abs() < (1u64 << 53))
         .ok_or_else(invalid)?;
     let models = body["models"].as_array().ok_or_else(invalid)?;
-    let admitted = |lane: &str| {
-        models.iter().find(|row| {
-            row["model_id"].as_str() == Some(lane)
-                && row["serving_admission"].as_str() == Some("enabled")
-        })
+    let Some(model) = catalog_diagnostics::default_row(models, "rerank") else {
+        return Ok(Selection::Unavailable(
+            if catalog_diagnostics::unmarked(models) {
+                NoPin::Unmarked
+            } else {
+                NoPin::NoDefault
+            },
+        ));
     };
-    let model = previous_lane.and_then(admitted).or_else(|| {
-        LANE_ORDER
-            .iter()
-            .find_map(|backend| admitted(&format!("{MODEL}-{backend}")))
-    });
-    let Some(model) = model else {
-        return Ok(None);
-    };
+    let lane = model["model_id"]
+        .as_str()
+        .filter(|lane| !lane.is_empty())
+        .ok_or_else(invalid)?;
+    if model["serving_admission"].as_str() != Some("enabled") {
+        let family = catalog_diagnostics::model_family(lane, &DIAGNOSTIC_BACKENDS);
+        return Ok(Selection::Unavailable(NoPin::Unadmitted(family.to_owned())));
+    }
     let fingerprints = model["fingerprints"].as_array().ok_or_else(invalid)?;
     let fingerprint = match fingerprints.as_slice() {
         [only] => only.as_str().ok_or_else(invalid)?,
@@ -1075,8 +1107,8 @@ fn pin_keeping(reply: Value, previous_lane: Option<&str>) -> Result<Option<Pinne
     {
         return Err(invalid());
     }
-    Ok(Some(Pinned {
-        lane: model["model_id"].as_str().ok_or_else(invalid)?.to_owned(),
+    Ok(Selection::Pinned(Pinned {
+        lane: lane.to_owned(),
         fingerprint: fingerprint.to_owned(),
         table_epoch,
         inline_budget: InlineBudget::from_row(model),
@@ -1494,18 +1526,18 @@ mod tests {
     fn a_pin_needs_an_enabled_lane_with_one_fingerprint_and_scores_must_match_it() {
         let fingerprint = "a".repeat(64);
         let catalog = json!({"result": {"table_epoch": 7, "models": [
-            {"model_id": "gte-reranker-modernbert-base-metal", "certified": false, "serving_admission": "enabled",
+            {"model_id": "gte-reranker-modernbert-base-metal", "default_for_task": "rerank", "certified": false, "serving_admission": "enabled",
              "self_check": {"state": "pending"}, "fingerprints": [fingerprint]}
         ]}});
         let pinned = pin(catalog).unwrap().unwrap();
         assert_eq!(pinned.table_epoch, 7);
         let refused = json!({"result": {"table_epoch": 7, "models": [
-            {"model_id": "gte-reranker-modernbert-base-metal", "certified": true, "serving_admission": "disabled",
+            {"model_id": "gte-reranker-modernbert-base-metal", "default_for_task": "rerank", "certified": true, "serving_admission": "disabled",
              "fingerprints": [fingerprint]}
         ]}});
         assert_eq!(pin(refused), Ok(None));
         let two = json!({"result": {"table_epoch": 7, "models": [
-            {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": "enabled",
+            {"model_id": "gte-reranker-modernbert-base-metal", "default_for_task": "rerank", "serving_admission": "enabled",
              "fingerprints": [fingerprint, "b".repeat(64)]},
             {"model_id": "gte-reranker-modernbert-base-cuda", "serving_admission": "enabled",
              "fingerprints": ["c".repeat(64)]}

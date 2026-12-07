@@ -1,4 +1,6 @@
-use super::module_tests::{calls_to, lane, search_session_with_memories, Modules, ScoreStep};
+use super::module_tests::{
+    calls_to, lane, marked, search_session_with_memories, Modules, ScoreStep,
+};
 use super::*;
 use crate::{pass::Settings, session::Session};
 
@@ -181,7 +183,7 @@ async fn count_refusal_without_tokens_retries_at_the_reported_count() {
 #[tokio::test(start_paused = true)]
 async fn published_item_limit_is_applied_before_first_score_but_token_limit_is_not() {
     let module = "rerank-inline-published-count";
-    let mut row = lane(METAL, "enabled", 'a');
+    let mut row = marked(lane(METAL, "enabled", 'a'));
     row["inline_budget"] = json!({"max_items": 2, "max_tokens": 1});
     let client = Modules::with_lanes(module, vec![row]);
     let dir = tempfile::tempdir().unwrap();
@@ -413,6 +415,7 @@ fn recorded_synapse_replies_decode_and_exercise_both_size_cuts() {
         Err(Skipped("catalog_validation".into()))
     );
     listing["result"]["table_epoch"] = scored["result"]["table_epoch"].clone();
+    listing["result"]["models"][0]["default_for_task"] = json!("rerank");
     let pinned = pin(listing).unwrap().unwrap();
     assert_eq!(pinned.lane, METAL);
     assert_eq!(
@@ -440,8 +443,9 @@ fn recorded_synapse_replies_decode_and_exercise_both_size_cuts() {
             .unwrap();
         assert_eq!((cut.kept, cut.tokens, cut.max_tokens), (kept, tokens, 8192));
     }
-    let older = pin(json!({"result":{"table_epoch":1,"models":[lane(METAL, "enabled", 'a')]}}))
-        .unwrap()
-        .unwrap();
+    let older =
+        pin(json!({"result":{"table_epoch":1,"models":[marked(lane(METAL, "enabled", 'a'))]}}))
+            .unwrap()
+            .unwrap();
     assert_eq!(older.inline_budget, pinned.inline_budget);
 }

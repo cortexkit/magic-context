@@ -89,7 +89,7 @@ When routing ends a run in a wait and no model really failed (an account limit, 
 - *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
 - *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
 - *Choose which projects are maintained:* set [`/dreamer/projects`](#/dreamer/projects). A project outside the list shows no dreamer tasks.
-- *Search by meaning:* this is on when the Local AI Engine is installed. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
+- *Search by meaning:* by default this uses the Local AI Engine's marked embedding lane when one is available. If that lane or its fingerprint changes, Magic Context keeps the old vectors but searches only the current lane's vectors as background upkeep fills them in. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Let the host manage context itself:* turn [`/compaction/enabled`](#/compaction/enabled) off. Memories, notes and search stay.
 - *Summaries in your language:* set [`/language`](#/language).
 
@@ -458,7 +458,7 @@ Default: empty. Set by: you. Level: Advanced.
 
 ### `/embedding/model`
 
-**Embedding model.** The embedding model; empty uses the provider's default.
+**Embedding model.** With the Local AI Engine, an empty embedding model uses the computer's default model for this task.
 
 Default: empty. Set by: you. Level: Advanced.
 
@@ -558,7 +558,7 @@ Default: empty. Set by: you. Level: Advanced.
 
 ### `/rerank_backend/model`
 
-**Reranker model.** The hosted reranker's model.
+**Reranker model.** This model applies only to hosted reranking; the Local AI Engine always uses the computer's default model for this task.
 
 Default: empty. Set by: you. Level: Advanced.
 

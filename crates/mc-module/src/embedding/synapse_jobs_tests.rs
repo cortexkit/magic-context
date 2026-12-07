@@ -103,6 +103,7 @@ fn running_page(job: &str, index: u64) -> Result<Value, Refusal> {
 fn scripted(job: &str, script: Vec<Result<Value, Refusal>>) -> (Arc<Fake>, Arc<Link>) {
     let mut row = lane(LANE, true, 'a');
     row["fingerprints"] = json!([FINGERPRINT]);
+    row["default_for_task"] = json!("embed");
     let fake = Fake::serving(vec![row]);
     *fake.job.lock().unwrap() = Some(job_reply(job));
     *fake.results.lock().unwrap() = script.into();

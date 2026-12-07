@@ -14,6 +14,7 @@ use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 
 const REMOTE: &str = "fed:0123456789abcdef0123456789abcdef:synapse";
+pub(crate) const DEFAULT_MODEL: &str = "qwen3-embedding-0.6b";
 
 /// A Synapse module named `module`. `models.list` answers with `catalog`
 /// (refused as an unregistered module is while it is `None`); each vector
@@ -312,16 +313,19 @@ fn lane(id: &str, admitted: bool, fingerprint: char) -> Value {
 }
 
 /// Lanes `-ane`, `-metal`, `-cuda` and `-vulkan` of `model`, admitted as
-/// `admitted` says, with fingerprints `a` to `d`.
+/// `admitted` says, with fingerprints `a` to `d` and one task default.
 pub(crate) fn lanes(model: &str, admitted: [bool; 4]) -> Vec<Value> {
-    LANE_ORDER
+    let default = admitted.iter().position(|&enabled| enabled).unwrap_or(0);
+    let mut rows: Vec<_> = LANE_ORDER
         .iter()
         .zip(admitted)
         .zip(['a', 'b', 'c', 'd'])
         .map(|((suffix, admitted), fingerprint)| {
             lane(&format!("{model}-{suffix}"), admitted, fingerprint)
         })
-        .collect()
+        .collect();
+    rows[default]["default_for_task"] = json!("embed");
+    rows
 }
 
 fn resolve(user: Value, project: Value) -> Option<Provider> {
@@ -352,7 +356,7 @@ fn local_synapse_and_unset_resolve_to_synapse_and_off_to_none() {
     ] {
         let provider = synapse(resolve(user.clone(), json!({})));
         assert_eq!(provider.module(), "synapse", "{user}");
-        assert_eq!(provider.model(), DEFAULT_MODEL, "{user}");
+        assert_eq!(provider.model(), "", "{user}");
     }
     let named = synapse(resolve(
         json!({"embedding": {"provider": "synapse", "model": "gte-modernbert-base", "module": REMOTE}}),
@@ -440,7 +444,7 @@ fn a_lane_identity_is_049s() {
 }
 
 #[tokio::test]
-async fn the_first_admitted_lane_in_order_is_pinned() {
+async fn an_explicit_model_uses_its_first_admitted_lane_in_order() {
     let mut rows = vec![
         lane("qwen3-embedding-0.6b-vulkan", true, 'd'),
         lane("qwen3-embedding-0.6b-ane", false, 'a'),
@@ -449,9 +453,12 @@ async fn the_first_admitted_lane_in_order_is_pinned() {
         lane("gte-modernbert-base-ane", true, 'e'),
         lane("gte-reranker-modernbert-base-metal", true, 'f'),
     ];
+    rows[4]["default_for_task"] = json!("embed");
     for (expected, fingerprint) in [("metal", 'b'), ("cuda", 'c'), ("vulkan", 'd')] {
         let fake = Fake::serving(rows.clone());
-        let provider = linked(&Link::over(Arc::clone(&fake)));
+        let provider = resolve(json!({}), json!({"embedding": {"model": DEFAULT_MODEL}}))
+            .unwrap()
+            .with_synapse_link(&Link::over(Arc::clone(&fake)));
         assert_eq!(provider.model_id(), PENDING, "nothing is pinned yet");
         let provider = provider.unbound();
         assert_eq!(
@@ -471,6 +478,33 @@ async fn the_first_admitted_lane_in_order_is_pinned() {
     }
 }
 
+#[test]
+fn an_unset_embedding_model_uses_the_mark_and_not_backend_order() {
+    let mut rows = vec![
+        lane("qwen3-embedding-0.6b-ane", true, 'a'),
+        lane("gte-modernbert-base-metal", true, 'b'),
+    ];
+    rows[1]["default_for_task"] = json!("embed");
+    let picked = choose(&rows, Some(2), "").unwrap();
+    assert_eq!(picked.id, "gte-modernbert-base-metal");
+    assert_eq!(picked.fingerprint, "b".repeat(64));
+    assert_eq!(
+        choose(&rows, Some(2), "uninstalled"),
+        Err(Missing::Configured)
+    );
+    rows[1]["serving_admission"] = json!("disabled");
+    assert_eq!(
+        choose(&rows, Some(2), ""),
+        Err(Missing::Unadmitted("gte-modernbert-base"))
+    );
+    rows[1].as_object_mut().unwrap().remove("default_for_task");
+    assert_eq!(choose(&rows, Some(2), ""), Err(Missing::Default));
+    assert_eq!(
+        choose(&rows, Some(2), "uninstalled"),
+        Err(Missing::Configured)
+    );
+}
+
 fn mac_reply(name: &str) -> Value {
     let capture = match name {
         "models.list" => {
@@ -486,10 +520,13 @@ fn mac_reply(name: &str) -> Value {
 
 #[tokio::test]
 async fn the_real_mac_list_keeps_the_embedding_identity_and_wire_bytes() {
-    let rows = mac_reply("models.list")["result"]["models"]
+    let mut rows = mac_reply("models.list")["result"]["models"]
         .as_array()
         .unwrap()
         .clone();
+    rows.iter_mut()
+        .find(|row| row["model_id"] == "qwen3-embedding-0.6b-ane")
+        .unwrap()["default_for_task"] = json!("embed");
     let fake = Fake::serving(rows);
     let link = Link::over(Arc::clone(&fake));
     let provider = synapse(Some(linked(&link)));
@@ -519,16 +556,8 @@ async fn the_real_mac_list_keeps_the_embedding_identity_and_wire_bytes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn embeddings_diagnose_the_configured_model_only_when_neither_model_pins() {
-    // The host has not downloaded the configured model. The listed default
-    // works at first; removing its lanes is what makes diagnosis necessary.
-    let fake = Fake::serving(
-        mac_reply("models.list")["result"]["models"]
-            .as_array()
-            .unwrap()
-            .clone(),
-    );
-    *fake.details.lock().unwrap() = Some(mac_reply("models.catalog"));
+async fn an_explicit_missing_embedding_model_never_uses_the_marked_default() {
+    let fake = Fake::serving(lanes(DEFAULT_MODEL, [true; 4]));
     let link = Link::over(Arc::clone(&fake));
     let bind = |link: &Arc<Link>| {
         resolve(
@@ -539,36 +568,22 @@ async fn embeddings_diagnose_the_configured_model_only_when_neither_model_pins()
         .with_synapse_link(link)
     };
     let output = crate::test_log::capture();
-    let provider = bind(&link);
-    assert!(provider.embed_search_query("query").await.is_some());
-    assert!(fake.params("models.catalog").is_empty());
-    assert_eq!(output.count("embedding.model is not an embedding model listed by the Synapse module; using the default instead"), 1);
-
-    *fake.catalog.lock().unwrap() = Some(vec![]);
-    let unavailable = Link::over(Arc::clone(&fake));
-    for (delay, counts) in [(0, (2, 1)), (59, (2, 1)), (1, (3, 2))] {
+    for (delay, lists) in [(0, 1), (59, 1), (1, 2)] {
         tokio::time::advance(Duration::from_secs(delay)).await;
-        assert!(bind(&unavailable)
-            .embed_search_query("query")
-            .await
-            .is_none());
-        tokio::task::yield_now().await;
-        assert_eq!(
-            (
-                fake.params("models.list").len(),
-                fake.params("models.catalog").len()
-            ),
-            counts
-        );
+        let (result, _) = bind(&link).search_query_outcome("query").await;
+        assert_eq!(result, Err(SearchFailure::Unavailable));
+        assert_eq!(fake.params("models.list").len(), lists);
     }
+    assert!(fake.params("embed.query").is_empty());
+    assert!(fake.params("models.catalog").is_empty());
     let text = output.text();
-    let download = "the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download` module=synapse model=gte-modernbert-base";
-    assert_eq!(text.matches(download).count(), 1, "{text}");
+    let missing = "the configured embedding model is not installed on the Synapse module, so search uses words only module=synapse model=gte-modernbert-base";
+    assert_eq!(text.matches(missing).count(), 1, "{text}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_embedding_diagnostic_does_not_consume_the_query_budget() {
-    let fake = Fake::serving(vec![]);
+    let fake = Fake::serving(lanes(DEFAULT_MODEL, [false; 4]));
     *fake.details.lock().unwrap() = Some(mac_reply("models.catalog"));
     *fake.details_delay.lock().unwrap() = Duration::from_secs(2);
     let link = Link::over(Arc::clone(&fake));
@@ -596,7 +611,7 @@ async fn a_slow_embedding_diagnostic_does_not_consume_the_query_budget() {
 
 #[tokio::test(start_paused = true)]
 async fn dropping_the_embedding_link_aborts_its_pending_diagnostic() {
-    let fake = Fake::serving(vec![]);
+    let fake = Fake::serving(lanes(DEFAULT_MODEL, [false; 4]));
     *fake.details_delay.lock().unwrap() = Duration::from_secs(4);
     let link = Link::over(Arc::clone(&fake));
     let log = crate::test_log::capture();
@@ -616,7 +631,7 @@ async fn dropping_the_embedding_link_aborts_its_pending_diagnostic() {
 
 #[tokio::test(start_paused = true)]
 async fn embedding_diagnostic_backoff_starts_with_its_own_request_not_the_listing() {
-    let fake = Fake::serving(vec![]);
+    let fake = Fake::serving(lanes(DEFAULT_MODEL, [false; 4]));
     *fake.list_delay.lock().unwrap() = Duration::from_secs(4);
     let link = Link::over(Arc::clone(&fake));
     let list_at = Instant::now();
@@ -836,7 +851,7 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
     minute().await;
     search().await;
     search().await;
-    let download = "the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download` module=synapse model=qwen3-embedding-0.6b download_size= (about 1.2 GB)";
+    let download = "the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download` module=synapse model=qwen3-embedding-0.6b";
     assert_eq!(output.count(download), 1, "{}", output.text());
 
     // No lane admitted.
@@ -845,7 +860,7 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
         minute().await;
         search().await;
     }
-    let no_lane = "the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse model=qwen3-embedding-0.6b download_size= (about 1.2 GB)";
+    let no_lane = "the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse model=qwen3-embedding-0.6b";
     assert_eq!(output.count(no_lane), 1, "{}", output.text());
     // Each cause once, and no line on any single search.
     assert_eq!(
@@ -915,35 +930,40 @@ async fn a_lane_change_is_a_new_identity() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_gone_model_reselects_on_the_next_eligible_request_without_retrying() {
+    let fake = Fake::serving(lanes(DEFAULT_MODEL, [true; 4]));
+    let link = Link::over(Arc::clone(&fake));
+    let query = || async { linked(&link).search_query_outcome("query").await.0 };
+    assert!(query().await.is_ok());
+    *fake.catalog.lock().unwrap() = Some(lanes("gte-modernbert-base", [false, true, true, true]));
+    fake.refuse("embed.query", Refusal::new("model_not_installed"));
+    assert_eq!(query().await, Err(SearchFailure::Unavailable));
+    assert_eq!(fake.params("models.list").len(), 1);
+    assert_eq!(fake.params("embed.query").len(), 2);
+
+    tokio::time::advance(RELIST_AFTER - Duration::from_secs(1)).await;
+    assert_eq!(query().await, Err(SearchFailure::Unavailable));
+    assert_eq!(fake.params("models.list").len(), 1);
+    assert_eq!(fake.params("embed.query").len(), 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(query().await.is_ok());
+    assert_eq!(fake.params("models.list").len(), 2);
+    assert_eq!(
+        fake.params("embed.query")[2]["model"],
+        "gte-modernbert-base-metal"
+    );
+
+    fake.refuse("embed.query", Refusal::new("catalog_changed"));
+    assert_eq!(query().await, Err(SearchFailure::Failed));
+    assert_eq!(query().await, Err(SearchFailure::Failed));
+    assert_eq!(fake.params("models.list").len(), 2);
+    assert_eq!(fake.params("embed.query").len(), 4);
+}
+
 #[tokio::test]
-async fn a_model_synapse_does_not_list_falls_back_to_the_default() {
-    let mut rows = lanes(DEFAULT_MODEL, [true; 4]);
-    rows.extend(lanes("gte-modernbert-base", [false, true, true, true]));
-    // 0.49's local model, and 0.49's Synapse lane that was retired.
-    for leftover in ["Xenova/all-MiniLM-L6-v2", "gte-modernbert-base-f16"] {
-        let fake = Fake::serving(rows.clone());
-        let link = Link::over(Arc::clone(&fake));
-        let output = crate::test_log::capture();
-        for _ in 0..2 {
-            let provider = resolve(json!({"embedding": {"model": leftover}}), json!({}))
-                .unwrap()
-                .with_synapse_link(&link);
-            assert!(provider.embed_query("query").await.is_some(), "{leftover}");
-            assert_eq!(
-                provider.model_id(),
-                identity("qwen3-embedding-0.6b-ane", &"a".repeat(64)),
-                "{leftover}"
-            );
-        }
-        assert_eq!(
-            fake.params("embed.query")[0]["model"],
-            "qwen3-embedding-0.6b-ane"
-        );
-        let ignored = format!("ck-mc: embedding.model is not an embedding model listed by the Synapse module; using the default instead model=\"{leftover}\" module=synapse fallback_model=qwen3-embedding-0.6b");
-        assert_eq!(output.count(&ignored), 1, "{}", output.text());
-    }
-    // A model the catalog lists is used as named.
-    let fake = Fake::serving(rows);
+async fn an_explicit_embedding_model_can_use_unmarked_lanes() {
+    let fake = Fake::serving(vec![lane("gte-modernbert-base-metal", true, 'b')]);
     let provider = resolve(
         json!({"embedding": {"model": "gte-modernbert-base"}}),
         json!({}),

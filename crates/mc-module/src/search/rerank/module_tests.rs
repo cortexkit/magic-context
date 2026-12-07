@@ -14,6 +14,8 @@ use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+#[path = "default_model_tests.rs"]
+mod default_model_tests;
 #[path = "search_notice_tests.rs"]
 mod search_notice_tests;
 
@@ -108,6 +110,7 @@ pub(super) struct Modules {
     score_requests: Mutex<Vec<Vec<u8>>>,
     script: Mutex<VecDeque<ScoreStep>>,
     list_error: Mutex<Option<&'static str>>,
+    list_reply: Option<Value>,
     details: Mutex<Result<Value, String>>,
     details_delay: Duration,
 }
@@ -125,9 +128,14 @@ pub(super) fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
     })
 }
 
+pub(super) fn marked(mut lane: Value) -> Value {
+    lane["default_for_task"] = json!("rerank");
+    lane
+}
+
 impl Modules {
     pub(super) fn serving(module: &'static str, fingerprint: char) -> Self {
-        Self::with_lanes(module, vec![lane(METAL, "enabled", fingerprint)])
+        Self::with_lanes(module, vec![marked(lane(METAL, "enabled", fingerprint))])
     }
 
     pub(super) fn with_lanes(module: &'static str, lanes: Vec<Value>) -> Self {
@@ -138,6 +146,7 @@ impl Modules {
             score_requests: Mutex::new(Vec::new()),
             script: Mutex::new(VecDeque::new()),
             list_error: Mutex::new(None),
+            list_reply: None,
             details: Mutex::new(Err("unknown_method".into())),
             details_delay: Duration::ZERO,
         }
@@ -235,7 +244,9 @@ impl RunnerClient for Modules {
                 if let Some(error) = *self.list_error.lock().unwrap() {
                     return Err(error.into());
                 }
-                Ok(json!({"result": {"table_epoch": 1, "models": *self.lanes.lock().unwrap()}}))
+                Ok(self.list_reply.clone().unwrap_or_else(
+                    || json!({"result": {"table_epoch": 1, "models": *self.lanes.lock().unwrap()}}),
+                ))
             }
             "rerank.score" => {
                 self.score_requests
@@ -278,8 +289,13 @@ impl RunnerClient for Modules {
                         }
                     })
                     .collect();
+                let epoch = self
+                    .list_reply
+                    .as_ref()
+                    .and_then(|reply| reply["result"]["table_epoch"].as_i64())
+                    .unwrap_or(1);
                 Ok(
-                    json!({"result": {"fingerprint": fingerprint, "table_epoch": 1, "scores": scores}}),
+                    json!({"result": {"fingerprint": fingerprint, "table_epoch": epoch, "scores": scores}}),
                 )
             }
             _ => Err("unknown_method".into()),
@@ -288,11 +304,11 @@ impl RunnerClient for Modules {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rv1130_tip_chosen_lane_is_kept_while_it_serves() {
+async fn cached_pin_uses_the_new_mark_only_after_its_normal_refresh() {
     let module = "rerank-sticky-lane";
     let dir = tempfile::tempdir().unwrap();
     let mut session = search_session(dir.path());
-    let client = Modules::with_lanes(module, vec![lane(VULKAN, "enabled", 'c')]);
+    let client = Modules::with_lanes(module, vec![marked(lane(VULKAN, "enabled", 'c'))]);
     let settings = Settings {
         rerank: Reranker::Synapse(module.into()),
         ..Settings::default()
@@ -304,10 +320,12 @@ async fn rv1130_tip_chosen_lane_is_kept_while_it_serves() {
             .await
             .unwrap();
         assert!(zebra_first(&answer), "{answer}");
-        *client.lanes.lock().unwrap() =
-            vec![lane(VULKAN, "enabled", 'c'), lane(CUDA, "enabled", 'b')];
+        *client.lanes.lock().unwrap() = vec![
+            lane(VULKAN, "enabled", 'c'),
+            marked(lane(CUDA, "enabled", 'b')),
+        ];
     }
-    assert_eq!(client.scored_models(), [VULKAN, VULKAN, VULKAN]);
+    assert_eq!(client.scored_models(), [VULKAN, VULKAN, CUDA]);
     assert_eq!(
         client.calls(),
         calls_to(
@@ -331,7 +349,7 @@ async fn rv1130_tip_unchanged_no_lane_cause_is_logged_once_across_a_failed_relis
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut session = search_session(dir.path());
-        let client = Modules::with_lanes(module, vec![lane(METAL, "disabled", 'a')]);
+        let client = Modules::with_lanes(module, vec![marked(lane(METAL, "disabled", 'a'))]);
         let settings = Settings {
             rerank: Reranker::Synapse(module.into()),
             ..Settings::default()
@@ -458,7 +476,7 @@ async fn by_default_the_local_synapse_is_called() {
 }
 
 #[tokio::test]
-async fn metal_takes_precedence_and_sends_the_original_request_bytes() {
+async fn marked_metal_sends_the_original_request_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = search_session(dir.path());
     let settings = Settings {
@@ -470,7 +488,7 @@ async fn metal_takes_precedence_and_sends_the_original_request_bytes() {
         vec![
             lane(VULKAN, "enabled", 'c'),
             lane(CUDA, "enabled", 'b'),
-            lane(METAL, "enabled", 'a'),
+            marked(lane(METAL, "enabled", 'a')),
         ],
     );
     let output = crate::test_log::capture();
@@ -521,21 +539,26 @@ async fn serves_search_on(module: &'static str, lanes: Vec<Value>, expected: &st
 
 #[tokio::test]
 async fn the_only_admitted_cuda_lane_reranks_search() {
-    serves_search_on("rerank-cuda-only", vec![lane(CUDA, "enabled", 'b')], CUDA).await;
+    serves_search_on(
+        "rerank-cuda-only",
+        vec![marked(lane(CUDA, "enabled", 'b'))],
+        CUDA,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn the_only_admitted_vulkan_lane_reranks_search() {
     serves_search_on(
         "rerank-vulkan-only",
-        vec![lane(VULKAN, "enabled", 'c')],
+        vec![marked(lane(VULKAN, "enabled", 'c'))],
         VULKAN,
     )
     .await;
 }
 
 #[tokio::test]
-async fn disabled_metal_yields_to_cuda_before_vulkan() {
+async fn marked_cuda_is_used_over_other_lanes() {
     let mut metal = lane(METAL, "disabled", 'a');
     metal["certified"] = json!(true);
     serves_search_on(
@@ -543,7 +566,7 @@ async fn disabled_metal_yields_to_cuda_before_vulkan() {
         vec![
             metal,
             lane(VULKAN, "enabled", 'c'),
-            lane(CUDA, "enabled", 'b'),
+            marked(lane(CUDA, "enabled", 'b')),
         ],
         CUDA,
     )
@@ -562,7 +585,7 @@ async fn no_admitted_lane_keeps_the_ordinary_ranking_and_relists_once_a_minute()
     let client = Modules::with_lanes(
         module,
         vec![
-            lane(METAL, "disabled", 'a'),
+            marked(lane(METAL, "disabled", 'a')),
             lane("gte-reranker-modernbert-base-ane", "enabled", 'e'),
             lane("unrelated-model-cuda", "enabled", 'f'),
         ],
@@ -608,7 +631,7 @@ fn sample_response(sample: &str) -> Value {
 }
 
 #[test]
-fn the_real_mac_list_pins_metal_and_both_samples_match_their_checksums() {
+fn the_unmarked_mac_list_is_unavailable_and_both_samples_match_their_checksums() {
     use sha2::{Digest, Sha256};
     let samples = [
         ("macos-models-catalog.json", CATALOG_SAMPLE),
@@ -622,13 +645,7 @@ fn the_real_mac_list_pins_metal_and_both_samples_match_their_checksums() {
         sums,
         include_str!("../../../testdata/synapse-models-list-v1/SHA256SUMS")
     );
-    let pinned = pin(sample_response(LIST_SAMPLE)).unwrap().unwrap();
-    assert_eq!(pinned.lane, METAL);
-    assert_eq!(
-        pinned.fingerprint,
-        "f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d"
-    );
-    assert_eq!(pinned.table_epoch, 2);
+    assert_eq!(pin(sample_response(LIST_SAMPLE)), Ok(None));
 }
 
 fn reranker_entry(reply: &mut Value) -> &mut Value {
@@ -666,7 +683,7 @@ async fn no_gpu_diagnostics_log_ordered_reasons_once_and_when_they_change() {
         rerank: Reranker::Synapse(module.into()),
         ..Settings::default()
     };
-    let client = Modules::with_lanes(module, vec![]);
+    let client = Modules::with_lanes(module, vec![marked(lane(METAL, "disabled", 'a'))]);
     let output = crate::test_log::capture();
     for (delay, reason) in [
         (0, "device_below_floor"),
@@ -718,7 +735,7 @@ async fn the_diagnostic_reports_the_runnable_lanes_self_check_state() {
         rerank: Reranker::Synapse(module.into()),
         ..Settings::default()
     };
-    let client = Modules::with_lanes(module, vec![]);
+    let client = Modules::with_lanes(module, vec![marked(lane(METAL, "disabled", 'a'))]);
     *client.details.lock().unwrap() = Ok(sample_response(CATALOG_SAMPLE));
     let output = crate::test_log::capture();
     let answer = session
@@ -768,7 +785,7 @@ async fn unavailable_diagnostics_leave_the_general_fallback_in_place() {
             rerank: Reranker::Synapse(module.into()),
             ..Settings::default()
         };
-        let mut client = Modules::with_lanes(module, vec![]);
+        let mut client = Modules::with_lanes(module, vec![marked(lane(METAL, "disabled", 'a'))]);
         *client.details.get_mut().unwrap() = reply;
         client.details_delay = delay;
         let output = crate::test_log::capture();
@@ -821,9 +838,16 @@ async fn the_next_search_repins_when_its_lane_stops_serving() {
         .unwrap();
     assert!(zebra_first(&answer), "{answer}");
 
-    *client.lanes.lock().unwrap() = vec![lane(METAL, "disabled", 'a'), lane(CUDA, "enabled", 'b')];
+    *client.lanes.lock().unwrap() = vec![
+        lane(METAL, "disabled", 'a'),
+        marked(lane(CUDA, "enabled", 'b')),
+    ];
     // The fresh pin is still used for one request; Synapse refuses it. The
     // next search re-lists immediately and uses the newly admitted lane.
+    client.score_steps([ScoreStep::Reply(
+        0,
+        json!({"error": {"code": "model_not_installed"}}),
+    )]);
     let answer = session
         .tool(&client, &settings, "ctx_search", &search)
         .await
@@ -834,7 +858,16 @@ async fn the_next_search_repins_when_its_lane_stops_serving() {
         .await
         .unwrap();
     assert!(zebra_first(&answer), "{answer}");
-    assert_eq!(client.scored_models(), [METAL, METAL, CUDA]);
+    client.score_steps([ScoreStep::Reply(
+        0,
+        json!({"error": {"code": "catalog_changed"}}),
+    )]);
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &search)
+        .await
+        .unwrap();
+    assert!(!zebra_first(&answer), "{answer}");
+    assert_eq!(client.scored_models(), [METAL, METAL, CUDA, CUDA]);
     assert_eq!(
         client.calls(),
         calls_to(
@@ -844,6 +877,7 @@ async fn the_next_search_repins_when_its_lane_stops_serving() {
                 "rerank.score",
                 "rerank.score",
                 "models.list",
+                "rerank.score",
                 "rerank.score"
             ]
         )

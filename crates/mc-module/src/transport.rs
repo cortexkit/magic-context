@@ -1533,6 +1533,7 @@ mod synapse_timing_tests {
         // The pin comes from a listing, as in production: its lane is private.
         let pin: Pinned = rerank::pin(serde_json::json!({"result": {"table_epoch": 7, "models": [{
             "model_id": "gte-reranker-modernbert-base-metal",
+            "default_for_task": "rerank",
             "serving_admission": "enabled",
             "fingerprints": ["f".repeat(64)],
         }]}}))

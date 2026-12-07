@@ -48,21 +48,22 @@ fn absent() -> Result<Value, String> {
 
 fn catalog() -> Result<Value, String> {
     Ok(json!({"result": {"table_epoch": 7, "models": [
-        {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": "enabled", "fingerprints": ["a".repeat(64)]}
+        {"model_id": "gte-reranker-modernbert-base-metal", "default_for_task": "rerank", "serving_admission": "enabled", "fingerprints": ["a".repeat(64)]}
     ]}}))
 }
 
-fn lane_catalog(metal: bool, vulkan: bool, fingerprint: Value) -> Result<Value, String> {
-    let admission = |enabled| if enabled { "enabled" } else { "disabled" };
-    Ok(json!({"result": {"table_epoch": 8, "models": [
-        {"model_id": "gte-reranker-modernbert-base-vulkan", "serving_admission": admission(vulkan), "fingerprints": fingerprint},
-        {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": admission(metal), "fingerprints": ["b".repeat(64)]},
-        {"model_id": "gte-reranker-modernbert-base-cuda", "serving_admission": "enabled", "fingerprints": ["c".repeat(64)]}
-    ]}}))
+fn lane_catalog(marked: usize, vulkan_fingerprint: Value) -> Result<Value, String> {
+    let mut models = [
+        json!({"model_id": "gte-reranker-modernbert-base-vulkan", "serving_admission": "enabled", "fingerprints": vulkan_fingerprint}),
+        json!({"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": "enabled", "fingerprints": ["b".repeat(64)]}),
+        json!({"model_id": "gte-reranker-modernbert-base-cuda", "serving_admission": "enabled", "fingerprints": ["c".repeat(64)]}),
+    ];
+    models[marked]["default_for_task"] = json!("rerank");
+    Ok(json!({"result": {"table_epoch": 8, "models": models}}))
 }
 
 #[tokio::test(start_paused = true)]
-async fn lane_order_applies_when_the_previous_lane_is_no_longer_admitted() {
+async fn refresh_uses_the_mark_even_when_the_earlier_lane_is_still_admitted() {
     let cache = SynapseCatalog::new();
     assert_eq!(
         cache.pin(std::future::ready(catalog())).await.unwrap().lane,
@@ -70,25 +71,21 @@ async fn lane_order_applies_when_the_previous_lane_is_no_longer_admitted() {
     );
     tokio::time::advance(PIN_REUSE).await;
     let pin = cache
-        .pin(std::future::ready(lane_catalog(
-            false,
-            true,
-            json!(["a".repeat(64)]),
-        )))
+        .pin(std::future::ready(lane_catalog(2, json!(["a".repeat(64)]))))
         .await
         .unwrap();
     assert_eq!(pin.lane, "gte-reranker-modernbert-base-cuda");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_forgotten_lane_is_no_longer_preferred_and_a_kept_lane_must_validate() {
+async fn the_marked_lane_must_validate_after_either_expiry_or_invalidation() {
     for forgotten in [false, true] {
         let cache = SynapseCatalog::new();
         let client = FakeSynapse::new([
             Ok(json!({"result": {"table_epoch": 7, "models": [
-                {"model_id": "gte-reranker-modernbert-base-vulkan", "serving_admission": "enabled", "fingerprints": ["a".repeat(64)]}
+                {"model_id": "gte-reranker-modernbert-base-vulkan", "default_for_task": "rerank", "serving_admission": "enabled", "fingerprints": ["a".repeat(64)]}
             ]}})),
-            lane_catalog(true, true, json!(["a".repeat(64), "b".repeat(64)])),
+            lane_catalog(0, json!(["a".repeat(64), "b".repeat(64)])),
         ]);
         assert_eq!(
             cache.pin(client.call("models.list")).await.unwrap().lane,
@@ -96,17 +93,13 @@ async fn a_forgotten_lane_is_no_longer_preferred_and_a_kept_lane_must_validate()
         );
         if forgotten {
             cache.forget();
-            assert_eq!(
-                cache.pin(client.call("models.list")).await.unwrap().lane,
-                "gte-reranker-modernbert-base-metal"
-            );
         } else {
             tokio::time::advance(PIN_REUSE).await;
-            assert_eq!(
-                cache.pin(client.call("models.list")).await,
-                Err(PinFailure::Failed(Skipped("catalog_validation".into())))
-            );
         }
+        assert_eq!(
+            cache.pin(client.call("models.list")).await,
+            Err(PinFailure::Failed(Skipped("catalog_validation".into())))
+        );
     }
 }
 
@@ -376,7 +369,7 @@ fn a_module_is_logged_once_per_change_of_state() {
 
 fn catalog_with(fingerprint: char) -> Result<Value, String> {
     Ok(json!({"result": {"table_epoch": 7, "models": [
-        {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": "enabled", "fingerprints": [fingerprint.to_string().repeat(64)]}
+        {"model_id": "gte-reranker-modernbert-base-metal", "default_for_task": "rerank", "serving_admission": "enabled", "fingerprints": [fingerprint.to_string().repeat(64)]}
     ]}}))
 }
 
@@ -494,7 +487,10 @@ async fn a_forgotten_pin_is_asked_for_again_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn a_catalog_logs_each_new_reason_it_has_no_admitted_lane() {
-    let empty = Ok(json!({"result": {"table_epoch": 7, "models": []}}));
+    let unadmitted = Ok(json!({"result": {"table_epoch": 7, "models": [{
+        "model_id": "gte-reranker-modernbert-base-metal", "default_for_task": "rerank",
+        "serving_admission": "disabled"
+    }]}}));
     let details = |install_state, backends| {
         std::future::ready(Ok(json!({"result": {"models": [{
             "id": "gte-reranker-modernbert-base", "install_state": install_state, "backends": backends,
@@ -502,12 +498,12 @@ async fn a_catalog_logs_each_new_reason_it_has_no_admitted_lane() {
     };
     let cache = SynapseCatalog::new();
     let client = FakeSynapse::new([
-        empty.clone(),
-        empty.clone(),
-        empty.clone(),
-        empty.clone(),
+        unadmitted.clone(),
+        unadmitted.clone(),
+        unadmitted.clone(),
+        unadmitted.clone(),
         catalog(),
-        empty,
+        unadmitted,
     ]);
     let output = crate::test_log::capture();
     let states = [

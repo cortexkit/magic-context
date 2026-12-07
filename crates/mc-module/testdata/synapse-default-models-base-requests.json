@@ -1,0 +1,60 @@
+{
+  "embed.batch": [
+    {
+      "allow_equivalent": false,
+      "items": [
+        {
+          "content_sha256": "ceae2fed6c503463dfe2264045ecfa48a9164505548a0b4e071bd60fb44aabf0",
+          "id": "item:0",
+          "text": "The parser handles quoted text in the parser module."
+        },
+        {
+          "content_sha256": "7a982428323af7cc5d9bf0df6d2d090a5a9c2a2df272028893f5e84aadcbfa76",
+          "id": "item:1",
+          "text": "Zebra: quotes stay as written."
+        }
+      ],
+      "model": "qwen3-embedding-0.6b-metal",
+      "purpose": "passage",
+      "request_key": "6d306c1c3322d74d6c00d06355bf59a2b67b6f12ee47c1f5b8a79ba489dabfc2",
+      "required_epoch": 2,
+      "required_fingerprint": "62b20d3a03d6e17a6022925dc3c5da4766bc89b1e11233d8c5c10d146871b37c"
+    }
+  ],
+  "embed.query": [
+    {
+      "allow_equivalent": false,
+      "deadline_ms": 5000,
+      "id": "query",
+      "model": "qwen3-embedding-0.6b-metal",
+      "purpose": "query",
+      "required_epoch": 2,
+      "required_fingerprint": "62b20d3a03d6e17a6022925dc3c5da4766bc89b1e11233d8c5c10d146871b37c",
+      "text": "Instruct: Given a question about a software project, retrieve the saved memories and conversation history that answer it\nQuery: how does the parser treat quoted text"
+    }
+  ],
+  "embed_models.list": [
+    {}
+  ],
+  "rerank.score": [
+    {
+      "allow_equivalent": false,
+      "candidates": [
+        "memory 1 test-project\nThe parser handles quoted text in the parser module.\nThe parser handles quoted text in the parser module.",
+        "memory 2 test-project\nZebra: quotes stay as written.\nZebra: quotes stay as written."
+      ],
+      "deadline_ms": 1500,
+      "max_queue_ms": 100,
+      "model": "gte-reranker-modernbert-base-metal",
+      "query": "how does the parser treat quoted text",
+      "required_fingerprint": "f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d"
+    }
+  ],
+  "rerank_models.list": [
+    {}
+  ],
+  "stored_model_ids": [
+    "synapse:v1:26911d52c887477b04731c80b48420d8d7d3b136f033841eba6611b3fd174779",
+    "synapse:v1:26911d52c887477b04731c80b48420d8d7d3b136f033841eba6611b3fd174779"
+  ]
+}

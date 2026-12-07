@@ -1,0 +1,5 @@
+{
+  "name": "one-pair-installed",
+  "request": {"method":"models.list","params":{}},
+  "response": {"result":{"alias_rows":[],"models":[{"certified":false,"default_for_task":"embed","device_class":"metal","dtype":"f16","fingerprints":["471684f94ff4cd408c35e93441c8a1d95907fa684f852893835171f9db22c126"],"inline_budget":{"max_items":64,"max_tokens":8192},"max_tokens":8192,"max_tokens_source":"catalog_unloaded","model_id":"gte-modernbert-base-metal","recommended_batch":{"rows":8,"token_budget":3072},"self_check":{"checked_at_ms":null,"reason":null,"state":"pending"},"serving_admission":"enabled","state":"unloaded"},{"certified":false,"default_for_task":"rerank","device_class":"metal","dtype":"f32","fingerprints":["f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d"],"inline_budget":{"max_items":64,"max_tokens":8192},"max_tokens":8192,"max_tokens_source":"catalog_unloaded","model_id":"gte-reranker-modernbert-base-metal","recommended_batch":{"rows":8,"token_budget":3072},"self_check":{"checked_at_ms":null,"reason":null,"state":"pending"},"serving_admission":"enabled","state":"unloaded"}],"module_generation":1,"table_epoch":2}}
+}

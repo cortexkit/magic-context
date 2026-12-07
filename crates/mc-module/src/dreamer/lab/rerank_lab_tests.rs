@@ -1,6 +1,8 @@
 use super::*;
 use crate::search::rerank;
 
+const METAL: &str = "gte-reranker-modernbert-base-metal";
+
 #[tokio::test]
 async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
     const QUERY: &str = "How does sharedterm work here?";
@@ -41,7 +43,7 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
                         "{timeout:?}"
                     );
                     return Ok(
-                        json!({"result":{"table_epoch":7,"models":[{"model_id":CUDA,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":CUDA,"default_for_task":"rerank","serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
                 }
                 assert_eq!(method, "rerank.score");
@@ -171,7 +173,6 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
 
 #[tokio::test]
 async fn lab_scores_people_then_summaries_before_the_shared_deadline_cuts_commits() {
-    use crate::search::rerank;
     use tokio::time::{self, Duration};
     const QUERY: &str = "How does sharedterm work here?";
     let fixture = Fixture::new();
@@ -192,7 +193,7 @@ async fn lab_scores_people_then_summaries_before_the_shared_deadline_cuts_commit
                 let fingerprint = "d".repeat(64);
                 if method == "models.list" {
                     return Ok(
-                        json!({"result":{"table_epoch":7,"models":[{"model_id":format!("{}-metal", rerank::MODEL),"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":METAL,"default_for_task":"rerank","serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
                 }
                 let docs = input["candidates"].as_array().unwrap();
@@ -265,7 +266,7 @@ async fn lab_scores_the_budget_cut_without_a_skip_and_caps_the_retry_queue() {
                 let fingerprint = "a".repeat(64);
                 if method == "models.list" {
                     return Ok(
-                        json!({"result": {"table_epoch": 1, "models": [{"model_id": format!("{}-metal", rerank::MODEL), "fingerprints": [fingerprint], "serving_admission": "enabled"}]}}),
+                        json!({"result": {"table_epoch": 1, "models": [{"model_id": METAL, "default_for_task": "rerank", "fingerprints": [fingerprint], "serving_admission": "enabled"}]}}),
                     );
                 }
                 assert_eq!(method, "rerank.score");
@@ -348,7 +349,7 @@ async fn confirmation_evidence_uses_the_same_prose_reranker_and_log() {
                 let fingerprint = "b".repeat(64);
                 if method == "models.list" {
                     return Ok(
-                        json!({"result":{"table_epoch":7,"models":[{"model_id":"gte-reranker-modernbert-base-metal","serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":METAL,"default_for_task":"rerank","serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
                 }
                 assert_eq!(method, "rerank.score");

@@ -745,7 +745,7 @@
           "type": "string",
           "default": "",
           "title": "Embedding model",
-          "description": "The embedding model; empty uses the provider's default.",
+          "description": "With the Local AI Engine, an empty embedding model uses the computer's default model for this task.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1167,7 +1167,7 @@
           "type": "string",
           "default": "",
           "title": "Reranker model",
-          "description": "The hosted reranker's model.",
+          "description": "This model applies only to hosted reranking; the Local AI Engine always uses the computer's default model for this task.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [

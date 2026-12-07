@@ -4,11 +4,11 @@
 //! Synapse serves each embedding model on one lane per GPU backend:
 //! `<model>-ane` and `<model>-metal` on Apple, `<model>-cuda` and
 //! `<model>-vulkan` on Linux and Windows. Each lane has its own fingerprint,
-//! and vectors from two lanes live in different spaces. So ck-mc uses one
-//! lane: from `models.list`, the first of the model's lanes whose
-//! `serving_admission` is `enabled`, in that order, and it pins that lane's
-//! fingerprint. The gate is `serving_admission`, not `certified`, for the
-//! reason the reranker gives ([`crate::search::rerank::pin`]).
+//! and vectors from two lanes live in different spaces. With no model set,
+//! ck-mc pins the lane marked `default_for_task: "embed"` in `models.list`.
+//! For a configured model, it chooses the first enabled lane in the order
+//! above. The gate is `serving_admission`, not `certified`, for the reason
+//! the reranker gives ([`crate::search::rerank::pin`]).
 //!
 //! The lane is part of the vectors' identity: `synapse:v1:` and the SHA-256
 //! of the stable JSON of `{fingerprint, model}`, the formula 0.49 used, with
@@ -24,7 +24,7 @@
 //! (`sequence_too_long`) instead of cutting it.
 //!
 //! When no lane serves (no Synapse module, no supported GPU, the model not
-//! downloaded, or no lane of the model admits requests), search uses words
+//! downloaded, no default marked, or no lane admits requests), search uses words
 //! only. The cause is logged once, and again when it changes, with what fixes
 //! it. ck-mc never downloads a model. While no lane serves, the catalog is
 //! listed again at most once a minute.
@@ -50,10 +50,6 @@ use super::SearchFailure;
 use crate::client::RunnerClient;
 use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 
-/// The model a Synapse provider embeds with when `embedding.model` names
-/// none, or names one the module's catalog doesn't list. Synapse's own
-/// default is a different model, so every request names the model.
-pub const DEFAULT_MODEL: &str = "qwen3-embedding-0.6b";
 /// A model's lane suffixes, in the order ck-mc prefers them.
 pub const LANE_ORDER: [&str; 4] = ["ane", "metal", "cuda", "vulkan"];
 /// What a search query is prefixed with, for both Synapse embedding models.
@@ -88,7 +84,9 @@ const JOB_LIMIT: Duration = Duration::from_secs(5 * 60);
 const PENDING: &str = "synapse:v1:pending";
 /// Refusals that mean the pinned lane no longer serves the fingerprint it
 /// was pinned with, so the lanes are listed again.
-const LANE_GONE: [&str; 7] = [
+const LANE_GONE: [&str; 9] = [
+    "catalog_changed",
+    "epoch_mismatch",
     "substitution_rejected",
     "fingerprint_mismatch",
     "migration_required",
@@ -176,8 +174,8 @@ struct Choice {
     cause: Option<Cause>,
     /// The identity of the lane pinned last, so a new lane is logged once.
     last: Option<String>,
-    /// Whether the log says that the configured model isn't in the catalog.
-    ignored_logged: bool,
+    /// Whether the configured model has already been reported missing.
+    missing_logged: bool,
     /// A diagnostic belongs to this choice, not to the caller that found it.
     diagnostic: Option<tokio::task::JoinHandle<()>>,
     /// The last lookup's actual start. Skip another lookup within a minute.
@@ -276,18 +274,19 @@ impl Link {
                 return Err(reason);
             }
         };
-        let (chosen, ignored) = choose(&catalog, model);
+        let Some(rows) = catalog["models"]
+            .as_array()
+            .or_else(|| catalog["entries"].as_array())
+        else {
+            self.with_choice(module, model, |choice| {
+                choice.unavailable = Some(SearchFailure::Failed);
+            });
+            return Err(SearchFailure::Failed);
+        };
+        let chosen = choose(rows, catalog["table_epoch"].as_i64(), model);
         self.with_choice(module, model, |choice| {
-            if ignored && !std::mem::replace(&mut choice.ignored_logged, true) {
-                tracing::info!(
-                    ?model,
-                    %module,
-                    fallback_model = %DEFAULT_MODEL,
-                    "ck-mc: embedding.model is not an embedding model listed by the Synapse module; using the default instead"
-                );
-            }
             match chosen {
-                Some(lane) => {
+                Ok(lane) => {
                     let identity = lane.identity();
                     match choice.last.replace(identity.clone()) {
                         Some(last) if last != identity => tracing::info!(
@@ -306,14 +305,29 @@ impl Link {
                     choice.unavailable = None;
                     Ok(lane)
                 }
-                None => {
-                    let reason = if catalog["models"].is_array() || catalog["entries"].is_array() {
-                        SearchFailure::Unavailable
-                    } else {
-                        SearchFailure::Failed
-                    };
+                Err(unavailable) => {
+                    let reason = SearchFailure::Unavailable;
                     choice.unavailable = Some(reason);
-                    self.diagnose(module, model, choice);
+                    match unavailable {
+                        Missing::Configured => {
+                            let cause = Cause::ConfiguredNotInstalled(model.to_owned());
+                            if std::mem::replace(&mut choice.missing_logged, true) {
+                                choice.cause = Some(cause);
+                            } else {
+                                choice.record(module, cause);
+                            }
+                        }
+                        Missing::Default => {
+                            let cause = if catalog_diagnostics::unmarked(rows) {
+                                catalog_diagnostics::report_unmarked(module);
+                                Cause::Unmarked
+                            } else {
+                                Cause::NoDefault
+                            };
+                            choice.record(module, cause);
+                        }
+                        Missing::Unadmitted(family) => self.diagnose(module, model, family, choice),
+                    }
                     Err(reason)
                 }
             }
@@ -323,7 +337,7 @@ impl Link {
     /// Lookup the cause without holding up a word-only search. The choice
     /// owns the task and aborts it on drop; the task must not keep the link
     /// alive or log after a newer list or pin supersedes its result.
-    fn diagnose(self: &Arc<Self>, module: &str, model: &str, choice: &mut Choice) {
+    fn diagnose(self: &Arc<Self>, module: &str, model: &str, family: &str, choice: &mut Choice) {
         if choice
             .diagnostic
             .as_ref()
@@ -335,13 +349,13 @@ impl Link {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            choice.record(module, Cause::NoLane(model.to_owned(), None));
+            choice.record(module, Cause::NoLane(family.to_owned(), None));
             return;
         };
         let link = Arc::downgrade(self);
         let call = Arc::clone(&self.call);
         let listed = choice.listed;
-        let (module, model) = (module.to_owned(), model.to_owned());
+        let (module, model, family) = (module.to_owned(), model.to_owned(), family.to_owned());
         choice.diagnostic = Some(runtime.spawn(async move {
             let started = Instant::now();
             if let Some(link) = link.upgrade() {
@@ -357,14 +371,14 @@ impl Link {
                         .await
                 },
                 started + CATALOG_DEADLINE,
-                &model,
+                &family,
                 &LANE_ORDER,
             )
             .await;
             if let Some(link) = link.upgrade() {
                 let cause = match diagnostic {
-                    DiagnosticCause::General(state) => Cause::NoLane(model.clone(), state),
-                    DiagnosticCause::NotInstalled => Cause::NotInstalled(model.clone()),
+                    DiagnosticCause::General(state) => Cause::NoLane(family, state),
+                    DiagnosticCause::NotInstalled => Cause::NotInstalled(family),
                     DiagnosticCause::NoBackend(reasons) => Cause::NoBackend(Some(reasons)),
                 };
                 link.with_choice(&module, &model, |choice| {
@@ -381,27 +395,27 @@ impl Link {
     /// again a minute from now.
     fn forget(&self, module: &str, model: &str, lane: &Lane, code: &str, cause: Option<Cause>) {
         self.with_choice(module, model, |choice| {
-            let pinned = choice.lane.as_ref() == Some(lane);
-            if pinned {
-                choice.lane = None;
-                choice.unavailable = Some(if cause.is_some() {
-                    SearchFailure::Unavailable
-                } else {
-                    SearchFailure::Failed
-                });
+            // A late refusal from a previous lane must not delay a newer pin.
+            if choice.lane.as_ref() != Some(lane) {
+                return;
             }
+            choice.lane = None;
+            choice.unavailable = Some(if cause.is_some() {
+                SearchFailure::Unavailable
+            } else {
+                SearchFailure::Failed
+            });
             match cause {
                 Some(cause) => {
                     choice.listed = Some(Instant::now());
                     choice.record(module, cause);
                 }
-                None if pinned => tracing::info!(
+                None => tracing::info!(
                     lane_id = %lane.id,
                     %module,
                     %code,
                     "ck-mc: a Synapse lane no longer serves its fingerprint; listing the module's lanes again"
                 ),
-                None => {}
             }
         });
     }
@@ -688,6 +702,10 @@ enum Cause {
     NoBackend(Option<String>),
     /// `model_not_installed`: the model was never downloaded.
     NotInstalled(String),
+    /// An explicit `embedding.model` does not appear in the serving catalog.
+    ConfiguredNotInstalled(String),
+    NoDefault,
+    Unmarked,
     /// The catalog lists no lane of the model that admits requests.
     NoLane(String, Option<String>),
 }
@@ -706,13 +724,6 @@ impl Cause {
 
     /// Log the cause with what fixes it.
     fn log(&self, module: &str) {
-        let size = |model: &str| {
-            if model == DEFAULT_MODEL {
-                " (about 1.2 GB)"
-            } else {
-                ""
-            }
-        };
         match self {
             Self::NoModule => tracing::info!(
                 %module,
@@ -726,13 +737,21 @@ impl Cause {
             Self::NotInstalled(model) => tracing::info!(
                 %module,
                 %model,
-                download_size = %size(model),
                 "ck-mc: semantic search is off: the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download`"
             ),
+            Self::ConfiguredNotInstalled(model) => tracing::info!(
+                %module,
+                %model,
+                "ck-mc: the configured embedding model is not installed on the Synapse module, so search uses words only"
+            ),
+            Self::NoDefault => tracing::info!(
+                %module,
+                "ck-mc: the Synapse module lists no default embedding model, so search uses words only"
+            ),
+            Self::Unmarked => {} // Logged once per module across both tasks.
             Self::NoLane(model, state) => tracing::info!(
                 %module,
                 %model,
-                download_size = %size(model),
                 self_check = state.as_deref(),
                 "ck-mc: semantic search is off: the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
@@ -753,9 +772,9 @@ impl Choice {
 /// One lane of a model, as the catalog lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Lane {
-    /// The lane's id in the catalog, such as `qwen3-embedding-0.6b-ane`.
+    /// The lane's exact id in the catalog.
     id: String,
-    /// The model the lane serves, such as `qwen3-embedding-0.6b`.
+    /// The model family the lane serves, for diagnostics.
     model: String,
     fingerprint: String,
     /// The catalog's table epoch, sent as `required_epoch` when known.
@@ -865,42 +884,49 @@ fn identity(model: &str, fingerprint: &str) -> String {
     format!("synapse:v1:{:x}", Sha256::digest(stable.as_bytes()))
 }
 
-/// The lane to use from a `models.list` body, and whether `configured`
-/// was set aside because the catalog
-/// doesn't list it (the default model is used in its place).
-fn choose(catalog: &Value, configured: &str) -> (Option<Lane>, bool) {
-    let rows = catalog["models"]
-        .as_array()
-        .or_else(|| catalog["entries"].as_array())
-        .map_or(&[][..], Vec::as_slice);
-    let id = |row: &Value| {
+#[derive(Debug, PartialEq, Eq)]
+enum Missing<'a> {
+    Configured,
+    Default,
+    Unadmitted(&'a str),
+}
+
+fn choose<'a>(
+    rows: &'a [Value],
+    epoch: Option<i64>,
+    configured: &'a str,
+) -> Result<Lane, Missing<'a>> {
+    fn id(row: &Value) -> &str {
         row.get("model_id")
             .or_else(|| row.get("model"))
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_owned()
-    };
-    // The model's lane rows, in the order lanes are preferred.
-    let lanes = |model: &str| -> Vec<(String, &Value)> {
-        let mut found = Vec::new();
-        for suffix in LANE_ORDER {
-            let lane = format!("{model}-{suffix}");
-            for row in rows.iter().filter(|row| id(row) == lane) {
-                found.push((lane.clone(), row));
+    }
+    if configured.is_empty() {
+        let row = catalog_diagnostics::default_row(rows, "embed").ok_or(Missing::Default)?;
+        let lane = id(row);
+        if lane.is_empty() {
+            return Err(Missing::Default);
+        }
+        let family = catalog_diagnostics::model_family(lane, &LANE_ORDER);
+        return Lane::admitted(row, lane, family, epoch).ok_or(Missing::Unadmitted(family));
+    }
+    // An explicit model keeps its backend preference, independent of marks.
+    let mut found = false;
+    for suffix in LANE_ORDER {
+        let lane = format!("{configured}-{suffix}");
+        for row in rows.iter().filter(|row| id(row) == lane) {
+            found = true;
+            if let Some(admitted) = Lane::admitted(row, &lane, configured, epoch) {
+                return Ok(admitted);
             }
         }
-        found
-    };
-    let (model, ignored) = if lanes(configured).is_empty() {
-        (DEFAULT_MODEL, configured != DEFAULT_MODEL)
+    }
+    Err(if found {
+        Missing::Unadmitted(configured)
     } else {
-        (configured, false)
-    };
-    let epoch = catalog["table_epoch"].as_i64();
-    let lane = lanes(model)
-        .iter()
-        .find_map(|(lane, row)| Lane::admitted(row, lane, model, epoch));
-    (lane, ignored)
+        Missing::Configured
+    })
 }
 
 /// A reply's body: its `result` member when it has one, with any `payload`
@@ -1028,7 +1054,7 @@ impl Failure {
 pub struct Synapse {
     /// The Synapse module id: `synapse`, or the user's `embedding.module`.
     module: String,
-    /// The model `embedding.model` names, or [`DEFAULT_MODEL`].
+    /// The model `embedding.model` names; empty uses the catalog's task default.
     model: String,
     /// `embedding.max_input_tokens`: the size history is chunked to.
     max_input_tokens: Option<u64>,

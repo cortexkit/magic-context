@@ -1,10 +1,42 @@
 //! Explain why a successful `models.list` has no admitted lane, using the
 //! same module's `models.catalog`.
 
+use std::collections::HashSet;
 use std::future::Future;
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::Value;
 use tokio::time::Instant;
+
+/// A task default names one lane, not a model family or a backend preference.
+pub(crate) fn default_row<'a>(rows: &'a [Value], task: &str) -> Option<&'a Value> {
+    let mut defaults = rows.iter().filter(|row| row["default_for_task"] == task);
+    let row = defaults.next()?;
+    defaults.next().is_none().then_some(row)
+}
+
+/// An empty catalog does not say whether the engine supports default marks.
+pub(crate) fn unmarked(rows: &[Value]) -> bool {
+    !rows.is_empty() && rows.iter().all(|row| !row["default_for_task"].is_string())
+}
+
+pub(crate) fn report_unmarked(module: &str) {
+    static LOGGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    if LOGGED
+        .lock()
+        .expect("Synapse default log")
+        .insert(module.to_owned())
+    {
+        tracing::info!(%module, "ck-mc: the Synapse module does not mark default models");
+    }
+}
+
+/// `models.catalog` diagnostics use a model family ID, not a serving lane ID.
+pub(crate) fn model_family<'a>(lane: &'a str, backends: &[&str]) -> &'a str {
+    lane.rsplit_once('-')
+        .filter(|(_, suffix)| backends.contains(suffix))
+        .map_or(lane, |(family, _)| family)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// The reason a wanted model has no admitted lane.

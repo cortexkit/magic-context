@@ -1,0 +1,5 @@
+{
+  "name": "nothing-installed",
+  "request": {"method":"models.list","params":{}},
+  "response": {"result":{"alias_rows":[],"models":[],"module_generation":1,"table_epoch":2}}
+}

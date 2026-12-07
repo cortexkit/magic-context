@@ -140,7 +140,7 @@ impl Provider {
                     .and_then(crate::search::rerank::module_id)
                     .unwrap_or(crate::search::rerank::SYNAPSE_MODULE)
                     .to_owned(),
-                text(&merged, "model").unwrap_or_else(|| synapse::DEFAULT_MODEL.to_owned()),
+                text(&merged, "model").unwrap_or_default(),
                 crate::config::integer(&merged["max_input_tokens"]).filter(|n| *n > 0),
                 FETCH_TIMEOUT,
                 QUERY_EMBEDDING_TIMEOUT,
