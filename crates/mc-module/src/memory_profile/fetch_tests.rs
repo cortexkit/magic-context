@@ -335,11 +335,10 @@ async fn a_parent_comes_from_the_compiled_packs_then_from_the_packs_sent_along()
         .unwrap();
     assert_eq!(held.chain[0].env["version"], "1.3.0");
     assert!(held.profile.is_some());
-    let parent = loader.held(base.id()).expect("the parent is held too");
-    assert!(
-        parent.profile.is_none(),
-        "an abstract pack is only a parent"
-    );
+    // The parent's own part is held too. Here it is only a parent, so no
+    // chain is assembled for it.
+    assert!(loader.holds_own(base.id()), "the parent is held too");
+    assert!(loader.held(base.id()).is_none());
 
     // Without it in the closure the pack names its parent and the range.
     let fresh: Arc<Loader> = Arc::default();
@@ -494,10 +493,13 @@ async fn a_caller_waits_no_longer_than_its_deadline() {
     assert_eq!(start.elapsed(), Duration::from_secs(2));
 }
 
+/// Own parts and chains count together towards the limit. A pack built on
+/// the compiled base holds two entries: its own part and its chain, which
+/// keeps the part in memory while it is held.
 #[tokio::test(start_paused = true)]
 async fn the_least_recently_used_pack_goes_first_but_never_one_in_use() {
     let loader = loader();
-    let packs: Vec<Built> = (0..=MAX_HELD)
+    let packs: Vec<Built> = (0..=MAX_HELD / 2)
         .map(|i| legal(|env| env["version"] = json!(format!("1.0.{i}"))))
         .collect();
     let fake = Fake::serving(&packs.iter().collect::<Vec<_>>());
@@ -505,10 +507,14 @@ async fn the_least_recently_used_pack_goes_first_but_never_one_in_use() {
     for pack in &packs[1..] {
         load(&loader, &fake, pack, &[]).await.unwrap();
     }
+    assert_eq!(loader.lock().held.len(), MAX_HELD);
     assert!(loader.held(packs[0].id()).is_some(), "in use, so kept");
+    assert!(loader.holds_own(packs[0].id()), "kept with its chain");
     assert!(loader.held(packs[1].id()).is_none(), "least recently used");
+    assert!(!loader.holds_own(packs[1].id()));
     for pack in &packs[2..] {
         assert!(loader.held(pack.id()).is_some(), "{}", pack.id().version);
+        assert!(loader.holds_own(pack.id()), "{}", pack.id().version);
     }
     drop(in_use);
 }

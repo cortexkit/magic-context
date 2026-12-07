@@ -518,15 +518,16 @@ async fn a_request_is_refused_whole_before_anything_is_read_or_remembered() {
     }
 }
 
-/// How many packs the loader holds.
+/// How many own parts and chains the loader holds.
 fn held_count(loader: &Loader) -> usize {
     loader.lock().held.len()
 }
 
-#[tokio::test(start_paused = true)]
-async fn once_the_requests_that_held_packs_end_no_more_than_the_limit_stay_held() {
-    // Ten requests at once, each checking 32 distinct packs: while they
-    // answer, every pack a request holds counts as in use.
+/// Ten requests at once, each checking 32 distinct packs, the first `leave`
+/// of them stopping after `after`: while they answer, every own part and
+/// chain a request holds counts as in use; once they end, no more than the
+/// limit stays held, own parts and chains together.
+async fn ten_requests_of_thirty_two(leave: usize, after: Duration) -> usize {
     let packs: Vec<Built> = (0..10 * consumer::MAX_PACKAGES)
         .map(|i| legal(|env| env["version"] = json!(format!("1.{}.{}", i / 32, i % 32))))
         .collect();
@@ -549,10 +550,18 @@ async fn once_the_requests_that_held_packs_end_no_more_than_the_limit_stay_held(
             })
         })
         .collect();
-    for request in requests {
+    tokio::time::sleep(after).await;
+    let mut answered = 0;
+    for (at, request) in requests.into_iter().enumerate() {
+        if at < leave {
+            request.abort();
+            continue;
+        }
         let answer = request.await.unwrap().unwrap();
         assert_eq!(answer["ok"], true, "{answer}");
+        answered += 1;
     }
+    tokio::task::yield_now().await;
     assert!(
         held_count(&loader) <= MAX_HELD,
         "{} held right after the last request",
@@ -560,6 +569,19 @@ async fn once_the_requests_that_held_packs_end_no_more_than_the_limit_stay_held(
     );
     tokio::time::sleep(Duration::from_secs(3600)).await;
     assert!(held_count(&loader) <= MAX_HELD);
+    assert_eq!(counts(&loader).0, 0);
+    answered
+}
+
+#[tokio::test(start_paused = true)]
+async fn once_the_requests_that_held_packs_end_no_more_than_the_limit_stay_held() {
+    assert_eq!(ten_requests_of_thirty_two(0, Duration::ZERO).await, 10);
+    for (leave, after) in [(5, 200), (10, 200), (10, 1)] {
+        assert_eq!(
+            ten_requests_of_thirty_two(leave, Duration::from_millis(after)).await,
+            10 - leave
+        );
+    }
 }
 
 #[test]

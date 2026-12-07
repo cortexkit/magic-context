@@ -9,27 +9,33 @@
 //! compiled packs go through), every file's size and hash, the texts that
 //! become prompt text, and every constructor that later reads the pack (the
 //! summarizer's prompts with its calibration corpus, the nightly tasks'
-//! prompts, the category list). Entorhinal checks too; the module checks
-//! again because these bytes are sent to models as instructions.
+//! prompts). Entorhinal checks too; the module checks again because these
+//! bytes are sent to models as instructions.
 //!
-//! A pack is held whole or not at all: a load that fails at any point keeps
-//! nothing of that pack. Held packs live in memory only (at most
-//! [`MAX_HELD`], the least recently used dropped first, never one still in
-//! use); Entorhinal's store is the copy on disk.
+//! The work is in two layers. A pin's own part (its bytes and every check
+//! that needs nothing else) is read once, shared by every request naming
+//! that pin, and never waits for another pack. Each request then assembles
+//! its own chain from own parts, choosing each parent from the packs it was
+//! sent with, and checks the chain as a whole. A loop or a chain that is
+//! too long is found on that request's own path, and every refusal of a
+//! chain is answered to its request only: what a request is answered never
+//! depends on another request.
 //!
-//! One load per pack runs at a time, and a later caller joins it. A load
-//! lives only while someone waits for it: a caller until its deadline, a
-//! pack being built on it until nobody waits for that pack. A read that may
-//! succeed later (the link is down, Entorhinal timed out, or it has not
-//! stored the bytes yet) is tried again with growing pauses while anyone
-//! still waits. A refusal that will not change on its own, and every failed
-//! check, ends the load; a new load of that pack starts at most once a
-//! minute. A load never waits for a load that waits for it, directly or
-//! through others: each load records the parent load it waits for, and a
-//! wait that would close a loop is refused (`profile_chain_invalid`).
+//! Nothing is kept of a pack that fails at any point. Own parts and
+//! assembled chains live in memory only (at most [`MAX_HELD`] together, the
+//! least recently used dropped first, never one still in use); Entorhinal's
+//! store is the copy on disk.
+//!
+//! One read of a pin's own part runs at a time, and a later caller joins
+//! it. A read lives only while a caller waits for it, each until its
+//! deadline. A read that may succeed later (the link is down, Entorhinal
+//! timed out, or it has not stored the bytes yet) is tried again with
+//! growing pauses while anyone still waits. A refusal that will not change
+//! on its own, and every failed check of the own part, ends the read; a new
+//! read of that pin starts at most once a minute.
 //!
 //! What callers can make the loader hold is bounded by constants: at most
-//! [`MAX_LOADS`] loads read at a time in the whole module, at most
+//! [`MAX_LOADS`] reads at a time in the whole module, at most
 //! [`MAX_REMEMBERED`] final failures remembered, each for [`REFUSED_FOR`],
 //! and a reason of at most [`MAX_REASON_BYTES`]. A reason quotes only names
 //! that passed their grammar, so text a pack author wrote never reaches it.
@@ -171,7 +177,7 @@ impl PackId {
 }
 
 /// Where a pack's bytes are: its identity and the archive its files are in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PackRef {
     pub id: PackId,
     pub archive_sha256: String,
@@ -278,17 +284,24 @@ impl Failure {
         }
     }
 
-    /// The pack's parent builds on the pack itself, directly or through
-    /// other packs, so neither could ever finish loading. A fault of the
-    /// pack, remembered like its other faults.
-    fn looped(id: &PackId) -> Self {
-        Self::check(
-            "profile_chain_invalid",
-            format!(
-                "{} {}: the chain of packs it builds on leads back to itself",
-                id.name, id.version
-            ),
-        )
+    /// A refusal of a chain one request assembled: answered to that request
+    /// and never remembered, because another request may carry other
+    /// parents.
+    fn chain(code: &str, reason: impl Into<String>) -> Self {
+        Self {
+            remembered: false,
+            ..Self::check(code, reason)
+        }
+    }
+
+    /// A pin whose parts do not have the shapes a pin's parts have.
+    fn invalid_pin() -> Self {
+        Self {
+            code: "identity_invalid".to_owned(),
+            reason: "a pin whose name, version or hashes do not have a valid shape".to_owned(),
+            retried: false,
+            remembered: false,
+        }
     }
 
     fn read(id: &PackId, what: &str, error: &ReadError) -> Self {
@@ -353,16 +366,18 @@ impl Failure {
     }
 }
 
-/// A pack the module checked and holds: its package, the chain from the
-/// base pack to it, and, for a pack that is not abstract, the profile that
-/// chain loads to. Parents it was loaded with stay held while it is.
+/// A pack's chain as one request assembled it: the packages from the base
+/// pack to the request's pack and, for a pack that is not abstract, the
+/// profile that chain loads to. The own parts of the read packs stay held
+/// while it is.
 #[derive(Debug)]
 pub(crate) struct Held {
     pub chain: Vec<Package>,
     pub profile: Option<Profile>,
-    /// The loaded parent this pack was built on, kept alive with it.
-    #[allow(dead_code)] // Held only to keep the parent in memory.
-    parent: Option<Arc<Held>>,
+    /// The own parts of the read packs in the chain, kept in memory with it
+    /// so the same request made again reads nothing.
+    #[allow(dead_code)] // Held only to keep the parts in memory.
+    parts: Vec<Arc<Package>>,
 }
 
 impl Held {
@@ -388,30 +403,55 @@ impl Held {
         Self {
             chain,
             profile,
-            parent: None,
+            parts: Vec::new(),
         }
     }
 }
 
 type Outcome = Result<Arc<Held>, Failure>;
 
-/// Why a pack was not got.
-enum Missed {
-    Failed(Failure),
-    /// The pack's load waits, directly or through the loads it waits for,
-    /// for the load that asked for it as a parent: waiting would never end.
-    Loop,
+/// A pack's own part, or why it could not be read.
+type OwnOutcome = Result<Arc<Package>, Failure>;
+
+/// The pins of a request's chain, held under exactly the list that built it:
+/// the compiled pack it starts from, if any, then the read packs from the
+/// one nearest the base to the request's pack.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ChainKey {
+    compiled: Option<usize>,
+    packs: Vec<PackRef>,
 }
 
-/// One load in flight: its result once it ends, how many wait for it, and
-/// the parent load it waits for, if any.
+/// What the loader holds an entry under.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    /// A pin's own part. The whole pin is the key, the archive its files
+    /// are read from included, because the read depends on all of it.
+    Own(PackRef),
+    Chain(ChainKey),
+}
+
+enum Entry {
+    Own(Arc<Package>),
+    Chain(Arc<Held>),
+}
+
+impl Entry {
+    /// Whether nothing but the loader holds it: no request, no chat and no
+    /// held chain built from it.
+    fn unused(&self) -> bool {
+        match self {
+            Self::Own(package) => Arc::strong_count(package) == 1,
+            Self::Chain(held) => Arc::strong_count(held) == 1,
+        }
+    }
+}
+
+/// One read of a pin's own part in flight: its result once it ends, and
+/// how many wait for it.
 struct Inflight {
-    result: watch::Sender<Option<Outcome>>,
+    result: watch::Sender<Option<OwnOutcome>>,
     waiters: watch::Sender<usize>,
-    /// The pack whose load this one waits for as its parent. Set and read
-    /// under the loader's state lock, so a loop between loads is seen by
-    /// whichever load closes it.
-    waits_for: Mutex<Option<PackId>>,
 }
 
 impl Inflight {
@@ -419,14 +459,7 @@ impl Inflight {
         Arc::new(Self {
             result: watch::Sender::new(None),
             waiters: watch::Sender::new(0),
-            waits_for: Mutex::new(None),
         })
-    }
-
-    fn waits_for(&self) -> std::sync::MutexGuard<'_, Option<PackId>> {
-        self.waits_for
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether anyone still waits for this load.
@@ -442,66 +475,20 @@ impl Inflight {
     }
 
     /// Count a caller as waiting for this load until the guard is dropped.
-    /// A caller that is the load of a pack built on this one (`child`) is
-    /// recorded as waiting for it for as long, too.
-    fn waiting(self: &Arc<Self>, id: &PackId, child: Option<&Arc<Inflight>>) -> Waiting {
+    fn waiting(self: &Arc<Self>) -> Waiting {
         self.waiters.send_modify(|count| *count += 1);
-        if let Some(child) = child {
-            *child.waits_for() = Some(id.clone());
-        }
-        Waiting {
-            load: self.clone(),
-            id: id.clone(),
-            child: child.cloned(),
-        }
+        Waiting(self.clone())
     }
 }
 
 /// Counts a caller as waiting for a load until it is dropped.
-struct Waiting {
-    load: Arc<Inflight>,
-    /// The pack `load` loads.
-    id: PackId,
-    /// The load of the pack built on this one, when that is the caller.
-    child: Option<Arc<Inflight>>,
-}
+struct Waiting(Arc<Inflight>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some(child) = &self.child {
-            let mut waits_for = child.waits_for();
-            if waits_for.as_ref() == Some(&self.id) {
-                *waits_for = None;
-            }
-        }
-        self.load
+        self.0
             .waiters
             .send_modify(|count| *count = count.saturating_sub(1));
-    }
-}
-
-/// How long a caller waits for a load: until its deadline, or, for a load
-/// of a parent started by the pack built on it, as long as anyone waits for
-/// that pack (`child`, the load of the pack `id`).
-#[derive(Clone)]
-enum Until {
-    Deadline(Instant),
-    Wanted { child: Arc<Inflight>, id: PackId },
-}
-
-impl Until {
-    fn passed(&self) -> bool {
-        match self {
-            Self::Deadline(deadline) => Instant::now() >= *deadline,
-            Self::Wanted { child, .. } => !child.wanted(),
-        }
-    }
-
-    async fn reached(&self) {
-        match self {
-            Self::Deadline(deadline) => tokio::time::sleep_until(*deadline).await,
-            Self::Wanted { child, .. } => child.abandoned().await,
-        }
     }
 }
 
@@ -510,47 +497,68 @@ impl Until {
 /// nothing behind.
 struct Ending {
     loader: Arc<Loader>,
-    id: PackId,
+    pack: PackRef,
     inflight: Arc<Inflight>,
     done: bool,
 }
 
 impl Ending {
-    fn end(mut self, outcome: Outcome) {
+    fn end(mut self, outcome: OwnOutcome) {
         self.done = true;
-        self.loader.finish(&self.id, &self.inflight, outcome);
+        self.loader.finish(&self.pack, &self.inflight, outcome);
     }
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
         if !self.done {
+            let id = &self.pack.id;
             let failure = Failure {
                 code: "load_stopped".to_owned(),
                 reason: format!(
                     "{} {}: the load stopped before it ended",
-                    self.id.name, self.id.version
+                    id.name, id.version
                 ),
                 retried: true,
                 remembered: false,
             };
-            self.loader.finish(&self.id, &self.inflight, Err(failure));
+            self.loader.finish(&self.pack, &self.inflight, Err(failure));
         }
     }
 }
 
 #[derive(Default)]
 struct State {
-    held: HashMap<PackId, (Arc<Held>, u64)>,
-    inflight: HashMap<PackId, Arc<Inflight>>,
-    refused: HashMap<PackId, (Instant, Failure)>,
+    /// Own parts and assembled chains, together at most [`MAX_HELD`] once
+    /// nothing else holds them.
+    held: HashMap<Key, (Entry, u64)>,
+    inflight: HashMap<PackRef, Arc<Inflight>>,
+    /// Final failures of own parts. A failure that depends on what a
+    /// request carried is never kept here.
+    refused: HashMap<PackRef, (Instant, Failure)>,
     tick: u64,
 }
 
 impl State {
+    fn touch(&mut self, key: &Key) -> Option<&Entry> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.held.get_mut(key).map(|(entry, used)| {
+            *used = tick;
+            &*entry
+        })
+    }
+
+    fn keep(&mut self, key: Key, entry: Entry) {
+        self.tick += 1;
+        let tick = self.tick;
+        self.held.insert(key, (entry, tick));
+        evict(&mut self.held);
+    }
+
     /// Remember a final failure for [`REFUSED_FOR`], keeping at most
     /// [`MAX_REMEMBERED`]: expired ones go first, then the oldest.
-    fn remember(&mut self, id: &PackId, failure: Failure) {
+    fn remember(&mut self, pack: &PackRef, failure: Failure) {
         let now = Instant::now();
         self.refused
             .retain(|_, (at, _)| now.duration_since(*at) < REFUSED_FOR);
@@ -559,7 +567,7 @@ impl State {
                 .refused
                 .iter()
                 .min_by_key(|(_, (at, _))| *at)
-                .map(|(id, _)| id.clone());
+                .map(|(pack, _)| pack.clone());
             match oldest {
                 Some(oldest) => {
                     self.refused.remove(&oldest);
@@ -567,34 +575,20 @@ impl State {
                 None => break,
             }
         }
-        self.refused.insert(id.clone(), (now, failure));
-    }
-
-    /// Whether the load of `from` is the load of `to`, or waits for it
-    /// through the parent loads it waits for. Each wait is recorded under
-    /// this state's lock before it starts and checked here first, so the
-    /// records never form a loop and the walk ends; it is bounded anyway by
-    /// the longest chain a pack may have.
-    fn waits_on(&self, from: &PackId, to: &PackId) -> bool {
-        let mut at = from.clone();
-        for _ in 0..=super::load::MAX_LAYERS {
-            if at == *to {
-                return true;
-            }
-            let next = self
-                .inflight
-                .get(&at)
-                .and_then(|load| load.waits_for().clone());
-            match next {
-                Some(next) => at = next,
-                None => return false,
-            }
-        }
-        false
+        self.refused.insert(pack.clone(), (now, failure));
     }
 }
 
 /// The packs this module loaded, and the loads in flight.
+///
+/// It works in two layers. A pin's own part (its `ck.json` and files, and
+/// every check that needs nothing but those bytes) is read once and shared
+/// by every request that names the pin; such a read never starts or waits
+/// for another pack's read. Each request then assembles its own chain from
+/// own parts, one parent after another, choosing each parent from the packs
+/// it was itself sent with, and runs the checks of the whole chain. So what
+/// a request is answered depends only on its own pack and what it was sent
+/// with, never on another request that ran before or beside it.
 pub(crate) struct Loader {
     state: Mutex<State>,
     /// One place per load reading at a time, in the whole module.
@@ -610,12 +604,21 @@ impl Default for Loader {
     }
 }
 
+/// A chain walked from a request's pack towards the base pack.
+struct Walked {
+    /// The compiled pack the chain starts from, if any.
+    compiled: Option<usize>,
+    /// The read packs, the request's pack first, each followed by its parent.
+    path: Vec<(PackRef, Arc<Package>)>,
+}
+
 impl Loader {
-    /// The pack `pack`: a compiled one as it is (never read), a held one, or
-    /// one loaded now. Waits for a load until `deadline` at most; the load
-    /// goes on after that only while someone else waits for it. No load
-    /// starts once `deadline` has passed. A parent that is not compiled in
-    /// comes from `closure`, the packs the caller was sent with.
+    /// The pack `pack`: a compiled one as it is (never read), or the chain
+    /// from the base pack to it, assembled from own parts that are held or
+    /// read now. Waits for each read until `deadline` at most; a read goes
+    /// on after that only while someone else waits for it, and none starts
+    /// once `deadline` has passed. A parent that is not compiled in comes
+    /// from `closure`, the packs the caller was sent with.
     pub(crate) async fn get(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
@@ -623,41 +626,72 @@ impl Loader {
         closure: &[PackRef],
         deadline: Instant,
     ) -> Outcome {
-        let got = self
-            .get_from(
-                source,
-                pack.clone(),
-                closure.to_vec(),
-                Vec::new(),
-                Until::Deadline(deadline),
-            )
-            .await;
-        match got {
-            Ok(held) => Ok(held),
-            Err(Missed::Failed(failure)) => Err(failure),
-            // Only a parent wait can close a loop; a caller with a deadline
-            // waits for no load.
-            Err(Missed::Loop) => Err(Failure::looped(&pack.id)),
+        // Nothing of a pin of another shape is kept or quoted.
+        if !pack.valid() {
+            return Err(Failure::invalid_pin());
         }
+        if let Some(at) = pack.id.compiled() {
+            return Ok(Arc::new(Held::compiled(at)));
+        }
+        let walked = self.walk(source, pack, closure, deadline).await?;
+        let key = Key::Chain(ChainKey {
+            compiled: walked.compiled,
+            packs: walked
+                .path
+                .iter()
+                .rev()
+                .map(|(pin, _)| pin.clone())
+                .collect(),
+        });
+        if let Some(Entry::Chain(held)) = self.lock().touch(&key) {
+            return Ok(held.clone());
+        }
+        let held =
+            Arc::new(assemble(&pack.id, &walked).map_err(|refused| logged(&pack.id, refused))?);
+        let mut state = self.lock();
+        // Another caller of the same chain may have kept it meanwhile:
+        // every caller then shares that one.
+        if let Some(Entry::Chain(kept)) = state.touch(&key) {
+            return Ok(kept.clone());
+        }
+        state.keep(key, Entry::Chain(held.clone()));
+        Ok(held)
     }
 
-    /// The held pack with exactly this identity, if any. Compiled packs are
-    /// never held.
+    /// The chain of `pack` held for exactly this pin, the most recently
+    /// used if several are. Compiled packs are never held.
     #[cfg(test)]
     pub(crate) fn held(&self, id: &PackId) -> Option<Arc<Held>> {
-        let mut state = self.lock();
-        state.tick += 1;
-        let tick = state.tick;
-        state.held.get_mut(id).map(|(held, used)| {
-            *used = tick;
-            held.clone()
-        })
+        let state = self.lock();
+        state
+            .held
+            .iter()
+            .filter_map(|(key, (entry, used))| match (key, entry) {
+                (Key::Chain(chain), Entry::Chain(held))
+                    if chain.packs.last().is_some_and(|pin| pin.id == *id) =>
+                {
+                    Some((held.clone(), *used))
+                }
+                _ => None,
+            })
+            .max_by_key(|(_, used)| *used)
+            .map(|(held, _)| held)
     }
 
-    /// Drop the least recently used held packs beyond [`MAX_HELD`] that
-    /// nobody holds any more. A request calls it once it lets go of the
-    /// packs it held while it answered, so once no request runs the loader
-    /// holds at most [`MAX_HELD`] packs besides those a chat still uses.
+    /// Whether the own part of a pin with this identity is held.
+    #[cfg(test)]
+    pub(crate) fn holds_own(&self, id: &PackId) -> bool {
+        self.lock()
+            .held
+            .keys()
+            .any(|key| matches!(key, Key::Own(pin) if pin.id == *id))
+    }
+
+    /// Drop the least recently used held own parts and chains beyond
+    /// [`MAX_HELD`] that nobody holds any more. A request calls it once it
+    /// lets go of what it held while it answered, so once no request runs
+    /// the loader holds at most [`MAX_HELD`] entries besides those a chat
+    /// still uses.
     pub(crate) fn trim(&self) {
         evict(&mut self.lock().held);
     }
@@ -668,102 +702,175 @@ impl Loader {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn get_from(
+    /// Follow `pack`'s parents, one own part at a time, until a pack that
+    /// extends nothing or a compiled parent. Each parent is the newest pack
+    /// of its name with a version in the range asked for among `closure`.
+    /// A parent already on this walk's path is a loop, and a chain longer
+    /// than [`super::load::MAX_LAYERS`] is refused before its next pack is
+    /// read: both are faults of what this request carried, so neither is
+    /// remembered.
+    async fn walk(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
-        pack: PackRef,
-        closure: Vec<PackRef>,
-        ancestors: Vec<PackId>,
-        until: Until,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Arc<Held>, Missed>> + Send + '_>>
-    {
-        Box::pin(async move {
-            // Nothing of a pin of another shape is kept or quoted.
-            if !pack.valid() {
-                return Err(Missed::Failed(Failure {
-                    code: "identity_invalid".to_owned(),
-                    reason: "a pin whose name, version or hashes do not have a valid shape"
-                        .to_owned(),
-                    retried: false,
-                    remembered: false,
-                }));
+        pack: &PackRef,
+        closure: &[PackRef],
+        deadline: Instant,
+    ) -> Result<Walked, Failure> {
+        let mut path: Vec<(PackRef, Arc<Package>)> = Vec::new();
+        let mut next = pack.clone();
+        loop {
+            let own = self
+                .own(source.clone(), &next, deadline)
+                .await
+                .map_err(|failure| through(&path, &next.id, failure))?;
+            path.push((next.clone(), own.clone()));
+            let id = &next.id;
+            let Some(parent) = own.env["body"]["extends"].as_str() else {
+                return Ok(Walked {
+                    compiled: None,
+                    path,
+                });
+            };
+            // The schema has checked `extends` against the package grammar.
+            let range = text(&own.env["requires"]["packages"], parent);
+            if let Some(at) = bundled::packages().iter().position(|package| {
+                package.env["name"] == parent && parent_matches(&package.env, range)
+            }) {
+                return Ok(Walked {
+                    compiled: Some(at),
+                    path,
+                });
             }
-            if let Some(at) = pack.id.compiled() {
-                return Ok(Arc::new(Held::compiled(at)));
+            let wanted = semver::VersionReq::parse(range).ok();
+            let candidate = closure
+                .iter()
+                .filter(|candidate| candidate.id.name == parent)
+                .filter_map(|candidate| {
+                    let version = semver::Version::parse(&candidate.id.version).ok()?;
+                    wanted
+                        .as_ref()
+                        .is_some_and(|wanted| wanted.matches(&version))
+                        .then_some((version, candidate))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)))
+                .map(|(_, candidate)| candidate.clone());
+            let Some(candidate) = candidate else {
+                return Err(refused_at(&path, Failure::chain(
+                    "parent_missing",
+                    format!(
+                        "{} {}: it extends {parent} {}, which is neither compiled into the module nor among the packs it came with",
+                        id.name,
+                        id.version,
+                        range_text(range)
+                    ),
+                )));
+            };
+            if let Some(at) = candidate.id.compiled() {
+                return Ok(Walked {
+                    compiled: Some(at),
+                    path,
+                });
             }
-            match self.join(source, pack, closure, ancestors, &until) {
-                Ok((inflight, waiting)) => self
-                    .wait(inflight, waiting, until)
-                    .await
-                    .map_err(Missed::Failed),
-                Err(got) => got,
+            if path.iter().any(|(pin, _)| pin.id == candidate.id) {
+                // Quoted only once read and checked: it is on the path.
+                return Err(refused_at(
+                    &path,
+                    Failure::chain(
+                        "profile_chain_invalid",
+                        format!(
+                            "{} {}: the chain of packs it builds on leads back to {} {}",
+                            id.name, id.version, candidate.id.name, candidate.id.version
+                        ),
+                    ),
+                ));
             }
-        })
+            if path.len() + 1 > super::load::MAX_LAYERS {
+                return Err(refused_at(
+                    &path,
+                    Failure::chain(
+                        "profile_chain_invalid",
+                        format!(
+                            "{} {}: the chain of packs it extends is longer than {}",
+                            id.name,
+                            id.version,
+                            super::load::MAX_LAYERS
+                        ),
+                    ),
+                ));
+            }
+            next = candidate;
+        }
     }
 
-    /// Under the lock: the held pack or a remembered final failure, or the
-    /// load in flight for `pack` (started now if none is and the caller can
-    /// still wait), with this caller counted as waiting for it. A caller
-    /// that is the load of a pack built on `pack` is refused instead when
-    /// the load of `pack` already waits for it, directly or through others.
+    /// The own part of `pack`: held, remembered as failed, or read now
+    /// (joining a read in flight). Waits until `deadline` at most.
+    async fn own(
+        self: &Arc<Self>,
+        source: Arc<dyn PackSource>,
+        pack: &PackRef,
+        deadline: Instant,
+    ) -> OwnOutcome {
+        if !pack.valid() {
+            return Err(Failure::invalid_pin());
+        }
+        match self.join(source, pack, deadline) {
+            Ok((inflight, waiting)) => self.wait(inflight, waiting, deadline).await,
+            Err(outcome) => outcome,
+        }
+    }
+
+    /// Under the lock: the held own part or a remembered final failure, or
+    /// the read in flight for `pack` (started now if none is and the caller
+    /// can still wait), with this caller counted as waiting for it.
     fn join(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
-        pack: PackRef,
-        closure: Vec<PackRef>,
-        ancestors: Vec<PackId>,
-        until: &Until,
-    ) -> Result<(Arc<Inflight>, Waiting), Result<Arc<Held>, Missed>> {
+        pack: &PackRef,
+        deadline: Instant,
+    ) -> Result<(Arc<Inflight>, Waiting), OwnOutcome> {
         let mut state = self.lock();
-        state.tick += 1;
-        let tick = state.tick;
-        if let Some((held, used)) = state.held.get_mut(&pack.id) {
-            *used = tick;
-            return Err(Ok(held.clone()));
+        if let Some(Entry::Own(package)) = state.touch(&Key::Own(pack.clone())) {
+            return Err(Ok(package.clone()));
         }
-        if let Some((at, failure)) = state.refused.get(&pack.id) {
+        if let Some((at, failure)) = state.refused.get(pack) {
             if at.elapsed() < REFUSED_FOR {
-                return Err(Err(Missed::Failed(failure.clone())));
+                return Err(Err(failure.clone()));
             }
-            state.refused.remove(&pack.id);
+            state.refused.remove(pack);
         }
-        if until.passed() {
-            return Err(Err(Missed::Failed(Failure::loading())));
+        if Instant::now() >= deadline {
+            return Err(Err(Failure::loading()));
         }
-        let child = match until {
-            Until::Wanted { child, id } => {
-                if state.waits_on(&pack.id, id) {
-                    return Err(Err(Missed::Loop));
-                }
-                Some(child)
-            }
-            Until::Deadline(_) => None,
-        };
-        if let Some(inflight) = state.inflight.get(&pack.id) {
-            let waiting = inflight.waiting(&pack.id, child);
+        if let Some(inflight) = state.inflight.get(pack) {
+            let waiting = inflight.waiting();
             return Ok((inflight.clone(), waiting));
         }
         let inflight = Inflight::new();
-        state.inflight.insert(pack.id.clone(), inflight.clone());
+        state.inflight.insert(pack.clone(), inflight.clone());
         // Counted before the load starts, so its first look already sees
         // this caller waiting.
-        let waiting = inflight.waiting(&pack.id, child);
+        let waiting = inflight.waiting();
         let ending = Ending {
             loader: self.clone(),
-            id: pack.id.clone(),
+            pack: pack.clone(),
             inflight: inflight.clone(),
             done: false,
         };
         tokio::spawn(async move {
             let loader = ending.loader.clone();
             let task = ending.inflight.clone();
-            let outcome = loader.run(source, &pack, &closure, &ancestors, &task).await;
+            let outcome = loader.run(source, &ending.pack, &task).await;
             ending.end(outcome);
         });
         Ok((inflight, waiting))
     }
 
-    async fn wait(&self, inflight: Arc<Inflight>, waiting: Waiting, until: Until) -> Outcome {
+    async fn wait(
+        &self,
+        inflight: Arc<Inflight>,
+        waiting: Waiting,
+        deadline: Instant,
+    ) -> OwnOutcome {
         let mut result = inflight.result.subscribe();
         let ended = async {
             result
@@ -774,44 +881,41 @@ impl Loader {
         };
         let outcome = tokio::select! {
             outcome = ended => outcome,
-            () = until.reached() => None,
+            () = tokio::time::sleep_until(deadline) => None,
         };
         drop(waiting);
         outcome.unwrap_or_else(|| Err(Failure::loading()))
     }
 
-    /// End a load: hold the pack, or remember a final failure, then tell the
-    /// callers. The pack is held before the load stops being in flight, so a
-    /// caller never starts a second load of a pack that just arrived.
-    fn finish(&self, id: &PackId, inflight: &Arc<Inflight>, outcome: Outcome) {
+    /// End a read: hold the own part, or remember a final failure, then
+    /// tell the callers. The part is held before the read stops being in
+    /// flight, so a caller never starts a second read of a part that just
+    /// arrived.
+    fn finish(&self, pack: &PackRef, inflight: &Arc<Inflight>, outcome: OwnOutcome) {
         {
             let mut state = self.lock();
-            state.tick += 1;
-            let tick = state.tick;
             match &outcome {
-                Ok(held) => {
-                    state.held.insert(id.clone(), (held.clone(), tick));
-                    evict(&mut state.held);
-                }
+                Ok(package) => state.keep(Key::Own(pack.clone()), Entry::Own(package.clone())),
                 Err(failure) if !failure.retried && failure.remembered => {
-                    state.remember(id, failure.clone());
+                    state.remember(pack, failure.clone());
                 }
                 Err(_) => {}
             }
             if state
                 .inflight
-                .get(id)
+                .get(pack)
                 .is_some_and(|entry| Arc::ptr_eq(entry, inflight))
             {
-                state.inflight.remove(id);
+                state.inflight.remove(pack);
             }
         }
+        let id = &pack.id;
         match &outcome {
-            Ok(held) => tracing::info!(
+            Ok(package) => tracing::info!(
                 pack = %id.name,
                 version = %id.version,
                 manifest_sha256 = %id.manifest_sha256,
-                files = held.package().files.len(),
+                files = package.files.len(),
                 "ck-mc: memory pack: read through Entorhinal, checked and held"
             ),
             Err(failure) => tracing::warn!(
@@ -826,24 +930,19 @@ impl Loader {
         inflight.result.send_replace(Some(outcome));
     }
 
-    /// Load `pack`, trying a read that may succeed later again with growing
-    /// pauses while a caller still waits.
+    /// Read `pack`'s own part, trying a read that may succeed later again
+    /// with growing pauses while a caller still waits.
     async fn run(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
         pack: &PackRef,
-        closure: &[PackRef],
-        ancestors: &[PackId],
         inflight: &Arc<Inflight>,
-    ) -> Outcome {
+    ) -> OwnOutcome {
         let started = Instant::now();
         let mut pause = FIRST_RETRY;
         let mut reported = false;
         loop {
-            let failure = match self
-                .attempt(source.clone(), pack, closure, ancestors, inflight)
-                .await
-            {
+            let failure = match self.attempt(source.clone(), pack, inflight).await {
                 Err(failure) if failure.retried => failure,
                 outcome => return outcome,
             };
@@ -884,18 +983,19 @@ impl Loader {
         }
     }
 
-    /// One whole load of `pack`, with every check.
+    /// One whole read of `pack`'s own part, with every check that needs
+    /// nothing but its bytes: the manifest's hash, strict parse and
+    /// identity, the schema, the file list and its limits, every file's size
+    /// and hash, the members the body names, and the texts.
     async fn attempt(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
         pack: &PackRef,
-        closure: &[PackRef],
-        ancestors: &[PackId],
         inflight: &Arc<Inflight>,
-    ) -> Outcome {
+    ) -> OwnOutcome {
         let id = &pack.id;
         let refused = |refusal: super::Refusal| Failure::refused_by(id, &refusal);
-        let slot = self.slot(inflight).await?;
+        let _slot = self.slot(inflight).await?;
         let ck = read_pages(&*source, pack, "ck.json", None, MAX_MANIFEST_BYTES).await?;
         if sha256(&ck) != id.manifest_sha256 {
             return Err(Failure::check(
@@ -935,147 +1035,104 @@ impl Loader {
             ));
         }
         validate_members(&manifest, None, ck.len()).map_err(refused)?;
-        // A pack waiting for its parent holds no place to read in, so the
-        // parent can always get one.
-        drop(slot);
-        let parent = self
-            .parent(source.clone(), id, &manifest, closure, ancestors, inflight)
-            .await?;
-        let _slot = self.slot(inflight).await?;
         let files = read_files(source, pack, &declared, inflight).await?;
         let package = Package::from_manifest(&ck, manifest, files).map_err(refused)?;
         check_texts(id, &package)?;
-        let (mut chain, parent) = match parent {
-            Parent::None => (Vec::new(), None),
-            Parent::Compiled(at) => (bundled::packages()[..=at].to_vec(), None),
-            Parent::Loaded(held) => (held.chain.clone(), Some(held)),
-        };
-        let is_abstract = package.env["body"]["abstract"] == true;
-        chain.push(package);
-        let profile = if is_abstract {
-            // An abstract pack is only ever a parent. Its chain is checked
-            // when a pack built on it loads; alone it would be refused as a
-            // chat's pack, so it gets no profile.
-            let manifests: Vec<&Value> = chain.iter().map(|p| &p.env).collect();
-            match merge_chain(&manifests, validate_manifest) {
-                Ok(_) => {}
-                Err((_, refusal))
-                    if refusal.code == "profile_chain_invalid" && is_abstract_refusal(&refusal) => {
-                }
-                Err((_, refusal)) => return Err(refused(refusal)),
-            }
-            None
-        } else {
-            let profile = load_chain(&chain).map_err(refused)?;
-            consumers(id, &profile)?;
-            Some(profile)
-        };
-        Ok(Arc::new(Held {
-            chain,
-            profile,
-            parent,
-        }))
-    }
-
-    /// The pack `manifest` extends: the compiled pack of that name when its
-    /// version is in the range `manifest` asks for, otherwise the newest
-    /// pack of that name and a matching version among `closure`, loaded by
-    /// the same rules for as long as anyone waits for the pack built on it.
-    async fn parent(
-        self: &Arc<Self>,
-        source: Arc<dyn PackSource>,
-        id: &PackId,
-        manifest: &Value,
-        closure: &[PackRef],
-        ancestors: &[PackId],
-        inflight: &Arc<Inflight>,
-    ) -> Result<Parent, Failure> {
-        let Some(parent) = manifest["body"]["extends"].as_str() else {
-            return Ok(Parent::None);
-        };
-        // The schema has checked `extends` against the package grammar.
-        let range = text(&manifest["requires"]["packages"], parent);
-        // The chain from the base pack to this one may have at most
-        // `MAX_LAYERS` packs, so a parent is at most that minus one deep.
-        if ancestors.len() + 2 > super::load::MAX_LAYERS {
-            return Err(Failure::check(
-                "profile_chain_invalid",
-                format!(
-                    "{} {}: the chain of packs it extends is longer than {}",
-                    id.name,
-                    id.version,
-                    super::load::MAX_LAYERS
-                ),
-            ));
-        }
-        if let Some(at) = bundled::packages().iter().position(|package| {
-            package.env["name"] == parent && parent_matches(&package.env, range)
-        }) {
-            return Ok(Parent::Compiled(at));
-        }
-        let wanted = semver::VersionReq::parse(range).ok();
-        let candidate = closure
-            .iter()
-            .filter(|candidate| candidate.id.name == parent)
-            .filter_map(|candidate| {
-                let version = semver::Version::parse(&candidate.id.version).ok()?;
-                wanted
-                    .as_ref()
-                    .is_some_and(|wanted| wanted.matches(&version))
-                    .then_some((version, candidate))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)))
-            .map(|(_, candidate)| candidate.clone());
-        let Some(candidate) = candidate else {
-            return Err(Failure {
-                remembered: false,
-                ..Failure::check(
-                    "parent_missing",
-                    format!(
-                        "{} {}: it extends {parent} {}, which is neither compiled into the module nor among the packs it came with",
-                        id.name,
-                        id.version,
-                        range_text(range)
-                    ),
-                )
-            });
-        };
-        let mut ancestors = ancestors.to_vec();
-        ancestors.push(id.clone());
-        let got = self
-            .get_from(
-                source,
-                candidate,
-                closure.to_vec(),
-                ancestors,
-                Until::Wanted {
-                    child: inflight.clone(),
-                    id: id.clone(),
-                },
-            )
-            .await;
-        match got {
-            Ok(held) => Ok(Parent::Loaded(held)),
-            // The parent builds on this pack, directly or through others: a
-            // fault of this pack's chain, refused before any wait starts.
-            Err(Missed::Loop) => Err(Failure::looped(id)),
-            Err(Missed::Failed(failure)) => Err(Failure {
-                code: failure.code,
-                reason: bounded(format!(
-                    "{} {}: its parent {parent} could not be loaded: {}",
-                    id.name, id.version, failure.reason
-                )),
-                retried: failure.retried,
-                remembered: false,
-            }),
-        }
+        Ok(Arc::new(package))
     }
 }
 
-enum Parent {
-    None,
-    Compiled(usize),
-    Loaded(Arc<Held>),
+/// `failure` of the pack `failed`, as the request's pack sees it through
+/// `path`, the packs whose parent chain led to `failed` (the request's pack
+/// first): each says its parent could not be loaded. Nothing of it is
+/// remembered for the packs on the path.
+fn through(path: &[(PackRef, Arc<Package>)], failed: &PackId, failure: Failure) -> Failure {
+    let mut failure = failure;
+    let mut parent = failed.name.clone();
+    for (pin, _) in path.iter().rev() {
+        failure = Failure {
+            reason: bounded(format!(
+                "{} {}: its parent {parent} could not be loaded: {}",
+                pin.id.name, pin.id.version, failure.reason
+            )),
+            remembered: false,
+            ..failure
+        };
+        parent = pin.id.name.clone();
+    }
+    failure
+}
+
+/// `failure` of the last pack on `path`, a refusal of the chain this walk
+/// is building, as the request's pack sees it.
+fn refused_at(path: &[(PackRef, Arc<Package>)], failure: Failure) -> Failure {
+    let (last, ancestors) = path.split_last().expect("a refusal follows a read pack");
+    through(ancestors, &last.0.id, logged(&last.0.id, failure))
+}
+
+/// `failure` of the chain of `id`, written to the log as a read's failure
+/// is: a chain's refusal is answered to its request and never remembered,
+/// so this line is its only trace.
+fn logged(id: &PackId, failure: Failure) -> Failure {
+    tracing::warn!(
+        pack = %id.name,
+        version = %id.version,
+        manifest_sha256 = %id.manifest_sha256,
+        code = %failure.code,
+        retried = failure.retried,
+        "ck-mc: memory pack: loading it failed; nothing of it is kept or used"
+    );
+    failure
+}
+
+/// The checks of the chain `walked` as a whole, for the request's pack
+/// `id`: every layer merged in order, and for a pack that is not abstract
+/// the profile it loads to with everything its users build from it.
+fn assemble(id: &PackId, walked: &Walked) -> Result<Held, Failure> {
+    let refused = |refusal: super::Refusal| Failure {
+        remembered: false,
+        ..Failure::refused_by(id, &refusal)
+    };
+    let mut chain = walked
+        .compiled
+        .map(|at| bundled::packages()[..=at].to_vec())
+        .unwrap_or_default();
+    chain.extend(
+        walked
+            .path
+            .iter()
+            .rev()
+            .map(|(_, package)| (**package).clone()),
+    );
+    let parts = walked.path.iter().map(|(_, part)| part.clone()).collect();
+    let is_abstract = chain
+        .last()
+        .is_some_and(|package| package.env["body"]["abstract"] == true);
+    let profile = if is_abstract {
+        // An abstract pack is only ever a parent. Its chain is checked here
+        // all the same; alone it would be refused as a chat's pack, so it
+        // gets no profile.
+        let manifests: Vec<&Value> = chain.iter().map(|package| &package.env).collect();
+        match merge_chain(&manifests, validate_manifest) {
+            Ok(_) => {}
+            Err((_, refusal))
+                if refusal.code == "profile_chain_invalid" && is_abstract_refusal(&refusal) => {}
+            Err((_, refusal)) => return Err(refused(refusal)),
+        }
+        None
+    } else {
+        let profile = load_chain(&chain).map_err(refused)?;
+        consumers(id, &profile).map_err(|failure| Failure {
+            remembered: false,
+            ..failure
+        })?;
+        Some(profile)
+    };
+    Ok(Held {
+        chain,
+        profile,
+        parts,
+    })
 }
 
 fn is_abstract_refusal(refusal: &super::Refusal) -> bool {
@@ -1106,19 +1163,19 @@ fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Drop the least recently used held packs beyond [`MAX_HELD`]. A pack
-/// someone still holds (a caller, or a held pack built on it) is never
-/// dropped, even if that leaves more than the limit.
-fn evict(held: &mut HashMap<PackId, (Arc<Held>, u64)>) {
+/// Drop the least recently used held entries beyond [`MAX_HELD`]. An entry
+/// someone still holds (a caller, a chat, or a held chain built from an own
+/// part) is never dropped, even if that leaves more than the limit.
+fn evict(held: &mut HashMap<Key, (Entry, u64)>) {
     while held.len() > MAX_HELD {
         let unused = held
             .iter()
-            .filter(|(_, (pack, _))| Arc::strong_count(pack) == 1)
+            .filter(|(_, (entry, _))| entry.unused())
             .min_by_key(|(_, (_, used))| *used)
-            .map(|(id, _)| id.clone());
+            .map(|(key, _)| key.clone());
         match unused {
-            Some(id) => {
-                held.remove(&id);
+            Some(key) => {
+                held.remove(&key);
             }
             None => break,
         }

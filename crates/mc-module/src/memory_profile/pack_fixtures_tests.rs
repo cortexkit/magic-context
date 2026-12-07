@@ -78,6 +78,46 @@ pub(crate) fn legal(edit: impl FnOnce(&mut Value)) -> Built {
     build(env, files)
 }
 
+/// The legal fixture as `@acme/memory-<short>` at `version`, its one
+/// category moved into its own namespace and tag (so such packs stack on
+/// each other), built on `parent` in `range`, or on the compiled base pack
+/// when `parent` is the base pack's name.
+pub(crate) fn stacked(short: &str, version: &str, parent: &str, range: &str) -> Built {
+    let tag = format!("{}_RULES", short.to_uppercase().replace(['-', '.'], "_"));
+    stacked_tagged(short, version, parent, range, &tag)
+}
+
+/// [`stacked`] with its category's tag set to `tag`.
+pub(crate) fn stacked_tagged(
+    short: &str,
+    version: &str,
+    parent: &str,
+    range: &str,
+    tag: &str,
+) -> Built {
+    let category = format!("acme.{short}:matter-rules");
+    let (mut env, mut files) = legal_parts();
+    let definition = "prompts/categories/matter-rules.historian.md";
+    let written = String::from_utf8(files.remove(definition).unwrap()).unwrap();
+    // Its own path, so a pack built on another of these reads its own file.
+    let own = format!("prompts/categories/{short}.historian.md");
+    files.insert(
+        own.clone(),
+        written.replace("MATTER_RULES", tag).into_bytes(),
+    );
+    env["body"]["categories"][0]["definition_file"] = json!(own);
+    env["name"] = json!(format!("@acme/memory-{short}"));
+    env["version"] = json!(version);
+    env["body"]["categories"][0]["id"] = json!(category);
+    env["body"]["categories"][0]["tag"] = json!(tag);
+    env["body"]["retention"]["category_ttl_ms"] = json!({ category: null });
+    if parent != text(&bundled::packages()[0].env, "name") {
+        env["body"]["extends"] = json!(parent);
+        env["requires"]["packages"] = json!({ parent: range });
+    }
+    build(env, files)
+}
+
 /// A compiled pack (0 base, 1 software) under another version.
 pub(crate) fn compiled_at(at: usize, version: &str) -> Built {
     let package = &bundled::packages()[at];
