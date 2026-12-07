@@ -16,9 +16,11 @@ import * as historianRead from "../../hooks/magic-context/raw-historian-read";
 import * as rawHistory from "../../hooks/magic-context/read-session-chunk";
 import * as v1Reader from "../../hooks/magic-context/read-session-db";
 import * as logger from "../../shared/logger";
+import { MagicContextRpcServer } from "../../shared/rpc-server";
 import * as hiddenCompletion from "../hidden-completion";
 import { V2StoreReaderPool } from "../store-reader";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { USAGE_EVENT_TYPES } from "./context";
 
 type Fixture = Awaited<ReturnType<typeof oc2ContextFixture>>;
 
@@ -122,6 +124,90 @@ test("a stalled historian reader uses only the shared time left after hidden cle
     } finally {
         log.mockRestore();
         settle.mockRestore();
+        reader.mockRestore();
+        executor.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("the historian reader stop still starts directly after hidden cleanup outlasts the deadline", async () => {
+    const hidden = Promise.withResolvers<void>();
+    const usage = Promise.withResolvers<void>();
+    const order: string[] = [];
+    const createHidden = hiddenCompletion.createV2HiddenCompletionExecutor;
+    const executor = spyOn(hiddenCompletion, "createV2HiddenCompletionExecutor").mockImplementation(
+        async (...args) => {
+            const instance = await createHidden(...args);
+            return {
+                ...instance,
+                dispose: async () => {
+                    order.push("hidden");
+                    await hidden.promise;
+                    await instance.dispose();
+                },
+            };
+        },
+    );
+    const createReader = historianRead.createV2HistorianReader;
+    const stopReader = mock(async () => {
+        order.push("historian reader stop");
+    });
+    const reader = spyOn(historianRead, "createV2HistorianReader").mockImplementation(
+        (...args) => ({
+            ...createReader(...args),
+            stop: stopReader,
+        }),
+    );
+    const f = await oc2ContextFixture(10656, {
+        area: "historian-dispose",
+        historian: true,
+        async *eventStream({ types }: { signal: AbortSignal; types?: readonly string[] }) {
+            if (types === USAGE_EVENT_TYPES) yield await usage.promise;
+        },
+    });
+    const stopRpc = MagicContextRpcServer.prototype.stop;
+    const rpc = spyOn(MagicContextRpcServer.prototype, "stop").mockImplementation(function (
+        this: MagicContextRpcServer,
+    ) {
+        order.push("rpc");
+        return stopRpc.call(this);
+    });
+    const drain = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
+    const logMessage = logger.log;
+    const log = spyOn(logger, "log").mockImplementation((...args) => {
+        // The stream stays pending after abort, so the join logs when it gives up.
+        if (args[0] === "[magic-context] v2 joinUsage cleanup started after the shutdown deadline")
+            order.push("join usage");
+        logMessage(...args);
+    });
+    const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    let returned = false;
+    const disposing = f.disposeHook().then(() => {
+        returned = true;
+    });
+    try {
+        await turn();
+        jest.advanceTimersByTime(4999);
+        await turn();
+        expect(order).toEqual(["hidden"]);
+        expect(returned).toBe(false);
+
+        jest.advanceTimersByTime(1);
+        await turn();
+        await turn();
+        expect(stopReader).toHaveBeenCalledTimes(1);
+        expect(order).toEqual(["hidden", "historian reader stop", "join usage", "rpc"]);
+        expect(drain).toHaveBeenCalledTimes(1);
+        expect(returned).toBe(true);
+    } finally {
+        hidden.resolve();
+        usage.resolve();
+        jest.useRealTimers();
+        await disposing;
+        log.mockRestore();
+        drain.mockRestore();
+        rpc.mockRestore();
         reader.mockRestore();
         executor.mockRestore();
         await f.cleanup();
