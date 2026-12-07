@@ -1014,12 +1014,14 @@ export function buildStatusDetail(
                 modelKey.slice(modelSlash + 1),
                 { db, sessionID: sessionId },
             );
-            const inputCap = resolveInputCap(
-                modelKey.slice(0, modelSlash),
-                modelKey.slice(modelSlash + 1),
-            );
-            if (inputCap !== undefined) detail.inputCap = inputCap;
         }
+        // A global or default cap is valid before a session has a model key.
+        // An unknown model still gets that fallback; only a known model can
+        // match a per-model key.
+        const capProvider = modelKey && modelSlash > 0 ? modelKey.slice(0, modelSlash) : "";
+        const capModel = modelKey && modelSlash > 0 ? modelKey.slice(modelSlash + 1) : "";
+        const inputCap = resolveInputCap(capProvider, capModel);
+        if (inputCap !== undefined) detail.inputCap = inputCap;
 
         // Derived context limit needed for tokens-based threshold resolution.
         const contextLimitForTokens =

@@ -6691,6 +6691,7 @@ export function registerPiContextHandler(
 				usableSoft: windowGeometry?.usableSoft ?? usageContextLimit ?? 200_000,
 				reclaimUsableWindow:
 					windowGeometry?.usableSoft ?? usageContextLimit ?? 0,
+				inputCap,
 				heuristics: options.heuristics,
 				emergencyCeilingTokens,
 				injection: historyHead
@@ -10192,6 +10193,8 @@ interface RunPipelineArgs {
 	protectedTokenTierOverrides?: ProtectedTokensTierOverrides;
 	usableSoft: number;
 	reclaimUsableWindow?: number;
+	/** Effective per-request cap on NEW tokens, when input_cap is configured. */
+	inputCap?: number;
 	/** Heuristic-cleanup config — when omitted, defaults to OpenCode parity values. */
 	heuristics?: {
 		caveman?: {
@@ -11424,6 +11427,24 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				injectionPassSnapshot,
 			)
 		: { value: false, reason: null };
+	// A due HARD fold rewrites m[0], so the outgoing request loses the provider
+	// cache. Budget the fold itself against the cold cap, not the warm cached
+	// allowance, before the injection is rendered.
+	if (args.inputCap !== undefined && foldDueDecision.value) {
+		args.usableSoft = Math.min(args.usableSoft, args.inputCap);
+		if (args.reclaimUsableWindow !== undefined) {
+			args.reclaimUsableWindow = Math.min(
+				args.reclaimUsableWindow,
+				args.inputCap,
+			);
+		}
+		if (args.injection) {
+			args.injection.historyBudgetTokens = Math.min(
+				args.injection.historyBudgetTokens,
+				args.inputCap,
+			);
+		}
+	}
 	// Without history injection, first-time real entry tagging still builds a
 	// fresh prefix. A later marker retry has a served snapshot and cannot use it.
 	const firstRenderBust =
@@ -11585,7 +11606,20 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			`pi m[0] HARD fold decision: reason=${preFoldInjectionResult?.m0Reason ?? foldDueDecision.reason ?? "soft_refresh"}${mismatch} executed=${foldExecutedThisPass} bustsServedPrefix=${foldBustsServedPrefixThisPass}`,
 		);
 		// The fold rewrote the served prefix, so the next request's cache is cold.
-		if (foldBustsServedPrefixThisPass) clearPiCacheRead(args.sessionId);
+		if (foldBustsServedPrefixThisPass) {
+			clearPiCacheRead(args.sessionId);
+			// This pass's remaining budgets must not spend cached-token credit
+			// that the fold just removed from the outgoing request.
+			if (args.inputCap !== undefined) {
+				args.usableSoft = Math.min(args.usableSoft, args.inputCap);
+				if (args.reclaimUsableWindow !== undefined) {
+					args.reclaimUsableWindow = Math.min(
+						args.reclaimUsableWindow,
+						args.inputCap,
+					);
+				}
+			}
+		}
 	}
 	// A changed head written above raised the counter in its own transaction:
 	// that is this pass's raise (taken when the request is recorded as served).
@@ -11605,6 +11639,17 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// second rewrite later.
 	let heldHeadReleasedForSystemChange = false;
 	if (effectiveSystemChangedThisPass) clearPiCacheRead(args.sessionId);
+	if (effectiveSystemChangedThisPass && args.inputCap !== undefined) {
+		// A changed system prompt rewrites the prefix; the rest of this pass must
+		// use the cold cap, not the warm cached-token allowance.
+		args.usableSoft = Math.min(args.usableSoft, args.inputCap);
+		if (args.reclaimUsableWindow !== undefined) {
+			args.reclaimUsableWindow = Math.min(
+				args.reclaimUsableWindow,
+				args.inputCap,
+			);
+		}
+	}
 	if (effectiveSystemChangedThisPass && protectedSignedPrefix) {
 		sessionLog(
 			args.sessionId,
@@ -15174,6 +15219,7 @@ export function clearContextHandlerSession(sessionId: string): void {
 	clearPiUpperReclaimSession(sessionId);
 	invalidateTrueRawTokenCache({ sessionId, reason: "pi.branch.changed" });
 	clearPiLiveUsageClassification(sessionId);
+	clearPiCacheRead(sessionId);
 	clearPiLkgSessionState(sessionId);
 	clearPiResendCopyState(sessionId);
 	clearPiServedArraySession(sessionId);

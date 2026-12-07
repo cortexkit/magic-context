@@ -381,7 +381,13 @@ function warnUnmatchedInputCapKeys(): void {
     if (!apiCache || typeof inputCapConfig !== "object" || !inputCapConfig) return;
     for (const key of Object.keys(inputCapConfig)) {
         if (key === "default" || warnedUnmatchedInputCapKeys.has(key)) continue;
-        if (apiCache.has(key)) continue;
+        // Match the same alias/tag order resolveInputCap uses; an exact-key
+        // check would warn about keys that do resolve to a catalog model.
+        const slash = key.indexOf("/");
+        const provider = slash > 0 ? key.slice(0, slash) : "";
+        const model = slash > 0 ? key.slice(slash + 1) : key;
+        if (modelKeyLookupOrder(provider, model).some((candidate) => apiCache.has(candidate)))
+            continue;
         warnedUnmatchedInputCapKeys.add(key);
         sessionLog(
             "global",

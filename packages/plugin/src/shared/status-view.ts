@@ -606,6 +606,15 @@ function knowledgeSections(source: StatusViewSource, now: number): StatusSection
     }
     rows.push(...dreamerUnsupportedRows(source));
     rows.push(...dreamerTickFailureRows(source, now));
+    // The per-request cap still applies with compaction off, so this row must
+    // stay visible in the reduced section list.
+    if (source.inputCap !== undefined) {
+        rows.push({
+            label: "Input cap",
+            value: `${formatCompactTokens(source.inputCap)} new tokens/request`,
+            tone: "muted",
+        });
+    }
     return [{ title: "Knowledge", labelWidth: 23, rows }];
 }
 

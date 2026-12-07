@@ -55,6 +55,7 @@ import {
 	resolveCacheTtlDisplay,
 } from "@magic-context/core/shared/cache-ttl-display";
 import type { ConfigParseFailure } from "@magic-context/core/shared/config-diagnostics";
+import { resolveInputCap } from "@magic-context/core/shared/models-dev-cache";
 import type {
 	MemoryImportanceHistogram,
 	TailHygieneStatus,
@@ -186,6 +187,8 @@ export interface StatusDialogDetail {
 	isSubagent: boolean;
 	contextLimit: number;
 	windowGeometry?: WindowGeometryResult;
+	/** Effective per-request cap on NEW tokens, when input_cap is configured. */
+	inputCap?: number;
 	executeThreshold: number;
 	/** Which config source produced `executeThreshold` (tokens vs percentage). */
 	executeThresholdMode: "percentage" | "tokens";
@@ -954,6 +957,10 @@ function refreshLiveStatus(
 		usagePercentage: pressure.percentage,
 		contextLimit: pressure.contextLimit ?? 0,
 		windowGeometry,
+		inputCap: resolveInputCap(
+			ctx.model?.provider ?? "unknown",
+			ctx.model?.id ?? "unknown",
+		),
 		cacheRemainingMs,
 		cacheExpired: detail.lastResponseTime > 0 && cacheRemainingMs === 0,
 		recompInFlight: isPiRecompInFlight(detail.sessionId),
@@ -1266,6 +1273,10 @@ function buildStatusDetail(
 		isSubagent: meta.isSubagent,
 		contextLimit,
 		windowGeometry,
+		inputCap: resolveInputCap(
+			ctx.model?.provider ?? "unknown",
+			ctx.model?.id ?? "unknown",
+		),
 		executeThreshold: threshold.percentage,
 		executeThresholdMode: threshold.mode,
 		executeThresholdClamped: threshold.clamped,

@@ -57,7 +57,20 @@ let userInputPatterns: RegExp[] = [];
 
 function compileUserPattern(source: string, field: string): RegExp | undefined {
     try {
-        return new RegExp(source, "i");
+        const pattern = new RegExp(source, "i");
+        // limit/input read the token count from the first capture group. A
+        // pattern without one parses but silently loses the reported number, so
+        // warn at load time instead of failing later.
+        if (
+            (field === "limit" || field === "input") &&
+            !/(^|[^\\])\((?!\?(?:[:=!]|<[=!]))/.test(source)
+        ) {
+            sessionLog(
+                "global",
+                `overflow-detection: ${field} pattern ${JSON.stringify(source)} has no capture group; the token count cannot be read`,
+            );
+        }
+        return pattern;
     } catch (error) {
         sessionLog(
             "global",
@@ -512,8 +525,10 @@ function detectOverflowText(
 
     const reportedLimit = matchReportedLimit(message, matchedUserCold !== undefined);
     const reportedInputTokens = parseReportedInputTokens(message);
-    const coldRequestCap =
-        matchedUserCold !== undefined || reportedLimit?.pattern === COLD_REQUEST_LIMIT;
+    // A user limit pattern can match a cold-request sentence before the built-in
+    // extractor. The cold classification must come from the wording itself, not
+    // from whichever pattern happened to extract the number.
+    const coldRequestCap = matchedUserCold !== undefined || COLD_REQUEST_LIMIT.test(message);
 
     return {
         isOverflow: true,
@@ -710,6 +725,8 @@ export function isProviderSizeRefusal(
     const message = extractErrorMessage(error);
     return (
         COPILOT_PROMPT_LIMIT.test(message) ||
+        userColdRequestPatterns.some((pattern) => pattern.test(message)) ||
+        userOverflowPatterns.some((pattern) => pattern.test(message)) ||
         OVERFLOW_PATTERNS.some(
             (pattern) => pattern !== GENERIC_LIMIT_EXCEEDED && pattern.test(message),
         ) ||

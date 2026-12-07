@@ -92,6 +92,11 @@ describe("Pi project config security", () => {
 
 		expect("input_cap" in raw).toBe(false);
 		expect("input_cap_cache_ttl_ms" in raw).toBe(false);
-		expect(warnings.join("\n")).toContain("input_cap");
+		expect(warnings.join("\n")).toContain(
+			"Ignoring input_cap from project config",
+		);
+		expect(warnings.join("\n")).toContain(
+			"Ignoring input_cap_cache_ttl_ms from project config",
+		);
 	});
 });

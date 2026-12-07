@@ -313,6 +313,24 @@ describe("overflow-detection / detectOverflow", () => {
             setProviderErrorPatterns({ cold_request: ["("] });
             expect(detectOverflow("ordinary error")).toEqual({ isOverflow: false });
         });
+
+        test("keeps the cold classification when a user limit pattern extracts the number", () => {
+            setProviderErrorPatterns({ limit: "limit ([\\d,]+)" });
+            expect(
+                detectOverflow(
+                    "This request adds about 355,000 new tokens to the session at once (limit 350,000 per request).",
+                ),
+            ).toMatchObject({
+                isOverflow: true,
+                reportedLimit: 350_000,
+                coldRequestCap: true,
+            });
+        });
+
+        test("accepts a configured overflow wording as a measured refusal", () => {
+            setProviderErrorPatterns({ overflow: ["budget exhausted"] });
+            expect(isProviderSizeRefusal("budget exhausted")).toBe(true);
+        });
     });
 
     // JSON escapes keep these cases independent of the plain-text code match.

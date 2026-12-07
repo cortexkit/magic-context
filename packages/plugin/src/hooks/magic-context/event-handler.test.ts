@@ -866,7 +866,9 @@ describe("createEventHandler", () => {
             },
         });
 
-        expect(contextUsageMap.get("ses-no-cache-read")?.cacheReadTokens).toBeUndefined();
+        const entry = contextUsageMap.get("ses-no-cache-read");
+        expect(entry).toBeDefined();
+        expect(entry?.cacheReadTokens).toBeUndefined();
     });
 
     it("counts provider usage beyond a catalog window as pressure on every reading", async () => {

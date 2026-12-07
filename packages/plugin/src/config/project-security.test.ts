@@ -96,7 +96,12 @@ describe("stripUnsafeProjectConfigFields", () => {
         const warnings = stripUnsafeProjectConfigFields(raw);
         expect("input_cap" in raw).toBe(false);
         expect("input_cap_cache_ttl_ms" in raw).toBe(false);
-        expect(warnings.some((w) => w.includes("input_cap"))).toBe(true);
+        expect(warnings.some((w) => w.includes("Ignoring input_cap from project config"))).toBe(
+            true,
+        );
+        expect(
+            warnings.some((w) => w.includes("Ignoring input_cap_cache_ttl_ms from project config")),
+        ).toBe(true);
     });
 
     it("strips prompt-surface text overrides but keeps project routing", () => {

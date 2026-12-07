@@ -36,6 +36,7 @@ import {
 import { isAnthropicFamilyRoute } from "@magic-context/core/hooks/magic-context/sentinel";
 import { getHarness } from "@magic-context/core/shared/harness";
 import { log } from "@magic-context/core/shared/logger";
+import { resolveInputCap } from "@magic-context/core/shared/models-dev-cache";
 import type { PiHostOverflowCheck } from "./host-overflow-check-pi";
 import { resetPiUpperEstimateReclaim } from "./pi-fit-reclaim";
 import { clearPiLkgSessionState } from "./pi-lkg";
@@ -195,11 +196,22 @@ export function handlePiProviderFailure(args: {
 	const hostOnly =
 		!overflow.isOverflow && args.hostOverflowCheck?.(args.message) === true;
 	if (!overflow.isOverflow && !hostOnly) return { kind: "none" };
-	const reportedLimit = overflowLimitToStore(overflow, () =>
-		provider && model
+	const reportedLimit = overflowLimitToStore(overflow, () => {
+		// With input_cap configured, the new-token cap is authoritative. A
+		// cold-request cap describes the whole prompt, so storing it as the
+		// session's total-prompt limit would fold warm sessions too early.
+		if (
+			overflow.coldRequestCap &&
+			provider &&
+			model &&
+			resolveInputCap(provider, model) !== undefined
+		) {
+			return undefined;
+		}
+		return provider && model
 			? args.resolveCurrentUsableWindow?.(provider, model)
-			: undefined,
-	);
+			: undefined;
+	});
 	armPiProviderOverflowRecovery({
 		db: args.db,
 		sessionId: args.sessionId,

@@ -303,7 +303,10 @@ export function checkStatusViewSource(candidate: unknown):
         compressionUsage: optional.read("compressionUsage", isNullableString) ?? null,
         executeThresholdClamped: optional.read("executeThresholdClamped", isBoolean),
         windowGeometry: optional.read("windowGeometry", isWindowGeometry),
-        inputCap: optional.read("inputCap", isFiniteNumber),
+        inputCap: optional.read(
+            "inputCap",
+            (value): value is number => isFiniteNumber(value) && value > 0,
+        ),
         checkpointInstructions: optional.read(
             "checkpointInstructions",
             (value): value is NonNullable<StatusViewSource["checkpointInstructions"]> =>

@@ -2051,6 +2051,20 @@ export function createTransform(deps: TransformDeps) {
                 );
             }
         }
+        // The cap lowers the denominator the execute decision uses. Without
+        // this, a 1M window with a 350k cap still reports 30% at 300k input.
+        if (
+            inputCap !== undefined &&
+            windowGeometry &&
+            resolvedContextLimit &&
+            windowGeometry.usableSoft < resolvedContextLimit &&
+            contextUsageEarly.inputTokens > 0
+        ) {
+            contextUsageEarly = {
+                ...contextUsageEarly,
+                percentage: (contextUsageEarly.inputTokens / windowGeometry.usableSoft) * 100,
+            };
+        }
         // Admission uses the capped window, not the raw model window, so a
         // first-pass or no-usage request cannot slip between the cap and the
         // model limit.
@@ -2187,11 +2201,12 @@ export function createTransform(deps: TransformDeps) {
                 : undefined;
         const providerProvenInputForRecovery = persistedUsageBeforeResets?.usage.inputTokens;
         const thresholdContextLimit =
-            resolvedContextLimit && resolvedContextLimit > 0
+            windowGeometry?.usableSoft ??
+            (resolvedContextLimit && resolvedContextLimit > 0
                 ? resolvedContextLimit
                 : contextUsageEarly.percentage > 0
                   ? contextUsageEarly.inputTokens / (contextUsageEarly.percentage / 100)
-                  : undefined;
+                  : undefined);
         // OpenCode 2 can reach the selected model's first pass without a usage
         // reading, so the ordinary context-limit resolver may not have run yet.
         if (modelForBudget && getHarness() === "opencode2") {
@@ -2519,8 +2534,9 @@ export function createTransform(deps: TransformDeps) {
             canConsumeDeferredEarly && deferredHistoryWasPendingAtPassStart;
         const isCacheBusting = historyRefreshExplicitBeforePrepare || consumingDeferredEarly;
         const notificationParams = runNotificationParams(sessionId) ?? {};
-        const boundaryContextLimit =
-            resolvedContextLimit && resolvedContextLimit > 0
+        let boundaryContextLimit =
+            windowGeometry?.usableHard ??
+            (resolvedContextLimit && resolvedContextLimit > 0
                 ? resolvedContextLimit
                 : emergencyCeilingLimit > 0
                   ? emergencyCeilingLimit
@@ -2528,7 +2544,7 @@ export function createTransform(deps: TransformDeps) {
                     ? Math.round(
                           contextUsageEarly.inputTokens / (contextUsageEarly.percentage / 100),
                       )
-                    : 128_000;
+                    : 128_000);
         const boundaryExecuteThreshold = resolveExecuteThreshold(
             deps.executeThresholdPercentage ?? 65,
             deps.getModelKey?.(sessionId),
@@ -3670,6 +3686,12 @@ export function createTransform(deps: TransformDeps) {
                     `input_cap binds after a fold/rewrite: cap=${inputCap} cold=true usableSoft=${beforeFoldCap.usableSoft}->${windowGeometry.usableSoft}`,
                 );
             }
+            // The final request-size checks read this limit; a fold makes the
+            // outgoing request cold, so they must see the capped ceiling too.
+            boundaryContextLimit = Math.min(
+                boundaryContextLimit,
+                windowGeometry?.usableHard ?? windowGeometry?.usableSoft ?? boundaryContextLimit,
+            );
         }
         const pricedBeyondExecute = (canConsumeDeferred: boolean) =>
             isCacheBusting ||

@@ -507,7 +507,7 @@ Magic Context already recognizes the overflow wordings of many providers. Use th
 ```
 
 - `overflow` and `cold_request` are arrays. Any match marks the error as a context overflow; a `cold_request` match also marks it as a per-request cap, which is not stored as the model's total window.
-- `limit` and `input` accept a single regex or an array. Each needs exactly one capture group for the token count, and the first matching pattern wins.
+- `limit` and `input` accept a single regex or an array. The first capture group supplies the token count; additional groups are ignored, and the first matching pattern wins.
 
 Project configs cannot set this field: a cloned repository must not rewrite overflow detection for every provider error in the process.
 

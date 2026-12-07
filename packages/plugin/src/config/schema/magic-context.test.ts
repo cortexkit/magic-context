@@ -107,12 +107,14 @@ describe("MagicContextConfigSchema", () => {
             expect(
                 MagicContextConfigSchema.parse({
                     provider_error_patterns: {
+                        overflow: ["prompt budget exhausted"],
                         cold_request: ["too large to resume"],
                         limit: "\\(limit ([\\d.,]+)\\)",
                         input: "at about ([\\d.,]+) tokens",
                     },
                 }).provider_error_patterns,
             ).toEqual({
+                overflow: ["prompt budget exhausted"],
                 cold_request: ["too large to resume"],
                 limit: "\\(limit ([\\d.,]+)\\)",
                 input: "at about ([\\d.,]+) tokens",
