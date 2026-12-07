@@ -567,7 +567,7 @@ async fn ten_requests_of_thirty_two(leave: usize, after: Duration) -> usize {
         "{} held right after the last request",
         held_count(&loader)
     );
-    tokio::time::sleep(Duration::from_secs(3600)).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await; // timing-ok: only called from tests on tokio's paused clock
     assert!(held_count(&loader) <= MAX_HELD);
     assert_eq!(counts(&loader).0, 0);
     answered

@@ -213,7 +213,7 @@ fn swe_with_task_line(task_id: &str, role: &str, line: &str) -> Built {
     let file = super::super::list(&swe.env["body"]["prompts"][&document], "sections")
         .iter()
         .filter_map(|section| section["file"].as_str())
-        .last()
+        .next_back()
         .unwrap()
         .to_owned();
     swe_with_line(&file, line)

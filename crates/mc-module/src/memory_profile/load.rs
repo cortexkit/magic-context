@@ -794,17 +794,20 @@ struct Interface {
     inputs: &'static [(&'static str, &'static str)],
 }
 
+/// One row of the task interface table, in [`Interface`]'s field order.
+type Row = (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+
 fn interface(kind: &str) -> Option<Interface> {
-    let (reads, actions, roles, optional, settings, frames, fills, inputs): (
-        _,
-        _,
-        _,
-        _,
-        _,
-        &[&str],
-        &[&str],
-        &[(&str, &str)],
-    ) = match kind {
+    let (reads, actions, roles, optional, settings, frames, fills, inputs): Row = match kind {
         "map-memories" => (
             &["memory-pool", "repo-files"][..],
             &["record-mapping"][..],
