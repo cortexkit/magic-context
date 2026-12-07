@@ -8,6 +8,10 @@ import {
 } from "@magic-context/core/features/magic-context/compartment-storage";
 import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import {
+	matchesHistorianInputWindow,
+	retainHistorianInputWindow,
+} from "@magic-context/core/hooks/magic-context/historian-publication-input";
+import {
 	readSessionChunk,
 	withRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -22,7 +26,10 @@ import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
-import { findFirstKeptEntryId } from "./pi-historian-runner";
+import {
+	createPiHistorianPublicationInput,
+	findFirstKeptEntryId,
+} from "./pi-historian-runner";
 import {
 	clearPiOrdinalAlignmentSession,
 	isPiOrdinalAlignmentUnanchored,
@@ -195,6 +202,145 @@ async function withFixture(
 		closeQuietly(db);
 	}
 }
+
+it.each([
+	"Pi",
+	"Oh My Pi",
+])("%s publication replays the captured ordinals and rendered digests on 2000 unchanged branches", (harness) => {
+	const db = createTestDb();
+	const shifted = `publication-shifted-${harness}`;
+	const aligned = `publication-aligned-${harness}`;
+	let state = harness === "Pi" ? 0x544e : 0x5d1f;
+	const next = () => {
+		state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+		return state >>> 8;
+	};
+	try {
+		appendCompartments(db, shifted, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 21,
+				startMessageId: "unreachable",
+				endMessageId: "anchor",
+				title: "Prior coverage",
+				content: "The prefix is no longer reachable.",
+			},
+		]);
+		for (let sample = 0; sample < 2_000; sample++) {
+			const offset = sample % 2 === 0 ? 20 : 0;
+			const sessionId = offset ? shifted : aligned;
+			const entries: Entry[] = [];
+			const add = (id: string, message: unknown) =>
+				entries.push({
+					type: "message",
+					id,
+					parentId: entries.at(-1)?.id ?? null,
+					timestamp: new Date(START_TIME + entries.length).toISOString(),
+					message,
+				});
+			add("anchor", userMessage(`Request ${next()}`, START_TIME));
+			const turns = 1 + (next() % 9);
+			for (let turn = 0; turn < turns; turn++) {
+				const callId = `call-${turn}`;
+				const toolName = next() % 2 ? "read" : "bash";
+				add(
+					`invoke-${turn}`,
+					assistantToolCall(
+						callId,
+						toolName,
+						{ path: `${next()}` },
+						START_TIME,
+					),
+				);
+				if (next() % 4 !== 0 || turn === turns - 1) {
+					add(`result-${turn}`, {
+						...toolResultMessage(callId, `Result ${next()}`, START_TIME),
+						toolName,
+					});
+				}
+				if (turn < turns - 1 || sample % 3 === 0) {
+					add(
+						`answer-${turn}`,
+						next() % 2
+							? userMessage(`Prompt ${next()}`, START_TIME)
+							: assistantMessage(`Answer ${next()}`, START_TIME),
+					);
+				}
+			}
+			const frozenOffset = resolvePiOrdinalAlignment(
+				db,
+				sessionId,
+				entries,
+			).offset;
+			const frozen = provider(entries, frozenOffset);
+			const start = offset + 2;
+			const end = frozen.getMessageCount();
+			const expandTools =
+				sample % 3 ? { read: `preview: \${output}` } : undefined;
+			const captured = withRawMessageProvider(sessionId, frozen, () =>
+				readSessionChunk(sessionId, 20_000, start, end + 1, {
+					expandTools,
+					captureInputDigests: "rendered",
+				}),
+			);
+			const live = createPiHistorianPublicationInput(
+				db,
+				sessionId,
+				structuredClone(entries),
+			);
+			const window = retainHistorianInputWindow(
+				captured,
+				[{ startMessage: start, endMessage: end }],
+				expandTools,
+			);
+			if (
+				frozenOffset !== offset ||
+				!live ||
+				!matchesHistorianInputWindow(live, window)
+			) {
+				throw new Error(
+					`Publication did not match captured inputs at generated branch ${sample}`,
+				);
+			}
+			expect(
+				live(start - 1, end).map(({ id, ordinal }) => [id, ordinal]),
+			).toEqual(
+				frozen
+					.readMessagePage(start - 2, end - start + 2, end)
+					.map(({ id, ordinal }) => [id, ordinal]),
+			);
+		}
+	} finally {
+		clearPiOrdinalAlignmentSession(shifted);
+		clearPiOrdinalAlignmentSession(aligned);
+		closeQuietly(db);
+	}
+});
+
+it("publication derives the ordinal offset again after the stored anchors move", async () => {
+	await withFixture((db, sessionId, entries) => {
+		const capturedOffset = resolvePiOrdinalAlignment(
+			db,
+			sessionId,
+			entries,
+		).offset;
+		expect(capturedOffset).toBe(LOST);
+		const before = createPiHistorianPublicationInput(db, sessionId, entries);
+		expect(before?.(END, END).at(0)?.id).toBe("anchor-call");
+		db.prepare(
+			"UPDATE compartments SET start_message = start_message + 4, end_message = end_message + 4 WHERE session_id = ?",
+		).run(sessionId);
+		const live = createPiHistorianPublicationInput(
+			db,
+			sessionId,
+			structuredClone(entries),
+		);
+		expect(
+			live?.(END + 4, END + 4).map(({ id, ordinal }) => [id, ordinal]),
+		).toEqual([["anchor-call", END + 4]]);
+	});
+});
 
 describe("Pi ordinal offset independent review", () => {
 	it("unreachable verbose range: reports unavailable instead of invented system messages", async () => {

@@ -2167,6 +2167,7 @@ const TEMPLATE_DATA = [
 "compartment agent: failed to dump historian response",
 "generate replay capture skipped: compaction-disabled",
 "historian failure: historian returned no usable text",
+"historian no-op: live publication branch unavailable",
 "historian output discarded: reason=dangling_boundary",
 "historian trigger eval: /ctx-wrapup active, skipping",
 "historian two-pass: editor accepted, replacing draft",

@@ -221,12 +221,13 @@ export function rideHarness(inject = true, scenario?: "floor" | "small") {
 				lastInputTokens: percent * 1000,
 			});
 			const messages = structuredClone(raw);
+			// The host keeps its stored branch separate from the context event's working copy.
 			const ctx = {
 				...fakeContext(
 					id,
 					process.cwd(),
 					messages.map((_, i) => `entry-${i}`),
-					messages,
+					raw,
 				),
 				model,
 				getSystemPrompt: () => systemPrompt,
