@@ -312,6 +312,10 @@
               "maximum": 0.95,
               "title": "Search score threshold",
               "description": "The relevance a fragment needs to appear in the hint, 0.3 to 0.95.",
+              "x-ck-shown-when": {
+                "setting": "/memory/auto_search/enabled",
+                "equals": true
+              },
               "x-ck-level": "expert",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -327,6 +331,10 @@
               "maximum": 500,
               "title": "Minimum prompt length",
               "description": "Shorter messages get no hint, 5 to 500 characters.",
+              "x-ck-shown-when": {
+                "setting": "/memory/auto_search/enabled",
+                "equals": true
+              },
               "x-ck-level": "expert",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -370,6 +378,10 @@
               "maximum": 3650,
               "title": "Commit indexing lookback",
               "description": "How far back commits are indexed, 7 to 3,650 days.",
+              "x-ck-shown-when": {
+                "setting": "/memory/git_commit_indexing/enabled",
+                "equals": true
+              },
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -385,6 +397,10 @@
               "maximum": 20000,
               "title": "Maximum indexed commits",
               "description": "Commits kept per project, oldest evicted first, 100 to 20,000.",
+              "x-ck-shown-when": {
+                "setting": "/memory/git_commit_indexing/enabled",
+                "equals": true
+              },
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -466,6 +482,10 @@
           "minimum": 1,
           "title": "Minimum commit clusters",
           "description": "How many such stretches, at least 1.",
+          "x-ck-shown-when": {
+            "setting": "/commit_cluster_trigger/enabled",
+            "equals": true
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -509,6 +529,10 @@
           "maximum": 10000,
           "title": "Minimum text length",
           "description": "Shorter text stays as it is, 100 to 10,000 characters.",
+          "x-ck-shown-when": {
+            "setting": "/caveman_text_compression/enabled",
+            "equals": true
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -832,6 +856,10 @@
           "default": "",
           "title": "Document input type",
           "description": "The endpoint's input_type for documents; empty sends none.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -843,6 +871,10 @@
           "default": "",
           "title": "Query input type",
           "description": "The endpoint's input_type for queries; empty sends none.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -943,6 +975,10 @@
           ],
           "title": "Query instruction",
           "description": "The instruction sent with a search query; unset uses the wording the model family calls for.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1017,6 +1053,10 @@
           ],
           "title": "Document prefix",
           "description": "Text put before each document when it is embedded; unset uses what the model family calls for.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1028,6 +1068,10 @@
           "default": "",
           "title": "Truncation mode",
           "description": "The endpoint's truncate setting; empty sends none.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1041,6 +1085,10 @@
           "maximum": 8192,
           "title": "Embedding dimensions",
           "description": "The vector width to ask for, 1 to 8,192; 0 keeps the model's own.",
+          "x-ck-shown-when": {
+            "setting": "/embedding/provider",
+            "equals": "openai-compatible"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1092,6 +1140,10 @@
           "maximum": 15000,
           "title": "Reranking timeout",
           "description": "How long the hosted reranker may take, 50 to 15,000 ms.",
+          "x-ck-shown-when": {
+            "setting": "/rerank_backend/provider",
+            "equals": "remote"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1105,6 +1157,10 @@
           "maximum": 20,
           "title": "Reranking candidate count",
           "description": "The most candidates sent, 1 to 20.",
+          "x-ck-shown-when": {
+            "setting": "/rerank_backend/provider",
+            "equals": "remote"
+          },
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [

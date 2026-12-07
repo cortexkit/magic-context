@@ -497,6 +497,27 @@ fn the_declaration_names_the_schema_and_the_user_file() {
         .is_none());
 }
 
+#[test]
+fn declared_settings_fingerprints() {
+    use sha2::{Digest, Sha256};
+
+    let data = tempfile::tempdir().unwrap();
+    // The request includes the user file path. Keep it fixed so changes to
+    // the serialized request are distinguishable from temporary paths.
+    let declaration = Loader::with_user_path("/fixture/config.jsonc".into())
+        .managed(data.path())
+        .config_declaration()
+        .unwrap();
+    let bytes = serde_json::to_vec(&declaration).unwrap();
+    let schema = subc_client_rs::config::Schema::new(declaration.schema).unwrap();
+    println!(
+        "config.declare: {} bytes, sha256:{:x}",
+        bytes.len(),
+        Sha256::digest(&bytes)
+    );
+    println!("canonical schema digest: {}", schema.digest().unwrap());
+}
+
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
 }

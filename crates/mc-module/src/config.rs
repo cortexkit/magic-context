@@ -1571,4 +1571,6 @@ mod review_tests;
 #[cfg(test)]
 mod schema_tests;
 #[cfg(test)]
+mod shown_when_tests;
+#[cfg(test)]
 mod tests;

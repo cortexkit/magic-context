@@ -74,6 +74,7 @@ fn walk<'a>(node: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>) {
 }
 
 const LEVEL: &str = "x-ck-level";
+const SHOWN_WHEN: &str = "x-ck-shown-when";
 
 #[test]
 fn daemon_rules_refuse_a_simpler_child_and_an_unknown_level() {
@@ -112,7 +113,7 @@ fn is_settings_group(node: &Value) -> bool {
 }
 
 /// Walk the named settings and groups, without entering a setting's value schema.
-fn settings_level_nodes() -> BTreeMap<String, &'static Value> {
+fn named_settings(schema: &Value) -> BTreeMap<String, &Value> {
     fn add_children<'a>(node: &'a Value, path: &str, nodes: &mut BTreeMap<String, &'a Value>) {
         for (key, child) in node["properties"].as_object().into_iter().flatten() {
             let pointer = super::edit::child(path, key);
@@ -124,8 +125,235 @@ fn settings_level_nodes() -> BTreeMap<String, &'static Value> {
     }
 
     let mut nodes = BTreeMap::new();
-    add_children(schema_value(), "", &mut nodes);
+    add_children(schema, "", &mut nodes);
     nodes
+}
+
+fn settings_level_nodes() -> BTreeMap<String, &'static Value> {
+    named_settings(schema_value())
+}
+
+fn declared_schema() -> Value {
+    #[cfg(feature = "managed-settings")]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        super::Loader::with_user_path(temp.path().join("magic-context.jsonc"))
+            .managed(temp.path())
+            .config_declaration()
+            .unwrap()
+            .schema
+    }
+    #[cfg(not(feature = "managed-settings"))]
+    schema_value().clone()
+}
+
+#[test]
+fn shown_when_annotations_name_other_visible_leaves() {
+    check_shown_when(&declared_schema()).unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn hidden_embedding_dimensions_are_retained_and_still_validated() {
+    let mut user = json!({"embedding": {"provider": "synapse", "dimensions": 256}});
+    let approved = review(user.clone()).unwrap();
+    assert_eq!(approved.effective["embedding"]["dimensions"], 256);
+    user["embedding"]["dimensions"] = json!(8193);
+    assert!(review(user).unwrap_err().contains("/embedding/dimensions"));
+}
+
+#[test]
+fn shown_when_matches_only_the_supported_conditions() {
+    let schema = declared_schema();
+    let hints: BTreeMap<_, _> = named_settings(&schema)
+        .into_iter()
+        .filter_map(|(path, node)| node.get(SHOWN_WHEN).map(|hint| (path, hint.clone())))
+        .collect();
+    let mut expected = BTreeMap::new();
+    for (group, setting, equals, fields) in [
+        (
+            "/embedding",
+            "/embedding/provider",
+            json!("openai-compatible"),
+            &[
+                "input_type",
+                "query_input_type",
+                "query_instruction",
+                "document_prefix",
+                "truncate",
+                "dimensions",
+            ][..],
+        ),
+        (
+            "/rerank",
+            "/rerank_backend/provider",
+            json!("remote"),
+            &["timeout_ms", "top_n"],
+        ),
+        (
+            "/memory/auto_search",
+            "/memory/auto_search/enabled",
+            json!(true),
+            &["score_threshold", "min_prompt_chars"],
+        ),
+        (
+            "/memory/git_commit_indexing",
+            "/memory/git_commit_indexing/enabled",
+            json!(true),
+            &["since_days", "max_commits"],
+        ),
+        (
+            "/commit_cluster_trigger",
+            "/commit_cluster_trigger/enabled",
+            json!(true),
+            &["min_clusters"],
+        ),
+        (
+            "/caveman_text_compression",
+            "/caveman_text_compression/enabled",
+            json!(true),
+            &["min_chars"],
+        ),
+    ] {
+        for field in fields {
+            expected.insert(
+                format!("{group}/{field}"),
+                json!({"setting":setting,"equals":equals}),
+            );
+        }
+    }
+    assert_eq!(hints, expected);
+}
+
+fn check_shown_when(schema: &Value) -> Result<(), String> {
+    fn check(
+        node: &Value,
+        schema_path: &str,
+        named: &BTreeMap<String, &Value>,
+    ) -> Result<(), String> {
+        if let Some(hint) = node.get(SHOWN_WHEN) {
+            let (path, _) = named
+                .iter()
+                .find(|(_, candidate)| std::ptr::eq(node, **candidate))
+                .ok_or_else(|| {
+                    format!("{schema_path}: {SHOWN_WHEN} is not on a named setting or group")
+                })?;
+            if !hint.as_object().is_some_and(|members| members.len() == 2) {
+                return Err(format!(
+                    "{path}: {SHOWN_WHEN} must contain only setting and equals"
+                ));
+            }
+            let target = hint["setting"]
+                .as_str()
+                .ok_or_else(|| format!("{path}: {SHOWN_WHEN} needs a settings pointer"))?;
+            if path == target {
+                return Err(format!("{path}: {SHOWN_WHEN} refers to itself"));
+            }
+            let leaf = named.get(target).ok_or_else(|| {
+                format!("{path}: {SHOWN_WHEN} refers to nonexistent setting {target}")
+            })?;
+            if is_settings_group(leaf) {
+                return Err(format!("{path}: {target} is a group, not a leaf"));
+            }
+            if named.iter().any(|(prefix, node)| {
+                node["x-ck-hidden"] == true
+                    && (prefix == target
+                        || target
+                            .strip_prefix(prefix)
+                            .is_some_and(|tail| tail.starts_with('/')))
+            }) {
+                return Err(format!(
+                    "{path}: {SHOWN_WHEN} refers to hidden setting {target}"
+                ));
+            }
+            if !matches!(
+                hint["equals"],
+                Value::String(_) | Value::Number(_) | Value::Bool(_)
+            ) {
+                return Err(format!(
+                    "{path}: {SHOWN_WHEN} comparison must be a string, number or boolean"
+                ));
+            }
+        }
+        // Check the whole declaration, including branches never visited by the
+        // named-settings walk. A hint inside one of those branches is invalid.
+        match node {
+            Value::Object(members) => {
+                for (key, value) in members {
+                    check(value, &super::edit::child(schema_path, key), named)?;
+                }
+            }
+            Value::Array(values) => {
+                for (i, value) in values.iter().enumerate() {
+                    check(value, &format!("{schema_path}/{i}"), named)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    check(schema, "", &named_settings(schema))
+}
+
+#[test]
+fn shown_when_invalid_annotations_are_refused_by_both_checks() {
+    const SOURCE: &str = "/properties/embedding/properties/input_type";
+    let hint = |setting, equals| json!({"setting": setting, "equals": equals});
+    let good = hint("/embedding/provider", json!("openai-compatible"));
+    for (location, mark, reason) in [
+        (
+            SOURCE,
+            hint("/embedding/missing", json!(true)),
+            "nonexistent setting",
+        ),
+        (
+            SOURCE,
+            hint("/embedding/input_type", json!(true)),
+            "refers to itself",
+        ),
+        (SOURCE, hint("/embedding", json!(true)), "not a leaf"),
+        (
+            SOURCE,
+            hint("/embedding/provider", json!([])),
+            "string, number or boolean",
+        ),
+        ("", good.clone(), "not on a named setting"),
+        (
+            "/properties/embedding/properties/query_instruction/oneOf/0",
+            good.clone(),
+            "not on a named setting",
+        ),
+        (
+            "/properties/dreamer/properties/branches/patternProperties/^\\S+$",
+            good.clone(),
+            "not on a named setting",
+        ),
+        (
+            "/properties/dreamer/properties/branches/patternProperties/^\\S+$/items",
+            good.clone(),
+            "not on a named setting",
+        ),
+    ] {
+        let mut invalid = declared_schema();
+        invalid.pointer_mut(location).unwrap()[SHOWN_WHEN] = mark;
+        let diagnostic = check_shown_when(&invalid).unwrap_err();
+        assert!(diagnostic.contains(reason), "{diagnostic}");
+        assert_eq!(
+            subc_config::Schema::new(invalid).unwrap_err().code,
+            subc_config::RefusalCode::SchemaInvalid
+        );
+    }
+
+    let mut invalid = declared_schema();
+    invalid["properties"]["embedding"]["properties"]["provider"]["x-ck-hidden"] = json!(true);
+    invalid.pointer_mut(SOURCE).unwrap()[SHOWN_WHEN] = good;
+    assert!(check_shown_when(&invalid)
+        .unwrap_err()
+        .contains("hidden setting"));
+    assert_eq!(
+        subc_config::Schema::new(invalid).unwrap_err().code,
+        subc_config::RefusalCode::SchemaInvalid
+    );
 }
 
 #[test]
@@ -655,20 +883,9 @@ fn model_maps_take_the_model_keys_todays_lookup_matches() {
 
 #[test]
 fn only_model_keyed_maps_declare_the_model_ref_key_kind() {
-    #[cfg(feature = "managed-settings")]
-    let temp = tempfile::tempdir().unwrap();
-    #[cfg(feature = "managed-settings")]
-    let declaration = super::Loader::with_user_path(temp.path().join("magic-context.jsonc"))
-        .managed(temp.path())
-        .config_declaration()
-        .unwrap();
-    #[cfg(feature = "managed-settings")]
-    let schema = &declaration.schema;
-    #[cfg(not(feature = "managed-settings"))]
-    let schema = schema_value();
-
+    let schema = declared_schema();
     let mut nodes = Vec::new();
-    walk(schema, String::new(), &mut nodes);
+    walk(&schema, String::new(), &mut nodes);
     let key_kinds: BTreeMap<_, _> = nodes
         .iter()
         .filter_map(|(path, node)| node.get("x-ck-key-kind").map(|kind| (path.as_str(), kind)))
