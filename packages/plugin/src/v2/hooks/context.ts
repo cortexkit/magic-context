@@ -2557,7 +2557,6 @@ async function setupContext(
                         if (event.type === "session.deleted")
                             revertMessageCleanup.forgetSession(sessionID);
                         if (event.type === "session.revert.committed") {
-                            indexReconciler?.cancel(sessionID);
                             dropServedRecord(sessionID, "host_edit");
                             if (db) {
                                 // Rebuild the search index after the host deletes stored rows;

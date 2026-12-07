@@ -1,6 +1,6 @@
 import { sessionLog } from "../../shared/logger";
 import { type Database, indexCoordinationInput, releaseIndexOwner } from "../../shared/sqlite";
-import { createChunkEmbeddingWriter } from "./chunk-embedding-writer";
+import { createChunkEmbeddingWriter, ReconciliationDeadlineError } from "./chunk-embedding-writer";
 import type { ReconcilePageInput, ReconcilePageResult } from "./message-index-reconcile-worker";
 
 export function createMessageIndexReconciler(db: Database, isDisposed: () => boolean) {
@@ -59,7 +59,7 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
         },
         async page(
             input: Omit<ReconcilePageInput, "cancelled" | "indexCoordination" | "indexOwner">,
-        ): Promise<ReconcilePageResult | { kind: "unavailable" }> {
+        ): Promise<ReconcilePageResult | { kind: "unavailable" | "deadline" }> {
             if (disposed || isDisposed()) return { kind: "cancelled" };
             if (failed) return { kind: "unavailable" };
             const flag = new Int32Array(new SharedArrayBuffer(4));
@@ -69,6 +69,7 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
             try {
                 if (closing) await closing;
                 if (disposed || isDisposed() || Atomics.load(flag, 0)) return { kind: "cancelled" };
+                if (failed) return { kind: "unavailable" };
                 writer ??= createChunkEmbeddingWriter(db, "fts-reconciliation");
                 if (!writer) throw new Error("no writable context store path");
                 const result = await writer.reconcile({
@@ -97,8 +98,14 @@ export function createMessageIndexReconciler(db: Database, isDisposed: () => boo
                         error.message,
                     )
                 )
-                    return { kind: "stale" };
-                if (++failures < 3) return { kind: "stale" };
+                    return { kind: "busy" };
+                if (++failures < 3) {
+                    if (!(error instanceof ReconciliationDeadlineError)) return { kind: "stale" };
+                    Atomics.store(flag, 0, 1);
+                    if (writer) closing = close();
+                    await closing;
+                    return { kind: "deadline" };
+                }
                 failed = true;
                 sessionLog(
                     input.sessionId,

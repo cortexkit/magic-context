@@ -751,7 +751,11 @@ export interface MessageIndexPageFence {
     onBytes?(bytes: number): void;
 }
 
-export class MessageIndexPageTooLarge extends Error {}
+export class MessageIndexPageTooLarge extends Error {
+    constructor(readonly reason: "dirty-byte-limit" | "legacy-unmapped") {
+        super(reason);
+    }
+}
 
 export function indexBoundedMessagePage(
     db: Database,
@@ -805,7 +809,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
                 Math.min(currentWatermark, finalWatermark),
             )
         ) {
-            if (fence) throw new MessageIndexPageTooLarge();
+            if (fence) throw new MessageIndexPageTooLarge("legacy-unmapped");
             db.exec("COMMIT");
             committed = true;
             logSlowWriteTransaction("message_index_reconcile", transactionStartedAt);
@@ -822,7 +826,8 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
                 let incoming = 0;
                 for (const source of sources.values())
                     incoming += Buffer.byteLength(source.content);
-                if (old.bytes + incoming > fence.maxBytes) throw new MessageIndexPageTooLarge();
+                if (old.bytes + incoming > fence.maxBytes)
+                    throw new MessageIndexPageTooLarge("dirty-byte-limit");
                 fence.onBytes?.(old.bytes + incoming);
             }
             // Rebuild only the portion represented by this source snapshot. A

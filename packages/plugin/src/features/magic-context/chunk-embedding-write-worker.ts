@@ -3,6 +3,7 @@ import { serveWorkerJobs } from "../../shared/reusable-worker-entry";
 import { Database } from "../../shared/sqlite";
 import { configureContextDatabasePragmas } from "../../shared/sqlite-context-pragmas";
 import { exitOnWorkerClose, isWorkerCloseMessage } from "../../shared/worker-shutdown";
+import { V2StoreReaderPool } from "../../v2/store-reader";
 import type { ChunkEmbeddingWorkerRequest } from "./chunk-embedding-writer";
 import { tryInstallChunkScopeRepairTriggers } from "./chunk-scope-repair-revision";
 import {
@@ -37,13 +38,22 @@ serveWorkerJobs<WriterJob>((workerData, port) => {
         db.close();
         throw new Error("chunk embedding writer rejected an unsupported store schema");
     }
+    // A SQLite wait would hold the permit and block a foreground pass.
     const timeout =
         workerData.job === "fts-reconciliation" ? 0 : Math.max(0, Math.floor(workerData.timeout));
     db.exec(`PRAGMA busy_timeout=${timeout}; PRAGMA foreign_keys=ON`);
     configureContextDatabasePragmas(db);
     if (!workerData.job) tryInstallChunkScopeRepairTriggers(db);
     // Close this writable connection before the thread ends; see worker-shutdown.ts.
-    exitOnWorkerClose(port, () => db.close(), false);
+    const readers = workerData.job ? new V2StoreReaderPool(1) : undefined;
+    exitOnWorkerClose(
+        port,
+        () => {
+            readers?.close();
+            db.close();
+        },
+        false,
+    );
     port.on("message", async (input: WriterRequest) => {
         // The owner's close request is not an operation and gets no reply.
         if (isWorkerCloseMessage(input)) return;
@@ -52,7 +62,7 @@ serveWorkerJobs<WriterJob>((workerData, port) => {
             switch (input.kind) {
                 case "reconcile": {
                     const { reconcileFtsPage } = await import("./message-index-reconcile-worker");
-                    value = await reconcileFtsPage(db, input.input, workerData.writeGate);
+                    value = await reconcileFtsPage(db, input.input, workerData.writeGate, readers);
                     break;
                 }
                 case "replace":

@@ -37,6 +37,12 @@ export type ChunkEmbeddingWorkerRequest =
       }
     | { kind: "acquire" | "renew" | "release"; project: string; holder: string };
 
+export class ReconciliationDeadlineError extends Error {
+    constructor() {
+        super("message FTS reconciliation request reached its deadline");
+    }
+}
+
 /** Keep disk commits off the host event loop; a filesystem flush can exceed any CPU slice. */
 export function createChunkEmbeddingWriter(db: Database, job?: "fts-reconciliation") {
     const path = getSqliteDatabasePath(db);
@@ -53,10 +59,8 @@ export function createChunkEmbeddingWriter(db: Database, job?: "fts-reconciliati
     const worker = inRootAsyncContext(() =>
         reuseWorker(entry, { workerData: { path, harness: getHarness(), timeout, job } }),
     );
-    // The worker reads the close request between operations. One operation may
-    // first wait up to this connection's busy timeout for the writer lock and
-    // then write a batch of vectors, so allow that wait plus a margin before
-    // terminating it.
+    // Embedding writes may wait for SQLite before writing a vector batch.
+    // Reconciliation uses a zero busy timeout and a shorter shutdown deadline.
     const shutdown = createWorkerShutdown(
         worker,
         job ?? "chunk-embedding-writer",
@@ -94,9 +98,11 @@ export function createChunkEmbeddingWriter(db: Database, job?: "fts-reconciliati
                 deadline = inRootAsyncContext(() =>
                     setTimeout(() => {
                         fail(
-                            new Error(
-                                "chunk embedding database operation timed out; coverage will be rechecked",
-                            ),
+                            job
+                                ? new ReconciliationDeadlineError()
+                                : new Error(
+                                      "chunk embedding database operation timed out; coverage will be rechecked",
+                                  ),
                         );
                         void shutdown.close();
                     }, 30_000),

@@ -171,27 +171,65 @@ test("worker reconciliation matches the existing index after catch-up, edits and
             1,
             JSON.stringify({ text: "b".repeat(8 * 1024 * 1024) }),
         );
+        for (let i = 2; i <= 205; i++) {
+            insert.run(`${over}-${i}`, over, "user", i, i, JSON.stringify({ text: `word ${i}` }));
+        }
+        let rawFallbackRows = 0;
+        const readPage = offThread.readPage;
+        const bounded = {
+            ...offThread,
+            readPage: (...args: Parameters<NonNullable<typeof readPage>>) => {
+                const page = readPage?.(...args) ?? [];
+                rawFallbackRows += page.length;
+                return page;
+            },
+        };
         const before = worker.stats().fallbacks;
-        await run(over);
+        scheduleReconciliation(control, over, source);
+        await drain();
+        clearSessionTracking(over);
+        scheduleReconciliation(target, over, bounded);
+        await drain();
+        expect(rows(target, over)).toEqual(rows(control, over));
         const rawFallbacks = worker.stats().fallbacks - before;
         expect(rawFallbacks).toBe(1);
-        expect(getLastIndexedOrdinal(target, over)).toBe(1);
+        expect(rawFallbackRows).toBe(100);
+        expect(getLastIndexedOrdinal(target, over)).toBe(205);
         const shortened = "short-page";
         for (let i = 1; i <= 8; i++)
-            insert.run(`${shortened}-${i}`, shortened, "user", i, i, JSON.stringify({ text: `word ${i}` }));
+            insert.run(
+                `${shortened}-${i}`,
+                shortened,
+                "user",
+                i,
+                i,
+                JSON.stringify({ text: `word ${i}` }),
+            );
         await run(shortened);
-        for (const [db, reader] of [[control, source], [target, offThread]] as const) {
+        for (const [db, reader] of [
+            [control, source],
+            [target, offThread],
+        ] as const) {
             clearSessionTracking(shortened);
             raw.prepare("DELETE FROM session_message WHERE session_id=? AND seq>4").run(shortened);
             for (let i = 5; i <= 8; i++)
-                insert.run(`${shortened}-${i}`, shortened, "user", i, i, JSON.stringify({ text: `word ${i}` }));
+                insert.run(
+                    `${shortened}-${i}`,
+                    shortened,
+                    "user",
+                    i,
+                    i,
+                    JSON.stringify({ text: `word ${i}` }),
+                );
             markMessageIndexDirty(db, shortened, 1);
             const count = reader.getCountAfterRevision;
             scheduleReconciliation(db, shortened, {
                 ...reader,
                 getCountAfterRevision: (...args) => {
                     const result = count?.(...args) ?? 0;
-                    raw.prepare("DELETE FROM session_message WHERE session_id=? AND seq>4").run(shortened);
+                    raw.prepare("DELETE FROM session_message WHERE session_id=? AND seq>4").run(
+                        shortened,
+                    );
                     return result;
                 },
             });
@@ -205,6 +243,7 @@ test("worker reconciliation matches the existing index after catch-up, edits and
                     dirtyFallbacks,
                     oldTextFallbacks,
                     rawFallbacks,
+                    rawFallbackRows,
                     ...worker.stats(),
                 },
                 processRss: { before: rssBefore, idle: process.memoryUsage.rss(), peak: rssPeak },

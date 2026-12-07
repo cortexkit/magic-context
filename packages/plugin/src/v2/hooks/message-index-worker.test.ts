@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import * as chunkWriter from "../../features/magic-context/chunk-embedding-writer";
 import { getLastIndexedOrdinal } from "../../features/magic-context/message-index";
 import {
     __resetMessageIndexAsyncForTests,
@@ -6,14 +7,18 @@ import {
     isMessageIndexSearchable,
     scheduleClearAndReindex,
 } from "../../features/magic-context/message-index-async";
+import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 import * as bootQuiet from "../../plugin/boot-quiet";
 import * as reusableWorker from "../../shared/reusable-worker";
-import { getSqliteDatabasePath, indexCoordinationInput, withSqliteTransformPass } from "../../shared/sqlite";
+import {
+    getSqliteDatabasePath,
+    indexCoordinationInput,
+    withSqliteTransformPass,
+} from "../../shared/sqlite";
 import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { V2StoreReader } from "../store-reader";
 import { lkgEvents, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { createV2RawMessageReader } from "./store";
-import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
 
 function holdIndexWorker(
     gate: Int32Array<SharedArrayBuffer>,
@@ -58,7 +63,10 @@ test("busy reconciliation resumes a clear from the durable cursor without anothe
     const gate = new Int32Array(new SharedArrayBuffer(12));
     let failures = 0;
     const workers = holdIndexWorker(gate, undefined, (reply) => {
-        if (reply.value?.kind === "busy" || /database is locked|SQLITE_BUSY/i.test(reply.error ?? ""))
+        if (
+            reply.value?.kind === "busy" ||
+            /database is locked|SQLITE_BUSY/i.test(reply.error ?? "")
+        )
             failures++;
     });
     let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
@@ -78,8 +86,10 @@ test("busy reconciliation resumes a clear from the durable cursor without anothe
         await drainIndex();
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
-        const counts = fixture.db.prepare(`SELECT count(*) AS total, count(DISTINCT message_id) AS uniqueCount
-            FROM message_history_fts WHERE session_id=?`).get(fixture.session) as { total: number; uniqueCount: number };
+        const counts = fixture.db
+            .prepare(`SELECT count(*) AS total, count(DISTINCT message_id) AS uniqueCount
+            FROM message_history_fts WHERE session_id=?`)
+            .get(fixture.session) as { total: number; uniqueCount: number };
         expect(counts.total).toBeGreaterThan(0);
         expect(counts.total).toBe(counts.uniqueCount);
     } finally {
@@ -92,6 +102,36 @@ test("busy reconciliation resumes a clear from the durable cursor without anothe
         workers.mockRestore();
         await fixture.cleanup();
         __resetMessageIndexAsyncForTests();
+    }
+});
+
+test("a deadline falls back for one run without disabling the worker", async () => {
+    const fixture = await oc2ContextFixture(1098, { temporal: false, instructions: false });
+    const reconciler = createMessageIndexReconciler(fixture.db, () => false);
+    const start = chunkWriter.createChunkEmbeddingWriter;
+    let attempts = 0;
+    const mock = spyOn(chunkWriter, "createChunkEmbeddingWriter").mockImplementation((...args) => {
+        const result = start(...args);
+        if (result && ++attempts === 1)
+            result.reconcile = async () => {
+                throw new chunkWriter.ReconciliationDeadlineError();
+            };
+        return result;
+    });
+    try {
+        const input = {
+            hostPath: getSqliteDatabasePath(fixture.raw)!,
+            sessionId: fixture.session,
+            cursor: 0,
+            watermark: fixture.rows.length,
+        };
+        expect(await reconciler.page(input)).toEqual({ kind: "deadline" });
+        expect((await reconciler.page(input)).kind).toBe("committed");
+        expect(attempts).toBe(2);
+    } finally {
+        mock.mockRestore();
+        await reconciler.stop();
+        await fixture.cleanup();
     }
 });
 
@@ -184,6 +224,8 @@ test("OpenCode 2 reconciliation waits for a serving pass and then commits each r
     });
     const release = Promise.withResolvers<void>();
     const admitted = Promise.withResolvers<void>();
+    const gate = new Int32Array(new SharedArrayBuffer(16));
+    const workers = holdIndexWorker(gate);
     let pass: Promise<void> | undefined;
     try {
         await fixture.pass();
@@ -194,7 +236,13 @@ test("OpenCode 2 reconciliation waits for a serving pass and then commits each r
         });
         await admitted.promise;
         for (const work of queued.splice(0)) work();
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await waitForIndexGate(gate, 2);
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
+        await waitForIndexGate(gate, 3);
+        const coordination = new Int32Array(indexCoordinationInput().indexCoordination);
+        expect(Atomics.load(coordination, 0)).toBeGreaterThan(0);
+        expect(Atomics.load(coordination, 1)).toBe(0);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
         release.resolve();
         await pass;
@@ -207,9 +255,12 @@ test("OpenCode 2 reconciliation waits for a serving pass and then commits each r
         expect(documents.length).toBeGreaterThan(0);
         expect(new Set(documents.map((entry) => entry.message_id)).size).toBe(documents.length);
     } finally {
+        Atomics.store(gate, 1, 1);
+        Atomics.notify(gate, 1);
         release.resolve();
         await pass;
         await drainIndex();
+        workers.mockRestore();
         schedule.mockRestore();
         await fixture.cleanup();
         bootQuiet.setBootQuietPeriodForTests(null);
@@ -229,27 +280,33 @@ test("a serving pass waits behind an open reconciliation write without replay or
     const gate = new Int32Array(new SharedArrayBuffer(8));
     const workers = holdIndexWorker(gate);
     try {
+        fixture.raw.prepare("DELETE FROM session_message WHERE session_id=?").run(fixture.session);
+        const insert = fixture.raw.prepare(
+            "INSERT INTO session_message (id,session_id,type,seq,time_created,data) VALUES (?,?,?,?,?,?)",
+        );
+        for (let i = 1; i <= 4; i++)
+            insert.run(
+                `cap-${i}`,
+                fixture.session,
+                "user",
+                i,
+                i,
+                JSON.stringify({ text: "s".repeat(65_536) }),
+            );
         await fixture.pass();
         for (const work of queued.splice(0)) work();
         await waitForIndexGate(gate, 0);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
         const coordination = new Int32Array(indexCoordinationInput().indexCoordination);
         expect(Atomics.load(coordination, 1)).toBeGreaterThan(0);
-        let completed = false;
-        const foreground = fixture
-            .pass((draft) => {
-                draft.messages.push({
-                    role: "user",
-                    id: "foreground-1090",
-                    content: [{ type: "text", text: "distinct foreground request" }],
-                });
-            })
-            .then((result) => {
-                completed = true;
-                return result;
+        const foreground = fixture.pass((draft) => {
+            draft.messages.push({
+                role: "user",
+                id: "foreground-1090",
+                content: [{ type: "text", text: "distinct foreground request" }],
             });
-        await Promise.resolve();
-        expect(completed).toBe(false);
+        });
+        expect(Atomics.load(coordination, 0)).toBeGreaterThan(0);
         Atomics.store(gate, 1, 1);
         Atomics.notify(gate, 1);
         const result = await foreground;
@@ -319,9 +376,11 @@ test("another session's write after projection does not invalidate a page", asyn
     try {
         await fixture.pass();
         await waitForIndexGate(gate, 2);
-        fixture.raw.prepare("INSERT INTO session_message (id,session_id,type,seq,time_created,data) VALUES (?,?,?,?,?,?)").run(
-            "peer-row", "peer-session", "user", 1, 1, JSON.stringify({ text: "peer write" }),
-        );
+        fixture.raw
+            .prepare(
+                "INSERT INTO session_message (id,session_id,type,seq,time_created,data) VALUES (?,?,?,?,?,?)",
+            )
+            .run("peer-row", "peer-session", "user", 1, 1, JSON.stringify({ text: "peer write" }));
         Atomics.store(gate, 1, 1);
         Atomics.notify(gate, 1);
         await drainIndex();
