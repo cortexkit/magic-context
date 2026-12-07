@@ -307,7 +307,7 @@ function readMessagePages<T, R>(
         for (const session of sessions) {
             signal.throwIfAborted();
             results.push(await read(session));
-            // Only manual runs need to let a host reload interrupt the next page.
+            // Yield so a host reload can stop the next read.
             await new Promise<void>((resolve) => setImmediate(resolve));
         }
         signal.throwIfAborted();

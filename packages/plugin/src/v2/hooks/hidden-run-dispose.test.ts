@@ -218,10 +218,12 @@ test.each([
 ])("a stalled update check shares the shutdown budget (context: %s)", async (withContext) => {
     const entered = Promise.withResolvers<void>();
     const write = Promise.withResolvers<void>();
+    const releaseContext = Promise.withResolvers<void>();
     const events: string[] = [];
     const { dispose } = await boot(
-        () => {
+        async () => {
             events.push("context disposed");
+            await releaseContext.promise;
         },
         (host) => {
             host.storage.set = async (key) => {
@@ -248,12 +250,15 @@ test.each([
     const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
     try {
         await turn();
-        jest.advanceTimersByTime(4999);
-        await turn();
-        expect(returned).toBe(false);
         expect(events).toEqual(
             withContext ? ["check aborted", "context disposed"] : ["check aborted"],
         );
+        jest.advanceTimersByTime(4000);
+        releaseContext.resolve();
+        await turn();
+        jest.advanceTimersByTime(999);
+        await turn();
+        expect(returned).toBe(false);
         jest.advanceTimersByTime(1);
         await turn();
         await turn();
@@ -264,6 +269,7 @@ test.each([
                 .filter((line) => line.includes("cleanup reached the shutdown deadline")),
         ).toEqual(["[magic-context] v2 update check cleanup reached the shutdown deadline"]);
     } finally {
+        releaseContext.resolve();
         write.resolve();
         await stopping;
         jest.useRealTimers();

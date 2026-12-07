@@ -153,6 +153,7 @@ import { runVerify, VERIFY_RUN_TOKEN_BUDGET } from "./verify";
 import { verifyCheckoutSkipReason } from "./verify-checkout";
 
 export interface DreamTaskExecutorDeps {
+    /** Instance shutdown signal for OpenCode 2 manual and scheduled runs. */
     manualShutdown?: AbortSignal;
     client?: PluginContext["client"];
     hiddenCompletionExecutor?: HiddenCompletionExecutor;

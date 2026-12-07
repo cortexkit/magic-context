@@ -114,6 +114,7 @@ export interface RunDueTasksDeps {
     tasks: readonly DreamTaskRuntimeConfig[];
     executor: TaskExecutor;
     now?: number;
+    signal?: AbortSignal;
     /**
      * The host's `memory.enabled` for this project. `false` means this caller
      * leaves the project-memory tasks alone (their existing rows are kept) and
@@ -424,7 +425,7 @@ async function runDomainGroup(
     cb?: DomainGroupCallbacks,
 ): Promise<number> {
     const { db, projectIdentity, executor } = deps;
-    const signal = cb?.signal;
+    const signal = cb?.signal ?? deps.signal;
     if (signal?.aborted) return 0;
     // All tasks in a group share a lease domain → one key for the group.
     const leaseKey = leaseKeyFor(group[0].config.task, projectIdentity);
@@ -743,6 +744,7 @@ export async function runManualDream(
  * counts tasks that pass the pre-lease gate, excluding slots another scheduler consumed.
  */
 export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<number> {
+    if (deps.signal?.aborted) return 0;
     // A blank identity is an unresolved directory, not a project; running tasks
     // for it would read and write project-scoped rows under the key "".
     if (!isUsableProjectIdentity(deps.projectIdentity)) return 0;
@@ -798,5 +800,6 @@ export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<numb
     const staleSlots = await Promise.all(
         [...groups.values()].map((group) => runDomainGroup(deps, group)),
     );
+    if (deps.signal?.aborted) return 0;
     return gated.length - staleSlots.reduce((total, count) => total + count, 0);
 }

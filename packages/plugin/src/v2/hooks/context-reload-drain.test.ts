@@ -6,7 +6,10 @@ import * as rebase from "../../features/magic-context/store-generation-rebase";
 import * as tokenizer from "../../hooks/magic-context/read-session-formatting";
 import * as systemPrompt from "../../hooks/magic-context/system-prompt-hash";
 import * as logger from "../../shared/logger";
+import * as modelCache from "../../shared/models-dev-cache";
 import * as notifications from "../../shared/rpc-notifications";
+import * as legacyCleanup from "../hidden-child-cleanup";
+import { HIDDEN_CHILD_SWEEP_INTERVAL_MS } from "../hidden-child-sweep";
 import * as hiddenCompletion from "../hidden-completion";
 import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
@@ -387,6 +390,95 @@ function pauseStorageProbe(barrier: Gate, probeAlreadyReady = false) {
     };
 }
 
+test.each([
+    "model list",
+    "limit refresh",
+] as const)("usage does not write when %s returns after give-up", async (window) => {
+    const barrier = gate();
+    const reply = Promise.withResolvers<string>();
+    const workerDone = Promise.withResolvers<void>();
+    let armed = false;
+    const original = modelCache.refreshModelLimitsFromApi;
+    const refresh = spyOn(modelCache, "refreshModelLimitsFromApi").mockImplementation(
+        async (...args) => {
+            if (armed && window === "limit refresh") await barrier.pause();
+            return original(...args);
+        },
+    );
+    const f = await oc2ContextFixture(1087, {
+        area,
+        async listModels() {
+            if (armed && window === "model list") await barrier.pause();
+            return [{ id: "gpt-4.1", providerID: "openai", limit: { context: 1_000_000 } }];
+        },
+        async *eventStream(options) {
+            if (!("types" in options) || options.types !== USAGE_EVENT_TYPES) return;
+            try {
+                const sessionID = await reply.promise;
+                yield { type: "model.updated" };
+                yield { type: "session.execution.succeeded", data: { sessionID } };
+            } finally {
+                workerDone.resolve();
+            }
+        },
+    });
+    try {
+        await f.pass();
+        f.respond(1, 120_000);
+        const tokens = () => getOrCreateSessionMeta(f.db, f.session).lastInputTokens;
+        const before = tokens();
+        refresh.mockClear();
+        armed = true;
+        reply.resolve(f.session);
+        await barrier.entered;
+        jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
+        const disposal = f.disposeHook();
+        try {
+            jest.advanceTimersByTime(5000);
+            await disposal;
+        } finally {
+            barrier.release();
+        }
+        await workerDone.promise;
+        expect(tokens()).toBe(before);
+        expect(refresh).toHaveBeenCalledTimes(window === "limit refresh" ? 1 : 0);
+    } finally {
+        barrier.release();
+        reply.resolve(f.session);
+        jest.useRealTimers();
+        refresh.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("legacy cleanup that returns after reload does not arm a sweep timer", async () => {
+    const barrier = gate();
+    const legacy = spyOn(legacyCleanup, "cleanupLegacyHiddenChildren").mockImplementationOnce(() =>
+        barrier.pause(),
+    );
+    const boot = spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValueOnce(undefined);
+    const f = await oc2ContextFixture(1085, { area, mockStorageBoot: false });
+    const interval = spyOn(globalThis, "setInterval");
+    const pass = f.pass().catch((error: unknown) => error);
+    try {
+        await atGate(barrier.entered, pass);
+        await f.disposeHook();
+        barrier.release();
+        await pass;
+        expect(
+            interval.mock.calls.filter(([, ms]) => ms === HIDDEN_CHILD_SWEEP_INTERVAL_MS),
+        ).toEqual([]);
+    } finally {
+        barrier.release();
+        await pass;
+        for (const { value } of interval.mock.results) clearInterval(value);
+        interval.mockRestore();
+        legacy.mockRestore();
+        boot.mockRestore();
+        await f.cleanup();
+    }
+});
+
 for (const phase of [
     "before give-up",
     "after give-up",
@@ -587,6 +679,7 @@ test("a reader drain that outlives shutdown still refuses the held compaction wi
         });
         await atGate(hide.entered, shutdown);
         jest.advanceTimersByTime(5000);
+        await new Promise<void>((resolve) => setImmediate(resolve));
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(returned).toBe(true);
         const pool = await drain.started;

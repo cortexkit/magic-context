@@ -263,6 +263,7 @@ import {
 } from "../hidden-completion";
 import { HiddenModelActivity, waitForEventSubscriptionRetry } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
+import { SHUTDOWN_WAIT_MS, shutdownTurn } from "../shutdown-budget";
 import {
     gaDatabasePath,
     RAW_MESSAGE_TYPES,
@@ -1204,8 +1205,6 @@ type ContextCleanup = Partial<
         (failedSetup: boolean, deadlinePassed: () => boolean) => void | Promise<void>
     >
 >;
-const CONTEXT_DISPOSE_WAIT_MS = 5000;
-
 export async function registerContext(context: V2Context) {
     const directory = context.location.directory;
     const config = loadPluginConfigDetailed(directory).config;
@@ -1262,15 +1261,16 @@ export async function registerContext(context: V2Context) {
     const shutdown = new AbortController();
     const giveUp = new AbortController();
     let disposal: Promise<void> | undefined;
-    const dispose = (failedSetup = false) => {
+    const dispose = (failedSetup = false, deadline?: number) => {
         if (disposal) return disposal;
         const done = Promise.withResolvers<void>();
         disposal = done.promise;
-        void drainContext(failedSetup).then(done.resolve, done.reject);
+        void drainContext(failedSetup, deadline).then(done.resolve, done.reject);
         return disposal;
     };
-    const drainContext = async (failedSetup: boolean) => {
-        const deadline = performance.now() + CONTEXT_DISPOSE_WAIT_MS;
+    const drainContext = async (failedSetup: boolean, outerDeadline?: number) => {
+        const startedAt = performance.now();
+        const deadline = outerDeadline ?? startedAt + SHUTDOWN_WAIT_MS;
         const elapsed = Promise.withResolvers<false>();
         let expired = false;
         const observeDeadline = () => {
@@ -1278,11 +1278,14 @@ export async function registerContext(context: V2Context) {
             giveUp.abort();
             return true;
         };
-        const timer = setTimeout(() => {
-            expired = true;
-            giveUp.abort();
-            elapsed.resolve(false);
-        }, CONTEXT_DISPOSE_WAIT_MS);
+        const timer = setTimeout(
+            () => {
+                expired = true;
+                giveUp.abort();
+                elapsed.resolve(false);
+            },
+            Math.max(0, deadline - startedAt),
+        );
         disposed = true;
         shutdown.abort();
         try {
@@ -1307,9 +1310,7 @@ export async function registerContext(context: V2Context) {
                     if (!observeDeadline()) {
                         if (await Promise.race([watched, elapsed.promise])) continue;
                     } else {
-                        // A settled step does not need another timer turn.
-                        if (await Promise.race([watched, Promise.resolve().then(() => false)]))
-                            continue;
+                        if (await Promise.race([watched, shutdownTurn()])) continue;
                     }
                     gaveUp = true;
                     if (startedAfterDeadline)
@@ -1319,7 +1320,8 @@ export async function registerContext(context: V2Context) {
                     else
                         log(`[magic-context] v2 ${resource} cleanup reached the shutdown deadline`);
                 } catch (error) {
-                    if (!observeDeadline()) failed(error);
+                    observeDeadline();
+                    failed(error);
                 }
             }
         } finally {
@@ -1342,7 +1344,7 @@ export async function registerContext(context: V2Context) {
         await dispose(true);
         throw error;
     }
-    return { dispose: () => dispose() };
+    return { dispose: (deadline?: number) => dispose(false, deadline) };
 }
 
 export const USAGE_EVENT_TYPES: readonly string[] = [
@@ -1816,6 +1818,7 @@ async function setupContext(
                 return { config: current.dreamer ?? dreamerAtBoot, mural: current.mural };
             },
             executor: cappedExecutor,
+            shutdownSignal,
             projectIdentity: () =>
                 resolveProjectIdentityForSession(directory, config.allow_home_project) ?? "",
             projectMemoryEnabled: config.memory.enabled,
@@ -1870,6 +1873,7 @@ async function setupContext(
             openReader: openStoreReader,
             rustModeModuleClient,
             ensureRegistered: embeddings.ensureRegistered,
+            shutdownSignal,
         });
     };
     if (db && isDatabasePersisted(db)) startMaintenance();
@@ -4933,7 +4937,7 @@ async function setupContext(
     // command-template path. The run continues in the background and reports its
     // result through the notification socket.
     rpcServer.handle("dream", async (params) => {
-        if (shutdownSignal.aborted) return { ok: false, error: "plugin was reloading" };
+        if (shutdownSignal.aborted) return { ok: false, error: "reloading" };
         const sessionId = String(params.sessionId ?? "");
         if (!sessionId) return { ok: false, error: "no session" };
         // Sample the live configuration per request, as the scheduled runs do:
