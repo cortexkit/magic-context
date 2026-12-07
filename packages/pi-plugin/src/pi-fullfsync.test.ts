@@ -7,9 +7,10 @@ import {
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDir } from "../../plugin/src/shared/test-temp-dir";
 
-// The Pi host opens context.db through the shared async opener with native
-// turn deadlines. On macOS that connection must carry checkpoint_fullfsync=ON;
-// elsewhere the opener must issue no checkpoint pragma at all.
+// The Pi host opens context.db through the shared async opener
+// (openDatabaseAsync). On macOS that connection must carry
+// checkpoint_fullfsync=ON; elsewhere the opener must issue no checkpoint
+// pragma at all.
 
 function readCheckpointFullfsync(db: Database): number | undefined {
 	return (
