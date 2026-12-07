@@ -33,7 +33,7 @@ impl Reply {
             return None;
         }
         let rows: Vec<Value> = serde_json::from_str(include_str!(
-            "../../testdata/entorhinal-memory-context-v1/context-project.json"
+            "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
         ))
         .unwrap();
         if matches!(self, Self::NoProject) {
@@ -47,7 +47,7 @@ impl Reply {
     fn session(self) -> Value {
         if matches!(self, Self::Gone) {
             let rows: Vec<Value> = serde_json::from_str(include_str!(
-                "../../testdata/entorhinal-memory-context-v1/context-session-populated.json"
+                "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-session-populated.json"
             ))
             .unwrap();
             return rows[1]["reply"].clone();
@@ -56,7 +56,7 @@ impl Reply {
             return json!({"code":"busy","message":"retry shortly"});
         }
         let rows: Vec<Value> = serde_json::from_str(include_str!(
-            "../../testdata/entorhinal-memory-context-v1/context-session.json"
+            "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-session.json"
         ))
         .unwrap();
         if matches!(self, Self::NoPin | Self::NoProject) {

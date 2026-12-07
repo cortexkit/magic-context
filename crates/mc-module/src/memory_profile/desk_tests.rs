@@ -47,7 +47,7 @@ pub(crate) fn desk() -> Profile {
 /// `domain`: the reply a project of that domain gets.
 pub(crate) fn project_reply(domain: &str) -> Value {
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory-context-v1/context-project.json"
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut reply = records[0]["reply"].clone();

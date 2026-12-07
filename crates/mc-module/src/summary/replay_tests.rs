@@ -217,7 +217,7 @@ impl SecondTurnInputs {
     fn authority(&self) -> Option<crate::memory_levels::Authority> {
         let workspace = self.workspace.as_ref()?;
         let records: Vec<Value> = serde_json::from_str(include_str!(
-            "../../testdata/entorhinal-memory-context-v1/context-project.json"
+            "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
         ))
         .expect("the context sample parses");
         let mut result = records[0]["reply"]["result"].clone();

@@ -338,7 +338,7 @@ async fn measure_werni_sized_writes(dir: std::path::PathBuf, exits: AppReaderExi
         view: moved.view,
     });
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory-context-v1/context-project.json"
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut context = records[0]["reply"]["result"].clone();

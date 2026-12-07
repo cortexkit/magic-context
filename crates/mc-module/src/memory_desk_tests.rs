@@ -117,7 +117,7 @@ const AGENT: &str = "agent_0000000000000002";
 fn session_reply(domain: &str) -> Option<Value> {
     let state = REFUSED.iter().find(|(_, refused, _)| *refused == domain)?.0;
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../testdata/entorhinal-memory-context-v1/context-session.json"
+        "../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-session.json"
     ))
     .unwrap();
     let mut reply = records

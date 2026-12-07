@@ -1,0 +1,3 @@
+[
+  {"op":"project.set_default_pack","request":{"project_id":"served-project","request_key":"pack-by-default"},"principal":{"kind":"direct"},"reply":{"code":"no_domain","detail":null,"message":"project has no domain"}}
+]

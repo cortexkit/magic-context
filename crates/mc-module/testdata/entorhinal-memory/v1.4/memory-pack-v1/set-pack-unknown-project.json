@@ -1,0 +1,3 @@
+[
+  {"op":"project.set_pack","request":{"name":"@example/project-memory","project_id":"absent","request_key":"unknown-project"},"principal":{"kind":"direct"},"reply":{"code":"project_unknown","detail":null,"message":"absent"}}
+]

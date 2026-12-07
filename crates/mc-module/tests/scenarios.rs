@@ -3618,7 +3618,7 @@ async fn saved_memories_record_their_project_level_from_a_context_read_once() {
         root: root.clone(),
     });
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../testdata/entorhinal-memory-context-v1/context-project.json"
+        "../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut result = records[0]["reply"]["result"].clone();
@@ -3627,7 +3627,7 @@ async fn saved_memories_record_their_project_level_from_a_context_read_once() {
     let client = HostClient::default();
     *client.entorhinal.lock().unwrap() = Some(result);
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../testdata/entorhinal-memory-context-v1/context-session.json"
+        "../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-session.json"
     ))
     .unwrap();
     let unpinned = records[1]["reply"]["result"].clone();
@@ -5095,7 +5095,7 @@ async fn a_head_shows_its_workspaces_memories_and_follows_a_workspace_move() {
         root: dir.to_string_lossy().into_owned(),
     });
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../testdata/entorhinal-memory-context-v1/context-project.json"
+        "../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut result = records[0]["reply"]["result"].clone();

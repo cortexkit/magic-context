@@ -239,7 +239,7 @@ mod entorhinal_sample_tests {
     }
 
     /// Entorhinal's recorded `context.session` answers with the memory-pack
-    /// members (see `testdata/entorhinal-memory-pack-v1/ORIGIN.md`): a `role`
+    /// members (see `testdata/entorhinal-memory/ORIGIN.md`): a `role`
     /// on a memory-profile pin and the project's pack record in each of its
     /// states. This reader accepts an answer only when it decodes every
     /// member, so each must be taken whole. Nothing reads the new members
@@ -249,35 +249,39 @@ mod entorhinal_sample_tests {
         let files = [
             (
                 "project-pack-unset",
-                include_str!("../../testdata/entorhinal-memory-pack-v1/project-pack-unset.json"),
+                include_str!(
+                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-unset.json"
+                ),
             ),
             (
                 "project-pack-set-local",
                 include_str!(
-                    "../../testdata/entorhinal-memory-pack-v1/project-pack-set-local.json"
+                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-set-local.json"
                 ),
             ),
             (
                 "project-pack-set-missing",
                 include_str!(
-                    "../../testdata/entorhinal-memory-pack-v1/project-pack-set-missing.json"
+                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-set-missing.json"
                 ),
             ),
             (
                 "project-pack-set-blocked",
                 include_str!(
-                    "../../testdata/entorhinal-memory-pack-v1/project-pack-set-blocked.json"
+                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/project-pack-set-blocked.json"
                 ),
             ),
             (
                 "agent-part-via-persona",
                 include_str!(
-                    "../../testdata/entorhinal-memory-pack-v1/agent-part-via-persona.json"
+                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/agent-part-via-persona.json"
                 ),
             ),
             (
                 "no-project",
-                include_str!("../../testdata/entorhinal-memory-pack-v1/no-project.json"),
+                include_str!(
+                    "../../testdata/entorhinal-memory/pre-1.4/memory-pack-v1/no-project.json"
+                ),
             ),
         ];
         for (name, file) in files {
