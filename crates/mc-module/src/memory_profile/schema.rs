@@ -12,7 +12,18 @@ pub(crate) const SCHEMA_JSON: &str =
 /// Validate the frozen schema without network references or implicit coercion.
 pub(super) fn validate(body: &Value) -> Result<()> {
     let schema = schema();
-    check(schema, body, schema, "body").map_err(|detail| refuse("profile_schema_invalid", detail))
+    check(schema, body, schema, "body").map_err(|detail| {
+        // The schema rejects the key itself, not just its contents.
+        let detail = match (detail.as_str(), body["role"].as_str()) {
+            ("body: matches a forbidden shape", Some(role @ ("agent" | "base")))
+                if body.get("default_for").is_some() =>
+            {
+                format!("body.default_for: not allowed for role {role}")
+            }
+            _ => detail,
+        };
+        refuse("profile_schema_invalid", detail)
+    })
 }
 
 /// Whether `tag` is a well-formed category tag: what the profile schema

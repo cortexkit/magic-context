@@ -6,6 +6,11 @@ use serde_json::{json, Value};
 use super::*;
 use crate::memory_context::{ContextAnswer, ProjectContext, SessionContext};
 
+const BASE_MANIFEST_SHA256: &str =
+    "bd0bb5b72b4e6107eafb28e6372f2bb6ef9542f526e0ad28aec20a03cfeab619";
+const SWE_MANIFEST_SHA256: &str =
+    "d64f8c40b094a3f5fcf2b6414e58a0e9af622a8cbf0855d2c03d1915c4d2beac";
+
 fn legal_package() -> Package {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memory_profile/acme-memory-legal");
@@ -65,6 +70,76 @@ fn vendored_bytes_match_every_checksum() {
 }
 
 #[test]
+fn bundled_folders_are_the_exact_publish_packages() {
+    use std::collections::BTreeMap;
+
+    fn check_folder(root: &Path, dir: &Path, expected: &mut BTreeMap<&Path, &[u8]>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                assert!(
+                    expected.keys().any(|file| file.starts_with(relative)),
+                    "unexpected publish directory: {path:?}"
+                );
+                check_folder(root, &path, expected);
+            } else {
+                assert!(kind.is_file(), "not a regular publish file: {path:?}");
+                let embedded = expected
+                    .remove(relative)
+                    .unwrap_or_else(|| panic!("unexpected publish file: {path:?}"));
+                assert_eq!(
+                    std::fs::read(&path).unwrap().as_slice(),
+                    embedded,
+                    "{path:?}"
+                );
+            }
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
+    let identities = [
+        ("memory-base", BASE_MANIFEST_SHA256),
+        ("memory-swe", SWE_MANIFEST_SHA256),
+    ];
+    assert_eq!(bundled::packages().len(), identities.len());
+    for (package, (folder, manifest_sha256)) in bundled::packages().iter().zip(identities) {
+        // Decoding the compiled bytes has already checked each declared member's
+        // length and SHA-256. Match the directory to those bytes, not a second include.
+        let declared: BTreeSet<_> = list(&package.env, "files")
+            .iter()
+            .map(|entry| text(entry, "path"))
+            .collect();
+        assert_eq!(declared, package.files.keys().map(String::as_str).collect());
+        let mut expected = BTreeMap::from([(Path::new("ck.json"), package.ck_bytes.as_slice())]);
+        expected.extend(
+            package
+                .files
+                .iter()
+                .map(|(name, bytes)| (Path::new(name), bytes.as_slice())),
+        );
+        let dir = root.join(folder);
+        check_folder(&dir, &dir, &mut expected);
+        assert!(
+            expected.is_empty(),
+            "missing publish files in {dir:?}: {:?}",
+            expected.keys()
+        );
+        let reported = bundled::pin_manifest_digest(package);
+        assert_eq!(
+            sha256(&std::fs::read(dir.join("ck.json")).unwrap()),
+            reported
+        );
+        assert_eq!(
+            reported, manifest_sha256,
+            "{folder} 1.2.0 must not change after publication"
+        );
+    }
+}
+
+#[test]
 fn review_common_files_member_not_an_array() {
     let packages = bundled::packages();
     let child = json!({
@@ -116,7 +191,7 @@ fn bundled_packages_load_and_base_cannot_be_an_agent() {
     let profile = load_chain(packages).unwrap();
     assert_eq!(
         profile.digest,
-        "735f1eff0364c198d7f401090756e8facb1b4699fc2d0ddca05a0162920e5ac7"
+        "c5dcc0c61d1cb20a57a69432d210b7b0e26d41ff2c71da73fb6ca02a682acf85"
     );
     assert_eq!(list(&profile.body, "categories").len(), 12);
     let mut facts: Vec<_> = list(&profile.body, "categories")
@@ -401,7 +476,7 @@ fn session(pins: Vec<Value>) -> ContextAnswer<SessionContext> {
 }
 
 fn swe_pin() -> Value {
-    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.1.0","manifest_sha256":"7740dce92ba65bd02ea5d30a54e6f88fca0ea5709d1ca9d5424470a59fe367ed","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
+    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.2.0","manifest_sha256":SWE_MANIFEST_SHA256,"archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
 }
 
 fn outcome(domain: Option<&str>, pins: Vec<Value>, installed: &[Profile]) -> MemoryContext {
@@ -461,7 +536,12 @@ fn duplicate_memory_profile_pin_is_not_a_conflict() {
 }
 #[test]
 fn matching_raw_ck_manifest_pin_resolves() {
-    resolved(&outcome(None, vec![swe_pin()], &[]), "agent_pin");
+    let mut pin = swe_pin();
+    pin["role"] = json!("project");
+    let context = outcome(Some("@cortexkit/domain-software"), vec![pin.clone()], &[]);
+    resolved(&context, "agent_pin");
+    assert_eq!(context.profile.version.as_deref(), Some("1.2.0"));
+    assert_eq!(context.profile.pin, Some(pin));
 }
 #[test]
 fn bundled_pin_version_mismatch_is_unavailable() {
@@ -469,11 +549,41 @@ fn bundled_pin_version_mismatch_is_unavailable() {
     pin["version"] = "9.0.0".into();
     assert_eq!(outcome(None, vec![pin], &[]).profile.state, "unavailable");
 }
+
+#[test]
+fn stored_swe_1_1_pin_stays_usable_but_a_fresh_old_pin_does_not_match() {
+    let mut pin = swe_pin();
+    pin["version"] = json!("1.1.0");
+    pin["manifest_sha256"] =
+        json!("7740dce92ba65bd02ea5d30a54e6f88fca0ea5709d1ca9d5424470a59fe367ed");
+    let domain = Some("@cortexkit/domain-software");
+    assert_eq!(
+        outcome(domain, vec![pin.clone()], &[]).profile.state,
+        "unavailable"
+    );
+
+    let mut saved = outcome(domain, vec![], &[]);
+    saved.profile.resolution = Some("agent_pin".into());
+    saved.profile.version = Some("1.1.0".into());
+    saved.profile.digest =
+        Some("735f1eff0364c198d7f401090756e8facb1b4699fc2d0ddca05a0162920e5ac7".into());
+    saved.profile.pin = Some(pin);
+    let saved: MemoryContext =
+        serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert_eq!(prompt_profile(Some(&saved)).unwrap().version, "1.2.0");
+    let pack = crate::memory_categories::pack_state(Some(&saved));
+    assert_eq!(
+        (pack.state, pack.version, pack.reason),
+        ("chosen", Some("1.2.0"), None)
+    );
+    let authority = crate::memory_levels::Authority::from_context(&saved).unwrap();
+    assert_eq!(authority.categories.refused(), None);
+    assert_eq!(authority.profile.unwrap().version, "1.1.0");
+}
 #[test]
 fn bundled_pin_hash_mismatch_is_unavailable() {
     let mut pin = swe_pin();
-    pin["manifest_sha256"] =
-        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into();
+    pin["manifest_sha256"] = format!("0{}", &SWE_MANIFEST_SHA256[1..]).into();
     assert_eq!(outcome(None, vec![pin], &[]).profile.state, "unavailable");
 }
 #[test]
@@ -496,16 +606,16 @@ fn without_default(body: &mut Value) {
 }
 
 #[test]
-fn both_unchanged_bundled_manifests_validate() {
-    for manifest in [
-        include_str!("../../profiles/memory-base/manifest.json"),
-        include_str!("../../profiles/memory-swe/manifest.json"),
-    ] {
-        let env: Value = serde_json::from_str(manifest).unwrap();
-        schema::validate(&env["body"]).unwrap();
+fn both_bundled_packages_load_at_their_declared_roles() {
+    let [base, swe] = bundled::packages() else {
+        panic!("expected a base and project pack");
+    };
+    for (package, role) in [(base, "base"), (swe, "project")] {
+        assert_eq!(package.env["version"], "1.2.0");
+        assert_eq!(package.env["body"]["role"], role);
     }
-    assert!(bundled::swe().unwrap().body.get("role").is_none());
-    assert_eq!(bundled::swe().unwrap().role, None);
+    assert!(base.env["body"].get("default_for").is_none());
+    assert_eq!(bundled::swe().unwrap().role, Some(load::Role::Project));
 }
 
 #[test]
@@ -529,7 +639,7 @@ fn all_roleless_fixture_packs_validate() {
 
 #[test]
 fn roleless_pack_still_requires_default_for() {
-    let err = decode_body(&bundled::packages()[1], without_default).unwrap_err();
+    let err = decode_body(&legal_package(), without_default).unwrap_err();
     assert_eq!(err.detail, "body: missing required field \"default_for\"");
 }
 
@@ -553,6 +663,7 @@ fn roleless_property_fault_precedes_the_conditional_default_requirement() {
         ),
     ] {
         let error = decode_body(&bundled::packages()[1], |body| {
+            body.as_object_mut().unwrap().remove("role");
             without_default(body);
             if field == "tag" {
                 body["categories"][0]["tag"] = invalid;
@@ -624,24 +735,29 @@ fn project_defaults_still_have_to_be_served_unique_and_owned() {
 }
 
 #[test]
-fn non_project_packs_accept_empty_or_omitted_defaults_but_not_a_claim() {
+fn base_and_agent_packs_require_default_for_to_be_absent() {
     for role in ["agent", "base"] {
         // A non-abstract pack already serving the domain proves refusal comes
         // from its role, not the abstract-pack or serves rules.
         let input = &bundled::packages()[1];
-        let error = decode_body(input, |body| body["role"] = json!(role)).unwrap_err();
-        assert_eq!(error.detail, "body.default_for: violates maxItems 0");
-        for omit in [false, true] {
-            let leaf = decode_body(input, |body| {
+        for value in [json!([]), json!(["@cortexkit/domain-software"])] {
+            let error = decode_body(input, |body| {
                 body["role"] = json!(role);
-                body["default_for"] = json!([]);
-                if omit {
-                    without_default(body);
-                }
+                body["default_for"] = value;
             })
-            .unwrap();
-            load_chain(&[bundled::packages()[0].clone(), leaf]).unwrap();
+            .unwrap_err();
+            assert_eq!(
+                error.detail,
+                format!("body.default_for: not allowed for role {role}")
+            );
         }
+        let leaf = decode_body(input, |body| {
+            body["role"] = json!(role);
+            without_default(body);
+        })
+        .unwrap();
+        let profile = load_chain(&[bundled::packages()[0].clone(), leaf]).unwrap();
+        assert!(profile.body.get("default_for").is_none());
     }
 }
 

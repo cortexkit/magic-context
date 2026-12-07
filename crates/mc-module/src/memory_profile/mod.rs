@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub use bundled::{bundled_pack_inventory, BundledPack};
 pub(crate) use frames::FRAMES;
 pub(crate) use history::history_settings;
 pub(crate) use load::{load_chain, Package, Profile};

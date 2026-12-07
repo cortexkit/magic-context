@@ -150,7 +150,7 @@ fn every_local_level_names_an_unknown_option_and_points_to_help() {
             i32::from(spec.usage_exit),
             "--unknown-census",
         );
-        if !spec.always_json {
+        if !spec.supports_json() {
             assert_refusal(
                 id,
                 "--json",
@@ -160,6 +160,25 @@ fn every_local_level_names_an_unknown_option_and_points_to_help() {
         }
     }
     assert_refusal(Command::Root, "unknown-command", 2, "unknown-command");
+}
+
+#[test]
+fn packs_list_prints_the_exact_inventory_in_both_formats() {
+    const TEXT: &str = concat!(
+        "@cortexkit/memory-base 1.2.0 base bd0bb5b72b4e6107eafb28e6372f2bb6ef9542f526e0ad28aec20a03cfeab619 39 64868\n",
+        "@cortexkit/memory-swe 1.2.0 project d64f8c40b094a3f5fcf2b6414e58a0e9af622a8cbf0855d2c03d1915c4d2beac 52 237733\n",
+    );
+    const JSON: &str = concat!(
+        r#"[{"name":"@cortexkit/memory-base","version":"1.2.0","role":"base","manifest_sha256":"bd0bb5b72b4e6107eafb28e6372f2bb6ef9542f526e0ad28aec20a03cfeab619","file_count":39,"total_bytes":64868},"#,
+        r#"{"name":"@cortexkit/memory-swe","version":"1.2.0","role":"project","manifest_sha256":"d64f8c40b094a3f5fcf2b6414e58a0e9af622a8cbf0855d2c03d1915c4d2beac","file_count":52,"total_bytes":237733}]"#,
+        "\n",
+    );
+    for (args, expected) in [(&[][..], TEXT), (&["--json"][..], JSON)] {
+        let output = invoke(Command::PacksList, args);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
 }
 
 #[test]

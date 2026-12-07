@@ -600,13 +600,15 @@ fn merge_map(base: &Value, child: &Value) -> Result<Value> {
 }
 
 fn overlay(base: &mut Value, child: &Value) -> Result<()> {
-    for key in ["schema", "abstract", "extends", "serves", "default_for"] {
+    for key in ["schema", "abstract", "extends", "serves"] {
         base[key] = child[key].clone();
     }
-    if let Some(role) = child.get("role") {
-        base["role"] = role.clone();
-    } else {
-        base.as_object_mut().unwrap().remove("role");
+    for key in ["role", "default_for"] {
+        if let Some(value) = child.get(key) {
+            base[key] = value.clone();
+        } else {
+            base.as_object_mut().unwrap().remove(key);
+        }
     }
     for (key, kind) in [
         ("categories", "category"),

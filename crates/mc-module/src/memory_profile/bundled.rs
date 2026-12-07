@@ -2,6 +2,32 @@ use super::{Package, Profile, Result};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+#[derive(serde::Serialize)]
+pub struct BundledPack {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub role: &'static str,
+    pub manifest_sha256: String,
+    pub file_count: usize,
+    pub total_bytes: usize,
+}
+
+/// Describe the built-in publish inputs. Both counts include `ck.json`.
+pub fn bundled_pack_inventory() -> Vec<BundledPack> {
+    packages()
+        .iter()
+        .map(|package| BundledPack {
+            name: super::text(&package.env, "name"),
+            version: super::text(&package.env, "version"),
+            role: super::text(&package.env["body"], "role"),
+            manifest_sha256: pin_manifest_digest(package),
+            file_count: 1 + package.files.len(),
+            total_bytes: package.ck_bytes.len()
+                + package.files.values().map(Vec::len).sum::<usize>(),
+        })
+        .collect()
+}
+
 /// The bundled packages, decoded and checked once and then shared: each holds
 /// every prompt file's bytes, so copying them per call cost a full copy of
 /// the profile's files. A caller that needs to change one copies it first.

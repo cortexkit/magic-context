@@ -22,6 +22,10 @@ pub struct Spec {
 }
 
 impl Spec {
+    pub fn supports_json(&self) -> bool {
+        self.always_json || self.options.iter().any(|(name, _)| *name == "--json")
+    }
+
     const fn level(name: &'static str, parent: Command, description: &'static str) -> Self {
         Self {
             name,
@@ -180,6 +184,16 @@ commands! {
         writes: "Applies the selected repair to Magic Context files or stores.",
         options: &[("--digest <sha256:…>", "Select the fix plan by digest."), ("--full", "Recheck in full mode before fixing.")],
         ..Spec::level("fix", Command::Doctor, "Apply a fix for a finding.")
+    },
+    Packs => Spec {
+        synopsis: "<command>",
+        ..Spec::level("packs", Command::Root, "Show the built-in memory packs.")
+    },
+    PacksList => Spec {
+        synopsis: "[--json]",
+        options: &[("--json", "Write the inventory as JSON.")],
+        notes: "The inventory includes ck.json in the file and byte counts. No store or daemon is needed.",
+        ..Spec::level("list", Command::Packs, "List the memory packs compiled into this binary.")
     },
     Serve => Spec {
         kind: Kind::Serve,

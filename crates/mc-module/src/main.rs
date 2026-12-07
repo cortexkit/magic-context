@@ -102,7 +102,7 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
         // still run a probe if one is present, in the table's precedence order.
         let serving =
             command == Command::Root && args.iter().any(|arg| arg == Command::Serve.spec().name);
-        if !serving && !command.spec().always_json && args.iter().any(|arg| arg == "--json") {
+        if !serving && !command.spec().supports_json() && args.iter().any(|arg| arg == "--json") {
             eprintln!("--json is not supported by `{}`", command.path());
             eprintln!("Try `{} --help`.", command.path());
             return Ok(ExitCode::from(2));
@@ -195,6 +195,42 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
         }
         Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
             return Ok(mc_module::doctor::run(&original_args[1..]))
+        }
+        Command::Packs => {
+            return Ok(usage_error(
+                command,
+                args.first().map_or_else(
+                    || "expected a packs command".into(),
+                    |arg| unknown_argument(arg),
+                ),
+            ))
+        }
+        Command::PacksList => {
+            let mut json = false;
+            for arg in args {
+                if arg != "--json" {
+                    return Ok(usage_error(command, unknown_argument(arg)));
+                }
+                if std::mem::replace(&mut json, true) {
+                    return Ok(usage_error(command, "repeated --json"));
+                }
+            }
+            let packs = mc_module::memory_profile::bundled_pack_inventory();
+            if json {
+                println!("{}", serde_json::to_string(&packs)?);
+            } else {
+                for pack in packs {
+                    println!(
+                        "{} {} {} {} {} {}",
+                        pack.name,
+                        pack.version,
+                        pack.role,
+                        pack.manifest_sha256,
+                        pack.file_count,
+                        pack.total_bytes
+                    );
+                }
+            }
         }
         Command::TagFloor => {
             let (harness, session) = match tag_floor_args(args) {
@@ -923,6 +959,8 @@ mod tests {
             "manifest",
             "check",
             "fix",
+            "packs",
+            "list",
             "tag-floor",
             "--print-templates",
             "--version",

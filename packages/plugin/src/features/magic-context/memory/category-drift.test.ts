@@ -25,7 +25,7 @@ describe("historian category vocabulary drift", () => {
     // from its memory pack. The plugin's list must therefore match the fact
     // categories of the coding pack the module ships, in the pack's order.
     it("keeps the module's bundled coding pack in sync", () => {
-        const pack = JSON.parse(read("crates/mc-module/profiles/memory-swe/manifest.json")) as {
+        const pack = JSON.parse(read("crates/mc-module/profiles/memory-swe/ck.json")) as {
             body: { categories: { tag: string; stream: string; render_order: number }[] };
         };
         const facts = pack.body.categories

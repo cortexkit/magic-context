@@ -1207,6 +1207,20 @@ fn samples_v26() {
         ] {
             let mut result = replica.read(method, &params).unwrap();
             result["as_of_ms"] = json!(1_700_000_000_000_u64);
+            let mut expected = expected.clone();
+            if state == "chosen" {
+                let pack = result
+                    .pointer_mut(pointer.strip_prefix("/result").unwrap())
+                    .unwrap();
+                assert_eq!(*pack, expected, "{name}: live pack");
+                // This sample records the 1.1.0 build's reply. Put back that
+                // build's version before computing the reply's content revision.
+                pack["version"] = json!("1.1.0");
+                expected["version"] = json!("1.1.0");
+                if method == "session_data.read" {
+                    result["version"] = json!(version(&result["row"]));
+                }
+            }
             let response: Value =
                 serde_json::from_slice(&reply_bytes(method, result).unwrap()).unwrap();
             assert_eq!(response.pointer(pointer), Some(&expected), "{name}");

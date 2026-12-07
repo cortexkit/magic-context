@@ -1,7 +1,7 @@
 {
   "schema": "ck-package/v1",
   "name": "@cortexkit/memory-base",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "kind": "memory-profile",
   "summary": "Base memory profile: the global user categories, the one user-memory review, and the domain-neutral historian sections every CortexKit memory profile builds on.",
   "license": "MIT",
@@ -204,10 +204,10 @@
   ],
   "body": {
     "schema": "mc/memory-profile@1",
+    "role": "base",
     "abstract": true,
     "extends": null,
     "serves": [],
-    "default_for": [],
     "decay_classes": [
       {
         "id": "stable",

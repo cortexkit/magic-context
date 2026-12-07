@@ -84,7 +84,7 @@
     },
     {
       "if": { "required": ["role"], "properties": { "role": { "enum": ["agent", "base"] } } },
-      "then": { "properties": { "default_for": { "maxItems": 0 } } }
+      "then": { "not": { "required": ["default_for"] } }
     },
     {
       "if": { "properties": { "extends": { "type": "null" } } },

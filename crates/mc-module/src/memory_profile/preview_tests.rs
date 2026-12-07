@@ -21,6 +21,14 @@ fn bundled_coding() -> Value {
     serde_json::from_str(include_str!("../../profiles/memory-swe/ck.json")).unwrap()
 }
 
+fn recorded_roleless_base() -> Value {
+    let mut sample: Value = serde_json::from_str(include_str!(
+        "../../testdata/memory-pack-preview-v1/zero.json"
+    ))
+    .unwrap();
+    sample["request"]["manifests"][1].take()
+}
+
 fn desk() -> Value {
     serde_json::from_str(include_str!(
         "../../testdata/memory_profile/test-memory-desk/ck.json"
@@ -494,8 +502,8 @@ fn malformed_manifest_reports_its_index() {
 
 #[test]
 fn authoring_manifest_without_files_is_not_a_published_package() {
-    let source =
-        serde_json::from_str(include_str!("../../profiles/memory-swe/manifest.json")).unwrap();
+    let mut source = bundled_coding();
+    source.as_object_mut().unwrap().remove("files");
     manifest_refusal(
         vec![source, bundled_base()],
         0,
@@ -745,7 +753,8 @@ fn pack_change_preview_samples() {
     )
     .unwrap();
     let project = || child("@example/memory-project", ROOT, "^1");
-    let base = bundled_base();
+    // Keep the published requests, including their roleless base, unchanged.
+    let base = recorded_roleless_base();
     let mut wrong_root = base.clone();
     wrong_root["name"] = json!("@example/memory-base");
     let mut wrong_kind = project();
@@ -885,7 +894,7 @@ fn pack_change_preview_clear_samples() {
     let (empty, _) = database();
     let mut both = request(vec![
         child("@example/memory-project", ROOT, "^1"),
-        bundled_base(),
+        recorded_roleless_base(),
     ]);
     both["clear"] = json!({"domain": null});
     let samples = [
