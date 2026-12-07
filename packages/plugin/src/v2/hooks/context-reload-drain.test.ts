@@ -365,16 +365,17 @@ test("compaction after disposal refuses without opening a reader", async () => {
     }
 });
 
-function pauseStorageProbe(barrier: Gate) {
+function pauseStorageProbe(barrier: Gate, probeAlreadyReady = false) {
     const original = storageGate.createV2StorageGate;
     let armed = false;
     const storage = spyOn(storageGate, "createV2StorageGate").mockImplementationOnce((options) => {
         const real = original(options);
         return {
             ...real,
-            probe: async () => {
-                if (armed) await barrier.pause();
-                return real.probe();
+            probe: () => {
+                if (!armed) return real.probe();
+                if (probeAlreadyReady) return barrier.pause().then(() => real.current());
+                return barrier.pause().then(() => real.probe());
             },
         };
     });
@@ -390,13 +391,33 @@ for (const phase of [
     "before give-up",
     "after give-up",
     "after give-up before timer delivery",
+    "after a synchronous cleanup throw crosses the deadline",
 ] as const) {
     const late = phase !== "before give-up";
+    const syncThrow = phase === "after a synchronous cleanup throw crosses the deadline";
     test(`in-flight usage ${late ? `does not write ${phase}` : "writes before give-up"}`, async () => {
         const barrier = gate();
-        const storage = pauseStorageProbe(barrier);
+        const storage = pauseStorageProbe(barrier, syncThrow);
         const reply = Promise.withResolvers<string>();
         const workerDone = Promise.withResolvers<void>();
+        let now = 0;
+        const create = hiddenCompletion.createV2HiddenCompletionExecutor;
+        const executor = syncThrow
+            ? spyOn(hiddenCompletion, "createV2HiddenCompletionExecutor").mockImplementationOnce(
+                  async (...args) => {
+                      const real = await create(...args);
+                      return {
+                          ...real,
+                          dispose: () => {
+                              void real.dispose();
+                              now = 5001;
+                              barrier.release();
+                              throw new Error("hidden cleanup crossed the deadline");
+                          },
+                      };
+                  },
+              )
+            : undefined;
         const f = await oc2ContextFixture(1088, {
             area,
             async *eventStream(options) {
@@ -428,7 +449,9 @@ for (const phase of [
             reply.resolve(f.session);
             await barrier.entered;
             jest.useFakeTimers({ doNotFake: ["Date", "setImmediate"] });
-            if (phase === "after give-up before timer delivery") {
+            if (syncThrow) {
+                clock = spyOn(performance, "now").mockImplementation(() => now);
+            } else if (phase === "after give-up before timer delivery") {
                 clock = spyOn(performance, "now").mockReturnValue(5001).mockReturnValueOnce(0);
             }
             disposal = f.disposeHook();
@@ -451,6 +474,7 @@ for (const phase of [
             jest.useRealTimers();
             await disposal;
             storage.restore();
+            executor?.mockRestore();
             await f.cleanup();
         }
     });
