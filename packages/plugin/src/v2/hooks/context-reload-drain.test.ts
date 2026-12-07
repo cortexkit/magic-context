@@ -392,6 +392,7 @@ function pauseStorageProbe(barrier: Gate, probeAlreadyReady = false) {
 
 test.each([
     "model list",
+    "model list rejects",
     "limit refresh",
 ] as const)("usage does not write when %s returns after give-up", async (window) => {
     const barrier = gate();
@@ -407,8 +408,12 @@ test.each([
     );
     const f = await oc2ContextFixture(1087, {
         area,
+        limit: { context: 1_000_000 },
         async listModels() {
-            if (armed && window === "model list") await barrier.pause();
+            if (armed && window !== "limit refresh") {
+                await barrier.pause();
+                if (window === "model list rejects") throw new Error("model catalog unavailable");
+            }
             return [{ id: "gpt-4.1", providerID: "openai", limit: { context: 1_000_000 } }];
         },
         async *eventStream(options) {
