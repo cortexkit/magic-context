@@ -33,40 +33,44 @@ fn a_task_fills_its_input_frame_and_the_profiles_markers() {
 }
 
 #[test]
-fn an_unfilled_marker_or_an_unknown_frame_is_refused() {
+fn an_unfilled_marker_or_an_unlisted_frame_is_refused() {
     let profile = prompt_profile(None).unwrap();
+    // The classify documents under a kind that fills no runtime marker:
+    // `⟦projectIdentity⟧` stays, and is refused.
     let error = task_prompts(
         &profile,
         "review-user-memories",
         "swe:classify-memories",
         "user",
-        &[(INPUT, "pool")],
+        &[("dreamer/review-user-memories.input", "pool")],
         &[],
-    )
-    .unwrap_err();
-    assert!(error.contains("⟦projectIdentity⟧ is not filled"), "{error}");
-    // Without its input the frame's sample shape stays, and its markers are
-    // refused too.
-    let error = task_prompts(
-        &profile,
-        "classify-memories",
-        "swe:classify-memories",
-        "user",
-        &[],
-        &[("projectIdentity", "p")],
     )
     .unwrap_err();
     assert!(error.contains("is not filled"), "{error}");
-    let error = task_prompts(
-        &profile,
-        "review-user-memories",
-        "swe:classify-memories",
-        "user",
-        &[("dreamer/nope", "x")],
-        &[],
-    )
-    .unwrap_err();
-    assert_eq!(error, "no frame dreamer/nope");
+    // A run fills exactly the frame its kind lists for the role: none, two,
+    // or another one is refused before anything is rendered.
+    for (inputs, named) in [
+        (vec![], "[]"),
+        (
+            vec![(INPUT, "x"), ("dreamer/verify.input", "y")],
+            r#"["dreamer/classify-memories.input", "dreamer/verify.input"]"#,
+        ),
+        (vec![("dreamer/nope", "x")], r#"["dreamer/nope"]"#),
+    ] {
+        let error = task_prompts(
+            &profile,
+            "classify-memories",
+            "swe:classify-memories",
+            "user",
+            &inputs,
+            &[("projectIdentity", "p")],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!("a classify-memories run fills the frames {named} for its user document, but its kind lists [\"dreamer/classify-memories.input\"]")
+        );
+    }
 }
 
 /// A run fills exactly the runtime markers its task kind lists, the same
@@ -106,15 +110,29 @@ fn a_run_fills_exactly_the_markers_its_task_kind_lists() {
     );
 }
 
-/// Every task kind the module runs lists the markers its run fills.
+/// Every task kind the module runs lists the markers its run fills, and
+/// the input frame it fills for each prompt role it renders besides the
+/// system document.
 #[test]
-fn every_task_kind_the_module_runs_lists_its_markers() {
+fn every_task_kind_the_module_runs_lists_its_markers_and_frames() {
     for task in crate::dreamer::tasks() {
+        let kind = task.kind();
         assert!(
-            crate::memory_profile::task_fills(task.kind()).is_some(),
-            "{}",
-            task.kind()
+            crate::memory_profile::TASK_KINDS.contains(&kind),
+            "{kind} is missing from the kinds whose input frames a pack's check refuses elsewhere"
         );
+        assert!(crate::memory_profile::task_fills(kind).is_some(), "{kind}");
+        for role in crate::memory_profile::task_prompt_roles(kind).unwrap() {
+            if role != "system" {
+                let frame = crate::memory_profile::task_input(kind, role);
+                assert!(
+                    frame.is_some_and(|frame| crate::memory_profile::FRAMES
+                        .iter()
+                        .any(|(name, _)| *name == frame)),
+                    "{kind} {role}"
+                );
+            }
+        }
     }
 }
 

@@ -849,11 +849,12 @@ impl Verify {
             });
         }
         // `verify` checks memories without a diff under its other message.
-        let read_document = if self.broad {
-            document("user")
+        let read_role = if self.broad {
+            "user"
         } else {
-            document("user_without_diff")
+            "user_without_diff"
         };
+        let read_document = document(read_role);
         let mut batches = Vec::new();
         for group in planned {
             let branch = match &group.target {
@@ -861,13 +862,15 @@ impl Verify {
                 Target::Copy { branch, .. } => Some(branch.clone()),
             };
             for plan in group.plans {
-                let (frame, user, text) = match &plan.evidence {
+                let (role, frame, user, text) = match &plan.evidence {
                     Some(evidence) => (
+                        "user",
                         DIFF_FRAME,
                         document("user"),
                         diff_input(&plan.memories, evidence),
                     ),
                     None => (
+                        read_role,
                         INPUT_FRAME,
                         read_document.clone(),
                         input(&plan.memories, &group.lookup),
@@ -887,6 +890,7 @@ impl Verify {
                 let (system, message) = document_prompts(
                     context.profile,
                     self.kind(),
+                    role,
                     &system,
                     &user,
                     &[(frame, text.as_str())],

@@ -1377,6 +1377,9 @@ enum TaskDocument {
     Missing { task: String, document: String },
     /// The document does not render as the run renders it.
     Unrendered { task: String, document: String },
+    /// A document the run reads places another run's input frame, which
+    /// this run does not fill.
+    Unfilled { task: String, frame: String },
 }
 
 impl TaskDocument {
@@ -1395,6 +1398,11 @@ impl TaskDocument {
                 "its nightly task {}: the prompt document {} does not render",
                 id_text(task),
                 id_text(document)
+            ),
+            // The frame is one of the module's own frame names.
+            Self::Unfilled { task, frame } => format!(
+                "its nightly task {} places the frame {frame}, which its run does not fill",
+                id_text(task)
             ),
         };
         Failure::check(
@@ -1417,16 +1425,19 @@ fn id_text(name: &str) -> String {
 }
 
 /// Render every prompt document every nightly task `profile` would run
-/// reads, as the task's run renders it: the documents come from the run's
+/// reads, as the task's run renders it. The documents come from the run's
 /// own lookup ([`crate::dreamer::task::run_document`]) for every prompt
-/// role the task's kind has, and each renders through the run's function
-/// with an input in each of Magic Context's frames and a value in each
-/// runtime marker the kind fills. A document the run would read that is
-/// missing, a marker no run fills, or a stray opening bracket refuses the
-/// pack here instead of failing every run after the pack was approved.
+/// role the task's kind has. The system document renders with each other
+/// role's document through the run's own function, with exactly the frame
+/// the kind's run fills for that role ([`super::task_input`]) and the
+/// runtime markers it fills ([`super::task_fills`]): the table the run
+/// itself is held to. A document the run would read that is missing, one
+/// that places an input frame this run does not fill, a marker no run
+/// fills, or a stray opening bracket refuses the pack here instead of
+/// failing every run after the pack was approved.
 fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
     use crate::dreamer::task::{document_prompts, run_document};
-    let inputs: Vec<(&str, &str)> = FRAMES.iter().map(|(name, _)| (*name, "input")).collect();
+    let input_frames = super::input_frames();
     for task in super::list(&profile.body, "tasks") {
         if !task["enabled"].as_bool().unwrap_or(true) {
             continue;
@@ -1438,7 +1449,7 @@ fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
             .iter()
             .map(|name| (*name, "value"))
             .collect();
-        for role in super::task_prompt_roles(kind).unwrap_or_default() {
+        let document = |role: &'static str| {
             let Some(document) = run_document(kind, id, &task["prompts"], role) else {
                 return Err(TaskDocument::Undeclared {
                     task: id.to_owned(),
@@ -1451,11 +1462,40 @@ fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
                     document,
                 });
             }
-            if document_prompts(profile, kind, &document, &document, &inputs, &values).is_err() {
-                return Err(TaskDocument::Unrendered {
-                    task: id.to_owned(),
-                    document,
-                });
+            Ok(document)
+        };
+        let system = document("system")?;
+        for role in super::task_prompt_roles(kind).unwrap_or_default() {
+            if role == "system" {
+                continue;
+            }
+            let user = document(role)?;
+            let unrendered = |document: &str| TaskDocument::Unrendered {
+                task: id.to_owned(),
+                document: document.to_owned(),
+            };
+            let Some(frame) = super::task_input(kind, role) else {
+                return Err(unrendered(&user));
+            };
+            for placed_in in [&system, &user] {
+                let placed = super::document_frames(profile, placed_in)
+                    .map_err(|_| unrendered(placed_in))?;
+                if let Some(other) = input_frames.iter().find(|input| {
+                    **input != frame && placed.contains(input.trim_start_matches("dreamer/"))
+                }) {
+                    return Err(TaskDocument::Unfilled {
+                        task: id.to_owned(),
+                        frame: (*other).to_owned(),
+                    });
+                }
+            }
+            let inputs = [(frame, "input")];
+            for (placed_in, pair) in [(&system, [&system, &system]), (&user, [&system, &user])] {
+                if document_prompts(profile, kind, role, pair[0], pair[1], &inputs, &values)
+                    .is_err()
+                {
+                    return Err(unrendered(placed_in));
+                }
             }
         }
     }

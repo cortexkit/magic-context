@@ -786,10 +786,16 @@ struct Interface {
     /// pack's check renders every task's documents with exactly these
     /// filled, so a document that passes the check renders at run time.
     fills: &'static [&'static str],
+    /// For each prompt role a run renders after the system document, the
+    /// one Magic Context frame the run fills with its input when it renders
+    /// the two together. The run refuses to fill any other frame, and a
+    /// pack's check renders each pair with exactly this frame filled, so a
+    /// document that places another frame is refused before any run.
+    inputs: &'static [(&'static str, &'static str)],
 }
 
 fn interface(kind: &str) -> Option<Interface> {
-    let (reads, actions, roles, optional, settings, frames, fills): (
+    let (reads, actions, roles, optional, settings, frames, fills, inputs): (
         _,
         _,
         _,
@@ -797,6 +803,7 @@ fn interface(kind: &str) -> Option<Interface> {
         _,
         &[&str],
         &[&str],
+        &[(&str, &str)],
     ) = match kind {
         "map-memories" => (
             &["memory-pool", "repo-files"][..],
@@ -806,6 +813,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &["map_extensions", "seed_paths_per_memory"][..],
             &["map-memories.input", "map-memories.output-contract"],
             &["projectIdentity"],
+            &[("user", "dreamer/map-memories.input")],
         ),
         "verify" => (
             &["memory-pool", "repo-files", "git"][..],
@@ -815,6 +823,10 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["verify.input.with-diff", "verify.output-contract"],
             &["projectIdentity"],
+            &[
+                ("user", "dreamer/verify.input.with-diff"),
+                ("user_without_diff", "dreamer/verify.input"),
+            ],
         ),
         "verify-broad" => (
             &["memory-pool", "repo-files"][..],
@@ -824,6 +836,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["verify.input", "verify.output-contract"],
             &["projectIdentity"],
+            &[("user", "dreamer/verify.input")],
         ),
         "curate" => (
             &["memory-pool"][..],
@@ -833,6 +846,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["curate.input", "curate.output-contract"],
             &["projectIdentity", "curate.category"],
+            &[("user", "dreamer/curate.input")],
         ),
         "curate-workspace" => (
             &["memory-pool"][..],
@@ -847,6 +861,7 @@ fn interface(kind: &str) -> Option<Interface> {
                 "workspace.projects",
                 "curate.category",
             ],
+            &[("user", "dreamer/curate-workspace.input")],
         ),
         "compress-cues" => (
             &["memory-pool"][..],
@@ -856,6 +871,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &["cue_chars_high", "cue_chars_low", "cue_high_from"][..],
             &["compress-cues.input", "compress-cues.output-contract"],
             &["projectIdentity"],
+            &[("user", "dreamer/compress-cues.input")],
         ),
         "classify-memories" => (
             &["memory-pool"][..],
@@ -873,6 +889,7 @@ fn interface(kind: &str) -> Option<Interface> {
                 "classify-memories.output-contract",
             ],
             &["projectIdentity"],
+            &[("user", "dreamer/classify-memories.input")],
         ),
         "lift-workspace" => (
             &["memory-pool"][..],
@@ -887,6 +904,7 @@ fn interface(kind: &str) -> Option<Interface> {
                 "workspace.count",
                 "workspace.projects",
             ],
+            &[("user", "dreamer/lift-workspace.input")],
         ),
         "reflect-events" => (
             &["historian-events", "session-transcripts", "memory-pool"][..],
@@ -896,6 +914,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &["min_proof_count", "group_events_by"][..],
             &["reflect-events.input", "reflect-events.output-contract"],
             &["projectIdentity"],
+            &[("user", "dreamer/reflect-events.input")],
         ),
         "maintain-docs" => (
             &["repo-files", "git"][..],
@@ -905,6 +924,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["maintain-docs.input", "maintain-docs.output-contract"],
             &["projectIdentity"],
+            &[("user", "dreamer/maintain-docs.input")],
         ),
         "refresh-primers" => (
             &["primers", "repo-files", "session-transcripts"][..],
@@ -914,6 +934,7 @@ fn interface(kind: &str) -> Option<Interface> {
             &[][..],
             &["refresh-primers.input", "refresh-primers.output-contract"],
             &["projectIdentity"],
+            &[("user", "dreamer/refresh-primers.input")],
         ),
         "review-user-memories" => (
             &["historian-user-observations", "user-profile"][..],
@@ -927,6 +948,7 @@ fn interface(kind: &str) -> Option<Interface> {
                 "review-user-memories.output-contract",
             ],
             &[],
+            &[("user", "dreamer/review-user-memories.input")],
         ),
         _ => return None,
     };
@@ -938,6 +960,7 @@ fn interface(kind: &str) -> Option<Interface> {
         settings,
         frames,
         fills,
+        inputs,
     })
 }
 
@@ -945,6 +968,48 @@ fn interface(kind: &str) -> Option<Interface> {
 /// documents, or `None` for a kind no profile may declare.
 pub(crate) fn task_fills(kind: &str) -> Option<&'static [&'static str]> {
     interface(kind).map(|interface| interface.fills)
+}
+
+/// Every task kind a profile may declare.
+pub(crate) const TASK_KINDS: [&str; 12] = [
+    "map-memories",
+    "verify",
+    "verify-broad",
+    "curate",
+    "curate-workspace",
+    "compress-cues",
+    "classify-memories",
+    "lift-workspace",
+    "reflect-events",
+    "maintain-docs",
+    "refresh-primers",
+    "review-user-memories",
+];
+
+/// Every frame some task kind's run fills with its input.
+pub(crate) fn input_frames() -> BTreeSet<&'static str> {
+    TASK_KINDS
+        .iter()
+        .filter_map(|kind| interface(kind))
+        .flat_map(|interface| interface.inputs.iter().map(|(_, frame)| *frame))
+        .collect()
+}
+
+/// The Magic Context frame a run of task kind `kind` fills with its input
+/// when it renders the system document with the document of prompt role
+/// `role`, or `None` when no run of the kind renders that role.
+pub(crate) fn task_input(kind: &str, role: &str) -> Option<&'static str> {
+    interface(kind)?
+        .inputs
+        .iter()
+        .find(|(listed, _)| *listed == role)
+        .map(|(_, frame)| *frame)
+}
+
+/// The Magic Context frames a profile's document `document` places, by
+/// name, without the `dreamer/` prefix the frames' own names carry.
+pub(crate) fn document_frames(profile: &Profile, document: &str) -> Result<BTreeSet<String>> {
+    Ok(frames(&profile.body, Some(profile), document)?.unwrap_or_default())
 }
 
 /// Every prompt role a task of kind `kind` may declare, the required ones

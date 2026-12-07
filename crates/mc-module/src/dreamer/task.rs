@@ -310,16 +310,18 @@ impl Applied {
     }
 }
 
-/// A task's system prompt and message, rendered from `profile`:
-/// `dreamer/<task id>/system` and `dreamer/<task id>/<user>`. `inputs` fills
-/// Magic Context's frames by name (`dreamer/classify-memories.input`) in
-/// place of their sample shape, and `values` fills the documents' runtime
-/// markers (`projectIdentity`): exactly the names task kind `kind` lists
-/// ([`crate::memory_profile::task_fills`]), the same names a pack's check
-/// renders its documents with. Text that still holds a marker afterwards is
-/// refused: a model is never sent an unfilled slot. The check runs before
-/// the inputs go in, so a memory whose own text contains `⟦` is sent as
-/// written.
+/// A task's system prompt and message, rendered from `profile`: the
+/// documents [`run_document`] names for the system role and for prompt role
+/// `user`. `inputs` fills Magic Context's frames by name
+/// (`dreamer/classify-memories.input`) in place of their sample shape:
+/// exactly the one frame task kind `kind` lists for role `user`
+/// ([`crate::memory_profile::task_input`]). `values` fills the documents'
+/// runtime markers (`projectIdentity`): exactly the names the kind lists
+/// ([`crate::memory_profile::task_fills`]). A pack's check renders its
+/// documents with the same frame and names filled. Text that still holds a
+/// marker afterwards is refused: a model is never sent an unfilled slot.
+/// The check runs before the inputs go in, so a memory whose own text
+/// contains `⟦` is sent as written.
 pub(crate) fn task_prompts(
     profile: &Profile,
     kind: &str,
@@ -335,6 +337,7 @@ pub(crate) fn task_prompts(
     document_prompts(
         profile,
         kind,
+        user,
         &document("system")?,
         &document(user)?,
         inputs,
@@ -366,19 +369,30 @@ pub(crate) fn run_document(
 
 /// [`task_prompts`] for documents named in full, for a task whose
 /// declaration names prompt documents of another task (`swe:verify-broad`
-/// runs under `dreamer/swe:verify/system`).
+/// runs under `dreamer/swe:verify/system`). `role` is the prompt role of
+/// `user`.
 pub(crate) fn document_prompts(
     profile: &Profile,
     kind: &str,
+    role: &str,
     system: &str,
     user: &str,
     inputs: &[(&str, &str)],
     values: &[(&str, &str)],
 ) -> Result<(String, String), String> {
-    // A run fills exactly the names its kind lists, so a document that
-    // renders when a pack is checked renders when the task runs.
+    // A run fills exactly the frame and the names its kind lists, so a
+    // document that renders when a pack is checked renders when the task
+    // runs.
     let listed = crate::memory_profile::task_fills(kind)
         .ok_or_else(|| format!("{kind} is not a task kind a memory pack may declare"))?;
+    let frames: Vec<&str> = inputs.iter().map(|(name, _)| *name).collect();
+    let frame = crate::memory_profile::task_input(kind, role);
+    if frame.is_none_or(|frame| frames != [frame]) {
+        return Err(format!(
+            "a {kind} run fills the frames {frames:?} for its {role} document, but its kind lists {:?}",
+            frame.into_iter().collect::<Vec<_>>()
+        ));
+    }
     let mut filled: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
     filled.sort_unstable();
     let mut expected = listed.to_vec();

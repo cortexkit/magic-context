@@ -222,3 +222,79 @@ fn a_category_without_a_decay_class_is_refused_by_the_category_step() {
         "@acme/memory-x 1.0.0: its memory categories do not build"
     );
 }
+
+/// The software pack republished at 9.9.9 with `line` added to the last
+/// file of the document task `task_id`'s run reads for prompt role `role`.
+fn swe_with_task_line(task_id: &str, role: &str, line: &str) -> Built {
+    let swe = &bundled::packages()[1];
+    let task = super::super::list(&swe.env["body"], "tasks")
+        .iter()
+        .find(|task| task["id"] == task_id)
+        .unwrap();
+    let document =
+        crate::dreamer::task::run_document(text(task, "kind"), task_id, &task["prompts"], role)
+            .unwrap();
+    let file = super::super::list(&swe.env["body"]["prompts"][&document], "sections")
+        .iter()
+        .filter_map(|section| section["file"].as_str())
+        .last()
+        .unwrap()
+        .to_owned();
+    swe_with_line(&file, line)
+}
+
+/// A task document that places another run's input frame passes every
+/// other check and would fail every run of its task, which fills only its
+/// own input frame: the check renders each document with exactly the frame
+/// the run fills, and refuses it naming the task and the frame.
+#[tokio::test(start_paused = true)]
+async fn a_task_document_placing_a_frame_its_run_does_not_fill_is_refused_at_check() {
+    let refused = |task: &str, frame: &str| {
+        vec![format!(
+            "@cortexkit/memory-swe 9.9.9: its nightly task {task} places the frame {frame}, which its run does not fill"
+        )]
+    };
+    for (task, role, frame, expected) in [
+        (
+            "swe:map-memories",
+            "system",
+            "verify.input",
+            refused("swe:map-memories", "dreamer/verify.input"),
+        ),
+        (
+            "swe:map-memories",
+            "user",
+            "classify-memories.input",
+            refused("swe:map-memories", "dreamer/classify-memories.input"),
+        ),
+        // A memory with a diff: its message must not place the frame of a
+        // memory without one.
+        (
+            "swe:verify",
+            "user",
+            "verify.input",
+            refused("swe:verify", "dreamer/verify.input"),
+        ),
+        (
+            "swe:verify",
+            "user_without_diff",
+            "verify.input.with-diff",
+            refused("swe:verify", "dreamer/verify.input.with-diff"),
+        ),
+        // Its own output contract is static text: no run fills it, and none
+        // needs to.
+        (
+            "swe:map-memories",
+            "system",
+            "map-memories.output-contract",
+            vec![],
+        ),
+    ] {
+        let line = format!("\u{27e6}mc:{frame}\u{27e7}");
+        assert_eq!(
+            checked(&swe_with_task_line(task, role, &line)).await,
+            expected,
+            "{task} {role}: {frame}"
+        );
+    }
+}
