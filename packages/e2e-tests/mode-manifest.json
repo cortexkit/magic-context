@@ -2045,6 +2045,22 @@
             ]
         },
         {
+            "path": "tests/opencode2/conflict-notice.test.ts",
+            "exclusion": {"reason": "manual-tui"},
+            "tier": "excluded",
+            "invocation": {
+                "ts": false,
+                "rust": false
+            },
+            "rationale": "A project that also configures DCP: the real OpenCode 2 host serves the turn with no byte of Magic Context's conflict notice in the request bodies, and the terminal UI paints the conflict alert and the disabled sidebar; requires a PTY and TUI capture.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
             "path": "tests/opencode2/status-dialog.test.ts",
             "exclusion": {"reason": "manual-tui"},
             "tier": "excluded",

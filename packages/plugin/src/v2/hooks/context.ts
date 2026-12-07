@@ -175,7 +175,6 @@ import {
     storedSubagentMode,
 } from "../../plugin/subagent-tool-policy";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
-import { detectConflicts } from "../../shared/conflict-detector";
 import { getDataDir, getMagicContextStorageDir } from "../../shared/data-path";
 import { getErrorMessage } from "../../shared/error-message";
 import { recordHostSqliteRuntime } from "../../shared/host-sqlite-runtime";
@@ -188,6 +187,7 @@ import {
     setOutputReserveConfig,
     useV2DraftModelLimits,
 } from "../../shared/models-dev-cache";
+import { detectOpenCode2Conflicts } from "../../shared/opencode2-conflicts";
 import type { PromptSurfaceConfig } from "../../shared/prompt-surface";
 import {
     ACTIVE_TOOL_IDS,
@@ -1253,12 +1253,14 @@ export async function registerContext(context: V2Context) {
         return;
     }
     const compactionOff = !isCompactionEnabled(config);
-    const conflicts = detectConflicts(directory, {
-        compactionEnabled: !compactionOff,
-        hostGeneration: "v2",
-    });
+    const conflicts = detectOpenCode2Conflicts(directory, config);
     if (conflicts.hasConflict) {
         console.warn(
+            `[magic-context] v2 setup disabled by conflicting context hooks: ${conflicts.reasons.join("; ")}`,
+        );
+        // The terminal UI shows the reason itself; Desktop and API clients have
+        // no Magic Context surface, so the plugin log is where they find it.
+        log(
             `[magic-context] v2 setup disabled by conflicting context hooks: ${conflicts.reasons.join("; ")}`,
         );
         return;
